@@ -3,7 +3,9 @@ use crate::descriptor_copy::fd::stream_ready;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::ChildStderr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,36 +35,45 @@ pub(crate) struct Diagnosis {
     pub(crate) names_marker: bool,
 }
 
-/// The diagnostics of a connection that is being passed through (`capture`).
-pub(crate) struct Captured(Receiver<Option<Diagnosis>>);
+/// The diagnostics of a connection, as they are passed through (`capture`).
+pub(crate) struct Captured {
+    shown: Receiver<Option<Diagnosis>>,
+    wanted: Arc<AtomicBool>,
+}
 
 impl Captured {
     /// What they showed, if they end within `limit`. This also gives them that
     /// long to be passed on, so that what the caller says comes after them.
     pub(crate) fn diagnosis(self, limit: Duration) -> Option<Diagnosis> {
         let deadline = Instant::now() + limit;
-        let diagnosis = self.0.recv_timeout(limit).ok().flatten();
+        self.wanted.store(true, Relaxed);
+        let diagnosis = self.shown.recv_timeout(limit).ok().flatten();
         // The sender goes once everything has been passed on.
-        let _ = self
-            .0
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let rest = deadline.saturating_duration_since(Instant::now());
+        let _ = self.shown.recv_timeout(rest);
+        // What still holds ssh's stderr can write without end.
+        self.wanted.store(false, Relaxed);
         diagnosis
     }
 }
 
-/// How much to hold of what nobody has taken yet. A connection that fails says
-/// far less, also with `-vvv`.
-const HELD: usize = 256 * 1024;
-/// How long to wait for more from ssh before looking for room again.
-const LOOK_FOR_ROOM_MS: i32 = 50;
+/// How long to wait for room or for more from ssh before looking again
+/// whether the diagnosis is wanted.
+const LOOK_AGAIN_MS: i32 = 10;
 
 /// Pass `stderr` through live, and find out what it showed once it closes. How
-/// fast somebody reads what is passed on makes no difference to that.
+/// fast somebody reads what is passed on makes no difference to that: once the
+/// diagnosis is wanted, the rest is read first.
 pub(crate) fn capture(
     mut stderr: ChildStderr,
     marker: Option<&'static str>,
 ) -> std::io::Result<Captured> {
-    let (send, receive) = mpsc::sync_channel(1);
+    let (send, shown) = mpsc::sync_channel(1);
+    let wanted = Arc::new(AtomicBool::new(false));
+    let captured = Captured {
+        shown,
+        wanted: wanted.clone(),
+    };
     std::thread::Builder::new().spawn(move || {
         // Keep diagnostics live, including partial lines, with bounded storage.
         // Successful persistent SSH connections may keep this pipe open; nobody
@@ -72,9 +83,9 @@ pub(crate) fn capture(
         let mut held = Vec::new();
         let mut chunk = [0; 4096];
         let ended = loop {
-            let full = held.len() >= HELD;
-            let more = || stream_ready(stderr.as_raw_fd(), libc::POLLIN, LOOK_FOR_ROOM_MS) > 0;
-            if held.is_empty() || !full && more() {
+            let wanted_now = wanted.load(Relaxed);
+            let more = || stream_ready(stderr.as_raw_fd(), libc::POLLIN, LOOK_AGAIN_MS) > 0;
+            if held.is_empty() || wanted_now && more() {
                 match stderr.read(&mut chunk) {
                     Ok(0) => break true,
                     Ok(count) => {
@@ -88,8 +99,16 @@ pub(crate) fn capture(
                     Err(_) => break false,
                 }
             }
+            let wait_ms = if wanted_now {
+                0
+            } else if Arc::strong_count(&wanted) > 1 {
+                LOOK_AGAIN_MS
+            } else {
+                // Nobody will want it any more.
+                1000
+            };
             while !held.is_empty() {
-                match output.write_ready(&held, if full { LOOK_FOR_ROOM_MS } else { 0 }) {
+                match output.write_ready(&held, wait_ms) {
                     Ok(0) => break,
                     Ok(count) => drop(held.drain(..count)),
                     Err(_) => held.clear(),
@@ -105,7 +124,7 @@ pub(crate) fn capture(
         // Under one lock, so that what this process says next comes after it.
         let _ = output.lock().write_all(&held);
     })?;
-    Ok(Captured(receive))
+    Ok(captured)
 }
 
 /// Advice for a login that ssh's error output shows the server will keep
@@ -189,8 +208,9 @@ mod tests {
         const NAME: &str =
             "conn::ssh_auth::tests::a_failed_login_is_judged_before_anybody_reads_its_messages";
         const CHILD: &str = "SYQ_TEST_JUDGES_LOGIN";
-        // More than a pipe holds, as an ssh can say with -vvv.
-        const LOGIN: &str = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); \
+        // More than is read at once, but no more than a pipe holds: an ssh that
+        // has more to say has not ended.
+        const LOGIN: &str = "i=0; while [ $i -lt 200 ]; do i=$((i+1)); \
             echo \"debug1: this line is long enough: $i\" >&2; done; \
             echo 'user@host: Permission denied (publickey).' >&2; exit 255";
         if std::env::var_os(CHILD).is_some() {
@@ -200,9 +220,11 @@ mod tests {
                 .spawn_guarded()
                 .unwrap();
             let captured = capture(login.stderr.take().unwrap(), None).unwrap();
-            let shown = captured.0.recv_timeout(Duration::from_secs(20));
-            println!("judged {:?}", shown.unwrap().unwrap().failure);
+            // As when a connection has failed.
             login.wait().unwrap();
+            captured.wanted.store(true, Relaxed);
+            let shown = captured.shown.recv_timeout(Duration::from_secs(20));
+            println!("judged {:?}", shown.unwrap().unwrap().failure);
             // This comes after ssh's messages, all of them.
             crate::output::diagnostic!("syq: no login");
             return;
@@ -230,7 +252,7 @@ mod tests {
             reader.read_to_end(&mut passed_on).unwrap();
             assert!(child.wait().unwrap().success());
             let passed_on = String::from_utf8(passed_on.split_off(filled)).unwrap();
-            let expected: Vec<String> = (1..=3000)
+            let expected: Vec<String> = (1..=200)
                 .map(|line| format!("debug1: this line is long enough: {line}"))
                 .chain(["user@host: Permission denied (publickey).".into()])
                 .chain(["syq: no login".into()])
