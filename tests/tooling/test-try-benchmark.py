@@ -720,7 +720,9 @@ class BenchmarkTests(unittest.TestCase):
              '--dest-dir', str(self.scratch), '--rounds', '1', '--workload', 'large', '--size', 'quick'],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        proc.stdout.readline()
+        # It has something to clean up by then.
+        while proc.stdout.readline() and not list(self.scratch.glob('syq-bench.*')):
+            pass
         proc.stdout.close()
         self.assertEqual(proc.wait(timeout=30), 141)
         self.assert_clean()
