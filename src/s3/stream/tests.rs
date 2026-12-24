@@ -238,6 +238,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     // Uploads retry in syq's own loop; fail the 500 fixture key at once.
     options.retries = 0;
     let session = Session {
+        source_version: SourceVersion::new(&options, false),
         authorization: None,
         client,
         options: options.clone(),
@@ -429,6 +430,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
                 .build(),
         );
         let session = Session {
+            source_version: SourceVersion::new(&options, false),
             authorization: None,
             client: client.clone(),
             options: options.clone(),
@@ -583,6 +585,7 @@ fn session(service: &Service, part: usize) -> Session {
     let mut options = arguments(false).storage.options.unwrap();
     (options.part_size, options.automatic_part_size) = (part as u64, false);
     Session {
+        source_version: SourceVersion::new(&options, false),
         authorization: None,
         client,
         window: Arc::new(Window::new(&options, 1, 1, None, None)),

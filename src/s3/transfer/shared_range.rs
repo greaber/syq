@@ -136,7 +136,8 @@ pub(super) fn check(
     version: Option<&str>,
     range: &Range<u64>,
 ) -> Result<()> {
-    client::check_version(version.or(object.version.as_deref()), response.version_id())
+    let (planned, received) = (object.version.as_deref(), response.version_id());
+    client::check_planned_version(&object.key, version, planned, received)
         .map_err(|error| Permanent(error.to_string()))?;
     let length = range.end - range.start;
     let part = || format!("bytes {}-{}/{}", range.start, range.end - 1, object.size);

@@ -26,6 +26,7 @@ use super::{
     local::{self, Destination, Source},
     part_sum::{Key, PartCheck, PartSum},
     report::{self, MatchBasis, Outcome},
+    source_version::SourceVersion,
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
     Options,
@@ -312,6 +313,7 @@ pub(super) struct Engine {
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
     copy_tagging_unsupported: std::sync::atomic::AtomicBool,
+    source_version: Arc<SourceVersion>,
     tuning: super::tuning::Tuning,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     cancel_wake: tokio::sync::Notify,
@@ -714,6 +716,7 @@ impl Engine {
             source.tuning.requests.share(shared);
         }
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
+        let source_version = SourceVersion::new(&options, authorization.is_some());
         let engine = Self {
             tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -741,6 +744,7 @@ impl Engine {
             content_md5: content_md5.into(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
+            source_version: Arc::new(source_version),
             outage,
             source,
             source_unordered: Default::default(),
@@ -4128,30 +4132,30 @@ impl Engine {
         }
         let mut initial_slot = None;
         let clock = self.tuning.service_clock();
+        let known_version = job.source_object.as_deref();
+        let known_version = known_version.and_then(|object| object.version.as_deref());
         let initial = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
-            let get = self
-                .client
-                .get_object()
-                .bucket(&self.options.bucket)
-                .key(&job.key)
-                .set_version_id(
-                    job.source_object
-                        .as_ref()
-                        .and_then(|object| object.version.clone()),
-                )
-                .set_range((job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)))
-                .send();
+            let get = self.source_version.request(known_version, |version| {
+                self.client
+                    .get_object()
+                    .bucket(&self.options.bucket)
+                    .key(&job.key)
+                    .set_version_id(version)
+                    .set_range(
+                        (job.size > range_size).then(|| format!("bytes=0-{}", range_size - 1)),
+                    )
+                    .send()
+            });
             Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
         };
         let object = if let Some(output) = &initial {
-            let expected_version = self.options.source_version.as_deref().or_else(|| {
-                job.source_object
-                    .as_deref()
-                    .and_then(|object| object.version.as_deref())
-            });
+            let chosen = self.options.source_version.as_deref();
+            let received = output.version_id();
+            client::check_planned_version(&job.key, chosen, known_version, received)?;
+            let expected_version = chosen.or(known_version);
             let object =
                 client::from_get(&job.key, job.size, range_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
@@ -5279,14 +5283,17 @@ impl Engine {
         unanswerable: &mut bool,
     ) -> Result<ByteStream> {
         let response = self
-            .client
-            .get_object()
-            .bucket(&self.options.bucket)
-            .key(&object.key)
-            .set_version_id(object.version.clone())
-            .customize()
-            .config_override(client::without_sdk_retries())
-            .send()
+            .source_version
+            .request(object.version.as_deref(), |version| {
+                self.client
+                    .get_object()
+                    .bucket(&self.options.bucket)
+                    .key(&object.key)
+                    .set_version_id(version)
+                    .customize()
+                    .config_override(client::without_sdk_retries())
+                    .send()
+            })
             .await
             .map_err(|e| {
                 if retryable(&e) {
@@ -5301,11 +5308,10 @@ impl Engine {
                     client::get_error(e).context(Permanent("object request refused".into()))
                 }
             })?;
-        client::check_version(
-            self.options
-                .source_version
-                .as_deref()
-                .or(object.version.as_deref()),
+        client::check_planned_version(
+            &object.key,
+            self.options.source_version.as_deref(),
+            object.version.as_deref(),
             response.version_id(),
         )
         .map_err(|error| Permanent(error.to_string()))?;
@@ -6307,6 +6313,7 @@ mod tests {
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
             .build();
+        let source_version = SourceVersion::new(&options, false);
         Engine {
             args,
             options,
@@ -6330,6 +6337,7 @@ mod tests {
             content_md5: Default::default(),
             file_permissions: Default::default(),
             copy_tagging_unsupported: Default::default(),
+            source_version: Arc::new(source_version),
             outage,
             source: None,
             source_unordered: Default::default(),
