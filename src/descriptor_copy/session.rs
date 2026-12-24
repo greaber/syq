@@ -164,12 +164,14 @@ impl Session {
         self.call_unless(&AtomicBool::new(false), request)
     }
     /// The same unless the copy is `cancelled` by the time it is this call's
-    /// turn.
+    /// turn, or all copies are.
     fn call_unless(&self, cancelled: &AtomicBool, request: Request) -> Result<Response> {
         let mut control = self.control.lock().unwrap();
         control.send_aborts(self.abandoned())?;
         control.drain()?;
-        anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
+        let is_cancelled =
+            cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled();
+        anyhow::ensure!(!is_cancelled, "stream cancelled");
         control.connection.call(request)
     }
     fn abandon(&self, entry: u64) {
