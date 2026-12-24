@@ -252,6 +252,21 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     ] {
         assert_eq!(copy(options).0 .0, None, "{options:?}");
     }
+    // `rsync` can name the file itself, there or not.
+    let file = format!("host:{}", t.s("src/d2/f2"));
+    for (attempt, expected) in [
+        (0, (Some(1), 1, 0)),
+        (1, (Some(1), 1, 0)),
+        (2, (Some(1), 1, 0)),
+    ] {
+        write(&t.path("src/d2/f2"), &prng(3000, 500 + attempt));
+        // It compares whole seconds.
+        set_mtime(&t.path("src/d2/f2"), 1_650_000_000 + attempt as i64);
+        let args = ["rsync", "-a", "--syq-no-tcp", &file, "renamed"];
+        assert_output_ok(&pull(&t, &args, &[]));
+        assert_eq!(counts(&t), expected, "{attempt}");
+        assert_eq!(read(&t.path("renamed")), prng(3000, 500 + attempt));
+    }
     // Another destination was not copied to before.
     fs::create_dir(t.path("other")).unwrap();
     write(&t.path("other/file"), b"file");

@@ -67,7 +67,12 @@ fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> Option<bool>
         Ok(FoundThere::NoDirectory) => (!has_to_exist).then_some(true),
         Ok(FoundThere::Nothing) => (!(exact && has_to_exist)).then_some(true),
         Ok(FoundThere::Something) => (existence != Existence::New).then_some(false),
-        Err(_) => None,
+        // `rsync` can replace a file at the destination itself.
+        Err(_) => {
+            let file = || std::fs::symlink_metadata(crate::fsops::resolve(&dst.path));
+            (args.native.placement == Placement::Rsync && file().is_ok_and(|file| file.is_file()))
+                .then_some(false)
+        }
     }
 }
 
@@ -82,7 +87,11 @@ pub(super) fn take(
         Vec::new()
     } else {
         jobs.iter()
-            .map(|job| contents.remove(job.paths.source_relative()).map(Ok))
+            .map(|job| {
+                let block = contents.remove(job.paths.source_relative());
+                // It was changed since if this is not the first attempt.
+                block.filter(|_| job.attempt == 0).map(Ok)
+            })
             .collect()
     };
     #[cfg(debug_assertions)]
@@ -111,51 +120,34 @@ pub(super) fn differing(
     if contents.is_empty() {
         return Vec::new();
     }
+    let payload_hash = |data: &[u8]| match policy.transfer_integrity {
+        true => policy.payload_algorithm().hash(data),
+        false => [0; 32],
+    };
     let mut answer = |read: &DifferingRead| {
-        let path = read.source.as_ref()?.relative();
-        let SmallBlock { source, data, hash } = contents.get(path)?;
-        // A file of more blocks is not sent ahead if there is one here.
-        if data.len() != read.len as usize || data.len() as u64 > *block {
+        // If it differs, it is copied whole next, with these contents (`take`).
+        if read.compare_only {
             return None;
         }
-        // The receiver checks what it is passed, but not what is only compared.
-        let payload_hash = |data: &[u8]| match policy.transfer_integrity {
-            true => policy.payload_algorithm().hash(data),
-            false => [0; 32],
-        };
-        if policy.transfer_integrity {
-            let intact = payload_hash(data) == *hash;
-            #[cfg(debug_assertions)]
-            let intact = intact && !crate::fsops::test_corrupt_payload_once();
-            if !intact {
-                return None;
-            }
-        }
-        let same = read.expected.first() == Some(&policy.algorithm.hash(data));
-        let matching = if data.is_empty() {
-            Vec::new()
-        } else {
-            vec![same]
-        };
-        if same || read.compare_only {
-            let source = source.clone();
-            // One that differs is copied whole next (`take`).
-            if same {
-                contents.remove(path);
-            }
-            return Some(DifferingBlocks {
-                source,
-                matching,
-                data: Vec::new(),
-                hash: payload_hash(&[]),
-            });
-        }
+        let path = read.source.as_ref()?.relative();
+        // What cannot be used here is of no use elsewhere.
         let SmallBlock { source, data, hash } = contents.remove(path)?;
+        // A file of more blocks is not sent ahead if there is one here.
+        let expected = data.len() == read.len as usize && data.len() as u64 <= *block;
+        // The receiver checks what it is passed, but not what is only compared.
+        let intact = !policy.transfer_integrity || payload_hash(&data) == hash;
+        #[cfg(debug_assertions)]
+        let intact =
+            intact && !(policy.transfer_integrity && crate::fsops::test_corrupt_payload_once());
+        if !(expected && intact) {
+            return None;
+        }
+        let same = read.expected.first() == Some(&policy.algorithm.hash(&data));
         Some(DifferingBlocks {
             source,
-            matching,
-            data,
-            hash,
+            matching: if data.is_empty() { vec![] } else { vec![same] },
+            hash: if same { payload_hash(&[]) } else { hash },
+            data: if same { Vec::new() } else { data },
         })
     };
     let answers: Vec<_> = reads.iter().map(&mut answer).collect();

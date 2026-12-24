@@ -138,10 +138,12 @@ impl LastListing {
         let _ = std::fs::create_dir_all(cache);
         let opened = open_private_dir(&self.directory, "cache directory", true, DirRule::Tighten);
         // The copy can have been of this file, or of a directory that holds it.
-        let (Ok(directory), Ok(destination)) = (
-            self.directory.canonicalize(),
-            self.destination.canonicalize(),
-        ) else {
+        // `rsync` can have taken a name for that of the file itself.
+        let destination = self.destination.canonicalize().or_else(|error| {
+            let file = self.destination.parent().filter(|file| file.is_file());
+            file.map_or(Err(error), |file| file.canonicalize())
+        });
+        let (Ok(directory), Ok(destination)) = (self.directory.canonicalize(), destination) else {
             return;
         };
         if directory.join(NAME).starts_with(destination) {

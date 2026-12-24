@@ -4124,10 +4124,20 @@ fn run_transfer(
         start_tuning_history(&progress, history_details);
     }
     drop(setup);
-    // The contents of files may come along with the listing (`early_contents`).
-    let contents_ahead = src_ep.is_remote()
-        && !dst_ep.is_remote()
-        && srcs.len() == 1
+    // The scan of a single source can be requested along with registering it.
+    let single_scan = srcs.len() == 1
+        && opts.can_queue_scans()
+        && args.transfer.bwlimit_bytes == 0
+        // The request that goes along has no patterns.
+        && opts.takes_whole_sources()
+        && !opts.snapshots.enabled()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        // The source is looked at again before its new directory is created.
+        && !(args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New);
+    // And the contents of files may come along with it (`early_contents`).
+    let contents_ahead = single_scan
         && !opts.dry_run
         && !opts.existing
         // `rsync` skips a directory without `--recursive`.
@@ -4882,18 +4892,8 @@ fn run_transfer(
         && !opts.restricted_source
         && early_sources.is_none()
         && args.transfer.bwlimit_bytes == 0;
-    let scan_at_once = source_goes_ahead
-        && srcs.len() == 1
-        && opts.can_queue_scans()
-        // The request that goes along has no patterns.
-        && opts.takes_whole_sources()
-        && !helpers_hold_the_only_tcp_port(tcp_ports)
-        && !opts.snapshots.enabled()
-        && args.files_from.is_none()
-        && args.mapping.input.is_none()
-        // The source is looked at again before its new directory is created.
-        && !(args.native.placement == Placement::Into
-            && args.native.target_existence == Existence::New);
+    let scan_at_once =
+        source_goes_ahead && single_scan && !helpers_hold_the_only_tcp_port(tcp_ports);
     let last_listing = last_listing.filter(|_| scan_at_once);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
