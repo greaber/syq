@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Seek, SeekFrom};
 
 #[path = "../support/inherit.rs"]
-mod inherit;
+pub(super) mod inherit;
 
 fn syq_in(t: &Tmp, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
