@@ -4255,14 +4255,20 @@ fn run_transfer(
     // A restricted destination between two servers reports its own results
     // to the syq that started this coordinator, from before any change.
     let destination_results = crate::destination::reports_results(&args);
-    // The receiver runs requests in order, and a refusal fails the next reply.
     if destination_results {
-        dst_ctl.send_expecting_ok(
-            Request::DestinationResults {
-                records: args.output.relay_results,
-            },
-            "start the destination's results",
-        )?;
+        let start = Request::DestinationResults {
+            records: args.output.relay_results,
+        };
+        let what = "start the destination's results";
+        // The receiver goes on after it refused this, and would change things
+        // that nobody hears of. So only what looks may follow at once: the
+        // reply to the lookup of the destination then tells of the refusal.
+        // The offer of a small copy and `all` change something before that.
+        if small_copy_candidate || widens_destination_container(&opts) {
+            ok(dst_ctl.call(start)?, what)?;
+        } else {
+            dst_ctl.send_expecting_ok(start, what)?;
+        }
     }
     let planning = progress.clock.planning.begin();
     let clone_claim_workers = match &early_sources {
@@ -6648,6 +6654,9 @@ fn run_transfer(
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
         && !opts.restricted_source
+        // A restricted receiver checks these one file at a time
+        // (`Worker::verifies_in_batch`), which several workers overlap.
+        && (!opts.restricted_receiver || opts.mapping_expected_hashes.is_empty())
         && !opts.dry_run
         && !opts.inplace
         && !opts.sparse
@@ -8331,14 +8340,21 @@ fn mkdir_root(
         mode,
         condition,
     }];
-    // The receiver looks at the directory right after it made it.
+    // The receiver looks at the directory right after it made it. The replies
+    // are taken in that order, so that each failure is told as what it is.
     let made = conn.send_pending(Request::Apply { ops })?;
-    let entry = stat_one(conn, dst_root, false);
+    let found = conn.send_pending(Request::StatMany {
+        paths: vec![dst_root.to_vec()],
+        sources: None,
+        follow: false,
+    });
     match ok(conn.take_reply(made)?, "mkdir")? {
         Response::Applied(errs) => mkdir_apply_result(errs)?,
         other => bail!("unexpected response {other:?}"),
     }
-    entry?
+    stat_reply(conn.take_reply(found?)?)?
+        .pop()
+        .flatten()
         .filter(|entry| entry.kind == Kind::Dir)
         .with_context(|| format!("created target {shown} is not a directory"))
 }
