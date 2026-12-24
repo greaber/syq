@@ -3452,3 +3452,50 @@ fn a_file_that_cannot_be_published_does_not_pass_for_copied() {
     let kept = fs::metadata(t.path("dst/file")).unwrap();
     assert_eq!((kept.mode() & 0o777, kept.nlink()), (0o644, 2));
 }
+
+/// A partial that an earlier copy left is resumed from, or at least does not
+/// stand in the way, also for a file that has to be replaced.
+#[test]
+fn a_rerun_replaces_a_file_whatever_an_earlier_copy_left() {
+    let data = prng(300_000, 41);
+    for (mode, linked) in [(0o644, true), (0o444, false)] {
+        for options in [
+            &["--compare=hash", "--resource-limits=bandwidth=1G"][..],
+            &["--compare=hash", "--performance-tuning=copy-path=ranges"],
+            &[
+                "--compare=hash",
+                "--in-place=update",
+                "--performance-tuning=copy-path=ranges",
+            ],
+        ] {
+            let t = Tmp::new();
+            let mut old = data.clone();
+            old[7] ^= 1;
+            write(&t.path("src/file"), &data);
+            write(&t.path("dst/file"), &old);
+            fs::set_permissions(t.path("dst/file"), fs::Permissions::from_mode(mode)).unwrap();
+            if linked {
+                fs::hard_link(t.path("dst/file"), t.path("other")).unwrap();
+            }
+            let left = t.path("dst/.file.syq-tmp.aaaaaaaaaaaaaaaa");
+            write(&left, &data[..200_000]);
+            fs::set_permissions(&left, fs::Permissions::from_mode(0o600)).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args([
+                    "cp",
+                    "--copy-metadata=permissions",
+                    "--srcs-in",
+                    &t.s("src"),
+                ])
+                .args(["--into", &t.s("dst")])
+                .args(options)
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            assert_eq!(read(&t.path("dst/file")), data, "{mode:o} {options:?}");
+            if linked {
+                assert_eq!(read(&t.path("other")), old, "{options:?}");
+            }
+        }
+    }
+}

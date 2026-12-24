@@ -2581,8 +2581,7 @@ impl Worker {
                         self.refuse_in_place(idx, reason);
                         let job = self.job(idx);
                         if !reuse_blocks {
-                            self.prepare_file(idx, &job, true)?;
-                            return Ok(Plan::Send(full()));
+                            return self.stage_whole_file(idx, &job, full()).map(Plan::Send);
                         }
                         let prepared = self.prepare_file(idx, &job, false)?;
                         if prepared.partial_size.is_some() {
@@ -2631,7 +2630,9 @@ impl Worker {
             // independently of the policy for reusing the final destination.
             if prepared.partial_size.is_some()
                 || from_snapshot
-                || (prepared.has_candidates && !reuse_blocks && (!checksum || !final_is_file))
+                || (prepared.has_candidates
+                    && !reuse_blocks
+                    && (!checksum || !final_is_file || job.replace))
             {
                 if size == 0 {
                     // Discovery can report a donor without creating our output.
@@ -2702,10 +2703,7 @@ impl Worker {
                             return Ok(Plan::RequeueDifference);
                         }
                     }
-                    let prepared = self.prepare_file(idx, &job, true)?;
-                    if prepared.partial_size.is_some() || prepared.has_candidates {
-                        return Ok(Plan::Send(self.resume_ranges(idx, &job, false)?));
-                    }
+                    return self.stage_whole_file(idx, &job, full()).map(Plan::Send);
                 }
                 return Ok(Plan::Send(full()));
             }
@@ -3219,6 +3217,21 @@ impl Worker {
         } else {
             vec![(0, job.entry.size)]
         })
+    }
+
+    /// Prepare a stage for all of the file, `full`. Where an earlier copy left
+    /// a partial, `Prepare` creates nothing, and seeding from that one does.
+    fn stage_whole_file(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+        full: Vec<(u64, u64)>,
+    ) -> Result<Vec<(u64, u64)>> {
+        let prepared = self.prepare_file(idx, job, true)?;
+        if prepared.partial_size.is_some() || prepared.has_candidates {
+            return self.resume_ranges(idx, job, false);
+        }
+        Ok(full)
     }
 
     /// With `from_snapshot`, the older version in a snapshot is compared where
