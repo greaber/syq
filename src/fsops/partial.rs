@@ -110,8 +110,10 @@ struct SourceHoles<'a> {
     spans: crate::sparse::Spans,
     /// Holes stay holes. Otherwise the copy gets room for them.
     keep: bool,
-    /// Up to here the copy has old bytes, which a hole has to replace.
-    old_len: u64,
+    /// The copy is written at its final name, where a hole can have to replace old bytes. It
+    /// gets room hole by hole, so that one that fails does not leave a file with more room
+    /// than it is long.
+    in_place: bool,
     /// There is no room to be had without writing: all is read and written.
     dense: bool,
 }
@@ -143,12 +145,12 @@ impl SourceHoles<'_> {
                 "local copy at a hole",
             )?;
             let has_room = if self.keep {
-                if self.old_len == 0 {
-                    Ok(true)
-                } else {
+                if self.in_place {
                     crate::sparse::make_hole(output, at, end)
+                } else {
+                    Ok(true)
                 }
-            } else if self.old_len != 0 {
+            } else if self.in_place {
                 match allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at) {
                     // Zeros may still fit into the old blocks. But it can also have been
                     // an earlier write that found no room, and that must not get lost.
@@ -2375,11 +2377,11 @@ impl FsOps {
         let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         // A clone has the holes already.
         let has_holes = has_holes && !cloned;
-        // Otherwise the copy gets room for the whole file. That takes no longer than room for
+        // Otherwise a staged copy gets room for the whole file. That takes no longer than for
         // one hole. Later XFS would count twice what is written by then, and also what it
         // sets aside for a file that grows. That would also stay in the holes.
         let keeps_holes = self.sparse || !self.fills_holes;
-        let dense = if !has_holes || old_len != 0 {
+        let dense = if !has_holes || inplace {
             false
         } else if keeps_holes {
             ensure_copy_length(&d, size)?;
@@ -2395,7 +2397,7 @@ impl FsOps {
             size,
             spans: Default::default(),
             keep: keeps_holes,
-            old_len,
+            in_place: inplace,
             dense,
         });
         while remaining > 0 && !userspace_fallback {
