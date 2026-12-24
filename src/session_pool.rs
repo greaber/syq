@@ -615,7 +615,7 @@ impl Pool {
         }
         if self.drop_ended() {
             // An SSH process can start and then refuse the session.
-            self.last_failure = Some(Instant::now());
+            self.note_failure();
             let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
             if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
                 return Verdict::Exit;
@@ -640,10 +640,16 @@ impl Pool {
         {
             match self.open_spare() {
                 Ok(spare) => self.spares.push(spare),
-                Err(_) => self.last_failure = Some(Instant::now()),
+                Err(_) => self.note_failure(),
             }
         }
         Verdict::Continue
+    }
+
+    fn note_failure(&mut self) {
+        self.last_failure = Some(Instant::now());
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event("SYQ_TEST_KEPT_SESSIONS", format_args!("failed"));
     }
 
     /// The ssh command every spare shares: attach to the live master and

@@ -757,6 +757,13 @@ fn a_command_opens_its_own_session_if_none_waits() {
         let mut command = keeping_sessions(server, name, "60", program);
         command.env("SYQ_TEST_NO_SESSION_RETRY", "1");
         assert_output_ok(&command.capture_output().unwrap());
+        assert_eq!(fs::read(server.t.path(name)).unwrap(), b"payload");
+    };
+    let wait_for_failure = |server: &Server| {
+        wait_for("the end of the session", Duration::from_secs(30), || {
+            let log = fs::read_to_string(server.t.path("sessions")).unwrap_or_default();
+            log.lines().any(|line| line == "failed")
+        });
     };
     // The first one ends at once, and the other one after it has greeted.
     for done in ["run2", "greeted"] {
@@ -772,7 +779,7 @@ fn a_command_opens_its_own_session_if_none_waits() {
             server.t.path(done).exists()
         });
         // Its ssh ends after it.
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for_failure(&server);
         copy(&server, "second", &program);
         assert_eq!(sessions(&server).1, 0, "{done}");
         let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
@@ -786,6 +793,7 @@ fn a_command_opens_its_own_session_if_none_waits() {
     wait_for("the refused session", Duration::from_secs(30), || {
         fs::read_to_string(&log).unwrap().contains("cannot join")
     });
+    wait_for_failure(&server);
     fs::remove_file(server.t.path("answers")).unwrap();
     copy(&server, "second", &[]);
     assert_eq!(sessions(&server).1, 0);
