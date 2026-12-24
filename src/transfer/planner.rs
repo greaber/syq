@@ -39,6 +39,8 @@ pub(super) struct Planner<'a> {
     pub(super) track_claims: bool,
     /// Destination paths claimed by source entries (see `Claim`).
     pub(super) dst_seen: DestinationClaims,
+    /// What a move puts into each directory, to notice names that can be one.
+    pub(super) lookalikes: Option<super::lookalikes::Lookalikes>,
     /// Directories this run will not create — --existing: they don't exist
     /// (or aren't directories); --ignore-existing: an existing non-directory
     /// sits at their path. Nothing under them is touched.
@@ -2611,6 +2613,9 @@ impl Planner<'_> {
             if claim != Claim::Weak && self.under_blocked_directory(&dst) {
                 continue;
             }
+            if let Some(lookalikes) = &mut self.lookalikes {
+                lookalikes.note(&dst, &e);
+            }
             self.record_fresh_entry(&dst, &dst_rel, src_root, &e, new_capacity_object)?;
             let src = match self.src_overrides.get(&e.path) {
                 Some(actual) => join(src_root, actual),
@@ -2676,6 +2681,9 @@ impl Planner<'_> {
                     contested,
                 }),
             }
+        }
+        if let Some(lookalikes) = &mut self.lookalikes {
+            lookalikes.compare();
         }
         Ok(Mapped {
             name: sub.to_vec(),

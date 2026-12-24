@@ -43,6 +43,18 @@ pub(super) fn spelling(name: &[u8]) -> Option<PathBytes> {
     if !decomposed.chars().all(clear) || ends(decomposed.as_bytes()) {
         return None;
     }
+    let classes = CanonicalCombiningClassMapBorrowed::new();
+    let moves = |letter: char| classes.get_u8(letter) != 0;
+    // These two are letters, but left out by those that ignore characters.
+    let filler = |letter: char| matches!(letter, '\u{115f}' | '\u{1160}');
+    let kept = in_one_case(&decomposed).filter(|&letter| {
+        letter.is_ascii() || letter.is_alphanumeric() && !moves(letter) && !filler(letter)
+    });
+    Some(kept.collect::<String>().into_bytes())
+}
+
+/// `decomposed` with all letters that are one but for their case the same.
+fn in_one_case(decomposed: &str) -> impl Iterator<Item = char> + '_ {
     // For HFS+ the old Georgian capitals are those of the letters in use
     // today. Unicode has other small letters for them, and other capitals.
     let georgian = |letter: char| match letter {
@@ -51,25 +63,313 @@ pub(super) fn spelling(name: &[u8]) -> Option<PathBytes> {
         }
         _ => Some(letter),
     };
-    let folded = decomposed
+    decomposed
         .chars()
         .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
-        .filter_map(georgian);
-    let classes = CanonicalCombiningClassMapBorrowed::new();
-    let moves = |letter: char| classes.get_u8(letter) != 0;
-    // These two are letters, but left out by those that ignore characters.
-    let filler = |letter: char| matches!(letter, '\u{115f}' | '\u{1160}');
-    let kept = folded.filter(|&letter| {
-        letter.is_ascii() || letter.is_alphanumeric() && !moves(letter) && !filler(letter)
-    });
-    Some(kept.collect::<String>().into_bytes())
+        .filter_map(georgian)
+}
+
+/// Gives names a number that is the same for those that differ only in case or
+/// in how their letters are composed. Unlike `spelling`, it tells names apart
+/// that differ in an accent or a sign, as file systems do.
+pub(super) struct Alike {
+    seed: u64,
+    /// What letters beyond ASCII come to, which takes long to find out.
+    known: Box<[Known]>,
+    text: Vec<u8>,
+}
+
+/// What `letter` comes to: `text`, and the sum of its marks. File systems put
+/// marks in one order, so theirs does not count here.
+#[derive(Clone, Copy)]
+struct Known {
+    letter: char,
+    text: [u8; Self::MOST],
+    len: u8,
+    marks: u64,
+}
+
+impl Known {
+    const MOST: usize = 12;
+
+    /// NUL is in no name.
+    const NONE: Self = Self {
+        letter: '\0',
+        text: [0; Self::MOST],
+        len: 0,
+        marks: 0,
+    };
+
+    fn new(letter: char) -> Self {
+        let classes = CanonicalCombiningClassMapBorrowed::new();
+        let mut known = Self {
+            letter,
+            ..Self::NONE
+        };
+        let mut buffer = [0; 4];
+        let decomposed =
+            DecomposingNormalizerBorrowed::new_nfkd().normalize(letter.encode_utf8(&mut buffer));
+        for part in in_one_case(&decomposed) {
+            if is_ignorable(part) {
+                continue;
+            }
+            if classes.get_u8(part) != 0 {
+                known.marks = known.marks.wrapping_add(mixed(u64::from(part)));
+                continue;
+            }
+            // Only signs that stand for whole words come to more.
+            let at = usize::from(known.len);
+            if let Some(room) = known.text.get_mut(at..at + part.len_utf8()) {
+                part.encode_utf8(room);
+                known.len += room.len() as u8;
+            }
+        }
+        known
+    }
+}
+
+/// Whether `letter` shows nothing by itself, so that some file systems leave it
+/// out of names (`Default_Ignorable_Code_Point`).
+fn is_ignorable(letter: char) -> bool {
+    matches!(letter,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff0}'..='\u{fff8}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Mixes all bits of `number` into all others.
+#[inline]
+fn mixed(number: u64) -> u64 {
+    let product = u128::from(number) * 0x9e37_79b9_7f4a_7c15;
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// The eight bytes in `bytes` from `at` on.
+#[inline]
+fn word(bytes: &[u8], at: usize) -> Option<u64> {
+    let bytes = bytes.get(at..at + 8)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The eight bytes of `word` with ASCII letters in lower case.
+#[inline]
+fn lower(word: u64) -> u64 {
+    // The top bit of each byte says whether it is from A on, and after Z.
+    let low = word & (0x7f * ONES);
+    let from_a = low + ((0x80 - u64::from(b'A')) * ONES);
+    let after_z = low + ((0x7f - u64::from(b'Z')) * ONES);
+    let capital = (from_a ^ after_z) & !word & (0x80 * ONES);
+    word | (capital >> 2)
+}
+
+/// The Korean syllable that `text` starts with in two or three letters, and how
+/// many of its bytes they are.
+fn syllable(text: &str) -> Option<(char, usize)> {
+    let mut letters = text.chars().map(u32::from);
+    let mut next = |first, count| {
+        let index = letters.next()?.checked_sub(first)?;
+        (index < count).then_some(index)
+    };
+    let (initial, vowel) = (next(0x1100, 19)?, next(0x1161, 21)?);
+    let last = next(0x11a7, 28).filter(|last| *last != 0);
+    let index = (initial * 21 + vowel) * 28 + last.unwrap_or(0);
+    let count = 2 + usize::from(last.is_some());
+    Some((char::from_u32(0xac00 + index)?, 3 * count))
+}
+
+impl Alike {
+    pub(super) fn new() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        Self {
+            // Nobody can choose names so that many get one number.
+            seed: std::hash::RandomState::new().build_hasher().finish(),
+            known: Box::default(),
+            text: Vec::new(),
+        }
+    }
+
+    /// The number of `name` in a directory with the number `directory`.
+    pub(super) fn number(&mut self, directory: u64, name: &[u8]) -> u64 {
+        let mut number = directory ^ self.seed;
+        let mut bytes = name;
+        if !name.is_ascii() {
+            // What is no text can only be one with another in its ASCII part.
+            if let Ok(text) = std::str::from_utf8(name) {
+                let (len, marks) = self.spell(text);
+                number = number.wrapping_add(marks);
+                bytes = &self.text[..len];
+            }
+        }
+        // The last eight bytes can be among those before.
+        let last = bytes.len().saturating_sub(8);
+        for at in (0..last).step_by(8) {
+            number = mixed(number ^ lower(word(bytes, at).unwrap_or(0)));
+        }
+        let last = word(bytes, last).unwrap_or_else(|| {
+            let bytes = bytes.iter().rev();
+            bytes.fold(0, |word, byte| word << 8 | u64::from(*byte))
+        });
+        number = mixed(number ^ lower(last));
+        mixed(number ^ bytes.len() as u64)
+    }
+
+    /// Put into `text` what `name` comes to, but for capitals in ASCII. Returns how
+    /// long that is, and the sum of the marks.
+    fn spell(&mut self, name: &str) -> (usize, u64) {
+        /// Letters below this have a place of their own among the known ones, and
+        /// share the others.
+        const OWN: usize = 0x3400;
+        const SHARED: usize = 1024;
+        let bytes = name.as_bytes();
+        // No letter has less than two bytes.
+        let room = bytes.len() * Known::MOST / 2 + Known::MOST;
+        if self.text.len() < room {
+            self.text.resize(room, 0);
+        }
+        let (mut from, mut to, mut marks) = (0, 0, 0u64);
+        while from < bytes.len() {
+            // ASCII can stay as it is, eight bytes at a time.
+            if let Some(word) = word(bytes, from) {
+                self.text[to..to + 8].copy_from_slice(&word.to_le_bytes());
+                let ascii = (word & (0x80 * ONES)).trailing_zeros() as usize / 8;
+                from += ascii;
+                to += ascii;
+                if ascii == 8 {
+                    continue;
+                }
+            } else if bytes[from].is_ascii() {
+                self.text[to] = bytes[from];
+                from += 1;
+                to += 1;
+                continue;
+            }
+            let rest = &name[from..];
+            let letter = rest.chars().next().expect("there are more bytes");
+            let (mut same, mut len) = (letter, letter.len_utf8());
+            if let '\u{1100}'..='\u{1112}' = letter {
+                (same, len) = syllable(rest).unwrap_or((letter, len));
+            }
+            from += len;
+            // Chinese characters and Korean syllables have no case or accent.
+            if matches!(same, '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{20000}'..='\u{2f7ff}' | '\u{30000}'..='\u{3ffff}')
+            {
+                same.encode_utf8(&mut self.text[to..to + 4]);
+                to += same.len_utf8();
+                continue;
+            }
+            if self.known.is_empty() {
+                self.known = vec![Known::NONE; OWN + SHARED].into();
+            }
+            let place = letter as usize;
+            let place = if place < OWN {
+                place
+            } else {
+                OWN + place % SHARED
+            };
+            let known = &mut self.known[place];
+            if known.letter != letter {
+                *known = Known::new(letter);
+            }
+            self.text[to..to + Known::MOST].copy_from_slice(&known.text);
+            to += usize::from(known.len);
+            marks = marks.wrapping_add(known.marks);
+        }
+        (to, marks)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::spelling;
+    use super::{spelling, Alike};
+
+    #[test]
+    fn names_that_are_one_somewhere_get_one_number() {
+        let mut alike = Alike::new();
+        let one: &[&[&str]] = &[
+            &["Report.txt", "report.TXT", "REPORT.TXT"],
+            &["", ""],
+            &["A", "a"],
+            &["abcdefgH", "ABCDEFGh"],
+            &["abcdefghI", "ABCDEFGHi"],
+            // One letter and its accent, together and apart, and two in any order.
+            &["caf\u{e9}", "cafe\u{301}", "CAF\u{c9}", "CAFE\u{301}"],
+            &["a\u{323}\u{307}", "a\u{307}\u{323}", "\u{1ea1}\u{307}"],
+            &[
+                "\u{30ac}\u{30fc}\u{30c9}",
+                "\u{30ab}\u{3099}\u{30fc}\u{30c8}\u{3099}",
+            ],
+            &[
+                "\u{ac00}\u{ac01}",
+                "\u{1100}\u{1161}\u{1100}\u{1161}\u{11a8}",
+            ],
+            &["stra\u{df}e", "STRASSE", "Strasse"],
+            &["\u{3c3}", "\u{3c2}", "\u{3a3}"],
+            &["\u{41f}\u{440}\u{438}", "\u{43f}\u{420}\u{418}"],
+            &["\u{212a}elvin", "kelvin"],
+            &["\u{2764}\u{fe0f}.png", "\u{2764}.PNG"],
+            &["a\u{200d}b\u{ad}", "ab", "\u{feff}AB"],
+        ];
+        for names in one {
+            let numbers = names.iter().map(|name| alike.number(7, name.as_bytes()));
+            let numbers: Vec<_> = numbers.collect();
+            assert!(numbers.iter().all(|it| *it == numbers[0]), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn other_names_get_other_numbers() {
+        let mut alike = Alike::new();
+        let mut seen = std::collections::HashMap::new();
+        let mut number = |directory, name: Vec<u8>| {
+            let number = alike.number(directory, &name);
+            let other = seen.insert(number, (directory, name.clone()));
+            assert_eq!(other, None, "{directory} {name:?}");
+        };
+        // An accent, a sign, and what file systems do not ignore.
+        for name in [
+            "resume",
+            "r\u{e9}sume",
+            "r\u{e9}sum\u{e9}",
+            "\u{2764}",
+            "\u{2605}",
+            "\u{1f600}",
+            "\u{1f601}",
+            "\u{5199}",
+            "\u{771f}",
+            "\u{ac00}",
+            "\u{ac01}",
+            "a b",
+            "a_b",
+            "a-b",
+            "[",
+            "{",
+            "@",
+            "`",
+            "^",
+            "~",
+            "\u{1100}",
+            "\u{1100}\u{1161}x",
+        ] {
+            number(1, name.into());
+        }
+        // Not text, and the same name elsewhere.
+        for name in [&b"\xff"[..], b"\xfe", b"\xff\xfe", b"a\xffb"] {
+            number(1, name.to_vec());
+            number(2, name.to_vec());
+        }
+        // Counters at every place, which a weak hash mixes up.
+        for length in 0..24 {
+            for count in 0..3000 {
+                number(1, format!("{:x<length$}{count:04}.jpg", "").into());
+                number(1, format!("\u{e9}{:x<length$}{count:04}", "").into());
+            }
+        }
+    }
 
     fn spelled(names: &[&str]) -> Vec<Option<String>> {
         let text = |name: Vec<u8>| String::from_utf8(name).unwrap();

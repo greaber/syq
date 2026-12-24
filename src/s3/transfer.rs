@@ -1204,6 +1204,11 @@ impl Engine {
                         Ok(())
                     }
                 };
+                // Two objects can go to one entry of the destination
+                // (`transfer::lookalikes`). For a move, all are known by now.
+                let moves = self.args.copy_policy.moving && !self.args.dry_run;
+                let paths = plan.iter().filter(|_| moves).map(|job| job.path.as_bytes());
+                let alike = crate::transfer::lookalikes::among(paths);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
@@ -1235,6 +1240,15 @@ impl Engine {
                 }
                 finishes = true;
                 self.progress.finish_transfer();
+                let find = |path: &[u8]| {
+                    let found = destination.root.metadata(&RelativePath::new(path).ok()?);
+                    found.ok().map(|found| (found.dev, found.ino, found.nlink))
+                };
+                for pair in &alike {
+                    if let (Some(one), Some(other)) = (find(&pair.one), find(&pair.other)) {
+                        pair.report_conflict(one, other, &self.progress);
+                    }
+                }
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
                     "SYQ_TEST_FINALIZATION_READY_FILE",

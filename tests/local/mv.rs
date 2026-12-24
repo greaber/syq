@@ -1645,6 +1645,88 @@ fn mv_keeps_both_sources_that_would_become_one_entry() {
     assert_eq!(stdout, expected, "{output:?}");
 }
 
+/// Where the destination takes two names in the sources for one, only one of the
+/// two is there after a copy. A move notices that, and keeps both.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
+    let t = Tmp::new();
+    let script = r#"
+        mkdir folded other
+        mount -t tmpfs -o casefold tmpfs folded && mkdir folded/d && chattr +F folded/d &&
+            : >folded/d/x && [ -e folded/d/X ] || { echo unsupported; exit 0; }
+        rm folded/d/x; mount -t tmpfs tmpfs other
+        # Move, and say how that ended and what is left of the sources.
+        try() {
+            "$syq" mv -q "$@" 2>errors; echo "exit $?, $(grep -c 'are one entry' errors) told"
+            find a b -type f -o -type l | LC_ALL=C sort | tr '\n' ' '; echo
+        }
+        new() { rm -rf a b folded/d/* other/*; mkdir a b; }
+        syq=$1
+        new; echo one >a/File; echo two >a/file; try a --into folded/d
+        echo again; try a --into folded/d
+        echo named; new; echo one >a/File; echo two >b/file; try a/File b/file --into folded/d
+        echo contents; new; mkdir a/sub b/sub; echo one >a/sub/File; echo two >b/sub/file
+        try --srcs-in a --srcs-in b --into folded/d
+        echo directories; new; mkdir a/Sub a/sub; echo one >a/Sub/1; echo two >a/sub/2
+        try a --into folded/d
+        echo links; new; ln -s one a/Link; ln -s two a/link; try a --into folded/d
+        echo accent; new; echo one >"a/$(printf 'caf\303\251')"; echo two >"a/$(printf 'cafe\314\201')"
+        try a --into folded/d | sed 's/caf[^ ]*/cafe/g'
+        echo many; new; : >a/Name; i=0; while [ $i -lt 1500 ]; do : >a/n$i; i=$((i + 1)); done
+        : >a/name; try a --into folded/d | wc -w
+        echo case counts; new; echo one >a/File; echo two >a/file; ln a/File a/FILE; mkdir a/Sub a/sub
+        try a --into other; cat other/a/File other/a/file other/a/FILE
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c", script])
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if stdout.is_empty() || stdout == "unsupported\n" {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let expected = "\
+exit 23, 1 told
+a/File a/file\u{20}
+again
+exit 23, 1 told
+a/File a/file\u{20}
+named
+exit 23, 1 told
+a/File b/file\u{20}
+contents
+exit 23, 1 told
+a/sub/File b/sub/file\u{20}
+directories
+exit 23, 1 told
+a/Sub/1 a/sub/2\u{20}
+links
+exit 23, 1 told
+a/Link a/link\u{20}
+accent
+exit 23, 1 told
+a/cafe a/cafe\u{20}
+many
+1506
+case counts
+exit 0, 0 told
+
+one
+two
+one
+";
+    assert_eq!(stdout, expected, "{output:?}");
+}
+
 /// A failure after some sources moved names those and the ones that did
 /// not, and moving the latter again works.
 #[test]

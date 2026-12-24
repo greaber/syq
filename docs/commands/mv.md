@@ -65,6 +65,15 @@ It can still [install syq on a server](../install.md#automatic-installation-on-s
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
+Many filesystems, such as those of most Macs and Windows shares, take names for
+the same if they differ only in case, like `Report.txt` and `report.txt`, or in
+how an accented letter is stored. If the destination does that with two names in
+the sources, only one of the two is there after the copy. Then syq names them,
+leaves every source where it was, and the command fails. Rename one and run the
+same command again. To notice this, syq goes by the inode numbers that the
+destination shows, so it can miss it where each name has its own, as on SSHFS and
+other FUSE mounts.
+
 A source can't be its own destination: then syq leaves every source where it
 was, and the command fails. It notices that behind a server too, if that is this
 machine or shares its storage, such as home directories on NFS. There, it goes by
