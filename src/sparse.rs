@@ -700,12 +700,8 @@ fn punch_limit(_: &File) -> io::Result<u64> {
 }
 
 /// Make a hole of what the file has in `offset..end`, which then reads as zeros. Returns
-/// whether the filesystem could.
+/// whether the filesystem could and had the room that even this can take.
 pub(crate) fn make_hole(file: &File, offset: u64, end: u64) -> io::Result<bool> {
-    #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
-    if crate::fsops::test_fallocate_errno() == Some(libc::EOPNOTSUPP) {
-        return Ok(false);
-    }
     let limit = punch_limit(file)?;
     if offset >= limit {
         return Ok(true);
@@ -721,8 +717,20 @@ pub(crate) fn make_hole(file: &File, offset: u64, end: u64) -> io::Result<bool> 
     let start = offset.next_multiple_of(block).min(end);
     let stop = (end - end % block).max(start);
     if start < stop {
-        match try_punch(file, start, stop - start) {
+        let punched = try_punch(file, start, stop - start);
+        #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
+        let punched = match crate::fsops::test_fallocate_errno() {
+            // Tests with no room to reserve still make holes.
+            None | Some(libc::ENOSPC) => punched,
+            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+        };
+        match punched {
             Err(error) if extent_unsupported(&error) => return Ok(false),
+            #[cfg(target_os = "linux")]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+                // As in a local copy that fills holes (`SourceHoles`).
+                return crate::fsops::check_written(file).map(|()| false);
+            }
             punched => punched?,
         }
     }
