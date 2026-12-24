@@ -75,6 +75,20 @@ impl FileSystem {
         type_facts(self.magic())
     }
 
+    /// Whether a file there can hold something although its size is 0. FUSE
+    /// filesystems show that where they do not know a size, as rclone does for
+    /// documents that are converted when they are read, and so do `/proc` and
+    /// other types that syq does not know.
+    pub fn may_understate_sizes(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.facts().may_understate_sizes();
+        #[cfg(target_os = "macos")]
+        return !matches!(
+            self.kind(),
+            b"apfs" | b"hfs" | b"nfs" | b"smbfs" | b"exfat" | b"msdos"
+        );
+    }
+
     /// The filesystem's type name.
     #[cfg(target_os = "macos")]
     pub fn kind(&self) -> &[u8] {
@@ -278,6 +292,14 @@ pub struct TypeFacts {
     /// process's atomic write and returns 0. Set it for each type by name,
     /// never through a shared base: overlayfs shares one with them.
     pub quiet_close: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl TypeFacts {
+    /// `FileSystem::may_understate_sizes`.
+    pub fn may_understate_sizes(&self) -> bool {
+        self.magic == UNKNOWN_TYPE.magic || self.magic == FUSE_SUPER_MAGIC
+    }
 }
 
 /// A filesystem type syq knows nothing about.

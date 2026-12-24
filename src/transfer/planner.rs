@@ -590,6 +590,7 @@ pub(super) fn lookup_prune_aliases(
         1
     };
     let mut pending = std::collections::VecDeque::new();
+    let mut unexplained = Vec::new();
     let mut exhausted = false;
     loop {
         while !exhausted && pending.len() < depth {
@@ -640,7 +641,24 @@ pub(super) fn lookup_prune_aliases(
                 let identity = (entry.dev, entry.ino);
                 if candidates.contains(&identity) {
                     aliases.insert(identity, walk.seen[path]);
+                } else {
+                    unexplained.push(path.clone());
                 }
+            }
+        }
+    }
+    // The walk did not come across these, so they are there in another spelling.
+    // Many FUSE filesystems, such as SSHFS and rclone, give each spelling of a name
+    // an inode number of its own. Then the names have to tell.
+    if !unexplained.is_empty() {
+        let mut alike = super::spelling::Alike::new();
+        let claims: std::collections::HashMap<_, _> = unexplained
+            .iter()
+            .map(|path| (alike.path(path), walk.seen[path]))
+            .collect();
+        for extra in &walk.entries {
+            if let Some(claim) = claims.get(&alike.path(&extra.path)) {
+                aliases.insert((extra.dev, extra.ino), *claim);
             }
         }
     }
