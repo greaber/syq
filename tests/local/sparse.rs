@@ -891,10 +891,10 @@ fn local_copies_skip_the_holes_of_their_source() {
     }
 }
 
-/// Whether a copy without `--sparse` took over holes and took up space for the 2 MiB of
-/// zeros that are data, if the filesystem lets one see that.
+/// Check that a copy is right and has the holes of its source. Returns whether the `zeros`
+/// that are data take up space, or `None` if the filesystem does not let one see that.
 #[cfg(debug_assertions)]
-fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) {
+fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) -> Option<bool> {
     let file = fs::File::open(t.path(path)).unwrap();
     file.sync_all().unwrap();
     assert!(read(&t.path(path)) == expected, "{path}");
@@ -903,10 +903,9 @@ fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) {
     let (told, compressed) = (tells_holes(&t.0), !reserves_room(&t.0));
     #[cfg(target_os = "macos")]
     let (told, compressed) = (true, false);
-    if told {
-        assert!(taken < zeros + (1 << 20), "{path} takes up {taken} bytes");
-        assert!(taken >= zeros || compressed, "{path} takes up {taken}");
-    }
+    let few = taken < zeros + (1 << 20);
+    assert!(few || !told, "{path} takes up {taken} bytes");
+    (told && !compressed).then_some(taken >= zeros)
 }
 
 /// The holes of a file that is too large for a patch (64 MiB) also stay holes on the way
@@ -969,9 +968,11 @@ fn holes_stay_holes_between_machines() {
             assert!(read(&t.path("dst/image")) == expected);
             continue;
         }
-        assert_holes_kept(&t, "dst/image", &expected, zeros);
+        let kept = assert_holes_kept(&t, "dst/image", &expected, zeros);
+        assert_ne!(kept, Some(false), "only `--sparse` makes holes of zeros");
     }
-    // A newer version of the source, of which most is at the destination already.
+    // A newer version of the source, of which most is at the destination already. There,
+    // zeros in the blocks that are reused can become holes.
     let expected = image("src/image", 37);
     run("cp", &up);
     assert_holes_kept(&t, "dst/image", &expected, zeros);
