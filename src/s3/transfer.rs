@@ -668,7 +668,7 @@ impl Engine {
         let control = Arc::<super::tuning::ControlSamples>::default();
         let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(&args, &options).await?;
-        let outage = Arc::new(super::outage::Outage::default());
+        let outage = Arc::new(super::outage::Outage::new(options.retries));
         let (client, note, discovered_region) = client::connect_authorized(
             &mut options,
             control.clone(),
@@ -4592,7 +4592,9 @@ impl Engine {
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
+                    Ok(())
+                })
             })
             .await
             .map_err(anyhow::Error::from)
@@ -5961,20 +5963,22 @@ async fn content_md5(
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
-/// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return the sum of each kept part
-/// for the new record. The donor is only a hint: each part is hashed as the new
-/// partial now holds it, in bounded pieces, and one that does not match its
-/// record is not kept, so that a download overwrites it. The donor is cloned
-/// where the filesystem can, and its parts are otherwise copied in the
-/// kernel or through a bounded buffer. A few threads share the parts, as
-/// the parallel downloads that checked them in place used to.
-fn seed_download_parts(
+/// Copy into the new partial `output`, which has its length already, the parts
+/// of an earlier run's partial `donor` that its record vouches for, and return
+/// the sum of each kept part for the new record. The donor is only a hint: each
+/// part is hashed as the new partial now holds it, in bounded pieces, and one
+/// that does not match its record is not kept, so that a download overwrites
+/// it. The donor is cloned where the filesystem can, and its parts are
+/// otherwise copied in the kernel or through a bounded buffer. A few threads
+/// share the parts, as the parallel downloads that checked them in place used
+/// to. It ends early when `check` fails.
+pub(crate) fn seed_download_parts(
     donor: &File,
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
     (recorded, new): (PartCheck, PartCheck),
+    check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5983,6 +5987,12 @@ fn seed_download_parts(
         }
         bail!("injected download seeding failure");
     }
+    #[cfg(debug_assertions)]
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_DOWNLOAD_SEED_READY_FILE",
+        "SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE",
+        "download seeding",
+    )?;
     let cloned = crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
         .iter()
@@ -6028,6 +6038,7 @@ fn seed_download_parts(
                     let buffer = &mut scratch[..length];
                     let mut kept = Vec::new();
                     while let Some(&(index, hash)) = parts.get(next.fetch_add(1, Relaxed)) {
+                        check()?;
                         if let Some(hash) = seed_part(buffer, index, hash)? {
                             kept.push((index, hash));
                         }
@@ -6061,7 +6072,7 @@ fn recorded_bytes(parts: &BTreeMap<u64, String>, size: u64, part_size: u64) -> u
 }
 
 /// Whether `error` says a filesystem, or the account's quota on it, is full.
-fn out_of_space(error: &anyhow::Error) -> bool {
+pub(crate) fn out_of_space(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -6616,7 +6627,7 @@ mod tests {
             let output = tempfile::tempfile().unwrap();
             output.set_len(data.len() as u64).unwrap();
             let sizes = (data.len() as u64, PART as u64);
-            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new), &|| Ok(())).unwrap()
         };
         assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
         for key in [key, None] {

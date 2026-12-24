@@ -539,7 +539,9 @@ fn open_session(
     let connections = crate::ssh_connect::Connections::default();
     let directory = Some(temporary.path());
     let ending = crate::process::termination::is_terminating;
-    let offered = connections.offer(&command, &[], directory, &ending);
+    let offered = connections
+        .offer(&command, &[], directory, &ending)
+        .or_else(|| connections.by_itself(&command, &ending));
     // In this process's group, the login gets this process's signals and
     // terminal and never needs the terminal handed over. A batch login
     // stays here so that the receiving service ends it with its setup

@@ -250,11 +250,13 @@ def check(binary, directory, server):
     for name in ('weak', 'unversioned', 'fresh', 'unannounced'):
         assert not results[name][1], (name, results[name][1])
     interrupt(binary, directory, server)
-    assert not list(directory.glob('.*syq-tmp*'))
+    # What a rerun can complete stays. The replaced file is gone from the server.
+    left = {path.name.removeprefix('.').partition('.')[0] for path in directory.glob('.*syq-tmp*')}
+    assert left == {'interrupted', 'regrown'}, left
 
 
 def interrupt(binary, directory, server):
-    """A signal while several connections read removes the private stage."""
+    """A signal while several connections read ends the download soon."""
     target = directory / 'interrupted'
     process = command(binary, directory, server, 'interrupted', target)
     try:
