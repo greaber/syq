@@ -68,12 +68,14 @@ fn usual() -> Reply {
     }
 }
 
+type Replies = dyn Fn(usize, &Range<u64>, &Random) -> Reply + Send + Sync;
+
 /// A service that is 20 ms away, and does what `replies` says for the nth request.
 #[derive(Clone)]
 struct Store {
     data: Bytes,
     random: Random,
-    replies: Arc<dyn Fn(usize, &Range<u64>, &Random) -> Reply + Send + Sync>,
+    replies: Arc<Replies>,
     asked: Asked,
 }
 impl std::fmt::Debug for Store {
@@ -253,35 +255,39 @@ fn copy(
 
 /// Download the object in parts, all at once. Returns what was asked for, and the seconds that
 /// took.
-async fn download(
+async fn download(copy: (Engine, Object, Bytes, Asked)) -> Result<(Vec<Range<u64>>, f64)> {
+    download_by(PART, copy).await
+}
+async fn download_by(
+    part: u64,
     (engine, object, data, asked): (Engine, Object, Bytes, Asked),
 ) -> Result<(Vec<Range<u64>>, f64)> {
     let started = tokio::time::Instant::now();
     let siblings = fast::Siblings::default();
     let check = PartCheck::from(crate::hashing::HashAlgorithm::Blake3);
-    let parts = (0..PARTS).map(|index| {
+    let parts = (0..object.size / part).map(|index| {
         let (engine, object, siblings, data) = (&engine, &object, &siblings, &data);
         async move {
-            let (offset, mut chunks) = (index * PART, Vec::new());
-            let mut tree = subtrees::Part::new(offset, PART);
+            let (offset, mut chunks) = (index * part, Vec::new());
+            let mut tree = subtrees::Part::new(offset, part);
             let (hash, _) = engine
                 .download_fast_range_into(
                     object,
                     fast::DownloadSink::Memory(&mut chunks),
                     offset,
-                    PART,
+                    part,
                     None,
                     None,
-                    Some((check, PART)),
+                    Some((check, part)),
                     Some(&mut tree),
                     None,
                     Some(siblings),
                 )
                 .await?;
-            let part = data.slice(offset as usize..(offset + PART) as usize);
-            assert!(chunks.concat() == part, "{index}");
+            let data = data.slice(offset as usize..(offset + part) as usize);
+            assert!(chunks.concat() == data, "{index}");
             let mut sum = check.sum();
-            sum.update(&part);
+            sum.update(&data);
             assert_eq!(hash, sum.finish());
             Ok::<_, anyhow::Error>(tree.finish())
         }
@@ -314,7 +320,7 @@ async fn whatever_connections_do_all_bytes_arrive_in_order() {
                 "silent" => 70.0,
                 // The next try may have to wait long.
                 "refuses" => f64::INFINITY,
-                _ => 6.0,
+                _ => 8.0,
             };
             assert!(took < most, "{fault} {seed}: {took} {asked:?}");
         }
@@ -417,6 +423,28 @@ async fn a_request_that_cannot_help_is_no_retry() {
         ..usual()
     };
     assert!(crawls("1", usual, refuses).await.is_err());
+}
+
+/// Others cannot help with so little. It goes again once it takes much longer than all of them.
+#[tokio::test(start_paused = true)]
+async fn a_small_request_that_stalls_goes_again() {
+    const SMALL: u64 = 8 << 10;
+    let (_, usually) = download_by(SMALL, copy(1, "1", |_, _, _| usual()))
+        .await
+        .unwrap();
+    for (after, speed) in [(None, FAST), (Some(30), 1)] {
+        let stalls = move |nth, _: &Range<u64>, _: &Random| match nth {
+            700 => Reply {
+                after,
+                speed,
+                ..usual()
+            },
+            _ => usual(),
+        };
+        let (asked, took) = download_by(SMALL, copy(1, "1", stalls)).await.unwrap();
+        let again = asked.len() as u64 - PART * PARTS / SMALL;
+        assert!(again == 1 && took < usually + 2.0, "{usually} {took}");
+    }
 }
 
 /// Nobody can hide that by passing on only what was asked for.

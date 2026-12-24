@@ -176,24 +176,64 @@ async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
     }
 }
 
-/// Long before the end, all slots are in use. A request that would last longer than the copy
-/// has to do with its own. Otherwise there could be ever more of them.
+/// Long before the end, a slot that is free will soon be needed, and usually none is. Otherwise,
+/// there could be ever more requests that would last longer than the copy. So such a request
+/// has to do with its own slot. But a new connection would often not get more, so it has some
+/// time to come back.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_crawls_is_replaced_long_before_the_end() {
-    for (speed, replaced) in [(MIB / 10, true), (MIB, false)] {
-        let mut copy = Copy::new(4, 4000 * MIB);
-        copy.with_idle(4).await;
-        copy.ask(8 * MIB, speed).await;
-        for _ in 0..3 {
-            copy.ask(800 * MIB, 40 * MIB).await;
-        }
-        copy.run(0.2).await;
-        let given: Vec<_> = copy.requests.iter().map(|r| r.given.len()).collect();
-        assert_eq!(given, [usize::from(replaced), 0, 0, 0], "{speed}");
-        for piece in &copy.requests[0].given {
-            assert!(piece.slot.is_none() && piece.range.end == 8 * MIB);
+    for (speed, seconds, replaced) in [
+        (MIB / 10, 0.4, false),
+        (MIB / 10, 0.9, true),
+        (MIB, 0.9, false),
+    ] {
+        for free in [0, 1] {
+            let mut copy = Copy::new(4 + free, 4000 * MIB);
+            copy.with_idle(4).await;
+            copy.ask(8 * MIB, speed).await;
+            for _ in 0..3 {
+                copy.ask(800 * MIB, 40 * MIB).await;
+            }
+            copy.run(seconds).await;
+            let given: Vec<_> = copy.requests.iter().map(|r| r.given.len()).collect();
+            assert_eq!(
+                given,
+                [usize::from(replaced), 0, 0, 0],
+                "{speed} {seconds} {free}"
+            );
+            for piece in &copy.requests[0].given {
+                assert_eq!(piece.slot.is_some(), free > 0);
+                assert_eq!(piece.range.end, 8 * MIB);
+            }
         }
     }
+}
+
+/// A path or a service may be so uneven that some request is always slow. One for each range
+/// helps at most, and a few more.
+#[tokio::test(start_paused = true)]
+async fn only_so_many_requests_help() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.ask(8 * MIB, MIB / 10).await;
+    copy.with_idle(15).await;
+    let helps = |copy: &Copy| copy.budget.state.lock().unwrap().relief.helps;
+    assert_eq!(helps(&copy), HELPS + 16);
+    for left in [1, 0, 1] {
+        copy.budget.state.lock().unwrap().relief.helps = left;
+        copy.run(0.3).await;
+        let slow = copy.requests.last_mut().unwrap();
+        assert_eq!(slow.given.len(), left);
+        let given = std::mem::take(&mut slow.given);
+        let slow = given
+            .into_iter()
+            .map(|piece| Request::takes(piece, MIB / 10));
+        copy.requests.extend(slow);
+        assert_eq!(helps(&copy), 0);
+    }
+    // One that is not answered is no loss, and need not wait for good.
+    copy.ask(8 * MIB, 0).await;
+    copy.run(0.5).await;
+    assert_eq!(copy.requests.last().unwrap().given.len(), 1);
 }
 
 /// An object may have fewer requests in flight than the copy, so that slots are free all the
@@ -471,6 +511,51 @@ async fn nobody_helps_on_a_full_path_until_others_are_done() {
     copy.requests.push(slow);
     copy.run(0.5).await;
     assert!(!copy.requests[0].given.is_empty());
+}
+
+/// A new connection would not get more of a full path than a slow one does, so slots stay free.
+/// One that has nothing more to do is up to speed, but helps only once.
+#[tokio::test(start_paused = true)]
+async fn only_an_idle_connection_helps_at_the_end() {
+    for ends in [true, false] {
+        let mut copy = Copy::new(16, (14 * 8 + 2 * 8 + 12 + 12 * 40) * MIB);
+        copy.with_idle(14).await;
+        for _ in 0..2 {
+            copy.ask(8 * MIB, MIB).await;
+        }
+        for size in [12].into_iter().chain([40; 12]) {
+            copy.ask(size * MIB, 40 * MIB).await;
+        }
+        copy.budget.state.lock().unwrap().limit = 15;
+        copy.run(0.4).await;
+        assert_eq!(copy.requests[2].bytes, 12 * MIB);
+        copy.budget.state.lock().unwrap().limit = 18;
+        if ends {
+            copy.left.fetch_sub(12 * MIB, Relaxed);
+            drop(copy.requests.remove(2));
+        }
+        copy.run(0.4).await;
+        let given = |copy: &Copy| [0, 1].map(|i| copy.requests[i].given.len());
+        assert_eq!(given(&copy).iter().sum::<usize>(), usize::from(ends));
+        copy.requests.truncate(2);
+        copy.left.store(2 * 8 * MIB, Relaxed);
+        copy.run(0.05).await;
+        assert_eq!(given(&copy), [1, 1]);
+    }
+}
+
+/// Nobody is about to leave a connection that is up to speed then.
+#[tokio::test(start_paused = true)]
+async fn new_connections_help_if_all_are_slow() {
+    let mut copy = Copy::new(8, 9 * 8 * MIB);
+    copy.with_idle(4).await;
+    for _ in 0..5 {
+        copy.ask(8 * MIB, MIB).await;
+    }
+    assert_eq!(copy.budget.state.lock().unwrap().relief.idle, 0);
+    copy.run(0.3).await;
+    let given = copy.requests.iter().filter(|r| !r.given.is_empty()).count();
+    assert_eq!(given, 3);
 }
 
 /// The user may limit the requests for one object. Then another one replaces a request that
