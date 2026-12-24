@@ -3834,7 +3834,9 @@ impl RemoteSpec {
                     }
                     delay *= 2;
                     if approved.is_some() && compress && matches!(role, ConnectionRole::Control) {
-                        // The pool may have got that session meanwhile.
+                        // The pool may have got that session since it was asked
+                        // before.
+                        *self.primed_control.lock().unwrap() = PrimedControl::Unchecked;
                         if let Some(conn) = self.take_pooled_control(compress) {
                             return Ok(conn);
                         }

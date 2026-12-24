@@ -3184,20 +3184,32 @@ fn a_session_refused_on_an_approved_login_is_retried_while_that_is_there() {
     let mut spec = RemoteSpec::local_receiver(true);
     spec.local_process = false;
     spec.rsh = vec![script.to_string_lossy().into_owned()];
-    let attempts = |spec: &RemoteSpec| {
+    let attempts = |spec: &RemoteSpec, compress| {
         let _ = std::fs::remove_file(&log);
         let role = ConnectionRole::Control;
-        let result = spec.connect_retried(false, false, role, false, false, None);
+        let result = spec.connect_retried(compress, false, role, false, false, None);
         assert!(result.is_err());
         std::fs::read_to_string(&log).unwrap().lines().count()
     };
     // A login of the command's own is not tried again.
-    assert_eq!(attempts(&spec), 1);
+    assert_eq!(attempts(&spec, false), 1);
     spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::approved(&socket, None)));
-    assert_eq!(attempts(&spec), 1);
+    assert_eq!(attempts(&spec, false), 1);
     let _login = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     // The third reaches a host without syq.
-    assert_eq!(attempts(&spec), 3);
+    assert_eq!(attempts(&spec, false), 3);
+    // The session pool can have got the only session after it had none, so it is
+    // asked before each further attempt.
+    let pool = crate::session_pool::socket_path(&socket);
+    let pool = std::os::unix::net::UnixListener::bind(pool).unwrap();
+    let asked = std::thread::spawn(move || {
+        for _ in 0..3 {
+            drop(pool.accept().unwrap());
+        }
+    });
+    spec.prime_pooled_control(true);
+    assert_eq!(attempts(&spec, true), 3);
+    asked.join().unwrap();
 }
 
 #[test]
