@@ -107,12 +107,13 @@ struct SourceHoles<'a> {
     target_label: &'a Path,
     size: u64,
     spans: crate::sparse::Spans,
-    output: crate::sparse::RangeWriter<'a>,
-    /// Old bytes, up to here, have to be cleared.
+    /// Holes stay holes. Otherwise the copy gets room for them.
+    keep: bool,
+    /// Up to here the copy has old bytes, which a hole has to replace.
     old_len: u64,
-    /// Whether nothing else has to be done about a hole, as it stays one or has
-    /// room already. Not known before the first one.
-    ready: Option<bool>,
+    reserved: bool,
+    /// There is no room to be had without writing: all is read and written.
+    dense: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -124,6 +125,9 @@ impl SourceHoles<'_> {
         output: &File,
         pace: Option<&mut writeback::Local>,
     ) -> Result<crate::sparse::Span> {
+        if self.dense {
+            return Ok(crate::sparse::Span::Data(self.size));
+        }
         let source = self.source_label.display();
         let span = match self.spans.at(self.source, at, self.size) {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -133,21 +137,36 @@ impl SourceHoles<'_> {
         };
         if let crate::sparse::Span::Hole(end) = span {
             #[cfg(debug_assertions)]
-            record_test_event("SYQ_TEST_COPY_LOCAL_HOLES", format_args!("{at} {end}"))?;
-            let write = || format!("write {}", self.target_label.display());
-            let ready = match self.ready {
-                Some(ready) => ready,
+            test_race_barrier(
+                "SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE",
+                "SYQ_TEST_COPY_LOCAL_HOLE_CONTINUE_FILE",
+                "local copy at a hole",
+            )?;
+            let has_room = if self.keep {
+                // Old bytes that end inside a block are cleared with all of it.
+                let old = end.min(self.old_len.next_multiple_of(4096));
+                let mut output = crate::sparse::HoleWrite::Punch.writer(output);
+                output.gap(at, old.saturating_sub(at)).map(|_| true)
+            } else if self.old_len != 0 {
+                // What this cannot do for old bytes, writing zeros may still.
+                Ok(allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at).unwrap_or(false))
+            } else if self.reserved {
+                Ok(true)
+            } else {
                 // Room for the whole file takes no longer than that for one hole, and
                 // shows at once if there is too little.
-                None => reserve_whole(output, self.size).with_context(write)?,
+                allocate(output, libc::FALLOC_FL_KEEP_SIZE, 0, self.size)
             };
-            self.ready = Some(ready);
-            let cleared = if ready { end.min(self.old_len) } else { end };
-            let gap = self.output.gap(at, cleared.saturating_sub(at));
-            let written = gap.with_context(write)?;
+            self.reserved =
+                has_room.with_context(|| format!("write {}", self.target_label.display()))?;
+            if !self.reserved {
+                self.dense = true;
+                return Ok(crate::sparse::Span::Data(self.size));
+            }
+            #[cfg(debug_assertions)]
+            record_test_event("SYQ_TEST_COPY_LOCAL_HOLES", format_args!("{at} {end}"))?;
             if let Some(pace) = pace {
-                pace.skip(end - at - written);
-                pace.advance(output, written, end == self.size)?;
+                pace.skip(end - at);
             }
         }
         Ok(span)
@@ -2304,8 +2323,11 @@ impl FsOps {
         let clone_records = clone_len < size
             && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC
             && destination_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let has_holes =
+            crate::sparse::Spans::worthwhile(&s, source_fs.file_system_type, &source_metadata);
         let cloned = (local_read_ahead
             || self.sparse
+            || has_holes
             || clone_before_pacing
             || (clone_records && source_key == destination_key))
             && !userspace_fallback
@@ -2345,8 +2367,7 @@ impl FsOps {
         let mut previous_input = crate::read_ahead::Activity::sample();
         let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         // A clone has the holes already.
-        let has_holes = !cloned
-            && crate::sparse::Spans::worthwhile(source_fs.file_system_type, &source_metadata);
+        let has_holes = has_holes && !cloned;
         // Otherwise the copy gets room for the whole file.
         let keeps_holes = self.sparse;
         let mut holes = has_holes.then(|| SourceHoles {
@@ -2355,14 +2376,10 @@ impl FsOps {
             target_label: &target_label,
             size,
             spans: Default::default(),
-            output: if keeps_holes {
-                crate::sparse::HoleWrite::Punch
-            } else {
-                crate::sparse::HoleWrite::dense(&d)
-            }
-            .writer(&d),
+            keep: keeps_holes,
             old_len,
-            ready: keeps_holes.then_some(true),
+            reserved: false,
+            dense: false,
         });
         while remaining > 0 && !userspace_fallback {
             let at = size - remaining;
@@ -5887,14 +5904,14 @@ pub(super) fn reserve_stream_space(file: &File, traits: FileSystemTraits, size: 
     preallocate(file, size, traits, true)
 }
 
-/// Reserve space for all of a file without changing its length. Returns whether the
-/// filesystem does that, so that what is not written there reads as zeros.
+/// Have the filesystem allocate this part of a file without writing it. Returns
+/// whether it does that, so that what was not data there reads as zeros.
 #[cfg(target_os = "linux")]
-fn reserve_whole(file: &File, size: u64) -> io::Result<bool> {
+fn allocate(file: &File, mode: i32, offset: u64, len: u64) -> io::Result<bool> {
     if zero_range_file_system(file).is_none() {
         return Ok(false);
     }
-    match fallocate_at(file, libc::FALLOC_FL_KEEP_SIZE, 0, size as i64) {
+    match fallocate_at(file, mode, offset as i64, len as i64) {
         Err(error) if crate::sparse::extent_unsupported(&error) => Ok(false),
         reserved => reserved.map(|()| true),
     }

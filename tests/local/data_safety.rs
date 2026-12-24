@@ -1839,7 +1839,7 @@ fn inplace_local_copies_end_at_the_new_length() {
 
 /// Probe the same range and destination length that the copy will use.
 #[cfg(all(debug_assertions, target_os = "linux"))]
-fn clones_file_range(directory: &Path, length: u64, old_len: usize) -> bool {
+pub(super) fn clones_file_range(directory: &Path, length: u64, old_len: usize) -> bool {
     use std::os::fd::AsRawFd;
     write(&directory.join("probe-source"), &prng(INPLACE_NEW_LEN, 1));
     write(&directory.join("probe-destination"), &prng(old_len, 2));

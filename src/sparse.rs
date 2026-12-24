@@ -57,6 +57,18 @@ pub(crate) fn seek_extent(file: &File, off: u64, whence: i32) -> io::Result<u64>
     }
 }
 
+/// Whether an ext2, ext3 or ext4 filesystem keeps this file in extents. Without them,
+/// as in a file that is left from ext3, ext4 can take data that is not written out yet
+/// for a hole. (Linux commit aed43f47e1ed corrects that.)
+#[cfg(target_os = "linux")]
+fn has_extents(file: &File) -> bool {
+    const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
+    // GETFLAGS encodes sizeof(long) in its request but returns an int.
+    let mut flags: libc::c_int = 0;
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+    result == 0 && flags & FS_EXTENT_FL != 0
+}
+
 /// Whether the file's logical data is represented by the extents the OS reports.
 pub(crate) fn reliable_extent_map(_file: &File, _metadata: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
@@ -66,8 +78,16 @@ pub(crate) fn reliable_extent_map(_file: &File, _metadata: &std::fs::Metadata) -
     }
     #[cfg(target_os = "linux")]
     {
-        crate::fsops::file_system_of(_file)
-            .is_ok_and(|fs| !crate::fsops::is_ntfs(fs.magic()) && fs.magic() != 0x794c_7630)
+        const EXT4: u32 = libc::EXT4_SUPER_MAGIC as u32;
+        const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
+        const OVERLAY: u32 = libc::OVERLAYFS_SUPER_MAGIC as u32;
+        crate::fsops::file_system_of(_file).is_ok_and(|fs| match fs.magic() {
+            EXT4 => has_extents(_file),
+            // Before Linux 6.4 (commit a2e17cc2efc7) data can seem to be missing while
+            // the kernel puts a huge page together.
+            TMPFS | OVERLAY => false,
+            kind => !crate::fsops::is_ntfs(kind),
+        })
     }
 }
 
@@ -129,12 +149,12 @@ impl Spans {
     /// filesystems, also while data is not written out yet. A network filesystem
     /// or FUSE relies on others for that. OpenZFS before 2.1.14 and 2.2.2 can take
     /// data for a hole that was written just before (openzfs/zfs#15526).
-    pub(crate) fn worthwhile(kind: u32, metadata: &std::fs::Metadata) -> bool {
+    pub(crate) fn worthwhile(file: &File, kind: u32, metadata: &std::fs::Metadata) -> bool {
         use syq_rooted::fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
         const EXT4: u32 = libc::EXT4_SUPER_MAGIC as u32;
-        const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
-        matches!(kind, EXT4 | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS)
+        matches!(kind, EXT4 | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC)
             && metadata.blocks().saturating_mul(512) < metadata.len()
+            && reliable_extent_map(file, metadata)
     }
 
     /// What is at `pos` in a source of `size` bytes. `pos` never goes back.
@@ -723,7 +743,8 @@ mod tests {
         let metadata = file.metadata().unwrap();
         let kind = syq_rooted::fs_caps::file_system_of(&file).unwrap().magic();
         // The filesystem decides whether there are holes at all, and where they end.
-        assert!(!Spans::worthwhile(0, &metadata));
+        assert!(!Spans::worthwhile(&file, 0, &metadata));
+        let sees_holes = metadata.blocks() * 512 < size && reliable_extent_map(&file, &metadata);
         let mut spans = Spans::default();
         let (mut at, mut data) = (0, 0);
         while at < size {
@@ -746,13 +767,12 @@ mod tests {
             at = end;
         }
         assert!(data >= 6 * MIB);
-        if Spans::worthwhile(kind, &metadata) {
+        if Spans::worthwhile(&file, kind, &metadata) {
             assert!(data < 8 * MIB, "{data} bytes on {kind:#x}");
         }
         // A source that ends before it should.
         file.set_len(size - MIB).unwrap();
         let end = Spans::default().at(&file, size - 8192, size);
-        let sees_holes = metadata.blocks() * 512 < size;
         assert_eq!(end.is_err(), sees_holes, "{end:?}");
     }
 
@@ -1204,7 +1224,7 @@ mod tests {
             if fully_allocated {
                 assert_eq!(file.stream_position().unwrap(), 123);
             }
-            if sparse {
+            if sparse && reliable_extent_map(&file, &metadata) {
                 // A short request discovers the whole data extent.
                 assert!(extents.data.end >= 16384);
             }
