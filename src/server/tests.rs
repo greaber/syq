@@ -613,6 +613,19 @@ struct TestWorker {
 impl TestWorker {
     fn new(authority: &Arc<crate::restricted::RestrictedAuthority>, gate: &Arc<Gate>) -> Self {
         static NUMBERS: AtomicU32 = AtomicU32::new(1);
+        let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
+        let mut worker = Self::unanswered(authority, gate, number.into());
+        let answer = worker.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(answer, Response::HelloOk { .. }), "{answer:?}");
+        worker
+    }
+
+    /// One whose client has not seen the answer to its Hello yet.
+    fn unanswered(
+        authority: &Arc<crate::restricted::RestrictedAuthority>,
+        gate: &Arc<Gate>,
+        its_number: u64,
+    ) -> Self {
         let (socket, served) = tcp_test_pair();
         let (authority, gate) = (authority.clone(), gate.clone());
         let server = std::thread::spawn(move || {
@@ -626,16 +639,13 @@ impl TestWorker {
                 },
             )
         });
-        let mut reader = FrameReader::new(socket.try_clone().unwrap());
+        let reader = FrameReader::new(socket.try_clone().unwrap());
         let mut writer = FrameWriter::new(socket, true);
-        let its_number = NUMBERS.fetch_add(1, Ordering::Relaxed).into();
         let mut hello = tcp_test_hello(b"");
         if let Request::Hello { number, .. } = &mut hello {
             *number = Some(its_number);
         }
         writer.write_msg(&hello).unwrap();
-        let answer = reader.read_msg::<Response>().unwrap();
-        assert!(matches!(answer, Response::HelloOk { .. }), "{answer:?}");
         Self {
             reader,
             writer,
@@ -728,6 +738,33 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     }
     slow.server.join().unwrap().unwrap();
     assert!(std::fs::read(&partial).unwrap() == [new, [0; BLOCK]].concat());
+}
+
+/// A client can begin to use a connection before that is answered, and give it up. All
+/// of it can still arrive after others have done its work.
+#[test]
+fn a_connection_that_arrives_after_it_was_given_up_changes_nothing() {
+    let root = crate::test_support::tempdir().unwrap();
+    let authority = crate::restricted::tests::time_preserving_test_authority(root.path());
+    let authority = Arc::new(authority);
+    let target = root.path().join("target");
+    let put = |data: &[u8]| small_put(&target, data);
+    let mut other = TestWorker::new(&authority, &Arc::default());
+    let late = u64::MAX;
+    let gave_up = Request::GaveUp(vec![late]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&put(b"new")).unwrap();
+    let written = other.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(written, Response::Applied(_)), "{written:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+    let mut worker = TestWorker::unanswered(&authority, &Arc::default(), late);
+    // The server may have ended it already.
+    let _ = worker.writer.write_msg(&put(b"old"));
+    assert!(worker.reader.read_msg::<Response>().is_err());
+    let error = worker.server.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("gave this connection up"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
 }
 
 /// A client that still listens would blame the file for it.

@@ -277,6 +277,47 @@ mod tests {
         ));
     }
 
+    /// What it carried may still arrive there.
+    #[test]
+    fn a_receivers_connection_that_does_not_open_is_given_up_by_its_number() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let info = found(listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read_exact(&mut [0; 4]).unwrap();
+            let mut reader = FrameReader::new(RecordReader::new(socket, None));
+            reader.read_msg::<Request>().unwrap()
+        });
+        let spec = RemoteSpec::local_receiver(false);
+        let role = ConnectionRole::DestinationWorker {
+            destination: None,
+            copy_sources: Vec::new(),
+        };
+        let wanted = Wanted {
+            compress: false,
+            role,
+            unanswered: true,
+            turn: None,
+        };
+        let mut conn = spec.connect_data(&info, wanted).unwrap().unwrap();
+        let Request::Hello {
+            number: Some(number),
+            ..
+        } = server.join().unwrap()
+        else {
+            panic!("it has no number");
+        };
+        let mut other = given_up::Membership::new(&spec.given_up);
+        assert!(other.news().is_none());
+        assert!(conn.recv().is_err());
+        assert!(conn.unopened().is_some());
+        let news = other.news();
+        assert!(
+            matches!(&news, Some(Request::GaveUp(numbers)) if *numbers == [number]),
+            "{news:?}"
+        );
+    }
+
     #[test]
     fn nothing_is_asked_for_in_plain_text_before_that() {
         let (port, _, server) = server(vec![Serves::NotAtAll]);
