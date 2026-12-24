@@ -1812,7 +1812,7 @@ impl Engine {
     /// nothing, record that every planned key beneath it is absent, where
     /// the copy may rely on that ([`Self::trusts_empty`]).
     async fn probe_destination(&self, prefix: &str) -> Result<()> {
-        let page = client::list_one(&self.client, &self.options.bucket, prefix).await?;
+        let page = client::list_first(&self.client, &self.options.bucket, prefix).await?;
         if discovery::shows_empty(&page) && self.trusts_empty() {
             let _ = self.empty_destination.set(prefix.to_owned());
         }

@@ -1882,7 +1882,7 @@ mod signed {
             .collect();
         presigned.sort();
         // Only `b` plans enough keys to list for.
-        let expected_pages = [("dst/a/", "1"), ("dst/b/", "1000")];
+        let expected_pages = [("dst/a/", "2"), ("dst/b/", "1000")];
         assert_eq!(
             presigned,
             expected_pages.map(|(prefix, size)| (prefix.to_owned(), size.to_owned()))
@@ -1927,10 +1927,10 @@ mod signed {
 
     #[tokio::test]
     async fn a_short_listing_that_returns_more_than_asked_settles_nothing() {
-        // `Served` ignores `max-keys`: the short request returns both keys.
+        // `Served` ignores `max-keys`: the short request returns all keys.
         let served = Served {
             objects: Arc::new(
-                [("dst/a/1", 1), ("dst/a/2", 2)]
+                [("dst/a/1", 1), ("dst/a/2", 2), ("dst/a/3", 3)]
                     .map(|(key, size)| (key.to_owned(), size))
                     .into(),
             ),
@@ -1957,7 +1957,7 @@ mod signed {
             decisions(&engine, &plan).await,
             [Listed::Unknown, Listed::Unknown]
         );
-        assert_eq!(served.requests.lock().unwrap()[0]["max-keys"], "1");
+        assert_eq!(served.requests.lock().unwrap()[0]["max-keys"], "2");
     }
 
     #[tokio::test]
