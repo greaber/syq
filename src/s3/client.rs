@@ -38,7 +38,7 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
 use transport::http_client_for;
-pub(super) use transport::{object_get, Ahead, Cost};
+pub(super) use transport::{whole_object, Ahead, Cost};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,

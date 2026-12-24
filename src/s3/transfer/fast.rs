@@ -1101,7 +1101,7 @@ impl Engine {
                             .send()
                     });
                     let held = held.as_ref().expect("the request has a slot");
-                    let send = held.run(client::object_get(object.size, send));
+                    let send = held.run(send);
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
                         .map_err(|e| {

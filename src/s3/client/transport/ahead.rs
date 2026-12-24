@@ -60,6 +60,7 @@ impl fmt::Debug for Ahead {
 }
 #[derive(Default)]
 struct State {
+    copying: bool,
     /// How many connections there should be.
     wanted: usize,
     /// Where requests go, whether they went elsewhere before, and how long a round trip
@@ -225,9 +226,14 @@ impl Ahead {
     pub fn round(&self) -> Option<Duration> {
         self.state.lock().unwrap().round
     }
-    /// There may already be a warm connection to this particular service.
-    pub(super) fn connected_before(&self, to: &http::Uri) -> bool {
-        pool_key(to).is_some_and(|key| self.state.lock().unwrap().pools.contains_key(&key))
+    /// A copy may negotiate HTTP/2 on its first listing, before any
+    /// small objects are ready. Standalone listings keep the ordinary pool.
+    pub fn copying(&self) {
+        self.state.lock().unwrap().copying = true;
+    }
+    pub(super) fn first_of_copy(&self, to: &http::Uri) -> bool {
+        let state = self.state.lock().unwrap();
+        state.copying && pool_key(to).is_some_and(|key| !state.pools.contains_key(&key))
     }
     #[cfg(test)]
     pub fn expected(&self) -> usize {
@@ -376,6 +382,7 @@ impl State {
         place.authority = to.authority().cloned();
         place.path_and_query = Some(PathAndQuery::from_static("/"));
         *self = Self {
+            copying: self.copying,
             wanted: self.wanted,
             pools: std::mem::take(&mut self.pools),
             wait_for_pool: self.wait_for_pool,

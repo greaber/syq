@@ -51,7 +51,7 @@ mod multiplex;
 mod pool;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
-pub(in crate::s3) use multiplex::object_get;
+pub(in crate::s3) use multiplex::whole_object;
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {

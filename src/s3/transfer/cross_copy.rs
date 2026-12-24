@@ -551,7 +551,7 @@ impl Engine {
                     .config_override(client::without_sdk_retries())
                     .send()
             });
-            let send = client::object_get(relay.size, send);
+            let send = client::whole_object(relay.size, send);
             let error = match reading.slot.run(send).await {
                 Ok(output) => {
                     let (chosen, received) = (&self.options.source_version, output.version_id());
@@ -738,7 +738,7 @@ impl Engine {
                 async move {
                     self.check_cancelled()?;
                     self.pace(size).await?;
-                    Ok(self
+                    let put = self
                         .client
                         .put_object()
                         .bucket(&self.options.bucket)
@@ -756,8 +756,8 @@ impl Engine {
                             }
                         })
                         .disable_payload_signing()
-                        .send()
-                        .await)
+                        .send();
+                    Ok(client::whole_object(size, put).await)
                 }
             })
             .await?

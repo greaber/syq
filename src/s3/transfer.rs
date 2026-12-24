@@ -2653,7 +2653,7 @@ impl Engine {
                                 let payload = request_payload(payload.as_ref(), source).await?;
                                 let body = report.on(upload_body(&payload, 0, size, None));
                                 self.pace(size).await?;
-                                let result = self
+                                let put = self
                                     .client
                                     .put_object()
                                     .bucket(&self.options.bucket)
@@ -2669,9 +2669,12 @@ impl Engine {
                                     .customize()
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
-                                    .send()
-                                    .await;
-                                Ok(result)
+                                    .send();
+                                // Keep local read failures on the streaming path.
+                                Ok(match payload {
+                                    Payload::Held(_) => client::whole_object(size, put).await,
+                                    Payload::File(_) => put.await,
+                                })
                             }
                         })
                     },
@@ -4147,7 +4150,7 @@ impl Engine {
                     )
                     .send()
             });
-            let get = client::object_get(job.size, get);
+            let get = client::whole_object(job.size, get);
             Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
@@ -5295,7 +5298,7 @@ impl Engine {
                     .config_override(client::without_sdk_retries())
                     .send()
             });
-        let response = client::object_get(object.size, get).await.map_err(|e| {
+        let response = client::whole_object(object.size, get).await.map_err(|e| {
             if retryable(&e) {
                 *retry_delay = Some(super::retry::error_delay(attempt, &e));
                 client::get_error(e)

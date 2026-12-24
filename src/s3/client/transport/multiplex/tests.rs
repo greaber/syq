@@ -1,7 +1,8 @@
 use super::*;
 use crate::s3::client::transport::{
+    http_client_for,
     tests::{certified, get},
-    with_trust,
+    Ahead,
 };
 use aws_smithy_runtime_api::client::{
     http::{
@@ -15,6 +16,12 @@ use bytes::Bytes;
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
+
+fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    http_client_for(ahead, Some(trust), false)
+}
 
 /// A peer that identifies the connection in its response headers and
 /// holds every body open until the test lets it finish.
@@ -33,6 +40,10 @@ impl Drop for Peer {
 
 impl Peer {
     async fn start(streams: u32) -> Self {
+        Self::delayed(streams, Duration::ZERO).await
+    }
+
+    async fn delayed(streams: u32, first: Duration) -> Self {
         let (config, trust) = certified();
         let tls = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -47,6 +58,10 @@ impl Peer {
                 let (socket, _) = listener.accept().await.unwrap();
                 let (tls, answers) = (tls.clone(), answers.clone());
                 tokio::spawn(async move {
+                    socket.set_nodelay(true).unwrap();
+                    if id == 0 && !first.is_zero() {
+                        tokio::time::sleep(first).await;
+                    }
                     let stream = tls.accept(socket).await.unwrap();
                     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                     let mut connection = h2::server::Builder::new()
@@ -55,10 +70,10 @@ impl Peer {
                         .await
                         .unwrap();
                     while let Some(Ok((request, mut respond))) = connection.accept().await {
-                        assert_eq!(
-                            request.uri().path_and_query().unwrap(),
-                            "/bucket/one%20two?versionId=x"
-                        );
+                        assert!(matches!(
+                            request.uri().path_and_query().unwrap().as_str(),
+                            "/bucket/one%20two?versionId=x" | "/bucket?list-type=2"
+                        ));
                         let answers = answers.clone();
                         tokio::spawn(async move {
                             let mut body = request.into_body();
@@ -70,7 +85,10 @@ impl Peer {
                                 .header("socket", id)
                                 .body(())
                                 .unwrap();
-                            let mut send = respond.send_response(response, false).unwrap();
+                            let Ok(mut send) = respond.send_response(response, false) else {
+                                // The client may have cancelled before headers.
+                                return;
+                            };
                             if let Ok(permit) = answers.acquire().await {
                                 permit.forget();
                                 let _ = send.send_data(Bytes::from(data), true);
@@ -81,7 +99,7 @@ impl Peer {
             }
         });
         Self {
-            client: with_trust(trust),
+            client: for_copy(trust),
             url,
             bodies,
             listener,
@@ -98,7 +116,7 @@ impl Peer {
     async fn get(&self) -> HttpResponse {
         tokio::time::timeout(
             Duration::from_secs(5),
-            object_get(4096, get(&self.client, &self.url)),
+            whole_object(4096, get(&self.client, &self.url)),
         )
         .await
         .expect("a request should not queue behind a full connection")
@@ -112,7 +130,7 @@ impl Peer {
         let pending: Vec<_> = (0..INDEPENDENT)
             .map(|_| {
                 let request = Request::get(&self.url).body(SdkBody::empty()).unwrap();
-                GET_SIZE.sync_scope(4096, || {
+                OBJECT_SIZE.sync_scope(4096, || {
                     connector.call(HttpRequest::try_from(request).unwrap())
                 })
             })
@@ -138,12 +156,13 @@ async fn shares_several_connections_and_observes_the_peer_limit() {
         }
         assert!(used.values().all(|&count| count <= limit), "{used:?}");
         assert_eq!(used.len(), if limit == 2 { 18 } else { 6 }, "{used:?}");
-        // Cancel one without reading it. The next request fits without
-        // opening another connection. Its siblings must all finish.
-        let sockets: Vec<_> = used.keys().map(|s| s.to_string()).collect();
-        drop(responses.pop());
+        // A body timeout drops the response without reading the rest.
+        // Its retry needs another connection. Its siblings still finish.
+        let cancelled = responses.pop().unwrap();
+        let stalled = cancelled.headers().get("socket").unwrap().to_string();
+        drop(cancelled);
         let again = peer.get().await;
-        assert!(sockets.contains(&again.headers().get("socket").unwrap().to_string()));
+        assert_ne!(again.headers().get("socket"), Some(stalled.as_str()));
         responses.push(again);
         peer.bodies.add_permits(37);
         for response in responses {
@@ -171,9 +190,10 @@ async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
             .extension(capture.clone())
             .body(SdkBody::from("body"))
             .unwrap();
-        let future = peer
-            .connector()
-            .call(HttpRequest::try_from(request).unwrap());
+        let future = OBJECT_SIZE.sync_scope(4, || {
+            peer.connector()
+                .call(HttpRequest::try_from(request).unwrap())
+        });
         (capture, future)
     };
     let (capture, response) = send();
@@ -202,10 +222,15 @@ fn only_known_tiny_objects_with_compatible_headers_can_share() {
     let get = |url| Request::get(url).body(SdkBody::empty()).unwrap();
     let url = "https://example.test/a";
     assert!(!eligible(&get(url)));
-    assert!(!GET_SIZE.sync_scope(SMALL + 1, || eligible(&get(url))));
-    GET_SIZE.sync_scope(SMALL, || {
+    assert!(!OBJECT_SIZE.sync_scope(SMALL + 1, || eligible(&get(url))));
+    OBJECT_SIZE.sync_scope(SMALL, || {
         assert!(eligible(&get(url)));
         assert!(!eligible(&get("http://example.test/a")));
+        let mut range = get(url);
+        range
+            .headers_mut()
+            .insert("range", "bytes=0-5".parse().unwrap());
+        assert!(!eligible(&range));
         let mut signed = get(url);
         signed
             .headers_mut()
@@ -218,11 +243,20 @@ fn only_known_tiny_objects_with_compatible_headers_can_share() {
             .body(SdkBody::empty())
             .unwrap()
     };
-    assert!(!eligible(&put(SMALL + 1)));
-    let mut copy = put(0);
-    copy.headers_mut()
-        .insert("x-amz-copy-source", "/source/a".parse().unwrap());
-    assert!(!eligible(&copy));
+    assert!(!eligible(&put(4)));
+    OBJECT_SIZE.sync_scope(4, || {
+        assert!(eligible(&put(4)));
+        assert!(!eligible(&put(SMALL + 1)));
+        let mut part = put(1);
+        *part.uri_mut() = "https://example.test/a?partNumber=3&uploadId=opaque"
+            .parse()
+            .unwrap();
+        assert!(!eligible(&part));
+        let mut copy = put(0);
+        copy.headers_mut()
+            .insert("x-amz-copy-source", "/source/a".parse().unwrap());
+        assert!(!eligible(&copy));
+    });
 }
 
 #[tokio::test]
@@ -231,7 +265,7 @@ async fn first_listing_hands_an_http1_connection_back_for_reuse() {
     for alpn in [vec![b"http/1.1".to_vec()], vec![]] {
         let (mut config, trust) = certified();
         config.alpn_protocols = alpn;
-        let client = with_trust(trust);
+        let client = for_copy(trust);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("https://{}/bucket", listener.local_addr().unwrap());
         let server = async {
@@ -257,7 +291,7 @@ async fn first_listing_hands_an_http1_connection_back_for_reuse() {
         let requests = async {
             let list = format!("{base}?list-type=2");
             get(&client, &list).await.unwrap();
-            object_get(4096, get(&client, &format!("{base}/file")))
+            whole_object(4096, get(&client, &format!("{base}/file")))
                 .await
                 .unwrap();
             get(&client, &list).await.unwrap();
@@ -280,22 +314,161 @@ async fn a_cancelled_opening_releases_its_place_and_unused_connections_expire() 
     drop(peer.connector().call(HttpRequest::try_from(list).unwrap()));
     let response = peer.start_sharing().await;
     tokio::time::pause();
-    for _ in 0..3 {
-        tokio::time::advance(IDLE).await;
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(IDLE * 3).await;
     tokio::time::resume();
     let socket = response.headers().get("socket").unwrap().to_string();
-    drop(response);
+    peer.bodies.add_permits(2);
+    ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
     let response = peer.get().await;
     assert_eq!(response.headers().get("socket"), Some(socket.as_str()));
-    drop(response);
+    ByteStream::new(response.into_body())
+        .collect()
+        .await
+        .unwrap();
     tokio::time::pause();
-    for _ in 0..3 {
-        tokio::time::advance(IDLE).await;
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(IDLE * 3).await;
     tokio::time::resume();
     let response = peer.start_sharing().await;
     assert_ne!(response.headers().get("socket"), Some(socket.as_str()));
+}
+
+#[tokio::test]
+async fn abandoning_a_request_waiting_for_headers_retires_its_connection() {
+    use futures_util::FutureExt;
+    let peer = Peer::start(8).await;
+    peer.bodies.add_permits(1);
+    let first = peer.start_sharing().await;
+    let socket = first.headers().get("socket").unwrap().to_string();
+    ByteStream::new(first.into_body()).collect().await.unwrap();
+
+    // The warm request is submitted immediately, but the server has yet
+    // to run. Drop it as the header timeout would.
+    assert!(peer.get().now_or_never().is_none());
+    let again = peer.start_sharing().await;
+    assert_ne!(again.headers().get("socket"), Some(socket.as_str()));
+}
+
+#[tokio::test]
+async fn a_first_page_seeds_a_simultaneous_burst_larger_than_one_connections_limit() {
+    let peer = Peer::delayed(8, Duration::from_millis(250)).await;
+    let base = peer.url.split_once("/bucket").unwrap().0;
+    peer.bodies.add_permits(1);
+    let list = get(&peer.client, &format!("{base}/bucket?list-type=2"))
+        .await
+        .unwrap();
+    ByteStream::new(list.into_body()).collect().await.unwrap();
+    // Admit the whole wave before polling any connection opening.
+    let requests: Vec<_> = (0..64)
+        .map(|_| {
+            let request = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+            OBJECT_SIZE.sync_scope(4096, || {
+                peer.connector()
+                    .call(HttpRequest::try_from(request).unwrap())
+            })
+        })
+        .collect();
+    let responses = tokio::time::timeout(
+        Duration::from_secs(5),
+        futures_util::future::try_join_all(requests),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut used = HashMap::new();
+    for response in &responses {
+        *used
+            .entry(response.headers().get("socket").unwrap())
+            .or_insert(0) += 1;
+    }
+    assert_eq!(used.len(), 8, "{used:?}");
+    assert!(used.values().all(|&count| count == 8));
+}
+
+#[tokio::test]
+async fn a_peer_can_lower_its_limit_to_zero_between_requests() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (config, trust) = certified();
+    let client = for_copy(trust);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let (stopped, pause) = tokio::sync::oneshot::channel();
+    let server = async {
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let mut h2 = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert_eq!(h2.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        // The h2 server API cannot change MAX_CONCURRENT_STREAMS after
+        // startup. Read the preface and answer the first request by hand.
+        let mut preface = [0; 24];
+        h2.read_exact(&mut preface).await.unwrap();
+        let limit = |n| [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, n];
+        h2.write_all(&limit(8)).await.unwrap();
+        let mut acknowledgements = 0;
+        while acknowledgements < 2 {
+            let mut frame = [0; 9];
+            h2.read_exact(&mut frame).await.unwrap();
+            let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
+            h2.read_exact(&mut vec![0; len as usize]).await.unwrap();
+            match (frame[3], frame[4]) {
+                (4, 0) => h2.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap(),
+                (4, 1) => acknowledgements += 1,
+                (1, _) => {
+                    // HEADERS on stream 1, END_HEADERS | END_STREAM, :status 200.
+                    h2.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+                        .await
+                        .unwrap();
+                    h2.write_all(&limit(0)).await.unwrap();
+                }
+                _ => {}
+            }
+            h2.flush().await.unwrap();
+        }
+        stopped.send(()).unwrap();
+        let mut next = BufReader::new(
+            tls.accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap(),
+        );
+        let mut line = String::new();
+        next.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "PUT /bucket/file HTTP/1.1\r\n");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(next.read_line(&mut line).await.unwrap(), 0);
+        }
+        assert_eq!(next.read_u8().await.unwrap(), b'x');
+        next.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        next.get_mut().flush().await.unwrap();
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        pause.await.unwrap();
+        let request = Request::put(format!("{base}/file"))
+            .header("content-length", 1)
+            .body(SdkBody::from("x"))
+            .unwrap();
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        OBJECT_SIZE
+            .sync_scope(1, || {
+                connector.call(HttpRequest::try_from(request).unwrap())
+            })
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("a new PUT must not queue behind a zero stream limit");
 }

@@ -3,15 +3,16 @@
 //! The request tuner still decides how much work to admit. As that number
 //! grows, grow both the number of independent TCP connections and the number
 //! of streams on each one. An opening takes a request slot too. Don't queue
-//! a burst behind a handshake or a peer's stream limit.
+//! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
     certificates, http1, pool, BoxError, CaptureSmithyConnection, Connect, ConnectTimedOut,
     ConnectionMetadata, ConnectorError, HttpResponse, HttpsConnector, SdkBody, Service, Stream,
-    TokioExecutor, CONNECT_TIMEOUT,
+    TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::tuning::FIRST_TRIP as SMALL;
+use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
-use hyper::{body::Incoming, client::conn::http2};
+use http_body::Body;
 use hyper_util::client::legacy::{self, connect::Connection};
 use std::{
     collections::HashMap,
@@ -19,11 +20,12 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock,
     },
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
+use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
@@ -31,16 +33,19 @@ const INDEPENDENT: usize = 8;
 const IDLE: Duration = Duration::from_secs(90);
 
 tokio::task_local! {
-    static GET_SIZE: u64;
+    static OBJECT_SIZE: u64;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
     static HTTP1: (Authority, Mutex<Option<Box<Stream>>>);
 }
 
-/// Only the caller knows the expected length of a GET. An open-ended
-/// stream and a part of a large file stay independent.
-pub(in crate::s3) fn object_get<F: Future>(size: u64, call: F) -> impl Future<Output = F::Output> {
-    GET_SIZE.scope(size, call)
+/// Only whole-object reads and buffered PutObject calls opt in. A range,
+/// a streamed upload and metadata operations stay on the ordinary path.
+pub(in crate::s3) fn whole_object<F: Future>(
+    size: u64,
+    call: F,
+) -> impl Future<Output = F::Output> {
+    OBJECT_SIZE.scope(size, call)
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -71,17 +76,21 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     }
     let headers = request.headers();
     let small = match *request.method() {
-        Method::GET => GET_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false),
+        Method::GET => {
+            !headers.contains_key(http::header::RANGE)
+                && OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+        }
         Method::PUT => {
-            headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
-                .is_some_and(|size| size <= SMALL)
-                && !headers.contains_key("x-amz-copy-source")
-                && !request
-                    .uri()
-                    .query()
-                    .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("uploadId=")))
+            OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false) && {
+                headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
+                    .is_some_and(|size| size <= SMALL)
+                    && !headers.contains_key("x-amz-copy-source")
+                    && !request.uri().query().is_some_and(|query| {
+                        query.split('&').any(|pair| pair.starts_with("uploadId="))
+                    })
+            }
         }
         _ => false,
     };
@@ -112,17 +121,31 @@ struct Origin {
     opening: usize,
     http1: bool,
     sweeping: bool,
+    available: Arc<Notify>,
+    setup: Duration,
     ready: Vec<Arc<Socket>>,
 }
 
 impl Origin {
-    fn add(origin: &Arc<Mutex<Self>>, socket: Arc<Socket>) {
+    /// Read the live SETTINGS value even on a connection idle since the
+    /// previous request. It can fall to zero between two requests.
+    fn best(&mut self) -> Option<Arc<Socket>> {
+        self.ready.retain(|socket| !socket.retired.load(Relaxed));
+        self.ready
+            .iter()
+            .filter(|s| s.busy.load(Relaxed) < s.sender.current_max_send_streams())
+            .min_by_key(|s| s.busy.load(Relaxed))
+            .cloned()
+    }
+    fn add(origin: &Arc<Mutex<Self>>, socket: Arc<Socket>, setup: Duration) {
         let mut state = origin.lock().unwrap();
         state.opening -= 1;
         if state.http1 {
             return;
         }
+        state.setup = setup;
         state.ready.push(socket);
+        state.available.notify_one();
         if state.sweeping {
             return;
         }
@@ -147,10 +170,8 @@ impl Origin {
 
 #[derive(Debug)]
 struct Socket {
-    sender: http2::SendRequest<SdkBody>,
-    driver: Weak<Mutex<http2::Connection<Stream, SdkBody, TokioExecutor>>>,
+    sender: h2::client::SendRequest<Bytes>,
     busy: AtomicUsize,
-    limit: AtomicUsize,
     retired: AtomicBool,
     idle: AtomicBool,
 }
@@ -159,6 +180,10 @@ pub(super) struct Turn {
     origin: Arc<Mutex<Origin>>,
     socket: Option<Arc<Socket>>,
     opening: Option<Arc<Pools>>,
+    wait: Option<(Arc<Notify>, Duration)>,
+    /// Once the request has been submitted, abandoning it can mean the
+    /// connection has stalled. A retry must get a different one.
+    pending: bool,
 }
 
 impl Pools {
@@ -187,12 +212,11 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        if state.http1
-            || (list
-                && (state.active != 0
-                    || (state.ready.is_empty()
-                        && self.connect.ahead.connected_before(request.uri()))))
-        {
+        if state.http1 || (list && state.active != 0) {
+            return None;
+        }
+        let best = state.best();
+        if list && best.is_none() && !self.connect.ahead.first_of_copy(request.uri()) {
             return None;
         }
         state.active += 1;
@@ -200,32 +224,41 @@ impl Pools {
             origin: origin.clone(),
             socket: None,
             opening: None,
+            wait: None,
+            pending: false,
         };
-        state.ready.retain(|socket| {
-            !socket.sender.is_closed()
-                && !socket.retired.load(Relaxed)
-                && socket.limit.load(Relaxed) > 0
-        });
-        let best = state
-            .ready
-            .iter()
-            .filter(|s| s.busy.load(Relaxed) < s.limit.load(Relaxed))
-            .min_by_key(|s| s.busy.load(Relaxed));
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
-        // Count openings towards that goal, but use an already open socket
-        // while those are on their way. Try just one until ALPN confirms h2.
+        // When the peer allows fewer streams, open enough for its limit.
+        // Try only one connection until ALPN has confirmed HTTP/2.
         let paths = state.ready.len() + state.opening;
         let grow = if state.ready.is_empty() {
             (list || state.active > INDEPENDENT) && state.opening == 0
+        } else if paths.saturating_mul(paths) < state.active {
+            true
+        } else if best.is_none() {
+            let limit = state
+                .ready
+                .iter()
+                .map(|s| s.sender.current_max_send_streams())
+                .max()
+                .unwrap();
+            limit > 0 && (state.opening == 0 || paths.saturating_mul(limit) < state.active)
         } else {
-            paths * paths < state.active || (best.is_none() && state.opening == 0)
+            false
         };
         if grow {
             state.opening += 1;
             turn.opening = Some(self.clone());
         } else if let Some(socket) = best {
             socket.busy.fetch_add(1, Relaxed);
-            turn.socket = Some(socket.clone());
+            turn.socket = Some(socket);
+        } else if !state.ready.is_empty() && state.opening != 0 {
+            // A whole burst needn't open one HTTP/1.1 connection per
+            // request while its HTTP/2 connections are still on the way.
+            turn.wait = Some((
+                state.available.clone(),
+                (2 * state.setup).min(Duration::from_secs(1)),
+            ));
         }
         Some(turn)
     }
@@ -251,20 +284,50 @@ impl Drop for Turn {
             state.opening -= 1;
         }
         if let Some(socket) = &self.socket {
+            if self.pending {
+                socket.retired.store(true, Relaxed);
+            }
             socket.busy.fetch_sub(1, Relaxed);
             socket.idle.store(false, Relaxed);
+            state.available.notify_one();
         }
     }
 }
 
 impl Turn {
+    async fn spare(&self, available: Arc<Notify>) -> Option<Arc<Socket>> {
+        loop {
+            let changed = available.notified();
+            {
+                let mut state = self.origin.lock().unwrap();
+                if state.http1 {
+                    return None;
+                }
+                if let Some(socket) = state.best() {
+                    socket.busy.fetch_add(1, Relaxed);
+                    // Pass the wakeup on while more requests might fit.
+                    available.notify_one();
+                    return Some(socket);
+                }
+            }
+            changed.await;
+        }
+    }
+
     pub(super) async fn send(
         mut self,
         mut request: Request<SdkBody>,
         usual: legacy::Client<Connect, SdkBody>,
         reuse: Option<pool::Wait>,
     ) -> Result<HttpResponse, ConnectorError> {
+        if let Some((available, wait)) = self.wait.take() {
+            self.socket = tokio::time::timeout(wait, self.spare(available))
+                .await
+                .ok()
+                .flatten();
+        }
         if let Some(pools) = &self.opening {
+            let started = Instant::now();
             let stream =
                 tokio::time::timeout(CONNECT_TIMEOUT, Box::pin(pools.open(request.uri().clone())))
                     .await
@@ -275,6 +338,7 @@ impl Turn {
                     let mut state = self.origin.lock().unwrap();
                     state.http1 = true;
                     state.ready.clear();
+                    state.available.notify_waiters();
                 }
                 let handoff = (
                     request.uri().authority().unwrap().clone(),
@@ -282,8 +346,14 @@ impl Turn {
                 );
                 return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
             }
-            let socket = Box::pin(Socket::start(stream)).await?;
-            Origin::add(&self.origin, socket.clone());
+            let available = self.origin.lock().unwrap().available.clone();
+            let socket = tokio::time::timeout_at(
+                started + CONNECT_TIMEOUT,
+                Box::pin(Socket::start(stream, available)),
+            )
+            .await
+            .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))??;
+            Origin::add(&self.origin, socket.clone(), started.elapsed());
             self.opening = None;
             self.socket = Some(socket);
         }
@@ -313,53 +383,104 @@ impl Turn {
                 value.set_sensitive(true);
             }
         }
-        let response = match socket.sender.clone().try_send_request(request).await {
-            Ok(response) => response,
-            Err(mut failure) => {
-                socket.retired.store(true, Relaxed);
-                // Only an untouched request can be sent elsewhere. Once
-                // dispatched, the existing S3 retry budget owns the error.
-                if let Some(untouched) = failure.take_message() {
-                    return http1(&usual, untouched, reuse).await;
-                }
-                let error = failure.into_error();
-                return Err(if error.is_user() {
-                    ConnectorError::user(error.into())
-                } else {
-                    ConnectorError::io(error.into())
-                });
-            }
-        };
-        // Hyper reads SETTINGS in a separate task, which needn't wake the
-        // sender. Sample the negotiated limit once headers have arrived.
-        if let Some(driver) = socket.driver.upgrade() {
-            socket
-                .limit
-                .store(driver.lock().unwrap().current_max_send_streams(), Relaxed);
+        // A closed connection can be replaced only before submission.
+        // Once send_request succeeds the S3 retry policy owns any error.
+        let mut sender = socket.sender.clone();
+        if poll_fn(|cx| sender.poll_ready(cx)).await.is_err()
+            || sender.current_max_send_streams() == 0
+        {
+            socket.retired.store(true, Relaxed);
+            return http1(&usual, request, reuse).await;
         }
-        HttpResponse::try_from(
-            response.map(|body| SdkBody::from_body_1_x(Answer { body, _turn: self })),
-        )
+        let upload = request.method() == Method::PUT;
+        self.pending = true;
+        *request.version_mut() = http::Version::HTTP_2;
+        let (head, mut body) = request.into_parts();
+        let failure = |error: h2::Error| ConnectorError::io(error.into());
+        let (response, mut stream) = sender
+            .send_request(Request::from_parts(head, ()), !upload)
+            .map_err(failure)?;
+        if upload {
+            // SETTINGS can change between selection and dispatch. A pending
+            // stream holds back this sender's readiness. Bound that wait
+            // without putting a deadline on sending or receiving the object.
+            match tokio::time::timeout(CONNECT_TIMEOUT, sender.ready()).await {
+                Ok(ready) => {
+                    ready.map_err(failure)?;
+                }
+                Err(_) => {
+                    stream.send_reset(h2::Reason::CANCEL);
+                    return Err(ConnectorError::timeout(ConnectTimedOut.into()));
+                }
+            }
+            // Only already-buffered single PUTs of at most SMALL bytes
+            // come here. h2 can queue those bytes under its flow control.
+            loop {
+                let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+                let done = frame.is_none() || body.is_end_stream();
+                let data = match frame {
+                    None => Bytes::new(),
+                    Some(frame) => frame
+                        .map_err(ConnectorError::user)?
+                        .into_data()
+                        .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?,
+                };
+                stream.send_data(data, done).map_err(failure)?;
+                if done {
+                    break;
+                }
+            }
+        }
+        drop(stream);
+        let response = response.await.map_err(failure)?;
+        let remaining = response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        HttpResponse::try_from(response.map(|body| {
+            SdkBody::from_body_1_x(Answer {
+                body,
+                remaining,
+                data_done: false,
+                turn: self,
+            })
+        }))
         .map_err(|error| ConnectorError::other(error.into(), None))
     }
 }
 
 impl Socket {
-    async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
-        let (sender, driver) = http2::handshake(TokioExecutor::new(), stream)
+    async fn start(stream: Stream, available: Arc<Notify>) -> Result<Arc<Self>, ConnectorError> {
+        let (sender, mut driver) = h2::client::Builder::new()
+            .enable_push(false)
+            .initial_max_send_streams(1)
+            .initial_connection_window_size(5 << 20)
+            .initial_window_size(2 << 20)
+            .handshake(TokioIo::new(stream))
             .await
             .map_err(|error| ConnectorError::io(error.into()))?;
-        let driver = Arc::new(Mutex::new(driver));
         let socket = Arc::new(Self {
             sender,
-            driver: Arc::downgrade(&driver),
             busy: AtomicUsize::new(1),
-            limit: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),
         });
+        let weak = Arc::downgrade(&socket);
+        let mut limit = 1;
         tokio::spawn(poll_fn(move |cx| {
-            Pin::new(&mut *driver.lock().unwrap()).poll(cx)
+            let result = Pin::new(&mut driver).poll(cx);
+            if let Some(socket) = weak.upgrade() {
+                if result.is_ready() {
+                    socket.retired.store(true, Relaxed);
+                } else {
+                    let now = socket.sender.current_max_send_streams();
+                    if now > limit {
+                        available.notify_one();
+                    }
+                    limit = now;
+                }
+            }
+            result
         }));
         Ok(socket)
     }
@@ -368,25 +489,47 @@ impl Socket {
 /// Keep the stream counted through the response body and release it on
 /// cancellation, even when the caller never reads it.
 struct Answer {
-    body: Incoming,
-    _turn: Turn,
+    body: h2::RecvStream,
+    remaining: Option<u64>,
+    data_done: bool,
+    turn: Turn,
+}
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.turn.pending = !self.body.is_end_stream();
+    }
 }
 impl http_body::Body for Answer {
-    type Data = bytes::Bytes;
-    type Error = hyper::Error;
+    type Data = Bytes;
+    type Error = h2::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        if !self.data_done {
+            if let Some(data) = ready!(self.body.poll_data(cx)) {
+                let data = data?;
+                self.body.flow_control().release_capacity(data.len())?;
+                self.remaining = self.remaining.map(|n| n.saturating_sub(data.len() as u64));
+                return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
+            }
+            self.data_done = true;
+        }
+        Poll::Ready(
+            ready!(self.body.poll_trailers(cx))
+                .map(|h| h.map(http_body::Frame::trailers))
+                .transpose(),
+        )
     }
 
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
     }
     fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
+        self.remaining
+            .map(http_body::SizeHint::with_exact)
+            .unwrap_or_default()
     }
 }
 

@@ -284,6 +284,7 @@ pub(super) struct Tuning {
 impl Tuning {
     /// `control` receives the client's HEAD and LIST response times.
     pub fn new(options: &Options, args: &crate::cli::Args, control: Arc<ControlSamples>) -> Self {
+        control.ahead.copying();
         Self::with_memory(options, args, control, initial_memory)
     }
 

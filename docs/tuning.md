@@ -96,14 +96,15 @@ buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
 the count, both to list the sources and to delete them.
 
 Each request counts once, even when several share a connection. With HTTPS
-services that offer HTTP/2, syq can spread many small uploads and downloads
-(up to about 14 KB each) over several connections. As more requests run at
-once, syq can use both more connections and more streams on each one. Large
-transfers keep separate HTTP/1.1 connections.
+services that offer HTTP/2, syq can spread small whole-object downloads and
+buffered uploads (up to about 14 KB each) over several connections. As more
+requests run at once, syq can use both more connections and more streams on
+each one. A copy can negotiate HTTP/2 on its first listing. Large transfers,
+ranged reads and uploads streamed from disk use HTTP/1.1.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small
-files, so that it can then send many at once.
+files. This can happen before syq knows whether the service offers HTTP/2.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
