@@ -140,6 +140,8 @@ pub(super) struct Source {
     /// What was asked for, and where the first response came from.
     url: Url,
     place: Url,
+    /// See `named`.
+    place_named: String,
     link: Mutex<Link>,
     version: Version,
     size: u64,
@@ -175,6 +177,7 @@ impl Source {
             agent: agent.clone(),
             url,
             place: place.clone(),
+            place_named: named(place),
             link: Mutex::new(Link {
                 to: place.clone(),
                 asked: None,
@@ -293,7 +296,7 @@ impl Source {
             Some(_) => return Err(Refusal::Changed),
             None => return Err(Refusal::Unfit("without its version")),
         }
-        if *url != self.place && named(url) != named(&self.place) {
+        if *url != self.place && named(url) != self.place_named {
             return Err(Refusal::Unfit("from another address"));
         }
         if transformed(headers) || content_length(headers).ok().flatten() != Some(length) {

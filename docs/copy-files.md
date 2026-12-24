@@ -48,7 +48,8 @@ the file changes on the server and syq can't get the rest of the version it
 began with, or if the file arrives at a different length than announced.
 
 Some servers redirect to a link that expires, often after an hour or less. If a
-download takes longer, syq asks the URL for a new link and goes on.
+download takes longer, syq asks the URL for a new link to the same file and goes
+on.
 
 If a download stops, run the same command again. Syq keeps what it has in a
 hidden partial file beside the destination, and downloads only the rest. It

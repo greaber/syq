@@ -76,11 +76,19 @@ pub(super) fn named(url: &Url) -> String {
         && url
             .domain()
             .is_some_and(|domain| domain.ends_with(".githubusercontent.com"));
+    let signs = |field: &str| {
+        let fields = "algorithm credential date expires signedheaders signature";
+        fields.split(' ').any(|name| name == field)
+    };
     let passes = |name: &str| match name {
         "signature" | "expires" | "policy" => dated,
         "sig" | "se" | "st" | "ske" | "skt" => azure,
         "jwt" => github,
-        _ => s3 && name.starts_with("x-amz-") || google && name.starts_with("x-goog-"),
+        "x-amz-security-token" | "x-amz-content-sha256" => s3,
+        _ => {
+            let of = |prefix| name.strip_prefix(prefix).is_some_and(signs);
+            s3 && of("x-amz-") || google && of("x-goog-")
+        }
     };
     let mut file = url.clone();
     file.set_query(None);
