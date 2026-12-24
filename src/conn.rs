@@ -331,6 +331,16 @@ pub trait Conn: Send {
     ) -> crate::scan::Peeked<Vec<&Entry>> {
         crate::scan::Peeked::No
     }
+    /// The contents of the files among `listed` that are `wanted`
+    /// (`FsOps::read_listed`), if the source is in this process.
+    fn read_listed(
+        &mut self,
+        _source: &RegisteredPath,
+        _listed: &[Entry],
+        _wanted: &crate::proto::ContentsAhead,
+    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
+        bail!("this connection reads nothing ahead")
+    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.

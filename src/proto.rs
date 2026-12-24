@@ -699,7 +699,7 @@ impl SmallBlock {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Meta {
     pub mode: u32,
     pub uid: u32,
@@ -1490,6 +1490,8 @@ pub(crate) enum WireRequest<Data> {
         /// What the copy will ask about first, to look up along with this
         /// if the root is a directory that holds anything.
         names: Option<PlannedNames>,
+        /// What it will probably send then, to use if these show that it does.
+        ahead: Option<SentAhead>,
     },
     Apply {
         ops: Vec<Op>,
@@ -2735,6 +2737,8 @@ pub(crate) struct SelectedDestination {
     pub created: Option<Result<CreatedDestination, WireError>>,
     /// What is at the `PlannedNames`, if they were looked up.
     pub found: Option<FoundEntries>,
+    /// What was done with `SentAhead` after that.
+    pub ahead: Option<DoneAhead>,
 }
 
 /// Destinations to look up as `PlanBatch` does.
@@ -2749,9 +2753,63 @@ pub(crate) struct PlannedNames {
     /// miss the others if a directory is missing.
     pub preview: bool,
     /// The size and modification time of the source of each of the others
-    /// that is a file, if `hashing` those that differ. Otherwise empty.
+    /// that is a file, if `hashing` those that differ or with `SentAhead`.
+    /// Otherwise empty.
     pub files: Vec<Option<(u64, i64, u32)>>,
     pub hashing: Option<HashingAhead>,
+}
+
+/// New contents of some of the `PlannedNames`' others, and the final metadata of
+/// their directories. The copy replaces each file that differs in size or time
+/// from its source, and changes nothing in a way that a plan would have to
+/// decide. So the receiver can do by itself what the sender would ask for once
+/// it knows what is there.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct SentAhead {
+    pub copy_id: CopyId,
+    /// As in `SmallPut`.
+    pub flags: u8,
+    /// Times are compared more precisely than by the second.
+    pub precise_mtime: bool,
+    pub files: Vec<FileAhead>,
+    /// Those whose metadata the copy will change at the end.
+    pub directories: Vec<DirectoryAhead>,
+    /// Change it if nothing else is left to do. Otherwise `directories` only
+    /// tell whether files may already be published in them.
+    pub finish: bool,
+}
+
+/// The contents of one of the others.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct FileAhead {
+    /// Its place among them.
+    pub index: u32,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+    pub hash: ContentDigest,
+    pub meta: Meta,
+}
+
+/// `Op::SetMeta` for one of the directories.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct DirectoryAhead {
+    /// Its place among them.
+    pub index: u32,
+    pub meta: Meta,
+    pub flags: u8,
+    /// For a root that this request created, rather than for one that was there.
+    pub created: bool,
+}
+
+/// What a receiver did with `SentAhead`. The rest it left alone.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub(crate) struct DoneAhead {
+    /// The files that it published, by their place among the others, with the
+    /// new inode if the flags asked for it.
+    pub files: Vec<(u32, Option<(u64, u64)>)>,
+    /// The results for the directories, in their order, if nothing else was
+    /// left to do for the files before.
+    pub directories: Option<Vec<ApplyResult>>,
 }
 
 /// How a receiver hashes files before the sender asks for it, for a copy that
@@ -3140,8 +3198,15 @@ impl SizeHint for Request {
                 ..
             } => directory.len() + confined_root.as_ref().map_or(0, Vec::len) + prefix.len() + 32,
             Request::PrepareDestination {
-                names: Some(names), ..
-            } => plan_batch_size_hint(&names.directories, &names.others) + 256,
+                names: Some(names),
+                ahead,
+                ..
+            } => {
+                let ahead = ahead.iter().flat_map(|ahead| &ahead.files);
+                plan_batch_size_hint(&names.directories, &names.others)
+                    + ahead.map(|file| file.data.len() + 128).sum::<usize>()
+                    + 256
+            }
             _ => 256,
         }
     }

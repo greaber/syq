@@ -2332,6 +2332,7 @@ fn directories_get_their_metadata_right_behind_a_few_files() {
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+            .env("SYQ_TEST_NO_SENT_AHEAD", "1")
             .envs(env.iter().copied())
             .run()
             .unwrap();

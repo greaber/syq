@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod ahead;
 mod apply;
 mod basis_copy;
 mod partial_index;
@@ -1811,6 +1812,7 @@ impl FsOps {
             ticket,
             created: None,
             found: None,
+            ahead: None,
         }))
     }
 

@@ -28,9 +28,13 @@
 //!
 //! Every range names the version of the file that the first response had. Its
 //! response has to confirm that and come from the same address, so two
-//! versions never mix. After an address has expired, only responses that have
-//! begun go on.
-use super::{content_length, http_date, request, resume::Written};
+//! versions never mix. An address that the URL redirects to can be a signed link
+//! that expires. Responses that have begun go on then, and for the others the URL
+//! is asked for a new link.
+use super::{
+    content_length, http_date, request,
+    resume::{named, Written},
+};
 use anyhow::{bail, Context, Error, Result};
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::{
@@ -111,11 +115,30 @@ const STALLED: Duration = Duration::from_millis(200);
 /// The header that tells versions of the file apart, and what it says.
 pub(super) type Version = (HeaderName, HeaderValue);
 
+/// How long to go on with an answer to where the file is. A link that is refused
+/// sooner has not expired. The server may not allow more connections, or ranges.
+fn lasting() -> Duration {
+    // Tests do not wait that long.
+    #[cfg(debug_assertions)]
+    if let Ok(age) = std::env::var("SYQ_TEST_HTTP_LINK_LASTS_MS") {
+        return Duration::from_millis(age.parse().expect("milliseconds"));
+    }
+    Duration::from_secs(10)
+}
+
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
-    /// Where the first response came from.
+    /// What was asked for, and where the first response came from.
+    url: Url,
     place: Url,
+    /// See `named`.
+    place_named: String,
+    /// Where to ask for ranges, which can be a newer link to that place.
+    link: Mutex<Url>,
+    /// When the URL was last asked for one, and whether it had an answer. Held
+    /// while it is asked.
+    asked: Mutex<Option<(Instant, bool)>>,
     version: Version,
     size: u64,
     /// How long the first connection took to be answered.
@@ -130,7 +153,7 @@ impl Source {
     /// be held to.
     pub fn new(
         agent: &ureq::Agent,
-        place: &Url,
+        (url, place): (&Url, &Url),
         headers: &HeaderMap,
         size: u64,
         setup: Duration,
@@ -144,9 +167,15 @@ impl Source {
             return None;
         }
         let version = version(headers)?;
+        let mut url = url.clone();
+        url.set_fragment(None);
         Some(Self {
             agent: agent.clone(),
+            url,
             place: place.clone(),
+            place_named: named(place),
+            link: Mutex::new(place.clone()),
+            asked: Mutex::new(None),
             version,
             size,
             setup,
@@ -162,15 +191,57 @@ impl Source {
 
     /// Ask for `range`, and return its body and where that ends.
     fn open(&self, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
+        let began = Instant::now();
+        let link = lock(&self.link).clone();
+        let refused = match self.ask(Some(&link), range) {
+            Err(error) if self.url != self.place && expired(&error) => error,
+            result => return result.map(|(body, end, _)| (body, end)),
+        };
+        // One asks for a new link. The others wait for it: theirs expired, too.
+        let mut asked = lock(&self.asked);
+        let newer = lock(&self.link).clone();
+        if newer != link {
+            drop(asked);
+            return self
+                .ask(Some(&newer), range)
+                .map(|(body, end, _)| (body, end));
+        }
+        // Another one may have asked just now, for this one as well.
+        let known =
+            |(at, answered): (Instant, bool)| at >= began || answered && at.elapsed() < lasting();
+        if asked.is_some_and(known) {
+            return Err(refused);
+        }
+        let renewed = self.ask(None, range);
+        let answered = !renewed.as_ref().is_err_and(passing);
+        *asked = Some((Instant::now(), answered));
+        match renewed {
+            Ok((body, end, link)) => {
+                *lock(&self.link) = link;
+                Ok((body, end))
+            }
+            // It leads elsewhere now, or to another version.
+            Err(_) if answered => Err(refused),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Ask for `range` at `link`, or at the URL for a new link. Also returns
+    /// where the response came from.
+    fn ask(&self, link: Option<&Url>, range: &Range<u64>) -> Result<(ureq::Body, u64, Url)> {
         let bytes = format!("bytes={}-{}", range.start, range.end - 1);
         let headers = [
             (header::RANGE, HeaderValue::from_str(&bytes)?),
             (header::IF_RANGE, self.version.1.clone()),
         ];
-        let mut url = self.place.clone();
-        let (response, _) = request(&self.agent, &mut url, false, &headers)?;
-        let end = self.accept(&url, response.status(), response.headers(), range)?;
-        Ok((response.into_body(), end))
+        let mut from = link.unwrap_or(&self.url).clone();
+        let (response, _) = request(&self.agent, &mut from, false, &headers)?;
+        let end = self.accept(&from, response.status(), response.headers(), range)?;
+        // A link does not lead to another one.
+        if link.is_some_and(|link| from != *link) {
+            return Err(Refusal::Unfit("from another address").into());
+        }
+        Ok((response.into_body(), end, from))
     }
 
     /// Where the response from `url` ends, if it holds the start of `range`
@@ -220,7 +291,7 @@ impl Source {
             Some(_) => return Err(Refusal::Changed),
             None => return Err(Refusal::Unfit("without its version")),
         }
-        if *url != self.place {
+        if *url != self.place && named(url) != self.place_named {
             return Err(Refusal::Unfit("from another address"));
         }
         if transformed(headers) || content_length(headers).ok().flatten() != Some(length) {
@@ -258,6 +329,21 @@ impl std::fmt::Display for Refusal {
             }
             Self::Unfit(how) => write!(f, "HTTP source returned a part of the file {how}"),
         }
+    }
+}
+
+/// Whether `error` can mean that a link has expired. Servers say so with
+/// different codes.
+fn expired(error: &Error) -> bool {
+    matches!(error.downcast_ref(), Some(Refusal::Status(status)) if status.is_client_error())
+}
+
+/// Whether the same request can have an answer soon.
+fn passing(error: &Error) -> bool {
+    match error.downcast_ref() {
+        None | Some(Refusal::Busy(..)) => true,
+        Some(Refusal::Status(status)) => status.is_server_error(),
+        Some(_) => false,
     }
 }
 
