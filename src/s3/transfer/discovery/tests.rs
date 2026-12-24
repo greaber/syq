@@ -277,6 +277,7 @@ async fn existing_keys_and_untrusted_absences_keep_their_checks() {
     let complete = DestinationListing {
         prefixes: vec!["data/".to_owned()],
         keys: existing.iter().map(|key| (key.clone(), 1)).collect(),
+        ..Default::default()
     };
     assert_eq!(
         presigned(&cp(&[]), Some(&complete), None, &plan).await,
@@ -292,6 +293,7 @@ async fn keys_outside_a_complete_listing_keep_their_checks() {
     let complete = DestinationListing {
         prefixes: vec!["data/dir/".to_owned()],
         keys: HashMap::new(),
+        ..Default::default()
     };
     let args = cp(&["--prune"]);
     assert_eq!(
@@ -508,6 +510,7 @@ async fn keep_relies_only_on_absence_no_order_could_hide() {
     let complete = DestinationListing {
         prefixes: vec!["data/".to_owned()],
         keys: existing.iter().map(|key| (key.clone(), 1)).collect(),
+        ..Default::default()
     };
     assert_eq!(
         presigned(&keep, Some(&complete), Some(&discovery), &plan).await,

@@ -86,12 +86,16 @@ impl Engine {
     /// metadata stored with it and no more: not its contents, nor a policy
     /// that judges what is there.
     fn remembers(&self) -> bool {
+        self.goes_by_metadata() && !self.args.existing
+    }
+    /// The same, but also for `--only-existing`, which treats an object that is
+    /// there as other copies do.
+    fn goes_by_metadata(&self) -> bool {
         self.authorization.is_none()
             && !self.args.copy_policy.moving
             && !self.args.checksum
             && !self.args.hashing.transfer_integrity
             && !self.args.update
-            && !self.args.existing
             && !self.args.ignore_existing
             && self.args.selection.expressions.update.is_none()
             && matches!(
@@ -442,13 +446,14 @@ impl Engine {
         Ok(left)
     }
     /// Keep what listings show of both sides, for a copy that
-    /// [recognizes](Self::recognizes_copies) copies. Where they found the
+    /// [recognizes](Self::recognizes_copies) copies or
+    /// [goes by what exists](Self::goes_by_existence). Where they found the
     /// objects is remembered, and nothing about these.
     pub(super) fn compare_buckets(&self) -> Result<()> {
         let Some(source) = self.options.route.source_bucket() else {
             return Ok(());
         };
-        if !self.recognizes_copies() {
+        if !self.recognizes_copies() && !self.goes_by_existence() {
             return Ok(());
         }
         let prefix = &self.destination_prefixes()?[0];
@@ -476,9 +481,14 @@ impl Engine {
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
     }
-    /// Whether to list the destination of a copy beside its source.
+    /// Whether to list the destination of a copy beside its source. One that
+    /// prunes has another listing for that. If it goes by what exists, it only
+    /// makes that one after the copy, and this one can still spare requests. For
+    /// several sources, it would list more than what is pruned.
     pub(super) fn lists_both(&self) -> bool {
-        self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
+        let prunes = self.args.delete
+            && !(self.goes_by_existence() && self.args.native.locations.len() == 2);
+        self.sources.get().is_some() && !prunes && self.tuning.request_limit() > 3
     }
     /// What is noted about the objects that a copy reads, if anything.
     pub(super) fn source_records(&self) -> Option<&Arc<Seen>> {
@@ -501,9 +511,24 @@ impl Engine {
             false => format!("{path}/"),
         })
     }
+    /// The prefix of everything that the source of a copy names, if it is one.
+    fn source_prefix(&self) -> Result<Option<String>> {
+        let native = &self.args.native;
+        let [source, _] = &native.locations[..] else {
+            return Ok(None);
+        };
+        let base = native.source_root.as_ref().or(native.source_cwd.as_ref());
+        let base = local::key_path(base.map_or(b".", |base| &base[..]))?;
+        let name = local::join(&base, &local::key_path(&source.path)?);
+        Ok(Some(match name.is_empty() {
+            true => name,
+            false => format!("{name}/"),
+        }))
+    }
     /// List the destination, for a copy that lists its source meanwhile and
     /// tells `planned` when it has. If neither was listed before, the source
-    /// has to turn out large enough first.
+    /// has to turn out large enough first, or for a copy that goes by what
+    /// exists, to have most of the first objects that are there.
     async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
         // Several sources are not where their copies are, and the destination
@@ -512,10 +537,18 @@ impl Engine {
         let one = self.args.native.locations.len() == 2
             && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
-            let prefixes = vec![prefix.clone()];
-            let _ = self
-                .upload_keys
-                .set(super::DestinationListing { prefixes, keys });
+            // --if-exists=keep only learns what is there. It asks about the
+            // others, and whether that is nothing at all once there is a plan.
+            let prefixes = match self.args.ignore_existing {
+                true if keys.is_empty() => return,
+                true => Vec::new(),
+                false => vec![prefix.clone()],
+            };
+            let _ = self.upload_keys.set(super::DestinationListing {
+                prefixes,
+                keys,
+                prunes: false,
+            });
         };
         let (Some(sources), Some(seen)) = (self.sources.get(), self.seen.get()) else {
             return Ok(());
@@ -543,7 +576,18 @@ impl Engine {
             let keys: Vec<_> = page.entries.iter().map(|entry| entry.key.clone()).collect();
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
             let expected = || one && seen.expect_copies(&prefix, sources, &keys);
-            while !expected() && sources.shown() < discovery::BACKGROUND_KEYS {
+            let from = self.source_prefix()?.filter(|_| self.goes_by_existence());
+            let enough = || match &from {
+                Some(from) => {
+                    let planned = |key: &&String| {
+                        let rest = key.strip_prefix(prefix.as_str());
+                        rest.is_some_and(|rest| sources.shows(&format!("{from}{rest}")))
+                    };
+                    keys.iter().filter(planned).count() * 2 >= keys.len()
+                }
+                None => sources.shown() >= discovery::BACKGROUND_KEYS,
+            };
+            while !expected() && !enough() {
                 if planned.load(Relaxed) {
                     return Ok(());
                 }
@@ -640,7 +684,9 @@ impl Engine {
         copied: bool,
     ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        let new = self.upload_keys.get().is_some_and(new);
+        let new = self.upload_keys.get().is_some_and(new) || self.empty_destination.get().is_some();
+        // --only-existing adds nothing to them.
+        let new = new && !self.args.existing;
         if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {
             return Ok(None);
         }
@@ -663,11 +709,39 @@ impl Engine {
     pub(super) fn recognizes_copies(&self) -> bool {
         self.options.route.between_buckets()
             && !self.options.route.is_relay()
-            && self.remembers()
+            && self.goes_by_metadata()
             && !self.matches_metadata(None)
             && !self.args.storage.metadata.active()
             && !self.args.selection.expressions.active()
             && self.args.mapping.input.is_none()
+    }
+    /// Whether a copy between buckets skips objects by what exists alone, which
+    /// listings show: those that are there with `--if-exists=keep`, and those
+    /// that are not with `--only-existing`. An expression is evaluated first,
+    /// and what a mapping names need not exist at the source.
+    pub(super) fn goes_by_existence(&self) -> bool {
+        (self.args.ignore_existing || self.args.existing)
+            && self.options.route.between_buckets()
+            && self.authorization.is_none()
+            && !self.args.copy_policy.moving
+            && self.options.source_version.is_none()
+            && !self.args.selection.expressions.active()
+            && self.args.mapping.input.is_none()
+    }
+    /// Whether such a copy skips the object that goes to `key`, of which it knows
+    /// what is `listed`.
+    pub(super) fn skips_listed(&self, listed: Listed, key: &str) -> bool {
+        let skips = match listed {
+            Listed::Present(_) | Listed::Copied(_) => self.args.ignore_existing,
+            Listed::Absent => self.args.existing,
+            // A listing that did not come to its end shows what is there too.
+            Listed::Unknown => self.args.ignore_existing && self.listed_there(key),
+        };
+        skips && self.goes_by_existence()
+    }
+    /// Whether a listing has shown any object at `key`.
+    fn listed_there(&self, key: &str) -> bool {
+        self.seen.get().is_some_and(|seen| seen.shows(key))
     }
     /// [`Listed::Copied`] instead of a present object, if that is so.
     pub(super) fn compare_listed(
@@ -688,6 +762,10 @@ impl Engine {
     /// Whether the listings have shown that of the object at `key`.
     pub(super) fn listed_copy(&self, job: &Download, key: &str) -> bool {
         let shown = || {
+            // The ETags of two services are not alike.
+            if !self.recognizes_copies() {
+                return None;
+            }
             let source = self.sources.get()?.unknown(&job.key)?;
             let copy = self.seen.get()?.unknown(key)?;
             Some(copy.copies(&source))
@@ -853,7 +931,8 @@ impl Compared for Download {
         copy_destination_key(self)
     }
     fn shown(&self, engine: &Engine) -> bool {
-        engine.listed_copy(self, &Compared::key(self))
+        let key = Compared::key(self);
+        (engine.goes_by_existence() && engine.listed_there(&key)) || engine.listed_copy(self, &key)
     }
 }
 
