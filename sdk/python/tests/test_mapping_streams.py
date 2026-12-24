@@ -109,6 +109,47 @@ class MappingStreamCopies(unittest.TestCase):
             ])
         self.assertEqual(got, [payload] * 8)
 
+    def test_producers_can_synchronize_after_writes_larger_than_a_pipe(self):
+        import threading
+        block = bytes(range(256)) * 8192
+
+        def produce(output):
+            for _ in range(3):
+                output.write(block)
+                barrier.wait(timeout=6)
+
+        for count in (None, 4):
+            with self.subTest(count=count):
+                barrier = threading.Barrier(4)
+                names = [f"shard-{count}-{i}" for i in range(4)]
+                entries = [syq.MappingEntry(syq.StreamSource(produce), name) for name in names]
+                result = self.client.cp(mapping=entries, into=self.root, stream_concurrency=count)
+                self.assertEqual(result.files_transferred, 4)
+                for name in names:
+                    self.assertEqual((self.root / name).read_bytes(), block * 3)
+
+    def test_a_shared_output_lock_does_not_starve_a_consumer_of_workers(self):
+        import threading
+        barrier = threading.Barrier(2)
+        output = threading.Lock()
+        block = bytes(range(256)) * 4096
+        data = self.root / "source"
+        with data.open("wb") as stream:
+            for _ in range(20):
+                stream.write(block)
+
+        def consume(reader):
+            barrier.wait(timeout=6)
+            with output:
+                # The stream that got a worker first might get the lock last.
+                for _ in range(20):
+                    self.assertEqual(reader.read(len(block)), block)
+                self.assertEqual(reader.read(1), b"")
+
+        entries = [syq.MappingEntry("source", syq.StreamDestination(consume)) for _ in range(2)]
+        result = self.client.cp(mapping=entries, cwd=self.root, resource_limits="workers=2")
+        self.assertEqual(result.files_transferred, 2)
+
     def test_automatic_workers_share_descriptors_across_small_and_large_callbacks(self):
         import subprocess
         # Set the hard limit only in the disposable child. A run of slow

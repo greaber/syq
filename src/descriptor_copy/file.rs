@@ -291,7 +291,7 @@ impl FileSession {
                 stream.file.write_all_at(data, 0)?;
                 crate::fsops::check_destination_writes(
                     &stream.file,
-                    std::path::Path::new("stream"),
+                    std::path::Path::new(std::ffi::OsStr::from_bytes(&item.path)),
                 )?;
                 (data.len() as u64, Outcome::Published)
             }

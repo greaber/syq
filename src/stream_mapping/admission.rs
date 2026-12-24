@@ -26,7 +26,7 @@ pub(super) fn capacity(offered: usize, entries: usize) -> usize {
 pub(super) struct Slots {
     permits: Arc<Semaphore>,
     control: Option<Mutex<Control>>,
-    maximum: usize,
+    pub(super) maximum: usize,
     window: usize,
 }
 

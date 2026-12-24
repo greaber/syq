@@ -1522,7 +1522,10 @@ async fn read_part(
         if source.head().is_none() && response.content_length() == Some(0) {
             return Ok(Bytes::new());
         }
-        client::check_version(version, response.version_id())?;
+        // A range that no longer confirms the version learned from HEAD
+        // (or a previous part) is a source change, just like a new ETag.
+        client::check_version(version, response.version_id())
+            .context("S3 object changed or returned an unexpected range")?;
         if let Object::First(head) = &mut source {
             if head.is_none() {
                 let size = response

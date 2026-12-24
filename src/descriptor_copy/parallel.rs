@@ -158,6 +158,7 @@ fn prepare(
     } else {
         args.transfer.connections
     };
+    let worker_limit = worker_limit.min(session.resources().per_entry);
     let workers = if args.transfer.connections_default {
         start.min(worker_limit)
     } else {
@@ -751,12 +752,26 @@ impl Workers {
 }
 async fn credit(
     budget: &Arc<Semaphore>,
+    reserved: Option<&Arc<Semaphore>>,
     bytes: usize,
     cancelled: &AtomicBool,
 ) -> Result<OwnedSemaphorePermit> {
-    let acquire = budget
-        .clone()
-        .acquire_many_owned(bytes.div_ceil(GRANULE) as u32);
+    let needed = bytes.div_ceil(GRANULE) as u32;
+    let acquire = async {
+        let shared = budget.clone().acquire_many_owned(needed);
+        let Some(reserved) = reserved else {
+            return shared.await;
+        };
+        // Normally use full requests. When the shared window fills,
+        // even one data worker must be able to make an independent
+        // round trip using just this entry's slice of the window.
+        let small = needed.min((super::session::Resources::RESERVED / GRANULE) as u32);
+        tokio::select! {
+            biased;
+            permit = shared => permit,
+            permit = reserved.clone().acquire_many_owned(small) => permit,
+        }
+    };
     tokio::pin!(acquire);
     loop {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
@@ -915,6 +930,7 @@ pub(crate) async fn execute(
         Descriptors::current()
     };
     let budget = session.budget.clone();
+    let reserved = session.reserved();
     let (jobs_tx, jobs_rx) = mpsc::channel(QUEUE);
     let (results_tx, mut results_rx) = mpsc::channel(QUEUE);
     if let Some(history) = controls.progress.tuning_history.get() {
@@ -976,7 +992,7 @@ pub(crate) async fn execute(
             let result = async {
                 let Some(permit) = worker
                     .session
-                    .worker_permit(&worker.cancelled, &worker.draining)
+                    .worker_permit(id, &worker.cancelled, &worker.draining)
                     .await?
                 else {
                     return Ok(true);
@@ -1081,6 +1097,7 @@ pub(crate) async fn execute(
                     // bytes actually read become initialized buffer contents.
                     let permit = runtime.block_on(credit(
                         &budget,
+                        reserved.as_ref(),
                         controls.settings.request_size,
                         &cancelled,
                     ))?;
@@ -1093,7 +1110,10 @@ pub(crate) async fn execute(
                         (off + more as u64).saturating_sub(sent)
                     };
                     let data = input.read_while(
-                        controls.settings.request_size,
+                        controls
+                            .settings
+                            .request_size
+                            .min(permit.num_permits() * GRANULE),
                         resources.buffer(),
                         |piece| {
                             let room = jobs_tx.capacity();
@@ -1142,7 +1162,8 @@ pub(crate) async fn execute(
                 let mut off = 0;
                 while off < size {
                     let len = (size - off).min(controls.settings.request_size as u64) as usize;
-                    let permit = credit(&budget, len, &cancelled).await?;
+                    let permit = credit(&budget, reserved.as_ref(), len, &cancelled).await?;
+                    let len = len.min(permit.num_permits() * GRANULE);
                     jobs_tx
                         .send(Job {
                             off,

@@ -94,7 +94,6 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 runtime.block_on(crate::s3::authorization::connect(args, options))?;
         }
         let args = &shared;
-        let resources = copy::session::Resources::new(args);
         let mut sessions = Sessions::default();
         // A paced stream budgets each range before requesting data. A
         // followed path stays pinned from admission through publication.
@@ -118,6 +117,11 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     .min(channel.maximum.unwrap_or(usize::MAX));
                 Slots::new(fixed, maximum)
             });
+        let live = slots
+            .as_ref()
+            .map_or_else(|| args.streams.concurrency(), |slots| slots.maximum)
+            .min(manifest.callbacks.len());
+        let resources = copy::session::Resources::for_entries(args, live);
         let result = (|| {
             // Containers are checked before either phase. Per-entry placement then
             // addresses its final path, without repeating a container's -new test.

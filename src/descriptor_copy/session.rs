@@ -55,40 +55,57 @@ impl Drop for LocalSession {
 }
 pub(crate) struct Resources {
     workers: Arc<Semaphore>,
+    first: Option<Arc<Semaphore>>,
+    pub(super) per_entry: usize,
     pub budget: Arc<Semaphore>,
     buffers: Mutex<VecDeque<Vec<u8>>>,
     bandwidth: Option<Arc<crate::bwlimit::BandwidthLimit>>,
 }
 impl Resources {
     pub fn new(args: &Args) -> Arc<Self> {
+        Self::for_entries(args, 1)
+    }
+
+    // Part of the existing window, enough to keep one pipe moving even
+    // when other callbacks have stopped consuming their buffered ranges.
+    pub(super) const RESERVED: usize = 64 << 10;
+
+    pub fn for_entries(args: &Args, live: usize) -> Arc<Self> {
         let workers = if args.transfer.connections_default {
-            let mut workers = args.automatic_worker_limit();
-            if args.streams.mapping_fd.is_some() {
-                // Every large entry starts its own range workers. Share
-                // one machine budget across the entire mapping, including
-                // streams promoted from an unknown-length producer. Only
-                // as many full requests as fit the shared byte window can
-                // make progress at once.
-                let request = args
-                    .transfer
-                    .tuning_options
-                    .unwrap_or_default()
-                    .streaming_request_size(super::CHUNK as u64, None)
-                    as usize;
-                workers = workers
-                    .min(BUFFER_BYTES.div_ceil(request))
-                    .min(crate::resources::Capacity::current().workers());
-                if let Some(files) = crate::resources::Descriptors::current() {
-                    workers = workers.min(files.source_workers(1));
-                }
-            }
-            workers
+            args.automatic_worker_limit()
         } else {
             args.transfer.connections
-        };
+        }
+        .min(Semaphore::MAX_PERMITS);
+        // A producer can be waiting at a barrier after a write. A
+        // consumer can be holding a lock across reads. Neither may
+        // depend on getting a worker back from a sibling. Reserve one
+        // per admitted entry within the user's worker limit. The live
+        // callback bound already budgets descriptors for that worker.
+        let first = if live > 1 { live.min(workers) } else { 0 };
+        let mut extra = workers - first;
+        if first != 0 && args.transfer.connections_default {
+            // Every large entry starts its own range workers. Share
+            // the remaining capacity across the entire mapping,
+            // including streams promoted from unknown-length input.
+            let request =
+                args.transfer
+                    .tuning_options
+                    .unwrap_or_default()
+                    .streaming_request_size(super::CHUNK as u64, None) as usize;
+            extra = extra
+                .min(BUFFER_BYTES.div_ceil(request))
+                .min(crate::resources::Capacity::current().workers());
+            if let Some(files) = crate::resources::Descriptors::current() {
+                extra = extra.min(files.source_workers(1));
+            }
+        }
+        let shared = BUFFER_BYTES - if first == 0 { 0 } else { live * Self::RESERVED };
         Arc::new(Self {
-            workers: Arc::new(Semaphore::new(workers.min(Semaphore::MAX_PERMITS))),
-            budget: Arc::new(Semaphore::new(BUFFER_BYTES / GRANULE)),
+            first: (first > 0).then(|| Arc::new(Semaphore::new(first))),
+            per_entry: extra + usize::from(first > 0),
+            workers: Arc::new(Semaphore::new(extra)),
+            budget: Arc::new(Semaphore::new(shared / GRANULE)),
             buffers: Mutex::new(VecDeque::new()),
             bandwidth: (args.transfer.bwlimit_bytes != 0).then(|| {
                 Arc::new(crate::bwlimit::BandwidthLimit::new(
@@ -266,12 +283,21 @@ impl Session {
     }
     pub(super) async fn worker_permit(
         &self,
+        id: usize,
         cancelled: &AtomicBool,
         draining: &AtomicBool,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
         // Queue once, before creating an OS thread. Entries waiting for shared
         // capacity must neither consume threads nor jump ahead of one another.
-        let acquire = self.resources.workers.clone().acquire_owned();
+        let permits = if id == 0 {
+            self.resources
+                .first
+                .as_ref()
+                .unwrap_or(&self.resources.workers)
+        } else {
+            &self.resources.workers
+        };
+        let acquire = permits.clone().acquire_owned();
         tokio::pin!(acquire);
         loop {
             anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
@@ -329,6 +355,13 @@ impl Session {
     }
     pub fn resources(&self) -> Arc<Resources> {
         self.resources.clone()
+    }
+
+    pub(super) fn reserved(&self) -> Option<Arc<Semaphore>> {
+        self.resources
+            .first
+            .as_ref()
+            .map(|_| Arc::new(Semaphore::new(Resources::RESERVED / GRANULE)))
     }
     pub fn recycle(&self, mut buffer: Vec<u8>) {
         let mut buffers = self.resources.buffers.lock().unwrap();

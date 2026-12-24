@@ -259,9 +259,26 @@ pub(crate) async fn execute(
 #[cfg(all(test, debug_assertions))]
 #[test]
 fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
+    use crate::process::CommandExt as _;
     use std::os::unix::ffi::OsStrExt;
+    // macOS checks the filesystem directly and never closes a duplicate
+    // writer. Use the same error injection on both paths in a child.
+    const FILE: &str = "fail-before-publish";
+    if std::env::var("SYQ_TEST_FAIL_WRITER_CLOSE").as_deref() != Ok(FILE) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "descriptor_copy::batch::failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes",
+                "--nocapture",
+            ])
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", FILE)
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
     let tmp = crate::test_support::tempdir().unwrap();
-    let old = tmp.path().join("old");
+    let old = tmp.path().join(FILE);
     let new = tmp.path().join("new");
     std::fs::write(&old, b"original").unwrap();
     let settings = Settings {
@@ -283,7 +300,6 @@ fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
             hash: settings.hash(b"content"),
         },
     });
-    crate::write_gate::FAIL_CLOSES.set(1);
     let crate::proto::Response::DescriptorBatch(replies) = super::file::Session::handle(
         &mut Default::default(),
         &Operation::Batch(items.into()),
