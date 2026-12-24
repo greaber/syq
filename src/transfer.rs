@@ -5308,9 +5308,12 @@ fn run_transfer(
             && args.transfer.bwlimit_bytes == 0
             && !progress.observations.enabled.load(Relaxed)
             && !may_be_network(root.filesystem.as_ref());
-        // Its absence is to stop the copy before it changes anything.
+        // Tests of what comes after that, or of a lack of TCP that is to stop
+        // the copy before it changes anything.
         #[cfg(debug_assertions)]
-        let sends_ahead = sends_ahead && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        let sends_ahead = sends_ahead
+            && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
+            && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,

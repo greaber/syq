@@ -154,9 +154,22 @@ fn a_next_upload_sends_what_has_changed_ahead() {
         );
         change(&t, "src/d0/f0", b"small", 1_600_000_007);
         copy(2, "wrote 1");
+        // It does not wait for more than fits along with the names.
+        let change_twelve = |seed: u64, second: i64| {
+            for i in 0..12 {
+                let path = format!("src/d{}/f{i}", i % 4);
+                change(&t, &path, &prng(1500, seed + i), second);
+            }
+        };
+        let other = [&large[..], b"other"].concat();
+        change(&t, "src/d0/large", &other, 1_600_000_008);
+        change_twelve(200, 1_600_000_008);
+        copy(13, "wrote 0");
+        change_twelve(300, 1_600_000_009);
+        copy(12, &format!("wrote 12{finished}"));
         // A new directory has to be made first.
-        change(&t, "src/d4/file", b"new", 1_600_000_008);
-        change(&t, "src/d0/f0", b"again", 1_600_000_009);
+        change(&t, "src/d4/file", b"new", 1_600_000_010);
+        change(&t, "src/d0/f0", b"again", 1_600_000_010);
         copy(2, "");
         copy(0, &format!("wrote 0{finished}"));
     }

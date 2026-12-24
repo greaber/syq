@@ -4,7 +4,7 @@
 //! An upload that was made before (`last_listing`) sends the files that have
 //! changed since. One that was not probably goes to a new directory. Then it
 //! sends all files if these are so few that the request takes no longer with
-//! them, whatever is there.
+//! them, whatever is there. So does one that will have to send more later.
 //!
 //! The plan is made as if nothing had been sent. For a file that the receiver
 //! has published already there is just nothing left to do (`Way::Ahead`), and
@@ -51,26 +51,31 @@ impl Offer<'_> {
             true => small_compare::patch_block(self.opts),
             false => u64::MAX,
         };
-        // Those that have changed, up to the size that is not compared by
-        // blocks, or all of them.
-        let expected = |entry: &Entry| match self.since {
-            Some(since) => (entry.ctime, entry.ctime_nsec) > since && entry.size <= largest,
-            None => true,
+        let files: Vec<_> = others
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == Kind::File)
+            .filter(|(_, entry)| self.since < Some((entry.ctime, entry.ctime_nsec)))
+            .collect();
+        // Blocks of a larger one are compared, and a syq sidecar gets a warning.
+        let can_go = |entry: &Entry| {
+            entry.size <= largest && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
         };
-        let files = others.iter().enumerate().filter(|(_, entry)| {
-            let name = split_name(&entry.path).1;
-            entry.kind == Kind::File && expected(entry) && !is_partial_name(OsStr::from_bytes(name))
-        });
+        // If this may be all that the copy sends, it can take as long as it would
+        // later. If not, the others would have to wait for it. Without a copy
+        // before, some of the files alone save nothing.
+        let is_all = files.iter().all(|(_, entry)| can_go(entry));
+        let (bytes, each) = match (self.since, is_all) {
+            (Some(_), true) => (self.bytes, 0),
+            (None, false) => (0, FILE_BYTES as u64),
+            _ => (room as u64, FILE_BYTES as u64),
+        };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
-        let (bytes, each) = match self.since {
-            Some(_) => (self.bytes, 0),
-            None => (room as u64, FILE_BYTES as u64),
-        };
-        for (index, entry) in files {
+        for (index, entry) in files.into_iter().filter(|(_, entry)| can_go(entry)) {
             taken = taken.saturating_add(entry.size + each);
             if taken > bytes || chosen.len() == FILES {
-                // Others send them, or some of them, after the plan.
+                // Workers send them, or some of them, after the plan.
                 chosen.clear();
                 break;
             }
