@@ -4516,12 +4516,13 @@ fn destination_file_state_uses_the_adopted_root_and_refuses_symlink_parents() {
         )
         .is_err());
     assert!(!outside.join("escaped").exists());
+    fs::write(dir.join("beside"), b"beside").unwrap();
     assert!(operations
         .hash_and_hold(
-            b"../outside",
+            b"../beside",
             &copy_id,
             MIN_HASH_BLOCK_BYTES,
-            1,
+            6,
             TargetCondition::Any
         )
         .is_err());

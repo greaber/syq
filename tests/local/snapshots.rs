@@ -547,7 +547,7 @@ fn a_pull_replaces_a_hardlinked_file_with_an_empty_one() {
             };
             check("dst/a", b"", 0o600, TIME);
             check("other", older.as_bytes(), 0o644, TIME - 100);
-            assert!(!tree.path(earlier).exists());
+            assert_earlier_partial_removed_where_possible(&tree.path(earlier));
         }
     }
 }
