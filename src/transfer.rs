@@ -6016,13 +6016,17 @@ fn run_transfer(
             // to the copied directory roots together decides whether pruning
             // could remove it.
             // One directory copied under its own name is all that is written
-            // to the container, and -R writes only the paths it keeps.
+            // to the container. -R writes and reads only the paths it keeps,
+            // often from a base that everything is below.
             let written = usize::from(srcs.len() == 1 && suffixes > 1);
-            if !args.relative
-                && relations.relations[written..]
-                    .iter()
-                    .any(|relation| *relation != DirectoryRelation::Separate)
-            {
+            let overlaps = |relation: &DirectoryRelation| match relation {
+                DirectoryRelation::Separate => false,
+                DirectoryRelation::Descendant if args.relative && !source.is_remote() => {
+                    keeps_paths_inside(&source.path, &dst.path, &args.selection.files_from_lines)
+                }
+                _ => true,
+            };
+            if relations.relations[written..].iter().any(overlaps) {
                 progress.partials_may_be_payload.store(true, Relaxed);
             }
             let relations = relations
@@ -7059,6 +7063,7 @@ fn run_transfer(
                 .selection
                 .clone(),
         );
+        st.note_partial_names(args.selection.files_from_lines.iter().map(Vec::as_slice));
         match st.scan_files_from(
             &mut *src_ctl,
             &src.path,
@@ -7993,6 +7998,28 @@ fn relative_outputs_inside_kept_paths(base: &[u8], destination: &[u8], kept: &[P
     })
 }
 
+/// For `-R` on one machine: whether a kept source path, `base/KEPT`, is inside
+/// `destination`. Anything it cannot tell counts as inside.
+fn keeps_paths_inside(base: &[u8], destination: &[u8], kept: &[PathBytes]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity =
+        |path: &std::path::Path| std::fs::metadata(path).map(|found| (found.dev(), found.ino()));
+    let base = crate::fsops::resolve(base);
+    let destination = match identity(&crate::fsops::resolve(destination)) {
+        Ok(destination) => destination,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    kept.iter().any(
+        |kept| match std::fs::canonicalize(base.join(OsStr::from_bytes(kept))) {
+            Ok(source) => source
+                .ancestors()
+                .any(|ancestor| identity(ancestor).map_or(true, |found| found == destination)),
+            // The copy reports a missing path.
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        },
+    )
+}
+
 /// The last line of a copy that stopped on an error while the progress
 /// display was shown.
 fn stopped_copy_footer(errors: u64) -> &'static str {
@@ -8861,6 +8888,11 @@ fn earlier_partials_notice(
     restricted: bool,
     directory: &[u8],
 ) -> String {
+    let clean = if may_be_payload {
+        "syq clean-partials -nv"
+    } else {
+        "syq clean-partials"
+    };
     let suggestion = || {
         let on = match destination {
             Endpoint::Remote(spec) if !spec.local_process => {
@@ -8876,13 +8908,12 @@ fn earlier_partials_notice(
         } else {
             ""
         };
-        let list = if may_be_payload { " -nv" } else { "" };
         Some(format!(
-            " with: syq clean-partials{list}{on}{end_options} {}",
+            " with: {clean}{on}{end_options} {}",
             shell_word(directory)?
         ))
     };
-    let command = suggestion().unwrap_or_else(|| " with syq clean-partials".into());
+    let command = suggestion().unwrap_or_else(|| format!(" with {clean}"));
     let (files, partials, them) = if files == 1 {
         ("1 file".to_owned(), "a partial file", "it")
     } else {

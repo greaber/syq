@@ -55,6 +55,8 @@ fn command_hints_only_supply_exact_operands() {
         notice.ends_with(" list leftover partials with: syq clean-partials -nv tree"),
         "{notice}"
     );
+    let notice = earlier_partials_notice(1, true, &Endpoint::local(), false, b"a\tb");
+    assert!(notice.ends_with(" with syq clean-partials -nv"), "{notice}");
 }
 
 #[test]

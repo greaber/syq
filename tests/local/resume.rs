@@ -234,7 +234,7 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
     // The command, where the source that is or could be named as a partial is,
     // what it is copied to, if it is, and where an earlier copy's partial is.
     type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, &'a str);
-    let cases: [Case; 9] = [
+    let cases: [Case; 11] = [
         (&["cp", SAVED, "--as", "y"], SAVED, Some("y"), "."),
         (
             &["cp", "--follow-src", "link", "--as", "y"],
@@ -255,7 +255,33 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             Some(SAVED),
             "sub",
         ),
-        // The same, with hard links to an earlier copy's file.
+        // The same with -R, which reads its paths one by one.
+        (
+            &[
+                "rsync",
+                "-aR",
+                "sub/./sub/y",
+                "sub/./.y.syq-tmp.aaaaaaaaaaaaaaaa",
+                "./",
+            ],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+            "sub",
+        ),
+        // Writes dst/named/y beside a path that is inside dst.
+        (
+            &[
+                "rsync",
+                "-aR",
+                "named/y",
+                "dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+                "dst/",
+            ],
+            "dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("dst/dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa"),
+            "dst/named",
+        ),
+        // The same as before, with hard links to an earlier copy's file.
         (
             &["cp", "--link-dest=old", "--srcs-in", "sub", "--into", "."],
             "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
@@ -346,6 +372,36 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             );
         }
     }
+}
+
+/// A mapping longer than what is planned at once names a file as a partial of
+/// one that is copied before the planner comes to it.
+#[test]
+fn a_long_mapping_keeps_the_partial_named_file_at_its_end() {
+    let t = Tmp::new();
+    let saved = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
+    write(&t.path("src/y"), &prng(2 * 1024 * 1024, 37));
+    write(&t.path("src/x"), b"new");
+    write(&t.path(&format!("dst/{saved}")), b"kept");
+    let names = (0..8192).map(|i| ("x", format!("many/{i}")));
+    let mapping: String = std::iter::once(("y", "y".to_owned()))
+        .chain(names)
+        .chain([("x", saved.to_owned())])
+        .map(|(src, dst)| {
+            let path = |value: &str| serde_json::json!({"encoding": "utf-8", "value": value});
+            let line = serde_json::json!({"src": path(src), "dst": path(&dst), "kind": "file"});
+            format!("{line}\n")
+        })
+        .collect();
+    write(&t.path("mapping"), mapping.as_bytes());
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args(["cp", "--mapping=mapping", "-C", "src", "--into", "dst"])
+        .args(["--if-exists=keep", "--no-progress"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path(&format!("dst/{saved}"))), b"kept", "{out:?}");
 }
 
 /// These copies follow a link, or copy from below the directory they write to,
