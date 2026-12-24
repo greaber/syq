@@ -84,7 +84,7 @@ pub(super) fn named(url: &Url) -> String {
         "signature" | "expires" | "policy" => dated,
         "sig" | "se" | "st" | "ske" | "skt" => azure,
         "jwt" => github,
-        "x-amz-security-token" | "x-amz-content-sha256" => s3,
+        "x-amz-security-token" | "x-amz-s3session-token" | "x-amz-content-sha256" => s3,
         _ => {
             let of = |prefix| name.strip_prefix(prefix).is_some_and(signs);
             s3 && of("x-amz-") || google && of("x-goog-")

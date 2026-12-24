@@ -49,6 +49,10 @@ fn a_new_signature_names_the_same_file() {
         "a?X-Amz-Signature=1&X-Amz-Credential=1&X-Amz-Security-Token=1&X-Amz-Content-Sha256=1",
         "a?X-Amz-Signature=2&X-Amz-Credential=2&X-Amz-Security-Token=2&X-Amz-Content-Sha256=2"
     ));
+    assert!(same(
+        "a?X-Amz-Signature=1&X-Amz-S3session-Token=1",
+        "a?X-Amz-Signature=2&X-Amz-S3session-Token=2"
+    ));
     for field in ["X-Amz-Asset", "X-Goog-Generation", "x-id"] {
         let link = |value| format!("a?X-Amz-Signature=1&X-Goog-Signature=1&{field}={value}");
         assert!(!same(&link(1), &link(2)), "{field}");
