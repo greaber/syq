@@ -1908,22 +1908,43 @@ fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
 /// OpenZFS can clone old data of what was cut out of a source just before.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
-fn a_source_on_zfs_is_settled_before_it_is_cloned() {
-    let t = Tmp::new();
+fn a_source_on_zfs_is_settled_or_not_left_to_the_kernel() {
     for update in [false, true] {
-        let new = prng(3 << 20, 79);
-        write(&t.path("src/file"), &new);
-        write(&t.path("dst/file"), &prng(5 << 20, 80));
-        let settled = t.path(if update { "updated" } else { "replaced" });
-        let out = in_place_copy(&t, update)
-            .env("SYQ_TEST_DESTINATION_ZFS", "1")
-            .env("SYQ_TEST_SETTLED_SOURCES", &settled)
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert!(read(&t.path("dst/file")) == new, "update {update}");
-        let settled = fs::read_to_string(&settled).unwrap();
-        assert!(settled.starts_with("settled\n"), "update {update}");
+        for zfs in ["synced", "unsynced"] {
+            for local in [false, true] {
+                let t = Tmp::new();
+                let new = prng(3 << 20, 79);
+                write(&t.path("src/file"), &new);
+                write(&t.path("dst/file"), &prng(5 << 20, 80));
+                let mut command = in_place_copy(&t, update);
+                if local {
+                    // Clones first, where that is possible.
+                    command.env("SYQ_TEST_COPY_LOCAL_FS", "local");
+                }
+                let out = command
+                    .env("SYQ_TEST_DESTINATION_ZFS", zfs)
+                    .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"))
+                    .env("SYQ_TEST_COPY_LOCAL_CLONES", t.path("clones"))
+                    .run()
+                    .unwrap();
+                assert_output_ok(&out);
+                let case = format!("update {update}, {zfs}, local {local}");
+                assert!(read(&t.path("dst/file")) == new, "{case}");
+                let asked = fs::read_to_string(t.path("settled")).unwrap();
+                let expected = if zfs == "synced" {
+                    "settled"
+                } else {
+                    "refused"
+                };
+                assert!(
+                    asked.lines().all(|line| line == expected),
+                    "{case}: {asked}"
+                );
+                if zfs == "unsynced" {
+                    assert!(!t.path("clones").exists(), "{case}");
+                }
+            }
+        }
     }
 }
 

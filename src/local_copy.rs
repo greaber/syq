@@ -3,7 +3,34 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
+use std::sync::OnceLock;
+use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
+
+/// What to do before the kernel clones or copies a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Nothing,
+    /// Ask ZFS for a hole, so that it writes out what is pending.
+    Ask,
+    /// ZFS answers without that, so it cannot be left to the kernel.
+    Refuse,
+}
+
+/// Both files are on filesystems with these types. `enabled` and `syncs` are the
+/// parameters `zfs_bclone_enabled` and `zfs_dmu_offset_next_sync` of ZFS, `None`
+/// if they cannot be read. It clones by default since 2.2.0, which does not have
+/// the first one, except for later versions of 2.2.
+fn before(types: [u32; 2], enabled: Option<bool>, syncs: Option<bool>) -> Before {
+    // An overlay can have ZFS below it, and 0 is one that cannot be told.
+    let zfs = [ZFS_SUPER_MAGIC, libc::OVERLAYFS_SUPER_MAGIC as u32, 0];
+    if enabled == Some(false) || !types.iter().all(|kind| zfs.contains(kind)) {
+        Before::Nothing
+    } else if syncs == Some(false) {
+        Before::Refuse
+    } else {
+        Before::Ask
+    }
+}
 
 /// Let ZFS write out what was cut out of `source` shortly before, by a
 /// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS clones those blocks
@@ -11,16 +38,44 @@ use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
 /// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
 /// To say where the next hole is, ZFS first writes out changes of the file. That
 /// takes no time if there are none, and a clone waits for other changes anyway.
-/// An overlay and FUSE pass the question on. The server of a network filesystem
-/// is not asked.
-pub(crate) fn settle(source: &File) {
-    if !crate::fsops::may_clone_on_zfs(source) {
-        return;
-    }
+/// Returns whether the kernel can copy the file then. The server of a network
+/// filesystem and what is behind FUSE are not asked.
+pub(crate) fn settle(source: &File, destination: &File) -> bool {
+    static PARAMETERS: OnceLock<[Option<bool>; 2]> = OnceLock::new();
+    let parameter = |name: &str| {
+        let value = std::fs::read(format!("/sys/module/zfs/parameters/{name}"));
+        value.ok().map(|value| value.trim_ascii() != b"0")
+    };
+    let kind = |file| {
+        crate::fsops::opened_file_system(file).map_or(0, |(_, traits)| traits.file_system_type)
+    };
+    // Most copies end here.
+    let types = [kind(source), kind(destination)];
     #[cfg(debug_assertions)]
-    let _ = crate::fsops::record_test_event("SYQ_TEST_SETTLED_SOURCES", format_args!("settled"));
-    // An answer is of no use here, and what cannot answer has no holes.
-    let _ = crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE);
+    let test = std::env::var("SYQ_TEST_DESTINATION_ZFS").ok();
+    #[cfg(not(debug_assertions))]
+    let test: Option<String> = None;
+    let next = match test.as_deref() {
+        Some("unsynced") => Before::Refuse,
+        Some(_) => Before::Ask,
+        None if before(types, None, None) == Before::Nothing => Before::Nothing,
+        None => {
+            let [enabled, syncs] = *PARAMETERS
+                .get_or_init(|| ["zfs_bclone_enabled", "zfs_dmu_offset_next_sync"].map(parameter));
+            before(types, enabled, syncs)
+        }
+    };
+    let settled = match next {
+        Before::Nothing => return true,
+        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE).is_ok(),
+        Before::Refuse => false,
+    };
+    #[cfg(debug_assertions)]
+    let _ = crate::fsops::record_test_event(
+        "SYQ_TEST_SETTLED_SOURCES",
+        format_args!("{}", if settled { "settled" } else { "refused" }),
+    );
+    settled
 }
 
 /// Try the exact planned range before scheduling any physical source reads.
@@ -33,7 +88,9 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     if std::env::var_os("SYQ_TEST_LOCAL_READ_AHEAD").is_some() {
         return false;
     }
-    settle(source);
+    if !settle(source, destination) {
+        return false;
+    }
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
         src_offset: 0,
@@ -301,6 +358,46 @@ fn shared_extents(file: &File, offset: u64, length: u64) -> Option<Vec<(u64, u64
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn zfs_is_asked_before_it_clones() {
+        let zfs = ZFS_SUPER_MAGIC;
+        let overlay = libc::OVERLAYFS_SUPER_MAGIC as u32;
+        for (types, enabled, syncs, expected) in [
+            ([zfs, zfs], Some(true), Some(true), Before::Ask),
+            // As in 2.2.0, or where the parameters are hidden.
+            ([zfs, zfs], None, None, Before::Ask),
+            ([overlay, zfs], None, Some(true), Before::Ask),
+            ([0, overlay], Some(true), None, Before::Ask),
+            // It would not wait.
+            ([zfs, zfs], Some(true), Some(false), Before::Refuse),
+            ([zfs, overlay], None, Some(false), Before::Refuse),
+            // It does not clone at all, or not between these two.
+            ([zfs, zfs], Some(false), Some(false), Before::Nothing),
+            (
+                [zfs, XFS_SUPER_MAGIC],
+                Some(true),
+                Some(true),
+                Before::Nothing,
+            ),
+            ([BTRFS_SUPER_MAGIC, zfs], None, Some(false), Before::Nothing),
+            (
+                [XFS_SUPER_MAGIC; 2],
+                Some(true),
+                Some(false),
+                Before::Nothing,
+            ),
+            (
+                [libc::NFS_SUPER_MAGIC as u32; 2],
+                None,
+                None,
+                Before::Nothing,
+            ),
+        ] {
+            let found = before(types, enabled, syncs);
+            assert_eq!(found, expected, "{types:x?} {enabled:?} {syncs:?}");
+        }
+    }
 
     fn create(tree: &tempfile::TempDir, name: &str) -> File {
         File::options()
