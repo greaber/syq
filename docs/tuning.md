@@ -119,17 +119,22 @@ upload. See [Retries](object-storage.md#retries).
 With objects in several parts, syq usually copies 32 at a time if each has
 many parts, and up to 256 if most have only one or a few. On long copies
 to or from a distant service, a few larger files among thousands of small
-ones can still leave room for up to 512 simultaneous requests. For this
-estimate, syq sets aside 64 KiB per object in progress and allows 224 MiB
-in all for the extra data in the larger files, even if they come together.
+ones can still leave room for more requests. Within the 256 MiB budget
+for data, syq allows 64 KiB for each object in progress and enough for
+all the larger files' extra bytes, even if they come together.
 
-When copying within one service, syq can also try up to 512 requests if
-the objects are at most 64 KiB each. It goes back to 256 if a later page
-shows a larger object. Copies from a mapping keep their usual limits.
+When copying within one service, syq can also try more than 256 requests
+if the objects are at most 64 KiB each. It goes back to 256 if a later
+page shows a larger object. Copies from a mapping keep their usual limits.
 
-In both cases, syq adds connections gradually and cuts back if they do
-little. More connections may be open than are in use. Such a copy can
-take a few hundred megabytes of memory. Use
+In both cases, syq adds requests gradually and cuts back if they do
+little. The room to grow depends on the open-file limit and, on Linux,
+the memory available at the start. With enough descriptors and mostly
+small files, 3 GiB can allow 512 requests, 4 GiB can allow 1,024 and
+6 GiB or more can allow 2,048. Before opening a new connection, syq may
+wait up to one round trip for one that is already opening.
+More connections may be open than are in use. Such a copy can take
+several hundred megabytes of memory. Use
 `--resource-limits s3-objects=32` to keep fewer files in progress, or
 `--resource-limits s3-requests=100` to limit the connections in use.
 

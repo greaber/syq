@@ -12,7 +12,7 @@
 //! queue on the link, at the service or in this process.
 //!
 //! - While N fills the limit, the limit doubles, and once a change has been
-//!   undone, beyond the original ceiling, or from the start of a batch
+//!   undone, above a newly raised 256-request ceiling, or from the start of a batch
 //!   that planning asks to grow gradually, grows by an eighth.
 //! - A step up that gains too little rate in two windows is undone to what
 //!   the new rate needs at the old rate per request. Steps down by an eighth
@@ -417,7 +417,6 @@ impl Tuning {
         self.requests.open(opening, ceiling, move || ahead.cost());
         true
     }
-    #[cfg(test)]
     pub fn ahead(&self) -> &Arc<super::client::Ahead> {
         &self.control.ahead
     }
@@ -1508,7 +1507,7 @@ impl Budget {
         if max == previous {
             return;
         }
-        if max > previous {
+        if max > previous && max > DEFAULT_CEILING {
             control.policy.double_to.get_or_insert(previous);
         }
         if let Some(pressure) = &mut state.pressure {

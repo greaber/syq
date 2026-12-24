@@ -142,8 +142,8 @@ async fn later_pages_give_a_download_room_to_grow_in_small_steps() {
     }
     // Keep what was measured, doubling only as far as the original ceiling.
     assert_eq!(requests.limit(), 32);
-    if start.room.unwrap() >= 1024 && crate::s3::tuning::initial_memory() >= 2 << 30 {
-        assert_eq!(requests.capacity(), 512);
+    if start.room.unwrap() >= 1024 && crate::s3::tuning::initial_memory() >= 3 << 30 {
+        assert!(requests.capacity() >= 512);
     }
     for expected in [64, 128, 256, 288] {
         let mut batch = Vec::new();
@@ -172,15 +172,12 @@ fn larger_downloads_together_lower_the_ceiling_before_the_next_page() {
     start.send(&engine, job(120 * MIB)).unwrap();
     let requests = &engine.tuning.requests;
     let room = start.room.unwrap();
-    let expected = if room < 1024 || crate::s3::tuning::initial_memory() < 2 << 30 {
-        256
-    } else {
-        512
-    };
-    assert_eq!(requests.capacity(), expected);
-    requests.set_limit(expected);
+    if room >= 1024 && crate::s3::tuning::initial_memory() >= 3 << 30 {
+        assert!(requests.capacity() >= 512);
+    }
+    requests.set_limit(requests.capacity());
     // Neither a new page nor a new largest object. Together they no
-    // longer fit beside 512 small objects.
+    // longer leave room for even one more step.
     start.send(&engine, job(120 * MIB)).unwrap();
     assert_eq!(requests.capacity(), 256);
     assert_eq!(requests.limit(), 256);

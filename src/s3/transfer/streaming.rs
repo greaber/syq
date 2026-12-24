@@ -816,6 +816,7 @@ impl Engine {
             if small && work.job.size > fast::SMALL_PAYLOAD {
                 small = false;
                 let usual = fast::PARTS_IN_PROGRESS;
+                self.tuning.ahead().wait_for_pool(false);
                 self.tuning.requests.fit(usual, usual);
             }
             let engine = self.clone();

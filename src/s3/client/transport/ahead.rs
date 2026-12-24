@@ -11,7 +11,7 @@
 //! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
 //! each other that all handshakes fit into the time that these save, the others go on
 //! as well. Otherwise each waits until a request takes it.
-use super::{super::super::diagnostics, Connecting, Stream};
+use super::{super::super::diagnostics, pool, Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Parts, PathAndQuery};
 use std::{
@@ -67,6 +67,8 @@ struct State {
     to: Option<http::Uri>,
     moved: bool,
     round: Option<Duration>,
+    /// Allow requests to wait briefly for connections already on their way.
+    reuse: Option<pool::Openings>,
     /// How many connections have been opened to there, and those among them that no
     /// request has taken yet, with the time when they were opened.
     opened: usize,
@@ -204,6 +206,14 @@ impl Future for Opening {
 }
 
 impl Ahead {
+    pub fn wait_for_pool(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap();
+        if enabled {
+            state.reuse.get_or_insert_default();
+        } else {
+            state.reuse = None;
+        }
+    }
     pub(super) fn opens_with(
         &self,
         open: impl Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync + 'static,
@@ -263,10 +273,13 @@ impl Ahead {
         })
     }
     /// A request goes to `to`.
-    pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
+    pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) -> Option<pool::Wait> {
         let mut state = self.state.lock().unwrap();
         state.lead(to);
         self.open(&mut state);
+        let reuse = state.reuse.as_ref()?;
+        let round = state.round?;
+        state.leads(to).then(|| reuse.wait(round))
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {

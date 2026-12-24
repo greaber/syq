@@ -1319,6 +1319,19 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+#[test]
+fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
+    let mut mix = Mix::default();
+    assert_eq!(mix.room(2 << 30, 4096), 0);
+    assert_eq!(mix.room(3 << 30, 4096), 512);
+    assert_eq!(mix.room(4 << 30, 4096), 1024);
+    assert_eq!(mix.room(8 << 30, 1600), 800);
+    mix.excess = 216 << 20;
+    assert_eq!(mix.room(8 << 30, 4096), 640);
+    mix.excess = u64::MAX;
+    assert_eq!(mix.room(u64::MAX, 4096), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
     crate::raise_nofile();
@@ -1348,11 +1361,9 @@ async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
         } else {
             256
         };
-        let expected = if room < 1024 || tuning::initial_memory() < 2 << 30 {
-            usual
-        } else {
-            512
-        };
+        let memory = tuning::initial_memory();
+        let available = Mix::default().room(memory, room);
+        let expected = if available >= 288 { available } else { usual };
         let workers = engine.object_workers(sizes()).unwrap();
         assert_eq!(workers.objects, expected, "{route} {other}");
         assert_eq!(engine.tuning.request_capacity(), expected);
@@ -1376,6 +1387,13 @@ async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
         fixed.tuning.observe_control(Duration::from_millis(150));
         assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
         assert_eq!(fixed.tuning.request_capacity(), usual);
+
+        if expected > 400 {
+            let (limited, _temp) = route_engine(route, &["--resource-limits=s3-requests=400"]);
+            limited.tuning.observe_control(round);
+            assert_eq!(limited.object_workers(sizes()).unwrap().objects, 400);
+            assert_eq!(limited.tuning.request_capacity(), 400);
+        }
     }
 }
 

@@ -47,9 +47,12 @@ async fn server_copies_fit_a_larger_object_after_the_sample() {
             assert_eq!(capacity, 512);
         } else if last > fast::SMALL_PAYLOAD {
             assert_eq!(capacity, 256);
-        } else if tuning::initial_memory() >= 2 << 30 {
+        } else if tuning::initial_memory() >= 3 << 30 {
             let room = tuning::small_object_capacity(0).unwrap();
-            assert_eq!(capacity, if room < 1024 { 256 } else { 512 });
+            if room >= 1024 {
+                assert!(capacity >= 512);
+            }
+            assert!(capacity <= 256.max(room / 2));
         }
     }
 }

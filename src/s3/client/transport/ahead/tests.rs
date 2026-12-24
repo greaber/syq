@@ -92,6 +92,72 @@ fn unused(ahead: &Ahead) -> usize {
 }
 const ANY: Duration = Duration::ZERO;
 
+/// When the first connection is free before the second has opened, the
+/// third request can wait for it too. Both still get their answers.
+#[tokio::test]
+async fn a_request_can_take_a_connection_while_another_is_opening() {
+    let (service, ahead) = (Service::start().await, ahead(ANY));
+    let client = http_client_for(ahead.clone(), None, false);
+    let uri = service.url.parse().unwrap();
+    assert!(ahead.asked(&uri).is_none());
+    ahead.connected(&uri, Duration::from_secs(1));
+    ahead.wait_for_pool(true);
+    let spare = || {
+        ahead
+            .state
+            .lock()
+            .unwrap()
+            .reuse
+            .as_ref()
+            .unwrap()
+            .available()
+    };
+    let fetch = || get(&client, &service.url);
+    let mut first = std::pin::pin!(fetch());
+    // Drive the first request up to the point where it waits for an answer.
+    tokio::select! {
+        _ = &mut first => panic!("no answer yet"),
+        () = Service::settle(&service.connections, 1) => {}
+    }
+    let stalled = tokio::spawn(std::future::pending());
+    let turn = Turn(Together::new(1, ANY), 0);
+    ahead
+        .state
+        .lock()
+        .unwrap()
+        .unused
+        .push_back((Instant::now(), Opening(stalled, turn)));
+    let mut second = std::pin::pin!(fetch());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(unused(&ahead), 0);
+    // Let hyper reuse the first connection while the other stays stalled.
+    service.answers.add_permits(1);
+    tokio::select! {
+        _ = &mut second => panic!("only the first was answered"),
+        result = &mut first => result.unwrap(),
+    };
+    tokio::select! {
+        _ = &mut second => panic!("only the first was answered"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("the connection never went into the background"),
+        () = async {
+            while spare() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    let mut third = std::pin::pin!(fetch());
+    assert!(futures_util::poll!(&mut third).is_pending());
+    assert_eq!(spare(), 0);
+    service.answers.add_permits(2);
+    let (second, third) = tokio::join!(second, third);
+    second.unwrap();
+    third.unwrap();
+    Service::settle(&service.connections, 1).await;
+    assert_eq!(spare(), 1);
+    ahead.wait_for_pool(false);
+    assert!(ahead.asked(&uri).is_none());
+}
+
 /// While the first request waits for its answer, connections are opened for those that
 /// will follow, but only if the service is far away.
 #[tokio::test]
