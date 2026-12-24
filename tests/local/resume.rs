@@ -430,7 +430,7 @@ fn a_copy_that_writes_beside_no_source_removes_partials() {
         (&["rsync", "-aR", "a/project/y", "dst/"], "dst/a/project"),
     ] {
         let t = Tmp::new();
-        let data = prng(2 * 1024 * 1024, 31);
+        let data = prng(6 * 1024 * 1024, 31);
         write(&t.path("a/project/y"), &data);
         std::os::unix::fs::symlink("a/project/y", t.path("link")).unwrap();
         std::os::unix::fs::symlink("a/project", t.path("linked")).unwrap();

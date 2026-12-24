@@ -441,9 +441,8 @@ still active or syq can't tell, as on macOS and network filesystems, syq
 leaves them and reports how many files have leftovers. It does the same when
 one of them could be a file the copy itself reads or writes: when a source
 file has such a name, or the source and destination directories overlap.
-Partial files of small files, which only a killed copy leaves, can stay
-without a report. Let all copies into the directory finish, then preview the
-cleanup.
+Partial files of files of a few MiB or less can stay without a report. Let all
+copies into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup
