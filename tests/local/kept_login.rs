@@ -696,9 +696,9 @@ fn a_login_in_use_outlasts_the_process_that_keeps_sessions() {
     assert!(!log.contains("is told to end"), "{log}");
 }
 
-/// Runs syq and gives it the hello. Then it makes the file `greeted` once that is
-/// answered, and `holds` the session without giving syq anything else, or ends
-/// it.
+/// Runs syq and gives it the hello. Once that is answered, it `holds` the session
+/// without giving syq anything else, or `ends` it. It makes the file `greeted`
+/// when it holds it, or has ended it.
 #[cfg(debug_assertions)]
 const GREETS: &str = r#"
 import os, select, subprocess, sys
@@ -713,11 +713,14 @@ def relay(source, target, wait):
         wait = 0.5
 relay(0, syq.stdin.fileno(), 30)
 relay(syq.stdout.fileno(), 1, 30)
-open(marker, 'w').close()
-while then == 'holds' and select.select([0], [], [], 30)[0] and os.read(0, 65536):
-    pass
+if then == 'holds':
+    open(marker, 'w').close()
+    while select.select([0], [], [], 30)[0] and os.read(0, 65536):
+        pass
 syq.stdin.close()
 syq.wait()
+if then == 'ends':
+    open(marker, 'w').close()
 "#;
 
 /// What `remote_syq` does with `GREETS`.
@@ -763,6 +766,8 @@ fn a_command_opens_its_own_session_if_none_waits() {
         wait_for("the session", Duration::from_secs(30), || {
             server.t.path(done).exists()
         });
+        // Its ssh ends after it.
+        std::thread::sleep(Duration::from_millis(300));
         copy_keeping_sessions(&server, "second", "60", &program);
         assert_eq!(sessions(&server).1, 0, "{done}");
         let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
