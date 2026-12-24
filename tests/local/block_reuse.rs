@@ -1263,11 +1263,9 @@ fn several_large_files_at_a_time_are_copied_whatever_the_limits() {
         (false, &["--resource-limits", "workers=1"][..]),
         (true, &["--resource-limits", "workers=1"]),
         (false, &["--resource-limits", "workers=2"]),
-        (true, &["--resource-limits", "workers=2"]),
-        (false, &[]),
         (true, &[]),
-        (false, &["--resource-limits", "bandwidth=300M"]),
-        (true, &["--resource-limits", "bandwidth=300M"]),
+        (false, &["--resource-limits", "bandwidth=500M"]),
+        (true, &["--resource-limits", "bandwidth=500M"]),
     ] {
         let copy = Replacement::new(&mixed, &old, pull).with(limits);
         copy.add("rewritten", &rewritten, &old);

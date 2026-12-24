@@ -111,8 +111,8 @@ struct Search {
     backward: bool,
     /// Windows that may still bring little before this direction is given up.
     credit: u32,
-    /// How much farther on in the old file contents were found last, and where
-    /// that ended.
+    /// How much farther on in the old file contents were found last, and the
+    /// place there up to which it went.
     shift: i64,
     near: u64,
     /// The chunks of each segment of the old file, if they have arrived.
@@ -424,14 +424,11 @@ impl Worker {
                 self.sched.range_work(idx, None),
                 crate::sched::RangeWork::Cancelled
             );
-            if flow.cancelled
-                || flow.refused
-                || self.hands_back_ranges()
-                || self.sched.queued_bytes_of(idx) >= QUEUED
-            {
+            if flow.cancelled || flow.refused {
                 return Ok(());
             }
-            self.ask_for_chunks(job, search, flow)?;
+            let goes_on = !self.hands_back_ranges() && self.sched.queued_bytes_of(idx) < QUEUED;
+            self.ask_for_chunks(job, search, flow, goes_on)?;
             let Some(window) = flow.windows.front() else {
                 return Ok(());
             };
@@ -452,9 +449,10 @@ impl Worker {
         job: &WorkerJob,
         search: &mut Search,
         flow: &mut Flow,
+        goes_on: bool,
     ) -> Result<()> {
         let most = if search.credit > 2 { WINDOWS_AHEAD } else { 1 };
-        while flow.windows.len() < most {
+        while goes_on && flow.windows.len() < most {
             let Some(span) = search.next(&mut flow.left) else {
                 break;
             };

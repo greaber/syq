@@ -245,11 +245,15 @@ file it replaces. By default, copies between machines reuse matching
 blocks, so a change sends little more than what is new. That also goes for
 blocks that an insertion or a removal has moved, as in a database dump or an
 archive. Syq looks for those in files of 1 MiB or more whose size has changed,
-unless the network is likely to be faster than the search. A download sends
-more around each change than an upload does. Blocks that moved are not found
-with `--in-place=update`, `--sparse`, `--link-dest`, expected hashes or tuning
-options, nor in signed copies between servers and copies through
-[receiving](receive.md).
+unless the network is likely to be faster than the search. Around each change,
+it sends a block or two of 64 KiB, and more in a download.
+
+Syq does not find every block that moved: not behind several large new parts,
+nor where contents moved much farther than the file changed in size. A copy that
+goes on from an earlier partial file only looks there. And syq does not look for
+moved blocks at all with `--in-place=update`, `--sparse`, `--link-dest`,
+expected hashes or tuning options, nor in signed copies between servers and
+copies through [receiving](receive.md).
 
 | Strategy | Behavior |
 |---|---|
