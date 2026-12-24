@@ -75,7 +75,7 @@ fn in_one_case(decomposed: &str) -> impl Iterator<Item = char> + '_ {
 /// how their letters are composed, or in the dots and spaces at their end. Unlike
 /// `spelling`, it tells names apart that differ in an accent or a sign, as file
 /// systems do.
-pub(super) struct Alike {
+pub(crate) struct Alike {
     seed: u64,
     /// What letters beyond ASCII come to, which takes long to find out. Each has one
     /// place, which it can share with others.
@@ -215,7 +215,7 @@ fn lower(word: u64) -> u64 {
 }
 
 impl Alike {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::hash::{BuildHasher, Hasher};
         Self {
             // Nobody can choose names so that many get one number.
@@ -233,14 +233,19 @@ impl Alike {
     }
 
     /// The number of `name` in a directory with the number `directory`.
-    pub(super) fn number(&mut self, directory: u64, name: &[u8]) -> u64 {
+    pub(crate) fn number(&mut self, directory: u64, name: &[u8]) -> u64 {
         let mut number = directory ^ self.seed;
         let mut bytes = name;
         if !name.is_ascii() {
-            // What is no text can only be one with another in its ASCII part.
             if let Some((len, marks)) = self.spell(name) {
                 number = number.wrapping_add(marks);
                 bytes = &self.text[..len];
+            } else {
+                // It can be in an older encoding. In most, this bit is the case of a letter.
+                let bit = |byte: &u8| if *byte < 0xc0 { *byte } else { *byte | 0x20 };
+                self.text.clear();
+                self.text.extend(name.iter().map(bit));
+                bytes = &self.text;
             }
         }
         // FAT and Windows leave these out.
@@ -326,7 +331,7 @@ impl Alike {
 /// How two names differ, if a file system either keeps apart all that differ so, or
 /// none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Way {
+pub(crate) enum Way {
     /// In the case of letters. There is a bit for each alphabet with such letters: some
     /// file systems leave out case only in ASCII or in Latin-1. If the names are two
     /// entries, case counts in one of the alphabets, and so they are with all names
@@ -337,7 +342,11 @@ pub(super) enum Way {
 }
 
 impl Way {
-    pub(super) fn between(one: &[u8], other: &[u8]) -> Option<Self> {
+    /// None if this cannot be said, and if they do not differ.
+    pub(crate) fn between(one: &[u8], other: &[u8]) -> Option<Self> {
+        if one == other {
+            return None;
+        }
         if one.is_ascii() && other.is_ascii() {
             return one.eq_ignore_ascii_case(other).then_some(Self::Case(1));
         }
@@ -377,7 +386,7 @@ impl Way {
     }
 
     /// How all of `names` differ from each other.
-    pub(super) fn among(names: &[&[u8]]) -> Option<Self> {
+    pub(crate) fn among(names: &[&[u8]]) -> Option<Self> {
         let (first, others) = names.split_first()?;
         let mut ways = others.iter().map(|other| Self::between(first, other));
         let way = ways.next()??;
@@ -386,6 +395,44 @@ impl Way {
         let all = others.len() == 1 || !several && ways.all(|other| other == Some(way));
         all.then_some(way)
     }
+
+    /// More names that differ from `name` in one letter and in this way.
+    pub(crate) fn spellings(self, name: &[u8]) -> Vec<Vec<u8>> {
+        let (Self::Case(alphabets), Ok(name)) = (self, std::str::from_utf8(name)) else {
+            return Vec::new();
+        };
+        let letters = name.char_indices().rev();
+        let letters = letters.filter(|(_, letter)| alphabet(*letter) & alphabets != 0);
+        let others = letters.filter_map(|(at, letter)| {
+            let other = other_case(letter)?.to_string();
+            Some([&name[..at], &other, &name[at + letter.len_utf8()..]].concat())
+        });
+        others.map(String::into_bytes).collect()
+    }
+}
+
+/// How much two names that look alike are so: most if they differ only in how letters are
+/// composed, and least if not only in that and in case.
+pub(crate) fn likeness(one: &[u8], other: &[u8]) -> u8 {
+    let decomposed = |name| {
+        let name = std::str::from_utf8(name).ok()?;
+        Some(DecomposingNormalizerBorrowed::new_nfd().normalize(name))
+    };
+    let (Some(one), Some(other)) = (decomposed(one), decomposed(other)) else {
+        return 0;
+    };
+    let in_case = in_one_case(&one).eq(in_one_case(&other));
+    u8::from(in_case) + u8::from(one == other)
+}
+
+/// `letter` in the other case, if that is another letter in the same alphabet.
+fn other_case(letter: char) -> Option<char> {
+    let cases = letter.to_lowercase().chain(letter.to_uppercase());
+    let mut others = cases.filter(|other| *other != letter);
+    let other = others.next().filter(|_| others.next().is_none())?;
+    let same =
+        alphabet(other) == alphabet(letter) && other.to_lowercase().eq(letter.to_lowercase());
+    same.then_some(other)
 }
 
 /// Whether `letter` has been in Unicode since 2.0, and is not a special case. Then all
@@ -415,7 +462,7 @@ fn alphabet(letter: char) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_at, spelling, Alike, Way};
+    use super::{letter_at, likeness, spelling, Alike, Way};
 
     #[test]
     fn names_that_are_one_somewhere_get_one_number() {
@@ -452,6 +499,29 @@ mod tests {
             let numbers: Vec<_> = numbers.collect();
             assert!(numbers.iter().all(|it| *it == numbers[0]), "{names:?}");
         }
+    }
+
+    #[test]
+    fn names_in_older_encodings_can_differ_in_case() {
+        let mut alike = Alike::new();
+        let names = [&b"\xc9t\xe9.txt"[..], b"\xe9T\xc9.TXT"];
+        let [one, other] = names.map(|name| alike.number(7, name));
+        assert_eq!(one, other);
+        assert_eq!(Way::between(names[0], names[1]), None);
+    }
+
+    #[test]
+    fn the_most_alike_differs_in_composition_only() {
+        for (one, other, much) in [
+            ("\u{e9}\u{fe0f}", "e\u{301}\u{fe0f}", 2),
+            ("\u{e9}", "E\u{301}", 1),
+            ("file", "FILE", 1),
+            ("file", "file.", 0),
+            ("\u{fe0f}\u{e9}", "\u{e9}\u{fe0f}", 0),
+        ] {
+            assert_eq!(likeness(one.as_bytes(), other.as_bytes()), much, "{one:?}");
+        }
+        assert_eq!(likeness(b"\xc9", b"\xe9"), 0);
     }
 
     #[test]
@@ -492,7 +562,14 @@ mod tests {
             number(1, name.into());
         }
         // Not text, and the same name elsewhere.
-        for name in [&b"\xff"[..], b"\xfe", b"\xff\xfe", b"a\xffb"] {
+        for name in [
+            &b"\xff"[..],
+            b"\xfe",
+            b"\xff\xfe",
+            b"a\xffb",
+            b"\x80",
+            b"\xa0",
+        ] {
             number(1, name.to_vec());
             number(2, name.to_vec());
         }
@@ -581,6 +658,29 @@ mod tests {
             (["a\u{e9}b", "A\u{c9}b", "a\u{c9}B"], None),
         ] {
             assert_eq!(Way::among(&names.map(str::as_bytes)), way, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn another_spelling_differs_in_one_letter_and_in_the_same_way() {
+        for (one, other, spellings) in [
+            ("a1b", "A1b", &["a1B", "A1b"][..]),
+            ("A", "a", &["a"]),
+            // Only letters of the alphabets in which they differ.
+            ("\u{e9}t", "\u{c9}t", &["\u{c9}t"]),
+            ("\u{e9}t", "\u{c9}T", &["\u{e9}T", "\u{c9}t"]),
+            // One that changes into another alphabet, or into two letters.
+            ("\u{ff}\u{e0}", "\u{ff}\u{c0}", &["\u{ff}\u{c0}"]),
+            ("\u{df}\u{e0}", "\u{df}\u{c0}", &["\u{df}\u{c0}"]),
+            ("e\u{301}", "\u{e9}", &[]),
+        ] {
+            let way = Way::between(one.as_bytes(), other.as_bytes()).unwrap();
+            let found = way.spellings(one.as_bytes());
+            let found: Vec<_> = found
+                .iter()
+                .map(|name| str::from_utf8(name).unwrap())
+                .collect();
+            assert_eq!(found, spellings, "{one:?} {other:?}");
         }
     }
 

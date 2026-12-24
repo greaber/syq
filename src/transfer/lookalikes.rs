@@ -13,7 +13,7 @@ use super::{join, ok, source_request_bytes, SOURCE_BATCH_PATH_BYTES};
 use crate::conn::Conn;
 use crate::output::display_name;
 use crate::progress::Progress;
-use crate::proto::{FoundName, PathBytes, Request, Response};
+use crate::proto::{NameVerdict, PathBytes, Request, Response};
 use anyhow::{bail, Context, Result};
 use std::collections::{hash_map, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -164,10 +164,11 @@ impl Hasher for Numbered {
     }
 }
 
-/// What to look at if a move puts files at `paths`.
-pub(crate) fn among<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Vec<Look> {
+/// What to look at if a move puts something at `paths`, each with whether that is a
+/// directory.
+pub(crate) fn among<'a>(paths: impl Iterator<Item = (&'a [u8], bool)>) -> Vec<Look> {
     let mut names = Names::new(false);
-    paths.for_each(|path| names.add(path, false));
+    paths.for_each(|(path, is_directory)| names.add(path, is_directory));
     names.finish()
 }
 
@@ -184,36 +185,36 @@ fn leave_one_for_each_way(looks: &mut Vec<Look>) {
     }
 }
 
-/// All paths of `looks`, in order.
-pub(crate) fn paths(looks: &[Look]) -> Vec<PathBytes> {
-    looks.iter().flat_map(|look| look.paths.clone()).collect()
+/// The paths of `looks`, and how many each has.
+pub(crate) fn paths(looks: &[Look]) -> (Vec<PathBytes>, Vec<u32>) {
+    let paths = looks.iter().flat_map(|look| look.paths.clone()).collect();
+    let sizes = looks.iter().map(|look| look.paths.len() as u32).collect();
+    (paths, sizes)
 }
 
-/// Fail the copy if what was `found` at the paths of `looks` beneath `root` shows that
-/// two names are one entry: then one source is not there, and a move that fails removes
-/// none.
+/// Fail the copy if the `verdicts` about `looks` beneath `root` are that two names are one
+/// entry, or that one is missing: then one source is not there, and a move that fails
+/// removes none.
 pub(crate) fn report_conflicts(
     looks: &[Look],
-    found: Vec<Option<FoundName>>,
+    verdicts: &[NameVerdict],
     root: &[u8],
     progress: &Progress,
 ) -> Result<()> {
-    let shown = |path: &[u8]| display_name(&join(root, path)).into_owned();
     let failed = progress.errors.load(Relaxed) > 0;
-    let mut found = found.into_iter();
-    for look in looks {
-        let entries: Vec<_> = found.by_ref().take(look.paths.len()).collect();
-        let (one, other) = match look.one_entry(&entries) {
-            Ok(Some(conflict)) => conflict,
-            Ok(None) => continue,
-            // That it was not copied has been said.
-            Err(_) if failed => continue,
-            Err(path) => bail!("{} is not there", shown(path)),
+    for (look, verdict) in looks.iter().zip(verdicts) {
+        let shown = |at: u32| {
+            let path = look.paths.get(at as usize).context("no such name")?;
+            let path = join(root, &[&path[..], &look.beneath].concat());
+            anyhow::Ok(display_name(&path).into_owned())
         };
-        let [one, other] = [one, other].map(|at| {
-            let path = [&look.paths[at][..], &look.beneath].concat();
-            shown(&path)
-        });
+        let (one, other) = match *verdict {
+            NameVerdict::Apart => continue,
+            // That it was not copied has been said.
+            NameVerdict::Missing(_) if failed => continue,
+            NameVerdict::Missing(at) => bail!("{} is not there", shown(at)?),
+            NameVerdict::One(one, other) => (shown(one)?, shown(other)?),
+        };
         let more = match look.more {
             0 => String::new(),
             1 => ", and likewise for one more such name".into(),
@@ -679,31 +680,6 @@ impl Look {
             more: 0,
         }
     }
-
-    /// Two of the paths that are one entry, going by what was found at each. An error
-    /// is a path at which there is nothing.
-    fn one_entry(&self, found: &[Option<FoundName>]) -> Result<Option<(usize, usize)>, &[u8]> {
-        let name = |at: usize| self.paths[at].rsplit(|byte| *byte == b'/').next();
-        let mut entries = HashMap::new();
-        for (at, path) in self.paths.iter().enumerate() {
-            let entry = found.get(at).copied().flatten().ok_or(&path[..])?;
-            let other = entries.insert((entry.dev, entry.ino), (at, entry));
-            let conflict = match (other, entry.place) {
-                (_, Some(place)) if !place.listed => true,
-                // Two hard links are two entries, each with its own name or directory.
-                (Some((other, first)), Some(place)) => first.place.is_none_or(|first| {
-                    first.directory == place.directory && name(other) == name(at)
-                }),
-                (other, None) => other.is_some(),
-                (None, _) => false,
-            };
-            if conflict {
-                let other = other.map_or(usize::from(at == 0), |(other, _)| other);
-                return Ok(Some((other, at)));
-            }
-        }
-        Ok(None)
-    }
 }
 
 impl Planner<'_> {
@@ -716,35 +692,49 @@ impl Planner<'_> {
         if self.all_directories_new {
             leave_one_for_each_way(&mut looks);
         }
-        let paths = paths(&looks);
-        let paths = paths.iter().map(|path| join(&self.dst_root, path));
-        let found = find_names(&mut *self.dst, paths.collect())?;
-        report_conflicts(&looks, found, &self.dst_root, self.progress)
+        let (mut paths, sizes) = paths(&looks);
+        for path in &mut paths {
+            *path = join(&self.dst_root, path);
+        }
+        let verdicts = judge_names(&mut *self.dst, paths, &sizes)?;
+        report_conflicts(&looks, &verdicts, &self.dst_root, self.progress)
     }
 }
 
-fn find_names(conn: &mut dyn Conn, mut paths: Vec<PathBytes>) -> Result<Vec<Option<FoundName>>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
+/// Ask what became of groups of `paths`, which have `sizes`.
+fn judge_names(
+    conn: &mut dyn Conn,
+    paths: Vec<PathBytes>,
+    sizes: &[u32],
+) -> Result<Vec<NameVerdict>> {
+    let mut paths = paths.into_iter();
+    let mut sizes = sizes.iter().copied().peekable();
+    let mut verdicts = Vec::new();
+    while sizes.peek().is_some() {
+        let (mut batch, mut groups, mut bytes) = (Vec::new(), Vec::new(), 0);
+        while let Some(size) = sizes.next_if(|_| bytes < SOURCE_BATCH_PATH_BYTES) {
+            for path in paths.by_ref().take(size as usize) {
+                bytes += source_request_bytes(&path, None);
+                batch.push(path);
+            }
+            groups.push(size);
+        }
+        let count = groups.len();
+        let request = Request::JudgeNames {
+            paths: batch,
+            groups,
+        };
+        match ok(conn.call(request)?, "judge the moved names")? {
+            Response::NamesJudged(judged) if judged.len() == count => verdicts.extend(judged),
+            other => bail!("unexpected response {other:?}"),
+        }
     }
-    let sizes = paths.iter().map(|path| source_request_bytes(path, None));
-    if paths.len() > 1 && sizes.sum::<usize>() > SOURCE_BATCH_PATH_BYTES {
-        let rest = paths.split_off(paths.len() / 2);
-        let mut found = find_names(conn, paths)?;
-        found.extend(find_names(conn, rest)?);
-        return Ok(found);
-    }
-    let count = paths.len();
-    match ok(conn.call(Request::FindNames { paths })?, "find names")? {
-        Response::NamesFound(found) if found.len() == count => Ok(found),
-        other => bail!("unexpected response {other:?}"),
-    }
+    Ok(verdicts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::NamePlace;
 
     /// What a move of `paths` looks at. Those that end with a slash are directories.
     fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {
@@ -888,8 +878,11 @@ mod tests {
         }
         // Without entries for them, as for objects.
         let paths = ["A/b/x", "a/b/x", "a/b/y", "A/b/y", "a/z"].map(str::as_bytes);
-        let found = among(paths.into_iter());
-        assert_eq!(found, [look(&["A", "a"], "/b/x", CASE, 1)]);
+        let expected = [look(&["A", "a"], "/b/x", CASE, 1)];
+        assert_eq!(among(paths.map(|path| (path, false)).into_iter()), expected);
+        let markers = [&b"A"[..], b"a", b"A/b", b"a/b"].map(|path| (path, true));
+        let files = [&b"A/x"[..], b"a/y"].map(|path| (path, false));
+        assert_eq!(among(markers.into_iter().chain(files)), []);
     }
 
     /// Only what can still turn out to matter is remembered.
@@ -905,44 +898,5 @@ mod tests {
             assert!(names.recent.len() <= 4 * IN_TURNS, "{}", names.recent.len());
         }
         assert_eq!(names.lasting.len() + names.watched.len(), 0);
-    }
-
-    #[test]
-    fn two_names_are_one_entry_unless_a_directory_lists_both() {
-        let found = |ino, place| {
-            let dev = 1;
-            Some(FoundName { dev, ino, place })
-        };
-        let place = |inode, listed| {
-            let directory = (1, inode);
-            Some(NamePlace { directory, listed })
-        };
-        let (yes, no, elsewhere) = (place(2, true), place(2, false), place(3, true));
-        let two = look(&["d/A", "d/a"], "", CASE, 0);
-        let three = look(&["d/A", "d/a", "d/\u{ff21}"], "", None, 0);
-        let folders = look(&["d/A/x", "d/a/x"], "", None, 0);
-        for (look, found, conflict) in [
-            (&two, vec![found(5, None), found(6, None)], None),
-            (&two, vec![found(5, None), found(5, None)], Some((0, 1))),
-            // Two hard links, or one name of a file with others.
-            (&two, vec![found(5, yes), found(5, yes)], None),
-            (&two, vec![found(5, yes), found(5, no)], Some((0, 1))),
-            (&two, vec![found(5, no), found(5, yes)], Some((1, 0))),
-            // Where each name gets its own number.
-            (&two, vec![found(5, yes), found(6, no)], Some((0, 1))),
-            (&two, vec![found(5, yes), found(6, yes)], None),
-            (
-                &three,
-                vec![found(5, None), found(6, None), found(6, None)],
-                Some((1, 2)),
-            ),
-            // Two directories that can be one.
-            (&folders, vec![found(5, yes), found(5, yes)], Some((0, 1))),
-            (&folders, vec![found(5, yes), found(5, elsewhere)], None),
-        ] {
-            assert_eq!(look.one_entry(&found), Ok(conflict), "{found:?}");
-        }
-        let missing = two.one_entry(&[found(5, None), None]);
-        assert_eq!(missing, Err(&b"d/a"[..]));
     }
 }

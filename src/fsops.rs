@@ -3241,7 +3241,7 @@ impl FsOps {
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. }
             | Request::PruneLookup { paths }
-            | Request::FindNames { paths } => {
+            | Request::JudgeNames { paths, .. } => {
                 for path in paths {
                     map(path)?;
                 }

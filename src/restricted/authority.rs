@@ -3617,7 +3617,7 @@ impl RestrictedAuthority {
                     ino: metadata.ino,
                 });
             }
-            Request::PruneLookup { paths } | Request::FindNames { paths } => {
+            Request::PruneLookup { paths } | Request::JudgeNames { paths, .. } => {
                 for path in paths {
                     self.check_observation_path(path)?;
                 }

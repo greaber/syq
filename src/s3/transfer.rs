@@ -31,6 +31,7 @@ use super::{
 };
 use crate::{
     cli::{Args, Existence, Location, Placement, SourceSelection, WidenDirs},
+    fsops::names::judge_names,
     hashing::{Digest, HashAlgorithm},
     progress::Progress,
     rooted::{RelativePath, Root},
@@ -1207,7 +1208,8 @@ impl Engine {
                 // Two objects can go to one entry of the destination
                 // (`transfer::lookalikes`). For a move, all are known by now.
                 let moves = self.args.copy_policy.moving && !self.args.dry_run;
-                let paths = plan.iter().filter(|_| moves).map(|job| job.path.as_bytes());
+                let paths = plan.iter().filter(|_| moves);
+                let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
                 let alike = lookalikes::among(paths);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
@@ -1243,10 +1245,10 @@ impl Engine {
                 if !alike.is_empty() {
                     let root = &destination.root;
                     let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
-                    let paths = lookalikes::paths(&alike);
-                    let found = crate::fsops::names::find_names(root, &paths, minimum)
+                    let (paths, sizes) = lookalikes::paths(&alike);
+                    let verdicts = judge_names(root, &paths, &sizes, minimum)
                         .context("look for the moved files")?;
-                    lookalikes::report_conflicts(&alike, found, b"", &self.progress)?;
+                    lookalikes::report_conflicts(&alike, &verdicts, b"", &self.progress)?;
                 }
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(

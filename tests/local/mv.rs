@@ -1737,6 +1737,14 @@ fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
     let numbers = "export SYQ_TEST_UNTRUSTED_LINK_COUNTS=1";
     case(&["File", "file"], FOLDED, numbers, false);
     case(&["File", "file"], PLAIN, numbers, true);
+    // At two levels, and the first and the last of three names.
+    case(&["A/B/x", "a/b/x"], FOLDED, numbers, false);
+    case(&["A/B/x", "a/b/y"], FOLDED, numbers, true);
+    let links = format!("{LINKS} $folded");
+    case(&["A/x", "A/x.", "=a/x"], &links, "", false);
+    // One of two was there in another case, and with another link.
+    let there = there("$folded", ["File", "other"]);
+    case(&["1", "=file", "=other", "file."], FOLDED, &there, true);
     // Only some leave out what is at the end of these.
     case(&["a", "a.", "a "], FOLDED, "", true);
     // Large directories are listed in parts, and what is in one can come in between.

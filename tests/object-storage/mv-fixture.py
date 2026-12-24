@@ -589,15 +589,15 @@ def one_entry(s3):
         "$@"; ended=$?; find folded/d -type f >found; exit $ended
     """
     command = ['mv', '--from', 's3://bucket', *s3, '--src-dir', 'from', '--into', 'folded/d']
-    # No object says that there is a folder, and two of those can be one as well.
-    for names, there in (
-        (('File', 'file', 'other'), 2), (('File', 'files', 'other'), 3),
-        (('A/x', 'a/x', 'other'), 2), (('A/x', 'a/y', 'other'), 3),
-        (('e\u00e1', '\u00e9a', '\u00c9A'), 2),
+    # Two folders can be one as well, with objects that say that they are there or without.
+    for names, there, moves in (
+        (('File', 'file', 'other'), 2, False), (('File', 'files', 'other'), 3, True),
+        (('A/x', 'a/x', 'other'), 2, False), (('A/x', 'a/y', 'other'), 3, True),
+        (('A/', 'a/', 'A/x', 'a/x'), 1, False), (('A/', 'a/', 'A/x', 'a/y'), 2, True),
+        (('e\u00e1', '\u00e9a', '\u00c9A'), 2, False),
     ):
-        moves = there == len(names)
         OBJECTS.clear()
-        OBJECTS.update({f'from/{name}': name.encode() for name in names})
+        OBJECTS.update({f'from/{name}': b'' if name.endswith('/') else name.encode() for name in names})
         shutil.rmtree(Path(TEMP, 'folded'), ignore_errors=True)
         result = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', mounted,
                                  'sh', SYQ, *command],
@@ -608,7 +608,7 @@ def one_entry(s3):
             return
         assert (result.returncode == 0) == moves, (names, result.returncode, said)
         assert ('are one entry at the destination' in said) != moves, said
-        assert len(OBJECTS) == (0 if moves else 3), (OBJECTS, said)
+        assert len(OBJECTS) == (0 if moves else len(names)), (OBJECTS, said)
         assert len(Path(TEMP, 'found').read_text().splitlines()) == there, said
 
 

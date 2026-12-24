@@ -4530,7 +4530,9 @@ impl FsOps {
                 )?;
                 self.prune_lookup(paths).map(Response::Stats)
             })(),
-            Request::FindNames { paths } => self.find_names(paths).map(Response::NamesFound),
+            Request::JudgeNames { paths, groups } => {
+                self.judge_names(paths, groups).map(Response::NamesJudged)
+            }
             Request::PlanBatch {
                 directories,
                 others,
@@ -5056,7 +5058,7 @@ impl FsOps {
             // the directories from the root down; before one, the operator's
             // path does.
             (
-                Request::PruneLookup { paths } | Request::FindNames { paths },
+                Request::PruneLookup { paths } | Request::JudgeNames { paths, .. },
                 Response::EndpointError(error),
             ) => {
                 if self.destination_root.is_some() {

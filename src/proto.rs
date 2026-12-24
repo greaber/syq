@@ -1726,11 +1726,14 @@ pub(crate) enum WireRequest<Data> {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
     },
-    /// Tell for names at the destination that look alike whether they are entries of
-    /// their own. As with `PruneLookup`, only a missing one is None.
-    FindNames {
+    /// Tell for groups of names at the destination that look alike whether two in one
+    /// are the same entry. As with `PruneLookup`, other errors than that a name is
+    /// missing fail the request.
+    JudgeNames {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
+        /// How many of `paths` each group has, one after the other.
+        groups: Vec<u32>,
     },
     ConfigureHashing(crate::hashing::HashPolicy),
     ValidateDigest {
@@ -2343,7 +2346,7 @@ impl Request {
                 | Request::PrepareSmallFiles(_)
                 | Request::CopySmallFiles(_)
                 | Request::PruneLookup { .. }
-                | Request::FindNames { .. }
+                | Request::JudgeNames { .. }
                 | Request::DestinationResults { .. }
                 | Request::FinishDestinationResults
                 | Request::MappingChunk { .. }
@@ -2580,8 +2583,8 @@ pub(crate) enum WireResponse<Data> {
     ScanContents(Vec<(PathBytes, SmallBlock)>),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
-    /// Reply to FindNames, in order.
-    NamesFound(Vec<Option<FoundName>>),
+    /// Reply to JudgeNames, for each group.
+    NamesJudged(Vec<NameVerdict>),
     /// The planner should request directory and leaf metadata separately.
     BatchPlanDeferred,
     /// A logical `len`-byte block at `off` encoded as its allocated `extents`,
@@ -2600,23 +2603,15 @@ pub(crate) enum WireResponse<Data> {
     Configured(crate::resources::Capacity),
 }
 
-/// What a name leads to (`Request::FindNames`).
+/// What `Request::JudgeNames` tells about a group of names, by their places in it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FoundName {
-    pub dev: u64,
-    pub ino: u64,
-    /// This is known only where the numbers do not tell whether names lead to one
-    /// entry: for a file with several links, and where each name can have its own.
-    pub place: Option<NamePlace>,
-}
-
-/// Where a name is.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NamePlace {
-    /// The device and inode of its directory.
-    pub directory: (u64, u64),
-    /// Whether that lists this very name, and not another that leads there too.
-    pub listed: bool,
+pub(crate) enum NameVerdict {
+    /// Each is an entry of its own.
+    Apart,
+    /// These two are one.
+    One(u32, u32),
+    /// There is nothing by this name.
+    Missing(u32),
 }
 
 /// Who a file the receiver creates in the destination belongs to.
@@ -3061,9 +3056,13 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 16
             }
-            Request::StatMany { paths, .. }
-            | Request::PruneLookup { paths, .. }
-            | Request::FindNames { paths } => paths.iter().map(|p| p.len() + 8).sum::<usize>() + 16,
+            Request::StatMany { paths, .. } | Request::PruneLookup { paths, .. } => {
+                paths.iter().map(|p| p.len() + 8).sum::<usize>() + 16
+            }
+            Request::JudgeNames { paths, groups } => {
+                let paths = paths.iter().map(|path| path.len() + 8);
+                paths.sum::<usize>() + 5 * groups.len() + 16
+            }
             Request::PlanBatch {
                 directories,
                 others,
