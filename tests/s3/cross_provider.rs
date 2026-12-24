@@ -1315,6 +1315,7 @@ fn a_directory_marker_does_not_hide_the_objects_beside_it() {
             .args(["cp", "--no-progress"])
             .args(["--from", "src://data/logs", "--to", "dst://backup/logs"])
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", divides)
+            .env("SYQ_TEST_S3_REPORT_PLAN", "1")
             .capture_output()
             .unwrap()
     };
@@ -1325,15 +1326,14 @@ fn a_directory_marker_does_not_hide_the_objects_beside_it() {
         for written in [3, 0] {
             let before = destination.log().len();
             let output = copy(&destination, divides);
-            assert!(output.status.success(), "{}", output_text(&output));
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            // Only a debug build does the second, and says so.
+            let streams = cfg!(debug_assertions) && divides != "0";
+            assert_eq!(text.contains("copy plans as it lists"), streams, "{text}");
             let log = destination.log();
             let writes = log[before..].iter().filter(|request| request.writes());
-            assert_eq!(
-                writes.count(),
-                written,
-                "{divides} {}",
-                output_text(&output)
-            );
+            assert_eq!(writes.count(), written, "{divides} {text}");
         }
     }
 }

@@ -137,8 +137,9 @@ pub(super) fn aws_endpoint(endpoint: &str) -> bool {
 
 /// How many keys a request asks for that only looks whether a prefix holds
 /// any, or no more than so many. Two, since MinIO answers a request for one
-/// key with the prefix's own directory marker, if there is one, and says that
-/// the listing is complete whatever else the prefix holds.
+/// key with what it knows of the prefix's own directory marker, and says that
+/// the listing is complete whatever else the prefix holds: with the marker, or
+/// with nothing if it has expired.
 pub(super) const FIRST_KEYS: usize = 2;
 
 /// The request [`S3::first_keys`] sends, as storage signing names it.

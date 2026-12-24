@@ -139,7 +139,7 @@ impl Lookup {
             Mode::Probe { needs: false } if planned < discovery::EMPTY_PROBE_KEYS => State::Unknown,
             Mode::Probe { needs } => {
                 let probed =
-                    client::list_one(&engine.client, &engine.options.bucket, &self.prefix).await;
+                    client::list_first(&engine.client, &engine.options.bucket, &self.prefix).await;
                 match probed {
                     Ok(page) if discovery::shows_empty(&page) && engine.trusts_empty() => {
                         State::Empty
