@@ -4,8 +4,7 @@
 //! that was created here, whatever its name leads to by then. The directory
 //! is removed when it is dropped, by when it has to be empty.
 use super::{
-    component_cstring, created_owner, open_directory_at, own_uid, unlink_at, RelativePath, Root,
-    SiblingDirectory,
+    component_cstring, open_directory_at, unlink_at, RelativePath, Root, SiblingDirectory,
 };
 use crate::sys::{open_at, proc_fd_path, retry_zero};
 use anyhow::{bail, ensure, Result};
@@ -18,7 +17,8 @@ use std::time::Duration;
 
 pub struct PrivateDirectory {
     directory: File,
-    /// The owner that it shows, and so do the files that are created in it.
+    /// The owner that it shows. A mount can show another one than this account
+    /// for everything that is ours.
     owner: u32,
     entry: Entry,
 }
@@ -58,20 +58,13 @@ impl PrivateDirectory {
     fn open(entry: Entry) -> Result<Self> {
         let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
         let metadata = directory.metadata()?;
-        // Whoever can write to the parent can have put another one there. A
-        // mount can show another owner for everything that is ours.
-        let owner = metadata.uid();
-        ensure!(
-            owner == own_uid() || Some(owner) == created_owner(&directory, metadata.dev()),
-            "a new directory belongs to somebody else"
-        );
         ensure!(
             metadata.mode() & 0o077 == 0,
             "a new directory is open to others"
         );
         Ok(Self {
             directory,
-            owner,
+            owner: metadata.uid(),
             entry,
         })
     }
@@ -79,6 +72,10 @@ impl PrivateDirectory {
     /// Create the file `name` for writing. Nobody else creates any here, so
     /// that this does not insist on a new one, which costs an NFS client a
     /// further request.
+    ///
+    /// Whoever can write to the parent can have put another directory in the
+    /// place of the new one before that was opened. The file then shows
+    /// another owner than the directory, and is not used.
     pub fn create_file(&self, name: &[u8], mode: u32) -> Result<(File, Metadata)> {
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
@@ -224,6 +221,21 @@ mod tests {
         let root = Root::open(tree.path()).unwrap();
         assert!(root.create_private_directory(&relative("own")).is_err());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_directory_of_another_owner_than_the_files_in_it_is_not_used() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let root = Root::open(tree.path()).unwrap();
+        let own = root.create_private_directory(&relative("own"));
+        let mut own = own.unwrap().unwrap();
+        // As if somebody else's had been opened.
+        own.owner += 1;
+        assert!(own.create_file(b"file", 0o600).is_err());
+        assert_eq!(fs::read_dir(tree.path().join("own")).unwrap().count(), 0);
+        own.owner -= 1;
+        assert!(own.create_file(b"file", 0o600).is_ok());
+        own.remove_file(b"file").unwrap();
     }
 
     #[test]
