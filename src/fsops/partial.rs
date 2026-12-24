@@ -112,7 +112,6 @@ struct SourceHoles<'a> {
     keep: bool,
     /// Up to here the copy has old bytes, which a hole has to replace.
     old_len: u64,
-    reserved: bool,
     /// There is no room to be had without writing: all is read and written.
     dense: bool,
 }
@@ -160,17 +159,11 @@ impl SourceHoles<'_> {
                     }
                     cleared => cleared,
                 }
-            } else if self.reserved {
-                Ok(true)
             } else {
-                // Room for all the rest takes no longer than that for one hole, and shows
-                // at once if there is too little. XFS would count what is written already
-                // once more.
-                allocate(output, libc::FALLOC_FL_KEEP_SIZE, at, self.size - at)
+                // It was reserved before the copy began.
+                Ok(true)
             };
-            self.reserved =
-                has_room.with_context(|| format!("write {}", self.target_label.display()))?;
-            if !self.reserved {
+            if !has_room.with_context(|| format!("write {}", self.target_label.display()))? {
                 self.dense = true;
                 return Ok(crate::sparse::Span::Data(self.size));
             }
@@ -2390,12 +2383,19 @@ impl FsOps {
         let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         // A clone has the holes already.
         let has_holes = has_holes && !cloned;
-        // Otherwise the copy gets room for the whole file.
+        // Otherwise the copy gets room for the whole file. That takes no longer than room for
+        // one hole. Later XFS would count twice what is written by then, and also what it
+        // sets aside for a file that grows. That would also stay in the holes.
         let keeps_holes = self.sparse || !self.fills_holes;
-        if has_holes && keeps_holes && old_len == 0 {
-            // XFS sets space aside for a file that grows, which would stay in the holes.
+        let dense = if !has_holes || old_len != 0 {
+            false
+        } else if keeps_holes {
             ensure_copy_length(&d, size)?;
-        }
+            false
+        } else {
+            !allocate(&d, libc::FALLOC_FL_KEEP_SIZE, 0, size)
+                .with_context(|| format!("write {}", target_label.display()))?
+        };
         let mut holes = has_holes.then(|| SourceHoles {
             source: &s,
             source_label: &source_label,
@@ -2404,8 +2404,7 @@ impl FsOps {
             spans: Default::default(),
             keep: keeps_holes,
             old_len,
-            reserved: false,
-            dense: false,
+            dense,
         });
         while remaining > 0 && !userspace_fallback {
             let at = size - remaining;
