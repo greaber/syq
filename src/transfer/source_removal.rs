@@ -536,6 +536,13 @@ fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Resul
     if !unchanged {
         return Err(Refusal::Changed);
     }
+    // The size and the time can match an empty copy.
+    if file.size == 0 && root.may_understate_sizes_on(file.dev) {
+        let opened = root.open_regular_read(&relative);
+        opened
+            .and_then(|opened| crate::fsops::refuse_understated_size(&opened))
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+    }
     crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })?;
     Ok(())
 }

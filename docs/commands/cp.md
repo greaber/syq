@@ -369,6 +369,10 @@ regular file `saved/incoming.fifo`. Syq reads or writes from a descriptor's
 current position and never truncates it. Progress and `-v` output go to
 standard error, so descriptor 2 cannot carry a payload.
 
+Some files have contents although their size is shown as 0, such as those in
+`/proc` and documents on some rclone mounts. Syq refuses to copy or move them by
+name. Copy one with `syq cp --src-fd 0 --as NAME < FILE`.
+
 ### Completion and failures
 
 A named destination is replaced only after the transfer succeeds, but syq cannot

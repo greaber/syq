@@ -205,6 +205,8 @@ impl<'a> DonorCopy<'a> {
                 self.check_stop()?;
                 let mut src = pos as libc::loff_t;
                 let mut dst = src;
+                #[cfg(test)]
+                let limit = if COPIES_NOTHING.get() { 0 } else { limit };
                 // SAFETY: both descriptors and explicit offsets remain live; no
                 // userspace buffers are passed to the kernel.
                 let n = unsafe {
@@ -217,8 +219,6 @@ impl<'a> DonorCopy<'a> {
                         0,
                     )
                 };
-                #[cfg(test)]
-                let n = if COPIES_NOTHING.get() { 0 } else { n };
                 if n > 0 {
                     if let Some(p) = self.pending.as_mut().filter(|_| self.kernel_step.is_some()) {
                         p.piece(output, n as u64, self.defer_until_checked)?;
