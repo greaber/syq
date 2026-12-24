@@ -28,10 +28,12 @@
 //! many TCP connections as syq would otherwise open would, if they used Cubic.
 //!
 //! BBR does not give way to that, and would soon have nearly all of the path.
-//! So who has only a small part of a crowded path does as one BBR connection
+//! So who has less than half of a crowded path does as one BBR connection
 //! would. It goes on asking for more for as long as more gets through, since
 //! what is lost there is mostly not its doing. But unlike BBR it sends less once
-//! a lot is lost, or many copies at once would all send ever more.
+//! a lot is lost, or many copies at once would all send ever more. And beyond
+//! half, loss slows it down as anywhere else, so that two copies share a path
+//! without flooding it.
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
@@ -87,9 +89,8 @@ const CHECK_GAIN: f64 = 0.75;
 /// The round of a cycle of competing that checks the loss as `Phase::Check`
 /// does.
 const CHECK_ROUND: u64 = 7;
-/// Who has less than this part of a crowded path holds on to it as BBR does. Six
-/// copies that share it evenly each have a little more.
-const LITTLE: f64 = 0.15;
+/// Who has less than this part of a crowded path holds on to it as BBR does.
+const FAIR: f64 = 0.5;
 /// A path is crowded if packets queue for more than this part of the time.
 const CROWDED: f64 = 0.5;
 /// But others with BBR do not make a round trip this many times as long.
@@ -98,6 +99,9 @@ const LONG_QUEUE: Time = 4;
 const CROWDED_GAIN: f64 = 1.25;
 /// How much of what it sends may be lost there until it sends less.
 const CROWDED_LOSS: f64 = 0.1;
+/// And by how much less at most in a round trip. Others that begin may flood the
+/// path, but not for long.
+const CROWDED_STEP: f64 = 0.1;
 /// Others show when less of ours arrives at times although packets queue all the
 /// while. So compare the last rounds in which they did for nearly all of the time.
 const NEARLY_ALL: f64 = 0.9;
@@ -440,15 +444,15 @@ impl Controller {
         self.round < self.queueing.others_until && self.queueing.usual > CROWDED
     }
 
-    /// Whether others leave only little of a crowded path. A full queue has no
+    /// Whether others have more than half of a crowded path. A full queue has no
     /// room for the bursts that show how much it carries, so that may not be
     /// known.
     fn holds_on(&self) -> bool {
         let link = self.bursts.mean();
-        let has_little = link.is_none_or(|link| self.arrived_lately() < LITTLE * link);
+        let has_less = link.is_none_or(|link| self.arrived_lately() < FAIR * link);
         // BBR does not fill a queue that is much longer than the path.
         let is_long = self.round_trip > LONG_QUEUE * self.min_round_trip;
-        self.is_crowded() && has_little && !is_long
+        self.is_crowded() && has_less && !is_long
     }
 
     /// What the path loses anyway. In a crowd that cannot be told from what is
@@ -567,6 +571,7 @@ impl Controller {
         // it has room for a few packets now and then, but not for many.
         let parts = match self.phase {
             Phase::Compete { .. } => 8.0,
+            _ if self.holds_on() => 8.0,
             _ => 1.0,
         };
         ((self.rate() / 1000.0 / parts) as u64).clamp(PACKET, MAX_QUANTUM)
@@ -1036,7 +1041,8 @@ impl Controller {
                 let bearable = self.bearable_loss();
                 if loss.exceeds(bearable) && self.holds_on() {
                     // Give up no more of it than that takes.
-                    self.ceiling = self.measured_rate() * (1.0 - (loss.ratio - bearable));
+                    let less = (loss.ratio - bearable).min(CROWDED_STEP);
+                    self.ceiling = self.measured_rate() * (1.0 - less);
                 } else if loss.exceeds(bearable) {
                     // More is lost than the path always loses. Send what
                     // arrived lately, and see whether the loss stays.
@@ -1564,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn who_has_little_of_a_crowded_path_holds_on_to_it() {
+    fn who_has_less_than_half_of_a_crowded_path_holds_on_to_it() {
         // The path carries ten thousand packets a second, if that is known.
         let known = [1; 31];
         for bursts in [&known[..], &[]] {
@@ -1580,17 +1586,20 @@ mod tests {
             path = crowded(1000.0, bursts);
             path.queueing.usual = 0.4;
             assert!(!path.holds_on());
-            // Without others, it is a mistake that a copy has little.
+            // Without others, it is a mistake that a copy has less.
             path = crowded(1000.0, bursts);
             path.queueing.others_until = 0;
             assert!(!path.holds_on());
         }
-        assert!(!crowded(2000.0, &known).holds_on());
+        let (less, more) = (crowded(4500.0, &known), crowded(5500.0, &known));
+        assert!(less.holds_on() && !more.holds_on());
+        // The queue that others fill has room for a few packets at a time.
+        assert!(less.usual_quantum() < more.usual_quantum() / 2);
     }
 
     #[test]
     fn batches_do_not_make_a_large_part_of_a_path_look_small() {
-        let mut path = crowded(2000.0, &[]);
+        let mut path = crowded(5500.0, &[]);
         // The path carries ten thousand packets a second, in batches of a hundred.
         // So only one burst in ten arrives in two of them, ten milliseconds apart.
         for number in 0..31 {

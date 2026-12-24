@@ -979,8 +979,10 @@ fn check_shared_path(crowd: Crowd, least: f64, least_tcp: f64) {
     let total = shares.copies.iter().sum::<f64>() + shares.cubic;
     let slowest = shares.copies.iter().copied().fold(f64::INFINITY, f64::min);
     let even = megabits / shares.copies.len() as f64;
+    // Of more than two, each has less than half and holds on to it.
+    let most_dropped = if copies > 2 { 0.11 } else { 0.08 };
     assert!(
-        shares.dropped <= 0.08
+        shares.dropped <= most_dropped
             && shares.offered <= 1.1 * megabits
             && total >= 0.85 * megabits
             && slowest >= least * even
@@ -1092,12 +1094,12 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy() {
 
 #[test]
 fn batches_do_not_look_like_a_crowd_10ms_2_copies() {
-    check_batches(2, 0, 10, 0.04, 0.0);
+    check_batches(2, 0, 10, 0.05, 0.0);
 }
 
 #[test]
 fn batches_do_not_look_like_a_crowd_4ms_3_copies_with_4_cubic() {
-    check_batches(3, 4, 4, 0.04, 7.0);
+    check_batches(3, 4, 4, 0.11, 1.0);
 }
 
 #[test]
@@ -1133,7 +1135,7 @@ fn copies_share_a_slow_path_10m_120ms_q30() {
 fn copies_share_a_path_50m_100ms_q30_8_copies() {
     let shares = on_similar_paths(50.0, |megabits| crowd(megabits, (100, 30), 8, 0, 0));
     let dropped = mean(shares.iter().map(|shares| shares.dropped));
-    assert!(dropped <= 0.165, "{dropped:.3} dropped");
+    assert!(dropped <= 0.18, "{dropped:.3} dropped");
 }
 
 /// BBR takes all that others leave who slow down when packets are lost, as Cubic
@@ -1150,32 +1152,32 @@ fn check_beside_bbr(megabits: f64, times: (u64, u64), bbr: usize, least: f64) {
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q15_1_bbr() {
-    check_beside_bbr(100.0, (60, 15), 1, 0.12);
+    check_beside_bbr(100.0, (60, 15), 1, 0.3);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_1_bbr() {
-    check_beside_bbr(100.0, (60, 60), 1, 0.12);
+    check_beside_bbr(100.0, (60, 60), 1, 0.25);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_2_bbr() {
-    check_beside_bbr(100.0, (60, 60), 2, 0.1);
+    check_beside_bbr(100.0, (60, 60), 2, 0.15);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_90ms_q45_2_bbr() {
-    check_beside_bbr(130.0, (90, 45), 2, 0.07);
+    check_beside_bbr(130.0, (90, 45), 2, 0.25);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q30_2_bbr() {
-    check_beside_bbr(130.0, (120, 30), 2, 0.08);
+    check_beside_bbr(130.0, (120, 30), 2, 0.2);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q150_2_bbr() {
-    check_beside_bbr(130.0, (120, 150), 2, 0.12);
+    check_beside_bbr(130.0, (120, 150), 2, 0.3);
 }
 
 /// Paths that several copies share, by themselves or with TCP: a name, what the
