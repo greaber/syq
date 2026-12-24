@@ -9,7 +9,6 @@
 use super::pruning::Candidate;
 use super::*;
 use crate::s3::listing;
-use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 
 /// Two buckets can hold an object of the same contents stored in the same
 /// second, but hardly several.
@@ -91,48 +90,75 @@ impl Engine {
     /// Whether both sides show one object at `key`.
     async fn both_have(&self, key: &str) -> Result<bool> {
         let bucket = &self.options.bucket;
-        let there = async {
-            let slot = self.tuning.requests.acquire().await;
-            slot.run(client::head_output(&self.client, bucket, key, None))
-                .await
-        };
-        let heads = tokio::join!(self.source_head(key, false), there);
-        if let (Some(here), Some(there)) = (unless_denied(heads.0)?, unless_denied(heads.1)?) {
-            // Replication keeps all but its status, which says which one is the
-            // replica.
-            let shown = |head: &HeadObjectOutput| {
-                (
-                    head.content_length(),
-                    head.e_tag().map(str::to_owned),
-                    head.last_modified().map(|time| time.secs()),
-                    head.version_id().map(str::to_owned),
-                    head.replication_status().cloned(),
-                )
-            };
-            let here = here.map(|(_, head)| shown(&head));
-            return Ok(here.is_some() && here == there.as_ref().map(shown));
-        }
-        // An account that may not read can still list what it writes. One that
-        // may not do that either has no way to tell, but then it is hardly the
-        // one that reads the source.
         let source = self.options.route.source_bucket().unwrap_or(bucket);
-        let list =
-            async |client: &Client, bucket: &str, requests: &Arc<crate::s3::tuning::Budget>| {
-                let store = listing::S3 {
-                    client: client.clone(),
-                    bucket: bucket.into(),
-                    divides: false,
-                };
-                let slot = requests.acquire().await;
-                let page = unless_denied(slot.run(store.first_keys(key)).await)?;
-                let mut entries = page.into_iter().flat_map(|page| page.entries);
-                let entry = entries.find(|entry| entry.key == key);
-                anyhow::Ok(entry.map(|entry| (entry.size, entry.etag, entry.last_modified)))
-            };
         let (here, there) = tokio::try_join!(
-            list(self.source_client(), source, self.source_requests()),
-            list(&self.client, bucket, &self.tuning.requests),
+            shown(self.source_client(), source, key, self.source_requests()),
+            shown(&self.client, bucket, key, &self.tuning.requests),
         )?;
-        Ok(here.is_some() && here == there)
+        let (Some(here), Some(there)) = (here, there) else {
+            return Ok(false);
+        };
+        // Replication keeps all but its status, which says which one is the
+        // replica. A listing does not tell that or the version.
+        let differ = here.version.zip(there.version);
+        Ok(here.listed == there.listed && differ.is_none_or(|(here, there)| here == there))
     }
+}
+
+/// Not every service quotes an ETag in the same places.
+fn bare(etag: &str) -> String {
+    etag.trim_matches('"').to_owned()
+}
+
+/// What a bucket shows of an object.
+struct Shown {
+    /// Its size, its ETag and its time in seconds.
+    listed: (u64, Option<String>, Option<i64>),
+    /// Its version and its replication status, if it could be asked for them.
+    version: Option<(Option<String>, Option<String>)>,
+}
+
+/// What `bucket` shows of the object at `key`. An account that may not read can
+/// still list what it writes. None if there is no object, or if it may not do
+/// that either: then it is hardly the one that reads the source.
+async fn shown(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    requests: &Arc<crate::s3::tuning::Budget>,
+) -> Result<Option<Shown>> {
+    let slot = requests.acquire().await;
+    let head = slot.run(client::head_output(client, bucket, key, None));
+    if let Some(head) = unless_denied(head.await)? {
+        return Ok(head.map(|head| Shown {
+            listed: (
+                head.content_length().unwrap_or_default().unsigned_abs(),
+                head.e_tag().map(bare),
+                head.last_modified().map(|time| time.secs()),
+            ),
+            version: Some((
+                head.version_id().map(str::to_owned),
+                head.replication_status()
+                    .map(|status| status.as_str().to_owned()),
+            )),
+        }));
+    }
+    drop(slot);
+    let store = listing::S3 {
+        client: client.clone(),
+        bucket: bucket.into(),
+        divides: false,
+    };
+    let slot = requests.acquire().await;
+    let page = unless_denied(slot.run(store.first_keys(key)).await)?;
+    let mut entries = page.into_iter().flat_map(|page| page.entries);
+    let entry = entries.find(|entry| entry.key == key);
+    Ok(entry.map(|entry| Shown {
+        listed: (
+            entry.size,
+            entry.etag.as_deref().map(bare),
+            entry.last_modified.map(|(secs, _)| secs),
+        ),
+        version: None,
+    }))
 }

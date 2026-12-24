@@ -52,7 +52,8 @@ fn keep_other_spellings(
     }
     let mut alike = crate::transfer::spelling::Alike::new();
     let mut extras: HashMap<u64, Vec<&[u8]>> = HashMap::new();
-    for extra in found.iter().filter(|c| !plan.keeps(&c.path)) {
+    // Also what stays for what is in it, but would lose the rest.
+    for extra in found.iter().filter(|c| !plan.shields(&c.path)) {
         let number = alike.path(&extra.path);
         extras.entry(number).or_default().push(&extra.path);
     }
@@ -732,6 +733,7 @@ mod spelling_tests {
         }
         std::fs::create_dir(directory.path().join("Skipped")).unwrap();
         plan.protect(b"Skipped");
+        plan.claim_file(b"skipped/kept");
         let walked = [
             "readme.md",
             "docs",
