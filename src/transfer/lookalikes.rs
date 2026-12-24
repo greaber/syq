@@ -40,6 +40,7 @@ const WAITING: usize = 16;
 pub(super) struct Lookalikes {
     /// No directory gets names from several sources.
     one_source: bool,
+    uniform: bool,
     written: Written,
     comparing: Comparing,
 }
@@ -141,8 +142,13 @@ struct Name<'a> {
 /// What to look at in the end.
 #[derive(Default)]
 struct Looks {
+    /// The file system treats all names alike, so that one look can answer for others. A
+    /// server need not do that: Samba can have two names from elsewhere, and still take
+    /// two new ones for the same.
+    uniform: bool,
     looks: Vec<Look>,
-    /// Which of them is about the names in a directory that differ in one way.
+    /// Which of them is about the names in a directory that differ in one way, and which
+    /// about some directories.
     known: HashMap<(PathBytes, Option<Way>), usize>,
 }
 
@@ -165,9 +171,9 @@ impl Hasher for Numbered {
 }
 
 /// What to look at if a move puts something at `paths`, each with whether that is a
-/// directory.
-pub(crate) fn among<'a>(paths: impl Iterator<Item = (&'a [u8], bool)>) -> Vec<Look> {
-    let mut names = Names::new(false);
+/// directory. See `Looks::uniform`.
+pub(crate) fn among<'a>(paths: impl Iterator<Item = (&'a [u8], bool)>, uniform: bool) -> Vec<Look> {
+    let mut names = Names::new(false, uniform);
     paths.for_each(|(path, is_directory)| names.add(path, is_directory));
     names.finish()
 }
@@ -213,25 +219,34 @@ pub(crate) fn report_conflicts(
             // That it was not copied has been said.
             NameVerdict::Missing(_) if failed => continue,
             NameVerdict::Missing(at) => bail!("{} is not there", shown(at)?),
-            NameVerdict::One(one, other) => (shown(one)?, shown(other)?),
+            NameVerdict::One(one, other) | NameVerdict::Unsure(one, other) => {
+                (shown(one)?, shown(other)?)
+            }
         };
         let more = match look.more {
             0 => String::new(),
             1 => ", and likewise for one more such name".into(),
             more => format!(", and likewise for {more} more such names"),
         };
-        let message = format!(
-            "syq: {one} and {other} are one entry at the destination, which takes such names for the same, so only one of the two is there; rename one to move both{more}",
-        );
+        let message = match verdict {
+            NameVerdict::Unsure(..) => format!(
+                "syq: cannot tell whether {one} and {other} are one entry at the destination, as with file systems that take such names for the same; rename one to move both{more}",
+            ),
+            _ => format!(
+                "syq: {one} and {other} are one entry at the destination, which takes such names for the same, so only one of the two is there; rename one to move both{more}",
+            ),
+        };
         progress.error_classified(&message, Some("conflict"), None);
     }
     Ok(())
 }
 
 impl Lookalikes {
-    pub(super) fn new(one_source: bool) -> Self {
+    /// See `Looks::uniform`.
+    pub(super) fn new(one_source: bool, uniform: bool) -> Self {
         Self {
             one_source,
+            uniform,
             written: Written::default(),
             comparing: Comparing::Later,
         }
@@ -254,7 +269,7 @@ impl Lookalikes {
             return;
         }
         if let Comparing::Later = self.comparing {
-            self.comparing = Comparing::start(self.one_source);
+            self.comparing = Comparing::start(self.one_source, self.uniform);
         }
         self.comparing.take(&mut self.written);
     }
@@ -272,7 +287,7 @@ impl Lookalikes {
     fn finish(mut self) -> Result<Vec<Look>> {
         self.close();
         let mut names = match self.comparing {
-            Comparing::Later => Box::new(Names::new(self.one_source)),
+            Comparing::Later => Box::new(Names::new(self.one_source, self.uniform)),
             Comparing::Here(names) => names,
             Comparing::Thread { thread, .. } => {
                 let looks = thread.join().ok();
@@ -286,11 +301,11 @@ impl Lookalikes {
 }
 
 impl Comparing {
-    fn start(one_source: bool) -> Self {
+    fn start(one_source: bool, uniform: bool) -> Self {
         let (written, more) = mpsc::sync_channel::<Written>(WAITING);
         let (back, compared) = mpsc::channel();
         let compare = move || {
-            let mut names = Names::new(one_source);
+            let mut names = Names::new(one_source, uniform);
             for mut written in more {
                 names.compare(&written);
                 written.clear();
@@ -305,7 +320,7 @@ impl Comparing {
                 written: Some(written),
                 compared,
             },
-            Err(_) => Self::Here(Box::new(Names::new(one_source))),
+            Err(_) => Self::Here(Box::new(Names::new(one_source, uniform))),
         }
     }
 
@@ -340,7 +355,7 @@ impl Written {
 }
 
 impl Names {
-    fn new(one_source: bool) -> Self {
+    fn new(one_source: bool, uniform: bool) -> Self {
         let mut names = Self {
             alike: Alike::new(),
             one_source,
@@ -352,7 +367,10 @@ impl Names {
             lasting: HashMap::new(),
             kept: Table::default(),
             watched: HashSet::new(),
-            looks: Looks::default(),
+            looks: Looks {
+                uniform,
+                ..Looks::default()
+            },
         };
         names.turn_to(b"");
         names
@@ -573,6 +591,8 @@ impl Looks {
                 [(first, other)] => PairOf::names(table.at(*first), table.at(*other)),
                 _ => None,
             };
+            let answers = |pair: &PairOf| self.uniform || matches!(pair, PairOf::Directories(..));
+            let pair = pair.filter(answers);
             if let Some(look) = pair.and_then(|pair| pairs.get(&pair)) {
                 let look: &mut Look = &mut self.looks[*look];
                 look.more += 1;
@@ -600,51 +620,38 @@ impl Looks {
 
     /// `paths` look alike, and are in order. Returns which look is about them.
     fn add(&mut self, mut paths: Vec<PathBytes>) -> usize {
-        // They part in one directory. What comes there is a name, and then the rest.
-        let (first, last) = (&paths[0], &paths[paths.len() - 1]);
-        let same = first
-            .iter()
-            .zip(last)
-            .take_while(|(one, other)| one == other);
-        let slash = first[..same.count()].iter().rposition(|byte| *byte == b'/');
-        let start = slash.map_or(0, |at| at + 1);
-        let end = |path: &PathBytes| {
-            let slash = path[start..].iter().position(|byte| *byte == b'/');
-            slash.map_or(path.len(), |at| start + at)
+        let split = |path: &PathBytes| {
+            let slash = path.iter().rposition(|byte| *byte == b'/');
+            slash.map_or((0, 0), |at| (at, at + 1))
         };
-        let rest = first[end(first)..].to_vec();
-        if paths.iter().any(|path| path[end(path)..] != rest) {
-            self.looks.push(Look::new(paths, Vec::new(), None));
-            return self.looks.len() - 1;
-        }
-        // So they are different entries only if those names are.
-        for path in &mut paths {
-            path.truncate(end(path));
-        }
-        let names: Vec<_> = paths.iter().map(|path| &path[start..]).collect();
-        let way = Way::among(&names);
-        let about = match way {
-            // One look tells about all names in the directory that differ like that.
-            Some(_) => {
+        let (directory, name) = split(&paths[0]);
+        let (directory, name) = (paths[0][..directory].to_vec(), paths[0][name..].to_vec());
+        let (about, look) = if paths.iter().all(|path| path[split(path).1..] == name) {
+            // They are different entries only if their directories are.
+            for path in &mut paths {
+                path.truncate(split(path).0);
+            }
+            let way = Way::among(&paths.iter().map(|path| &path[..]).collect::<Vec<_>>());
+            let beneath = [b"/", &name[..]].concat();
+            (Some(paths.join(&0)), Look::new(paths, beneath, way))
+        } else if paths.iter().all(|path| path[..split(path).0] == directory) {
+            let names: Vec<_> = paths.iter().map(|path| &path[split(path).1..]).collect();
+            let way = Way::among(&names).filter(|_| self.uniform);
+            if way.is_some() {
+                // One look tells about all names in the directory that differ in this way.
                 paths.truncate(2);
-                paths[0][..start].to_vec()
             }
-            None if rest.is_empty() => {
-                self.looks.push(Look::new(paths, rest, None));
-                return self.looks.len() - 1;
-            }
-            None => paths.join(&0),
+            (way.map(|_| directory), Look::new(paths, Vec::new(), way))
+        } else {
+            (None, Look::new(paths, Vec::new(), None))
         };
-        match self.known.entry((about, way)) {
-            hash_map::Entry::Occupied(look) => {
-                self.looks[*look.get()].more += 1;
-                *look.get()
-            }
-            hash_map::Entry::Vacant(place) => {
-                self.looks.push(Look::new(paths, rest, way));
-                *place.insert(self.looks.len() - 1)
-            }
+        let next = self.looks.len();
+        let known = about.map(|about| *self.known.entry((about, look.way)).or_insert(next));
+        match known.filter(|known| *known < next) {
+            Some(known) => self.looks[known].more += 1,
+            None => self.looks.push(look),
         }
+        known.unwrap_or(next)
     }
 }
 
@@ -688,8 +695,9 @@ impl Planner<'_> {
         let Some(lookalikes) = self.lookalikes.take() else {
             return Ok(());
         };
+        let uniform = lookalikes.uniform;
         let mut looks = lookalikes.finish()?;
-        if self.all_directories_new {
+        if self.all_directories_new && uniform {
             leave_one_for_each_way(&mut looks);
         }
         let (mut paths, sizes) = paths(&looks);
@@ -738,7 +746,7 @@ mod tests {
 
     /// What a move of `paths` looks at. Those that end with a slash are directories.
     fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {
-        looks_of(Lookalikes::new(one_source), batch, paths)
+        looks_of(Lookalikes::new(one_source, true), batch, paths)
     }
 
     fn looks_of(mut lookalikes: Lookalikes, batch: usize, paths: &[String]) -> Vec<Look> {
@@ -784,8 +792,8 @@ mod tests {
                 for one_source in [true, false] {
                     let expected = [look(&["d/3/Name", "d/3/name"], "", CASE, 0)];
                     assert_eq!(looks(one_source, batch, &paths), expected);
-                    let mut no_thread = Lookalikes::new(one_source);
-                    no_thread.comparing = Comparing::Here(Box::new(Names::new(one_source)));
+                    let mut no_thread = Lookalikes::new(one_source, true);
+                    no_thread.comparing = Comparing::Here(Box::new(Names::new(one_source, true)));
                     assert_eq!(looks_of(no_thread, batch, &paths), expected);
                 }
             }
@@ -864,7 +872,7 @@ mod tests {
                 paths.push(format!("d/{number}/x"));
             }
             for (inside, expected) in [
-                ("s/x", vec![look(&["d/A", "d/a"], "/s/x", CASE, 0)]),
+                ("s/x", vec![look(&["d/A/s", "d/a/s"], "/x", CASE, 0)]),
                 ("s/X", vec![look(&["d/A/s/x", "d/a/s/X"], "", None, 0)]),
                 ("s/v", vec![]),
             ] {
@@ -878,17 +886,49 @@ mod tests {
         }
         // Without entries for them, as for objects.
         let paths = ["A/b/x", "a/b/x", "a/b/y", "A/b/y", "a/z"].map(str::as_bytes);
-        let expected = [look(&["A", "a"], "/b/x", CASE, 1)];
-        assert_eq!(among(paths.map(|path| (path, false)).into_iter()), expected);
+        let expected = [look(&["A/b", "a/b"], "/x", CASE, 1)];
+        assert_eq!(
+            among(paths.map(|path| (path, false)).into_iter(), true),
+            expected
+        );
         let markers = [&b"A"[..], b"a", b"A/b", b"a/b"].map(|path| (path, true));
         let files = [&b"A/x"[..], b"a/y"].map(|path| (path, false));
-        assert_eq!(among(markers.into_iter().chain(files)), []);
+        assert_eq!(among(markers.into_iter().chain(files), true), []);
+    }
+
+    /// A server can take new names for the same though it has two like them.
+    #[test]
+    fn no_look_answers_for_others_on_a_server() {
+        let paths = ["A/File", "A/file", "A/Name", "A/name", "a/File", "b"];
+        let paths = paths.map(|path| (path.as_bytes(), false));
+        let expected = [
+            look(&["A/File", "A/file", "a/File"], "", None, 0),
+            look(&["A/Name", "A/name"], "", None, 0),
+        ];
+        assert_eq!(among(paths.into_iter(), false), expected);
+        let paths = ["A/x", "A/y", "a/x", "a/y"].map(|path| (path.as_bytes(), false));
+        let expected = [look(&["A", "a"], "/x", CASE, 1)];
+        assert_eq!(among(paths.into_iter(), false), expected);
+    }
+
+    /// Names that are two entries tell nothing about directories: one can be mounted in
+    /// two places.
+    #[test]
+    fn directories_are_looked_at_themselves() {
+        let paths = ["A/x", "A/y", "B", "a/x", "a/y", "b", "\u{ff21}/y"];
+        let paths = paths.map(|path| (path.as_bytes(), false));
+        let expected = [
+            look(&["A", "a"], "/x", CASE, 0),
+            look(&["A", "a", "\u{ff21}"], "/y", None, 0),
+            look(&["B", "b"], "", CASE, 0),
+        ];
+        assert_eq!(among(paths.into_iter(), true), expected);
     }
 
     /// Only what can still turn out to matter is remembered.
     #[test]
     fn names_are_let_go() {
-        let mut names = Names::new(true);
+        let mut names = Names::new(true, true);
         names.add(b"d", true);
         for number in 0..2000 {
             names.add(format!("d/{number}").as_bytes(), true);

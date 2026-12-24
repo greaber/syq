@@ -59,8 +59,8 @@ pub(crate) fn judge_names(
     let mut all: Vec<_> = all.collect();
     follow(root, &mut all)?;
     for routes in all {
-        if let Some((one, other)) = routes.same_place() {
-            verdicts[routes.verdict] = NameVerdict::One(one as u32, other as u32);
+        if let Some(verdict) = routes.judge() {
+            verdicts[routes.verdict] = verdict;
         }
     }
     Ok(verdicts)
@@ -151,15 +151,21 @@ fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// One more path that is the same entry as the first of `paths` if two of these are.
+/// One more path that is there if two of `paths` are one entry: the first of them, with
+/// another spelling of the one part in which they differ.
 fn other_spelling(paths: &[PathBytes]) -> Option<PathBytes> {
-    let (directory, first) = split_name(&paths[0]);
-    let names = paths.iter().map(|path| split_name(path));
-    let names = names.map(|(parent, name)| (parent == directory).then_some(name));
+    let parts = paths.iter().map(|path| path.split(|byte| *byte == b'/'));
+    let parts: Vec<Vec<&[u8]>> = parts.map(Iterator::collect).collect();
+    let mut first = parts[0].clone();
+    let same = |part: &usize| parts.iter().all(|it| it.get(*part) == first.get(*part));
+    let mut different = (0..first.len()).filter(|part| !same(part));
+    let part = different.next().filter(|_| different.next().is_none())?;
+    let names = parts.iter().map(|it| it.get(part).copied());
     let names: Vec<_> = names.collect::<Option<_>>()?;
-    let mut others = Way::among(&names)?.spellings(first).into_iter();
+    let mut others = Way::among(&names)?.spellings(first[part]).into_iter();
     let other = others.find(|other| !names.contains(&&other[..]))?;
-    Some(join(directory, &other))
+    first[part] = &other;
+    Some(first.join(&b'/'))
 }
 
 /// Where some paths of a group lead, by the names that directories list.
@@ -174,6 +180,8 @@ struct Routes<'a> {
     places: Vec<PathBytes>,
     /// Nothing more can change whether two lead to one place.
     settled: bool,
+    /// Two of them that can do so, if nothing tells whether they do.
+    unsure: Option<(usize, usize)>,
 }
 
 /// The names in a directory by their numbers (`Alike`), if they were looked for.
@@ -209,6 +217,7 @@ impl<'a> Routes<'a> {
             verdict,
             places,
             settled: names.iter().all(|names| names.len() == first),
+            unsure: None,
             members: set.members,
             names,
             first,
@@ -243,12 +252,16 @@ impl<'a> Routes<'a> {
                 _ if listed.contains(*name) => *name,
                 Some(only) if listed.len() == 1 => &only[..],
                 Some(_) => {
-                    // It can lead to each of them, and so can another path.
-                    let mut others = (0..before.len()).filter(|other| *other != at);
-                    if let Some(other) = others.find(|other| before[*other] == before[at]) {
-                        self.places[other] = before[at].clone();
-                        self.places[at] = before[at].clone();
-                        self.settled = true;
+                    // It can lead to each of them, and so can another path. The one that
+                    // differs in one way is the most likely.
+                    let others = (0..before.len()).filter(|other| *other != at);
+                    let others = others.filter(|other| before[*other] == before[at]);
+                    let likely = |other: &usize| {
+                        let other = self.names[*other].get(part);
+                        other.is_some_and(|other| Way::between(name, other).is_some())
+                    };
+                    if let Some(other) = others.max_by_key(likely) {
+                        (self.settled, self.unsure) = (true, Some((other, at)));
                         return Ok(());
                     }
                     *name
@@ -266,11 +279,18 @@ impl<'a> Routes<'a> {
         Ok(())
     }
 
-    /// Two members of the group that lead to one place.
-    fn same_place(&self) -> Option<(usize, usize)> {
+    /// What it says about the group if two of them lead to one place, or can do so.
+    fn judge(&self) -> Option<NameVerdict> {
+        let member = |at: usize| self.members[at] as u32;
+        if let Some((one, other)) = self.unsure {
+            return Some(NameVerdict::Unsure(member(one), member(other)));
+        }
         let mut seen = HashMap::new();
-        let mut places = self.places.iter().zip(&self.members);
-        places.find_map(|(place, at)| Some((*seen.insert(place, at)?, *at)))
+        let mut places = self.places.iter().enumerate();
+        places.find_map(|(at, place)| {
+            let other = seen.insert(place, at)?;
+            Some(NameVerdict::One(member(other), member(at)))
+        })
     }
 }
 
@@ -377,8 +397,8 @@ mod tests {
         }
     }
 
-    /// Where paths of groups lead, by the names that directories list.
-    fn same_places(root: &Root, groups: &[Vec<PathBytes>]) -> Result<Vec<Option<(usize, usize)>>> {
+    /// What the names that directories list say about groups.
+    fn listed(root: &Root, groups: &[Vec<PathBytes>]) -> Result<Vec<Option<NameVerdict>>> {
         let sets = groups.iter().map(|group| WithOneNumber {
             members: (0..group.len()).collect(),
             numbered: false,
@@ -389,29 +409,36 @@ mod tests {
         let all = groups.map(|(at, (group, set))| Routes::new(at, group, set, &none));
         let mut all: Vec<_> = all.collect();
         follow(root, &mut all)?;
-        Ok(all.iter().map(Routes::same_place).collect())
+        Ok(all.iter().map(Routes::judge).collect())
     }
 
     /// What is not listed leads to what looks like it, as where case does not count.
     #[test]
     fn names_lead_to_what_directories_list() {
-        for (listed, paths, same) in [
-            (&["File"][..], &["File", "file"][..], Some((0, 1))),
+        use NameVerdict::{One, Unsure};
+        for (there, paths, verdict) in [
+            (&["File"][..], &["File", "file"][..], Some(One(0, 1))),
             (&["File", "file"], &["File", "file"], None),
             // In directories that are one, at two levels.
-            (&["A/B/x"], &["A/B/x", "a/b/x"], Some((0, 1))),
+            (&["A/B/x"], &["A/B/x", "a/b/x"], Some(One(0, 1))),
             (&["A/B/x", "A/B/y"], &["A/B/x", "a/b/y"], None),
             (&["A/B/x", "a/B/x"], &["A/b/x", "a/b/x"], None),
             // The first and the last of three.
-            (&["A/x", "A/x."], &["A/x", "A/x.", "a/x"], Some((0, 2))),
-            (&["\u{e9}"], &["\u{e9}", "e\u{301}"], Some((0, 1))),
+            (&["A/x", "A/x."], &["A/x", "A/x.", "a/x"], Some(One(0, 2))),
+            (&["\u{e9}"], &["\u{e9}", "e\u{301}"], Some(One(0, 1))),
             // Nobody knows to which of two a name leads. So it can be to either.
             (
                 &["Images", "\u{131}mages"],
                 &["Images", "images"],
-                Some((0, 1)),
+                Some(Unsure(0, 1)),
             ),
-            (&["File", "file."], &["file", "file."], Some((1, 0))),
+            (&["File", "file."], &["file", "file."], Some(Unsure(1, 0))),
+            // The one that is most like it is named.
+            (
+                &["1", "Resum\u{e9}", "R\u{e9}sume"],
+                &["Resum\u{e9}", "R\u{e9}sume", "r\u{e9}sume"],
+                Some(Unsure(1, 2)),
+            ),
             // That does not matter to one that is in another directory.
             (
                 &["A/File", "A/f\u{131}le", "a/file"],
@@ -419,14 +446,12 @@ mod tests {
                 None,
             ),
         ] {
-            let (_directory, root) = root_with(listed);
-            let found = same_places(&root, &[bytes(paths)]).unwrap();
-            let ordered = |(one, other): (usize, usize)| (one.min(other), one.max(other));
-            let [found, same] = [found[0], same].map(|same| same.map(ordered));
-            assert_eq!(found, same, "{listed:?} {paths:?}");
+            let (_directory, root) = root_with(there);
+            let found = listed(&root, &[bytes(paths)]).unwrap();
+            assert_eq!(found, [verdict], "{there:?} {paths:?}");
         }
         let (_directory, root) = root_with(&["x"]);
-        assert!(same_places(&root, &[bytes(&["y", "Y"])]).is_err());
+        assert!(listed(&root, &[bytes(&["y", "Y"])]).is_err());
     }
 
     /// Groups that part at different depths go through the same directories together.
@@ -440,7 +465,21 @@ mod tests {
             bytes(&["a/B/z", "A/B/z"]),
             bytes(&["A/x", "a/y"]),
         ];
-        let same = [Some((0, 1)), Some((0, 1)), None, Some((0, 1)), None];
-        assert_eq!(same_places(&root, &groups).unwrap(), same);
+        let one = Some(NameVerdict::One(0, 1));
+        assert_eq!(listed(&root, &groups).unwrap(), [one, one, None, one, None]);
+    }
+
+    #[test]
+    fn another_spelling_is_that_of_the_part_that_differs() {
+        for (paths, other) in [
+            (&["d/File", "d/file"][..], Some("d/FilE")),
+            (&["Photos/sub/x", "photos/sub/x"], Some("PhotoS/sub/x")),
+            (&["A/B/x", "a/b/x"], None),
+            (&["A/x", "a/x"], None),
+            (&["d/x", "d/x"], None),
+        ] {
+            let other = other.map(|other| other.as_bytes().to_vec());
+            assert_eq!(other_spelling(&bytes(paths)), other, "{paths:?}");
+        }
     }
 }

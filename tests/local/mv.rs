@@ -1755,7 +1755,11 @@ fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
     // A directory that is there under two names, though case counts.
     let mounted = "mkdir -p $plain/s/A $plain/s/a; mount --bind $plain/s/A $plain/s/a";
     case(&["A/x", "a/x"], PLAIN, mounted, false);
+    // Others that are two say nothing about it.
+    case(&["A/x", "a/x", "B", "b"], PLAIN, mounted, false);
     case(&["A/x", "a/y"], PLAIN, mounted, true);
+    let below = "mkdir -p $plain/s/A/c $plain/s/a/c; mount --bind $plain/s/A/c $plain/s/a/c";
+    case(&["A/c/x", "a/c/x"], PLAIN, below, false);
     // Only some leave out what is at the end of these.
     case(&["a", "a.", "a "], FOLDED, "", true);
     // Large directories are listed in parts, and what is in one can come in between.
@@ -1781,7 +1785,7 @@ fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
             rm -rf at/folded/* at/plain/*; unset SYQ_TEST_UNTRUSTED_LINK_COUNTS
             cd $case; eval "$(cat before)"
             eval "$syq mv -q $(cat arguments)" 2>errors; ended=$?; cat errors >&2
-            umount $plain/s/a 2>/dev/null
+            umount $plain/s/a/c 2>/dev/null; umount $plain/s/a 2>/dev/null
             there=some; [ $ended != 0 ] || there=$(find $folded $plain ! -type d | wc -l)
             told=$(grep -c 'are one entry' errors); left=$(find s ! -type d 2>/dev/null | wc -l)
             echo "${case#cases/}: exit $ended, $told told, $left left, $there there"

@@ -2610,6 +2610,8 @@ pub(crate) enum NameVerdict {
     Apart,
     /// These two are one.
     One(u32, u32),
+    /// These two can be one, but nothing tells.
+    Unsure(u32, u32),
     /// There is nothing by this name.
     Missing(u32),
 }

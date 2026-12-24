@@ -1210,7 +1210,9 @@ impl Engine {
                 let moves = self.args.copy_policy.moving && !self.args.dry_run;
                 let paths = plan.iter().filter(|_| moves);
                 let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
-                let alike = lookalikes::among(paths);
+                let profile = destination.root.profile();
+                let uniform = profile.link_counts_trusted && profile.hard_links;
+                let alike = lookalikes::among(paths, uniform);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
