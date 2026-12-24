@@ -59,6 +59,17 @@ const BRIEFLY: Duration = Duration::from_millis(200);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 8192;
 
+/// `RETRY_AFTER_FAILURE` on a login that goes on to the next command. Where it
+/// may have one session, the last command's can still be ending.
+fn retry_on_kept_login() -> Duration {
+    // Tests of a command that finds no session may be slow to start it.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_NO_SESSION_RETRY").is_some() {
+        return IDLE;
+    }
+    HOUSEKEEPING / 2
+}
+
 /// What the pool needs to open a session for one endpoint. The program is
 /// the exact remote command a command would run itself, so a command that
 /// would run something else (another `--syq-path`, say) gets no session.
@@ -604,7 +615,7 @@ impl Pool {
         }
         if self.drop_ended() {
             // An SSH process can start and then refuse the session.
-            self.last_failure = Some(Instant::now());
+            self.note_failure();
             let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
             if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
                 return Verdict::Exit;
@@ -620,10 +631,8 @@ impl Pool {
         if !self.server.is_bound() {
             return Verdict::Exit;
         }
-        // Where a login may have one session, the last command's can still be
-        // ending.
         let retry = match self.login {
-            Some(_) => HOUSEKEEPING / 2,
+            Some(_) => retry_on_kept_login(),
             None => RETRY_AFTER_FAILURE,
         };
         while self.spares.len() < self.depth()
@@ -631,10 +640,16 @@ impl Pool {
         {
             match self.open_spare() {
                 Ok(spare) => self.spares.push(spare),
-                Err(_) => self.last_failure = Some(Instant::now()),
+                Err(_) => self.note_failure(),
             }
         }
         Verdict::Continue
+    }
+
+    fn note_failure(&mut self) {
+        self.last_failure = Some(Instant::now());
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event("SYQ_TEST_KEPT_SESSIONS", format_args!("failed"));
     }
 
     /// The ssh command every spare shares: attach to the live master and
