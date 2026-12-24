@@ -1134,7 +1134,9 @@ pub(crate) fn prepare_receiver_ssh(
     if let Some(key) = &entry_key {
         crate::restricted::parse_entry_key(key)?;
     }
-    if entry_key.is_some() || args.route.delegated && !args.route.file_paths.is_empty() {
+    if entry_key.is_some()
+        || args.route.delegated && args.route.path.is_none() && !args.route.file_paths.is_empty()
+    {
         // A routed receiver already has its own authenticated login. It
         // needs exactly the same directive, without the SSH private key.
         let length = args
