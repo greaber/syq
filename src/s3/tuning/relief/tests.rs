@@ -139,7 +139,7 @@ async fn a_request_of_the_usual_speed_shares_what_is_left() {
     }
 }
 
-/// While the service refuses requests as well.
+/// A service that refuses requests gets no more than it takes, either.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
     for case in ["", "more to ask for", "no slot", "refused"] {
@@ -150,9 +150,12 @@ async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
             "more to ask for" => copy.left.store(9 * MIB, Relaxed),
             "no slot" => copy.budget.state.lock().unwrap().limit = 1,
             "refused" => {
+                // It has no room for a second one, and says to wait.
                 let permit = copy.budget.acquire().await;
-                let refused = async { crate::s3::tuning::attempted(Some(503), Duration::ZERO) };
+                let wait = Duration::from_secs(1);
+                let refused = async { crate::s3::tuning::attempted(Some(503), wait) };
                 permit.run(refused).await;
+                assert!(!copy.budget.state.lock().unwrap().admits(Instant::now()));
             }
             _ => {}
         }
@@ -361,7 +364,7 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     range => slot.flight(size, range),
                 };
                 // As good as random, but the same each time.
-                let starved = (self.asked.fetch_add(1, Relaxed) * 2_654_435_761 >> 7) % 8 == 0;
+                let starved = ((self.asked.fetch_add(1, Relaxed) * 2_654_435_761) >> 7) % 8 == 0;
                 tokio::time::sleep(ANSWER).await;
                 self.sharing.fetch_add(usize::from(!starved), Relaxed);
                 let (mut bytes, mut until, mut others) = (0, size, Vec::new());

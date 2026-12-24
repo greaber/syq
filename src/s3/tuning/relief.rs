@@ -357,10 +357,10 @@ impl Budget {
         }
         let round = job.round();
         let (now, left) = (Instant::now(), (job.left)().0);
-        // While the service refuses requests, more of them would not help.
+        // If the service refuses requests, that also says how many more it may get.
         let (free, room) = (state.admits(now), state.relief.ahead.clone());
         for share in state.relief.shares(now, round.as_secs_f64(), left, free) {
-            if state.pressure.is_some() || !state.admits(now) {
+            if !state.admits(now) {
                 break;
             }
             let slot = self.admit(state, now);
