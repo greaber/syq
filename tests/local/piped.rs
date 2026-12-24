@@ -986,6 +986,30 @@ fn a_download_can_get_fewer_workers() {
     assert!(left > 0);
 }
 
+/// Its workers can be waiting for the producer, which does not notice.
+#[test]
+fn an_interrupted_stream_says_only_that() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGINT, libc::SIGTERM] {
+        let t = Tmp::new();
+        write(&t.path("go"), b"");
+        fs::create_dir(t.path("into")).unwrap();
+        let target = t.s("into/target");
+        let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+        let mut child = command(&t, &place).start().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let data = 9 << 20;
+        pipe.write_all(&vec![7; data]).unwrap();
+        wait_for_bytes(&t.path("into"), data as u64);
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let output = child.wait_with_output().unwrap();
+        drop(pipe);
+        assert!(!output.status.success(), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(told, "syq: descriptor copy cancelled\n");
+        assert!(!t.path("into/target").exists());
+    }
+}
+
 #[test]
 fn a_failed_worker_leaves_nothing_behind_while_the_producer_goes_on() {
     let t = Tmp::new();

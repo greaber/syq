@@ -148,7 +148,9 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     }
     controls.finish(result.as_ref().err());
     // A caller-owned quiet pipe cannot be interrupted by changing its shared
-    // flags. This CLI entry point exits after endpoint cleanup.
-    runtime.shutdown_background();
+    // flags. This CLI entry point exits after endpoint cleanup. Until then,
+    // workers can still be waiting on the runtime's timer, and would panic
+    // without it.
+    std::mem::forget(runtime);
     result.map(|()| 0)
 }
