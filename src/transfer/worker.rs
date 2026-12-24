@@ -279,8 +279,12 @@ impl Worker {
             self.setup_latency = Some(SetupLatency { src, dst });
             // A file that is created in place, or grows there, gets its size before
             // its contents. It would keep that if these cannot come.
-            if self.opts.inplace || self.opts.inplace_update {
+            let in_place = self.opts.inplace || self.opts.inplace_update;
+            if in_place {
                 self.src.wait_until_open()?;
+            }
+            if in_place || self.opts.creates_once {
+                self.dst.wait_until_open()?;
             }
             self.settle_setup_latency();
             if self.progress.observations.enabled.load(Relaxed) {

@@ -108,6 +108,10 @@ fn goes_another_way(way: Way) {
             assert_output_ok(&output);
             assert_copied(&t);
             let case = format!("{way:?} {udp} {ends} {updates}: {log}");
+            // What did not arrive is not counted.
+            let all = "transferred 302 files (30.8 MiB), 0 B unchanged";
+            let summary = String::from_utf8_lossy(&output.stdout);
+            assert!(updates || summary.contains(all), "{case}{summary}");
             assert_eq!(log.contains(NO_UDP), no_udp, "{case}");
             assert_eq!(
                 log.matches(OVER_SSH).count(),
@@ -140,6 +144,8 @@ fn settings_that_do_not_arrive_do_not_end_the_copy() {
         "--copy-metadata=xattrs",
         "--no-tcp-encryption",
         "--integrity-checking=transfer=blake3",
+        "--if-exists=error",
+        "--if-exists=keep",
     ] {
         for way in [Down, Up] {
             for udp in [false, true] {
@@ -166,12 +172,16 @@ fn workers_whose_connections_do_not_open_leave_nothing_out() {
     for way in [Down, Up] {
         for udp in [false, true] {
             for ends in [2, 5, 1000] {
-                let t = Tmp::new();
-                tree(&t);
-                older(&t);
-                let output = copy(&t, way, udp, &format!("ends {ends}"), &SIX);
-                assert_output_ok(&output);
-                assert_copied(&t);
+                for updates in [false, true] {
+                    let t = Tmp::new();
+                    tree(&t);
+                    if updates {
+                        older(&t);
+                    }
+                    let output = copy(&t, way, udp, &format!("ends {ends}"), &SIX);
+                    assert_output_ok(&output);
+                    assert_copied(&t);
+                }
             }
         }
     }

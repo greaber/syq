@@ -362,6 +362,23 @@ mod tests {
         slow.join().unwrap();
     }
 
+    #[test]
+    fn a_connection_that_is_open_has_no_time_limit() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
+        let (mut idle, _) = listener.accept().unwrap();
+        let server = std::thread::spawn(move || {
+            idle.read_exact(&mut [0; 4]).unwrap();
+            let mut output = FrameWriter::new(RecordWriter::new(&idle, None), false);
+            output.write_msg(&super::super::tests::hello_ok()).unwrap();
+            std::thread::sleep(udp::HELLO_WAIT * 5 / 4);
+            output.write_msg(&Response::Ok).unwrap();
+        });
+        let answer = conn.call(Request::ConfigureHashing(Default::default()));
+        assert!(matches!(answer, Ok(Response::Ok)), "{answer:?}");
+        server.join().unwrap();
+    }
+
     /// However the worker finds out, and as often as it asks.
     #[test]
     fn a_connection_that_does_not_open_says_why() {

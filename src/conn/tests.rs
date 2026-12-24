@@ -74,7 +74,7 @@ use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-fn hello_ok() -> Response {
+pub(crate) fn hello_ok() -> Response {
     Response::HelloOk {
         descriptors: None,
         platform: crate::identity::platform(),

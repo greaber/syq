@@ -5129,7 +5129,9 @@ impl RemoteSpec {
             unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
             opened: Box::new(move || {
                 if pending.swap(false, Ordering::Release) {
-                    socket.end_handshake()?;
+                    // macOS refuses that if the connection has ended meanwhile. The
+                    // next read finds out.
+                    let _ = socket.end_handshake();
                 }
                 Ok(())
             }),
