@@ -725,7 +725,8 @@ class BenchmarkTests(unittest.TestCase):
         while proc.stdout.readline() and len(list(self.scratch.glob('syq-bench.*'))) < 3:
             pass
         proc.stdout.close()
-        self.assertEqual(proc.wait(timeout=30), -signal.SIGPIPE)
+        # The script or what it runs is the first to notice.
+        self.assertNotEqual(proc.wait(timeout=30), 0)
         self.assert_clean()
 
     def check_interruption(self, mode, sig=signal.SIGTERM, status=143, reader=True):
