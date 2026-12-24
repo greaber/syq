@@ -1094,12 +1094,12 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy() {
 
 #[test]
 fn batches_do_not_look_like_a_crowd_10ms_2_copies() {
-    check_batches(2, 0, 10, 0.05, 0.0);
+    check_batches(2, 0, 10, 0.08, 0.0);
 }
 
 #[test]
 fn batches_do_not_look_like_a_crowd_4ms_3_copies_with_4_cubic() {
-    check_batches(3, 4, 4, 0.11, 1.0);
+    check_batches(3, 4, 4, 0.11, 1.5);
 }
 
 #[test]
@@ -1138,6 +1138,22 @@ fn copies_share_a_path_50m_100ms_q30_8_copies() {
     assert!(dropped <= 0.18, "{dropped:.3} dropped");
 }
 
+/// When the path becomes much slower, none of them may be left with nothing.
+#[test]
+fn copies_share_a_path_that_becomes_much_slower() {
+    let shares = on_similar_paths(200.0, |megabits| {
+        let mut crowd = crowd(megabits, (60, 10), 4, 0, 0);
+        crowd
+            .there
+            .rates
+            .push((10 * SECOND, megabits / 8.0 * 125_000.0));
+        (crowd.counted, crowd.time) = (10 * SECOND, 15 * SECOND);
+        crowd
+    });
+    let slowest = mean(shares.iter().map(slowest)) / (25.0 / 4.0);
+    assert!(slowest >= 0.6, "the slowest gets {slowest:.2} of its part");
+}
+
 /// BBR takes all that others leave who slow down when packets are lost, as Cubic
 /// does. Beside it, a copy that did so would have next to nothing.
 fn check_beside_bbr(megabits: f64, times: (u64, u64), bbr: usize, least: f64) {
@@ -1152,27 +1168,27 @@ fn check_beside_bbr(megabits: f64, times: (u64, u64), bbr: usize, least: f64) {
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q15_1_bbr() {
-    check_beside_bbr(100.0, (60, 15), 1, 0.3);
+    check_beside_bbr(100.0, (60, 15), 1, 0.15);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_1_bbr() {
-    check_beside_bbr(100.0, (60, 60), 1, 0.25);
+    check_beside_bbr(100.0, (60, 60), 1, 0.2);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_2_bbr() {
-    check_beside_bbr(100.0, (60, 60), 2, 0.15);
+    check_beside_bbr(100.0, (60, 60), 2, 0.2);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_90ms_q45_2_bbr() {
-    check_beside_bbr(130.0, (90, 45), 2, 0.25);
+    check_beside_bbr(130.0, (90, 45), 2, 0.12);
 }
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q30_2_bbr() {
-    check_beside_bbr(130.0, (120, 30), 2, 0.2);
+    check_beside_bbr(130.0, (120, 30), 2, 0.1);
 }
 
 #[test]

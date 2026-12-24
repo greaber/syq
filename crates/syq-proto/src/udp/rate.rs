@@ -571,7 +571,6 @@ impl Controller {
         // it has room for a few packets now and then, but not for many.
         let parts = match self.phase {
             Phase::Compete { .. } => 8.0,
-            _ if self.holds_on() => 8.0,
             _ => 1.0,
         };
         ((self.rate() / 1000.0 / parts) as u64).clamp(PACKET, MAX_QUANTUM)
@@ -980,6 +979,7 @@ impl Controller {
 
     /// Learn from every tally of packets sent before `settled`.
     fn judge_tallies(&mut self, settled: Time) {
+        let rate = self.measured_rate();
         while self
             .tallies
             .get(1)
@@ -1042,7 +1042,7 @@ impl Controller {
                 if loss.exceeds(bearable) && self.holds_on() {
                     // Give up no more of it than that takes.
                     let less = (loss.ratio - bearable).min(CROWDED_STEP);
-                    self.ceiling = self.measured_rate() * (1.0 - less);
+                    self.ceiling = self.ceiling.min(rate * (1.0 - less));
                 } else if loss.exceeds(bearable) {
                     // More is lost than the path always loses. Send what
                     // arrived lately, and see whether the loss stays.
@@ -1234,7 +1234,7 @@ impl Controller {
         let link = self.bursts.rate().unwrap_or(0.0);
         self.held = overfull
             && self.trip.queue() <= self.small_queue()
-            && !self.is_crowded()
+            && self.round >= self.queueing.others_until
             && link > HELD_BACK * self.measured_rate();
         let more = 1.0 + (self.up_tried - 1.0) * 0.4;
         // In a crowd packets queue anyway. It gets more there if others get less.
@@ -1591,10 +1591,28 @@ mod tests {
             path.queueing.others_until = 0;
             assert!(!path.holds_on());
         }
-        let (less, more) = (crowded(4500.0, &known), crowded(5500.0, &known));
-        assert!(less.holds_on() && !more.holds_on());
-        // The queue that others fill has room for a few packets at a time.
-        assert!(less.usual_quantum() < more.usual_quantum() / 2);
+        assert!(crowded(4500.0, &known).holds_on());
+        assert!(!crowded(5500.0, &known).holds_on());
+    }
+
+    #[test]
+    fn heavy_loss_takes_little_of_a_crowded_path_at_once() {
+        // Of all that was sent in two parts of a round, most was lost.
+        let mut path = crowded(1000.0, &[1; 31]);
+        path.loss_known = true;
+        path.tallies.clear();
+        for (since, kind) in [
+            (1, TallyKind::Cruise),
+            (2, TallyKind::Contested),
+            (3, TallyKind::Other),
+        ] {
+            let mut tally = Tally::new(since, kind);
+            (tally.delivered, tally.lost) = (100 * PACKET, 200 * PACKET);
+            path.tallies.push_back(tally);
+        }
+        path.judge_tallies(3);
+        assert_eq!(path.tallies.len(), 1);
+        assert_eq!(path.measured_rate(), 900.0 * PACKET as f64);
     }
 
     #[test]
