@@ -467,6 +467,13 @@ impl FsOps {
             )?;
         }
         let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        if let Some(sources) = sources {
+            for (source, entry) in sources.iter().zip(&entries) {
+                if let Some(entry) = entry.as_ref().filter(|entry| entry.size == 0) {
+                    self.refuse_understated_size(source, entry)?;
+                }
+            }
+        }
         if !self.inode_preservation.any() {
             return Ok(entries);
         }
@@ -483,6 +490,60 @@ impl FsOps {
         self.capture_found(paths, sources, follow, readers, &mut entries)?;
         Ok(entries)
     }
+}
+
+impl FsOps {
+    /// `refuse_understated_size` for a source seen as `entry`, where its size may
+    /// not be right.
+    fn refuse_understated_size(&self, source: &RegisteredPath, entry: &Entry) -> Result<()> {
+        if entry.kind != Kind::File {
+            return Ok(());
+        }
+        let target = self.registered_source_target(source)?;
+        if !target.root.may_understate_sizes_on(entry.dev) {
+            return Ok(());
+        }
+        let file = open_registered_source(&target, self.inode_preservation.open_noatime);
+        refuse_understated_size(&file.context("see whether it is empty")?)
+    }
+}
+
+/// Fail if `file`, whose size is 0, holds something all the same, or if that
+/// can't be told. Nothing reads it otherwise: the copy would be empty, and a move
+/// would then remove the file.
+pub(crate) fn refuse_understated_size(file: &File) -> Result<()> {
+    // Some files in `/proc` would wait for something to happen.
+    // SAFETY: the descriptor is open, and only its own flags change.
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let found = loop {
+        match file.read_at(&mut [0], 0) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            found => break found.context("see whether it is empty")?,
+        }
+    };
+    anyhow::ensure!(
+        found == 0,
+        "its size is shown as 0, but it has contents; copy it with --src-fd 0 instead"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_counts_as_empty_only_if_reading_says_so() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("file");
+    let written = File::create(&path).unwrap();
+    refuse_understated_size(&File::open(&path).unwrap()).unwrap();
+    // It is not open for reading.
+    let error = refuse_understated_size(&written).unwrap_err();
+    assert!(format!("{error:#}").starts_with("see whether it is empty"));
+    written.write_all_at(b"x", 0).unwrap();
+    let error = refuse_understated_size(&File::open(&path).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("but it has contents"));
 }
 
 const LOCAL_READERS: usize = 8;

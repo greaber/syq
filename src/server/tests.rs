@@ -759,9 +759,10 @@ fn a_request_that_was_cut_short_gets_no_answer() {
 fn a_worker_that_waits_to_reply_holds_nobody_up() {
     let root = crate::test_support::tempdir().unwrap();
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
-    let probe = |name: &str| Request::ProbePartial {
-        path: root.path().join(name).as_os_str().as_bytes().to_vec(),
-        copy_id: CopyId::default(),
+    let probe = |name: &str| Request::StatMany {
+        paths: vec![root.path().join(name).as_os_str().as_bytes().to_vec()],
+        sources: None,
+        follow: false,
     };
     let mut other = TestWorker::new(&authority, &Arc::default());
     // The authority is for the target alone.
@@ -1634,6 +1635,28 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// Only a missing helper can be at home on another machine. A source that has
+/// gone, as a named pipe that is opened by its path can, is missing there too.
+#[test]
+fn a_worker_tells_a_missing_helper_from_a_missing_file() {
+    use crate::descriptor_broker::NoHelper;
+    let missing = || anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound));
+    let refused = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused));
+    for (error, no_helper) in [
+        (missing().context(NoHelper), true),
+        (refused.context(NoHelper), true),
+        (missing().context("open source"), false),
+    ] {
+        let answer = worker_failure(&error.context("initialize source worker"));
+        assert_eq!(
+            matches!(&answer, Response::EndpointError(e) if e.io_kind == Some(WireIoKind::NotFound)),
+            no_helper,
+            "{answer:?}"
+        );
+        assert_eq!(matches!(answer, Response::Err(_)), !no_helper);
+    }
+}
+
 #[test]
 fn rejected_source_ticket_is_not_acknowledged_as_ready() {
     let selected = crate::test_support::tempdir().unwrap();
@@ -1683,7 +1706,9 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
         .unwrap();
     assert!(matches!(
         reader.read_msg::<Response>().unwrap(),
-        Response::Err(error) if error.contains("initialize source worker")
+        Response::EndpointError(error)
+            if error.io_kind == Some(crate::proto::WireIoKind::NotFound)
+                && error.message.contains("initialize source worker")
     ));
     server.join().unwrap();
 }
@@ -1771,6 +1796,93 @@ fn tcp_rejects_replayed_hello_with_high_connection_id_bits() {
             std::collections::HashSet::from([conn_id])
         );
     }
+}
+
+/// The client may have sent requests behind its Hello. It gets to read the reason
+/// all the same, and then the end, instead of a reset.
+#[test]
+fn a_refused_tcp_connection_ends_in_order() {
+    let key = vec![7; crate::tcp_records::KEY_LEN];
+    let (client, server) = tcp_test_pair();
+    let conn_id = 7u32;
+    let mut writer = &client;
+    writer.write_all(&conn_id.to_be_bytes()).unwrap();
+    let records = RecordWriter::new(
+        client.try_clone().unwrap(),
+        Some(Cipher::new(&key, conn_id, 1)),
+    );
+    let mut requests = FrameWriter::new(records, false);
+    // No data connection can have this role.
+    let hello = Request::Hello {
+        compress: false,
+        debug: false,
+        token: b"refused".to_vec(),
+        role: ConnectionRole::Control,
+    };
+    requests.write_msg(&hello).unwrap();
+    let serving = {
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let session = DescriptorSessionSlot::default();
+            let token = b"refused".to_vec();
+            serve_tcp(server, Some(key), token, &seen, None, session, None, until)
+        })
+    };
+    // More than the server reads at once.
+    for _ in 0..100 {
+        let _ = requests.write_msg(&Request::StatMany {
+            paths: vec![vec![b'x'; 1000]; 10],
+            sources: None,
+            follow: false,
+        });
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut replies = Vec::new();
+    (&client).read_to_end(&mut replies).unwrap();
+    // macOS refuses `Both` once the server has ended its side.
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let error = serving.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("control role"), "{error:#}");
+    let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
+    let reply: Response = FrameReader::new(records).read_msg().unwrap();
+    assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
+}
+
+/// The server reads on after a refusal only for a client that authenticated on that
+/// connection. Another connection with the same id does not count.
+#[test]
+fn an_unauthenticated_tcp_connection_ends_at_once() {
+    let conn_id = 7u32;
+    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+    let (mut intruder, server) = tcp_test_pair();
+    intruder.write_all(&conn_id.to_be_bytes()).unwrap();
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            serve_tcp(
+                server,
+                Some(vec![7; crate::tcp_records::KEY_LEN]),
+                b"token".to_vec(),
+                &seen,
+                None,
+                DescriptorSessionSlot::default(),
+                None,
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+        });
+        // The server sends its preamble once it has accepted the id.
+        intruder.read_exact(&mut [0u8; 4]).unwrap();
+        seen.lock().unwrap().insert(conn_id);
+        let wrong_key = Cipher::new(&[8; crate::tcp_records::KEY_LEN], conn_id, 1);
+        let started = std::time::Instant::now();
+        FrameWriter::new(RecordWriter::new(&intruder, Some(wrong_key)), false)
+            .write_msg(&tcp_test_hello(b"token"))
+            .unwrap();
+        // The intruder keeps its connection open.
+        assert!(serving.join().unwrap().is_err());
+        assert!(started.elapsed() < REFUSED_FOR);
+    });
 }
 
 #[test]
@@ -2834,7 +2946,7 @@ fn a_restricted_receiver_admits_batches_sent_together_one_by_one() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_receiver_whose_client_left_starts_no_further_batch() {
+fn a_receiver_whose_client_left_removes_nothing_more() {
     let tree = crate::test_support::tempdir().unwrap();
     let markers = crate::test_support::tempdir().unwrap();
     let [ready, go_on] = hold_request("apply", markers.path());
@@ -2855,16 +2967,17 @@ fn a_receiver_whose_client_left_starts_no_further_batch() {
     control.socket.shutdown(std::net::Shutdown::Write).unwrap();
     wait_until(&|| control.read_all.load(std::sync::atomic::Ordering::SeqCst));
     std::fs::write(&go_on, b"").unwrap();
+    // The batch under way had removed nothing yet, and says so.
+    assert_eq!(control.answer(), Ran(vec![false]));
     control.server.join().unwrap().unwrap();
-    // The one under way ended.
-    assert_eq!(files.map(|path| path.exists()), [false, true, true, true]);
+    assert!(files.iter().all(|path| path.exists()));
 }
 
 /// A copy to a receiving name is served by a process that handles signals
 /// itself and closes its connections when it can.
 #[cfg(debug_assertions)]
 #[test]
-fn a_service_that_gets_a_signal_starts_no_further_batch() {
+fn a_service_that_gets_a_signal_removes_nothing_more() {
     use crate::process::CommandExt as _;
     // The signal is for the whole process.
     const CHILD: &str = "SYQ_TEST_SERVICE_SIGNAL_CHILD";
@@ -2872,7 +2985,7 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture"])
-                .arg("server::tests::a_service_that_gets_a_signal_starts_no_further_batch")
+                .arg("server::tests::a_service_that_gets_a_signal_removes_nothing_more")
                 .env(CHILD, signal.to_string())
                 .status_guarded()
                 .unwrap();
@@ -2905,10 +3018,11 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
     assert_eq!(unsafe { libc::raise(signal) }, 0);
     assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     std::fs::write(&go_on, b"").unwrap();
-    // The one under way is answered. The connection is still open here.
-    assert_eq!(control.answer(), Ran(vec![true]));
+    // The one under way had removed nothing yet, and says so. The connection
+    // is still open here.
+    assert_eq!(control.answer(), Ran(vec![false]));
     wait_until(&|| control.server.is_finished() || !b.exists());
-    assert_eq!([a, b].map(|path| path.exists()), [false, true]);
+    assert_eq!([a, b].map(|path| path.exists()), [true, true]);
     control.server.join().unwrap().unwrap();
 }
 

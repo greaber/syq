@@ -7,6 +7,7 @@ mod directory_permissions;
 mod discovery;
 mod early_start;
 mod fast;
+mod one_bucket;
 mod pruning;
 mod recall;
 mod selection;
@@ -300,6 +301,9 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
+    /// Where the source's keys are, if a pruned destination could hold them too
+    /// (`one_bucket`).
+    shared_keys: OnceLock<Vec<(String, bool)>>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
     /// What a listing of the source shows, for a copy between buckets.
@@ -733,6 +737,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            shared_keys: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),
@@ -2653,7 +2658,7 @@ impl Engine {
                                 let payload = request_payload(payload.as_ref(), source).await?;
                                 let body = report.on(upload_body(&payload, 0, size, None));
                                 self.pace(size).await?;
-                                let result = self
+                                let put = self
                                     .client
                                     .put_object()
                                     .bucket(&self.options.bucket)
@@ -2669,9 +2674,12 @@ impl Engine {
                                     .customize()
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
-                                    .send()
-                                    .await;
-                                Ok(result)
+                                    .send();
+                                // Keep local read failures on the streaming path.
+                                Ok(match payload {
+                                    Payload::Held(_) => client::whole_object(size, put).await,
+                                    Payload::File(_) => put.await,
+                                })
                             }
                         })
                     },
@@ -3258,6 +3266,9 @@ impl Engine {
         // Copies that begin meanwhile need not make room, unless the user limits
         // the requests.
         let limited = each.is_some() && self.request_limits() != (None, None);
+        if each.is_some() {
+            self.expect_downloads();
+        }
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -3406,6 +3417,7 @@ impl Engine {
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
             && self.same_storage_service();
+        let compares_keys = same_bucket || self.may_be_one_bucket();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         let directory = |selection| {
@@ -3690,7 +3702,7 @@ impl Engine {
                     self.progress
                         .paths_ignored
                         .fetch_add(listed.excluded, Relaxed);
-                    if same_bucket {
+                    if compares_keys {
                         copy_sources.push((prefix.clone(), true));
                         copy_targets.push((
                             if path.is_empty() {
@@ -3737,7 +3749,7 @@ impl Engine {
                     continue;
                 }
                 selection::check_placement(&path, directory)?;
-                if same_bucket && !from_listing {
+                if compares_keys && !from_listing {
                     copy_sources.push((key.clone(), false));
                     copy_targets.push((
                         if directory {
@@ -3821,8 +3833,12 @@ impl Engine {
                 });
             }
         }
+        let overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
         if same_bucket {
-            server_copy::check_overlap(&copy_sources, &copy_targets)?;
+            overlap?;
+        } else if overlap.is_err() {
+            let planned = out.iter().map(|job| job.key.as_str());
+            self.overlaps_if_one_bucket(copy_sources, planned).await?;
         }
         if self.options.route.between_buckets() {
             if track_empty_markers && undecided_where.iter().any(|&undecided| undecided) {
@@ -4147,6 +4163,7 @@ impl Engine {
                     )
                     .send()
             });
+            let get = client::whole_object(job.size, get);
             Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
@@ -5282,7 +5299,7 @@ impl Engine {
         retry_delay: &mut Option<Duration>,
         unanswerable: &mut bool,
     ) -> Result<ByteStream> {
-        let response = self
+        let get = self
             .source_version
             .request(object.version.as_deref(), |version| {
                 self.client
@@ -5293,21 +5310,20 @@ impl Engine {
                     .customize()
                     .config_override(client::without_sdk_retries())
                     .send()
-            })
-            .await
-            .map_err(|e| {
-                if retryable(&e) {
-                    *retry_delay = Some(super::retry::error_delay(attempt, &e));
-                    client::get_error(e)
-                } else if client::archived(&e) {
-                    client::Archived.into()
-                } else if super::retry::permanent(&e) {
-                    *unanswerable = true;
-                    client::get_error(e)
-                } else {
-                    client::get_error(e).context(Permanent("object request refused".into()))
-                }
-            })?;
+            });
+        let response = client::whole_object(object.size, get).await.map_err(|e| {
+            if retryable(&e) {
+                *retry_delay = Some(super::retry::error_delay(attempt, &e));
+                client::get_error(e)
+            } else if client::archived(&e) {
+                client::Archived.into()
+            } else if super::retry::permanent(&e) {
+                *unanswerable = true;
+                client::get_error(e)
+            } else {
+                client::get_error(e).context(Permanent("object request refused".into()))
+            }
+        })?;
         client::check_planned_version(
             &object.key,
             self.options.source_version.as_deref(),
@@ -6288,10 +6304,20 @@ impl Drop for PartialCleanup<'_> {
 mod tests {
     use super::*;
     use aws_smithy_runtime_api::client::{
-        http::{HttpConnector, HttpConnectorFuture},
+        http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
         orchestrator::{HttpRequest, HttpResponse},
     };
     use futures_util::FutureExt;
+
+    // A listing can start a request on its very first poll. Keep it
+    // pending here without ever resolving a provider's hostname.
+    #[derive(Debug)]
+    struct Pending;
+    impl HttpConnector for Pending {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            HttpConnectorFuture::new(std::future::pending())
+        }
+    }
 
     /// An engine for `argv`, a `syq` command line, that sends nothing.
     pub(super) fn engine(argv: &[&str]) -> Engine {
@@ -6312,6 +6338,7 @@ mod tests {
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .http_client(http_client_fn(|_, _| SharedHttpConnector::new(Pending)))
             .build();
         let source_version = SourceVersion::new(&options, false);
         Engine {
@@ -6325,6 +6352,7 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            shared_keys: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),

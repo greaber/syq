@@ -1074,7 +1074,7 @@ fn rsync_new_files_follow_destination_default_acls_without_preserving_modes() {
             let destination = if transport == "local" {
                 t.s("parent/container/")
             } else {
-                format!("remote:{}", t.s("parent/container/"))
+                format!("127.0.0.1:{}", t.s("parent/container/"))
             };
             let arguments = [
                 "-r",

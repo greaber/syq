@@ -23,11 +23,11 @@ fn copy_command(t: &Tmp, route: &str, tuning: &str) -> Command {
         command.arg("--no-tcp");
     }
     if route.starts_with("pull") || route == "relay" {
-        command.args(["--from", "source"]);
+        command.args(["--from", "source@127.0.0.1"]);
     }
     command.arg(t.s("src/late-error"));
     if route.starts_with("push") || route == "relay" {
-        command.args(["--to", "destination"]);
+        command.args(["--to", "destination@127.0.0.1"]);
     }
     if route == "relay" {
         command.args(["--coordinate-at", "local"]);
@@ -254,7 +254,7 @@ fn an_error_told_once_fails_a_streamed_upload() {
             .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
             .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
             .args(options)
-            .args(["--src-fd", "0", "--to", "server", "--as", &t.s("target")])
+            .args(["--src-fd", "0", "--to", "127.0.0.1", "--as", &t.s("target")])
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"));
@@ -324,7 +324,7 @@ fn an_error_told_once_fails_an_output_file() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     write(&t.path("file"), &vec![b'x'; 1 << 20]);
-    let server = ["--rsh", rsh.to_str().unwrap(), "--from", "server"];
+    let server = ["--rsh", rsh.to_str().unwrap(), "--from", "127.0.0.1"];
     for from in [&[][..], &server] {
         let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
         copy.args(["cp", "--no-progress", "--syq-path"])

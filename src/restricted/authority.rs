@@ -3751,7 +3751,7 @@ impl RestrictedAuthority {
                     self.authorize_op(operation, index, pending, outcomes)?;
                 }
             }
-            Request::ProbePartial { path, .. } | Request::Canonicalize { path } => {
+            Request::Canonicalize { path } => {
                 self.check_observation_path(path)?;
             }
             Request::FileHash { path, source } => {

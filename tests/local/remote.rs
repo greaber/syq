@@ -398,7 +398,7 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
         write(&t.path("src/file"), b"file");
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args(["cp", "--from", "fake", "--srcs-in", &t.s("src")])
+            .args(["cp", "--from", "127.0.0.1", "--srcs-in", &t.s("src")])
             .args(["--into", &t.s("dst"), "--no-progress"])
             .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
             .arg("--rsh")
@@ -418,7 +418,7 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
         assert_eq!(out.status.success(), !refused, "{out:?}");
         // It is the source that refuses, not the receiver on this side.
         assert_eq!(
-            stderr_of(&out).contains("fake could not apply --tcp-congestion"),
+            stderr_of(&out).contains("127.0.0.1 could not apply --tcp-congestion"),
             refused,
             "{out:?}"
         );
@@ -3278,22 +3278,21 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .arg(&rsh)
             .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
             .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-            .args(["-a", "--no-progress"])
+            .args(["--syq-no-udp", "-a", "--no-progress"])
             .arg(format!("{}/", t.s("src")))
-            .arg(format!("setup.invalid:{}/", t.s("dst")))
+            .arg(format!("127.0.0.1:{}/", t.s("dst")))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .envs(UNANSWERED_TCP)
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
             .run()
             .unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("dst/file")), prng(size, 5));
-        // Where the test runs, the address may be refused before planning
-        // ends. Only the larger copy has to report it.
+        // The probe can finish before planning ends. Only the larger copy
+        // has to report it.
         let reports = stderr_of(&out)
             .matches("sending file data over SSH instead")
             .count();
@@ -3317,36 +3316,33 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
             .arg(&rsh)
             .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
             .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            // A busy machine can seem to be far from itself.
+            .arg("--syq-no-udp")
             .args(["-a", "--stats", "--no-progress"])
             .arg(format!("{}/", t.s("src")))
-            .arg(format!("setup.invalid:{}/", t.s(name)))
+            .arg(format!("127.0.0.1:{}/", t.s(name)))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .envs(UNANSWERED_TCP)
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
             .run()
             .unwrap();
         assert_output_ok(&out);
         let stderr = stderr_of(&out);
-        let waited = stderr
+        let (_, rest) = stderr
             .split_once("no answer over TCP within ")
-            .map(|(_, rest)| rest.split_once("s;").unwrap().0.parse::<f64>().unwrap());
-        waited
+            .unwrap_or_else(|| panic!("{stderr}"));
+        rest.split_once("s;").unwrap().0.parse::<f64>().unwrap()
     };
     let remembered = || fs::read_dir(t.path("cache/syq/no-tcp")).map_or(0, Iterator::count);
-    // Where the test runs, this address may be refused, which takes no time.
-    let Some(first) = copy("first") else {
-        assert_eq!(remembered(), 0);
-        return;
-    };
+    let first = copy("first");
     assert!(first >= 0.2, "{first}");
     assert_eq!(remembered(), 1);
     // On a busy machine a round trip can take longer than usual.
     let shortest = (0..5)
-        .filter_map(|number| copy(&format!("next{number}")))
+        .map(|number| copy(&format!("next{number}")))
         .fold(first, f64::min);
     assert!(shortest < 0.2, "{shortest}");
     assert_eq!(remembered(), 1);
@@ -4656,7 +4652,7 @@ fn a_refused_setting_creates_no_destination_directory() {
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
             .arg("cp")
             .args(source)
-            .args(["--to", "fake", placement, &t.s("dst"), "--no-progress"])
+            .args(["--to", "127.0.0.1", placement, &t.s("dst"), "--no-progress"])
             .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
             .args(["--tcp-congestion", "syq_missing_cc"])
             .arg("--rsh")
@@ -4769,6 +4765,7 @@ fn ordinary_tcp_setup_failure_still_falls_back_with_congestion_notice() {
 
 /// When no advertised data address accepts a TCP connection, the copy says
 /// once, plainly, that file data goes over SSH and how to skip trying TCP.
+#[cfg(debug_assertions)]
 #[test]
 fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
     let t = Tmp::new();
@@ -4781,18 +4778,18 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .arg(&rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+        // A busy machine can seem to be far from itself, and then the notice is
+        // about UDP as well.
+        .arg("--no-udp")
         .args(["--performance-tuning", "workers=2"])
         .arg(t.path("src"))
-        .args(["--to", "diagnostic.invalid", "--as"])
+        .args(["--to", "127.0.0.1", "--as"])
         .arg(t.path("dst"))
         .arg("--no-progress")
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
-        // The receiver advertises only this documentation address, and the
-        // name it was reached by does not resolve.
-        .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
-        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        .envs(UNANSWERED_TCP)
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
@@ -4806,7 +4803,7 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .collect();
     assert_eq!(notices.len(), 1, "{stderr}");
     assert!(
-        notices[0].starts_with("syq: diagnostic.invalid: ")
+        notices[0].starts_with("syq: 127.0.0.1: ")
             && notices[0].contains(
                 "sending file data over SSH instead, which can be slower. If TCP never works with this host, --no-tcp skips"
             ),
@@ -4815,18 +4812,17 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
 
     // -q keeps it quiet.
     let quiet = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cp", "-q", "--rsh"])
+        .args(["cp", "-q", "--no-udp", "--rsh"])
         .arg(&rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
         .arg(t.path("src"))
-        .args(["--to", "diagnostic.invalid", "--as"])
+        .args(["--to", "127.0.0.1", "--as"])
         .arg(t.path("dst-quiet"))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
-        .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
-        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        .envs(UNANSWERED_TCP)
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
@@ -4934,7 +4930,7 @@ fn assert_lost_finalize_reply_in_place(mode: &str, existing: bool, tcp: bool, pu
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command.arg("cp");
     if pull {
-        command.args(["--from", "fake"]);
+        command.args(["--from", "127.0.0.1"]);
     }
     command.args([
         &format!("--in-place={mode}"),
@@ -4954,7 +4950,7 @@ fn assert_lost_finalize_reply_in_place(mode: &str, existing: bool, tcp: bool, pu
         "--no-progress",
     ]);
     if !pull {
-        command.args(["--to", "fake"]);
+        command.args(["--to", "127.0.0.1"]);
     }
     if !tcp {
         command.arg("--no-tcp");
@@ -5337,7 +5333,7 @@ fn resource_worker_ceiling_bounds_local_tcp_and_ssh_workers() {
             if route != "local" {
                 command.args([
                     "--to",
-                    "host",
+                    "127.0.0.1",
                     "--rsh",
                     rsh.to_str().unwrap(),
                     "--syq-path",
@@ -5487,34 +5483,20 @@ fn streaming_remote_scan_starts_after_transport_setup() {
                 "--no-progress",
             ])
             .arg(t.s("src/"))
-            // A reachable host is this machine, so syq dials the loopback
-            // address it advertises.
-            .arg(format!(
-                "{}:{}",
-                if reachable {
-                    "localhost"
-                } else {
-                    "setup.invalid"
-                },
-                t.s("dst/")
-            ))
+            .arg(format!("127.0.0.1:{}", t.s("dst/")))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env(
-                "FAKE_SSH_CONNECTION",
-                if reachable {
-                    "127.0.0.1 40000 127.0.0.1 22"
-                } else {
-                    "192.0.2.1 40000 192.0.2.1 22"
-                },
-            )
+            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             // A small plan needs no data route.
             .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SETUP_EVENTS", &events)
             .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
+        if !reachable {
+            command.arg("--syq-no-udp").envs(UNANSWERED_TCP);
+        }
         if require_tcp {
             command.env("SYQ_TEST_REQUIRE_TCP", "1");
         }
@@ -5778,7 +5760,7 @@ fn native_direct_remote_to_remote_forwards_copy_policies() {
             "--tcp-ports",
             EPHEMERAL_TCP_PORTS,
             "--from",
-            "fake",
+            "127.0.0.1",
             "--follow-src",
             "--follow-dst",
             "--root",
@@ -5786,7 +5768,7 @@ fn native_direct_remote_to_remote_forwards_copy_policies() {
             "--srcs-in",
             ".",
             "--to",
-            "fake",
+            "127.0.0.1",
             "--ignore=*.tmp",
             "--copy-metadata=permissions",
             "--in-place=new",
@@ -5841,16 +5823,16 @@ fn pin_remote_helper(t: &Tmp) {
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_syq"), &helper).unwrap();
 }
 
-/// `syq cp --from fake ... --to fake --into dst` through `rsh`.
+/// A direct copy between two helpers on loopback through `rsh`.
 fn remote_to_remote_copy(t: &Tmp, rsh: &Path, arguments: &[String]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(["cp", "--rsh"])
         .arg(rsh)
         .args(["--tcp-ports", EPHEMERAL_TCP_PORTS, "--no-progress"])
-        .args(["--from", "fake"])
+        .args(["--from", "127.0.0.1"])
         .args(arguments)
-        .args(["--to", "fake", "--into", &t.s("dst")])
+        .args(["--to", "127.0.0.1", "--into", &t.s("dst")])
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"));
@@ -6633,11 +6615,11 @@ fn native_direct_remote_forwards_overwrite_policies() {
                 "--tcp-ports",
                 EPHEMERAL_TCP_PORTS,
                 "--from",
-                "fake",
+                "127.0.0.1",
                 "--srcs-in",
                 &t.s("src"),
                 "--to",
-                "fake",
+                "127.0.0.1",
                 "--into",
                 &t.s("dst"),
                 policy,
@@ -6828,11 +6810,11 @@ fn native_direct_missing_destination_skips_descendant_lookups() {
                 "--tcp-ports",
                 EPHEMERAL_TCP_PORTS,
                 "--from",
-                "fake",
+                "127.0.0.1",
                 "--srcs-in",
                 &t.s("src"),
                 "--to",
-                "fake",
+                "127.0.0.1",
                 "--into",
                 &t.s("dst"),
                 policy,
@@ -6932,11 +6914,11 @@ fn source_read_ahead_runs_for_tcp_and_ssh_ranges_and_streams() {
                     command.arg("--no-tcp");
                 }
                 if pull {
-                    command.args(["--from", "host"]);
+                    command.args(["--from", "127.0.0.1"]);
                 }
                 command.arg(t.s("source"));
                 if !pull {
-                    command.args(["--to", "host"]);
+                    command.args(["--to", "127.0.0.1"]);
                 }
                 let out = command
                     .args(["--as", &destination])
@@ -7067,11 +7049,11 @@ fn closed_output_streams_do_not_stop_debug_copies() {
                     command.arg("--no-tcp");
                 }
                 if pull {
-                    command.args(["--from", "host"]);
+                    command.args(["--from", "127.0.0.1"]);
                 }
                 command.arg(t.path("source"));
                 if !pull {
-                    command.args(["--to", "host"]);
+                    command.args(["--to", "127.0.0.1"]);
                 }
                 command
                     .arg("--into")

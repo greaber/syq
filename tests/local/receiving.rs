@@ -6189,6 +6189,7 @@ fn a_settings_change_waits_for_a_switch_under_way() {
 /// `syq --self-update` alone switches it to the version it installs. The
 /// updater here is this build; an updater from before this change, such as
 /// 0.8.0's, does not run the switch.
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_alone_switches_receiving_an_older_syq_left_running() {
     let t = Tmp::new();

@@ -302,16 +302,49 @@ fn double_verbose_dry_run_reports_tcp_without_extra_connection() {
     );
 }
 
+/// A made-up SSH alias could resolve to an unrelated machine. Use another
+/// loopback literal as the alias so even a regression stays on this host.
+#[cfg(debug_assertions)]
+#[test]
+fn fake_ssh_directs_the_data_connection_to_its_local_listener() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    write(&t.path("src"), b"alias");
+    let out = compat_command()
+        .arg("-e")
+        .arg(&ssh)
+        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+        .args(["--syq-no-udp", "--dry-run", "-vv", "-a"])
+        .arg(t.s("src"))
+        .arg(format!("127.0.0.2:{}", t.s("dst")))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("TCP 127.0.0.1:") && log.contains(": reachable"),
+        "{log}"
+    );
+    assert!(!log.contains("TCP 127.0.0.2:"), "{log}");
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn double_verbose_dry_run_reports_ssh_fallback_without_extra_connection() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     executable(
         &t.path("remote-bin/ip"),
-        b"#!/bin/sh\nprintf invoked > \"$FAKE_IP_LOG\"\nprintf '2: eth9 inet 192.0.2.1/24 scope global eth9\\n'\n",
+        b"#!/bin/sh\nprintf invoked > \"$FAKE_IP_LOG\"\nprintf '2: eth9 inet 127.0.0.1/24 scope global eth9\\n'\n",
     );
     write(&t.path("src"), b"fallback");
-    let remote = format!("diagnostic.invalid:{}", t.s("dst"));
+    let remote = format!("127.0.0.1:{}", t.s("dst"));
 
     let out = compat_command()
         .arg("-e")
@@ -319,7 +352,7 @@ fn double_verbose_dry_run_reports_ssh_fallback_without_extra_connection() {
         .arg("--rsync-path")
         .arg(env!("CARGO_BIN_EXE_syq"))
         .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-        .args(["--dry-run", "-vv", "-a"])
+        .args(["--syq-no-udp", "--dry-run", "-vv", "-a"])
         .arg(t.s("src"))
         .arg(&remote)
         .arg("--no-progress")
@@ -327,8 +360,7 @@ fn double_verbose_dry_run_reports_ssh_fallback_without_extra_connection() {
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("FAKE_IP_LOG", t.path("ip.log"))
-        .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
-        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        .envs(UNANSWERED_TCP)
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
@@ -342,7 +374,7 @@ fn double_verbose_dry_run_reports_ssh_fallback_without_extra_connection() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("TCP 192.0.2.1:") && stderr.contains("not reachable"),
+        stderr.contains("TCP 127.0.0.1:") && stderr.contains("not reachable"),
         "{stderr}"
     );
     assert!(
