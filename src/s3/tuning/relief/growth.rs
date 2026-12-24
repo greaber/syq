@@ -8,19 +8,19 @@
 use super::*;
 
 /// At least so many connections tell, and this share of all that there may be. So they are not
-/// only those that did before the limit doubled. If each request in flight moved as much, that
-/// would be this share of what all move together. Others may be done before they can tell.
+/// only those that did before the limit doubled.
 const TELLING: usize = 8;
 const SHARE: f64 = 5.0 / 8.0;
-const EXPLAINS: f64 = 0.75;
+/// What all move together is at least this share of what follows from that, and the other way
+/// round. Others may be done before they can tell, or wait for the service or the disk.
+const FITS: f64 = 0.75;
 /// The speeds of four fifths of them lie within this share of the one in the middle. That
 /// share more or less is what one gained from one half of the time to the other.
 const EVEN: f64 = 0.25;
 const STEADY: f64 = 0.15;
-/// The copy must go on for so many times what a new connection takes to come up to speed.
-/// It may have so many packets under way at first.
+/// What nobody has asked for yet must last for so many times what a new connection takes to
+/// come up to speed.
 const LASTS: f64 = 1.5;
-const FIRST: f64 = 10.0;
 
 impl Progress {
     /// How much the request moved in each of the last `span` seconds, and how many times as
@@ -56,40 +56,44 @@ impl Relief {
         let steady = (at(&gains, 5) - 1.0).abs() <= STEADY;
         (even && steady).then_some(speed)
     }
-    /// What the window would measure if the requests in flight go on as they do, if that shows
-    /// already, and the copy goes on for long enough. A round trip takes `round` seconds,
-    /// `left` bytes are not there yet, and so many slots are in use and all.
+    /// What the window would measure if the requests in flight go on as they do, and how long
+    /// each would take. `None` if that does not show yet, or if too few of the `left` bytes
+    /// are still to be asked for. A round trip takes `round` seconds, and so many slots are in
+    /// use and all.
     fn foresees(
         &self,
         now: Instant,
         round: f64,
         left: u64,
         (active, limit): (usize, usize),
-    ) -> Option<Sample> {
+    ) -> Option<(Sample, Duration)> {
         let speed = self.alike(now, SPAN.max(ROUNDS * round), limit)?;
-        let (mut came, mut size) = (0, 0);
+        let (mut asked, mut size, mut waits) = (0, 0, VecDeque::new());
         for flying in self.flights.values() {
-            came += flying.progress.lock().unwrap().bytes;
+            asked += flying.range;
             size += flying.size;
+            let began = flying.progress.lock().unwrap().began;
+            let wait = began.map(|began| began.saturating_duration_since(flying.sent));
+            waits.extend(wait.map(|wait| (1.0, wait.as_secs_f64())));
         }
-        let flights = self.flights.len() as f64;
-        if flights * speed < EXPLAINS * self.speed {
-            return None;
-        }
-        let lasts = left.saturating_sub(came) as f64 / (flights * speed);
-        let rises = (speed * round / (FIRST * PACKET)).max(1.0).log2();
-        if lasts <= LASTS * round * (CONNECT + rises) {
-            return None;
-        }
+        let (in_flight, flights) = (active as f64, self.flights.len() as f64);
         let size = size as f64 / flights;
-        let wait = median(&self.waits).unwrap_or(2.0 * round);
-        let time = (wait + size / speed) / (size + REQUEST_CREDIT as f64);
-        let in_flight = active as f64;
-        Some(Sample {
+        // None may have ended yet.
+        let wait = median(&self.waits).or_else(|| median(&waits))?;
+        let takes = wait + size / speed;
+        let fits =
+            in_flight * speed >= FITS * self.speed && self.speed >= FITS * in_flight * size / takes;
+        let unasked = left.saturating_sub(asked) as f64 / (in_flight * speed);
+        if !fits || unasked <= LASTS * round * (CONNECT + rises(speed, round)) {
+            return None;
+        }
+        let time = takes / (size + REQUEST_CREDIT as f64);
+        let sample = Sample {
             in_flight,
             time,
             rate: in_flight / time,
-        })
+        };
+        Some((sample, Duration::from_secs_f64(takes)))
     }
 }
 
@@ -103,12 +107,12 @@ impl Budget {
         round: f64,
         left: u64,
     ) {
-        if state.relief.ending || !state.doubles() {
+        if !state.doubles() {
             return;
         }
         let (before, slots) = (state.limit, (state.active, state.limit));
-        let sample = state.relief.foresees(now, round, left, slots);
-        if sample.is_some_and(|sample| state.raise(sample, now)) {
+        let foreseen = state.relief.foresees(now, round, left, slots);
+        if foreseen.is_some_and(|(sample, response)| state.raise(sample, response, now)) {
             self.publish(state, before, now);
             crate::s3::diagnostics::record(serde_json::json!({
                 "phase": "request_limit_raised", "before": before, "after": state.limit,

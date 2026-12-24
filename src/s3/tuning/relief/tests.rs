@@ -488,6 +488,24 @@ async fn new_connections_help_if_all_are_slow() {
     assert_eq!(given, 3);
 }
 
+/// They would be done sooner than one that has yet to come up to speed.
+#[tokio::test(start_paused = true)]
+async fn new_connections_do_not_help_for_a_moment() {
+    for (size, helped) in [(4 * MIB, false), (8 * MIB, true)] {
+        let mut copy = Copy::new(8, 4 * 8 * MIB + 5 * size);
+        copy.with_idle(4).await;
+        for _ in 0..5 {
+            copy.ask(size, 10 * MIB).await;
+        }
+        copy.run(0.5).await;
+        let given = copy
+            .requests
+            .iter()
+            .any(|request| !request.given.is_empty());
+        assert_eq!(given, helped, "{size}");
+    }
+}
+
 /// If all that took over are slow, the path is. Then each keeps half. But if another one was as
 /// fast as usual meanwhile, those just get little of the path, and keep next to nothing.
 #[tokio::test(start_paused = true)]
@@ -693,12 +711,22 @@ async fn twice_as_many_if_each_connection_is_limited_by_itself() {
     all.for_each(|request| request.speed = 5 * MIB);
     copy.run(2.0).await;
     assert_eq!(copy.limit(), 64);
-    // The ceiling holds.
-    let mut copy = growing(16);
-    copy.budget.configure(16, 24, false);
-    copy.fill(64 * MIB, |_| 10 * MIB).await;
-    copy.run(0.25).await;
-    assert_eq!(copy.limit(), 24);
+    // Whether that paid is not judged by those that were sent before.
+    copy.requests.pop();
+    let judged = {
+        let state = copy.budget.state.lock().unwrap();
+        state.control.as_ref().unwrap().window.start
+    };
+    assert!(judged.is_none());
+    // The ceiling holds, and nothing doubles beyond one that was raised since.
+    for (limit, most, raised, after) in [(16, 24, 24, 24), (256, 256, 512, 256)] {
+        let mut copy = growing(limit);
+        copy.budget.configure(limit, most, false);
+        copy.budget.fit(raised, 1);
+        copy.fill(64 * MIB, |_| 10 * MIB).await;
+        copy.run(0.25).await;
+        assert_eq!(copy.limit(), after);
+    }
 }
 
 /// Connections that share a full path differ, and new ones may all be about to be faster.
@@ -712,6 +740,8 @@ async fn the_limit_stays_as_long_as_that_is_not_sure() {
         "nearly done",
         "ending",
         "crawl beside others",
+        "others show nothing",
+        "others wait",
         "gradual",
         "refused",
     ] {
@@ -736,17 +766,30 @@ async fn the_limit_stays_as_long_as_that_is_not_sure() {
             _ => 10 * MIB,
         };
         copy.fill(size, speed).await;
-        if case == "free slots" {
-            copy.requests.truncate(12);
+        match case {
+            "free slots" => copy.requests.truncate(12),
+            // The service may only work on so many.
+            "others wait" => {
+                let later = Instant::now() + Duration::from_secs(60);
+                let others = copy.requests[10..].iter_mut();
+                others.for_each(|request| request.answered = later);
+            }
+            _ => {}
         }
         for _ in 0..(seconds / 0.02) as usize {
             copy.run(0.02).await;
-            if case == "crawl beside others" {
-                // They come and go too fast to tell.
-                copy.requests.truncate(12);
-                copy.fill(20 * MIB, |_| 0).await;
-                for other in &mut copy.requests[12..] {
-                    other.flight.arrived(20 * MIB as usize);
+            // They come and go too fast to tell. The rest crawls, or moves as much.
+            let others = match case {
+                "crawl beside others" => 20 * MIB,
+                "others show nothing" => MIB / 5,
+                _ => 0,
+            };
+            if others > 0 {
+                copy.requests.truncate(if others > MIB { 12 } else { 8 });
+                let rest = copy.requests.len();
+                copy.fill(others, |_| 0).await;
+                for other in &mut copy.requests[rest..] {
+                    other.flight.arrived(others as usize);
                 }
             }
             if case == "rise" {
@@ -772,6 +815,30 @@ async fn the_same_requests_do_not_double_the_limit_twice() {
     }
     copy.run(2.0).await;
     assert_eq!(copy.limit(), 32);
+}
+
+/// The service may take long to find an object. The requests know that before any has ended.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_for_answers_does_not_make_doubling_look_useless() {
+    let mut copy = growing(16);
+    let mut limits = vec![16];
+    for _ in 0..400 {
+        while copy.active() < copy.limit() {
+            copy.ask(4 * MIB, 20 * MIB).await;
+            let request = copy.requests.last_mut().unwrap();
+            request.answered = Instant::now() + Duration::from_millis(300);
+        }
+        copy.run(0.01).await;
+        copy.requests.retain_mut(|request| {
+            let done = request.bytes == 4 * MIB;
+            if done {
+                request.permit.completed(4 * MIB);
+            }
+            !done
+        });
+        limits.extend(Some(copy.limit()).filter(|limit| limits.last() != Some(limit)));
+    }
+    assert_eq!(limits, [16, 32, 64, 128, 256]);
 }
 
 /// Connections can also be alike on a full path. Then a whole round of requests shows that

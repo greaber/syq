@@ -66,8 +66,10 @@ const CHANCE: f64 = 3.0;
 /// more in the second half of the time above is still about to.
 const RAMP: f64 = 16.0;
 const GAINS: f64 = 1.5;
-/// The round trips that it takes to open one.
+/// The round trips that it takes to open one. It may have so many packets under way at first,
+/// and twice as many after each further round trip.
 const CONNECT: f64 = 6.0;
+const FIRST: f64 = 10.0;
 /// How many of the last requests tell what is usual, unless so many that took over since one
 /// was about as fast are all slower.
 const RECENT: usize = 32;
@@ -443,6 +445,10 @@ fn median(of: &VecDeque<(f64, f64)>) -> Option<f64> {
     middle.map(|(_, number)| *number)
 }
 
+/// The round trips in which a new connection comes up to this `speed`.
+fn rises(speed: f64, round: f64) -> f64 {
+    (speed * round / (FIRST * PACKET)).max(1.0).log2()
+}
 /// The `usual` speed, unless some that took over since one was as `fast` are all slower. Then
 /// the path is by now. Those that were sent before may just get little of it.
 fn by_now(usual: f64, fast: Option<Instant>, stands: &[Stand]) -> f64 {
@@ -534,7 +540,9 @@ impl Relief {
             let soon = all.max(delay) + worth;
             Other { delay, worth, soon }
         };
-        let (idle, new) = (other(wait), other(wait + CONNECT * round));
+        // Until it comes up to speed, a new one moves what takes two round trips then.
+        let opens = CONNECT + (rises(usual, round) - 2.0).max(0.0);
+        let (idle, new) = (other(wait), other(wait + opens * round));
         if self.ending {
             self.help(stands, usual, (idle, new), used)
         } else {
