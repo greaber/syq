@@ -1,5 +1,6 @@
 """Loopback HTTP downloads that stop, and what a rerun does with what they left."""
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 
 MIB = 1 << 20
@@ -18,6 +19,8 @@ OTHER = CONTENT[::-1]
 # Bytes a second of each connection, so that a download can be stopped.
 PACE = MIB
 OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
+# What the test itself asks a server for.
+LAST = 'last'
 
 
 class Case:
@@ -30,6 +33,12 @@ class Case:
         self.refuses = False
         # All of it, and what was asked for in ranges.
         self.sent, self.ranged, self.requests = 0, 0, []
+        # Which of these to stop at, and when, so that a download cannot end
+        # before something is done to it.
+        self.hold, self.go_on = None, Event()
+
+    def held(self):
+        return self.hold and getattr(self, self.hold[0]) >= self.hold[1]
 
 
 class Source(BaseHTTPRequestHandler):
@@ -40,7 +49,10 @@ class Source(BaseHTTPRequestHandler):
 
     def do_GET(self):
         name, _, query = self.path[1:].partition('?')
-        case, asked = self.server.cases[name], self.headers['Range']
+        if name != self.server.name:
+            self.send_error(204 if name == LAST else 404)
+            return
+        case, asked = self.server.case, self.headers['Range']
         if case.leads_to and not query:
             self.send_response(302)
             self.send_header('Location', f'/{name}?{case.leads_to}')
@@ -69,6 +81,8 @@ class Source(BaseHTTPRequestHandler):
             self.end_headers()
             began = time.monotonic()
             for start in range(0, len(data), 1 << 16):
+                if case.held():
+                    case.go_on.wait()
                 if case.down:
                     self.close_connection = True
                     return
@@ -82,35 +96,78 @@ class Source(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
+class Server(ThreadingHTTPServer):
+    """One for each case. It can tell when nothing of a process that ended is left."""
+    # All the connections of a busy machine have to get in at once: one that is
+    # turned away tries again only after seconds.
+    request_queue_size, daemon_threads = 512, True
+
+    def __init__(self, name, case):
+        self.name, self.case, self.lock, self.open = name, case, Lock(), 0
+        super().__init__(('127.0.0.1', 0), Source)
+        Thread(target=self.serve_forever, daemon=True).start()
+
+    def process_request(self, request, address):
+        with self.lock:
+            self.open += 1
+        super().process_request(request, address)
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        with self.lock:
+            self.open -= 1
+
+    def handle_error(self, request, address):
+        # Clients that are stopped break their connections.
+        if not isinstance(sys.exception(), OSError):
+            super().handle_error(request, address)
+
+    def finish(self):
+        """Wait until it is through with all that a process has asked for before it ended."""
+        # Connections are taken in order, so once this one has an answer, all
+        # those before it are counted.
+        last = HTTPConnection(*self.server_address, timeout=60)
+        last.request('GET', f'/{LAST}')
+        assert last.getresponse().status == 204
+        last.close()
+        wait(lambda: self.open == 0, 'the server to be through')
+
+
 class Download:
     """One file that is downloaded again and again, in a directory of its own."""
-    def __init__(self, binary, directory, server, name):
-        self.binary, self.directory, self.server, self.name = binary, directory / name, server, name
+    def __init__(self, binary, directory, name):
+        self.binary, self.directory, self.name = binary, directory / name, name
         self.directory.mkdir()
         self.target = self.directory / 'to' / 'file'
         self.target.parent.mkdir()
-        self.case = server.cases[name] = Case()
+        self.case = Case()
+        self.server = Server(name, self.case)
 
-    def start(self, *options, keep=10**6, **extra):
+    def start(self, *options, keep=10**6, beside=False, hold=None, **extra):
+        if not beside:
+            self.server.finish()
         env = {**os.environ, 'SYQ_NO_UPDATE_CHECK': '1', 'XDG_CACHE_HOME': str(self.directory / 'cache'),
                'NO_PROXY': '*', 'no_proxy': '*', 'SYQ_TEST_HTTP_KEEP_AFTER_MS': str(keep), **extra}
         self.case.sent, self.case.ranged, self.case.requests = 0, 0, []
+        self.case.hold, self.case.go_on = hold, Event()
         url = f'http://127.0.0.1:{self.server.server_port}/{self.name}'
         return subprocess.Popen([self.binary, 'cp', url, '--as', self.target, *options],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-    def stop(self, how=signal.SIGINT, after=6 * MIB, **options):
+    def stop(self, how=signal.SIGINT, after=6 * MIB, count='sent', **options):
         """Stop a download once the server has sent so much."""
-        process = self.start(**options)
-        wait(lambda: self.case.sent >= after or process.poll() is not None, self.name)
+        process = self.start(hold=(count, after), **options)
+        wait(lambda: self.case.held() or process.poll() is not None, self.name)
         assert process.poll() is None, (self.name, process.communicate())
         if how == 'down':
             self.case.down = True
+            self.case.go_on.set()
         else:
             process.send_signal(how)
         output = process.communicate(timeout=60)[1]
         assert process.returncode != 0, (self.name, output)
         self.case.down = False
+        self.case.go_on.set()
         return output
 
     def finish(self, content=CONTENT):
@@ -122,7 +179,7 @@ class Download:
         assert self.target.read_bytes() == content, f'{self.name}: wrong content'
         assert self.partials() == [], (self.name, self.partials())
         assert self.records() == [], (self.name, self.records())
-        time.sleep(0.1)
+        self.server.finish()
         return self.case.sent, output
 
     def partials(self):
@@ -137,12 +194,22 @@ def kept(output):
     return float(re.search(r'kept ([\d.]+) MiB of', output)[1]) * MIB
 
 
+def asked(download):
+    """How many bytes were asked for in ranges, each counted once: a slow part can be asked for again."""
+    download.server.finish()
+    total = end = 0
+    for first, last in sorted(tuple(map(int, r.removeprefix('bytes=').split('-'))) for r in download.case.requests if r):
+        total += max(0, last + 1 - max(first, end))
+        end = max(end, last + 1)
+    return total
+
+
 def only_the_rest(download, before):
-    """Beside the first response, which is closed soon. A busy server can also get
-    to the last requests of the download before that only now."""
-    asked, requests = download.case.ranged, download.case.requests
-    assert before > MIB and asked < SIZE - before + 3.5 * MIB, (asked / MIB, before / MIB)
-    assert requests.count(None) == 1, requests
+    """Beside the first response, which is closed soon."""
+    # What is kept is told in three digits, and in whole blocks of 128 KiB.
+    rest = asked(download)
+    assert before > MIB and abs(rest - (SIZE - before)) < MIB / 16, (rest / MIB, before / MIB)
+    assert download.case.requests.count(None) == 1, download.case.requests
 
 
 def wait(condition, what):
@@ -169,13 +236,14 @@ def interrupted(download):
 
 def on_zfs(download):
     """There nothing is cut out of the partial file: OpenZFS can lose data if it is cloned then."""
-    process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
-    wait(lambda: download.case.sent >= 6 * MIB or process.poll() is not None, 'some of it')
+    process = download.start(hold=('sent', 6 * MIB), SYQ_TEST_DESTINATION_ZFS='1')
+    wait(lambda: download.case.held() or process.poll() is not None, 'some of it')
     [partial] = download.partials()
     # Where syq reserves room, all of it is still there afterwards.
     reserved = partial.stat().st_blocks * 512 >= SIZE
     process.send_signal(signal.SIGINT)
     before = kept(process.communicate(timeout=60)[1])
+    download.case.go_on.set()
     assert not reserved or partial.stat().st_blocks * 512 >= SIZE, partial.stat()
     download.case.pace = 64 * MIB
     process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
@@ -188,8 +256,13 @@ def on_zfs(download):
 def twice(download):
     """What the first run left goes on to the second and the third."""
     first = kept(download.stop(after=5 * MIB))
-    output = download.stop(after=5 * MIB)
-    assert 'Resuming' in output and kept(output) > first, (first, output)
+    # On a busy machine what was sent need not have arrived.
+    for _ in range(5):
+        output = download.stop(after=5 * MIB, count='ranged')
+        assert 'Resuming' in output and kept(output) >= first, (first, output)
+        if kept(output) > first:
+            break
+    assert kept(output) > first, (first, output)
     [partial] = download.partials()
     download.finish()
     only_the_rest(download, kept(output))
@@ -197,12 +270,14 @@ def twice(download):
 
 def killed(download):
     # Nothing can be done at the end, so there has to be a record before.
-    process = download.start(keep=50)
-    wait(lambda: download.records() and download.case.sent > 8 * MIB, 'a record')
+    process = download.start(keep=50, hold=('sent', 8 * MIB))
+    wait(lambda: download.records() and download.case.held(), 'a record')
     process.kill()
     process.communicate()
-    sent, output = download.finish()
-    assert 'Resuming' in output and sent < SIZE - MIB, (sent, output)
+    download.case.go_on.set()
+    _, output = download.finish()
+    assert 'Resuming' in output and 0 < asked(download) < SIZE, (asked(download), output)
+    assert download.case.requests.count(None) == 1, download.case.requests
 
 
 def disconnected(download):
@@ -357,7 +432,7 @@ def flushed(download):
                              SYQ_TEST_HTTP_FLUSHED_CONTINUE_FILE=str(ready.with_name('continue')))
     assert kept(held(download, process, ready)) > SIZE - MIB
     download.finish()
-    assert download.case.ranged == 0, download.case.requests
+    assert download.case.requests == [None], download.case.requests
 
 
 def resuming(download):
@@ -468,14 +543,14 @@ def together(download):
     first = download.start(keep=50)
     wait(lambda: download.records(), 'a record')
     download.case.pace = 64 * MIB
-    second = download.start(keep=50)
+    second = download.start(keep=50, beside=True)
     for process in (second, first):
         assert process.wait(60) == 0, process.communicate()
         assert download.target.read_bytes() == CONTENT
     assert download.partials() == [] and download.records() == []
 
 
-def check(binary, directory, server):
+def check(binary, directory):
     cases = [interrupted, on_zfs, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated, emptied,
              locked, homeless, removed, replaced, whole,
              dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
@@ -484,8 +559,9 @@ def check(binary, directory, server):
         cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable, on_zfs)]
     elif sys.platform != 'linux':
         cases.remove(on_zfs)
-    with ThreadPoolExecutor(len(cases)) as pool:
-        running = {case.__name__: pool.submit(case, Download(binary, directory, server, case.__name__)) for case in cases}
+    # Each has a server with many connections, and macOS allows 256 open files.
+    with ThreadPoolExecutor(8) as pool:
+        running = {case.__name__: pool.submit(case, Download(binary, directory, case.__name__)) for case in cases}
         failed = {name: run.exception() for name, run in running.items() if run.exception()}
     for name, error in failed.items():
         print(f'{name}: {type(error).__name__}: {error}', file=sys.stderr)
@@ -493,12 +569,5 @@ def check(binary, directory, server):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.cases, server.lock, server.daemon_threads = {}, Lock(), True
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            check(Path(sys.argv[1]), Path(temp).resolve(), server)
-        finally:
-            server.shutdown()
-            thread.join()
+    with tempfile.TemporaryDirectory() as temp:
+        check(Path(sys.argv[1]), Path(temp).resolve())
