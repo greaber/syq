@@ -1510,7 +1510,7 @@ pub(crate) enum WireRequest<Data> {
     /// that ends the copy's changes, the rest, and those of the next requests of
     /// this kind, are answered with `NotApplied`. If the connection is lost, or
     /// a signal ends the receiver or the service that it belongs to, it starts
-    /// no more of them.
+    /// no more of them, and on no further removal of the one under way.
     Applies(Vec<Vec<Op>>),
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers

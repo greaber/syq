@@ -843,5 +843,5 @@ fn a_receiver_that_is_told_to_end_removes_nothing_more() {
     let (status, stderr, _) = finish(child, Duration::from_secs(30));
     assert!(!status.success(), "{stderr}");
     let left = fs::read_dir(t.path("dst/extra")).unwrap().count();
-    assert_eq!(left, 2_500, "{stderr}");
+    assert_eq!(left, 3_500, "{stderr}");
 }
