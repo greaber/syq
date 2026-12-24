@@ -37,6 +37,12 @@ fn a_listing_that_does_not_say_whether_it_goes_on_loses_nothing() {
     scenario("undecided");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_keeps_objects_whose_names_the_destination_takes_for_one() {
+    scenario("one-entry");
+}
+
 #[test]
 fn mv_still_checks_the_source_after_a_hash_comparison() {
     scenario("changed");

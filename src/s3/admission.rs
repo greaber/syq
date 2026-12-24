@@ -127,8 +127,9 @@ where
     let mut open = true;
     let mut error = None;
     loop {
-        let limit = concurrency.limit();
-        while error.is_none() && tasks.len() < limit {
+        // A newly listed object may itself lower the limit for those
+        // that follow it, even with a full queue ready to run.
+        while error.is_none() && tasks.len() < concurrency.limit() {
             let job = match first.next() {
                 Some(job) => job,
                 None if open => match jobs.try_recv() {
@@ -144,7 +145,8 @@ where
             tasks.spawn(Box::pin(work(job)));
         }
         // With room left, the next job is awaited along with those running.
-        let waiting = error.is_none() && open && first.len() == 0 && tasks.len() < limit;
+        let waiting =
+            error.is_none() && open && first.len() == 0 && tasks.len() < concurrency.limit();
         if tasks.is_empty() && !waiting {
             break;
         }

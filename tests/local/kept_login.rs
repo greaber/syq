@@ -752,6 +752,19 @@ fi
 #[cfg(debug_assertions)]
 #[test]
 fn a_command_opens_its_own_session_if_none_waits() {
+    // However long the next command takes to start, no other session waits.
+    let copy = |server: &Server, name: &str, program: &[&str]| {
+        let mut command = keeping_sessions(server, name, "60", program);
+        command.env("SYQ_TEST_NO_SESSION_RETRY", "1");
+        assert_output_ok(&command.capture_output().unwrap());
+        assert_eq!(fs::read(server.t.path(name)).unwrap(), b"payload");
+    };
+    let wait_for_failure = |server: &Server| {
+        wait_for("the end of the session", Duration::from_secs(30), || {
+            let log = fs::read_to_string(server.t.path("sessions")).unwrap_or_default();
+            log.lines().any(|line| line == "failed")
+        });
+    };
     // The first one ends at once, and the other one after it has greeted.
     for done in ["run2", "greeted"] {
         let server = Server::new();
@@ -761,13 +774,13 @@ fn a_command_opens_its_own_session_if_none_waits() {
         };
         remote_syq(&server, &second);
         let program = ["--syq-path", &server.t.s("remote-syq")];
-        copy_keeping_sessions(&server, "first", "60", &program);
+        copy(&server, "first", &program);
         wait_for("the session", Duration::from_secs(30), || {
             server.t.path(done).exists()
         });
         // Its ssh ends after it.
-        std::thread::sleep(Duration::from_millis(300));
-        copy_keeping_sessions(&server, "second", "60", &program);
+        wait_for_failure(&server);
+        copy(&server, "second", &program);
         assert_eq!(sessions(&server).1, 0, "{done}");
         let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
         assert_eq!(log.matches("logs in").count(), 1, "{log}");
@@ -775,13 +788,14 @@ fn a_command_opens_its_own_session_if_none_waits() {
 
     let server = Server::new();
     write(&server.t.path("answers"), b"n");
-    copy_keeping_sessions(&server, "first", "60", &[]);
+    copy(&server, "first", &[]);
     let log = server.t.path("ssh.log");
     wait_for("the refused session", Duration::from_secs(30), || {
         fs::read_to_string(&log).unwrap().contains("cannot join")
     });
+    wait_for_failure(&server);
     fs::remove_file(server.t.path("answers")).unwrap();
-    copy_keeping_sessions(&server, "second", "60", &[]);
+    copy(&server, "second", &[]);
     assert_eq!(sessions(&server).1, 0);
 }
 

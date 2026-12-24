@@ -286,6 +286,9 @@ fn scan_channel(batches: Batching, ahead: bool) -> (SyncSender<ScanChunk>, Recei
     })
 }
 
+/// How many directories a scan takes at a time (`Rounds::together`).
+pub(crate) const TOGETHER: usize = 8;
+
 /// How many directories a scan takes, or parts of large ones, before it goes
 /// on to the directories in them, and how many names make a part. The order
 /// of entries follows from this. It decides which name of a file with several
@@ -298,7 +301,7 @@ struct Rounds {
 
 impl Rounds {
     const NORMAL: Self = Self {
-        together: 8,
+        together: TOGETHER,
         part: FIRST_BATCH,
     };
 

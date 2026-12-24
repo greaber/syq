@@ -4559,6 +4559,9 @@ impl FsOps {
                 )?;
                 self.prune_lookup(paths).map(Response::Stats)
             })(),
+            Request::JudgeNames { paths, groups } => {
+                self.judge_names(paths, groups).map(Response::NamesJudged)
+            }
             Request::PlanBatch {
                 directories,
                 others,
@@ -5093,7 +5096,10 @@ impl FsOps {
             // A lookup beneath an installed root needs search permission on
             // the directories from the root down; before one, the operator's
             // path does.
-            (Request::PruneLookup { paths }, Response::EndpointError(error)) => {
+            (
+                Request::PruneLookup { paths } | Request::JudgeNames { paths, .. },
+                Response::EndpointError(error),
+            ) => {
                 if self.destination_root.is_some() {
                     if let Some(path) = paths.first() {
                         self.annotate_permission_failure(path, 0o100, error);

@@ -39,6 +39,10 @@ pub(super) struct Planner<'a> {
     pub(super) track_claims: bool,
     /// Destination paths claimed by source entries (see `Claim`).
     pub(super) dst_seen: DestinationClaims,
+    /// What a move puts into each directory, to notice names that can be one.
+    pub(super) lookalikes: Option<super::lookalikes::Lookalikes>,
+    /// The destination held no directories that the copy needs, but for its root.
+    pub(super) all_directories_new: bool,
     /// Directories this run will not create — --existing: they don't exist
     /// (or aren't directories); --ignore-existing: an existing non-directory
     /// sits at their path. Nothing under them is touched.
@@ -2443,6 +2447,9 @@ impl Planner<'_> {
     }
 
     pub(super) fn finish_planning(&mut self) -> Result<()> {
+        if let Some(lookalikes) = &mut self.lookalikes {
+            lookalikes.close();
+        }
         if self.buffer.is_none() {
             self.retire_planning_state();
         }
@@ -2614,6 +2621,11 @@ impl Planner<'_> {
             if claim != Claim::Weak && self.under_blocked_directory(&dst) {
                 continue;
             }
+            if let Some(lookalikes) = &mut self.lookalikes {
+                if claim != Claim::Weak {
+                    lookalikes.note(&dst_rel, claim == Claim::Dir);
+                }
+            }
             self.record_fresh_entry(&dst, &dst_rel, src_root, &e, new_capacity_object)?;
             let src = match self.src_overrides.get(&e.path) {
                 Some(actual) => join(src_root, actual),
@@ -2679,6 +2691,9 @@ impl Planner<'_> {
                     contested,
                 }),
             }
+        }
+        if let Some(lookalikes) = &mut self.lookalikes {
+            lookalikes.compare();
         }
         Ok(Mapped {
             name: sub.to_vec(),
@@ -3137,9 +3152,12 @@ impl Planner<'_> {
             if opts.moving {
                 // Before the copy changes anything about them, such as their mode.
                 for ((path, _, source), found) in dirs.iter().zip(&stats) {
-                    if let Some(found) = found.as_ref().filter(|it| opts.is_itself(source, it)) {
+                    let Some(found) = found else { continue };
+                    if opts.is_itself(source, found) {
                         self.skip_itself(&opts.display_target(path), source, found);
                     }
+                    self.all_directories_new &=
+                        path == dst_root || self.created_dirs.contains(path);
                 }
             }
             let fill = self.fill_access();
