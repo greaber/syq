@@ -2450,3 +2450,34 @@ fn a_shortage_does_not_forget_what_failed_ahead() {
     assert!(error.contains("is a directory"), "{error}");
     assert!(found[12].is_ok());
 }
+
+/// Only removals wait for each other on some filesystems, so nothing else asks
+/// whether it is on one of those.
+#[test]
+fn only_what_removes_starts_with_few_workers_in_one_tree() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for (dry_run, partials_only, asks) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let directory = |partials_only| {
+            ResolvedSelection::Directory(PinnedDirectory {
+                selector: 0,
+                directory: File::open(temp.path()).unwrap(),
+                name: None,
+                label: b"directory".to_vec(),
+                remove_selected_directory: false,
+                partials_only,
+            })
+        };
+        let resolved = [directory(false), directory(partials_only)];
+        let mut asked = false;
+        concurrency(0, dry_run, &resolved, |directories| {
+            assert_eq!(directories.len(), 2);
+            asked = true;
+            true
+        });
+        assert_eq!(asked, asks, "{dry_run} {partials_only}");
+    }
+}
