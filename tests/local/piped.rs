@@ -666,29 +666,57 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
     ] {
         let t = Tmp::new();
         write(&t.path("go"), b"");
-        let history = t.path("history.sqlite");
+        let (history, stderr) = (t.path("history.sqlite"), t.path("stderr"));
         let target = t.s("target");
         let place = ["--src-fd", "0", "--to", "127.0.0.1", "--as", &target];
         let mut child = command(&t, &[&[over][..], &STEADY, &place].concat())
             .env(limit, files)
             .env("SYQ_TUNING_HISTORY", &history)
             .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+            .stderr(fs::File::create(&stderr).unwrap())
             .start()
             .unwrap();
         let mut pipe = child.stdin.take().unwrap();
+        let told = || {
+            let told = fs::read_to_string(&stderr).unwrap();
+            told.matches("open-file limits restrict").count()
+        };
+        let most = "SELECT coalesce(max(json_extract(data, '$.data.active')), 0) FROM events";
+        // Before this is there, a reader could disturb syq as it sets it up.
+        let recorded = t.path("history.sqlite-wal");
+        let most_yet = || match recorded.exists() {
+            true => history_of(&history)(most),
+            false => 0,
+        };
+        let restricted = usize::from(expected.end < 1000);
+        // It gets no more workers while it waits for its input, so nothing else
+        // holds that up.
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let producer = std::thread::spawn(move || {
+            while stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                pipe.write_all(&[7; 1 << 20]).unwrap();
+            }
+        });
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
-            pipe.write_all(&[7; 1 << 20]).unwrap();
+        loop {
+            let found = (told(), most_yet());
+            if found.0 == restricted && found.1 >= expected.start {
+                break;
+            }
+            let waited = start.elapsed();
+            assert!(waited.as_secs() < 30, "{over} {limit}: {found:?}");
+            std::thread::sleep(Duration::from_millis(200));
         }
-        drop(pipe);
+        // It could get too many.
+        std::thread::sleep(Duration::from_secs(1));
+        drop(done);
+        producer.join().unwrap();
         let output = child.wait_with_output().unwrap();
-        assert_output_ok(&output);
-        let case = format!("{over} {limit} {}", String::from_utf8_lossy(&output.stderr));
-        let told = case.matches("open-file limits restrict").count();
-        assert_eq!(told, usize::from(expected.end < 1000), "{case}");
-        let most =
-            history_of(&history)("SELECT max(json_extract(data, '$.data.active')) FROM events");
-        assert!(expected.contains(&most), "{most} {case}");
+        let case = fs::read_to_string(&stderr).unwrap();
+        assert!(output.status.success(), "{over} {limit} {case}");
+        assert_eq!(told(), restricted, "{over} {limit} {case}");
+        let most = history_of(&history)(most);
+        assert!(expected.contains(&most), "{most} {over} {limit} {case}");
     }
 }
 

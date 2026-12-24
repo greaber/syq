@@ -899,6 +899,34 @@ def _signal_pid(pid, signum):
         return False
 
 
+def session_members(sessions):
+    """The processes, other than zombies, in one of these sessions."""
+    listing = subprocess.run(['ps', '-A', '-o', 'pid=,stat='], stdout=subprocess.PIPE, text=True)
+    members = []
+    for line in listing.stdout.splitlines():
+        pid, state = line.split(None, 1)
+        try:
+            if not state.startswith('Z') and os.getsid(int(pid)) in sessions:
+                members.append(int(pid))
+        except (ProcessLookupError, PermissionError):
+            pass
+    return members
+
+
+def stop_sessions(sessions):
+    """Kill what stopped workers left, and wait until it has ended.
+
+    The benchmark script gives each copy a process group of its own. An
+    interrupted worker can end the script before that has stopped its copy,
+    which then goes on writing.
+    """
+    deadline = time.monotonic() + 5
+    while (members := session_members(sessions)) and time.monotonic() < deadline:
+        for pid in members:
+            _signal_pid(pid, signal.SIGKILL)
+        time.sleep(0.05)
+
+
 def run_worker(args, module=None):
     report_path = os.environ.get('_SYQ_TRY_BENCHMARK_REPORT')
     if not report_path:
@@ -959,6 +987,7 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     waiting = list(batches)
     running = []  # (proc, batch, log_path, report_path, worker_tmp)
     active_ids = set()  # pgids when own_sessions else child pids
+    sessions = set()  # of workers that had not finished when a signal came
     received = []
     shutdown_deadline = None
     escalated = False
@@ -1044,6 +1073,8 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                         )
                     running.append((proc, batch, log_path, report_path, worker_tmp))
                     active_ids.add(proc.pid)
+                    if own_sessions:
+                        sessions.add(proc.pid)
                     progressed = True
                     if received:
                         notify_workers()
@@ -1068,6 +1099,7 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                             report = None
                         report_path.unlink(missing_ok=True)
                     if not received:
+                        sessions.discard(proc.pid)
                         shutil.rmtree(worker_tmp, ignore_errors=True)
                     if received:
                         continue
@@ -1151,6 +1183,8 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                                     time.sleep(0.05)
                             break
                         time.sleep(0.05)
+            if received:
+                stop_sessions(sessions)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 

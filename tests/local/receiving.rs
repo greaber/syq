@@ -5991,22 +5991,40 @@ fn a_foreground_switch_whose_login_gets_no_answer_ends_in_time() {
             installed.scope.to_str().unwrap(),
         ],
     );
-    let shown = command
+    command
         .env("FAKE_SSH_HANG", &hung)
-        .env("SYQ_TEST_SWITCH_TIMEOUT_MS", "6000")
-        .run()
-        .unwrap();
+        .env("SYQ_TEST_SWITCH_TIMEOUT_MS", "6000");
+    // The switch and its ssh inherit this. A busy machine may give that ssh no
+    // time to say who it is before the switch ends it.
+    let (mut running, theirs) = std::io::pipe().unwrap();
+    let inherited = std::os::fd::AsRawFd::as_raw_fd(&theirs);
+    // SAFETY: dup2 is async-signal-safe, and nothing else uses descriptor 9 in
+    // the child.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+            match libc::dup2(inherited, 9) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+    }
+    let shown = command.run().unwrap();
+    drop((command, theirs));
     assert_output_ok(&shown);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "{:?}",
         started.elapsed()
     );
-    assert!(hung.exists(), "{}", stderr_of(&shown));
-    let ssh: libc::pid_t = fs::read_to_string(&hung).unwrap().trim().parse().unwrap();
-    wait_for("ssh to end", std::time::Duration::from_secs(10), || {
-        ended(ssh)
-    });
+    assert!(
+        stderr_of(&shown).contains("ssh did not finish logging in by itself in time"),
+        "{}",
+        stderr_of(&shown)
+    );
+    let (closed, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || closed.send(std::io::Read::read(&mut running, &mut [0])));
+    let end = end.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(end.expect("ssh goes on").unwrap(), 0);
     let json = installed.persist(syq, &["status", "--json"]);
     let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     let switched = &json["connections"][0]["receiving_switch"];
