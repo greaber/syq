@@ -306,6 +306,7 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
         assert_eq!(count(&open), 0);
         ahead.connected(&uri, first);
         ahead.connected(&uri, then);
+        assert_eq!(ahead.round(), Some(first));
         ahead.expect(6);
         ahead.asked(&uri);
         assert_eq!((count(&open), unused(&ahead)), (connections, connections));

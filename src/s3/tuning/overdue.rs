@@ -1,16 +1,16 @@
-//! Long requests that hold a copy up, and go again.
+//! Long uploads that hold a copy up, and go again.
 //!
 //! Where many connections share a path that drops packets once it is full, a
 //! few of them end up with hardly any share of it, and need seconds for what
 //! the others do in a moment. Each holds a slot meanwhile, and at the end the
-//! copy waits for them alone. So long requests report what they move, and one
+//! copy waits for them alone. So long uploads report what they move, and one
 //! that would outlast the rest of the copy by far goes again. It waits in line
-//! for that, with one fewer in flight, which also relieves the path.
+//! for that, with one fewer in flight, which also relieves the path. Downloads
+//! have an easier way (`relief`).
 //!
-//! A download goes on from about where it was. An upload has to start over, so
-//! what uploads send twice is kept to an eighth of what the copy has sent. One
-//! whose body the connection has taken is left alone, however long the answer
-//! takes: the service may have stored it.
+//! An upload has to start over, so what uploads send twice is kept to an eighth
+//! of what the copy has sent. One whose body the connection has taken is left
+//! alone, however long the answer takes: the service may have stored it.
 //!
 //! At the end of a copy, the path has room again, but a connection takes seconds
 //! to use what the others leave. So a late upload gets a second try there, on a
@@ -34,13 +34,13 @@ use tokio::{
 };
 
 /// The shortest request to follow. Others end before there is much to see.
-const LONG: u64 = 4 << 20;
+pub(super) const LONG: u64 = 4 << 20;
 /// What counts as a round trip before the endpoint has answered.
 const UNKNOWN_ROUND: Duration = Duration::from_millis(100);
 /// The bounds of the time between two looks at the requests, which is a round
 /// trip.
-const OFTEN: Duration = Duration::from_millis(20);
-const SELDOM: Duration = Duration::from_millis(300);
+pub(super) const OFTEN: Duration = Duration::from_millis(20);
+pub(super) const SELDOM: Duration = Duration::from_millis(300);
 /// The round trips that a new connection takes to come up to speed, and those
 /// it takes to connect and send the request.
 const RAMP: f64 = 8.0;
@@ -49,8 +49,8 @@ const CONNECT: f64 = 6.0;
 /// still takes, or a quarter of what the next attempt would. That is at least
 /// so many round trips and seconds, and for the first at most `MOST` seconds. A
 /// connection takes an upload in steps of up to a megabyte or so, whenever its
-/// buffer has room, so an upload's speed also covers several of those at the
-/// usual speed.
+/// buffer has room, so the speed also covers several of those at the usual
+/// speed.
 const LEAST_ROUNDS: f64 = 6.0;
 const LEAST: f64 = 0.2;
 const MOST: f64 = 5.0;
@@ -65,12 +65,9 @@ const FASTER: f64 = 2.0;
 const LOSES: f64 = 0.25;
 /// What uploads may send twice, as a share of what has been sent.
 const TWICE: u64 = 8;
-/// At the end of a copy, a download is judged by what it moved in so many round
-/// trips and seconds. If it moved this much more in the second half of them, its
-/// connection is still coming up to speed.
+/// At the end of a copy, one is judged by what it moved in at least so many round
+/// trips.
 const LAST_ROUNDS: f64 = 3.0;
-const LAST: f64 = 0.1;
-const GAINS: f64 = 1.5;
 /// Requests in flight below which those that go again do not lower the limit.
 const FEW: usize = 8;
 /// So many uploads at a time have a second try, if the others leave at least this
@@ -78,7 +75,7 @@ const FEW: usize = 8;
 const SECOND_TRIES: usize = 3;
 const ROOM: f64 = 0.3;
 
-/// What the budget knows of the long requests in flight.
+/// What the budget knows of the long uploads in flight.
 #[derive(Default)]
 pub(super) struct Overdue {
     moving: Vec<Arc<Moving>>,
@@ -86,11 +83,9 @@ pub(super) struct Overdue {
     watched: bool,
     /// What all attempts have moved that have ended.
     moved: u64,
-    /// The bytes of the requests that succeeded, and the speeds of the last. Then
-    /// the seconds until the service answered them.
+    /// The bytes of the requests that succeeded, and the speeds of the last.
     done: u64,
     speeds: VecDeque<f64>,
-    waits: VecDeque<f64>,
     /// The bytes that uploads sent in vain.
     vain: u64,
     /// What all requests together had moved of late, by the seconds since
@@ -164,21 +159,11 @@ impl Trail {
         }
         Some(trail[0]).filter(|then| then.took + span <= mark.took)
     }
-    /// The last mark at least half of `span` before `mark`, unless it is the one
-    /// that `back` finds.
-    fn half(&self, mark: Mark, span: f64) -> Option<Mark> {
-        let half = |then: &&Mark| then.took + span / 2.0 <= mark.took;
-        self.0.iter().skip(1).rev().find(half).copied()
-    }
 }
 
-/// One attempt at a long request.
+/// One attempt at a long upload.
 struct Moving {
-    upload: bool,
-    /// The bytes that the request is to move, and those that earlier attempts
-    /// have moved.
     size: u64,
-    done: u64,
     /// The seconds that earlier attempts took, and when this one was sent.
     spent: f64,
     sent: Instant,
@@ -190,8 +175,8 @@ struct Moving {
 #[derive(Default)]
 struct Moved {
     bytes: u64,
-    /// When its first bytes moved, for how long it was then kept waiting by
-    /// something other than the connection, and since when it has been.
+    /// When its first bytes moved, for how long it then waited for the file, and
+    /// since when it has been.
     began: Option<Instant>,
     away: Duration,
     since: Option<Instant>,
@@ -240,18 +225,15 @@ impl Moving {
         let moved = &mut *self.progress();
         let took = moved.took(now);
         let took = took.filter(|took| *took >= RAMP * pace.round)?;
-        let rest = self.size.saturating_sub(self.done + moved.bytes);
-        let again = if self.upload { self.size } else { rest };
-        let next = CONNECT * pace.round + again as f64 / pace.usual;
+        let rest = self.size.saturating_sub(moved.bytes);
+        let next = CONNECT * pace.round + self.size as f64 / pace.usual;
         // Each attempt counts for as long as those before it took. The more of
         // them were slow, the less likely are their connections to blame.
-        let mut span = pace.span.max(next / 4.0).max(self.spent);
-        if self.upload {
-            span = span.max(STEPS / pace.usual);
-        }
+        let span = pace.span.max(next / 4.0).max(self.spent);
+        let span = span.max(STEPS / pace.usual);
         let mark = pace.mark(took, moved.bytes);
         let first = *moved.first.get_or_insert(mark);
-        // Those from before the connection was up to speed are for `crawls`.
+        // Those from before the connection was up to speed are for `late`.
         let then = moved.trail.back(mark, span);
         let then = then.filter(|then| then.took >= RAMP * pace.round)?;
         if rest == 0 || moved.again || moved.second_try || pace.rate == 0.0 {
@@ -268,41 +250,24 @@ impl Moving {
         let end = pace.left / rate;
         let since = |then: Mark| (moved.bytes - then.bytes) as f64 / (took - then.took);
         let mut speed = since(then);
-        if self.upload && !pace.busy {
+        if !pace.busy {
             // The few that are left do not tell how fast the path is by now. If
             // it got slower, an upload would lose much, unless it was slow all
             // along.
             speed = speed.max(since(first));
         }
         let left = rest as f64 / speed.max(1.0);
-        if self.upload && self.spent + took > LOSES * left {
+        if self.spent + took > LOSES * left {
             return None;
         }
         (left > OUTLASTS * end + RAMP * pace.round && left > FASTER * next + 0.05).then_some(left)
-    }
-    /// The same for a download once all requests have been sent and most
-    /// connections have nothing to do. It could go on on one of those, which is up
-    /// to speed. A usual request is answered after `wait` seconds.
-    fn crawls(&self, now: Instant, pace: Pace, wait: f64) -> Option<f64> {
-        let moved = &mut *self.progress();
-        let mark = pace.mark(moved.took(now)?, moved.bytes);
-        let rest = self.size.saturating_sub(self.done + moved.bytes) as f64;
-        let next = wait + rest / pace.usual;
-        let least = LAST.max(LAST_ROUNDS * pace.round);
-        let span = least.max(next / 4.0).max(self.spent);
-        let then = moved.trail.back(mark, span)?;
-        let half = moved.trail.half(mark, span)?;
-        let between = |a: Mark, b: Mark| (b.bytes - a.bytes) as f64 / (b.took - a.took);
-        let gains = between(half, mark) > GAINS * between(then, half);
-        let left = rest / between(then, mark).max(1.0);
-        (!moved.again && !gains && left > FASTER * next + 0.05).then_some(left)
     }
     /// How long an upload will still take at the end of a copy, if a second try
     /// with this share of the `path` would be done sooner.
     fn late(&self, now: Instant, pace: Pace, path: f64) -> Option<f64> {
         let moved = &mut *self.progress();
         let rest = self.size.saturating_sub(moved.bytes);
-        if !self.upload || rest == 0 || moved.again || moved.second_try {
+        if rest == 0 || moved.again || moved.second_try {
             return None;
         }
         let mark = pace.mark(moved.took(now)?, moved.bytes);
@@ -349,6 +314,10 @@ impl Overdue {
         }]);
         self.peak = self.moving.len();
     }
+    /// The long uploads in flight: when they were sent, and their size.
+    pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
+        self.moving.iter().map(|moving| (moving.sent, moving.size))
+    }
     /// The attempt `moving` starts.
     fn starts(&mut self, moving: Arc<Moving>) {
         if !self.watched {
@@ -365,17 +334,10 @@ impl Overdue {
         self.moved += moving.progress().bytes;
         if let Some(speed) = speed {
             self.done += moving.size;
-            let began = moving.progress().began;
-            let wait = began.map_or(Duration::ZERO, |began| began - moving.sent);
-            for (all, last) in [
-                (&mut self.speeds, speed),
-                (&mut self.waits, wait.as_secs_f64()),
-            ] {
-                if all.len() == 32 {
-                    all.pop_front();
-                }
-                all.push_back(last);
+            if self.speeds.len() == 32 {
+                self.speeds.pop_front();
             }
+            self.speeds.push_back(speed);
         }
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
@@ -392,8 +354,8 @@ impl Overdue {
             let progress = moving.progress();
             total += progress.bytes;
             flying += moving.size;
-            there += moving.done + progress.bytes;
-            unfinished += usize::from(moving.done + progress.bytes < moving.size);
+            there += progress.bytes;
+            unfinished += usize::from(progress.bytes < moving.size);
             second_tries += usize::from(progress.second_try && !progress.alone);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
@@ -428,8 +390,6 @@ impl Overdue {
         let usual = speed.map_or(self.share, |speed| speed.min(self.share));
         // While many are left, it may be the path that is slow.
         let last = left <= flying && !busy;
-        let ending = last && active + flight <= limit;
-        let wait = median(&self.waits).filter(|_| ending);
         let left = left.saturating_sub(there) as f64;
         self.end = if self.rate > 0.0 {
             left / self.rate
@@ -457,14 +417,8 @@ impl Overdue {
             .moving
             .iter()
             // The last uploads have a second try instead, if they may send so much in vain.
-            .filter(|moving| !(last && moving.upload && self.affords(moving.size)))
-            .filter_map(|moving| {
-                let left = match wait {
-                    Some(wait) if !moving.upload => moving.crawls(at, pace, wait),
-                    _ => moving.outlasts(at, pace),
-                };
-                Some((left?, moving.clone()))
-            })
+            .filter(|moving| !(last && self.affords(moving.size)))
+            .filter_map(|moving| Some((moving.outlasts(at, pace)?, moving.clone())))
             .collect();
         overdue.sort_by(|a, b| b.0.total_cmp(&a.0));
         // A few at a time, since the others gain from each.
@@ -507,21 +461,16 @@ impl Overdue {
     /// uploads have sent enough in vain.
     fn send_again(&mut self, moving: &Moving, left: f64) -> bool {
         let mut progress = moving.progress();
-        if moving.done + progress.bytes >= moving.size {
+        if progress.bytes >= moving.size || !self.affords(progress.bytes) {
             return false;
         }
-        if moving.upload {
-            if !self.affords(progress.bytes) {
-                return false;
-            }
-            self.vain += progress.bytes;
-        }
+        self.vain += progress.bytes;
         progress.again = true;
         moving.overdue.notify_one();
         crate::s3::diagnostics::record(serde_json::json!({
             "phase": "request_overdue",
             "bytes": moving.size,
-            "moved": moving.done + progress.bytes,
+            "moved": progress.bytes,
             "left_s": left,
             "copy_left_s": self.end,
         }));
@@ -532,41 +481,51 @@ impl Overdue {
 /// The copy whose requests a budget follows.
 pub(super) struct Job {
     control: Arc<ControlSamples>,
-    left: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
+    pub left: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
+}
+impl Job {
+    /// About a round trip to the service.
+    pub fn round(&self) -> Duration {
+        self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
+    }
+    /// A round trip, as opening the first connection has shown, or about one if none was opened.
+    /// The other estimate can be twice as long.
+    pub fn exact_round(&self) -> Duration {
+        let (round, about) = (self.control.ahead.round(), self.round());
+        round.map_or(about, |round| round.min(about))
+    }
 }
 
 impl Budget {
-    /// Send long requests again that hold the copy up. `left` returns the bytes
+    /// Do not let the copy wait for a few slow requests. `left` returns the bytes
     /// and the files that it has to move, or the most there can be where that is
-    /// not known. Counts the user fixed stay as they are.
+    /// not known.
     pub(super) fn follow(
         &self,
         control: Arc<ControlSamples>,
         left: impl Fn() -> (u64, u64) + Send + Sync + 'static,
     ) {
-        if self.state.lock().unwrap().control.is_some() {
-            let left = Box::new(left);
-            let _ = self.job.set(Job { control, left });
-        }
+        let left = Box::new(left);
+        let _ = self.job.set(Job { control, left });
     }
     /// Whether more requests at once would come too late to help, if nearly all are
-    /// long: those that are still to be sent will have a slot before a new
-    /// connection could come up to speed. `slots` are those in use and all, and a
-    /// request takes about as long as `response`.
+    /// `long`, which holds when they were sent and their size: those that are still to
+    /// be sent will have a slot before a new connection could come up to speed. `slots`
+    /// are those in use and all, and a request takes about as long as `response`.
     pub(super) fn too_late(
         &self,
-        overdue: &Overdue,
+        long: &[(Instant, u64)],
         (active, limit): (usize, usize),
         response: Duration,
         now: Instant,
     ) -> bool {
-        let flight = overdue.moving.len();
-        let long = flight > 0 && flight >= active - active / 8;
-        let Some(job) = self.job.get().filter(|_| long) else {
+        let flight = long.len();
+        let most = flight > 0 && flight >= active - active / 8;
+        let Some(job) = self.job.get().filter(|_| most) else {
             return false;
         };
         let (left, files) = (job.left)();
-        let sizes: u64 = overdue.moving.iter().map(|moving| moving.size).sum();
+        let sizes: u64 = long.iter().map(|(_, size)| size).sum();
         let unsent = left.saturating_sub(sizes).div_ceil(sizes / flight as u64);
         // Each file takes a request, however small it is.
         let unsent = unsent.max(files.saturating_sub(active as u64));
@@ -574,18 +533,17 @@ impl Budget {
             return true;
         };
         // How long each slot is still taken, the first ones not at all.
-        let taken = |moving: &Arc<Moving>| {
-            let age = now.saturating_duration_since(moving.sent);
+        let taken = |(sent, _): &(Instant, u64)| {
+            let age = now.saturating_duration_since(*sent);
             response.saturating_sub(age)
         };
         let mut slots = vec![Duration::ZERO; limit.saturating_sub(active)];
-        slots.extend(overdue.moving.iter().map(taken));
+        slots.extend(long.iter().map(taken));
         slots.sort_unstable();
         let (rounds, slot) = (last / slots.len() as u64, last % slots.len() as u64);
         // Any number of requests may be unsent, more than there is time for.
         let wait = slots[slot as usize].as_secs_f64() + response.as_secs_f64() * rounds as f64;
-        let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
-        wait < round.as_secs_f64() * (CONNECT + RAMP)
+        wait < job.round().as_secs_f64() * (CONNECT + RAMP)
     }
     /// Look at the long requests in flight. Returns when to do so again, if
     /// there are any.
@@ -596,7 +554,7 @@ impl Budget {
             state.overdue.watched = false;
             return None;
         }
-        let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
+        let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
             let (left, slots) = ((job.left)().0, (state.active, state.limit));
@@ -613,22 +571,20 @@ impl Budget {
 }
 
 impl Permit {
-    /// Follow an attempt to upload, or else download, `size` bytes, of which
-    /// `done` are there already.
-    pub fn attempt(&self, upload: bool, size: u64, done: u64) -> Attempt {
+    /// Follow an attempt to upload `size` bytes. Counts that the user fixed stay as they
+    /// are, so nothing goes again then.
+    fn attempt(&self, size: u64) -> Attempt {
         let budget = &self.turn.budget;
-        if size < LONG || budget.job.get().is_none() {
+        let mut state = budget.state.lock().unwrap();
+        if size < LONG || budget.job.get().is_none() || state.control.is_none() {
             return Attempt(None);
         }
-        let mut state = budget.state.lock().unwrap();
         let (spent, sent) = {
             let place = self.turn.place.lock().unwrap();
             (place.spent.as_secs_f64(), place.since)
         };
         let moving = Arc::new(Moving {
-            upload,
             size,
-            done,
             spent,
             sent,
             progress: Default::default(),
@@ -659,7 +615,7 @@ impl Permit {
         F: Future<Output = anyhow::Result<Result<O, SdkError<E, R>>>>,
     {
         loop {
-            let attempt = self.attempt(true, length, 0);
+            let attempt = self.attempt(length);
             match self.send_once(&attempt, &send).await {
                 // The connection was first to find that it is overdue.
                 Some(Ok(Err(error))) if attempt.is_cut() && error.raw_response().is_none() => {}
@@ -790,26 +746,6 @@ impl Drop for Followed {
     }
 }
 impl Attempt {
-    /// The connection delivered `bytes` more of a download.
-    pub fn moved(&self, bytes: usize) {
-        if let Some(Followed { moving, .. }) = &self.0 {
-            let mut progress = moving.progress();
-            progress.add(bytes);
-            // Once all of it is there, nothing is left to ask for again.
-            progress.again &= moving.done + progress.bytes < moving.size;
-        }
-    }
-    /// Do `work` between two pieces of a download. The connection is not to
-    /// blame for the time that it takes.
-    pub async fn aside<F: Future>(&self, work: F) -> F::Output {
-        let Some(Followed { moving, .. }) = &self.0 else {
-            return work.await;
-        };
-        moving.progress().pause();
-        let output = work.await;
-        moving.progress().resume();
-        output
-    }
     fn report(&self) -> Report {
         let moving = self.0.as_ref().map(|followed| followed.moving.clone());
         Report { moving, sent: None }
@@ -835,15 +771,6 @@ impl Attempt {
         match &self.0 {
             Some(Followed { moving, .. }) => moving.late.notified().await,
             None => std::future::pending().await,
-        }
-    }
-    /// Wait for `piece`, the next one of a download, unless the request is to
-    /// go again first.
-    pub async fn read<F: Future>(&self, piece: F) -> Option<F::Output> {
-        tokio::select! {
-            biased;
-            piece = piece => Some(piece),
-            () = self.overdue() => None,
         }
     }
     /// Completes when the request is to go again.
