@@ -691,7 +691,7 @@ const HERE: &str = "https://cdn.test/a?id=1";
 fn source(pairs: &[(&'static str, &str)]) -> Option<Source> {
     Source::new(
         &ureq::Agent::new_with_defaults(),
-        &HERE.parse().unwrap(),
+        (&HERE.parse().unwrap(), &HERE.parse().unwrap()),
         &headers(pairs),
         100,
         Duration::ZERO,
