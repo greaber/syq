@@ -4232,6 +4232,21 @@ impl Worker {
         let mut sent = 0;
         let mut read_failed = false;
         let mut expected = start;
+        // A slow SSH login can outlast all the others with too little
+        // left for an ordinary steal. Compare progress on this file over
+        // the life of this stream so a slow link alone isn't evidence.
+        let download = (self.opts.src_remote
+            && !self.opts.dst_remote
+            && self.automatic_remote_batches()
+            && self.src.uses_ssh()
+            && !self.src.transport_paced())
+        .then(|| {
+            (
+                job.done().load(Relaxed),
+                self.gate.active() as u64,
+                std::time::Instant::now(),
+            )
+        });
         let result = (|| -> Result<()> {
             let mut announced_end = end;
             loop {
@@ -4351,8 +4366,20 @@ impl Worker {
                 self.benchmark.streamed_blocks += 1;
                 self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(claimed);
                 self.progress.add_bytes(claimed);
-                job.done().fetch_add(claimed, Relaxed);
+                let before = job.done().fetch_add(claimed, Relaxed);
                 *credited += claimed;
+                if let Some((initial, workers, since)) = download {
+                    let delivered = expected - start;
+                    if before.saturating_sub(initial) > delivered.saturating_mul(2 * workers)
+                        && since.elapsed() >= 2 * self.range_latency_target()
+                    {
+                        let window = self
+                            .opts
+                            .tuning
+                            .ordinary_range_limit(false, self.opts.block);
+                        self.sched.share_slow_download(h, window);
+                    }
+                }
             }
             Ok(())
         })();

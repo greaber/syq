@@ -2977,12 +2977,39 @@ impl Sched {
     /// worker being parked). The caller's range ends at its current position
     /// and drains normally.
     pub fn release_rest(&self, h: &RangeHandle) {
+        self.release_suffix(h, None);
+    }
+
+    /// Offer a slow stream's last few blocks to another worker. Leave
+    /// enough for the reader to drain what is already on its way.
+    pub fn share_slow_download(&self, h: &RangeHandle, window: u64) {
+        self.release_suffix(h, Some(window));
+    }
+
+    fn release_suffix(&self, h: &RangeHandle, window: Option<u64>) {
         let mut g = self.inner.lock().unwrap();
-        let mut r = h.lock().unwrap();
-        if r.end <= r.pos {
+        if window.is_some()
+            && (!g.scan_done || g.waiting_workers < g.inflight.len() || !g.ranges.is_empty())
+        {
             return;
         }
-        let (idx, pos, end, split) = (r.idx, r.pos, r.end, r.split);
+        let mut r = h.lock().unwrap();
+        let mut pos = r.pos;
+        if let Some(window) = window {
+            // The ordinary steal takes precedence until the range is too
+            // short. Keep two blocks and give away only a streaming range.
+            if r.split.is_some() || r.end - pos >= 2 * self.min_split {
+                return;
+            }
+            pos = (pos.div_ceil(self.block) + 2) * self.block;
+            if r.end.saturating_sub(pos) <= window {
+                return;
+            }
+        }
+        if r.end <= pos {
+            return;
+        }
+        let (idx, end, split) = (r.idx, r.end, r.split);
         r.end = pos;
         drop(r);
         *g.outstanding.entry(idx).or_insert(0) += 1;

@@ -234,6 +234,10 @@ pub trait Conn: Send {
     /// Close without waiting for the peer to exit. Every reply has been
     /// consumed, so waiting would only delay the caller by a round trip.
     fn detach(&mut self) {}
+    /// Whether the worker exchanges file data over SSH.
+    fn uses_ssh(&self) -> bool {
+        false
+    }
     /// Whether this is a session on the copy's shared SSH login rather than
     /// a login of its own.
     fn shares_ssh_login(&self) -> bool {
@@ -1974,6 +1978,9 @@ impl Conn for RemoteConn {
     }
     fn detach(&mut self) {
         self.detached = true;
+    }
+    fn uses_ssh(&self) -> bool {
+        self.data_socket.is_none()
     }
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh
