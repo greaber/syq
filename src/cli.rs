@@ -2213,8 +2213,8 @@ struct NativeRmCommand {
 #[command(
     name = "syq clean-partials",
     version,
-    about = "Delete syq partial files below the selected directories.",
-    long_about = "Delete syq partial files below the given trees, including those S3 downloads leave; other files and directories are left alone. Stop copies writing into these trees first. Symlinks are not followed.",
+    about = "Delete syq partial files, and the directories a killed copy had for some, below the selected directories.",
+    long_about = "Delete syq partial files below the given trees, including those S3 downloads leave, and the hidden directories that a killed copy had for some; other files and directories are left alone. Stop copies writing into these trees first. Symlinks are not followed.",
     before_help = "Examples:\n  syq clean-partials --dry-run backup\n  syq clean-partials --on nas /backup"
 )]
 struct CleanPartialsCommand {

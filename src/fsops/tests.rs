@@ -3102,7 +3102,7 @@ fn staged_file_mode_withholds_bits_that_could_widen_access_before_publication() 
 
 /// A Linux POSIX ACL as the kernel stores it: (tag, permissions, id) entries.
 #[cfg(target_os = "linux")]
-fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+pub(super) fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
     let mut acl = 2u32.to_le_bytes().to_vec();
     for (tag, permissions, id) in entries {
         acl.extend(tag.to_le_bytes());
@@ -3138,7 +3138,7 @@ fn access_acl(file: &File) -> Option<Vec<u8>> {
 /// Set a POSIX ACL xattr on `path`, or say why the test is skipped when the
 /// test filesystem has no POSIX ACLs.
 #[cfg(target_os = "linux")]
-fn set_acl_or_skip(path: &Path, name: &std::ffi::CStr, acl: &[u8]) -> bool {
+pub(super) fn set_acl_or_skip(path: &Path, name: &std::ffi::CStr, acl: &[u8]) -> bool {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     if unsafe {
         libc::setxattr(

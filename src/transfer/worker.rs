@@ -128,6 +128,9 @@ pub(super) struct Worker {
     /// The current batch goes in one request if its size allows that, however
     /// long it takes.
     pub(super) one_request: bool,
+    /// The receiver staged files of this worker's last request in a directory
+    /// of their own.
+    pub(super) staged_apart: bool,
     /// When the current batch began, or its last request was answered.
     pub(super) answered: std::time::Instant,
     pub(super) batch_budget: WorkBudget,
@@ -849,7 +852,7 @@ impl Worker {
                             self.gate.active()
                         };
                         let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
-                        let share = self.sched.directory_batch(idx, peers);
+                        let share = (self.sched).directory_batch(idx, peers, self.staged_apart);
                         self.one_request = share.is_some();
                         let target = share.map_or(target, |files| files.min(self.fast_batch_files));
                         // Share at most one normal write window across active
@@ -1364,6 +1367,7 @@ impl Worker {
             // The receiver takes this worker's requests one after another.
             let took = completed.saturating_duration_since(self.answered);
             self.answered = completed;
+            self.staged_apart = turns.as_ref().is_some_and(|turns| turns.apart);
             if let Some(turns) = turns {
                 let busy = took.saturating_sub(turns.waited);
                 self.sched

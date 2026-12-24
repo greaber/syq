@@ -2416,6 +2416,9 @@ pub(crate) type Response = WireResponse<Payload>;
 pub struct DirectoryTurns {
     pub waited: std::time::Duration,
     pub held: std::time::Duration,
+    /// It staged new files in a directory of its own, to hold theirs for
+    /// only one change each.
+    pub apart: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

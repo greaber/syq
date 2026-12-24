@@ -3967,8 +3967,8 @@ fn workers_join_others_once_no_more_directories_come() {
         let more: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
         let order: Vec<_> = more.iter().map(|(directory, _)| &directory[..]).collect();
         assert_eq!(order[..4], ["a", "b", "a", "b"]);
-        // Any number at first, as requests may take their time elsewhere.
-        assert_eq!(order.len(), if known { 4 } else { 48 });
+        // Eight at first, as requests may take their time elsewhere.
+        assert_eq!(order.len(), if known { 4 } else { 14 });
     }
 }
 
@@ -4085,7 +4085,7 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
         let Some(Item::File(first)) = sched.try_next() else {
             panic!("expected a file")
         };
-        sched.directory_batch(first, active)
+        sched.directory_batch(first, active, false)
     };
     assert_eq!(batch(&[("a", 100)], 32, false), Some(8));
     // The last few would need a batch of their own.
@@ -4100,6 +4100,37 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
 }
 
 #[test]
+fn any_number_of_workers_may_wait_for_a_slow_source() {
+    let sched = spread_over(&[("a", 30), ("b", 20)], false);
+    sched.scan_done();
+    let entered: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+    assert_eq!(entered.len(), 50);
+}
+
+#[test]
+fn requests_are_larger_where_the_receiver_stages_apart() {
+    // Of the last one of so many workers in a directory.
+    let batch = |reads_fast: bool, workers: usize, apart: bool| {
+        let sched = spread_over(&[("a", 500)], reads_fast);
+        let held = Duration::from_millis(320);
+        sched.note_directory_turns(8, 3 * held, held);
+        sched.scan_done();
+        let files = std::iter::from_fn(|| match sched.try_next() {
+            Some(Item::File(first)) => Some(first),
+            _ => None,
+        });
+        let first = files.take(workers).last().unwrap();
+        sched.directory_batch(first, 8, apart)
+    };
+    assert_eq!(batch(true, 4, true), Some(16));
+    assert_eq!(batch(true, 4, false), None);
+    // With fewer workers it does not do so.
+    assert_eq!(batch(true, 3, true), None);
+    // Requests that wait for a slow source hold as many as without it.
+    assert_eq!(batch(false, 4, true), None);
+}
+
+#[test]
 fn batches_grow_where_changes_take_little_time() {
     let sched = spread_over(&[("a", 500)], true);
     let Some(Item::File(first)) = sched.try_next() else {
@@ -4110,14 +4141,18 @@ fn batches_grow_where_changes_take_little_time() {
             let held = Duration::from_micros(8 * micros);
             sched.note_directory_turns(8, held, held);
         }
-        assert_eq!(sched.directory_batch(first, 32), Some(files), "{micros}");
+        assert_eq!(
+            sched.directory_batch(first, 32, false),
+            Some(files),
+            "{micros}"
+        );
     }
     // Where files take time outside the directory, too, workers overlap
     // their requests as elsewhere.
     for _ in 0..80 {
         sched.note_directory_turns(8, Duration::from_secs(3), Duration::from_secs(1));
     }
-    assert_eq!(sched.directory_batch(first, 32), None);
+    assert_eq!(sched.directory_batch(first, 32, false), None);
 }
 
 #[test]
@@ -4159,7 +4194,7 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
             };
             sched.begin_fast_batch(20, 1);
             if few {
-                assert_eq!(sched.directory_batch(first, 20), Some(1));
+                assert_eq!(sched.directory_batch(first, 20, false), Some(1));
             }
         }
         let Some(Item::File(next)) = sched.try_next() else {
@@ -4168,7 +4203,7 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
         assert_eq!(sched.begin_fast_batch(20, 2048), target);
         // It counts as busy again once it has more than a few.
         if few {
-            sched.directory_batch(next, 20);
+            sched.directory_batch(next, 20, false);
             drop(sched.in_directory(next));
             assert_eq!(sched.workers_in_directories(), 19);
         }
@@ -4204,8 +4239,9 @@ fn a_file_taken_again_early_leaves_no_worker_behind() {
 fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
     let sched = spread_over(&[("a", 200), ("b", 200)], true);
     sched.scan_done();
-    // Nothing is known yet, so any number may help.
-    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    // Nothing is known yet, so eight workers for each may help.
+    assert!(sched.work_left_for(16, 0, 1) && !sched.work_left_for(17, 0, 1));
+    assert!(sched.needs_worker_capacity());
     let held = Duration::from_secs(1);
     sched.note_directory_turns(8, held, held);
     assert!(sched.work_left_for(6, 0, 1) && !sched.work_left_for(7, 0, 1));
