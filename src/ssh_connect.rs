@@ -62,18 +62,33 @@ const LOOK: libc::c_int = 20;
 /// the socket, may be slow to start, or may run no commands at all.
 const SHELL: &str = "/bin/sh";
 
+/// Each stands for the command of a `Match exec`: one that succeeds, and one
+/// that fails.
+const OUTCOMES: [&str; 2] = if cfg!(target_os = "macos") {
+    ["/usr/bin/true", "/usr/bin/false"]
+} else {
+    ["/bin/true", "/bin/false"]
+};
+
 /// How long a route is good for. The logins that start together share it; one
 /// that starts later may find another network.
 const ROUTE: Duration = Duration::from_secs(1);
 
 /// The connections for the logins that share a `SshMultiplexer`.
 #[derive(Debug, Default)]
-pub(crate) struct Connections(Mutex<Known>);
+pub(crate) struct Connections {
+    known: Mutex<Known>,
+}
 
 #[derive(Debug, Default)]
 struct Known {
+    /// Only ssh finds out about dead connections, as in a session of the user's.
+    as_patient_as_ssh: bool,
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
+    /// By the arguments of a login, whether ssh `waits_for_good`. The first
+    /// login is the one that sessions join.
+    asked: Vec<(Vec<OsString>, bool)>,
     recent: Vec<Direct>,
     /// Holds the socket of each offer, unless the multiplexer has a private
     /// directory for that.
@@ -94,6 +109,17 @@ struct Direct {
 }
 
 impl Connections {
+    /// For a session of the user's, which goes on for as long as with ssh.
+    pub(crate) fn as_patient_as_ssh() -> Self {
+        let known = Known {
+            as_patient_as_ssh: true,
+            ..Known::default()
+        };
+        Self {
+            known: Mutex::new(known),
+        }
+    }
+
     /// What ssh says it would do for `login`, a complete ssh command, if it
     /// would connect straight to one of its host's addresses.
     /// `directory` is as for `offer`.
@@ -118,7 +144,7 @@ impl Connections {
     /// the offer to `serve` it with. The command also gets
     /// `options`, which take precedence. The offer's socket goes in
     /// `directory`, if there is a private one. There is no offer if ssh has to
-    /// ask about the host's key, and so to connect itself. None if ssh would
+    /// ask about the host's key, and so to connect `by_itself`. None if ssh would
     /// do more than connect to one of the host's addresses, if anything here
     /// is unclear, or once `cancelled`. Then `login` does it all.
     pub(crate) fn offer(
@@ -132,9 +158,13 @@ impl Connections {
             let prepared = self
                 .known()
                 .prepare(login, directory, &program, cancelled)?;
-            let Some((route, socket)) = prepared else {
-                return Some((with_options(login, options), None));
+            let Some((mut route, socket)) = prepared else {
+                let deadline = Instant::now() + CONFIGURATION;
+                let waits = self.known().waits_for_good(login, deadline, cancelled);
+                let options = [options, &signs_of_life(waits)].concat();
+                return Some((with_options(login, &options), None));
             };
+            route.as_patient_as_ssh = self.known().as_patient_as_ssh;
             let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
                 crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
@@ -180,9 +210,44 @@ impl Connections {
         self.known().left_to_ssh = true;
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    /// The command to start instead of `login`, for which ssh connects by
+    /// itself, if it has to be told to ask the server for signs of life.
+    pub(crate) fn by_itself(
+        &self,
+        login: &Command,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Command, Option<Offer>)> {
+        let deadline = Instant::now() + CONFIGURATION;
+        let waits = self.known().waits_for_good(login, deadline, cancelled);
+        asking(waits, login)
     }
+
+    /// The same for a `session` that joins a login. If the server refuses it, ssh
+    /// makes a connection of its own.
+    pub(crate) fn joining(&self, session: &Command) -> Option<(Command, Option<Offer>)> {
+        let login = self.known().asked.first().map(|(_, waits)| *waits);
+        asking(login == Some(true) && !choose(session.get_args()), session)
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// `login` with `signs_of_life`, if it `waits` for good without them.
+fn asking(waits: bool, login: &Command) -> Option<(Command, Option<Offer>)> {
+    waits.then(|| (with_options(login, &signs_of_life(true)), None))
+}
+
+/// Have an ssh that would `wait` for good do over its own connection what the
+/// system does over those that syq makes (`conn::ask_for_signs_of_life`).
+fn signs_of_life(wait: bool) -> Vec<String> {
+    let options = [
+        format!("ServerAliveInterval={}", crate::conn::ASKS_EVERY.as_secs()),
+        format!("ServerAliveCountMax={}", crate::conn::ASKS),
+    ];
+    let options = options.into_iter().filter(|_| wait);
+    options.flat_map(|option| ["-o".into(), option]).collect()
 }
 
 /// A connection for one ssh, made when that asks for it. Only this user's
@@ -360,6 +425,9 @@ impl Connections {
                 return Ok(ssh);
             }
             self.leave_to_ssh();
+            if let Some((mut command, _)) = self.by_itself(login, cancelled) {
+                return start(&mut command);
+            }
         }
         start(login)
     }
@@ -422,7 +490,13 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
-                let config = configuration(login, &connected, cancelled)?;
+                let deadline = Instant::now() + CONFIGURATION;
+                let answer = configuration(login, &connected, deadline, cancelled);
+                match &answer {
+                    Some((config, _)) => self.note(&arguments, || waits_for_good(config)),
+                    None => self.waits_for_good(login, deadline, cancelled),
+                };
+                let (config, _) = answer.filter(|(_, same)| *same)?;
                 self.recent.push(Direct {
                     arguments,
                     found: Instant::now(),
@@ -434,6 +508,69 @@ impl Known {
         };
         self.recent.get_mut(index)
     }
+
+    /// Whether ssh `waits_for_good` if it connects by itself for `login`. No if it
+    /// does not say so by the `deadline`.
+    fn waits_for_good(
+        &mut self,
+        login: &Command,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut asked = self.asked.iter();
+        if let Some((_, waits)) = asked.find(|(same, _)| login.get_args().eq(same)) {
+            return *waits;
+        }
+        let arguments: Vec<_> = login.get_args().map(OsString::from).collect();
+        // Only the login itself runs the command of a `Match exec`, as for a
+        // `configuration`. The user may have chosen something for one outcome.
+        let waits = |outcome: &&str| {
+            ask(login, outcome, deadline, cancelled).is_some_and(|config| waits_for_good(&config))
+        };
+        let waits = || is_openssh(login.get_program()) && OUTCOMES.iter().all(waits);
+        self.note(&arguments, waits)
+    }
+
+    /// Note whether ssh `waits` for good for a login with these `arguments`, unless
+    /// that is as it should be or they `choose`.
+    fn note(&mut self, arguments: &[OsString], waits: impl FnOnce() -> bool) -> bool {
+        let chosen = choose(arguments.iter().map(|argument| &**argument));
+        let waits = !self.as_patient_as_ssh && !chosen && waits();
+        match self.asked.iter_mut().find(|(same, _)| same == arguments) {
+            Some((_, known)) => *known = waits,
+            None => self.asked.push((arguments.to_vec(), waits)),
+        }
+        waits
+    }
+}
+
+/// Whether the `arguments` of a login set one of the options `ServerAlive…`, even
+/// if only to what is usual anyway. Such a login is left alone. The option's name
+/// comes first, after `-o` or `-o=` or in the argument that follows, and may be in
+/// quotes. Elsewhere it can be part of a `ProxyCommand`, which is about another
+/// connection.
+fn choose<'a>(arguments: impl Iterator<Item = &'a OsStr>) -> bool {
+    let mut options = arguments.take_while(|argument| *argument != "--");
+    options.any(|argument| {
+        let argument = argument.to_string_lossy().to_ascii_lowercase();
+        let flags = argument.strip_prefix('-');
+        let option = flags.and_then(|flags| Some(flags.split_once('o')?.1));
+        let option = option.unwrap_or(&argument);
+        let name = option.trim_start_matches([' ', '\t', '=', '"']);
+        name.starts_with("serveralive")
+    })
+}
+
+/// Whether ssh waits for good, or for hours, when a connection of its own dies.
+/// Unless it is told to ask the server, only the system finds out, after two
+/// hours, and only about the next host, which can be one on the way.
+fn waits_for_good(config: &str) -> bool {
+    let is = |name, values: &[&str]| {
+        crate::ssh_config::value(config, name).is_some_and(|value| values.contains(&value))
+    };
+    is("serveraliveinterval", &["0"])
+        && is("serveralivecountmax", &["3"])
+        && is("tcpkeepalive", &["yes", "true"])
 }
 
 /// `login` with `options` before its own. ssh keeps the first value that it is
@@ -490,43 +627,57 @@ pub(crate) fn run(argv: &[OsString]) -> bool {
     })
 }
 
-/// What ssh says it would do for `login`. None unless it says that it would
+/// What ssh says it would do for `command`.
+fn ask(
+    command: &Command,
+    shell: &str,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<String> {
+    let mut question = with_options(command, &[]);
+    question.env("SHELL", shell);
+    crate::ssh_config::SshConfig::for_command(
+        &question,
+        "a login",
+        // An interrupt must not look like an answer (`answer`).
+        crate::ssh_config::Group::Own,
+        deadline,
+        cancelled,
+    )
+    .ok()
+    .map(|config| config.text().to_owned())
+}
+
+/// What ssh says it would do for `login`, and whether it says that it would
 /// do the same for `connected`, apart from where the connection comes from.
 /// That finds options that exclude each other.
 fn configuration(
     login: &Command,
     connected: &Command,
+    deadline: Instant,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<String> {
-    let deadline = Instant::now() + CONFIGURATION;
+) -> Option<(String, bool)> {
     // ssh fails when it needs one of these shells for a `Match exec`. Such a
     // command may depend on the user's shell, be slow, or try the server with
     // a connection that does not log in, so ssh alone runs it. A setting that
     // contains the shell's path differs between the two.
-    let ask = |command: &Command, shell: &str| {
-        let mut question = with_options(command, &[]);
-        question.env("SHELL", shell);
-        crate::ssh_config::SshConfig::for_command(
-            &question,
-            "a login",
-            // An interrupt must not look like an answer (`answer`).
-            crate::ssh_config::Group::Own,
-            deadline,
-            cancelled,
-        )
-        .ok()
-        .map(|config| config.text().to_owned())
-    };
     let (login, connected) = std::thread::scope(|scope| {
         let connected = std::thread::Builder::new()
-            .spawn_scoped(scope, || ask(connected, "/dev/null/none"))
+            .spawn_scoped(scope, || {
+                ask(connected, "/dev/null/none", deadline, cancelled)
+            })
             .ok()?;
-        Some((ask(login, "/dev/null")?, connected.join().ok()??))
+        let login = ask(login, "/dev/null", deadline, cancelled);
+        Some((login, connected.join().ok()?))
     })?;
-    let value = |name| crate::ssh_config::value(&connected, name);
-    let used = value("proxycommand").is_some_and(|command| command.contains(FLAG))
-        && matches!(value("proxyusefdpass"), Some("yes" | "true"));
-    (used && apart_from_proxy(&login).eq(apart_from_proxy(&connected))).then_some(login)
+    let login = login?;
+    let same = connected.is_some_and(|connected| {
+        let value = |name| crate::ssh_config::value(&connected, name);
+        let used = value("proxycommand").is_some_and(|command| command.contains(FLAG))
+            && matches!(value("proxyusefdpass"), Some("yes" | "true"));
+        used && apart_from_proxy(&login).eq(apart_from_proxy(&connected))
+    });
+    Some((login, same))
 }
 
 fn apart_from_proxy(config: &str) -> impl Iterator<Item = &str> {
@@ -600,6 +751,7 @@ struct Route {
     ipv6: bool,
     timeout: Duration,
     keepalive: bool,
+    as_patient_as_ssh: bool,
     /// In the order ssh would try them.
     addresses: Vec<IpAddr>,
 }
@@ -680,6 +832,7 @@ impl Route {
                 seconds => CONNECT.min(Duration::from_secs(seconds.parse().ok()?)),
             },
             keepalive: switch("tcpkeepalive")?,
+            as_patient_as_ssh: false,
             addresses: Vec::new(),
         })
     }
@@ -734,7 +887,9 @@ impl Route {
             let connection = connect(&address, deadline, ended)?;
             // As in ssh, the connection is good without these.
             let _ = connection.set_nodelay(true);
-            if self.keepalive {
+            if self.keepalive && !self.as_patient_as_ssh {
+                crate::conn::ask_for_signs_of_life(&connection);
+            } else if self.keepalive {
                 let _ = socket2::SockRef::from(&connection).set_keepalive(true);
             }
             Some(connection)
@@ -913,6 +1068,7 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
                 ipv6: true,
                 timeout: CONNECT,
                 keepalive: true,
+                as_patient_as_ssh: false,
                 addresses: Vec::new(),
             }
         );
@@ -1064,7 +1220,20 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             listener.local_addr().unwrap()
         );
         assert!(connection.nodelay().unwrap());
-        assert!(socket2::SockRef::from(&connection).keepalive().unwrap());
+        let asks_after = |connection: &TcpStream| {
+            let socket = socket2::SockRef::from(connection);
+            let asks = socket.keepalive().unwrap();
+            asks.then(|| socket.tcp_keepalive_time().unwrap())
+        };
+        assert_eq!(asks_after(&connection), Some(crate::conn::ASKS_EVERY));
+        route.as_patient_as_ssh = true;
+        let connection = route.connect(&mut || false).unwrap();
+        let untouched = TcpStream::connect(connection.peer_addr().unwrap()).unwrap();
+        let usual = socket2::SockRef::from(&untouched).tcp_keepalive_time();
+        assert_eq!(asks_after(&connection), Some(usual.unwrap()));
+        route.keepalive = false;
+        let connection = route.connect(&mut || false).unwrap();
+        assert_eq!(asks_after(&connection), None);
         drop(listener);
         assert!(route.connect(&mut || false).is_none());
     }
