@@ -1881,6 +1881,60 @@ sys.exit(json.load(sys.stdin)["timings"]["transfer_ms"] < 700)
     exit 1
 fi
 
+printf 'case: a small directory goes to a restricted destination over its control connection\n'
+continue_after_receiving
+# The receiver holds the connection that plans the copy to the whole grant, so
+# neither a data connection nor a data route is needed: to a new directory, to
+# one with a changed file, and where no data port answers. A grant for one
+# change does not take two files there.
+control_source=/tmp/syq-real-ssh/control-copy-source
+control_target=/tmp/syq-real-ssh/control-copy-destination
+control_debug=/tmp/syq-real-ssh-control-copy.debug
+control_results=/tmp/syq-real-ssh-control-copy.ndjson
+# shellcheck disable=SC2029
+ssh source "rm -rf $control_source && mkdir -p $control_source && cd $control_source && for i in \$(seq 20); do head -c 3000 /dev/urandom >f\$i; done && touch -d '2020-02-02 02:02:02' ."
+# shellcheck disable=SC2029
+ssh destination "rm -rf $control_target $control_target-blocked $control_target-refused"
+for control_case in new changed blocked; do
+    control_files=20
+    control_into=$control_target
+    set --
+    if [ "$control_case" = changed ]; then
+        control_files=1
+        # shellcheck disable=SC2029
+        ssh source "printf changed >$control_source/f7"
+    elif [ "$control_case" = blocked ]; then
+        control_into=$control_target-blocked
+        set -- --tcp-ports "$blocked_tcp_port-$blocked_tcp_port"
+    fi
+    syq cp --no-progress -vv --results "$control_results" "$@" \
+        --from source --srcs-in "$control_source" --to destination --into "$control_into" \
+        >"$control_debug" 2>&1 || { cat "$control_debug" >&2; exit 1; }
+    if ! grep -q 'one worker sends the files on the control connection' "$control_debug" ||
+        ! tail -n 1 "$control_results" | python3 -c '
+import json, sys
+sys.exit(json.load(sys.stdin)["files_transferred"] != int(sys.argv[1]))
+' "$control_files"; then
+        printf '%s: not copied over the control connection:\n' "$control_case" >&2
+        cat "$control_debug" "$control_results" >&2
+        exit 1
+    fi
+    assert_same_tree source "$control_source" destination "$control_into" "control-$control_case"
+done
+# shellcheck disable=SC2029
+test "$(ssh destination "stat -c %Y $control_target-blocked")" = \
+    "$(ssh source "stat -c %Y $control_source")"
+control_status=0
+syq cp --no-progress --receiver-max-entries 5 --from source --srcs-in "$control_source" \
+    --to destination --into "$control_target-refused" >"$control_debug" 2>&1 || control_status=$?
+# shellcheck disable=SC2029
+if [ "$control_status" -eq 0 ] || ! grep -q 'signed grant entry limit exceeded' "$control_debug" ||
+    [ "$(ssh destination "ls -A $control_target-refused | wc -l")" -gt 5 ]; then
+    echo 'a copy of 20 files was not held to a grant of 5 changes:' >&2
+    cat "$control_debug" >&2
+    exit 1
+fi
+
 printf 'case: a copy between two servers started here takes 1,024 named sources\n'
 continue_after_receiving
 # Short paths fit the source's command line; 1,024 of about 175 bytes need
