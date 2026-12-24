@@ -2540,7 +2540,7 @@ fn a_growing_copy_leaves_no_login_running_when_it_exits() {
 }
 
 /// Copy `src/` to a new remote directory through the ssh-shaped `ssh`, over
-/// SSH data with four fixed workers and the further `options`, listing the
+/// SSH data with so many fixed `workers` and the further `options`, listing the
 /// sources in `list` order. The first worker waits before it connects until
 /// every file has arrived, so the others do the copy. With `hold_planning`,
 /// planning also waits after its first batch until those others have
@@ -2552,6 +2552,7 @@ pub(super) fn copy_with_the_first_worker_held(
     t: &Tmp,
     ssh: &Path,
     list: &[String],
+    workers: usize,
     hold_planning: bool,
     options: &[&str],
 ) -> (String, String) {
@@ -2565,12 +2566,8 @@ pub(super) fn copy_with_the_first_worker_held(
         .arg(ssh)
         .arg("--rsync-path")
         .arg(env!("CARGO_BIN_EXE_syq"))
-        .args([
-            "--syq-no-tcp",
-            "--performance-tuning=workers=4",
-            "--no-progress",
-            "-rt",
-        ])
+        .args(["--syq-no-tcp", "--no-progress", "-rt"])
+        .arg(format!("--performance-tuning=workers={workers}"))
         .args(options)
         .arg("--files-from")
         .arg(t.path("list"))
@@ -2611,7 +2608,7 @@ pub(super) fn copy_with_the_first_worker_held(
         wait_until("the first planned batch", &|| planned.exists());
         wait_until("the other workers to connect", &|| {
             let events = fs::read_to_string(t.path("events")).unwrap_or_default();
-            (1..4).all(|id| events.contains(&format!("connected {id} ")))
+            (1..workers).all(|id| events.contains(&format!("connected {id} ")))
         });
         release_confinement_barrier(&planning);
     }
@@ -2658,7 +2655,7 @@ fn workers_started_while_planning_small_files_share_the_copys_ssh_login() {
     for name in &list {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
-    let (log, events) = copy_with_the_first_worker_held(&t, &fake_ssh(&t), &list, false, &[]);
+    let (log, events) = copy_with_the_first_worker_held(&t, &fake_ssh(&t), &list, 4, false, &[]);
     for name in &list {
         assert_eq!(read(&t.path(&format!("dst/{name}"))), name.as_bytes());
     }
@@ -2700,6 +2697,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
         &t,
         &fake_ssh(&t),
         &list,
+        4,
         true,
         &["--resource-limits", "bandwidth=2M"],
     );
@@ -2729,7 +2727,8 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
 
 /// A worker on the shared login whose own login fails ends its shared
 /// session and logs in again through the worker loop, as connections did
-/// before workers logged in while working.
+/// before workers logged in while working. It does so when it takes its next
+/// work, so it copies alone here: others could leave it none.
 #[cfg(debug_assertions)]
 #[test]
 fn a_worker_whose_own_login_fails_leaves_the_shared_login_to_log_in() {
@@ -2742,7 +2741,8 @@ fn a_worker_whose_own_login_fails_leaves_the_shared_login_to_log_in() {
     write(&t.path("src/large"), &large);
     list.push("large".into());
     // The first login of a worker's own is refused, as a helper that cannot
-    // start is; the ones after it go through.
+    // start is; the ones after it go through. Until then the receiver holds
+    // the large file's first write, so that some of the file is left.
     let ssh = t.path("bin/refusing-ssh");
     let refused = t.path("refused-login");
     executable(
@@ -2751,16 +2751,20 @@ fn a_worker_whose_own_login_fails_leaves_the_shared_login_to_log_in() {
             r#"#!/bin/sh
 case " $* " in
     *" ControlPath=none "*)
-        if mkdir '{}' 2>/dev/null; then
+        if mkdir '{refused}' 2>/dev/null; then
             echo 'fake: refused' >&2
             exit 127
         fi
         ;;
 esac
-exec '{}' "$@"
+export SYQ_TEST_HOLD_REQUEST=write
+export SYQ_TEST_HOLD_REQUEST_READY_FILE='{held}'
+export SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE='{refused}'
+exec '{ssh}' "$@"
 "#,
-            refused.display(),
-            fake_ssh(&t).display()
+            refused = refused.display(),
+            held = t.path("held").display(),
+            ssh = fake_ssh(&t).display()
         )
         .as_bytes(),
     );
@@ -2768,6 +2772,7 @@ exec '{}' "$@"
         &t,
         &ssh,
         &list,
+        2,
         true,
         &["--resource-limits", "bandwidth=2M"],
     );
