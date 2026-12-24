@@ -44,6 +44,11 @@ fn mv_keeps_objects_whose_names_the_destination_takes_for_one() {
 }
 
 #[test]
+fn a_cancelled_mv_ends_although_nobody_reads_what_it_says() {
+    scenario("unread");
+}
+
+#[test]
 fn mv_still_checks_the_source_after_a_hash_comparison() {
     scenario("changed");
 }

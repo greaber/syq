@@ -1349,7 +1349,7 @@ pub fn write_manifest_signing_payload(path: &Path) -> Result<()> {
         bail!("release manifest signature is not a string");
     }
     object.remove("signature");
-    let mut output = BufWriter::new(std::io::stdout().lock());
+    let mut output = BufWriter::new(crate::output::stdout().lock());
     serde_json_canonicalizer::to_writer(&value, &mut output)
         .context("canonicalize release manifest signing input")?;
     output

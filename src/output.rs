@@ -2,10 +2,12 @@
 //! These writes can still block; they deliberately do not buffer or drop slow
 //! output. Output that fails to write, as to a closed pipe, is dropped.
 
+use crate::descriptor_copy::fd::stream_ready;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -13,6 +15,120 @@ use std::sync::Mutex;
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Output that waits for room where a write fails for lack of it, instead of
+/// waiting itself. An `ssh` makes its output streams such, and with them what
+/// syq writes to, where they are the same pipe, as under `2>&1 |`.
+pub(crate) struct Waiting<W, E = fn() -> bool> {
+    output: W,
+    descriptor: RawFd,
+    /// Whether to wait no more, so that a cancelled operation ends although
+    /// nobody reads. A write that finds no room then fails.
+    ended: E,
+}
+
+/// For a process that handles the signals that would end it, and does not note
+/// them as `process::signals::operation_is_cancelled` does.
+static STOP_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Wait for room no more. A signal handler can call this.
+pub(crate) fn stop_waiting() {
+    STOP_WAITING.store(true, Relaxed);
+}
+
+impl<W> Waiting<W> {
+    /// `output` writes to `descriptor`.
+    pub(crate) fn new(output: W, descriptor: RawFd) -> Self {
+        Self::until(output, descriptor, || {
+            STOP_WAITING.load(Relaxed) || crate::process::signals::operation_is_cancelled()
+        })
+    }
+}
+
+impl<W, E: Fn() -> bool> Waiting<W, E> {
+    pub(crate) fn until(output: W, descriptor: RawFd, ended: E) -> Self {
+        Self {
+            output,
+            descriptor,
+            ended,
+        }
+    }
+
+    fn once_there_is_room<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let result = attempt(&mut self.output);
+            let full = matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+            if !full || (self.ended)() {
+                return result;
+            }
+            // Then try again in any case: a pipe can have room for a short
+            // write that this does not report.
+            if stream_ready(self.descriptor, libc::POLLOUT, 100) < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+impl<W: Write, E: Fn() -> bool> Write for Waiting<W, E> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.once_there_is_room(|output| output.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.once_there_is_room(|output| output.flush())
+    }
+
+    // `write_all` stays the one that calls `write` for each part: that of
+    // stdout does not say how much it wrote before it failed. So a line and
+    // its end have to be one part, or what another process writes to the same
+    // pipe can come between them.
+    fn write_fmt(&mut self, args: Arguments<'_>) -> io::Result<()> {
+        self.write_all(args.to_string().as_bytes())
+    }
+}
+
+/// Stdout or stderr. As in the standard library, all of a `write_all` is under
+/// one lock, so what another thread says meanwhile comes after it.
+pub(crate) struct Stream<L>(fn() -> Waiting<L>);
+
+pub(crate) fn stdout() -> Stream<io::StdoutLock<'static>> {
+    Stream(|| Waiting::new(io::stdout().lock(), libc::STDOUT_FILENO))
+}
+
+pub(crate) fn stderr() -> Stream<io::StderrLock<'static>> {
+    Stream(|| Waiting::new(io::stderr().lock(), libc::STDERR_FILENO))
+}
+
+impl<L> Stream<L> {
+    pub(crate) fn lock(&self) -> Waiting<L> {
+        (self.0)()
+    }
+}
+
+impl<L: Write> Write for Stream<L> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.lock().write(buffer)
+    }
+
+    fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
+        self.lock().write_all(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.lock().flush()
+    }
+
+    fn write_fmt(&mut self, args: Arguments<'_>) -> io::Result<()> {
+        self.lock().write_fmt(args)
+    }
 }
 
 /// One name in a human-readable line. Quote literal backslashes and quotes
@@ -96,20 +212,17 @@ impl Terminal {
 }
 
 pub(crate) fn draw_progress(line: String) {
-    let _ = TERMINAL
-        .lock()
-        .unwrap()
-        .draw(&mut io::stderr().lock(), line);
+    let _ = TERMINAL.lock().unwrap().draw(&mut stderr().lock(), line);
 }
 
 pub(crate) fn clear_progress() {
-    let _ = TERMINAL.lock().unwrap().clear(&mut io::stderr().lock());
+    let _ = TERMINAL.lock().unwrap().clear(&mut stderr().lock());
 }
 
 pub(crate) fn finish_progress() {
     let mut terminal = TERMINAL.lock().unwrap();
     if terminal.line.take().is_some() {
-        let _ = writeln!(io::stderr().lock());
+        let _ = writeln!(stderr().lock());
     }
 }
 
@@ -117,7 +230,7 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
     let _ = TERMINAL
         .lock()
         .unwrap()
-        .diagnostic(&mut io::stderr().lock(), args);
+        .diagnostic(&mut stderr().lock(), args);
 }
 
 // Set in the invoking process before starting any workers. Helpers still
@@ -145,12 +258,12 @@ pub(crate) fn emit_human_stdout(args: Arguments<'_>) {
 pub(crate) fn write_stdout(args: Arguments<'_>) -> io::Result<()> {
     // A full pipe must not freeze stderr progress or diagnostics.
     if !io::stdout().is_terminal() {
-        let mut out = io::stdout().lock();
+        let mut out = stdout().lock();
         return writeln!(out, "{args}").and_then(|()| out.flush());
     }
     let mut terminal = TERMINAL.lock().unwrap();
-    let _ = terminal.clear(&mut io::stderr().lock());
-    let mut out = io::stdout().lock();
+    let _ = terminal.clear(&mut stderr().lock());
+    let mut out = stdout().lock();
     writeln!(out, "{args}").and_then(|()| out.flush())
 }
 
@@ -185,7 +298,7 @@ pub(crate) fn emit_command_stdout(args: Arguments<'_>) {
     if command_stdout_lost() {
         return;
     }
-    let mut out = io::stdout().lock();
+    let mut out = stdout().lock();
     if let Err(error) = out.write_fmt(args).and_then(|()| out.flush()) {
         command_stdout_failed(&error);
     }
@@ -242,10 +355,10 @@ pub(crate) fn exit_with(error: impl std::borrow::Borrow<clap::Error>) -> ! {
 /// `exit_on_error` ends it quietly for a closed stdout. Dropping it flushes
 /// what it holds.
 pub(crate) fn command_stdout() -> CommandStdout {
-    CommandStdout(io::stdout().lock())
+    CommandStdout(stdout().lock())
 }
 
-pub(crate) struct CommandStdout(io::StdoutLock<'static>);
+pub(crate) struct CommandStdout(Waiting<io::StdoutLock<'static>>);
 
 /// Set once a command's stdout stream has returned an error: the command's
 /// own failure that follows is that end, already handled. Serializers such
@@ -413,6 +526,35 @@ mod tests {
         let input = b"passed through".as_slice();
         assert!(pass_through(input, &mut output).unwrap().is_none());
         assert_eq!(output, b"passed through");
+    }
+
+    /// Then nothing that another thread says comes between its parts.
+    #[test]
+    fn a_message_is_under_one_lock_while_it_waits_for_room() {
+        static LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        /// Takes a byte at a time, and has no room before each.
+        struct Slow {
+            room: bool,
+        }
+        impl Write for Slow {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.room = !self.room;
+                if self.room {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(1)
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = Stream(|| {
+            LOCKED.fetch_add(1, Relaxed);
+            Waiting::new(Slow { room: false }, libc::STDERR_FILENO)
+        });
+        stream.write_all(b"message").unwrap();
+        assert_eq!(LOCKED.load(Relaxed), 1);
     }
 
     #[test]

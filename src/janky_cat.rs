@@ -93,7 +93,7 @@ pub fn run(arguments: &[OsString]) -> Result<i32> {
     }
 
     let stdin = io::stdin();
-    let stdout = io::stdout();
+    let stdout = crate::output::stdout();
     let mut output = stdout.lock();
     let mut pace = Pace::new();
     let mut succeeded = true;

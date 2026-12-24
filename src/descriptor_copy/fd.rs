@@ -27,7 +27,7 @@ fn enlarge_pipe(file: &File) {
 // pending, leaving both ends asleep despite buffered data. select wakes for
 // that data. Keep bounded waits so owned streams can still be cancelled.
 #[cfg(target_os = "macos")]
-fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
+pub(crate) fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
     unsafe extern "C" {
         // The _DARWIN_UNLIMITED_SELECT entry point accepts descriptors above
         // FD_SETSIZE when supplied with a sufficiently large bitmap.
@@ -68,7 +68,7 @@ fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
+pub(crate) fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
     let mut poll = libc::pollfd {
         fd,
         events,

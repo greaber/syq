@@ -103,8 +103,8 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
     receive_approved_output(
         stream,
         reply,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
+        &mut crate::output::stdout(),
+        &mut crate::output::stderr(),
     )
 }
 
