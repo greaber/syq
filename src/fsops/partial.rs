@@ -4493,7 +4493,7 @@ impl FsOps {
                 selection,
                 sparse,
                 destination,
-                narrow_new_directories,
+                follows_rsync,
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,
@@ -4506,8 +4506,8 @@ impl FsOps {
                 validation.map(|()| {
                     self.inode_preservation = *selection;
                     self.sparse = *sparse;
-                    self.narrow_new_directories = *narrow_new_directories;
-                    self.fills_holes = *narrow_new_directories && !*sparse;
+                    self.narrow_new_directories = *follows_rsync;
+                    self.fills_holes = *follows_rsync && !*sparse;
                     self.skips_unmet_conditions = *skips_unmet_conditions;
                     self.unchecked_keep = *unchecked_keep;
                     if *own_links {
