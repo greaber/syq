@@ -3280,6 +3280,8 @@ fn copy_with_delayed_reads(
         .args(controls)
         .env("SYQ_TUNING_HISTORY", &history)
         .env("SYQ_TEST_SMALL_READ_MS", "40")
+        // Nothing would be read on btrfs.
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "0")
         .run()
         .unwrap();
     assert_output_ok(&output);
@@ -3531,6 +3533,8 @@ fn slow_reads_tune_mixed_trees_after_large_publication() {
         ])
         .env("SYQ_TUNING_HISTORY", &history)
         .env("SYQ_TEST_SMALL_READ_MS", "40")
+        // Nothing would be read on btrfs.
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "0")
         .env("SYQ_TEST_FINALIZE_READY_FILE", &ready)
         .env("SYQ_TEST_FINALIZE_CONTINUE_FILE", &release)
         .stdout(Stdio::piped())

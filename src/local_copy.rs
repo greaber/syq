@@ -117,8 +117,13 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     if std::env::var_os("SYQ_TEST_LOCAL_READ_AHEAD").is_some() {
         return false;
     }
+    clone_whole(source, destination, size).is_ok()
+}
+
+/// Clone the first `size` bytes of `source`, and say why if that fails.
+pub(crate) fn clone_whole(source: &File, destination: &File, size: u64) -> std::io::Result<()> {
     if !settle(source, destination) {
-        return false;
+        return Err(std::io::ErrorKind::Unsupported.into());
     }
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
@@ -128,7 +133,11 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     };
     // SAFETY: range has the UAPI layout and remains alive for the ioctl;
     // both fds are live. A failed clone is followed by copying from offset zero.
-    unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) == 0 }
+    if unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Share the regions of `destination` that equal `source`, and return how

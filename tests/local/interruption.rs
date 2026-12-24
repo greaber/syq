@@ -289,7 +289,10 @@ fn stage_directories(directory: &Path) -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 fn copy_into_one_directory(t: &Tmp) -> Command {
     let mut command = local_copy(t, "workers=8");
-    command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
+    command
+        .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+        // It still counts as btrfs, too, where that is what the test runs on.
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "0");
     command
 }
 
@@ -808,7 +811,8 @@ fn a_receiver_that_is_told_to_end_removes_nothing_more() {
     for i in 0..3_500 {
         write(&t.path(&format!("dst/extra/{i}")), b"");
     }
-    let (held, go_on, sweeping) = (t.path("held"), t.path("go-on"), t.path("sweeping"));
+    let (held, go_on) = (t.path("held"), t.path("go-on"));
+    let (sweeping, swept) = (t.path("sweeping"), t.path("swept"));
     let mut command = remote_copy(&t, "push-ssh", "workers=1");
     // The shell that starts the receiver says which process it is.
     let shell = t.path("fake-rsh");
@@ -826,22 +830,31 @@ fn a_receiver_that_is_told_to_end_removes_nothing_more() {
         .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
         .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
         .env("SYQ_TEST_SIDECAR_SWEEP_READY_FILE", &sweeping)
-        .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", t.path("never"))
-        .env("SYQ_TEST_TERMINATION_CAP_MS", "3000");
+        .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", &swept)
+        .env("SYQ_TEST_TERMINATION_CAP_MS", "60000");
     let mut child = start_job(&mut command);
     wait_for_confinement_marker(&mut child, &held, "the first removals");
+    // The receiver of the worker may have ended by now, and be gone. The one
+    // that holds the removals is there.
+    let mut told = 0;
     let shells = fs::read_to_string(t.path("pids")).unwrap();
     for shell in shells.lines().map(|pid| pid.parse().unwrap()) {
         let mut receiver = shell;
         while let Some(&child) = super::mv::children_of(receiver).first() {
             receiver = child;
         }
-        assert_eq!(unsafe { libc::kill(receiver as i32, libc::SIGTERM) }, 0);
+        told += usize::from(unsafe { libc::kill(receiver as i32, libc::SIGTERM) } == 0);
     }
+    assert!(told > 0, "no receiver was there");
     wait_until("the receiver's cleanup", || sweeping.exists());
     fs::write(&go_on, b"").unwrap();
+    let left = || fs::read_dir(t.path("dst/extra")).unwrap().count();
+    wait_until("the batch under way", || left() <= 2_500);
+    // Time for a receiver that is wrong to show it. A right one needs none.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(left(), 2_500);
+    fs::write(&swept, b"").unwrap();
     let (status, stderr, _) = finish(child, Duration::from_secs(30));
     assert!(!status.success(), "{stderr}");
-    let left = fs::read_dir(t.path("dst/extra")).unwrap().count();
-    assert_eq!(left, 2_500, "{stderr}");
+    assert_eq!(left(), 2_500, "{stderr}");
 }

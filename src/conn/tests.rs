@@ -1291,6 +1291,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         failed: false,
         failure: None,
         next: Default::default(),
+        tested: Default::default(),
         udp: None,
     };
 
@@ -1356,6 +1357,7 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
                 failed: false,
                 failure: None,
                 next: Default::default(),
+                tested: Default::default(),
                 udp: None,
             };
             let conn = spec
@@ -2492,6 +2494,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
             failed: false,
             failure: None,
             next: Default::default(),
+            tested: Default::default(),
             udp: None,
         }))),
         diagnostics: Default::default(),
@@ -5378,11 +5381,11 @@ fn route_probes_tell_who_accepts_from_who_refuses() {
         };
         let address = listener.local_addr().unwrap();
         for again in [false, true] {
-            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Accepted);
+            assert_eq!(probe_address(address, wait, again).0, ProbeAnswer::Accepted);
         }
         drop(listener);
         for again in [false, true] {
-            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Failed);
+            assert_eq!(probe_address(address, wait, again).0, ProbeAnswer::Failed);
         }
     }
 }
@@ -5403,7 +5406,7 @@ fn route_probes_ask_again_when_a_packet_was_lost() {
             asked += 1;
             begin_to_connect(if asked == 1 { silent } else { open })
         });
-        assert_eq!((answer, asked), expected);
+        assert_eq!((answer.0, asked), expected);
     }
 }
 
@@ -5452,6 +5455,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
         };
         let probed = ProbedRoutes {
             candidates: vec![candidate],
+            tested: Default::default(),
             unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
             tried_udp: None,
             slow_udp: false,

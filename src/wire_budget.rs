@@ -56,6 +56,7 @@ mod proto_tests {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         };
         let decode_put = |put: &SmallPut| {
