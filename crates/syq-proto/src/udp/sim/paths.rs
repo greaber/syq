@@ -1041,29 +1041,38 @@ fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
 
 /// Packets that arrive in batches make a path look faster than it is, and what a
 /// copy has of it smaller.
-fn check_batches(copies: u64, cubic: usize, batch: u64, most_dropped: f64) {
+fn check_batches(copies: u64, cubic: usize, batch: u64, most_dropped: f64, least_tcp: f64) {
     let shares = on_similar_paths(100.0, |megabits| {
         let mut crowd = crowd(megabits, (60, 15), copies, cubic, 0);
         crowd.there.batch = batch * MILLISECOND;
         crowd
     });
     let dropped = mean(shares.iter().map(|shares| shares.dropped));
-    assert!(dropped <= most_dropped, "{dropped:.3} dropped: {shares:?}");
+    let tcp = mean(shares.iter().map(|shares| shares.cubic));
+    assert!(
+        dropped <= most_dropped && tcp >= least_tcp,
+        "{dropped:.3} dropped, Cubic {tcp:.1} Mbit/s: {shares:?}"
+    );
 }
 
 #[test]
 fn batches_do_not_look_like_a_crowd_10ms_1_copy() {
-    check_batches(1, 0, 10, 0.02);
+    check_batches(1, 0, 10, 0.02, 0.0);
 }
 
 #[test]
 fn batches_do_not_look_like_a_crowd_10ms_2_copies() {
-    check_batches(2, 0, 10, 0.04);
+    check_batches(2, 0, 10, 0.04, 0.0);
 }
 
 #[test]
 fn batches_do_not_look_like_a_crowd_4ms_3_copies_with_4_cubic() {
-    check_batches(3, 4, 4, 0.04);
+    check_batches(3, 4, 4, 0.04, 7.0);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
+    check_batches(1, 4, 10, 0.03, 14.0);
 }
 
 /// When several copies begin on a slow path, it seems to lose a lot anyway. They
