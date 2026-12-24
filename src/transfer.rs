@@ -4256,12 +4256,19 @@ fn run_transfer(
     // to the syq that started this coordinator, from before any change.
     let destination_results = crate::destination::reports_results(&args);
     if destination_results {
-        ok(
-            dst_ctl.call(Request::DestinationResults {
-                records: args.output.relay_results,
-            })?,
-            "start the destination's results",
-        )?;
+        let start = Request::DestinationResults {
+            records: args.output.relay_results,
+        };
+        let what = "start the destination's results";
+        // The receiver goes on after it refused this, and would change things
+        // that nobody hears of. So only what looks may follow at once: the
+        // reply to the lookup of the destination then tells of the refusal.
+        // The offer of a small copy and `all` change something before that.
+        if small_copy_candidate || widens_destination_container(&opts) {
+            ok(dst_ctl.call(start)?, what)?;
+        } else {
+            dst_ctl.send_expecting_ok(start, what)?;
+        }
     }
     let planning = progress.clock.planning.begin();
     let clone_claim_workers = match &early_sources {
@@ -5146,7 +5153,7 @@ fn run_transfer(
         }
     }
     drop(setup);
-    let mut planning = Some(progress.clock.planning.begin());
+    let planning = Some(progress.clock.planning.begin());
     // One spelling for the destination root: every derived key — claims,
     // delete roots, destination-walk paths, receiver-computed sidecar names —
     // flows from this, and the receiver rebuilds paths through `Path`, which
@@ -5353,6 +5360,16 @@ fn run_transfer(
         );
         Some((names, ahead))
     };
+    // A restricted receiver finds the directory to inspect by itself, whatever
+    // the lookup below says of the destination, so both take one round trip.
+    let requested_filesystem = (args.receiver.restricted_grant.is_some() && !args.existing)
+        .then(|| {
+            dst_ctl.send_pending(Request::DestinationFilesystemInfo {
+                check_empty: true,
+                target: None,
+            })
+        })
+        .transpose()?;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
@@ -5877,9 +5894,8 @@ fn run_transfer(
                 exact_capacity_target.clone(),
             )?,
         }
-    } else if !use_operator_anchor && !args.existing {
-        // A restricted receiver inspects the directory it approved itself.
-        destination_filesystem_info(&mut *dst_ctl, dst_entry_is_dir, None)?
+    } else if let Some(requested) = requested_filesystem {
+        filesystem_info_reply(dst_ctl.take_reply(requested)?)?
     } else {
         None
     };
@@ -6207,35 +6223,6 @@ fn run_transfer(
         );
     }
 
-    // Settle restricted transport setup before destination creation: where
-    // TCP fails, an enrolled receiver attaches SSH workers to the copy it
-    // already authorized, on the same route.
-    if pending_tcp_setups
-        .iter()
-        .any(|(spec, _)| spec.restricted_grant.is_some())
-    {
-        drop(planning.take());
-        let setup = progress.clock.setup.begin();
-        for (spec, pending) in std::mem::take(&mut pending_tcp_setups) {
-            let result = spec.finish_tcp_setup(pending);
-            if let Some(span) = spec.diagnostics().tcp_probe_time {
-                progress.clock.setup.record(span);
-            }
-            if let Err(error) = result {
-                handle_tcp_setup_error(
-                    &args,
-                    &spec,
-                    tcp_ports.expect("pending TCP setup has a port range"),
-                    error,
-                    &sched,
-                    &progress,
-                )?;
-            }
-        }
-        drop(setup);
-        planning = Some(progress.clock.planning.begin());
-    }
-
     // Missing directories are created only when the copy may write at all:
     // never in a dry run, and never under --existing, which updates existing
     // files and creates nothing. With several sources, wait until the
@@ -6376,8 +6363,7 @@ fn run_transfer(
     let remote_root_initially_missing = dst.is_remote() && dst_initially_missing;
     // Buffered planning performs no destination mutations and starts no
     // workers. Let route probes overlap that scan, while preserving the early
-    // worker startup used for initially missing destination trees. Restricted
-    // receivers already settled their probes before destination creation.
+    // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
     let routes_pending =
         std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none() && !pending_tcp_setups.is_empty();
@@ -6668,7 +6654,9 @@ fn run_transfer(
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
         && !opts.restricted_source
-        && !opts.restricted_receiver
+        // A restricted receiver checks these one file at a time
+        // (`Worker::verifies_in_batch`), which several workers overlap.
+        && (!opts.restricted_receiver || opts.mapping_expected_hashes.is_empty())
         && !opts.dry_run
         && !opts.inplace
         && !opts.sparse
@@ -8352,11 +8340,21 @@ fn mkdir_root(
         mode,
         condition,
     }];
-    match ok(conn.call(Request::Apply { ops })?, "mkdir")? {
+    // The receiver looks at the directory right after it made it. The replies
+    // are taken in that order, so that each failure is told as what it is.
+    let made = conn.send_pending(Request::Apply { ops })?;
+    let found = conn.send_pending(Request::StatMany {
+        paths: vec![dst_root.to_vec()],
+        sources: None,
+        follow: false,
+    });
+    match ok(conn.take_reply(made)?, "mkdir")? {
         Response::Applied(errs) => mkdir_apply_result(errs)?,
         other => bail!("unexpected response {other:?}"),
     }
-    stat_one(conn, dst_root, false)?
+    stat_reply(conn.take_reply(found?)?)?
+        .pop()
+        .flatten()
         .filter(|entry| entry.kind == Kind::Dir)
         .with_context(|| format!("created target {shown} is not a directory"))
 }
@@ -8736,10 +8734,14 @@ fn destination_filesystem_info(
     check_empty: bool,
     target: Option<DestinationFilesystemTarget>,
 ) -> Result<Option<DestinationFilesystemInfo>> {
-    match conn.call(Request::DestinationFilesystemInfo {
+    filesystem_info_reply(conn.call(Request::DestinationFilesystemInfo {
         check_empty,
         target,
-    })? {
+    })?)
+}
+
+fn filesystem_info_reply(response: Response) -> Result<Option<DestinationFilesystemInfo>> {
+    match response {
         Response::DestinationFilesystemInfo(info) => Ok(Some(info)),
         // Not every filesystem or receiver topology can expose meaningful
         // capacity. Absence of the optimization must not block the copy.

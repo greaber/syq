@@ -3863,7 +3863,9 @@ fn overlay_addresses_are_recognized_in_both_families() {
     assert!(!is_overlay_address("gpu01.example.net"));
 }
 
-fn connection_replaying(responses: &[Response]) -> RemoteConn {
+/// A connection whose peer sends these replies and is gone, whatever it is
+/// asked.
+pub(crate) fn connection_replaying(responses: &[Response]) -> RemoteConn {
     let mut bytes = Vec::new();
     let mut writer = FrameWriter::new(&mut bytes, false);
     writer.write_msg(&hello_ok()).unwrap();
