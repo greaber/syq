@@ -33,7 +33,7 @@ impl Run {
                     && request.query.contains_key("list-type")
                     && !request.query.contains_key("continuation-token")
                     && !request.query.contains_key("delimiter")
-                    && request.query.get("max-keys").is_none_or(|max| max != "1")
+                    && request.query.get("max-keys").is_none_or(|max| max != "2")
             })
             .map(|request| request.query.get("start-after").map(String::as_str))
             .collect()

@@ -175,7 +175,10 @@ fn race<T: Send + 'static>(
     patience: Duration,
     connect: impl Fn(SocketAddr, Option<Duration>) -> Result<T, Error> + Clone + Send + 'static,
 ) -> Result<Option<(T, SocketAddr, Vec<SocketAddr>)>, Error> {
-    let end = limit.map(|limit| Instant::now() + limit);
+    // When the last address was due. A wait can end late: those that follow are
+    // counted from when it should have, so that such delays do not add up.
+    let mut due = Instant::now();
+    let end = limit.map(|limit| due + limit);
     let left = || end.map(|end| end.saturating_duration_since(Instant::now()));
     let (sender, results) = mpsc::channel();
     let mut waiting = addresses.iter().copied();
@@ -188,15 +191,21 @@ fn race<T: Send + 'static>(
                 .spawn(move || sender.send((address, connect(address, left))).ok())?;
             running += 1;
         }
-        let pause = match (waiting.len() as u32, left()) {
-            (0, left) => left,
+        let next = match (waiting.len() as u32, end) {
+            (0, end) => end,
             // Each of the others has to get some of the time.
-            (others, Some(left)) => Some(wait.min(left / (others + 1))),
-            (_, None) => Some(wait),
+            (others, Some(end)) => {
+                Some(due + wait.min(end.saturating_duration_since(due) / (others + 1)))
+            }
+            (_, None) => Some(due + wait),
         };
-        let result = match pause {
-            Some(pause) => results.recv_timeout(pause),
+        let result = match next {
+            Some(next) => results.recv_timeout(next.saturating_duration_since(Instant::now())),
             None => results.recv().map_err(Into::into),
+        };
+        due = match (&result, next) {
+            (Err(_), Some(next)) => next,
+            _ => Instant::now(),
         };
         match result {
             Ok((address, Ok(connection))) => {

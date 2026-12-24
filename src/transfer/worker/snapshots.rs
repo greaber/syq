@@ -175,7 +175,7 @@ impl Worker {
             let mut done = 0;
             for file in group {
                 let idx = file.idx;
-                self.keep_partials_in_mind(file);
+                self.keep_basis_in_mind(file);
                 // Under a bandwidth limit the size of a batch depends on it.
                 if matches!(file.probe, Probe::Copy)
                     && go_on
@@ -223,7 +223,7 @@ impl Worker {
         }
         for file in group {
             if matches!(file.probe, Probe::Copy) {
-                self.keep_partials_in_mind(file);
+                self.keep_basis_in_mind(file);
                 self.sched.requeue(file.idx);
                 file.probe = Probe::Settled;
             }
@@ -231,10 +231,15 @@ impl Worker {
     }
 
     /// A file without a match that may have earlier partials needs a look at
-    /// the destination of its own, to resume from them or remove them.
-    fn keep_partials_in_mind(&self, file: &Claimed) {
-        if file.partials && matches!(file.probe, Probe::Copy) {
-            self.sched.jobs.lock().unwrap()[file.idx].compare_per_file = true;
+    /// the destination of its own, to resume from them or remove them. So does
+    /// one that starts from its older version in a snapshot.
+    fn keep_basis_in_mind(&self, file: &Claimed) {
+        if !matches!(file.probe, Probe::Copy) {
+            return;
+        }
+        let mut jobs = self.sched.jobs.lock().unwrap();
+        if file.partials || self.starts_from_snapshot(&jobs, file.idx, &jobs[file.idx]) {
+            jobs[file.idx].compare_per_file = true;
         }
     }
 
@@ -350,8 +355,9 @@ impl Worker {
                         file.partials = partials;
                         Probe::Ready
                     }
-                    Ok(SnapshotReply::Unused { partials }) => {
+                    Ok(SnapshotReply::Unused { partials, older }) => {
                         file.partials = partials;
+                        self.note_older_snapshot(file.idx, older);
                         self.looked_up(file.idx);
                         Probe::Copy
                     }
@@ -393,6 +399,28 @@ impl Worker {
             self.looked_up(file.idx);
             file.probe = Probe::Copy;
         }
+    }
+
+    fn note_older_snapshot(&self, idx: usize, found: bool) {
+        if found {
+            self.sched.jobs.lock().unwrap().found_older_snapshot(idx);
+        }
+    }
+
+    /// Whether to start the copy of a new file from its older version in a
+    /// snapshot, and send only the blocks that differ. For less than this, the
+    /// comparison is not worth its round trips.
+    pub(super) fn starts_from_snapshot(
+        &self,
+        jobs: &crate::sched::Jobs,
+        idx: usize,
+        job: &FileJobData,
+    ) -> bool {
+        jobs.has_older_snapshot(idx)
+            && self.opts.reuses_blocks()
+            && jobs.destination(idx).is_none()
+            && !job.inplace
+            && job.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
     }
 
     fn looked_up(&self, idx: usize) {
@@ -592,7 +620,10 @@ impl Worker {
                 self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
                 Ok(true)
             }
-            SnapshotReply::Unused { .. } => Ok(false),
+            SnapshotReply::Unused { older, .. } => {
+                self.note_older_snapshot(idx, older);
+                Ok(false)
+            }
             other => bail!("unexpected snapshot reply {other:?}"),
         }
     }
