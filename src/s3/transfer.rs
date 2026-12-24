@@ -685,9 +685,22 @@ impl Engine {
         )
         .await?;
         anyhow::ensure!(
-            authorization.is_none() || (options.ambient() && options.source_service.is_none()),
+            authorization.is_none()
+                || args.storage.signing.is_some()
+                || (options.ambient() && options.source_service.is_none()),
             "only s3:// buckets can be used with --auth-from"
         );
+        // A relay cannot finish signing before reading the source. Its two
+        // HTTP clients request signatures as needed for the entire transfer.
+        let authorization = if options.route.is_relay() {
+            anyhow::ensure!(
+                authorization.is_some() == args.storage.source_authorization.is_some(),
+                "incomplete authorization for copy between services"
+            );
+            None
+        } else {
+            authorization
+        };
         let source = match options.for_source() {
             Some(source_options) => {
                 // Each part of a copy between services is held in memory.

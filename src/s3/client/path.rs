@@ -3,7 +3,10 @@
 //! HTTP/2 between the two syq processes supplies independent streams,
 //! cancellation, framing, and connection and per-stream flow control.
 use super::transport;
-use crate::data_path::{mux, Pipe};
+use crate::{
+    data_path::{mux, Pipe},
+    s3::tuning,
+};
 use anyhow::{Context, Result};
 use aws_smithy_runtime_api::client::{
     http::{
@@ -160,29 +163,143 @@ async fn send_body(mut body: SdkBody, mut sender: SendStream<Bytes>) -> Result<(
     Ok(())
 }
 
-pub(crate) fn serve(pipe: Pipe) -> Result<()> {
+/// A remote transfer engine must never choose where a different machine
+/// sends HTTP requests. The command machine installs the endpoint from the
+/// signer, over its own control login, before either end starts work.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Target {
+    pub endpoint: String,
+    pub bucket: String,
+    pub read_only: bool,
+}
+
+struct Origin {
+    base: http::Uri,
+    prefix: String,
+    read_only: bool,
+}
+
+impl Target {
+    fn origin(self) -> Result<Origin> {
+        let url = url::Url::parse(&self.endpoint)?;
+        let base = url[..url::Position::BeforePath].parse::<http::Uri>()?;
+        Ok(Origin {
+            base,
+            prefix: format!("{}/{}/", url.path().trim_end_matches('/'), self.bucket),
+            read_only: self.read_only,
+        })
+    }
+}
+
+impl Origin {
+    fn allows<B>(&self, request: &http::Request<B>) -> bool {
+        let base = &self.base;
+        let uri = request.uri();
+        let allowed = matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+            || !self.read_only
+                && matches!(
+                    *request.method(),
+                    http::Method::PUT | http::Method::POST | http::Method::DELETE
+                );
+        allowed
+            && uri.scheme() == base.scheme()
+            && uri.authority() == base.authority()
+            && uri.path().starts_with(&self.prefix)
+            && request
+                .headers()
+                .get_all(http::header::HOST)
+                .iter()
+                .all(|value| {
+                    base.authority()
+                        .is_some_and(|host| value.as_bytes() == host.as_str().as_bytes())
+                })
+    }
+}
+
+pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
+    let target = target.map(Target::origin).transpose()?;
     crate::s3::runtime()?.block_on(async {
         let (mut connection, _lifetime) = mux::server(pipe).await?;
-        let capacity = crate::s3::tuning::small_object_capacity(1).unwrap_or(4);
-        let room = Arc::new(tokio::sync::Semaphore::new(capacity));
+        // A WAN's worth of requests queued over one link need far fewer
+        // connections close to the provider. Use the same adaptive budget
+        // as a copy made at this end and count only time at the provider.
+        let capacity = tuning::small_object_capacity(1).unwrap_or(4);
+        let room = Arc::new(tuning::Budget::new(None, Some(capacity)));
+        let (initial, gradual) = tuning::small_object_requests(false);
+        room.configure(initial, capacity, gradual);
         let transport = transport::transport(Default::default(), None, false);
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request?;
+            if target
+                .as_ref()
+                .is_some_and(|target| !target.allows(&request))
+            {
+                response.send_reset(h2::Reason::REFUSED_STREAM);
+                continue;
+            }
             let room = room.clone();
             let transport = transport.clone();
             tokio::spawn(async move {
                 let forward = async {
-                    let _permit = room.acquire().await?;
-                    let (mut parts, stream) = request.into_parts();
-                    parts.version = http::Version::HTTP_11;
-                    let request =
-                        HttpRequest::try_from(http::Request::from_parts(parts, incoming(stream)))?;
-                    let reply = transport
-                        .call(request)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("object service request failed"))?;
+                    // Dropping the SDK request drops its provider connection
+                    // too. In particular a reset while waiting for room must
+                    // not start a PUT or DELETE later.
+                    let provider = async {
+                        let (mut parts, stream) = request.into_parts();
+                        parts.version = http::Version::HTTP_11;
+                        let length = content_length(&parts.headers);
+                        let mut body = incoming(stream);
+                        // Queued streams must never tie up the HTTP/2
+                        // connection's entire receive window. Read a short
+                        // body before it waits. Larger bodies stream under
+                        // the copy's own part and object admission limits.
+                        let permit = if body.is_end_stream() {
+                            Some(room.acquire().await)
+                        } else if length.is_some_and(|n| n <= tuning::PATH_BUFFER) {
+                            let data =
+                                http_body_util::Limited::new(body, tuning::PATH_BUFFER as usize)
+                                    .collect()
+                                    .await
+                                    .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
+                            body = SdkBody::from_body_1_x(data);
+                            Some(room.acquire().await)
+                        } else {
+                            None
+                        };
+                        let request =
+                            HttpRequest::try_from(http::Request::from_parts(parts, body))?;
+                        let attempt = async {
+                            tuning::sends(request.method());
+                            let reply = transport.call(request).await;
+                            let status = reply.as_ref().ok().map(|r| r.status().as_u16());
+                            let wait = reply
+                                .as_ref()
+                                .ok()
+                                .filter(|_| matches!(status, Some(429 | 503)))
+                                .and_then(crate::s3::retry::server_delay)
+                                .unwrap_or_default();
+                            tuning::attempted(status, wait);
+                            reply.map_err(|_| anyhow::anyhow!("object service request failed"))
+                        };
+                        let reply = match &permit {
+                            Some(slot) => slot.run(attempt).await?,
+                            None => attempt.await?,
+                        };
+                        anyhow::Ok((permit, reply, length.unwrap_or_default()))
+                    };
+                    let (permit, reply, sent) = tokio::select! {
+                        biased;
+                        _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
+                        outcome = provider => outcome?,
+                    };
                     let reply = reply.try_into_http1x()?;
                     let (mut parts, body) = reply.into_parts();
+                    let bytes = sent.saturating_add(if body.is_end_stream() {
+                        0
+                    } else {
+                        content_length(&parts.headers).unwrap_or_default()
+                    });
+                    let success = parts.status.is_success();
                     parts.version = http::Version::HTTP_2;
                     strip_hop_headers(&mut parts.headers);
                     let end = body.is_end_stream();
@@ -190,6 +307,9 @@ pub(crate) fn serve(pipe: Pipe) -> Result<()> {
                         response.send_response(http::Response::from_parts(parts, ()), end)?;
                     if !end {
                         send_body(body, sender).await?;
+                    }
+                    if let Some(mut slot) = permit.filter(|_| success) {
+                        slot.completed(bytes);
                     }
                     Ok::<_, anyhow::Error>(())
                 };
@@ -204,6 +324,15 @@ pub(crate) fn serve(pipe: Pipe) -> Result<()> {
     })
 }
 
+fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
 fn strip_hop_headers(headers: &mut http::HeaderMap) {
     for name in [
         "connection",
@@ -213,5 +342,34 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_delegated_reader_only_contacts_the_selected_service() {
+        let origin = Target {
+            endpoint: "https://objects.example:9011/api/".to_owned(),
+            bucket: "images".to_owned(),
+            read_only: true,
+        }
+        .origin()
+        .unwrap();
+        let url = "https://objects.example:9011/api/images/a%2Bb";
+        assert!(origin.allows(&http::Request::get(url).body(()).unwrap()));
+        for request in [
+            http::Request::put(url),
+            http::Request::delete(url),
+            http::Request::get(url).header("host", "other.example"),
+            http::Request::get("http://objects.example:9011/api/images/a"),
+            http::Request::get("https://objects.example/api/images/a"),
+            http::Request::get("https://objects.example:9011/api/images2/a"),
+            http::Request::get("https://elsewhere.example:9011/api/images/a"),
+        ] {
+            assert!(!origin.allows(&request.body(()).unwrap()));
+        }
     }
 }

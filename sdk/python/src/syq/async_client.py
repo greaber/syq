@@ -937,6 +937,8 @@ class AsyncClient:
         s3_write_header: Iterable[str] | None = None,
         s3_directory_markers: str | None = None,
         auth_from: str | None = None,
+        data_via: str | Sequence[str] = (),
+        link: str | Sequence[str] = (),
         coordinate_at: str | None = None,
         rsh: str | None = None,
         pscope: PathArgument | None = None,
@@ -1025,6 +1027,8 @@ class AsyncClient:
             argv.extend(("--auth-from", _text_arg(connection.auth_from, label="auth_from")))
         _append_remote_arguments(
             argv,
+            data_via=data_via,
+            link=link,
             coordinate_at=coordinate_at,
             rsh=connection.rsh,
             pscope=connection.pscope,

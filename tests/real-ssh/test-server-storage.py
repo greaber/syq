@@ -60,6 +60,54 @@ def server_copies():
     return lab.remote('source', "pgrep -u syq -f -- 'cp --delegated-operands-b6[4]' || true").split()
 
 
+def data_paths(root, prefix):
+    """Keep signing on the runner. Both SSH servers lack storage keys."""
+    for host in ('source', 'destination'):
+        lab.remote(host, 'test ! -e ~/.aws/credentials && test -z "${AWS_ACCESS_KEY_ID:-}"')
+    print('case: many small objects, empty and multipart files through two helpers', flush=True)
+    tree = root / 'small'
+    tree.mkdir()
+    (tree / 'nested').mkdir()
+    for index in range(257):
+        (tree / 'nested' / str(index)).write_bytes(os.urandom(4096))
+    (tree / 'empty').write_bytes(b'')
+    (tree / 'large').write_bytes(PAYLOAD + b'end')
+    keys = prefix + '/through'
+    via = ['--data-via', 'source', '--data-via', 'destination', '--link',
+           'source->destination,transport=tcp']
+    upload = ['--srcs-in', str(tree), *via, '--to', 's3://' + BUCKET, '--into', keys]
+    syq([*upload, '--dry-run'])
+    assert not checks.listing(keys)
+    syq(upload)
+    assert checks.request('GET', keys + '/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
+    restored = root / 'restored'
+    syq(['--from', 's3://' + BUCKET, '--srcs-in', keys, *via, '--link', 'destination->dst,transport=ssh',
+         '--into', str(restored)])
+    for item in tree.rglob('*'):
+        if item.is_file():
+            assert (restored / item.relative_to(tree)).read_bytes() == item.read_bytes(), item
+
+    print('case: an SSH endpoint uses a separate storage helper in both directions', flush=True)
+    syq(['--from', 'source', '--srcs-in', REMOTE + '/dataset', '--data-via', 'destination',
+         '--to', 's3://' + BUCKET, '--into', prefix + '/routed'])
+    syq(['--from', 's3://' + BUCKET, '--srcs-in', prefix + '/routed', '--data-via', 'destination',
+         '--to', 'source', '--into', REMOTE + '/routed'])
+    assert lab.remote('source', f'cat {REMOTE}/routed/sub/small') == 'small\n'
+    assert lab.remote('source', f'sha256sum {REMOTE}/routed/large').split()[0] == hashlib.sha256(PAYLOAD).hexdigest()
+
+    print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
+    command = ['syq', 'cp', '--from', 'left://' + BUCKET, '--srcs-in', keys, *via,
+               '--to', 'right://' + BUCKET, '--into', prefix + '/other', '--no-progress']
+    for service in ('left', 'right'):
+        command.extend(['--s3-profile', service + '=server-storage-test', '--s3-region', service + '=us-east-1',
+                        '--s3-endpoint', service + '=' + ENDPOINT, '--s3-retries', service + '=0'])
+    result = subprocess.run(command, env=profile_only(), text=True, capture_output=True, timeout=120)
+    assert result.returncode == 0, result
+    assert 'X-Amz-Signature' not in result.stdout + result.stderr
+    assert checks.request('GET', prefix + '/other/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
+    assert checks.request('GET', prefix + '/other/large')[1] == PAYLOAD + b'end'
+
+
 with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
     root = Path(directory)
     address = socket.gethostbyname(socket.gethostname())
@@ -123,6 +171,8 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
             assert lab.remote('source', f'sha256sum {REMOTE}/restored/large').split()[0] == expected
             assert lab.remote('source', f'cat {REMOTE}/restored/sub/small') == 'small\n'
             assert not Path(REMOTE).exists(), 'the runner received file data'
+
+            data_paths(root, prefix)
 
             print('case: a server asking for another prefix gets nothing signed', flush=True)
             # A server whose syq copies into "other" in place of the last
@@ -217,11 +267,11 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 lab.run('syq', 'persist', 'connect', 'source')
                 lab.run('syq', 'persist', 'receive', 'wait', 'source', '--timeout', '30')
 
-                def typed_on_source(into, approve):
+                def typed_on_source(into, approve, via=()):
                     command = ['syq', 'cp', '--from', 'destination', there + '/tree', '--to', 's3://' + BUCKET,
                                '--into', into, '--auth-from', '@laptop', '--s3-profile', 'server-storage-test',
                                '--s3-endpoint', ENDPOINT, '--s3-region', 'us-east-1', '--no-progress',
-                               '--s3-retries=0']
+                               '--s3-retries=0', *via]
                     process = subprocess.Popen(['ssh', '-A', 'source', 'exec ' + shlex.join(command)],
                                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -233,6 +283,8 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                         # The prompt shows the command, the one path its named
                         # source produces, and today's lifetime.
                         assert pending[0]['command'][2:5] == ['--from', 'destination', there + '/tree'], shown
+                        if via:
+                            assert pending[0]['command'][-len(via):] == list(via), shown
                         assert f'"{into}/tree" and descendants' in pending[0]['description'], shown
                         assert '604800 seconds' in pending[0]['description'], shown
                         lab.run('syq', 'persist', 'receive', 'approve' if approve else 'deny', pending[0]['id'])
@@ -251,6 +303,10 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 assert checks.request('GET', prefix + '/relayed/tree/a')[1] == b'first\n'
                 assert checks.request('GET', prefix + '/relayed/tree/sub/b')[1] == b'second\n'
                 lab.remote('source', 'test ! -e ' + shlex.quote(there))
+
+                print('case: the signer approves a storage path through the requesting machine', flush=True)
+                typed_on_source(prefix + '/via-client', True, ('--data-via', '.'))
+                assert checks.request('GET', prefix + '/via-client/tree/sub/b')[1] == b'second\n'
 
                 print('case: a receiving machine that denies the request leaves the bucket alone', flush=True)
                 typed_on_source(prefix + '/denied', False)

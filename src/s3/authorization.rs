@@ -531,6 +531,16 @@ impl Signer {
         request: Request,
         credentials: Option<super::prefix::Credentials>,
     ) -> Result<Self> {
+        Self::for_service(request, credentials, super::prefix::DEFAULT.into()).await
+    }
+
+    /// Keep a named service isolated from the signer's ambient settings
+    /// just as it is when this machine carries the data itself.
+    async fn for_service(
+        request: Request,
+        credentials: Option<super::prefix::Credentials>,
+        prefix: String,
+    ) -> Result<Self> {
         use aws_credential_types::provider::ProvideCredentials;
         request.validate()?;
         let mut options = super::Options {
@@ -550,7 +560,7 @@ impl Signer {
             short_of_memory: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
-            prefix: super::prefix::DEFAULT.into(),
+            prefix,
             credentials,
             source_service: None,
             gateway: None,
@@ -792,6 +802,9 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
+    /// Two services share one ordered signing session. Keep each pipelined
+    /// exchange intact, including all of its replies.
+    pair: Option<(Arc<Mutex<()>>, bool)>,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -827,6 +840,7 @@ impl Authorization {
             }),
             exchanged: Condvar::new(),
             started_elsewhere: false,
+            pair: None,
             answered: Default::default(),
             unanswered: Default::default(),
         }
@@ -956,14 +970,21 @@ impl Authorization {
             state.in_flight = exchange.len();
             drop(state);
             let mut exchanging = Exchanging(Some(self));
-            let signed = crate::destination::storage::sign(&mut stream, &exchange, self.signer())
-                .and_then(|signed| {
-                    anyhow::ensure!(
-                        signed.len() == exchange.len(),
-                        "incomplete storage authorization response"
-                    );
-                    Ok(signed)
-                });
+            let _turn = self.pair.as_ref().map(|(lock, _)| lock.lock().unwrap());
+            let source = self.pair.as_ref().is_some_and(|(_, source)| *source);
+            let signed = crate::destination::storage::sign_for(
+                &mut stream,
+                &exchange,
+                self.signer(),
+                source,
+            )
+            .and_then(|signed| {
+                anyhow::ensure!(
+                    signed.len() == exchange.len(),
+                    "incomplete storage authorization response"
+                );
+                Ok(signed)
+            });
             exchanging.0 = None;
             state = self.state.lock().unwrap();
             state.in_flight = 0;
@@ -1124,7 +1145,7 @@ pub(crate) async fn connect(
 /// The authorization a command requests. The authorizing machine derives the
 /// same request from the command it shows for approval.
 pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> Result<Request> {
-    let upload = options.route == super::Route::Upload || options.route.is_server_copy();
+    let upload = options.route != super::Route::Download;
     // Every location but the last, as keys under the source's base.
     let source_scopes = || -> Result<Vec<Scope>> {
         let base = super::local::key_path(
@@ -1180,6 +1201,7 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
     let source = options
         .route
         .source_bucket()
+        .filter(|_| !options.route.is_relay())
         .map(|bucket| -> Result<_> {
             Ok(ReadAccess {
                 bucket: bucket.into(),
@@ -1194,7 +1216,10 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
         profile: options.profile.clone(),
         scopes,
         source,
-        source_version: options.source_version.clone(),
+        source_version: options
+            .source_version
+            .clone()
+            .filter(|_| !options.route.is_relay()),
         acl: acl_headers(options),
         removal: args.native.rm.then(|| {
             if args.storage.remove.s3_all_versions {

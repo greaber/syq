@@ -69,7 +69,7 @@ impl Source {
             &mut options,
             control.clone(),
             uploads,
-            None,
+            args.storage.source_authorization.clone(),
             Some(outage.clone()),
         )
         .await?;

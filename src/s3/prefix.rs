@@ -331,6 +331,31 @@ impl Resolved {
     }
 }
 
+/// A copy signed elsewhere receives all private settings over its signing
+/// channel. Only the retry counts are part of the delegated command.
+pub(super) fn delegated(given: &Given, prefixes: &[&str]) -> Result<Resolved> {
+    let services = prefixes
+        .iter()
+        .map(|&prefix| {
+            let retries = given
+                .retries
+                .iter()
+                .find(|ScopedRetries(Scoped(name, _))| {
+                    name.as_deref()
+                        .map_or(prefixes.len() == 1, |name| name == prefix)
+                })
+                .map(|ScopedRetries(Scoped(_, count))| count.parse::<u32>())
+                .transpose()?;
+            anyhow::Ok(Service {
+                prefix: prefix.to_owned(),
+                retries,
+                ..Service::default()
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Resolved { services })
+}
+
 /// Resolve the settings of each prefix in `prefixes`, the distinct prefixes
 /// a command names. For each prefix, a value comes from the first of:
 ///

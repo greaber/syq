@@ -551,7 +551,17 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
-        let (initial, gradual) = if neighbors.is_some() {
+        let (initial, gradual) = if self.options.gateway.is_some()
+            && self.tuning.far()
+            && largest <= tuning::PATH_BUFFER
+            && single_request
+        {
+            // The helper budgets the provider's sockets separately. These
+            // requests share a single WAN connection, so there is no TCP or
+            // TLS startup for each new request. As with tiny uploads, fill
+            // the bounded window on the first trip.
+            (capacity, false)
+        } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
             // at a time to avoid opening several times as many as pay.

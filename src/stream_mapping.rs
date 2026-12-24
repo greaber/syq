@@ -396,7 +396,7 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
             .as_ref()
             .is_none_or(|o| !o.route.is_server_copy())
     {
-        ensure!(args.route.coordinate_at == CoordinateAt::Local, "mixed remote pathname copies require --coordinate-at local; callbacks must not silently change the data route");
+        ensure!(args.route.relay || args.route.coordinate_at == CoordinateAt::Local, "mixed remote pathname copies require --coordinate-at local or --data-via .; callbacks must not silently change the data route");
     }
     let mut controls_args = entry_args(args);
     copy::validate_controls(&mut controls_args)?;

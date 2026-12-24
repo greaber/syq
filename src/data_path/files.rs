@@ -6,8 +6,9 @@ use crate::process::CommandExt as _;
 use anyhow::{ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
 use h2::{client::SendRequest, RecvStream, SendStream};
+use std::future::Future;
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -59,17 +60,21 @@ async fn connect(socket: UnixStream, request: SendRequest<Bytes>) -> Result<()> 
     let socket = tokio::net::UnixStream::from_std(socket)?;
     let start = http::Request::post("https://syq/files").body(())?;
     let (response, sender) = request.ready().await?.send_request(start, false)?;
-    let response = response.await?;
-    ensure!(
-        response.status() == 200,
-        "filesystem helper refused session"
-    );
-    copy(socket, response.into_body(), sender).await
+    // Send the session greeting in the same trip as the stream open.
+    let response = async {
+        let response = response.await?;
+        ensure!(
+            response.status() == 200,
+            "filesystem helper refused session"
+        );
+        Ok(response.into_body())
+    };
+    copy(socket, response, sender).await
 }
 
 async fn copy(
     socket: tokio::net::UnixStream,
-    mut incoming: RecvStream,
+    incoming: impl Future<Output = Result<RecvStream>>,
     mut outgoing: SendStream<Bytes>,
 ) -> Result<()> {
     let (mut input, mut output) = socket.into_split();
@@ -85,6 +90,7 @@ async fn copy(
         }
     };
     let receive = async {
+        let mut incoming = incoming.await?;
         while let Some(bytes) = incoming.data().await {
             let bytes = bytes?;
             output.write_all(&bytes).await?;
@@ -97,35 +103,62 @@ async fn copy(
     Ok(())
 }
 
-pub(super) fn serve(pipe: Pipe) -> Result<()> {
+pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
     // The usual SSH server entry point owns the descriptor broker, staging
     // and cleanup for its session. Its command is fixed by this executable.
-    let binary = std::env::current_exe().context("find filesystem helper")?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let (mut connection, _lifetime) = mux::server(pipe).await?;
+            // A restricted endpoint must apply a bound before spawning
+            // anything, even before the child reads a signed admission.
+            let sessions = receiver.as_ref().map(|_| {
+                std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    usize::from(crate::delegation::MAX_CONNECTIONS) + 1,
+                ))
+            });
             while let Some(request) = connection.accept().await {
                 let (request, mut response) = request?;
                 ensure!(
                     request.method() == http::Method::POST && request.uri().path() == "/files",
                     "unexpected filesystem stream"
                 );
+                let permit = match sessions
+                    .as_ref()
+                    .map(|slots| slots.clone().try_acquire_owned())
+                    .transpose()
+                {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        response.send_reset(h2::Reason::REFUSED_STREAM);
+                        continue;
+                    }
+                };
                 let (client, server) = UnixStream::pair()?;
                 client.set_nonblocking(true)?;
                 let client = tokio::net::UnixStream::from_std(client)?;
-                let mut child = Command::new(&binary)
-                    .arg("--server")
+                let mut command = crate::process::self_command()?;
+                if let Some((id, generation)) = &receiver {
+                    command.args([
+                        "--restricted-receiver",
+                        &format!("--enrollment={id}"),
+                        &format!("--generation={generation}"),
+                    ]);
+                } else {
+                    command.arg("--server");
+                }
+                let mut child = command
                     .stdin(Stdio::from(OwnedFd::from(server.try_clone()?)))
                     .stdout(Stdio::from(OwnedFd::from(server)))
                     .spawn_guarded()?;
                 tokio::task::spawn_blocking(move || {
                     let _ = child.wait();
+                    drop(permit);
                 });
                 let sender = response.send_response(http::Response::new(()), false)?;
                 tokio::spawn(async move {
-                    let _ = copy(client, request.into_body(), sender).await;
+                    let _ = copy(client, std::future::ready(Ok(request.into_body())), sender).await;
                 });
             }
             Ok(())

@@ -7,7 +7,7 @@ mod aws;
 mod cancel;
 mod checksum;
 mod client;
-pub(crate) use client::path::{serve as serve_path, Gateway};
+pub(crate) use client::path::{serve as serve_path, Gateway, Target as StorageTarget};
 pub(crate) mod compare;
 mod delete;
 mod diagnostics;
@@ -613,8 +613,16 @@ impl Options {
             write_headers: given_write_headers,
             ..flags.into()
         };
-        let resolved = prefix::resolve(&given, &prefixes, env)?;
-        if (server || started_elsewhere || explicit("auth_from"))
+        // A delegated copy gets both services and their signing scopes
+        // from the command machine. No credentials or headers are taken
+        // from the environment of the machine running this copy.
+        let delegated = started_elsewhere && explicit("delegated_operands_b64");
+        let resolved = if delegated {
+            prefix::delegated(&given, &prefixes)?
+        } else {
+            prefix::resolve(&given, &prefixes, env)?
+        };
+        if (server && !explicit("data_via") || explicit("auth_from"))
             && prefixes.iter().any(|prefix| *prefix != prefix::DEFAULT)
         {
             bail!("only s3:// buckets can be used with --auth-from or with an SSH server; name the bucket as s3://BUCKET and set its endpoint with --s3-endpoint");
@@ -722,6 +730,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .locations
         .iter()
         .any(crate::cli::Location::is_ssh_server)
+        || crate::data_path::storage_engine(&args).is_some()
     {
         return run_on_server(args);
     }
@@ -746,7 +755,18 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         authorization::started::attach(&mut args)?;
         runtime()?.block_on(async {
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
-            engine.run().await
+            let result = engine.run().await?;
+            // A relay signs as it streams, including metadata discovered
+            // while reading and any multipart cleanup on the destination.
+            if args.storage.source_authorization.is_some() {
+                args.storage
+                    .authorization
+                    .as_ref()
+                    .unwrap()
+                    .finish()
+                    .await?;
+            }
+            anyhow::Ok(result)
         })
     })();
     diagnostics::finish();

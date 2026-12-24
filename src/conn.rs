@@ -3836,7 +3836,7 @@ impl RemoteSpec {
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
         if let Some(client) = &self.file_path {
-            return self.stream_connection(client.session()?, compress, role);
+            return self.file_connection(client, compress, role);
         }
         if matches!(role, ConnectionRole::Control) {
             // Automatic authorization may already have opened this exact
@@ -4020,6 +4020,48 @@ impl RemoteSpec {
         self.open(transport, compress, role, |conn| conn)
     }
 
+    fn admission(&self, role: &ConnectionRole) -> Result<Vec<u8>> {
+        Ok(match self.restricted_grant.as_ref() {
+            Some(directive) if matches!(role, ConnectionRole::Control) => {
+                use base64::Engine as _;
+                crate::restricted::Admission::Copy(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(directive)
+                        .context("decode the copy's directive")?,
+                )
+                .frame()?
+            }
+            Some(_) => {
+                let ticket = self
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .peer
+                    .as_ref()
+                    .and_then(|peer| peer.ssh_worker_ticket.clone())
+                    .context(
+                        "restricted receiver did not authorize SSH workers; refresh its enrollment",
+                    )?
+                    .map_err(anyhow::Error::msg)
+                    .context("restricted SSH data transport is unavailable")?;
+                crate::restricted::Admission::Worker(ticket).frame()?
+            }
+            None => Vec::new(),
+        })
+    }
+
+    fn file_connection(
+        &self,
+        client: &crate::data_path::FileClient,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<RemoteConn> {
+        let admission = self.admission(&role)?;
+        let mut stream = client.session()?;
+        stream.write_all(&admission)?;
+        self.stream_connection(stream, compress, role)
+    }
+
     fn connect_once(
         &self,
         compress: bool,
@@ -4032,7 +4074,7 @@ impl RemoteSpec {
             return Err(SetupCancelled.into());
         }
         if let Some(client) = &self.file_path {
-            return self.stream_connection(client.session()?, compress, role);
+            return self.file_connection(client, compress, role);
         }
         let return_stream = if crate::destination::is_named(&self.restricted_grant) {
             let control = matches!(role, ConnectionRole::Control);
@@ -4110,33 +4152,7 @@ impl RemoteSpec {
         // An enrolled receiver reads its admission frame before anything
         // else: the control's directive, or a worker's ticket. Neither goes
         // on a command line.
-        let admission = match self.restricted_grant.as_ref() {
-            Some(directive) if matches!(role, ConnectionRole::Control) => {
-                use base64::Engine as _;
-                crate::restricted::Admission::Copy(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(directive)
-                        .context("decode the copy's directive")?,
-                )
-                .frame()?
-            }
-            Some(_) => {
-                let ticket = self
-                    .diagnostics
-                    .lock()
-                    .unwrap()
-                    .peer
-                    .as_ref()
-                    .and_then(|peer| peer.ssh_worker_ticket.clone())
-                    .context(
-                        "restricted receiver did not authorize SSH workers; refresh its enrollment",
-                    )?
-                    .map_err(anyhow::Error::msg)
-                    .context("restricted SSH data transport is unavailable")?;
-                crate::restricted::Admission::Worker(ticket).frame()?
-            }
-            None => Vec::new(),
-        };
+        let admission = self.admission(&role)?;
         let login = if matches!(role, ConnectionRole::Control) {
             None
         } else {

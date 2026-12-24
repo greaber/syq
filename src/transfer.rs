@@ -1317,6 +1317,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             .context("no data path for this filesystem endpoint")?;
         return Ok(Endpoint::Remote(RemoteSpec {
             file_path: Some(client.clone()),
+            restricted_grant: args.receiver.restricted_grant.clone(),
             quiet: args.quiet,
             read_ahead: args
                 .transfer

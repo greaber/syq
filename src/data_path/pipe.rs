@@ -129,7 +129,18 @@ impl Pipe {
                 })?;
         }
         drop(done);
-        ended.recv()??;
+        // A record reader sees EOF when a neighbour closes its connection.
+        // The two ends must still verify every stream and its completion.
+        match ended.recv()? {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            other => other?,
+        }
         Ok(())
     }
 

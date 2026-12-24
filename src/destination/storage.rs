@@ -7,6 +7,8 @@ use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
 #[derive(Serialize, Deserialize)]
 enum SigningRequest {
     Sign(Vec<Unsigned>),
+    /// Only on a private session for a relay between services.
+    SignSource(Vec<Unsigned>),
     Finish,
 }
 #[derive(Serialize, Deserialize)]
@@ -90,6 +92,35 @@ pub(crate) fn serve_started_copy(
     serve_signing(stream, signer, || false)
 }
 
+/// Two independent authorities. Even when both bucket names are the same,
+/// a read request on the source can never authorize a destination write.
+pub(crate) fn serve_relay(
+    stream: &mut (impl Read + Write),
+    destination: &Signer,
+    source: &Signer,
+    headers: Vec<(String, String)>,
+    write_headers: Vec<(String, String)>,
+    source_headers: Vec<(String, String)>,
+) -> Result<Option<String>> {
+    write_message(
+        stream,
+        &Opening {
+            configuration: destination.configuration.clone(),
+            headers,
+            write_headers,
+        },
+    )?;
+    write_message(
+        stream,
+        &Opening {
+            configuration: source.configuration.clone(),
+            headers: source_headers,
+            write_headers: Vec::new(),
+        },
+    )?;
+    serve(stream, destination, Some(source), || false)
+}
+
 /// How long a receiving machine may send nothing while it owes answers to
 /// signing requests before the copy treats it as gone.
 const RELAY_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -126,6 +157,7 @@ pub(crate) fn relay_started_copy(
                     let request: SigningRequest = read_message(&mut requests)?;
                     let (answers, last) = match &request {
                         SigningRequest::Sign(requests) => (requests.len() as u64, false),
+                        SigningRequest::SignSource(_) => bail!("unexpected second storage service"),
                         SigningRequest::Finish => (1, true),
                     };
                     owed.fetch_add(answers, Ordering::AcqRel);
@@ -234,24 +266,35 @@ pub(crate) fn open_started_copy(stream: &mut impl Read) -> Result<Opening> {
 }
 
 /// `signer` names the machine that signs, for messages.
-pub(crate) fn sign(
+#[cfg(test)]
+fn sign(stream: &mut UnixStream, requests: &[Unsigned], signer: &str) -> Result<Vec<String>> {
+    sign_for(stream, requests, signer, false)
+}
+
+pub(crate) fn sign_for(
     stream: &mut UnixStream,
     requests: &[Unsigned],
     signer: &str,
+    source: bool,
 ) -> Result<Vec<String>> {
     // Keep the bounded wire messages, but send them continuously while reading
     // replies. Waiting after each message makes preparation cost one network
     // round trip per 128 requests. Writing all messages before reading instead
     // can deadlock when both socket buffers fill.
+    let message = if source {
+        SigningRequest::SignSource
+    } else {
+        SigningRequest::Sign
+    };
     let ranges = batches(requests, |batch| {
-        serde_json::to_vec(&SigningRequest::Sign(batch.to_vec()))
+        serde_json::to_vec(&message(batch.to_vec()))
     })?;
     let mut writer = stream.try_clone()?;
     std::thread::scope(|scope| {
         let sending = scope.spawn(move || {
             let result = (|| -> Result<()> {
                 for range in ranges {
-                    write_message(&mut writer, &SigningRequest::Sign(requests[range].to_vec()))?;
+                    write_message(&mut writer, &message(requests[range].to_vec()))?;
                 }
                 Ok(())
             })();
@@ -387,6 +430,15 @@ pub(crate) fn serve_signing(
     signer: &Signer,
     receiving_stopped: impl Fn() -> bool,
 ) -> Result<Option<String>> {
+    serve(stream, signer, None, receiving_stopped)
+}
+
+fn serve(
+    stream: &mut (impl Read + Write),
+    destination: &Signer,
+    source: Option<&Signer>,
+    receiving_stopped: impl Fn() -> bool,
+) -> Result<Option<String>> {
     loop {
         // Once approved, queued bytes are valid pipelined requests. The
         // approval-phase probe treats those bytes as cancellation; rely on
@@ -395,30 +447,35 @@ pub(crate) fn serve_signing(
             !receiving_stopped(),
             "storage authorization cancelled during preparation"
         );
-        match read_message(stream)? {
-            SigningRequest::Sign(requests) => match (|| -> Result<Vec<String>> {
-                anyhow::ensure!(requests.len() <= 128, "oversized storage signing batch");
-                requests
-                    .iter()
-                    .map(|request| signer.sign(request))
-                    .collect()
-            })() {
-                Ok(urls) => {
-                    for range in batches(&urls, |batch| {
-                        serde_json::to_vec(&SigningReply::Signed(batch.to_vec()))
-                    })? {
-                        write_message(stream, &SigningReply::Signed(urls[range].to_vec()))?;
-                    }
-                }
-                Err(error) => {
-                    let refusal = error.to_string();
-                    write_message(stream, &SigningReply::Error(refusal.clone()))?;
-                    return Ok(Some(refusal));
-                }
-            },
+        let (signer, requests) = match read_message(stream)? {
+            SigningRequest::Sign(requests) => (destination, requests),
+            SigningRequest::SignSource(requests) => (
+                source.context("unexpected second storage service")?,
+                requests,
+            ),
             SigningRequest::Finish => {
                 write_message(stream, &SigningReply::Finished)?;
                 return Ok(None);
+            }
+        };
+        match (|| -> Result<Vec<String>> {
+            anyhow::ensure!(requests.len() <= 128, "oversized storage signing batch");
+            requests
+                .iter()
+                .map(|request| signer.sign(request))
+                .collect()
+        })() {
+            Ok(urls) => {
+                for range in batches(&urls, |batch| {
+                    serde_json::to_vec(&SigningReply::Signed(batch.to_vec()))
+                })? {
+                    write_message(stream, &SigningReply::Signed(urls[range].to_vec()))?;
+                }
+            }
+            Err(error) => {
+                let refusal = error.to_string();
+                write_message(stream, &SigningReply::Error(refusal.clone()))?;
+                return Ok(Some(refusal));
             }
         }
     }

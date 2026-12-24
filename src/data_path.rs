@@ -6,7 +6,7 @@ pub(crate) mod mux;
 mod pipe;
 use crate::cli::{parse_native_endpoint, Args, NativeEndpoint};
 use anyhow::{bail, ensure, Context, Result};
-pub(crate) use circuit::serve;
+pub(crate) use circuit::{receive, serve};
 pub(crate) use files::Client as FileClient;
 pub(crate) use pipe::Pipe;
 use serde::{Deserialize, Serialize};
@@ -105,7 +105,9 @@ impl PathFlags {
         );
         if path.via.contains(&Hop::Here) {
             ensure!(src && dst, "--data-via . requires two remote endpoints");
-            args.route.relay = true;
+            args.route.relay = args.storage.options.is_none();
+        } else if src && dst && args.streams.mapping_fd.is_some() {
+            bail!("callbacks run on this machine, include --data-via . between the servers");
         }
         if let Some(storage) = &args.storage.options {
             use crate::s3::Route;
@@ -121,7 +123,14 @@ impl PathFlags {
             }
         }
         if args.no_tcp {
-            for link in &mut path.links {
+            let last = path.via.len();
+            for (index, link) in path.links.iter_mut().enumerate() {
+                if args.storage.options.as_ref().is_some_and(|s| {
+                    index == 0 && s.route != crate::s3::Route::Upload
+                        || index == last && s.route != crate::s3::Route::Download
+                }) {
+                    continue;
+                }
                 ensure!(
                     link.transport != Transport::Tcp,
                     "--no-tcp conflicts with transport=tcp"
@@ -262,7 +271,12 @@ impl DataPath {
                     source != destination,
                     "a data path requires distinct filesystem endpoints"
                 );
-                self.here().context("missing remote filesystem data path")?
+                let Some(here) = self.here() else {
+                    ensure!(matches!(args.route.peer_auth, crate::cli::PeerAuth::Restricted | crate::cli::PeerAuth::OwnCredentials),
+                        "explicit data paths between servers require restricted or own-credentials peer access");
+                    return Ok(());
+                };
+                here
             }
             (Some(_), None) => self.links.len(),
             (None, Some(_)) => 0,
@@ -299,39 +313,237 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
     let Some(storage) = args.storage.options.as_ref() else {
         return path.files(args);
     };
-    ensure!(
-        !args
-            .native
-            .locations
-            .iter()
-            .any(crate::cli::Location::is_ssh_server),
-        "no data path established on the SSH endpoint"
-    );
-    ensure!(
-        !matches!(args.auth_from, crate::cli::AuthFrom::Provider(_)),
-        "data path requires storage authorization for the selected helpers"
-    );
-    crate::s3::authorization::started::refuse_customer_keys(storage)?;
-    let download = match storage.route {
-        crate::s3::Route::Download => true,
-        crate::s3::Route::Upload => false,
-        _ => bail!("a cross-service copy needs a data path between both storage services"),
-    };
-    let mut hops: Vec<_> = path
-        .via
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, host)| (host, path.links[i + usize::from(download)]))
-        .collect();
-    if download {
-        hops.reverse();
+    if path.via.is_empty() {
+        // A single provider edge uses the native bandwidth scheduler.
+        storage_limit(args, path.links[0].bwlimit);
+        return Ok(());
     }
-    let bwlimit = path.links[if download { 0 } else { hops.len() }].bwlimit;
-    let pipe = circuit::connect(args, &hops, circuit::Service::Storage { bwlimit })?;
-    args.storage.options.as_mut().unwrap().gateway =
-        Some(crate::s3::Gateway::new(pipe.paced(bwlimit)));
+    if let Some(source) = storage.for_source() {
+        if let Some(here) = path.here() {
+            let reader = path.storage(args, here, true)?;
+            let writer = path.storage(args, here, false)?;
+            let storage = args.storage.options.as_mut().unwrap();
+            storage.source_gateway = reader;
+            storage.gateway = writer;
+        } else {
+            // The first helper streams between services. Only its signing
+            // requests and results travel to the command machine.
+            crate::s3::authorization::started::refuse_customer_keys(storage)?;
+            crate::s3::authorization::started::refuse_customer_keys(&source)?;
+            storage_limit(args, path.links[0].bwlimit);
+            if path.via.len() == 1 {
+                storage_limit(args, path.links[1].bwlimit);
+            }
+        }
+        return Ok(());
+    }
+    crate::s3::authorization::started::refuse_customer_keys(storage)?;
+    if args
+        .native
+        .locations
+        .iter()
+        .any(crate::cli::Location::is_ssh_server)
+    {
+        return Ok(());
+    }
+    let download = storage.route == crate::s3::Route::Download;
+    let gateway = path.storage(args, if download { path.links.len() } else { 0 }, download)?;
+    args.storage.options.as_mut().unwrap().gateway = gateway;
     Ok(())
+}
+
+fn storage_limit(args: &mut Args, rate: u64) {
+    let current = args.transfer.bwlimit_bytes;
+    if rate != 0 && (current == 0 || current > rate) {
+        args.transfer.bwlimit_bytes = rate;
+        args.bwlimit = Some(format!("{rate}B"));
+    }
+}
+
+impl DataPath {
+    fn storage(
+        &self,
+        args: &mut Args,
+        here: usize,
+        source: bool,
+    ) -> Result<Option<std::sync::Arc<crate::s3::Gateway>>> {
+        let hops = self.arm(here, source);
+        let bwlimit = self.links[if source { 0 } else { self.via.len() }].bwlimit;
+        if hops.is_empty() {
+            storage_limit(args, bwlimit);
+            return Ok(None);
+        }
+        let options = args.storage.options.as_ref().unwrap();
+        let source_options = source.then(|| options.for_source()).flatten();
+        crate::s3::authorization::started::refuse_customer_keys(
+            source_options.as_ref().unwrap_or(options),
+        )?;
+        let pipe = circuit::connect(
+            args,
+            &hops,
+            circuit::Service::Storage {
+                bwlimit,
+                target: None,
+            },
+        )?;
+        Ok(Some(crate::s3::Gateway::new(pipe)))
+    }
+}
+
+pub(crate) fn storage_engine(args: &Args) -> Option<crate::cli::Location> {
+    let path = args.route.path.as_ref()?;
+    if !args.storage.options.as_ref()?.route.is_relay() || path.here().is_some() {
+        return None;
+    }
+    let Hop::Server(host) = path.via.first()? else {
+        return None;
+    };
+    Some(crate::cli::Location {
+        host: Some(host.host.clone()),
+        user: host.user.clone(),
+        port: host.port,
+        path: Vec::new(),
+        selection: crate::cli::SourceSelection::Named,
+    })
+}
+
+pub(crate) const ENGINE: &str = "--internal-data-engine";
+
+fn server(loc: &crate::cli::Location) -> Result<NativeEndpoint> {
+    Ok(NativeEndpoint {
+        host: loc.host.clone().context("missing data path endpoint")?,
+        user: loc.user.clone(),
+        port: loc.port,
+    })
+}
+
+/// An attached remote copy keeps its signing and results channel. Its
+/// separate data connection is ready before it can read any copy input.
+pub(crate) fn attach(args: &mut Args, pipe: Pipe) -> Result<()> {
+    ensure!(
+        args.route.delegated && args.route.path.is_none(),
+        "unexpected data path on this command"
+    );
+    if let Some(storage) = args.storage.options.as_mut() {
+        ensure!(
+            args.storage.signing.is_some(),
+            "missing signing channel on routed storage copy"
+        );
+        storage.gateway = Some(crate::s3::Gateway::new(pipe));
+    } else {
+        ensure!(
+            args.receiver.directive_stdin.is_some(),
+            "missing receiver directive on data path"
+        );
+        let host = server(args.native.locations.last().context("missing receiver")?)?;
+        args.route.file_paths = vec![(host, FileClient::start(pipe)?)];
+        args.no_tcp = true;
+        args.no_udp = true;
+    }
+    Ok(())
+}
+
+pub(crate) struct RemotePath {
+    hops: Vec<(Hop, Link)>,
+    service: circuit::Service,
+    engine: NativeEndpoint,
+}
+
+impl RemotePath {
+    pub(crate) fn new(
+        args: &Args,
+        engine: &crate::cli::Location,
+        peer: &crate::cli::Location,
+        receiver: Option<(String, u64)>,
+    ) -> Result<Option<Self>> {
+        let Some(path) = &args.route.path else {
+            return Ok(None);
+        };
+        let download = args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|s| matches!(s.route, crate::s3::Route::Download));
+        let start = if download {
+            path.links.len()
+        } else {
+            usize::from(storage_engine(args).is_some())
+        };
+        let mut hops = path.arm(start, download);
+        let edge = path.links[if download { 0 } else { path.via.len() }];
+        let service = if args.storage.options.is_some() {
+            if hops.is_empty() {
+                return Ok(None);
+            }
+            circuit::Service::Storage {
+                bwlimit: edge.bwlimit,
+                target: None,
+            }
+        } else if let Some((enrollment, generation)) = receiver {
+            hops.push((Hop::Server(server(peer)?), edge));
+            circuit::Service::Receiver {
+                enrollment,
+                generation,
+            }
+        } else {
+            ensure!(args.rsh.is_some() || args.route.peer_auth == crate::cli::PeerAuth::OwnCredentials,
+                "a data path between servers requires an enrolled destination or the coordinator's own SSH access");
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            hops,
+            service,
+            engine: server(engine)?,
+        }))
+    }
+
+    pub(crate) fn start(
+        &self,
+        args: &Args,
+        child: &mut std::process::Child,
+        endpoint: Option<&str>,
+    ) -> Result<pipe::Lifetime> {
+        let mut service = self.service.clone();
+        if let circuit::Service::Storage { target, .. } = &mut service {
+            let options = args
+                .storage
+                .options
+                .as_ref()
+                .context("missing storage service")?;
+            *target = Some(crate::s3::StorageTarget {
+                endpoint: endpoint
+                    .context("missing authorized storage endpoint")?
+                    .to_owned(),
+                bucket: options.bucket.clone(),
+                read_only: args.dry_run || options.route == crate::s3::Route::Download,
+            });
+        }
+        circuit::remote(args, &self.hops, service, child, &self.engine)
+    }
+}
+
+impl DataPath {
+    // With --peer-auth own-credentials the remote process starts its
+    // helpers itself. Rebuild the public path in the original order.
+    pub(crate) fn append(&self, words: &mut Vec<String>) {
+        let mut labels = vec!["src".to_owned()];
+        for hop in &self.via {
+            labels.push(hop.label());
+            words.push(format!("--data-via={}", hop.label()));
+        }
+        labels.push("dst".to_owned());
+        for (pair, link) in labels.windows(2).zip(&self.links) {
+            let transport = match link.transport {
+                Transport::Auto => "auto",
+                Transport::Tcp => "tcp",
+                Transport::Ssh => "ssh",
+            };
+            words.push(format!(
+                "--link={}->{},transport={transport},bwlimit={}B",
+                pair[0], pair[1], link.bwlimit
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

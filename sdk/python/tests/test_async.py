@@ -376,6 +376,23 @@ class AsyncClientTests(unittest.IsolatedAsyncioTestCase):
         argv = self.argv()
         self.assertEqual(argv[argv.index("--auth-from") + 1], "@laptop")
 
+    async def test_cp_selects_an_ordered_data_path(self) -> None:
+        await self.client.cp(
+            "source", from_="first", to="last", into="out",
+            data_via=["near", ".", "far"], link="near->.,transport=ssh",
+        )
+        argv = self.argv()
+        self.assertEqual(
+            [argv[i + 1] for i, flag in enumerate(argv) if flag == "--data-via"],
+            ["near", ".", "far"],
+        )
+        self.assertEqual(argv[argv.index("--link") + 1], "near->.,transport=ssh")
+        self.assertNotIn("--coordinate-at", argv)
+        await self.client.cp("source", to="last", into="out", data_via="near")
+        self.assertEqual(self.argv().count("--data-via"), 1)
+        with self.assertRaisesRegex(syq.SyqInvocationError, "--data-via"):
+            await self.client.cp("source", into="out", data_via=[""])
+
     async def test_cp_forwards_native_remote_controls(self) -> None:
         await self.client.cp(
             "source",

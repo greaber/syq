@@ -136,6 +136,7 @@ pub(crate) struct S3State {
     pub(crate) remove: crate::s3::RemoveFlags,
     /// Shared only within one invoking process, including mixed stream mappings.
     pub(crate) authorization: Option<Arc<crate::s3::authorization::Authorization>>,
+    pub(crate) source_authorization: Option<Arc<crate::s3::authorization::Authorization>>,
     /// On a server: the machine that started this copy signs its storage
     /// requests, and runs the build with this identity.
     pub(crate) signing: Option<String>,
