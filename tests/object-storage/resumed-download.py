@@ -1,11 +1,11 @@
 """Loopback HTTP downloads that stop, and what a rerun does with what they left."""
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +19,8 @@ OTHER = CONTENT[::-1]
 # Bytes a second of each connection, so that a download can be stopped.
 PACE = MIB
 OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
+# What the test itself asks a server for.
+LAST = 'last'
 
 
 class Case:
@@ -47,6 +49,9 @@ class Source(BaseHTTPRequestHandler):
 
     def do_GET(self):
         name, _, query = self.path[1:].partition('?')
+        if name != self.server.name:
+            self.send_error(204 if name == LAST else 404)
+            return
         case, asked = self.server.case, self.headers['Range']
         if case.leads_to and not query:
             self.send_response(302)
@@ -97,15 +102,14 @@ class Server(ThreadingHTTPServer):
     # turned away tries again only after seconds.
     request_queue_size, daemon_threads = 512, True
 
-    def __init__(self, case):
-        self.case, self.lock, self.open, self.taken = case, Lock(), 0, set()
+    def __init__(self, name, case):
+        self.name, self.case, self.lock, self.open = name, case, Lock(), 0
         super().__init__(('127.0.0.1', 0), Source)
         Thread(target=self.serve_forever, daemon=True).start()
 
     def process_request(self, request, address):
         with self.lock:
             self.open += 1
-            self.taken.add(address[1])
         super().process_request(request, address)
 
     def shutdown_request(self, request):
@@ -120,10 +124,13 @@ class Server(ThreadingHTTPServer):
 
     def finish(self):
         """Wait until it is through with all that a process has asked for before it ended."""
-        with socket.create_connection(self.server_address) as last:
-            port = last.getsockname()[1]
-        # Connections are taken in order, so this is the last one.
-        wait(lambda: port in self.taken and self.open == 0, 'the server to be through')
+        # Connections are taken in order, so once this one has an answer, all
+        # those before it are counted.
+        last = HTTPConnection(*self.server_address, timeout=60)
+        last.request('GET', f'/{LAST}')
+        assert last.getresponse().status == 204
+        last.close()
+        wait(lambda: self.open == 0, 'the server to be through')
 
 
 class Download:
@@ -134,7 +141,7 @@ class Download:
         self.target = self.directory / 'to' / 'file'
         self.target.parent.mkdir()
         self.case = Case()
-        self.server = Server(self.case)
+        self.server = Server(name, self.case)
 
     def start(self, *options, keep=10**6, beside=False, hold=None, **extra):
         if not beside:
@@ -189,6 +196,7 @@ def kept(output):
 
 def asked(download):
     """How many bytes were asked for in ranges, each counted once: a slow part can be asked for again."""
+    download.server.finish()
     total = end = 0
     for first, last in sorted(tuple(map(int, r.removeprefix('bytes=').split('-'))) for r in download.case.requests if r):
         total += max(0, last + 1 - max(first, end))
@@ -198,9 +206,9 @@ def asked(download):
 
 def only_the_rest(download, before):
     """Beside the first response, which is closed soon."""
-    # What is kept is told in three digits.
+    # What is kept is told in three digits, and in whole blocks of 128 KiB.
     rest = asked(download)
-    assert before > MIB and abs(rest - (SIZE - before)) < MIB / 8, (rest / MIB, before / MIB)
+    assert before > MIB and abs(rest - (SIZE - before)) < MIB / 16, (rest / MIB, before / MIB)
     assert download.case.requests.count(None) == 1, download.case.requests
 
 
@@ -268,7 +276,8 @@ def killed(download):
     process.communicate()
     download.case.go_on.set()
     _, output = download.finish()
-    assert 'Resuming' in output and asked(download) < SIZE, (asked(download), output)
+    assert 'Resuming' in output and 0 < asked(download) < SIZE, (asked(download), output)
+    assert download.case.requests.count(None) == 1, download.case.requests
 
 
 def disconnected(download):
@@ -550,7 +559,8 @@ def check(binary, directory):
         cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable, on_zfs)]
     elif sys.platform != 'linux':
         cases.remove(on_zfs)
-    with ThreadPoolExecutor(len(cases)) as pool:
+    # Each has a server with many connections, and macOS allows 256 open files.
+    with ThreadPoolExecutor(8) as pool:
         running = {case.__name__: pool.submit(case, Download(binary, directory, case.__name__)) for case in cases}
         failed = {name: run.exception() for name, run in running.items() if run.exception()}
     for name, error in failed.items():
