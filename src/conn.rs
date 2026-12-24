@@ -4803,6 +4803,10 @@ impl RemoteSpec {
                 candidates
             );
         }
+        // Some algorithms ask for something as the connection opens.
+        if congestion_control.is_some() {
+            tested.clear();
+        }
         let udp = udp.map(|mut udp| {
             udp.remote_congestion_control = remote_congestion_control;
             std::sync::Arc::new(udp)
@@ -4912,8 +4916,8 @@ impl RemoteSpec {
             info.tested.clear();
             return Ok(over_udp);
         }
-        let connect = |tested: bool| {
-            info.connect_socket_or(tested).map_err(|error| {
+        let connect = |turn, tested| {
+            info.connect_socket_at(turn, tested).map_err(|error| {
                 if is_tcp_congestion_error(&error) {
                     error.context(format!(
                         "coordinator could not configure the connecting data socket to {}",
@@ -4924,25 +4928,30 @@ impl RemoteSpec {
                 }
             })
         };
-        let (stream, tested) = connect(true)?;
+        let opened = connect(info.turn(), true)?;
         if let Some(udp) = &info.udp {
-            if tested {
+            if opened.tested {
                 udp.wait_for_answer();
             }
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
                 info.tested.clear();
                 return Ok(Some(conn));
             }
-            udp.explain(&stream, &role);
+            udp.explain(&opened.stream, &role);
         }
-        match self.open_tcp(info, stream, None, compress, role.clone()) {
-            // The server may have given that one up.
-            Err(error) if tested && !udp::fails_either_way(info, &error) => {
-                self.open_tcp(info, connect(false)?.0, None, compress, role)
+        if opened.tested {
+            // The server may have given that one up, or something on the way has
+            // forgotten it.
+            let _opening = udp::end_unless_dropped(&opened.stream, udp::HELLO_WAIT)?;
+            match self.open_tcp(info, opened.stream, None, compress, role.clone()) {
+                Err(error) if !udp::fails_either_way(info, &error) => {}
+                conn => return conn.map(Some),
             }
-            opened => opened,
+            let stream = connect(opened.turn, false)?.stream;
+            return self.open_tcp(info, stream, None, compress, role).map(Some);
         }
-        .map(Some)
+        self.open_tcp(info, opened.stream, None, compress, role)
+            .map(Some)
     }
 
     /// Open a data connection over `stream`, in place of one over `udp` if that
@@ -5289,7 +5298,11 @@ fn probe_candidates(
             .filter(is_accepted)
             .collect();
         if !addresses.is_empty() {
-            return Some(UdpRoute::new(listener, choice, addresses, since));
+            let used = |one: &&tested::Accepted| addresses.contains(&one.address);
+            let opened = accepted.iter().filter(used).map(|one| one.opened).min();
+            let round_trip = opened.unwrap_or(since).saturating_duration_since(since);
+            let probed = (since, round_trip);
+            return Some(UdpRoute::new(listener, choice, addresses, probed));
         }
         let udp::Choice::Open(probes) = choice else {
             slow_udp = true;
@@ -5847,23 +5860,30 @@ impl TcpInfo {
     }
 
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {
-        Ok(self.connect_socket_or(false)?.0)
+        Ok(self.connect_socket_at(self.turn(), false)?.stream)
     }
 
-    /// The same, or a connection that was `tested` if there is one to the address
-    /// whose turn it is. Also says whether it is one.
-    fn connect_socket_or(&self, tested: bool) -> Result<(TcpStream, bool)> {
+    /// Whose turn it is of the addresses.
+    fn turn(&self) -> usize {
+        let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        turn % self.addrs.len().max(1)
+    }
+
+    /// Open a connection to the address whose turn it is, or to the next one that
+    /// can be reached. Or take one that was `tested`.
+    fn connect_socket_at(&self, start: usize, tested: bool) -> Result<tested::Opened> {
         let n = self.addrs.len();
-        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n.max(1);
         let mut last = anyhow!("no data address");
         for k in 0..n {
-            let addr = &self.addrs[(start + k) % n];
+            let turn = (start + k) % n;
+            let addr = &self.addrs[turn];
+            let opened = |stream, tested| tested::Opened {
+                stream,
+                tested,
+                turn,
+            };
             if let Some(stream) = tested.then(|| self.tested.take(addr)).flatten() {
-                configure_tcp_congestion(&stream, self.congestion_control.as_deref())
-                    .with_context(|| {
-                        format!("could not configure the connecting data socket to {addr}")
-                    })?;
-                return Ok((stream, true));
+                return Ok(opened(stream, true));
             }
             let resolved: Vec<_> = match (addr.as_str(), self.port).to_socket_addrs() {
                 Ok(it) => it.collect(),
@@ -5894,7 +5914,7 @@ impl TcpInfo {
                 }
             }
             if let Some(stream) = got {
-                return Ok((stream, false));
+                return Ok(opened(stream, false));
             }
         }
         Err(last)

@@ -7,12 +7,22 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long one is as good as new. The server gives up those that do not say who
-/// they are for ten seconds (`accept_data_connections`).
-const USABLE: Duration = Duration::from_secs(5);
+/// they are for ten seconds (`accept_data_connections`), and what is on the way
+/// may forget them sooner.
+const USABLE: Duration = Duration::from_secs(3);
 
 /// At most one for each address that data goes to.
 #[derive(Default)]
 pub(crate) struct Tested(Mutex<Vec<One>>);
+
+/// A data connection that is open.
+pub(super) struct Opened {
+    pub(super) stream: TcpStream,
+    /// Whether it is a tested one.
+    pub(super) tested: bool,
+    /// Which of the addresses it goes to.
+    pub(super) turn: usize,
+}
 
 struct One {
     /// As in `TcpInfo::addrs`.
@@ -90,6 +100,8 @@ mod tests {
         /// It ends the connection before that, or once it has begun.
         NotAtAll,
         Badly,
+        /// It says nothing, as when something on the way has forgotten it.
+        Silently,
     }
 
     /// A server that takes a connection for each of `serves`. It says when it has
@@ -98,8 +110,13 @@ mod tests {
         let (listener, port) = listener();
         let (ended, has_ended) = mpsc::channel();
         let server = std::thread::spawn(move || {
+            let mut silent = Vec::new();
             for serves in serves {
                 let (mut socket, _) = listener.accept().unwrap();
+                if matches!(serves, Serves::Silently) {
+                    silent.push(socket);
+                    continue;
+                }
                 if matches!(serves, Serves::NotAtAll) {
                     drop(socket);
                     let _ = ended.send(());
@@ -129,17 +146,21 @@ mod tests {
         (port, has_ended, server)
     }
 
-    /// The data route to a server on this machine, as probes find it.
-    fn found(port: u16) -> TcpInfo {
-        let candidate = TcpCandidate {
-            address: "127.0.0.1".into(),
+    fn candidate(address: &str) -> TcpCandidate {
+        TcpCandidate {
+            address: address.into(),
             speed_mbps: 0,
             source: DataAddressSource::RemoteInterface,
             reachable: None,
             selected: false,
             same_as_ssh_target: false,
-        };
-        let probed = probe_candidates(vec![candidate], port, WAIT, true, None).unwrap();
+        }
+    }
+
+    /// The data route to a server on this machine, as probes find it.
+    fn found(port: u16) -> TcpInfo {
+        let candidates = vec![candidate("127.0.0.1")];
+        let probed = probe_candidates(candidates, port, WAIT, true, None).unwrap();
         TcpInfo {
             pacing: None,
             reverse: None,
@@ -173,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_connection_that_the_server_gave_up_is_replaced() {
-        for serves in [Serves::NotAtAll, Serves::Badly] {
+        for serves in [Serves::NotAtAll, Serves::Badly, Serves::Silently] {
             let (port, has_ended, server) = server(vec![serves, Serves::Well]);
             let info = found(port);
             if matches!(serves, Serves::NotAtAll) {
@@ -203,20 +224,42 @@ mod tests {
         assert!(info.tested.0.lock().unwrap().is_empty());
     }
 
-    /// Settings of the copy hold for it as well.
-    #[cfg(target_os = "linux")]
+    /// What is asked of a connection as it opens can depend on that.
     #[test]
-    fn it_gets_the_congestion_control_that_was_asked_for() {
-        let (_listener, port) = listener();
+    fn none_is_kept_if_the_copy_chooses_the_congestion_control() {
+        for congestion_control in [None, Some("reno".to_owned())] {
+            let (_listener, port) = listener();
+            let probed = probe_candidates(vec![candidate("127.0.0.1")], port, WAIT, true, None);
+            let spec = RemoteSpec::local_receiver(false);
+            let kept = congestion_control.is_none();
+            spec.finish_tcp_setup(PendingTcpSetup {
+                pacing: None,
+                reverse: None,
+                port,
+                key: None,
+                token: Vec::new(),
+                congestion_control,
+                remote_congestion_control: None,
+                probe: std::thread::spawn(move || probed),
+                blocked: Default::default(),
+                usual_wait: WAIT,
+                _lookup: None,
+            })
+            .unwrap();
+            let info = spec.tcp.lock().unwrap().clone().unwrap();
+            assert_eq!(info.tested.take("127.0.0.1").is_some(), kept);
+        }
+    }
+
+    /// The other address may not work.
+    #[test]
+    fn a_connection_that_was_given_up_is_replaced_at_the_same_address() {
+        let (port, _, server) = server(vec![Serves::Badly, Serves::Well]);
         let mut info = found(port);
-        info.congestion_control = Some("syq_missing_cc".into());
-        let error = info.connect_socket_or(true).unwrap_err();
-        assert!(is_tcp_congestion_error(&error), "{error:#}");
-        assert!(info.tested.0.lock().unwrap().is_empty());
-        let mut info = found(port);
-        info.congestion_control = Some("reno".into());
-        let (stream, tested) = info.connect_socket_or(true).unwrap();
-        assert!(tested);
-        assert_eq!(tcp_congestion_control(&stream).unwrap(), "reno");
+        // Nobody listens there.
+        info.addrs.push("127.0.0.2".into());
+        let conn = connect(&info);
+        assert!(conn.label.contains("127.0.0.1"), "{}", conn.label);
+        server.join().unwrap();
     }
 }

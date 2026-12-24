@@ -1,10 +1,9 @@
 //! Data connections over UDP, for long paths. `syq_proto::udp` says why.
 //!
 //! The UDP listener is asked for along with the TCP one, and probed along with
-//! the TCP routes, so neither costs a round trip. Setting up a TCP connection
-//! then takes another one, which UDP does without. So an answer over UDP has
-//! until the first of those connections is up to arrive, and a copy whose
-//! probes are not answered loses no time.
+//! the TCP routes, so neither costs a round trip. An answer over UDP comes with
+//! that over TCP, or soon after if a packet is lost. The first worker waits that
+//! long, but no longer than another TCP connection would take to open.
 //!
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
@@ -24,7 +23,7 @@ use syq_proto::udp;
 /// from loss quickly, and takes less CPU time.
 const LONG_ROUND_TRIP: Duration = Duration::from_millis(8);
 /// How long a new connection may take to be answered.
-const HELLO_WAIT: Duration = Duration::from_secs(5);
+pub(super) const HELLO_WAIT: Duration = Duration::from_secs(5);
 
 /// The UDP listener requested over the control connection.
 pub(super) struct RequestedUdp {
@@ -96,11 +95,16 @@ impl UdpListener {
     /// How long an answer to probes over UDP takes, and to find out what firewall
     /// is on the way.
     fn answer_time(&self) -> Duration {
+        self.answer_time_after(self.round_trip)
+    }
+
+    /// The same if a round trip on its way takes this long.
+    fn answer_time_after(&self, round_trip: Duration) -> Duration {
         if self.answers_in_test() {
             return HELLO_WAIT;
         }
         // One of the packets that this takes may be lost, and is sent again soon.
-        self.round_trip + self.grace() + Duration::from_millis(15)
+        round_trip + self.grace() + Duration::from_millis(15)
     }
 
     /// Whether this is a test that needs the answer, however busy the machine is.
@@ -165,8 +169,9 @@ impl Awaited {
 pub(crate) struct UdpRoute {
     listener: UdpListener,
     instead: Instead,
-    /// When the probes began, or later.
-    since: Instant,
+    /// When the probes began, or later, and how long a TCP connection took from
+    /// then on.
+    probed: (Instant, Duration),
     choice: Mutex<Choice>,
     /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
@@ -236,13 +241,13 @@ enum Trouble {
 
 impl UdpRoute {
     /// A route to the first of `addresses` that answers the probes, if those are
-    /// the `choice`. They all accept TCP connections.
-    /// The probes began at `since`.
+    /// the `choice`. They all accept TCP connections. `probed` is when the probes
+    /// began, and how long the first of those took.
     pub(super) fn new(
         listener: UdpListener,
         choice: Choice,
         addresses: Vec<SocketAddr>,
-        since: Instant,
+        probed: (Instant, Duration),
     ) -> Self {
         let wait = if listener.answers_in_test() {
             HELLO_WAIT
@@ -250,7 +255,7 @@ impl UdpRoute {
             listener.grace()
         };
         let mut route = Self::with(listener, Instead::Tcp(addresses), choice);
-        route.since = since;
+        route.probed = probed;
         route.choose(Instant::now() + wait, false);
         route
     }
@@ -266,12 +271,13 @@ impl UdpRoute {
             Choice::Open(probes) => probes.clone(),
             _ => return,
         };
-        let mut time = self.listener.answer_time();
+        let (since, round_trip) = self.probed;
+        let mut deadline = since + self.listener.answer_time_after(round_trip);
         if !self.listener.answers_in_test() {
-            time = time.min(2 * self.listener.round_trip);
+            deadline = deadline.min(Instant::now() + round_trip);
         }
         let listening = self.listener.at(addresses.iter().copied());
-        probes.first(&listening, self.since + time);
+        probes.first(&listening, deadline);
     }
 
     /// The first of `addresses` that answers `probes`, which began at `since`, if
@@ -298,7 +304,7 @@ impl UdpRoute {
         Self {
             listener,
             instead,
-            since: Instant::now(),
+            probed: (Instant::now(), Duration::ZERO),
             choice: Mutex::new(choice),
             comparison,
             login: OnceLock::new(),
@@ -723,7 +729,10 @@ fn note_end(label: &str, kind: std::fmt::Arguments) {
 }
 
 /// End `stream` after this `time` unless the result is dropped before.
-fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<std::sync::mpsc::Sender<()>> {
+pub(super) fn end_unless_dropped(
+    stream: &TcpStream,
+    time: Duration,
+) -> Result<std::sync::mpsc::Sender<()>> {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     let (kept, dropped) = channel();
     let stream = stream.try_clone()?;
@@ -1195,8 +1204,15 @@ mod tests {
         let long = Duration::from_secs(20);
         let listener = server.listener(long.as_millis() as u64, 0);
         let route = server.probed_for(long, &["127.0.0.1"], listener).udp;
-        let route = Arc::new(route.unwrap());
+        let mut route = route.unwrap();
         assert!(!route.works());
+        // TCP takes a shorter way than SSH does, so UDP would, too.
+        let started = Instant::now();
+        route.wait_for_answer();
+        assert!(!route.works());
+        assert!(started.elapsed() < long / 2);
+        route.probed.1 = long;
+        let route = Arc::new(route);
         let waits = route.clone();
         let waiting = std::thread::spawn(move || waits.wait_for_answer());
         let started = Instant::now();
