@@ -698,6 +698,7 @@ mod tests {
             assert_eq!(published(tree.path()), (names(files), apart));
             assert_eq!(told, apart == 1);
             assert!(!gave_up());
+            assert_eq!(STATE.lock().unwrap().trial.total, files);
         }
     }
 
@@ -807,13 +808,17 @@ mod tests {
         let _another = others(&root, 1);
         runs.iter().for_each(|run| run.note(5));
         assert_eq!(counted(), (10, 30));
-        // Once it was too much, only what begins afterwards shows how it goes.
-        STATE.lock().unwrap().trial.set(FEWEST, Instant::now());
-        runs.iter().for_each(|run| run.note(5));
-        assert_eq!(counted(), (0, 45));
-        let runs = others(&root, 2);
-        runs.iter().for_each(|run| run.note(5));
-        assert_eq!(counted(), (5, 55));
+        // Once the number of runs has changed, only what begins afterwards
+        // shows how it goes.
+        STATE.lock().unwrap().trial.most = 0;
+        STATE.lock().unwrap().trial.next = 35;
+        runs[0].note(5);
+        assert_eq!(counted(), (0, 35));
+        let later = others(&root, 2);
+        later.iter().for_each(|run| run.note(5));
+        assert_eq!(counted(), (5, 45));
+        runs[1].note(5);
+        assert_eq!(counted(), (5, 50));
     }
 
     #[test]
@@ -833,7 +838,8 @@ mod tests {
     fn a_run_that_measures_a_change_is_alone_and_uses_the_files() {
         let tree = crate::test_support::tempdir().unwrap();
         let (mut ops, root) = receiver(tree.path());
-        let _others = others(&root, OTHERS);
+        let others = others(&root, OTHERS + 1);
+        others[0].note(1);
         STATE.lock().unwrap().trial.change = Change::Wanted;
         let done = std::sync::atomic::AtomicBool::new(false);
         let (begun, begins) = std::sync::mpsc::channel();
@@ -851,8 +857,10 @@ mod tests {
             assert!(done.load(Ordering::SeqCst), "another step was under way");
         });
         assert_eq!(published(tree.path()), (names(20), 1));
-        let change = STATE.lock().unwrap().trial.change;
+        let Trial { change, files, .. } = STATE.lock().unwrap().trial;
         assert!(matches!(change, Change::Takes { seconds } if seconds > 0.0));
+        // The pause is no time in which files did not come in.
+        assert_eq!(files, 0);
     }
 
     #[test]
