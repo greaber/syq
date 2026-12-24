@@ -1989,7 +1989,8 @@ continue_after_receiving
 # The receiver goes on after it could not start the signed results, here for a
 # key it cannot use. So nothing that changes something may follow at once: not
 # the offer of a named file, which repairs the mode of one that matches, nor
-# the widening of the destination.
+# the widening of the directory that a new one goes into, which its change time
+# tells of.
 unrecorded=/tmp/syq-real-ssh/unrecorded
 unrecorded_debug=/tmp/syq-real-ssh-unrecorded.debug
 # shellcheck disable=SC2029
@@ -1998,21 +1999,24 @@ ssh source "rm -rf $unrecorded && mkdir $unrecorded && printf same >$unrecorded/
 ssh destination "rm -rf $unrecorded && mkdir $unrecorded && printf same >$unrecorded/f && chmod 0600 $unrecorded/f && touch -d '2020-02-02 02:02:02' $unrecorded/f && chmod 0500 $unrecorded"
 unrecorded_state() {
     # shellcheck disable=SC2029
-    ssh destination "stat -c '%n %a %z' $unrecorded $unrecorded/f"
+    ssh destination "stat -c '%n %a %z' $unrecorded $unrecorded/*"
 }
+# unrecorded_copy DIRECTORY ARGUMENT...
 unrecorded_copy() {
+    unrecorded_into=$1
+    shift
     unrecorded_status=0
-    syq cp --no-progress --copy-metadata=permissions --from source "$@" \
-        --to destination --into "$unrecorded" >"$unrecorded_debug" 2>&1 || unrecorded_status=$?
+    syq cp --no-progress --copy-metadata=permissions --from source "$@" --to destination \
+        --into "$unrecorded_into" >"$unrecorded_debug" 2>&1 || unrecorded_status=$?
 }
 unrecorded_before=$(unrecorded_state)
 ssh destination 'for key in ~/.local/share/syq/enrollments/*/results-key; do
     cp -p "$key" "$key.usable" && ssh-keygen -q -p -P "" -N secret -f "$key" || exit; done'
 for unrecorded_case in named widened; do
     if [ "$unrecorded_case" = named ]; then
-        unrecorded_copy "$unrecorded/f"
+        unrecorded_copy "$unrecorded" "$unrecorded/f"
     else
-        unrecorded_copy --widen-dirs=all --srcs-in "$unrecorded"
+        unrecorded_copy "$unrecorded/new" --widen-dirs=all --srcs-in "$unrecorded"
     fi
     if [ "$unrecorded_status" -eq 0 ] ||
         ! grep -q "start the destination's results" "$unrecorded_debug" ||
@@ -2026,11 +2030,16 @@ for unrecorded_case in named widened; do
 done
 ssh destination 'for key in ~/.local/share/syq/enrollments/*/results-key; do
     mv "$key.usable" "$key" || exit; done'
-# With results, the same copy repairs the mode.
-unrecorded_copy "$unrecorded/f"
+# With results, the same copies repair the mode and widen the directory.
+unrecorded_copy "$unrecorded" "$unrecorded/f"
+if [ "$unrecorded_status" -eq 0 ]; then
+    unrecorded_copy "$unrecorded/new" --widen-dirs=all --srcs-in "$unrecorded"
+fi
 # shellcheck disable=SC2029
-if [ "$unrecorded_status" -ne 0 ] || [ "$(ssh destination "stat -c %a $unrecorded/f")" != 640 ]; then
-    echo 'the copy with results did not repair the mode:' >&2
+if [ "$unrecorded_status" -ne 0 ] ||
+    [ "$(ssh destination "stat -c %a $unrecorded/f $unrecorded/new/f")" != "640
+640" ]; then
+    echo 'the copies with results did not change the destination:' >&2
     cat "$unrecorded_debug" >&2
     exit 1
 fi
