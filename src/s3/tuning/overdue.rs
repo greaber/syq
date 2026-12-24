@@ -488,6 +488,12 @@ impl Job {
     pub fn round(&self) -> Duration {
         self.control.round_trip().unwrap_or(UNKNOWN_ROUND)
     }
+    /// A round trip, as opening the first connection has shown, or about one if none was opened.
+    /// The other estimate can be twice as long.
+    pub fn exact_round(&self) -> Duration {
+        let (round, about) = (self.control.ahead.round(), self.round());
+        round.map_or(about, |round| round.min(about))
+    }
 }
 
 impl Budget {

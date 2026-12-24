@@ -517,7 +517,7 @@ async fn a_request_goes_on_until_others_begin() {
     flight.arrived(5000);
     let (beyond, piece) = flight.reads(&cx);
     assert_eq!((beyond, piece.unwrap().range), (Some(4000), 1000..8 * MIB));
-    flight.takes_back(8 * MIB - 1000, Some(Duration::ZERO));
+    flight.takes_back(8 * MIB - 1000, true);
     assert_eq!((flight.reads(&cx).0, flight.shares()), (None, false));
     flight.gives_away(1000);
     flight.arrived(1000);

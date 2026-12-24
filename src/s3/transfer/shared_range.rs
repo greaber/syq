@@ -39,6 +39,9 @@ use tokio::{
 /// for what is in front of it, or if it only continues that one.
 const AHEAD: usize = 4096;
 const IN_TURN: usize = 16;
+/// The first request ends once another one has brought so many bytes more. The first few tell
+/// little, since the service may pause after them.
+const AHEAD_BY: u64 = 64 << 10;
 
 /// What it takes to ask for a part of an object.
 pub(super) struct Source {
@@ -150,38 +153,63 @@ pub(super) fn check(
 struct Rest {
     size: u64,
     chunks: mpsc::Receiver<Result<Bytes, Failure>>,
-    /// The first bytes that have not been passed on, if any came yet, and how many came that
-    /// the first request had brought as well.
-    first: Option<Bytes>,
+    /// What came that has not been passed on, how many bytes that is, and how many the first
+    /// request had brought as well.
+    came: VecDeque<Bytes>,
+    further: u64,
     twice: u64,
-    /// Whether some of them have been passed on.
+    /// Whether some of it has been passed on.
     begun: bool,
     _task: JoinSet<()>,
     _ahead: Option<OwnedSemaphorePermit>,
 }
 impl Rest {
-    /// The first request has brought the first `beyond` bytes of this as well. Ready once
-    /// something further is there, or if this fails before. `None` if nothing more comes.
+    /// The first request has brought the first `beyond` bytes of this as well. Ready once so
+    /// many more are there or all that there will be, or if this fails before. `None` if there
+    /// is nothing more.
     fn poll_further(
         &mut self,
         beyond: u64,
+        more: u64,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<(), Failure>>> {
         loop {
-            if let Some(first) = &mut self.first {
+            while let Some(first) = self.came.front_mut() {
                 let twice = (beyond - self.twice).min(first.len() as u64);
                 self.twice += twice;
+                self.further -= twice;
                 _ = first.split_to(twice as usize);
                 if !first.is_empty() {
-                    return Poll::Ready(Some(Ok(())));
+                    break;
                 }
+                self.came.pop_front();
             }
-            self.first = match ready!(self.chunks.poll_recv(cx)) {
-                Some(Ok(chunk)) => Some(chunk),
+            if self.further > 0 && self.further >= more.min(self.size - self.twice) {
+                return Poll::Ready(Some(Ok(())));
+            }
+            match ready!(self.chunks.poll_recv(cx)) {
+                Some(Ok(chunk)) => {
+                    self.further += chunk.len() as u64;
+                    self.came.push_back(chunk);
+                }
                 Some(Err(failure)) => return Poll::Ready(Some(Err(failure))),
                 None => return Poll::Ready(None),
-            };
+            }
         }
+    }
+    fn next(&mut self) -> Option<Bytes> {
+        let next = self.came.pop_front()?;
+        self.further -= next.len() as u64;
+        self.begun = true;
+        Some(next)
+    }
+    /// For how long the service should be left alone at least, if this has failed.
+    fn quiet(&mut self) -> Duration {
+        let failures = std::iter::from_fn(|| self.chunks.try_recv().ok()).filter_map(Result::err);
+        failures
+            .map(|failure| failure.delay)
+            .max()
+            .unwrap_or_default()
     }
 }
 /// Why it did not bring all, and for how long the service should be left alone.
@@ -197,8 +225,8 @@ impl<E: Into<BoxError>> From<E> for Failure {
 }
 
 struct SharedRange {
-    /// What the first request brings. It goes on until the next one of the others has got
-    /// further, so that nobody waits for those.
+    /// What the first request brings. It goes on until the next one of the others is well ahead
+    /// of it, so that nobody waits for those.
     own: Option<SdkBody>,
     /// What all of it adds up to.
     sum: Option<Sum>,
@@ -240,10 +268,16 @@ impl SharedRange {
     }
     /// The first request is to bring the next one of the `rests` after all, as it already has,
     /// or as that `failed` before it got any further.
-    fn takes_back(&mut self, failed: Option<Duration>) {
+    fn takes_back(&mut self, failed: bool) {
         if let Some(rest) = self.rests.pop_front() {
             self.flight.takes_back(rest.size, failed);
         }
+    }
+    /// One of them has failed for good. The service may have told others to leave it alone.
+    fn fails(&mut self, error: BoxError) -> Poll<Option<Result<Bytes, BoxError>>> {
+        let quiet = self.rests.iter_mut().map(Rest::quiet).max();
+        self.flight.leaves_alone(quiet.unwrap_or_default());
+        Poll::Ready(Some(Err(error)))
     }
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, BoxError>>> {
         while let Some(own) = &mut self.own {
@@ -253,7 +287,7 @@ impl SharedRange {
                 if beyond >= Some(size) {
                     // All of it has come meanwhile.
                     piece.slot.into_iter().for_each(Permit::unused);
-                    self.flight.takes_back(size, None);
+                    self.flight.takes_back(size, false);
                     continue;
                 }
                 let slot = piece.slot.is_none().then(|| self.flight.slot());
@@ -266,55 +300,47 @@ impl SharedRange {
             }
             // Those behind that have begun already.
             if let Some(rest) = self.rests.front_mut() {
-                if beyond >= Some(rest.size) {
-                    self.takes_back(None);
-                    continue;
-                }
-                // Before its turn, that only shows whether it has begun.
-                let next = match (beyond, &rest.first) {
-                    (None, Some(_)) => Poll::Pending,
-                    _ => rest.poll_further(beyond.unwrap_or(0), cx),
-                };
-                match next {
+                // Before its turn, it only matters whether it has begun.
+                let more = if beyond.is_some() { AHEAD_BY } else { 1 };
+                match rest.poll_further(beyond.unwrap_or(0), more, cx) {
+                    Poll::Ready(Some(Err(failure))) => {
+                        self.flight.leaves_alone(failure.delay);
+                        self.takes_back(true);
+                        continue;
+                    }
+                    _ if beyond >= Some(rest.size) => {
+                        self.takes_back(false);
+                        continue;
+                    }
+                    Poll::Ready(None) => {
+                        self.takes_back(true);
+                        continue;
+                    }
                     Poll::Ready(Some(Ok(()))) if beyond.is_some() => {
                         self.ends();
                         break;
                     }
                     Poll::Ready(Some(Ok(()))) => self.flight.has_help(),
-                    Poll::Ready(failed) => {
-                        let failure = failed.and_then(Result::err);
-                        self.takes_back(Some(failure.map_or(Duration::ZERO, |it| it.delay)));
-                        continue;
-                    }
-                    Poll::Pending if rest.twice > 0 => self.flight.has_help(),
                     Poll::Pending => {}
                 }
             }
-            let Some(frame) = ready!(Pin::new(own).poll_frame(cx)) else {
-                return Poll::Ready(None);
+            let frame = match ready!(Pin::new(own).poll_frame(cx)) {
+                Some(Ok(frame)) => frame,
+                Some(Err(error)) => return self.fails(error),
+                None => return Poll::Ready(None),
             };
-            if let Ok(chunk) = frame?.into_data() {
+            if let Ok(chunk) = frame.into_data() {
                 self.flight.arrived(chunk.len());
                 return Poll::Ready(Some(Ok(chunk)));
             }
         }
         while let Some(rest) = self.rests.front_mut() {
-            match ready!(rest.poll_further(self.beyond, cx)) {
-                Some(Ok(())) => {
-                    rest.begun = true;
-                    return Poll::Ready(rest.first.take().map(Ok));
-                }
+            match ready!(rest.poll_further(self.beyond, 1, cx)) {
+                Some(Ok(())) => return Poll::Ready(rest.next().map(Ok)),
                 Some(Err(failure)) => {
-                    let unsure = rest.begun || self.sum.is_some();
-                    // Others may have been told to leave the service alone for longer.
-                    let others = self
-                        .rests
-                        .iter_mut()
-                        .flat_map(|rest| std::iter::from_fn(|| rest.chunks.try_recv().ok()));
-                    let delays = others.filter_map(|chunk| Some(chunk.err()?.delay));
-                    let delay = delays.fold(failure.delay, Duration::max);
-                    self.flight.fails_behind(delay, unsure);
-                    return Poll::Ready(Some(Err(failure.error)));
+                    self.flight.fails_behind(rest.begun || self.sum.is_some());
+                    self.flight.leaves_alone(failure.delay);
+                    return self.fails(failure.error);
                 }
                 None => {
                     self.beyond = self.beyond.saturating_sub(rest.size);
@@ -365,7 +391,8 @@ fn ask(source: Arc<Source>, start: u64, mut piece: Piece, slot: Option<Permit>) 
     Rest {
         size,
         chunks,
-        first: None,
+        came: VecDeque::new(),
+        further: 0,
         twice: 0,
         begun: false,
         _task: task,
@@ -385,18 +412,15 @@ async fn bring(
     for _ in 0..VAIN {
         let flight = Arc::new(piece.flight(&slot, range.end - range.start));
         let brought = fetch(&source, &mut range, slot, Some(&flight), sender).await;
-        let (quiet, failed) = (flight.quiet(), flight.failed_behind());
-        match failed {
-            // This one had given some away as well, which it has to bring by itself.
-            Some((delay, false)) => source.is_left_alone(delay).await?,
-            failed => {
-                let quiet = failed.map_or(quiet, |(delay, _)| delay);
-                return brought.map_err(|failure| Failure {
-                    delay: failure.delay.max(quiet),
-                    ..failure
-                });
-            }
+        let quiet = flight.quiet();
+        if flight.failed_behind() != Some(false) {
+            return brought.map_err(|failure| Failure {
+                delay: failure.delay.max(quiet),
+                ..failure
+            });
         }
+        // This one had given some away as well, which it has to bring by itself.
+        source.is_left_alone(quiet).await?;
         slot = flight.another_slot().await;
     }
     fetch(&source, &mut range, slot, None, sender).await

@@ -1274,8 +1274,7 @@ impl Engine {
                 // Those that were to bring the rest may have got nothing for too long.
                 let stalled = |e: &anyhow::Error| e.is::<client::BodyStalled>();
                 let stalled = result.as_ref().is_err_and(stalled) && flight.waits_for_others();
-                let stalled = stalled.then_some((Duration::ZERO, true));
-                flight.failed_behind().or(stalled)
+                flight.failed_behind().or(stalled.then_some(true))
             });
             match result {
                 Ok(()) => {
@@ -1309,7 +1308,7 @@ impl Engine {
                     // the response/transport restart the range, and so does what a
                     // checksum has yet to confirm.
                     let slow = e.is::<SlowRead>() && !checked;
-                    let goes_on = failed_behind.map_or(slow, |(_, unsure)| !unsure);
+                    let goes_on = failed_behind.map_or(slow, |unsure| !unsure);
                     // Others that were to help may have been told so.
                     let quiet = flight.map_or(Duration::ZERO, |flight| flight.quiet());
                     output.flush().await?;
@@ -1325,13 +1324,13 @@ impl Engine {
                         batch_size = 0;
                         output.reset();
                     }
-                    if let Some((delay, _)) = failed_behind {
+                    if failed_behind.is_some() {
                         // This is not a retry, since its own request has not failed. But the
                         // rest of a range says nothing about whole ones.
                         unhelped += 1;
                         sample = None;
                         slot = None;
-                        self.unless_cancelled(tokio::time::sleep(delay)).await?;
+                        self.unless_cancelled(tokio::time::sleep(quiet)).await?;
                     } else {
                         if !goes_on {
                             let slot = match &mut slot {
