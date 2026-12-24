@@ -392,7 +392,7 @@ exec '{}' "$@"
 /// the session's output open.
 #[test]
 fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
-    let kept = r#"while [ -e "$FAKE_RSH_LOG" ]; do sleep 0.1; done & wait"#;
+    let kept = r#"printf SYQWIRE; while [ -e "$FAKE_RSH_LOG" ]; do sleep 0.1; done & wait"#;
     for (session, tuning) in [
         ("exit 255", "request-size=256K"),
         ("exec sleep 60", "request-size=256K"),
@@ -678,7 +678,7 @@ fn a_copy_remembers_that_ssh_was_faster() {
     let log = copy("second");
     assert!(log.contains("transport: SSH"), "{log}");
     assert!(
-        log.contains("UDP was slower than SSH within the last day"),
+        log.contains("and UDP was slower within the last day"),
         "{log}"
     );
     assert!(!log.contains("UDP reached"), "{log}");

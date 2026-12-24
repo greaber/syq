@@ -2983,7 +2983,7 @@ pub(crate) struct ProbedRoutes {
     pub(crate) unanswered_after: Option<std::time::Duration>,
     /// UDP was tried where TCP does not get through. An answer may still come.
     pub(crate) tried_udp: Option<udp::Awaited>,
-    /// It was not, since SSH was faster lately.
+    /// It was not, since something else was faster lately.
     pub(crate) slow_udp: bool,
     pub(crate) udp: Option<UdpRoute>,
 }
@@ -3017,7 +3017,7 @@ pub(crate) struct NoTcpRoute {
     pub(crate) unanswered_after: Option<std::time::Duration>,
     /// UDP did not get through either.
     pub(crate) tried_udp: bool,
-    /// UDP was not tried, since SSH was faster lately.
+    /// UDP was not tried, since something else was faster lately.
     pub(crate) slow_udp: bool,
 }
 
@@ -3032,7 +3032,7 @@ impl std::fmt::Display for NoTcpRoute {
             None => f.write_str("no advertised data address is reachable")?,
         }
         if self.slow_udp {
-            f.write_str(", and UDP was slower than SSH within the last day")?;
+            f.write_str(", and UDP was slower within the last day")?;
         }
         Ok(())
     }
@@ -4283,6 +4283,12 @@ impl RemoteSpec {
             }
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
+        let opening = setups
+            .filter(|_| ssh_connection == SshConnection::Trial)
+            .map(|copy| kept_login::Opening {
+                copy: copy.clone(),
+                is_open: Default::default(),
+            });
         let transport = Transport {
             carried: carried.clone(),
             child: Some(child),
@@ -4301,9 +4307,7 @@ impl RemoteSpec {
                     kept_login::Answer {
                         output,
                         by: answer_by,
-                        copy: setups
-                            .filter(|_| ssh_connection == SshConnection::Trial)
-                            .cloned(),
+                        opening: opening.clone(),
                     },
                     &carried,
                 ),
@@ -4358,6 +4362,9 @@ impl RemoteSpec {
                     conn.detach();
                     return Err(ended);
                 }
+            }
+            if let Some(opening) = opening {
+                opening.is_open.store(true, Ordering::Release);
             }
             if let Some(login) = &conn.approved_login {
                 // SSH and the exact helper are authenticated. The original

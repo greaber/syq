@@ -41,10 +41,10 @@ behind, as it can where packets are lost, the copy changes back. Over long
 distances it can take ten to twenty seconds until a copy has changed over.
 
 If it doesn't change back, copies in the same direction between your network and
-that server leave UDP out from the start for the next 24 hours. `--no-udp` always
-does. Streams from `--src-fd` or to `--as-fd` never change over. Where TCP is
-blocked, neither do copies whose login takes no second session, for example through
-a remote shell other than `ssh`.
+that server keep file data off UDP from the start for the next 24 hours. `--no-udp`
+always does that. Streams from `--src-fd` or to `--as-fd` never change over. Where
+TCP is blocked, neither do copies whose login takes no second session, for example
+through a remote shell other than `ssh`.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU

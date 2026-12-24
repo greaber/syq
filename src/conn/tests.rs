@@ -5159,38 +5159,39 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
 /// that asked for it has ended.
 #[test]
 fn a_copy_does_not_wait_for_a_session_whose_output_stays_open() {
-    let directory = crate::test_support::tempdir().unwrap();
-    let there = directory.path().join("there");
-    let ssh = directory.path().join("ssh");
-    let quoted = shell_words::quote(there.to_str().unwrap()).into_owned();
-    crate::test_support::write_executable(
-        &ssh,
-        format!("#!/bin/sh\nwhile [ -e {quoted} ]; do sleep 0.1; done &\necho > {quoted}\nwait\n"),
-        0o755,
-    );
-    std::fs::write(&there, "").unwrap();
-    let spec = RemoteSpec::new(
-        None,
-        "example".into(),
-        None,
-        vec![ssh.to_str().unwrap().into()],
-    );
-    let setups = std::sync::Arc::new(WorkerSetups::default());
-    let (copy, role) = (setups.clone(), ConnectionRole::Control);
-    let opening = std::thread::spawn(move || {
-        let trial = SshConnection::Trial;
-        spec.connect_once(false, trial, role, false, Some(&copy))
-            .map(drop)
-            .unwrap_err()
-    });
-    while std::fs::read(&there).unwrap().is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // The server has not said anything yet, or not all of its hello.
+    for said in ["", "SYQWIRE"] {
+        let directory = crate::test_support::tempdir().unwrap();
+        let there = directory.path().join("there");
+        let ssh = directory.path().join("ssh");
+        let quoted = shell_words::quote(there.to_str().unwrap()).into_owned();
+        let script = format!(
+            "#!/bin/sh\nprintf '{said}'\nwhile [ -e {quoted} ]; do sleep 0.1; done &\necho > {quoted}\nwait\n"
+        );
+        crate::test_support::write_executable(&ssh, script, 0o755);
+        std::fs::write(&there, "").unwrap();
+        let ssh = vec![ssh.to_str().unwrap().into()];
+        let spec = RemoteSpec::new(None, "example".into(), None, ssh);
+        let setups = std::sync::Arc::new(WorkerSetups::default());
+        let (copy, role) = (setups.clone(), ConnectionRole::Control);
+        let opening = std::thread::spawn(move || {
+            let trial = SshConnection::Trial;
+            spec.connect_once(false, trial, role, false, Some(&copy))
+                .map(drop)
+                .unwrap_err()
+        });
+        while std::fs::read(&there).unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // It has read that by now, and goes on waiting.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        drop(CloseSetups(setups));
+        opening.join().unwrap();
+        let took = started.elapsed();
+        assert!(took < login_patience(std::time::Duration::ZERO), "{said}");
+        std::fs::remove_file(there).unwrap();
     }
-    let started = std::time::Instant::now();
-    drop(CloseSetups(setups));
-    opening.join().unwrap();
-    assert!(started.elapsed() < login_patience(std::time::Duration::ZERO));
-    std::fs::remove_file(there).unwrap();
 }
 
 #[test]

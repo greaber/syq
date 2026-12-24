@@ -603,9 +603,16 @@ pub(super) struct Answer {
     pub(super) output: std::process::ChildStdout,
     /// Until something came.
     pub(super) by: Option<std::time::Instant>,
-    /// The same for a session that this copy does not need. Reading times out if
-    /// the copy ends first.
-    pub(super) copy: Option<std::sync::Arc<super::WorkerSetups>>,
+    /// The same for a session that the copy does not need. Until it is open, reading
+    /// times out if the copy ends.
+    pub(super) opening: Option<Opening>,
+}
+
+/// A session that is being opened for a copy.
+#[derive(Clone)]
+pub(super) struct Opening {
+    pub(super) copy: std::sync::Arc<super::WorkerSetups>,
+    pub(super) is_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Read for Answer {
@@ -614,7 +621,11 @@ impl Read for Answer {
         if let Some(by) = self.by {
             wait(&self.output, libc::POLLIN, by)?;
         }
-        while let Some(copy) = &self.copy {
+        while let Some(Opening { copy, is_open }) = &self.opening {
+            if is_open.load(Ordering::Acquire) {
+                self.opening = None;
+                break;
+            }
             let soon = std::time::Instant::now() + Duration::from_millis(50);
             match wait(&self.output, libc::POLLIN, soon) {
                 Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.cancelled() => {}
@@ -625,7 +636,7 @@ impl Read for Answer {
             }
         }
         let read = self.output.read(out)?;
-        (self.by, self.copy) = (None, None);
+        self.by = None;
         Ok(read)
     }
 }
