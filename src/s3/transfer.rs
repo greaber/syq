@@ -4201,7 +4201,8 @@ impl Engine {
                 return Ok(Outcome::Skipped("copy condition not met"));
             }
         }
-        let mut initial = initial.map(shared_range::Answer::from);
+        let answer = |answer| shared_range::Answer::new(answer, &self.client);
+        let mut initial = initial.map(answer);
         let mut metadata = object.metadata_or_plain();
         let source_time = (metadata.mtime, metadata.nsec);
         let explicit = job.metadata().unwrap_or_default();

@@ -230,10 +230,6 @@ async fn only_so_many_requests_help() {
         copy.requests.extend(slow);
         assert_eq!(helps(&copy), 0);
     }
-    // One that is not answered is no loss, and need not wait for good.
-    copy.ask(8 * MIB, 0).await;
-    copy.run(0.5).await;
-    assert_eq!(copy.requests.last().unwrap().given.len(), 1);
 }
 
 /// An object may have fewer requests in flight than the copy, so that slots are free all the
@@ -288,52 +284,31 @@ async fn what_ends_soon_stays() {
     }
 }
 
-/// The service may have lost the request, or the path what it answered.
+/// The service may take long to find the object, and would again for another request.
 #[tokio::test(start_paused = true)]
-async fn a_request_without_an_answer_is_given_up() {
-    let mut copy = Copy::new(16, 16 * 8 * MIB);
-    copy.with_idle(15).await;
-    copy.ask(8 * MIB, 0).await;
-    copy.run(0.25).await;
-    let request = &copy.requests[0];
-    assert!(request.flight.given_up().now_or_never().is_none());
-    // Whoever waits for it is woken.
-    let given_up = tokio::time::timeout(Duration::from_millis(150), request.flight.given_up());
-    given_up.await.unwrap();
-    copy.run(0.01).await;
-    let [piece] = &copy.requests[0].given[..] else {
-        unreachable!()
-    };
-    assert_eq!(piece.range, 0..8 * MIB);
+async fn a_request_that_was_slow_to_answer_brings_more_by_itself() {
+    let mut kept = Vec::new();
+    for answered in [ANSWER, Duration::from_millis(250)] {
+        let mut copy = Copy::new(16, 15 * 8 * MIB + 16 * MIB);
+        copy.with_idle(15).await;
+        copy.ask(16 * MIB, 40 * MIB).await;
+        copy.requests[0].answered = Instant::now() + answered;
+        copy.run(answered.as_secs_f64() + 0.05).await;
+        kept.push(copy.requests[0].given[0].range.start);
+    }
+    // It brings 10 MiB while another one may have to wait.
+    assert!(kept[0] < 10 * MIB && kept[1] > 12 * MIB, "{kept:?}");
 }
 
-/// Each request for something waits longer than the one before it did, so in the end one gets
-/// its answer. What others wait may say little about that.
+/// All of a small one is there soon once it is answered.
 #[tokio::test(start_paused = true)]
-async fn a_slow_answer_is_waited_for_in_the_end() {
-    let mut copy = Copy::new(16, 16 * 8 * MIB);
+async fn a_small_request_gives_nothing_away() {
+    let mut copy = Copy::new(16, 15 * 8 * MIB + 1000);
     copy.with_idle(15).await;
-    copy.ask(8 * MIB, 0).await;
-    let mut sent = Instant::now();
-    let mut waited = Vec::new();
-    while sent.elapsed() < Duration::from_secs(5) {
-        copy.run(0.01).await;
-        let request = copy.requests.last_mut().unwrap();
-        if let Some(piece) = request.given.pop() {
-            waited.push(sent.elapsed().as_secs_f64());
-            sent = Instant::now();
-            copy.requests.push(Request::takes(piece, 0));
-        }
-    }
-    assert!((0.3..0.4).contains(&waited[0]), "{waited:?}");
-    assert!(
-        waited.windows(2).all(|two| two[1] > 1.9 * two[0]),
-        "{waited:?}"
-    );
-    // The next one is not given up.
-    assert_eq!(waited.len(), 3);
-    copy.run(50.0).await;
-    assert!(copy.requests.last().unwrap().given.is_empty());
+    copy.ask(1000, 100).await;
+    assert!(!copy.requests[0].flight.answered(false));
+    copy.run(3.0).await;
+    assert!(copy.requests[0].given.is_empty());
 }
 
 /// The first request for an object has often been answered before anything follows it. That
@@ -349,21 +324,6 @@ async fn an_answer_that_is_there_took_as_long_as_others() {
     let state = copy.budget.state.lock().unwrap();
     let waited = median(&state.relief.waits).unwrap();
     assert!((waited - ANSWER.as_secs_f64()).abs() < 0.001, "{waited}");
-}
-
-/// All of a small one is there soon once it is answered. Until then, it may be lost.
-#[tokio::test(start_paused = true)]
-async fn a_small_request_is_only_given_up_without_an_answer() {
-    for answered in [true, false] {
-        let mut copy = Copy::new(16, 15 * 8 * MIB + 1000);
-        copy.with_idle(15).await;
-        copy.ask(1000, 0).await;
-        tokio::time::sleep(ANSWER).await;
-        assert!(!answered || !copy.requests[0].flight.answered(false));
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let given_up = copy.requests[0].flight.given_up().now_or_never();
-        assert_eq!(given_up.is_none(), answered);
-    }
 }
 
 /// A new connection doubles what it moves in each round trip until it is up to speed, so it
@@ -626,21 +586,18 @@ async fn the_slot_for_a_piece_that_nobody_asks_for_is_free_again() {
     assert_eq!(copy.active(), 0);
 }
 
-/// It takes no more slots than there are, so this holds for counts that the user fixed.
-/// But a copy with a bandwidth limit is not followed.
+/// Counts that the user fixed stay as they are, and so does a copy with a bandwidth limit.
 #[tokio::test(start_paused = true)]
 async fn what_is_followed() {
-    let mut copy = Copy::with(Budget::new(Some(16), None), 16, 16 * 8 * MIB);
-    copy.ask(8 * MIB, MIB).await;
-    copy.with_idle(15).await;
-    copy.run(0.02).await;
-    assert_eq!(copy.requests[0].given.len(), 1);
-    let budget = Arc::new(Budget::new(None, None));
-    assert!(budget
-        .acquire()
-        .await
-        .flight(8 * MIB, 8 * MIB, false, false)
-        .is_none());
+    for (fixed, limited) in [(None, false), (Some(16), false), (None, true)] {
+        let budget = Arc::new(Budget::new(fixed, None));
+        if !limited {
+            budget.follow(Arc::default(), || (8 * MIB, 1));
+        }
+        let permit = budget.acquire().await;
+        let flight = permit.flight(8 * MIB, 8 * MIB, false, false);
+        assert_eq!(flight.is_some(), fixed.is_none() && !limited);
+    }
 }
 
 /// Copy 256 parts of 8 MiB over a path of 1 GiB/s, 20 ms away, with 64 slots. One in eight
@@ -710,7 +667,8 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
             .boxed()
         }
     }
-    let budget = Arc::new(Budget::new(Some(64), None));
+    let budget = Arc::new(Budget::new(None, None));
+    budget.configure(64, 64, false);
     let left = Arc::new(AtomicU64::new(256 * PART));
     if follow {
         let control = ControlSamples::default();

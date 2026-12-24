@@ -51,8 +51,10 @@ struct Reply {
     /// Bytes per second, and how many come before the connection breaks.
     speed: u64,
     breaks: Option<u64>,
-    /// The checksum that it sends, and a byte that comes wrong.
+    /// The checksum that it sends, whether that is of all of the object, and a byte that comes
+    /// wrong.
     sum: Option<ChecksumAlgorithm>,
+    of_all: bool,
     wrong: Option<usize>,
     /// It sends one more byte than it was asked for.
     more: bool,
@@ -132,7 +134,8 @@ impl HttpConnector for Store {
         };
         let reply = (self.replies)(nth, &range, &self.random);
         let (random, size) = (self.random.clone(), self.data.len());
-        let data = self.data.slice(range.start as usize..range.end as usize);
+        let all = self.data.clone();
+        let data = all.slice(range.start as usize..range.end as usize);
         HttpConnectorFuture::new(async move {
             let Some(after) = reply.after else {
                 return std::future::pending().await;
@@ -168,7 +171,7 @@ impl HttpConnector for Store {
             headers.insert("content-range", part);
             if let Some(sum) = reply.sum {
                 let mut sum = sum.into_impl();
-                sum.update(&data);
+                sum.update(if reply.of_all { &all } else { &data });
                 let name = sum.header_name();
                 let sum = base64::engine::general_purpose::STANDARD.encode(sum.finalize());
                 headers.insert(name, sum);
@@ -256,17 +259,17 @@ fn copy(
 /// Download the object in parts, all at once. Returns what was asked for, and the seconds that
 /// took.
 async fn download(copy: (Engine, Object, Bytes, Asked)) -> Result<(Vec<Range<u64>>, f64)> {
-    download_by(PART, copy).await
+    download_by(PART, &copy).await
 }
 async fn download_by(
     part: u64,
-    (engine, object, data, asked): (Engine, Object, Bytes, Asked),
+    (engine, object, data, asked): &(Engine, Object, Bytes, Asked),
 ) -> Result<(Vec<Range<u64>>, f64)> {
     let started = tokio::time::Instant::now();
     let siblings = fast::Siblings::default();
     let check = PartCheck::from(crate::hashing::HashAlgorithm::Blake3);
     let parts = (0..object.size / part).map(|index| {
-        let (engine, object, siblings, data) = (&engine, &object, &siblings, &data);
+        let siblings = &siblings;
         async move {
             let (offset, mut chunks) = (index * part, Vec::new());
             let mut tree = subtrees::Part::new(offset, part);
@@ -297,7 +300,7 @@ async fn download_by(
     let trees: Vec<_> = trees.into_iter().flatten().collect();
     assert_eq!(
         subtrees::merge(&trees, object.size),
-        *blake3::hash(&data).as_bytes()
+        *blake3::hash(data).as_bytes()
     );
     // All slots are free again, once requests that nobody waits for have ended.
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -316,10 +319,9 @@ async fn whatever_connections_do_all_bytes_arrive_in_order() {
             taken_over += asked.iter().filter(|range| range.start % PART != 0).count();
             // A connection that crawls would take 16 seconds for a part.
             let most = match fault {
-                // Some get no answer several times in a row. In the end, syq waits a minute.
-                "silent" => 70.0,
-                // The next try may have to wait long.
-                "refuses" => f64::INFINITY,
+                // Syq waits a minute for an answer. The next try may have to wait long. And
+                // after three failures of others, nobody helps a range any more.
+                "silent" | "refuses" | "breaks" => f64::INFINITY,
                 _ => 8.0,
             };
             assert!(took < most, "{fault} {seed}: {took} {asked:?}");
@@ -425,11 +427,193 @@ async fn a_request_that_cannot_help_is_no_retry() {
     assert!(crawls("1", usual, refuses).await.is_err());
 }
 
+/// The first answer to the last retry may be slow. But it must not fail because of others.
+#[tokio::test(start_paused = true)]
+async fn the_last_retry_gets_no_help() {
+    let replies = |nth, range: &Range<u64>, _: &Random| Reply {
+        breaks: match range.start % PART {
+            0 => (nth == 0).then_some(0),
+            _ => Some(1000),
+        },
+        speed: if nth > 0 && range.start == 0 {
+            SLOW
+        } else {
+            FAST
+        },
+        ..usual()
+    };
+    let (asked, took) = download(copy(1, "1", replies)).await.unwrap();
+    assert!(asked.len() == PARTS as usize + 1, "{asked:?}");
+    assert!((16.0..20.0).contains(&took), "{took}");
+}
+
+/// After three failures of others, a range gets no more help. Its own retry is still left.
+#[tokio::test(start_paused = true)]
+async fn others_that_fail_leave_a_range_its_retries() {
+    let own = std::sync::atomic::AtomicUsize::new(0);
+    let replies = move |_, range: &Range<u64>, _: &Random| match range.start {
+        start if start % PART > 0 => Reply {
+            refuses: Some(1),
+            ..usual()
+        },
+        0 => match own.fetch_add(1, Relaxed) {
+            0..3 => Reply {
+                speed: SLOW,
+                ..sums(ChecksumAlgorithm::Crc32)
+            },
+            3 => Reply {
+                breaks: Some(1000),
+                ..usual()
+            },
+            _ => usual(),
+        },
+        _ => usual(),
+    };
+    let (asked, _) = download(copy(1, "1", replies)).await.unwrap();
+    let own = asked.iter().filter(|range| **range == (0..PART)).count();
+    assert_eq!(own, 5, "{asked:?}");
+}
+
+/// The service also says so to one that helps another one that helps. That may have a checksum
+/// of its own.
+#[tokio::test(start_paused = true)]
+async fn the_service_is_left_alone_for_as_long_as_it_says() {
+    for sum in [None, Some(ChecksumAlgorithm::Crc32)] {
+        let last = PARTS as usize - 1;
+        let replies = move |nth, _: &Range<u64>, _: &Random| Reply {
+            speed: if nth == last || nth == last + 1 {
+                SLOW
+            } else {
+                FAST
+            },
+            sum: sum.filter(|_| nth == last + 1),
+            refuses: (nth == last + 2).then_some(10),
+            ..usual()
+        };
+        let copy = copy(1, "1", replies);
+        copy.0.tuning.configure(1, 1, false);
+        let (asked, took) = download(copy).await.unwrap();
+        assert!((10.0..13.0).contains(&took), "{sum:?} {took} {asked:?}");
+    }
+}
+
+/// Whoever is told to leave the service alone does not hold up the end of the copy.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_copy_does_not_wait_for_others() {
+    // Another one is refused, or one that helps that one.
+    for helpers in [0, 1] {
+        let last = PARTS as usize - 1;
+        let replies = move |nth, _: &Range<u64>, _: &Random| Reply {
+            speed: if (last..=last + helpers).contains(&nth) {
+                SLOW
+            } else {
+                FAST
+            },
+            refuses: (nth == last + helpers + 1).then_some(20),
+            ..usual()
+        };
+        let copy = copy(1, "1", replies);
+        copy.0.tuning.configure(1, 1, false);
+        let cancels = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(copy.3.lock().unwrap().len(), last + helpers + 2);
+            copy.0.cancel();
+            tokio::time::Instant::now()
+        };
+        let (copied, cancelled) = tokio::join!(download_by(PART, &copy), cancels);
+        assert!(copied.is_err());
+        assert!(cancelled.elapsed() < Duration::from_millis(150));
+    }
+}
+
+/// If the path or the service got slow, others are no faster. The first ones may not tell.
+#[tokio::test(start_paused = true)]
+async fn a_slow_request_is_not_replaced_again_and_again() {
+    let replies = |_, range: &Range<u64>, _: &Random| match range.start {
+        start if start >= 8 * PART => Reply {
+            after: Some(160),
+            speed: PART,
+            ..usual()
+        },
+        _ => usual(),
+    };
+    let copy = copy(1, "1", replies);
+    copy.0.tuning.configure(1, 1, false);
+    let (asked, took) = download_by(4 * PART, &copy).await.unwrap();
+    // The last 4 MiB take 4 seconds in any case.
+    assert!(asked.len() <= 3 + 5, "{asked:?}");
+    assert!(took < 5.8, "{took}");
+}
+
+/// The service may need longer for some ranges, however often it is asked for them. Then others
+/// do not help, and the copy takes no longer than without them.
+#[tokio::test(start_paused = true)]
+async fn slow_answers_do_not_take_longer_with_others() {
+    const SMALL: u64 = PART * 3 / 16;
+    for (slots, one_in) in [(64, 1), (16, 4), (16, 8), (8, 16)] {
+        let mut took = [0.0; 2];
+        for (took, retries) in took.iter_mut().zip(["0", "1"]) {
+            let replies = move |_, range: &Range<u64>, _: &Random| Reply {
+                after: Some(match range.start / SMALL {
+                    0..6 => 30,
+                    nth if ((nth * 2_654_435_761) >> 7).is_multiple_of(one_in) => 1000,
+                    _ => 30,
+                }),
+                ..usual()
+            };
+            // Without retries, nobody helps.
+            let copy = copy(1, retries, replies);
+            copy.0.tuning.configure(slots, slots, false);
+            let asked;
+            (asked, *took) = download_by(SMALL, &copy).await.unwrap();
+            assert!(asked.len() <= 64 + 8, "{slots} {one_in} {}", asked.len());
+        }
+        assert!(took[1] < 1.1 * took[0], "{slots} {one_in} {took:?}");
+    }
+}
+
+/// Some services send the checksum of all of an object with a part of it.
+#[tokio::test(start_paused = true)]
+async fn checksums_can_be_left_alone() {
+    use aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired;
+    for left_alone in [true, false] {
+        let of_all = |nth, _: &Range<u64>, _: &Random| Reply {
+            speed: if nth == 0 { SLOW } else { FAST },
+            of_all: true,
+            ..sums(ChecksumAlgorithm::Crc32)
+        };
+        let mut copy = copy(1, "1", of_all);
+        if left_alone {
+            let config = copy.0.client.config().to_builder();
+            let config = config.response_checksum_validation(WhenRequired);
+            copy.0.client = Client::from_conf(config.build());
+        }
+        let copied = download_by(PART, &copy).await;
+        assert_eq!(copied.is_ok(), left_alone);
+        assert!(!left_alone || copy.3.lock().unwrap().len() > PARTS as usize);
+    }
+}
+
+/// Only its end would have shown that.
+#[tokio::test(start_paused = true)]
+async fn what_a_slow_request_brought_comes_again_if_it_may_be_wrong() {
+    let replies = |nth, _: &Range<u64>, _: &Random| match nth {
+        0 => Reply {
+            speed: SLOW,
+            wrong: Some(10),
+            ..sums(ChecksumAlgorithm::Sha256)
+        },
+        _ => usual(),
+    };
+    let (asked, _) = download(copy(1, "1", replies)).await.unwrap();
+    assert_eq!(asked.last(), Some(&(0..PART)));
+}
+
 /// Others cannot help with so little. It goes again once it takes much longer than all of them.
 #[tokio::test(start_paused = true)]
 async fn a_small_request_that_stalls_goes_again() {
     const SMALL: u64 = 8 << 10;
-    let (_, usually) = download_by(SMALL, copy(1, "1", |_, _, _| usual()))
+    let (_, usually) = download_by(SMALL, &copy(1, "1", |_, _, _| usual()))
         .await
         .unwrap();
     for (after, speed) in [(None, FAST), (Some(30), 1)] {
@@ -441,7 +625,7 @@ async fn a_small_request_that_stalls_goes_again() {
             },
             _ => usual(),
         };
-        let (asked, took) = download_by(SMALL, copy(1, "1", stalls)).await.unwrap();
+        let (asked, took) = download_by(SMALL, &copy(1, "1", stalls)).await.unwrap();
         let again = asked.len() as u64 - PART * PARTS / SMALL;
         assert!(again == 1 && took < usually + 2.0, "{usually} {took}");
     }
@@ -458,28 +642,7 @@ async fn more_than_was_asked_for_is_an_error() {
     assert!(error.to_string().contains("exceeded length"), "{error:#}");
 }
 
-/// The first request waits only for others once it has given all away, and does not need its
-/// slot for that.
-#[tokio::test(start_paused = true)]
-async fn requests_without_an_answer_do_not_take_all_slots() {
-    let last = PARTS as usize - 1;
-    for limit in [1, 2] {
-        let silent = move |nth, _: &Range<u64>, _: &Random| Reply {
-            after: (nth < last || nth > last + 2).then_some(30),
-            ..usual()
-        };
-        let copy = copy(1, "1", silent);
-        copy.0.tuning.configure(limit, limit, false);
-        let (asked, took) = download(copy).await.unwrap();
-        assert!(
-            asked.len() == last + 4 && took < 6.0,
-            "{limit} {took} {asked:?}"
-        );
-    }
-}
-
-/// The service may need long for some range. It would never answer if each request for that
-/// was given up before.
+/// The service may need long for some range. That is asked for once more at most.
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_takes_half_a_minute_comes_in_the_end() {
     let slow = |_, range: &Range<u64>, _: &Random| Reply {
@@ -488,7 +651,7 @@ async fn an_answer_that_takes_half_a_minute_comes_in_the_end() {
     };
     let (asked, took) = download(copy(1, "1", slow)).await.unwrap();
     assert!(
-        asked.len() < PARTS as usize + 6 && took < 45.0,
+        asked.len() <= PARTS as usize + 1 && took < 38.0,
         "{took} {asked:?}"
     );
 }
@@ -543,9 +706,10 @@ async fn an_end_can_be_given_away_while_it_comes() {
             bucket: "bucket".into(),
             object,
             version: None,
+            cancelled: engine.cancelled.clone(),
         };
         let answer = ByteStream::new(own).into();
-        let body = shared(Some(answer), PART, flight.clone(), source.into());
+        let body = shared(answer, PART, flight.clone(), source.into());
         let bytes = body.collect().await.unwrap().into_bytes();
         assert!(
             bytes == data.slice(PART as usize..2 * PART as usize),

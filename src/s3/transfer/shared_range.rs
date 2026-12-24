@@ -22,13 +22,17 @@ use std::{
     collections::VecDeque,
     ops::Range,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
     task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::{
     sync::{mpsc, OwnedSemaphorePermit},
     task::JoinSet,
+    time::Instant,
 };
 
 /// The chunks of some kilobytes each that a request reads ahead, if it runs beside the one
@@ -45,6 +49,23 @@ pub(super) struct Source {
     pub object: Object,
     /// The version that the user named.
     pub version: Option<String>,
+    /// Whether the copy is to end.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl Source {
+    /// Wait for the `delay`, unless the copy ends meanwhile.
+    async fn is_left_alone(&self, delay: Duration) -> Result<(), BoxError> {
+        let until = Instant::now() + delay;
+        while !self.cancelled.load(Relaxed) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+        }
+        Err("S3 copy cancelled".into())
+    }
 }
 
 /// What a request for a range brings.
@@ -56,12 +77,26 @@ pub(super) struct Answer {
     /// it only at the end of what this request brings.
     pub whole: bool,
 }
+impl Answer {
+    /// Whether only the end of it shows if all of it is right.
+    pub fn is_checked(&self) -> bool {
+        self.whole || self.sum.is_some()
+    }
+}
 struct Sum {
     so_far: Box<dyn HttpChecksum>,
     expected: Vec<u8>,
 }
-impl From<GetObjectOutput> for Answer {
-    fn from(answer: GetObjectOutput) -> Self {
+impl Answer {
+    /// The user may have told the `client` to leave checksums alone, which some services send
+    /// for something else.
+    pub fn new(answer: GetObjectOutput, client: &Client) -> Self {
+        use aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired;
+        let left_alone = client.config().response_checksum_validation() == Some(&WhenRequired);
+        if left_alone {
+            let (body, sum, whole) = (answer.body, None, false);
+            return Self { body, sum, whole };
+        }
         use ChecksumAlgorithm::{Crc32, Crc32c, Crc64Nvme};
         // Those of an object that was sent in parts cannot be decoded, and say nothing about
         // its contents.
@@ -88,7 +123,8 @@ impl From<GetObjectOutput> for Answer {
 #[cfg(test)]
 impl From<ByteStream> for Answer {
     fn from(body: ByteStream) -> Self {
-        GetObjectOutput::builder().body(body).build().into()
+        let (sum, whole) = (None, false);
+        Self { body, sum, whole }
     }
 }
 
@@ -146,19 +182,16 @@ struct SharedRange {
 }
 
 /// What is at `start` of the object and behind it, as far as the request of `flight` was to
-/// go. It had given all of that away if there is no `answer`.
+/// go, which has got this `answer`.
 pub(super) fn shared(
-    answer: Option<Answer>,
+    answer: Answer,
     start: u64,
     flight: Arc<Flight>,
     source: Arc<Source>,
 ) -> ByteStream {
-    let (body, sum) = answer
-        .map(|answer| (answer.body.into_inner(), answer.sum))
-        .unzip();
     ByteStream::new(SdkBody::from_body_1_x(SharedRange {
-        own: body,
-        sum: sum.flatten(),
+        own: Some(answer.body.into_inner()),
+        sum: answer.sum,
         start,
         flight,
         rests: VecDeque::new(),
@@ -170,23 +203,19 @@ impl SharedRange {
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, BoxError>>> {
         loop {
             let (left, given) = self.flight.reads(cx);
+            if left == 0 && (given.is_some() || !self.rests.is_empty()) {
+                // The service may still send more on this connection, so nobody else can use it.
+                // The object may have no more requests than this one, which ends here.
+                self.own = None;
+            }
             if let Some(piece) = given {
-                let slot = piece.slot.is_none().then(|| {
-                    // The first request has given all of it away.
-                    self.own = None;
-                    self.flight.slot()
-                });
+                let slot = piece.slot.is_none().then(|| self.flight.slot());
                 let rest = ask(self.source.clone(), self.start, piece, slot.flatten());
                 self.rests.push_front(rest);
             }
             let Some(own) = &mut self.own else {
                 break;
             };
-            if left == 0 && !self.rests.is_empty() {
-                // The service may still send more on this connection, so nobody else can use it.
-                self.own = None;
-                break;
-            }
             let Some(frame) = ready!(Pin::new(own).poll_frame(cx)) else {
                 return Poll::Ready(None);
             };
@@ -206,10 +235,8 @@ impl SharedRange {
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Some(Err(failure)) => {
-                    if !rest.begun {
-                        let unsure = self.sum.is_some();
-                        self.flight.fails_behind(failure.delay, unsure);
-                    }
+                    let unsure = rest.begun || self.sum.is_some();
+                    self.flight.fails_behind(failure.delay, unsure);
                     return Poll::Ready(Some(Err(failure.error)));
                 }
                 None => _ = self.rests.pop_front(),
@@ -275,11 +302,12 @@ async fn bring(
     for _ in 0..HELPS {
         let flight = Arc::new(piece.flight(&slot, range.end - range.start));
         let brought = fetch(&source, &mut range, slot, Some(&flight), sender).await;
-        let Some((delay, false)) = flight.failed_behind() else {
-            return brought;
-        };
-        // This one had given some away as well, which it has to bring by itself.
-        tokio::time::sleep(delay).await;
+        match flight.failed_behind() {
+            // This one had given some away as well, which it has to bring by itself.
+            Some((delay, false)) => source.is_left_alone(delay).await?,
+            Some((delay, true)) => return brought.map_err(|failure| Failure { delay, ..failure }),
+            None => return brought,
+        }
         slot = flight.another_slot().await;
     }
     fetch(&source, &mut range, slot, None, sender).await
@@ -305,31 +333,18 @@ async fn fetch(
         .customize()
         .config_override(client::without_sdk_retries())
         .send();
-    let given_up = async {
-        match flight {
-            Some(flight) => flight.given_up().await,
-            None => std::future::pending().await,
-        }
-    };
-    let answer = tokio::select! {
-        biased;
-        response = slot.run(request) => {
-            let response = response.map_err(|error| Failure {
-                delay: retry::error_delay(0, &error),
-                error: client::get_error(error).into(),
-            })?;
-            check(&response, object, source.version.as_deref(), range)?;
-            Some(Answer::from(response))
-        }
-        () = given_up => None,
-    };
-    let shares = flight.filter(|flight| answer.as_ref().is_none_or(|it| flight.answered(it.whole)));
-    let (mut body, slot) = match (shares, answer) {
-        (Some(flight), answer) => {
+    let response = slot.run(request).await.map_err(|error| Failure {
+        delay: retry::error_delay(0, &error),
+        error: client::get_error(error).into(),
+    })?;
+    check(&response, object, source.version.as_deref(), range)?;
+    let answer = Answer::new(response, &source.client);
+    let (mut body, slot) = match flight.filter(|flight| flight.answered(answer.whole)) {
+        Some(flight) => {
             flight.holds(slot);
             (shared(answer, start, flight.clone(), source.clone()), None)
         }
-        (None, answer) => (answer.ok_or("nobody brings this")?.body, Some(&mut slot)),
+        None => (answer.body, Some(&mut slot)),
     };
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;

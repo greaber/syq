@@ -141,11 +141,11 @@ the end of each of them.
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
 the upload, the slow attempt carries on as well, and whichever is first to send
-everything counts. So an upload can send up to an eighth more data. This doesn't
-happen with a fixed [request count](tuning.md#s3-copies).
+everything counts. So an upload can send up to an eighth more data.
 
 Some services charge for these requests, but none of them is one of the retries.
-There are none with `--s3-retries 0` or a bandwidth limit.
+There are none with `--s3-retries 0`, a bandwidth limit or a fixed
+[request count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more

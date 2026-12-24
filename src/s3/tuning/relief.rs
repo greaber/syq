@@ -8,6 +8,9 @@
 //! the rest of the copy could be. A new connection would get as little of the path as the slow
 //! ones. It is only opened for that if nobody else is about to be done.
 //!
+//! Requests that are not answered yet wait on. The service may take long to find the object,
+//! and then it would for another one as well.
+//!
 //! The request for that range goes on up to there. So little is lost if its connection
 //! turns out to be faster than it looked, or if it was the whole path that had got slow.
 //!
@@ -18,10 +21,9 @@
 use super::{overdue, Budget, Permit};
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::Future,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    task::{Context, Poll, Waker},
+    task::{Context, Waker},
     time::Duration,
 };
 use tokio::{
@@ -57,11 +59,6 @@ const SPAN: f64 = 0.1;
 const FULL: f64 = 0.8;
 const PACKET: f64 = 1448.0;
 const CHANCE: f64 = 3.0;
-/// A request that gets nothing for so many seconds may be lost, if that is as many times what
-/// others wait, and twice as long as the one before it had waited in vain. But the service may
-/// also take long to find the object. So once that would be this long, the next one stays.
-const LOST: f64 = 0.3;
-const LONG: f64 = 2.0;
 /// A new connection comes up to speed within so many round trips. One that moved so much
 /// more in the second half of the time above is still about to.
 const RAMP: f64 = 16.0;
@@ -148,12 +145,18 @@ struct Flying {
     /// What the copy counts as left until the whole range is there. The one that brings a
     /// piece of another one's range adds nothing.
     range: u64,
+    heir: Heir,
+    sent: Instant,
+    progress: Mutex<Progress>,
+}
+/// What a request knows from the one that had its bytes before.
+#[derive(Clone, Copy)]
+struct Heir {
     /// Its object may have no more requests in flight. Another one can only replace it.
     replaced: bool,
-    /// When it was sent, and the seconds that it may take until its first bytes.
-    sent: Instant,
-    patience: f64,
-    progress: Mutex<Progress>,
+    /// How many before it were slow in a row. Then the path may be, or the service with these
+    /// bytes. So each has twice as long to show its speed as the one before.
+    slow: i32,
 }
 struct Progress {
     /// How much has arrived, and at how much it is to stop.
@@ -184,8 +187,7 @@ pub(in crate::s3) struct Piece {
     /// The room in memory for all of it, if it comes ahead of its turn.
     pub ahead: Option<OwnedSemaphorePermit>,
     pub slot: Option<Permit>,
-    replaced: bool,
-    patience: f64,
+    heir: Heir,
 }
 
 /// How much a request brings from now on.
@@ -205,10 +207,10 @@ struct Stand {
     pace: Pace,
     /// Whether its speed is what it moved of late, and not only what is usual.
     told: bool,
-    /// Whether it may still catch up, as it has not taken much longer than usual yet. One that
-    /// may be `lost` was not even answered.
+    /// Whether it may still catch up, as it has not taken much longer than usual yet.
     chance: bool,
-    lost: bool,
+    /// The seconds that the service took to answer it.
+    waited: f64,
     flying: Arc<Flying>,
 }
 /// Another request that takes over the end of one. It is answered after `delay` seconds, and
@@ -225,7 +227,6 @@ struct Share {
     ahead: bool,
     /// Whether the other one can have its slot if there is no other.
     own: bool,
-    lost: bool,
     flying: Arc<Flying>,
 }
 
@@ -279,16 +280,12 @@ impl Pace {
 }
 
 impl Flying {
-    /// The seconds since it was sent.
-    fn waited(&self, now: Instant) -> f64 {
-        now.saturating_duration_since(self.sent).as_secs_f64()
-    }
-    /// How it stands, if that can be told. The service answers a request after `wait`
-    /// seconds, and a connection comes up to the `usual` speed. The path may be `full`.
+    /// How it stands, if that can be told. A connection comes up to the `usual` speed. The path
+    /// may be `full`.
     fn stands(
         self: &Arc<Self>,
         now: Instant,
-        (round, wait, span): (f64, f64, f64),
+        (round, span): (f64, f64),
         usual: f64,
         full: bool,
     ) -> Option<Stand> {
@@ -300,21 +297,19 @@ impl Flying {
         if progress.keeps {
             return None;
         }
-        let took = progress.took(now);
-        let told = match took {
+        let took = progress.took(now)?;
+        if progress.away.as_secs_f64() > took {
             // Another connection would have to wait for the disk as well.
-            Some(took) if progress.away.as_secs_f64() > took => return None,
-            Some(took) => progress.speed(took, span, took < RAMP * round),
-            None => {
-                let lost = self.waited(now) > self.patience.max(ROUNDS * (wait + round));
-                Some(lost.then_some(0.0)?)
-            }
-        };
+            return None;
+        }
+        let span = span * f64::from(self.heir.slow).exp2();
+        let told = progress.speed(took, span, took < RAMP * round);
         // What came within the first round trip shows how far it is.
-        let rises = told.is_none() && took.is_some_and(|took| took >= round);
+        let rises = told.is_none() && took >= round;
         // One that gets nothing at all may be stuck by itself.
-        let chance = took.is_some_and(|took| took < CHANCE * self.size as f64 / usual);
+        let chance = took < CHANCE * self.size as f64 / usual;
         let gains = full && chance && told.is_some_and(|speed| speed > 0.0);
+        let waited = progress.began?.saturating_duration_since(self.sent);
         let pace = Pace {
             speed: told.unwrap_or(usual),
             gains: if gains { PACKET / (round * round) } else { 0.0 },
@@ -326,7 +321,7 @@ impl Flying {
             pace,
             told: told.is_some(),
             chance,
-            lost: took.is_none(),
+            waited: waited.as_secs_f64(),
             flying: self.clone(),
         })
     }
@@ -353,17 +348,12 @@ impl Flying {
             "keeps": keeps,
             "ahead": ahead.is_some(),
         }));
-        let in_vain = progress.began.is_none();
-        let patience = in_vain.then(|| 2.0 * self.waited(now));
+        let slow = if share.ahead { 0 } else { self.heir.slow + 1 };
         progress.given = Some(Piece {
             range,
             ahead,
             slot: slot.take(),
-            replaced: self.replaced,
-            patience: match patience {
-                Some(patience) if patience > LONG => f64::INFINITY,
-                patience => patience.unwrap_or(LOST),
-            },
+            heir: Heir { slow, ..self.heir },
         });
         if let Some(waker) = progress.waker.take() {
             waker.wake();
@@ -376,12 +366,14 @@ impl Stand {
     /// Whether the request goes on while another one brings the end, instead of only until that
     /// one is answered.
     fn is_useful(&self, usual: f64) -> bool {
-        !self.flying.replaced && self.pace.speed >= USEFUL * usual
+        !self.flying.heir.replaced && self.pace.speed >= USEFUL * usual
     }
     /// What the request should keep if the `other` one takes over the end, which comes up to the
     /// `usual` speed. That may take so much `room` in memory. `None` if it would not save
     /// enough.
-    fn share(self, usual: f64, other: Other, room: f64) -> Option<Share> {
+    fn share(self, usual: f64, mut other: Other, room: f64) -> Option<Share> {
+        // The service may take as long for the same object again.
+        other.delay = other.delay.max(self.waited);
         let ahead = self.is_useful(usual);
         let Self {
             alone, rest, pace, ..
@@ -398,7 +390,7 @@ impl Stand {
             }
             let ahead = room.min(AHEAD as f64);
             pace.brings(most).min(rest).max(rest - ahead)
-        } else if self.flying.replaced {
+        } else if self.flying.heir.replaced {
             0.0
         } else {
             pace.brings(other.delay)
@@ -408,7 +400,6 @@ impl Stand {
             keeps: keeps.ceil() as u64,
             ahead,
             own: false,
-            lost: self.lost,
             flying: self.flying,
         })
     }
@@ -504,7 +495,7 @@ impl Relief {
             usual.unwrap_or(f64::INFINITY),
             self.speed >= FULL * self.most,
         );
-        let stands = |flying: &Arc<Flying>| flying.stands(now, (round, wait, span), known, full);
+        let stands = |flying: &Arc<Flying>| flying.stands(now, (round, span), known, full);
         let mut stands: Vec<_> = self.flights.values().filter_map(stands).collect();
         let unasked = self.unasked(left, free);
         self.ending = unasked == 0;
@@ -512,7 +503,8 @@ impl Relief {
             return Vec::new();
         };
         stands.sort_unstable_by(|a, b| b.alone.total_cmp(&a.alone));
-        let all = (unasked + rest) as f64 / self.most;
+        // It may not be known yet how much there is.
+        let all = unasked.saturating_add(rest) as f64 / self.most;
         let other = |delay: f64| {
             let worth = WORTH.max(delay / 2.0) + LOSES / self.most;
             let soon = all.max(delay) + worth;
@@ -557,8 +549,8 @@ impl Relief {
             if stand.alone <= other.soon {
                 break;
             }
-            if idle == 0 && !all_are_slow && !stand.lost {
-                continue;
+            if idle == 0 && !all_are_slow {
+                break;
             }
             let rest = stand.rest;
             let Some(share) = stand.share(usual, other, room) else {
@@ -569,7 +561,7 @@ impl Relief {
             }
             idle = idle.saturating_sub(1);
             shares.push(Share {
-                own: share.lost || few && !share.ahead,
+                own: few && !share.ahead,
                 ..share
             });
         }
@@ -631,8 +623,8 @@ impl Budget {
         );
         let mut spare = None;
         for share in state.relief.shares(now, round.as_secs_f64(), left, slots) {
-            if state.relief.helps == 0 && !share.lost {
-                continue;
+            if state.relief.helps == 0 {
+                break;
             }
             if spare.is_none() && state.admits(now) {
                 spare = Some(self.admit(state, now));
@@ -660,25 +652,26 @@ impl Budget {
 }
 
 impl Permit {
-    /// Follow the request for `size` bytes of a download, unless the copy does not follow any.
+    /// Follow the request for `size` bytes of a download, unless the copy does not follow any,
+    /// or the user fixed the count.
     /// It counts the `range` that they belong to as left until all of it is there. It may have
     /// been `sent` with the slot. If its object may have no more in flight, another one can
     /// only replace it.
     pub fn flight(&self, size: u64, range: u64, sent: bool, replaced: bool) -> Option<Flight> {
-        self.turn.budget.job.get()?;
+        let budget = &self.turn.budget;
+        budget.job.get()?;
+        budget.state.lock().unwrap().control.as_ref()?;
         let since = sent.then(|| self.turn.place.lock().unwrap().since);
         let sent = since.unwrap_or_else(Instant::now);
-        Some(self.follow(size, range, sent, (replaced, LOST)))
+        Some(self.follow(size, range, sent, Heir { replaced, slow: 0 }))
     }
-    fn follow(&self, size: u64, range: u64, sent: Instant, how: (bool, f64)) -> Flight {
-        let (replaced, patience) = how;
+    fn follow(&self, size: u64, range: u64, sent: Instant, heir: Heir) -> Flight {
         let budget = &self.turn.budget;
         let flying = Arc::new(Flying {
             size,
             range,
-            replaced,
+            heir,
             sent,
-            patience,
             progress: Mutex::new(Progress {
                 bytes: 0,
                 until: size,
@@ -712,7 +705,7 @@ impl Piece {
     /// Follow the request for the last `size` bytes of it, which has the `slot`. The range that
     /// it belongs to counts already.
     pub fn flight(&self, slot: &Permit, size: u64) -> Flight {
-        slot.follow(size, 0, Instant::now(), (self.replaced, self.patience))
+        slot.follow(size, 0, Instant::now(), self.heir)
     }
 }
 impl Flight {
@@ -786,20 +779,9 @@ impl Flight {
         progress.waker = Some(cx.waker().clone());
         (progress.left(), progress.given.take())
     }
-    /// Completes once the request has given everything away before it was answered.
-    pub fn given_up(&self) -> impl Future<Output = ()> + '_ {
-        std::future::poll_fn(|cx| {
-            let mut progress = self.progress();
-            if progress.until == 0 {
-                return Poll::Ready(());
-            }
-            progress.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-    }
     /// A request for what this one gave away has failed, after all in front of that came. The
-    /// service should be left alone for the `delay`. If it is `unsure` whether what came is
-    /// right, only all of it together could have shown that.
+    /// service should be left alone for the `delay`. If it is `unsure`, what has been passed on
+    /// may be wrong: only all of it together could have shown that.
     pub fn fails_behind(&self, delay: Duration, unsure: bool) {
         self.progress().failed_behind = Some((delay, unsure));
     }
@@ -825,7 +807,6 @@ impl Flight {
             keeps,
             ahead: false,
             own: false,
-            lost: false,
             flying: self.flying.clone(),
         };
         let room = Arc::new(Semaphore::new(0));

@@ -929,7 +929,7 @@ impl Engine {
             // copy, which may be uploads.
             let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
             // The last retry of all is not to depend on others.
-            let helps = unhelped < shared_range::HELPS || attempt < self.options.retries;
+            let helps = unhelped < shared_range::HELPS && attempt < self.options.retries;
             let flight = (copies && helps)
                 .then(|| {
                     let replaced = !self.all_for_one();
@@ -948,6 +948,8 @@ impl Engine {
             let mut unwritten = false;
             // Whether no other request can bring any of the range.
             let mut keeps_all = false;
+            // Whether only the end of the answer would have shown if all of it is right.
+            let mut checked = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
                     // One that others help need not start over.
@@ -969,8 +971,8 @@ impl Engine {
                     }
                     recovery.is_some()
                 };
-                let body = if let Some(body) = initial.take() {
-                    Some(body)
+                let answer = if let Some(answer) = initial.take() {
+                    answer
                 } else {
                     let end = offset + length.saturating_sub(1);
                     let send = self
@@ -985,53 +987,34 @@ impl Engine {
                         .send();
                     let held = held.as_ref().expect("the request has a slot");
                     let send = held.run(send);
-                    let send = read_body(send, &mut waited, |elapsed| recover(done, elapsed));
-                    let given_up = async {
-                        match &flight {
-                            Some(flight) => flight.given_up().await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    let response = tokio::select! {
-                        biased;
-                        response = send => Some(response?),
-                        () = given_up => None,
-                    };
-                    match response {
-                        Some(response) => {
-                            let response = response.map_err(|e| {
-                                if retryable(&e) {
-                                    let delay = crate::s3::retry::error_delay(attempt, &e);
-                                    retry_delay = Some(delay);
-                                    client::get_error(e)
-                                } else if client::archived(&e) {
-                                    client::Archived.into()
-                                } else if crate::s3::retry::permanent(&e) {
-                                    // Fail with the message a retried failure ends with.
-                                    unanswerable = true;
-                                    client::get_error(e)
-                                } else {
-                                    client::get_error(e)
-                                        .context(Permanent("object request refused".into()))
-                                }
-                            })?;
-                            answered = true;
-                            if let Some(siblings) = siblings {
-                                siblings.parts.answered();
+                    let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
+                        .await?
+                        .map_err(|e| {
+                            if retryable(&e) {
+                                retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
+                                client::get_error(e)
+                            } else if client::archived(&e) {
+                                client::Archived.into()
+                            } else if crate::s3::retry::permanent(&e) {
+                                // Fail with the message a retried failure ends with.
+                                unanswerable = true;
+                                client::get_error(e)
+                            } else {
+                                client::get_error(e)
+                                    .context(Permanent("object request refused".into()))
                             }
-                            let version = self.options.source_version.as_deref();
-                            let range = attempt_offset..attempt_offset + attempt_length;
-                            shared_range::check(&response, object, version, &range)?;
-                            Some(Answer::from(response))
-                        }
-                        // Another request brings all of it.
-                        None => None,
+                        })?;
+                    answered = true;
+                    if let Some(siblings) = siblings {
+                        siblings.parts.answered();
                     }
+                    let version = self.options.source_version.as_deref();
+                    let range = attempt_offset..attempt_offset + attempt_length;
+                    shared_range::check(&response, object, version, &range)?;
+                    Answer::new(response, &self.client)
                 };
-                let shares = |flight: &&Arc<tuning::Flight>| {
-                    let answer = body.as_ref();
-                    answer.is_none_or(|answer| flight.answered(answer.whole))
-                };
+                checked = answer.is_checked();
+                let shares = |flight: &&Arc<tuning::Flight>| flight.answered(answer.whole);
                 let body = match flight.as_ref().filter(shares) {
                     Some(flight) => {
                         let source = Source {
@@ -1039,13 +1022,14 @@ impl Engine {
                             bucket: self.options.bucket.clone(),
                             object: object.clone(),
                             version: self.options.source_version.clone(),
+                            cancelled: self.cancelled.clone(),
                         };
                         held.take().into_iter().for_each(|slot| flight.holds(slot));
-                        shared_range::shared(body, attempt_offset, flight.clone(), source.into())
+                        shared_range::shared(answer, attempt_offset, flight.clone(), source.into())
                     }
                     None => {
                         keeps_all = true;
-                        body.expect("nothing else brings it").body
+                        answer.body
                     }
                 };
                 let header_wait = waited;
@@ -1206,8 +1190,10 @@ impl Engine {
                 {
                     // Only our own slow-read decision trusts the prefix, and that
                     // another request failed for what comes behind it. Errors from
-                    // the response/transport restart the range.
-                    let goes_on = failed_behind.map_or(e.is::<SlowRead>(), |(_, unsure)| !unsure);
+                    // the response/transport restart the range, and so does what a
+                    // checksum has yet to confirm.
+                    let slow = e.is::<SlowRead>() && !checked;
+                    let goes_on = failed_behind.map_or(slow, |(_, unsure)| !unsure);
                     drop(flight);
                     output.flush().await?;
                     self.check_cancelled()?;
@@ -1223,12 +1209,10 @@ impl Engine {
                         output.reset();
                     }
                     if let Some((delay, _)) = failed_behind {
-                        // This is not a retry, since its own request has not failed. But it
-                        // must not go on like this for good.
-                        attempt += u32::from(unhelped >= shared_range::HELPS);
+                        // This is not a retry, since its own request has not failed.
                         unhelped += 1;
                         slot = None;
-                        tokio::time::sleep(delay).await;
+                        self.unless_cancelled(tokio::time::sleep(delay)).await?;
                     } else {
                         if !goes_on {
                             let slot = match &mut slot {
