@@ -24,6 +24,15 @@ endpoint() {
             --dport "$SYQ_REAL_SSH_BLOCKED_TCP_PORT" \
             -j REJECT --reject-with tcp-reset
     fi
+    if [ -n "${SYQ_REAL_SSH_GUARDED_PORTS:-}" ]; then
+        # As where only SSH is open: nothing gets in but answers to what this
+        # host has sent.
+        for protocol in tcp udp; do
+            iptables -w -A INPUT -p "$protocol" \
+                --dport "$SYQ_REAL_SSH_GUARDED_PORTS" \
+                -m conntrack ! --ctstate ESTABLISHED -j DROP
+        done
+    fi
     if [ "${SYQ_REAL_SSH_RETURN_FORWARDING:-0}" = 1 ]; then
         # OpenSSH 7.8 and later gate remote Unix sockets on TCP forwarding as well.
         # Only the source needs return forwarding; the destination keeps it disabled.
