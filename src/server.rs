@@ -1144,7 +1144,7 @@ impl PendingScans {
 struct PendingApplies {
     requests: std::collections::VecDeque<Vec<crate::proto::Op>>,
     /// What the request takes of the connection's memory.
-    _hold: Option<crate::wire_budget::Hold>,
+    _hold: crate::wire_budget::Hold,
 }
 
 /// Serve one connection. `over_ssh` connections may set up a TCP listener;
@@ -1491,8 +1491,13 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         let next_ops = applies.as_mut().and_then(|left| left.requests.pop_front());
         let one_of_applies = next_ops.is_some();
         let pending = match next_ops {
-            // Nobody will learn what became of these.
-            Some(_) if lost.load(std::sync::atomic::Ordering::Acquire) => break,
+            // The copy, or this process, is about to end.
+            Some(_)
+                if lost.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::process::termination::is_terminating() =>
+            {
+                break
+            }
             Some(_) if applies_failed => {
                 w.write_msg(&Response::NotApplied)?;
                 continue;
@@ -1514,6 +1519,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 drop(waiting);
                 let (req, hold) = queued.into_parts();
                 applies_failed &= matches!(req, Request::Applies(_) | Request::GaveUp(_));
+                // Before anything can refuse it: each is answered by itself.
+                if let Request::Applies(requests) = req {
+                    applies = Some(PendingApplies {
+                        requests: requests.into(),
+                        _hold: hold,
+                    });
+                    continue;
+                }
                 (req, Some(hold))
             }
         };
@@ -1549,13 +1562,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 continue;
             }
             req = Request::Apply { ops: changes };
-        }
-        if let Request::Applies(requests) = req {
-            applies = Some(PendingApplies {
-                requests: requests.into(),
-                _hold: request_hold,
-            });
-            continue;
         }
         // From here on it is an ordinary scan, with every check of one.
         let mut contents = None;

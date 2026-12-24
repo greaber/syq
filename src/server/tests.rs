@@ -2397,6 +2397,17 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     served.join().unwrap().unwrap();
 }
 
+/// What a receiver answers to one batch of removals.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// Which entries it removed.
+    Ran(Vec<bool>),
+    Refused(String),
+    Failed,
+    NotStarted,
+}
+use Answer::{Failed, NotStarted, Ran, Refused};
+
 /// The control connection of an ordinary copy into `tree`, or of one with a
 /// signed grant. The flag says that the receiver has read all it was sent.
 struct TestControl {
@@ -2409,6 +2420,32 @@ struct TestControl {
 
 impl TestControl {
     fn new(tree: &Path, authority: Option<Arc<crate::restricted::RestrictedAuthority>>) -> Self {
+        let restricted = authority.is_some();
+        let mut control = Self::connect(authority);
+        if !restricted {
+            let path = tree.as_os_str().as_bytes().to_vec();
+            let selected = control.ask(Request::CheckOperatorDirectory {
+                path: path.clone(),
+                allow_missing: false,
+                symlink_policy: OperatorSymlinkPolicy::Refuse,
+                require_search: false,
+            });
+            let Response::DirectorySelection(Some(root)) = selected else {
+                panic!("{selected:?}");
+            };
+            let anchored = control.ask(Request::AnchorDestination {
+                expected: Some((root.dev, root.ino)),
+                request_prefix: path,
+            });
+            assert!(
+                matches!(anchored, Response::DestinationRegistered(_)),
+                "{anchored:?}"
+            );
+        }
+        control
+    }
+
+    fn connect(authority: Option<Arc<crate::restricted::RestrictedAuthority>>) -> Self {
         let (socket, served) = std::os::unix::net::UnixStream::pair().unwrap();
         let read_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = ExitObserved {
@@ -2441,26 +2478,6 @@ impl TestControl {
             role: ConnectionRole::Control,
         });
         assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
-        if !restricted {
-            let path = tree.as_os_str().as_bytes().to_vec();
-            let selected = control.ask(Request::CheckOperatorDirectory {
-                path: path.clone(),
-                allow_missing: false,
-                symlink_policy: OperatorSymlinkPolicy::Refuse,
-                require_search: false,
-            });
-            let Response::DirectorySelection(Some(root)) = selected else {
-                panic!("{selected:?}");
-            };
-            let anchored = control.ask(Request::AnchorDestination {
-                expected: Some((root.dev, root.ino)),
-                request_prefix: path,
-            });
-            assert!(
-                matches!(anchored, Response::DestinationRegistered(_)),
-                "{anchored:?}"
-            );
-        }
         control
     }
 
@@ -2469,19 +2486,20 @@ impl TestControl {
         self.reader.read_msg().unwrap()
     }
 
-    /// Remove these files, in one request, and tell which are gone. `None` for
-    /// a batch of them that was not started, or was refused as a whole.
-    fn remove(&mut self, batches: &[&[&Path]]) -> Vec<Option<Vec<bool>>> {
+    /// Remove these files, in one request. Returns the answer to each batch.
+    fn remove(&mut self, batches: &[&[&Path]]) -> Vec<Answer> {
         self.writer.write_msg(&removals(batches)).unwrap();
-        let mut answers = Vec::new();
-        for _ in batches {
-            answers.push(match self.reader.read_msg().unwrap() {
-                Response::Applied(results) => Some(results.iter().map(Result::is_ok).collect()),
-                Response::NotApplied | Response::Err(_) | Response::EndpointError(_) => None,
-                other => panic!("{other:?}"),
-            });
+        batches.iter().map(|_| self.answer()).collect()
+    }
+
+    fn answer(&mut self) -> Answer {
+        match self.reader.read_msg().unwrap() {
+            Response::Applied(results) => Ran(results.iter().map(Result::is_ok).collect()),
+            Response::NotApplied => NotStarted,
+            Response::Err(error) => Refused(error),
+            Response::EndpointError(_) => Failed,
+            other => panic!("{other:?}"),
         }
-        answers
     }
 
     fn end(mut self) {
@@ -2514,17 +2532,68 @@ fn batches_sent_together_end_where_they_would_have_ended_one_by_one() {
     let mut control = TestControl::new(tree.path(), None);
     // An entry that fails is one failure. The rest goes on.
     let answers = control.remove(&[&[&directory, &a], &[&b]]);
-    assert_eq!(answers, [Some(vec![false, true]), Some(vec![true])]);
+    assert_eq!(answers, [Ran(vec![false, true]), Ran(vec![true])]);
     // A request that fails as a whole ends the pruning, also what is on its way.
     let outside = Path::new("/elsewhere");
-    assert_eq!(control.remove(&[&[outside], &[&c]]), [None, None]);
-    assert_eq!(control.remove(&[&[&c], &[&d]]), [None, None]);
-    assert!(directory.exists() && c.exists() && d.exists());
+    assert_eq!(control.remove(&[&[outside], &[&c]]), [Failed, NotStarted]);
+    assert_eq!(control.remove(&[&[&c], &[&d]]), [NotStarted, NotStarted]);
     // What comes later is not affected.
     let paths = vec![c.as_os_str().as_bytes().to_vec()];
     let looked_up = control.ask(Request::PruneLookup { paths });
     assert!(matches!(looked_up, Response::Stats(_)), "{looked_up:?}");
-    assert_eq!(control.remove(&[&[&c]]), [Some(vec![true])]);
+    assert_eq!(control.remove(&[&[&c]]), [Ran(vec![true])]);
+    // Nor does it matter that the last batch fails, and that news about workers
+    // comes before the next.
+    let sent = [
+        removals(&[&[outside]]),
+        Request::GaveUp(vec![u64::MAX]),
+        removals(&[&[&d]]),
+    ];
+    for request in sent {
+        control.writer.write_msg(&request).unwrap();
+    }
+    assert_eq!([control.answer(), control.answer()], [Failed, NotStarted]);
+    assert!(directory.exists() && d.exists());
+    control.end();
+}
+
+/// The client waits for one answer to each batch, also while the receiver takes
+/// no such request.
+#[test]
+fn batches_sent_together_are_each_refused() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let [a, b] = files_named(tree.path(), ["a", "b"]);
+    let mut control = TestControl::new(tree.path(), None);
+    let new = tree.path().join("new");
+    let begin = Request::PatchBegin {
+        patch: Box::new(SmallPatch {
+            path: new.as_os_str().as_bytes().to_vec(),
+            copy_id: [7; 16],
+            len: MIN_HASH_BLOCK_BYTES,
+            block: MIN_HASH_BLOCK_BYTES,
+            reuse: vec![None],
+            data: Vec::new(),
+            hash: [0; 32],
+            basis: None,
+            meta: Meta::default(),
+            flags: 0,
+            unchanged_flags: 0,
+            condition: TargetCondition::Any,
+            update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
+            replace: false,
+        }),
+        data_len: MIN_HASH_BLOCK_BYTES,
+        compared_in: crate::proto::NEW_FILE_STREAM,
+    };
+    let begun = control.ask(begin);
+    assert!(matches!(begun, Response::Ok), "{begun:?}");
+    let refused = || Refused(crate::fsops::OPEN_PATCH_STREAM.into());
+    assert_eq!(control.remove(&[&[&a], &[&b]]), [refused(), refused()]);
+    assert!(a.exists() && b.exists());
+    control.ask(Request::PatchEnd { commit: false });
+    assert_eq!(control.remove(&[&[&a]]), [Ran(vec![true])]);
     control.end();
 }
 
@@ -2539,7 +2608,11 @@ fn a_restricted_receiver_admits_batches_sent_together_one_by_one() {
     // Two may be removed. A batch that goes beyond that is refused whole and
     // not counted, so that a smaller one after it still fits.
     let answers = control.remove(&[&[&a], &[&b, &c], &[&d], &[&e]]);
-    assert_eq!(answers, [Some(vec![true]), None, Some(vec![true]), None]);
+    let refused = || Refused("signed grant deletion limit exceeded".into());
+    assert_eq!(
+        answers,
+        [Ran(vec![true]), refused(), Ran(vec![true]), refused()]
+    );
     assert_eq!(
         [a, b, c, d, e].map(|path| path.exists()),
         [false, true, true, false, true]

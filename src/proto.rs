@@ -1504,8 +1504,8 @@ pub(crate) enum WireRequest<Data> {
     /// `Apply` each of these in turn. Each is authorized, run and answered like
     /// one sent once the one before it was answered. So if one fails in a way
     /// that ends the copy's changes, the rest, and those of the next requests of
-    /// this kind, are answered with `NotApplied`. If the connection is lost, the
-    /// receiver starts no more of them.
+    /// this kind, are answered with `NotApplied`. If the connection is lost, or
+    /// the receiver is told to end, it starts no more of them.
     Applies(Vec<Vec<Op>>),
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers
@@ -2330,7 +2330,6 @@ impl Request {
             self,
             Request::ConfigureTransferHashing(_)
                 | Request::ApplyAfterFiles { .. }
-                | Request::Applies(_)
                 | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)

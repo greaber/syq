@@ -255,6 +255,9 @@ pub trait Conn: Send {
     }
     /// Close without reading what is still on its way.
     fn end_early(&mut self) {}
+    /// Close at once, and refuse all further requests: the peer broke the
+    /// protocol, so that its replies can't be told apart any more.
+    fn abandon(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
     /// queueing several block responses there only retains their buffers.
@@ -1378,23 +1381,6 @@ impl RemoteConn {
 
     /// Give the connection up after a failure, without waiting for an answer. Its
     /// peer may neither read nor answer any more.
-    fn abandon(&mut self) {
-        self.die();
-        // The watchers may signal the child too.
-        self.approved_login.take();
-        self.worker_setup.take();
-        self.rx.take();
-        if let Some(socket) = &self.data_socket {
-            socket.shutdown();
-        }
-        if let Some(socket) = &self.named_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-        }
-    }
-
     /// Pass on the replies to a `ReadTree`.
     fn receive_tree(
         &mut self,
@@ -1813,6 +1799,11 @@ impl Conn for RemoteConn {
     }
     fn send_recycling(&mut self, req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
+        anyhow::ensure!(
+            self.rx.is_some(),
+            "{}: the connection is closed",
+            self.label
+        );
         anyhow::ensure!(self.deferred.scans.is_empty(), "unconsumed source scans");
         anyhow::ensure!(
             self.write_stream.is_none()
@@ -2013,6 +2004,24 @@ impl Conn for RemoteConn {
     }
     fn replaceable(&self) -> Option<&Replaceable> {
         self.udp.as_ref()
+    }
+    fn abandon(&mut self) {
+        self.die();
+        // The watchers may signal the child too.
+        self.approved_login.take();
+        self.worker_setup.take();
+        self.rx.take();
+        // The peer ends once it can read no more.
+        self.w = FrameWriter::new(Box::new(std::io::sink()), false);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
+        }
+        if let Some(socket) = &self.named_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
     }
     fn end_early(&mut self) {
         self.dead = true;

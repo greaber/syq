@@ -9260,6 +9260,41 @@ fn every_failed_small_file_is_reported_when_long_paths_would_overfill_a_reply() 
     );
 }
 
+/// The requests a copy that prunes sent, as `SYQ_TEST_REMOVAL_REQUESTS` notes
+/// them: batches, entries, and earlier requests that were still unanswered.
+#[cfg(debug_assertions)]
+fn removal_requests(t: &Tmp) -> Vec<[usize; 3]> {
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let numbers = |line: &str| -> Vec<usize> {
+        let numbers = line.split(' ').map(|number| number.parse().unwrap());
+        numbers.collect()
+    };
+    let requests = requests.lines().map(|line| numbers(line).try_into());
+    requests.map(Result::unwrap).collect()
+}
+
+/// The paths beneath `dst/tree` that lines with this start name.
+#[cfg(debug_assertions)]
+fn paths_named(t: &Tmp, text: &[u8], start: &str) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(text).into_owned();
+    let start = format!("{start}fake:{}/", t.s("dst/tree"));
+    let paths = text.lines().filter_map(|line| line.strip_prefix(&start));
+    paths
+        .map(|path| path.split(": ").next().unwrap().into())
+        .collect()
+}
+
+/// `src/tree` holds one file, and `dst/tree` that and `count` more, 200 to a
+/// directory.
+#[cfg(debug_assertions)]
+fn tree_to_prune(t: &Tmp, count: usize) {
+    write(&t.path("src/tree/kept"), b"kept");
+    write(&t.path("dst/tree/kept"), b"kept");
+    for i in 0..count {
+        write(&t.path(&format!("dst/tree/many/d{}/{i}", i / 200)), b"");
+    }
+}
+
 /// What a copy removes goes to a server in a few requests that don't wait for
 /// each other's answers. A directory still goes after what it holds, and one
 /// that keeps something stays, as do those above it.
@@ -9271,12 +9306,9 @@ fn removals_on_a_server_are_sent_ahead_of_their_answers() {
         return;
     }
     let t = Tmp::new();
-    write(&t.path("src/tree/kept"), b"kept");
-    write(&t.path("dst/tree/kept"), b"kept");
+    // More than what can be on its way at once.
+    tree_to_prune(&t, 16_500);
     write(&t.path("dst/beside"), b"beside");
-    for i in 0..4500 {
-        write(&t.path(&format!("dst/tree/many/d{:02}/{i}", i / 100)), b"");
-    }
     write(&t.path("dst/tree/one/in/the/other/file"), b"");
     let locked = t.path("dst/tree/one/locked");
     write(&locked.join("file"), b"");
@@ -9287,28 +9319,31 @@ fn removals_on_a_server_are_sent_ahead_of_their_answers() {
         .run()
         .unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(output.status.code(), Some(23), "{}", stderr_of(&output));
 
-    // Batches, entries, and unanswered requests before each. The 4,502 files
-    // are followed by 51 directories on four levels.
-    let requests = fs::read_to_string(t.path("requests")).unwrap();
-    assert_eq!(requests, "4 4000 0\n5 553 1\n");
-    let paths = |text: &[u8], before: &str| -> Vec<PathBuf> {
-        let text = String::from_utf8_lossy(text).into_owned();
-        let start = format!("{before}fake:{}/", t.s("dst/tree"));
-        let paths = text.lines().filter_map(|line| line.strip_prefix(&start));
-        paths
-            .map(|path| path.split(": ").next().unwrap().into())
-            .collect()
+    // The files, then 84 directories in `many` and 5 in `one` on four levels.
+    let requests = removal_requests(&t);
+    let sum = |column: usize| {
+        requests
+            .iter()
+            .map(|request| request[column])
+            .sum::<usize>()
     };
+    let entries = 16_502 + 84 + 5;
+    assert_eq!((sum(0), sum(1)), (17 + 4, entries), "{requests:?}");
+    assert!(requests.len() > 4, "{requests:?}");
+    for (index, [batches, entries, unanswered]) in requests.iter().enumerate() {
+        assert_eq!(*unanswered, index.min(3), "{requests:?}");
+        assert!(*entries <= 1000 * batches, "{requests:?}");
+    }
     assert_eq!(
-        paths(&output.stderr, "syq: delete "),
+        paths_named(&t, &output.stderr, "syq: delete "),
         ["one/locked/file", "one/locked", "one"].map(PathBuf::from),
         "{}",
         stderr_of(&output)
     );
-    let removed = paths(&output.stdout, "deleting ");
-    assert_eq!(removed.len(), 4553 - 3);
+    let removed = paths_named(&t, &output.stdout, "deleting ");
+    assert_eq!(removed.len(), entries - 3);
     let mut gone = std::collections::HashSet::new();
     for path in &removed {
         assert!(!gone.contains(path.parent().unwrap()), "{path:?}");
@@ -9322,4 +9357,128 @@ fn removals_on_a_server_are_sent_ahead_of_their_answers() {
     }
     left.sort();
     assert_eq!(left, ["beside", "file", "kept", "locked", "one", "tree"]);
+}
+
+/// Where the answer comes at once, each batch waits for the one before it, so
+/// that an interruption finds no more than one on its way.
+#[cfg(debug_assertions)]
+#[test]
+fn removals_on_this_machine_go_one_batch_at_a_time() {
+    let t = Tmp::new();
+    tree_to_prune(&t, 2_500);
+    let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--prune"])
+        .arg(t.path("src/tree"))
+        .arg("--into")
+        .arg(t.path("dst"))
+        .env("SYQ_TEST_REMOVAL_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert!(!t.path("dst/tree/many").exists());
+    let entries = [1000, 1000, 500, 13, 1];
+    assert_eq!(removal_requests(&t), entries.map(|entries| [1, entries, 0]));
+}
+
+/// A batch that fails as a whole ends the pruning: nothing on its way after it
+/// is removed, and nothing else is sent. The connection still gives back the
+/// permissions of a directory that was opened to empty it. If the answer doesn't
+/// fit the question, the connection is used no more.
+#[cfg(debug_assertions)]
+#[test]
+fn a_batch_of_removals_that_fails_as_a_whole_ends_the_pruning() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root needs no permissions");
+        return;
+    }
+    const COUNT: usize = 17_000;
+    for how in ["refuse", "misanswer"] {
+        let t = Tmp::new();
+        tree_to_prune(&t, COUNT);
+        let closed = t.path("dst/tree/closed");
+        write(&closed.join("file"), b"");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o555)).unwrap();
+        // Directories take turns with 64 entries each, so this one, in the 24th,
+        // is in the second batch.
+        let spoiled = "many/d3/600";
+        let args = ["--prune", "-v", "--widen-dirs=all", "--into"];
+        let output = named_file_push_with(&t, &["tree".into()], &args, &t.path("dst"))
+            .env("SYQ_TEST_REMOVAL_REQUESTS", t.path("requests"))
+            .env("SYQ_TEST_SPOIL_APPLY", format!("{how} /{spoiled}"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{how}: {stderr}");
+        let mode = fs::metadata(&closed).unwrap().mode() & 0o777;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let requests = removal_requests(&t);
+        let sent: usize = requests.iter().map(|[_, entries, _]| entries).sum();
+        assert!(sent < COUNT, "{how}: {requests:?}");
+        assert!(t.path("dst/tree").join(spoiled).exists(), "{how}");
+        let named = paths_named(&t, &output.stdout, "deleting ");
+        let left = (0..COUNT)
+            .filter(|i| t.path(&format!("dst/tree/many/d{}/{i}", i / 200)).exists())
+            .count();
+        let removed = COUNT - left + usize::from(!closed.join("file").exists());
+        assert_eq!(named.len(), 1000, "{how}: {removed}");
+        if how == "refuse" {
+            assert_eq!((removed, mode), (1000, 0o555), "{stderr}");
+            assert!(stderr.contains("injected refusal"), "{stderr}");
+        } else {
+            // The receiver may have gone on, unaware that its answer was wrong.
+            assert!(removed >= 1000, "{removed}");
+            assert_eq!(mode, 0o755, "{stderr}");
+            assert!(stderr.contains("the connection is closed"), "{stderr}");
+        }
+    }
+}
+
+/// What the sources claim is only indexed to find what they lack.
+#[cfg(debug_assertions)]
+#[test]
+fn a_missing_destination_is_not_searched_for_what_to_remove() {
+    for (remote, option) in [
+        (false, "--dry-run"),
+        (true, "--dry-run"),
+        (true, "--prune-before"),
+    ] {
+        for exists in [false, true] {
+            let t = Tmp::new();
+            write(&t.path("src/tree/file"), b"new");
+            write(&t.path("dst/beside"), b"beside");
+            if exists {
+                write(&t.path("dst/tree/extra"), b"");
+            }
+            let prunes = if option == "--dry-run" {
+                "--prune"
+            } else {
+                "-v"
+            };
+            let args = [prunes, option, "--into"];
+            let mut command = if remote {
+                named_file_push_with(&t, &["tree".into()], &args, &t.path("dst"))
+            } else {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+                command.arg("cp").arg(t.path("src/tree")).args(args);
+                command.arg(t.path("dst"));
+                command
+            };
+            let indexes = t.path("indexes");
+            let output = command
+                .env("SYQ_TEST_PRUNE_INDEXES", &indexes)
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            let case = format!("remote={remote} {option} exists={exists}");
+            let built = fs::read_to_string(&indexes).unwrap_or_default();
+            assert_eq!(built.lines().count(), usize::from(exists), "{case}");
+            let previews = option == "--dry-run";
+            assert_eq!(
+                t.path("dst/tree/extra").exists(),
+                exists && previews,
+                "{case}"
+            );
+            assert_eq!(t.path("dst/tree/file").exists(), !previews, "{case}");
+        }
+    }
 }

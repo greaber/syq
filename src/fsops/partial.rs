@@ -4609,6 +4609,10 @@ impl FsOps {
                 )))
             }
             Request::Apply { ops } => {
+                #[cfg(debug_assertions)]
+                if let Some(response) = apply::spoiled_for_test(ops) {
+                    return response;
+                }
                 #[cfg(target_os = "macos")]
                 match self.clone_staging.flush() {
                     Ok(()) => Ok(Response::Applied(self.apply(ops))),

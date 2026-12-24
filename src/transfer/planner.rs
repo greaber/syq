@@ -341,35 +341,49 @@ pub(super) struct PruneWalk<'a> {
 }
 
 impl<'a> PruneWalk<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         seen: &'a std::collections::HashMap<PathBytes, Claim>,
         root: &[u8],
         sorted: Option<&[&'a PathBytes]>,
     ) -> Self {
+        let mut walk = Self::unindexed(seen);
+        walk.index(root, sorted);
+        walk
+    }
+
+    /// One whose first entry has not come yet, which needs the `index`.
+    fn unindexed(seen: &'a std::collections::HashMap<PathBytes, Claim>) -> Self {
         Self {
             seen,
-            unmatched: match sorted {
-                Some(paths) => {
-                    let mut prefix = root.to_vec();
-                    if !prefix.ends_with(b"/") {
-                        prefix.push(b'/');
-                    }
-                    let start = paths.partition_point(|path| path.as_slice() < prefix.as_slice());
-                    paths[start..]
-                        .iter()
-                        .copied()
-                        .take_while(|path| path.starts_with(&prefix))
-                        .collect()
-                }
-                None => seen
-                    .keys()
-                    .filter(|path| path_is_inside(path, root))
-                    .collect(),
-            },
+            unmatched: Default::default(),
             entries: Vec::new(),
             shielded: Default::default(),
             recovery_parents: Default::default(),
         }
+    }
+
+    fn index(&mut self, root: &[u8], sorted: Option<&[&'a PathBytes]>) {
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event("SYQ_TEST_PRUNE_INDEXES", format_args!("index"));
+        self.unmatched = match sorted {
+            Some(paths) => {
+                let mut prefix = root.to_vec();
+                if !prefix.ends_with(b"/") {
+                    prefix.push(b'/');
+                }
+                let start = paths.partition_point(|path| path.as_slice() < prefix.as_slice());
+                paths[start..]
+                    .iter()
+                    .copied()
+                    .take_while(|path| path.starts_with(&prefix))
+                    .collect()
+            }
+            None => {
+                let claims = self.seen.keys();
+                claims.filter(|path| path_is_inside(path, root)).collect()
+            }
+        };
     }
 
     pub(super) fn push(&mut self, mut entry: Entry, root: &[u8], nested: &[PathBytes]) {
@@ -446,18 +460,30 @@ struct DeleteWalk<'a> {
     /// The other such directories inside it. They have walks of their own.
     nested: Vec<PathBytes>,
     walk: PruneWalk<'a>,
+    /// With what to index the walk once something is beneath the root: that
+    /// takes time and memory for each path that the sources claim there.
+    index: Option<SortedClaims<'a>>,
     /// Destination directories that hold an ignored path, so must stay.
     protected: std::collections::HashSet<PathBytes>,
     /// Each walk warning with the directory its walk started from.
     warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
 }
 
+/// The claimed paths in order, if there are many roots.
+type SortedClaims<'a> = Option<&'a [&'a PathBytes]>;
+
 impl<'a> DeleteWalk<'a> {
-    fn new(root: &PathBytes, roots: &[PathBytes], walk: PruneWalk<'a>) -> Self {
+    fn new(
+        root: &PathBytes,
+        roots: &[PathBytes],
+        seen: &'a std::collections::HashMap<PathBytes, Claim>,
+        sorted: SortedClaims<'a>,
+    ) -> Self {
         Self {
             root: root.clone(),
             nested: roots_inside(roots, root),
-            walk,
+            walk: PruneWalk::unindexed(seen),
+            index: Some(sorted),
             protected: Default::default(),
             warnings: Vec::new(),
         }
@@ -479,6 +505,7 @@ impl<'a> DeleteWalk<'a> {
             root,
             nested,
             walk,
+            index,
             protected,
             warnings,
         } = self;
@@ -493,6 +520,11 @@ impl<'a> DeleteWalk<'a> {
             ignore,
             true,
             &mut |batch: Vec<Entry>| {
+                if batch.iter().any(|entry| !entry.path.is_empty()) {
+                    if let Some(sorted) = index.take() {
+                        walk.index(root, sorted);
+                    }
+                }
                 for mut entry in batch {
                     if base != root {
                         // Its own entry came from the walk above.
@@ -6187,26 +6219,27 @@ impl Planner<'_> {
                 let Some(group) = groups.next() else {
                     break;
                 };
+                // If one fails, those before it are still judged, in order:
+                // finding that one leads back into a source ends the copy.
                 let mut there = Vec::with_capacity(group.len());
                 let mut asked = None;
                 // Not there yet (a dry run into a new destination): nothing to delete.
-                if let [root] = group {
-                    // Its walk needn't wait for the answer.
-                    asked = Some(self.dst.send_pending(Request::StatMany {
-                        paths: vec![root.clone()],
-                        sources: None,
-                        follow: false,
-                    })?);
-                    there.push(root);
-                } else {
-                    // If one fails, those before it are still judged, in order:
-                    // finding that one leads back into a source ends the copy.
-                    match stat_many(&mut *self.dst, group.to_vec(), false) {
+                match group {
+                    // On another machine, its walk needn't wait for the answer.
+                    [root] if self.opts.dst_remote => {
+                        asked = Some(self.dst.send_pending(Request::StatMany {
+                            paths: vec![root.clone()],
+                            sources: None,
+                            follow: false,
+                        })?);
+                        there.push(root);
+                    }
+                    _ => match stat_many(&mut *self.dst, group.to_vec(), false) {
                         Ok(found) => {
                             let found = group.iter().zip(found);
                             there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
                         }
-                        Err(error) if self.dst.is_dead() => return Err(error),
+                        Err(error) if group.len() == 1 || self.dst.is_dead() => return Err(error),
                         Err(_) => {
                             for root in group {
                                 match stat_one(&mut *self.dst, root, false) {
@@ -6218,13 +6251,15 @@ impl Planner<'_> {
                                 }
                             }
                         }
-                    }
+                    },
+                }
+                if asked.is_none() {
                     let scans = there.iter().map(|&root| (root.clone(), None));
                     self.dst.queue_scans(scans.collect(), (&ignore, true))?;
                 }
                 for root in there {
-                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
-                    let mut walk = DeleteWalk::new(root, &roots, walk);
+                    let seen = self.dst_seen.full();
+                    let mut walk = DeleteWalk::new(root, &roots, seen, sorted_claims.as_deref());
                     let times = save_times.then_some(&mut *original_times);
                     let scanned = walk.scan(
                         &mut *self.dst,
@@ -6304,9 +6339,8 @@ impl Planner<'_> {
                     });
                     widened
                 } else {
-                    let walk =
-                        PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-                    found_beneath = DeleteWalk::new(&root, &roots, walk);
+                    let seen = self.dst_seen.full();
+                    found_beneath = DeleteWalk::new(&root, &roots, seen, sorted_claims.as_deref());
                     vec![root.clone()]
                 };
                 for base in bases {
@@ -6746,7 +6780,13 @@ impl Planner<'_> {
         original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
     ) -> Result<u64> {
         self.withdraw_early_lookups();
-        let most = super::hardlinks::requests_in_flight(&*self.dst);
+        // On this machine there is hardly anything to wait for, and an
+        // interruption should leave little on its way.
+        let most = if self.opts.dst_remote {
+            super::hardlinks::requests_in_flight(&*self.dst)
+        } else {
+            1
+        };
         let batches = levels.iter().enumerate().flat_map(|(level, (items, _))| {
             let hint = |(path, _): &Removal| crate::proto::failed_path_hint(path);
             reply_sized_slices(items, REMOVALS_PER_BATCH, hint).map(move |items| (level, items))
@@ -6800,19 +6840,28 @@ impl Planner<'_> {
             if noted.replace(level) != Some(level) {
                 self.note_removals(whole_level);
             }
-            let response = match self.dst.take_reply(reply) {
-                Ok(response) => response,
-                Err(error) => return Err(failure.unwrap_or(error)),
-            };
-            let errors = match self.applied(response, items.len()) {
+            let mut refused = false;
+            let errors = self.dst.take_reply(reply).and_then(|response| {
+                refused = matches!(response, Response::Err(_) | Response::EndpointError(_));
+                self.applied(response, items.len())
+            });
+            let errors = match errors {
                 Ok(errors) => errors,
                 Err(error) => {
-                    // The receiver went no further (`Request::Applies`). Leave
-                    // none of its replies on the connection.
-                    for (reply, ..) in in_flight {
-                        if self.dst.take_reply(reply).is_err() {
-                            break;
-                        }
+                    // The receiver went no further (`Request::Applies`). What
+                    // comes next needs a connection without these replies.
+                    let unapplied = |reply| {
+                        let reply = self.dst.take_reply(reply);
+                        matches!(
+                            reply,
+                            Ok(Response::NotApplied
+                                | Response::Err(_)
+                                | Response::EndpointError(_))
+                        )
+                    };
+                    let mut rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    if !(refused && rest.all(unapplied)) && !self.dst.is_dead() {
+                        self.dst.abandon();
                     }
                     return Err(failure.unwrap_or(error));
                 }
