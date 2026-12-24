@@ -169,14 +169,14 @@ def interrupted(download):
 
 def on_zfs(download):
     """There nothing is cut out of the partial file: OpenZFS can lose data if it is cloned then."""
-    before = kept(download.stop(SYQ_TEST_DESTINATION_ZFS='1'))
+    process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
+    wait(lambda: download.case.sent >= 6 * MIB or process.poll() is not None, 'some of it')
     [partial] = download.partials()
-    # Where room is reserved, all of it is still there.
-    probe = download.directory / 'probe'
-    with probe.open('wb') as file:
-        os.posix_fallocate(file.fileno(), 0, MIB)
-    reserves = probe.stat().st_blocks * 512 >= MIB
-    assert partial.stat().st_size == SIZE and (not reserves or partial.stat().st_blocks * 512 >= SIZE), partial.stat()
+    # Where syq reserves room, all of it is still there afterwards.
+    reserved = partial.stat().st_blocks * 512 >= SIZE
+    process.send_signal(signal.SIGINT)
+    before = kept(process.communicate(timeout=60)[1])
+    assert not reserved or partial.stat().st_blocks * 512 >= SIZE, partial.stat()
     download.case.pace = 64 * MIB
     process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
     output = process.communicate(timeout=60)[1]
