@@ -189,6 +189,9 @@ pub trait Conn: Send {
     fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// A round trip took this long. The connections of this copy to the same
+    /// server choose how they compress by the first that they are told.
+    fn set_round_trip(&mut self, _time: std::time::Duration) {}
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
         self.send(req)?;
@@ -1293,6 +1296,7 @@ impl RemoteConn {
         compress: bool,
         label: String,
         given_up: &std::sync::Arc<given_up::GivenUp>,
+        link: &crate::compression::Link,
     ) -> Result<Self> {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
@@ -1300,6 +1304,7 @@ impl RemoteConn {
         let output = answers(session.stdout);
         let (rx, reader, batch_receipts) =
             spawn_observed_reader(output, replies, None, observation.clone())?;
+        let input: Box<dyn Write + Send> = Box::new(session.stdin);
         let stderr = session.stderr;
         std::thread::Builder::new()
             .spawn(move || {
@@ -1314,7 +1319,7 @@ impl RemoteConn {
             child: None,
             approved_login: None,
             worker_setup: None,
-            w: FrameWriter::with_preamble_written(Box::new(session.stdin), compress),
+            w: FrameWriter::with_preamble_written(input, compress).over(link.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),
@@ -1698,6 +1703,13 @@ impl RemoteConn {
 }
 
 impl Conn for RemoteConn {
+    fn set_round_trip(&mut self, time: std::time::Duration) {
+        #[cfg(debug_assertions)]
+        let time = (std::env::var("SYQ_TEST_ROUND_TRIP_MS").ok())
+            .and_then(|ms| ms.parse().ok())
+            .map_or(time, std::time::Duration::from_millis);
+        self.w.link().measured(time);
+    }
     fn transport_paced(&self) -> bool {
         self.transport_stop.is_some()
     }
@@ -1714,16 +1726,16 @@ impl Conn for RemoteConn {
             &mut self.w,
             FrameWriter::new(Box::new(std::io::sink()), false),
         );
-        let compress = old.compress;
+        let (compress, link) = (old.compress, old.link().clone());
         let stopped = scheduler.clone();
         let unpaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = crate::bwlimit::transport::PacedWriter {
+        let writer: Box<dyn Write + Send> = Box::new(crate::bwlimit::transport::PacedWriter {
             inner: old.into_inner()?,
             budget,
             unpaced: Some(unpaced.clone()),
             stopped: move || stopped.upgrade().is_none_or(|s| s.is_aborted()),
-        };
-        self.w = FrameWriter::with_preamble_written(Box::new(writer), compress);
+        });
+        self.w = FrameWriter::with_preamble_written(writer, compress).over(link);
         self.transport_stop = Some(scheduler);
         Ok(OutgoingPacing(unpaced))
     }
@@ -1817,6 +1829,10 @@ impl Conn for RemoteConn {
         let news = self.peer.as_ref().and_then(|_| self.given_up.news());
         if let Some(news) = news {
             let sent = self.w.write_request(news);
+            sent.map_err(|e| self.io_err(e.into()))?;
+        }
+        if self.peer.is_some() && self.w.has_to_tell_far() {
+            let sent = self.w.write_request(Request::IsFar);
             sent.map_err(|e| self.io_err(e.into()))?;
         }
         self.w.write_request(req).map_err(|e| self.io_err(e.into()))
@@ -3063,6 +3079,8 @@ pub struct RemoteSpec {
     pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
     /// Shared across clones, since every connection has to name them.
     pub(crate) given_up: std::sync::Arc<given_up::GivenUp>,
+    /// What a copy finds out about the link to the host. Shared across clones.
+    pub(crate) link: crate::compression::Link,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
@@ -3129,6 +3147,7 @@ impl RemoteSpec {
             ssh_multiplexer: None,
             connections: Default::default(),
             given_up: Default::default(),
+            link: Default::default(),
             no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
@@ -3471,6 +3490,7 @@ impl RemoteSpec {
             compress,
             self.label(),
             &self.given_up,
+            &self.link,
         )
         .ok()?;
         match receive_hello(conn, false) {
@@ -3522,6 +3542,7 @@ impl RemoteSpec {
             true,
             self.label(),
             &self.given_up,
+            &self.link,
         )
         .and_then(|conn| receive_hello(conn, false))
         .and_then(|mut conn| {
@@ -5033,7 +5054,8 @@ impl RemoteSpec {
             child: transport.child,
             approved_login: transport.approved_login,
             worker_setup: transport.worker_setup,
-            w: FrameWriter::with_admission(output, compress, transport.admission),
+            w: FrameWriter::with_admission(output, compress, transport.admission)
+                .over(self.link.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),

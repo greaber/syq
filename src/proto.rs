@@ -1713,6 +1713,9 @@ pub(crate) enum WireRequest<Data> {
     /// By the time the next request is carried out, nothing that arrived on them
     /// takes effect any more.
     GaveUp(Vec<u64>),
+    /// One-way: the client is far away, as `compression::Link` has it, so
+    /// the replies to this copy are to be compressed for that.
+    IsFar,
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.
     /// StopReadStream is still required, even if the source has passed `end`.
@@ -3028,6 +3031,12 @@ pub(crate) trait SizeHint {
     fn direct_payload(&self) -> bool {
         false
     }
+    /// It carries part of one file that is too large for a group of files, and
+    /// others like it follow. Their size, not that of any span of data in them,
+    /// is what fills a connection.
+    fn is_part_of_file(&self) -> bool {
+        false
+    }
 }
 
 // Even a very fragmented range can contain one large span of data.
@@ -3058,6 +3067,14 @@ impl SizeHint for Request {
             }
             _ => false,
         }
+    }
+    fn is_part_of_file(&self) -> bool {
+        matches!(
+            self,
+            Request::WriteRange { .. }
+                | Request::WriteSparseRange { .. }
+                | Request::PatchData { .. }
+        )
     }
     fn frame_limit(&self) -> usize {
         match self {
@@ -3279,6 +3296,9 @@ impl SizeHint for Response {
             _ => false,
         }
     }
+    fn is_part_of_file(&self) -> bool {
+        matches!(self, Response::Block { .. } | Response::SparseBlock { .. })
+    }
     fn frame_limit(&self) -> usize {
         match self {
             Response::HelloOk { .. } => MAX_HANDSHAKE_FRAME,
@@ -3447,6 +3467,8 @@ pub(crate) struct FrameWriter<W: Write> {
     /// admission frame.
     admission: Vec<u8>,
     compression: crate::compression::Compressor,
+    /// The peer has heard that it is far away.
+    told_far: bool,
 }
 
 impl<W: Write> FrameWriter<W> {
@@ -3468,7 +3490,25 @@ impl<W: Write> FrameWriter<W> {
             preamble_written: false,
             admission,
             compression: crate::compression::Compressor::new(),
+            told_far: false,
         }
+    }
+
+    /// Compress for this link.
+    pub(crate) fn over(mut self, link: crate::compression::Link) -> Self {
+        self.compression = crate::compression::Compressor::over(link);
+        self
+    }
+
+    pub(crate) fn link(&self) -> &crate::compression::Link {
+        self.compression.link()
+    }
+
+    /// Whether the peer is to hear now, and only once, that it is far away. A
+    /// server that sends a read stream takes no such notice before its end, so
+    /// this has to be known, and the notice sent, before one starts.
+    pub(crate) fn has_to_tell_far(&mut self) -> bool {
+        self.compress && self.link().is_far() && !std::mem::replace(&mut self.told_far, true)
     }
 
     /// A writer for a stream whose preamble another process already sent:
@@ -3480,6 +3520,7 @@ impl<W: Write> FrameWriter<W> {
             preamble_written: true,
             admission: Vec::new(),
             compression: crate::compression::Compressor::new(),
+            told_far: false,
         }
     }
 
@@ -3553,6 +3594,7 @@ impl<W: Write> FrameWriter<W> {
             })?;
             return self.w.flush();
         }
+        self.compression.set_large_file(msg.is_part_of_file());
         let payload = Self::serialize(msg)?;
         self.write_payload(payload)
     }
@@ -3571,6 +3613,7 @@ impl<W: Write> FrameWriter<W> {
             return self.write_msg(&msg);
         }
         self.write_preamble()?;
+        self.compression.set_large_file(msg.is_part_of_file());
         let payload = Self::serialize(&msg)?;
         drop(msg);
         self.write_payload(payload)
@@ -3585,6 +3628,7 @@ impl<W: Write> FrameWriter<W> {
         }
         let payload = if self.compress {
             self.write_preamble()?;
+            self.compression.set_large_file(true);
             Some(Self::serialize(&req)?)
         } else {
             self.write_msg(&req)?;
@@ -3641,13 +3685,18 @@ impl<W: Write> FrameWriter<W> {
             self.w.write_all(self.compression.output(len))?;
         }
         self.w.flush()?;
+        let before = self.compression.name();
         if let Some(start) = start {
-            if self.compression.observe_write(len + 5, start.elapsed()) && crate::output::debug() {
-                crate::output::emit_diagnostic(format_args!(
-                    "transport compression changed to {}",
-                    self.compression.name()
-                ));
-            }
+            self.compression.observe_write(len + 5, start.elapsed());
+        }
+        if self.compress {
+            self.compression.sent(len + 5);
+        }
+        if self.compression.name() != before && crate::output::debug() {
+            crate::output::emit_diagnostic(format_args!(
+                "transport compression changed to {}",
+                self.compression.name()
+            ));
         }
         Ok(())
     }

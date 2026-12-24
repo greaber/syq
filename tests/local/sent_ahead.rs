@@ -510,7 +510,10 @@ fn nothing_goes_ahead_into_a_closed_directory() {
         assert_same(&t, "src", "dst/src", true);
         let text = String::from_utf8(output.stdout).unwrap();
         let lines = text.lines().map(|line| line.split(", 0:0").next().unwrap());
-        lines.map(str::to_owned).collect::<Vec<_>>()
+        // Each file is listed once it is there, and workers finish in any order.
+        let mut lines: Vec<_> = lines.map(str::to_owned).collect();
+        lines.sort();
+        lines
     };
     assert_eq!(run(&[]), run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
 }

@@ -2347,7 +2347,12 @@ fn attempt_small_copy(
             progress.container_created.store(true, Relaxed);
         }
     };
-    let response = match dst_ctl.call(Request::PrepareSmallFiles(request))? {
+    let sent = std::time::Instant::now();
+    let answer = dst_ctl.call(Request::PrepareSmallFiles(request))?;
+    // It includes looking at a few files, so a slow disk can make the server
+    // seem far. That only compresses this little more than necessary.
+    dst_ctl.set_round_trip(sent.elapsed());
+    let response = match answer {
         Response::SmallFilesPrepared {
             needed,
             anchor,
@@ -5489,7 +5494,11 @@ fn run_transfer(
     ] {
         // A local receiver's reply says nothing about the link.
         if remote {
-            round_trip = round_trip.max(control.take_timed_round_trip());
+            let time = control.take_timed_round_trip();
+            if let Some(time) = time {
+                control.set_round_trip(time);
+            }
+            round_trip = round_trip.max(time);
         }
     }
     #[cfg(debug_assertions)]

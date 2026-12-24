@@ -5072,6 +5072,7 @@ impl FsOps {
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::GaveUp(_)
+            | Request::IsFar
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
