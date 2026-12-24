@@ -1459,11 +1459,19 @@ fn sent_with_an_older_version(tree: &Tmp, options: &[&str]) -> u64 {
 }
 
 /// A pull with `--sparse` keeps the source's hole where the older version holds
-/// zeros. A clone shares the older version's blocks instead.
+/// zeros. A clone shares the older version's blocks instead. On ZFS there is
+/// none.
 #[test]
 fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
+    let mut without_clone = Vec::new();
     // Only debug builds can be told not to clone.
-    for clones in [!cfg!(debug_assertions), true] {
+    if cfg!(debug_assertions) {
+        without_clone.push(Some("SYQ_TEST_BASIS_CLONE_UNSUPPORTED"));
+        if cfg!(target_os = "linux") {
+            without_clone.push(Some("SYQ_TEST_DESTINATION_ZFS"));
+        }
+    }
+    for without_clone in without_clone.into_iter().chain([None]) {
         let tree = Tmp::new();
         let zeros = vec![0; 8 << 20];
         fixture(&tree, "old/item", &zeros);
@@ -1472,8 +1480,8 @@ fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
         data[5 << 20] = 1;
         fixture(&tree, "src/item", &data);
         let mut pull = ssh_pull_command(&tree, "--link-dest=old");
-        if !clones {
-            pull.env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1");
+        if let Some(variable) = without_clone {
+            pull.env(variable, "1");
         }
         let output = pull
             .args(["--sparse", "--results-fd=1", "--srcs-in"])
@@ -1488,7 +1496,10 @@ fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
         let sent = result["bytes_transferred"].as_u64().unwrap();
         assert!(sent <= 256 << 10, "{sent}");
         let own = tree.path("dst/item").metadata().unwrap().blocks() * 512;
-        assert!(clones || own <= 1 << 20, "{own}");
+        assert!(
+            without_clone.is_none() || own <= 1 << 20,
+            "{without_clone:?} {own}"
+        );
     }
 }
 

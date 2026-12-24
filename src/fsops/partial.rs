@@ -1603,9 +1603,13 @@ impl FsOps {
                     .span(crate::transfer_observations::Stage::FilesystemCopy);
                 if final_donor {
                     let donor = input.metadata()?;
+                    // Several workers write into the stage next, which ZFS
+                    // may not take in a file that was just cloned
+                    // (openzfs/zfs#19739).
                     #[cfg(target_os = "linux")]
-                    let cloned =
-                        reusable > 0 && super::basis_copy::try_clone(input, &output, reusable);
+                    let cloned = reusable > 0
+                        && shares_blocks_safely(&output)
+                        && super::basis_copy::try_clone(input, &output, reusable);
                     #[cfg(not(target_os = "linux"))]
                     let cloned = false;
                     // APFS was tried before creating the sidecar. Without a

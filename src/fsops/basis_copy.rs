@@ -268,8 +268,8 @@ pub(super) fn copy_extent(input: &File, output: &File, start: u64, end: u64) -> 
     DonorCopy::new(input, output).extent(start, end)
 }
 
-#[cfg(test)]
-fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
+/// The same without the kernel's help.
+pub(super) fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
     DonorCopy::new(input, output).buffered(start, end)
 }
 
