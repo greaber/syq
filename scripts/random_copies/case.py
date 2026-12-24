@@ -10,7 +10,7 @@ import sys
 
 from . import faults
 from .commands import nested, random_op, respell, utf8
-from .judge import Judge
+from .judge import Judge, refused
 from .model import expect, folded
 from .processes import clear_processes
 from .trees import (Node, look, mutate_into_destination, parent_of, random_tree, write_file,
@@ -40,9 +40,6 @@ while [ "$#" -gt 0 ]; do
 done
 shift
 """ + REMOTE
-# Failures that a random command can deserve although the model does not foresee them.
-REFUSALS = ("same entry", "map to the same destination", "refusing to clobber", "both claim",
-            "look like the same file")
 
 
 class Case(Judge):
@@ -131,6 +128,10 @@ class Case(Judge):
                 seen.add(folded(path))
             for path in clashes:
                 del self.src_tree[path]
+        if self.mounted or self.fault_kind in ("any", "cut"):
+            # Thousands of tiny requests take longer than a case may on a slow way.
+            op.args = [re.sub(r"\brequest-size=(512|4K)\b", "request-size=64K", arg) if isinstance(arg, str) else arg
+                       for arg in op.args]
         named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
         if any(path and path not in self.src_tree for path in named) or (self.folds and op.ignore):
             op.sources, op.exact, op.ignore, op.mapping = [("in", b"")], False, [], None
@@ -208,7 +209,9 @@ class Case(Judge):
                 where = self.src
             else:
                 tree = mutate_into_destination(rng, dict(sorted(wanted.items())), 20 << 20)
-                write_tree(where, plain(tree) if self.fat else tree)
+                if self.fat:
+                    tree = plain(tree)
+                write_tree(where, respell(rng, tree) if self.folds else tree)
             op.args += [b"--link-dest=" + where]
             op.snapshots.append(where)
 
@@ -313,7 +316,7 @@ class Case(Judge):
     def check(self):
         """What kind of result this is, everything that is wrong, and the command's messages."""
         op = self.op
-        op.snapshots = [look(where) for where in op.snapshots]
+        op.snapshots = [look(where, op.canon) for where in op.snapshots]
         self.before = src, dst, _ = self.look()
         model = expect(op, src, dst)
         self.say("command: " + " ".join(show(a) for a in self.cmd) + (" (as user)" if op.user else ""))
@@ -334,7 +337,7 @@ class Case(Judge):
         wrong += self.judge_failure(model, src, dst, *after[:2])
         if model.fails:
             kind = "expected failure"
-        elif fault.active or any(refusal in text for refusal in REFUSALS):
+        elif fault.active or refused(text):
             kind = "failure"
         else:
             kind = "unexpected failure"
@@ -365,7 +368,7 @@ class Case(Judge):
             wrong += self.judge_success(model, src2, dst2, second=True)
         else:
             wrong += self.judge_failure(middle, src, after[1], src2, dst2)
-            if not model.fails and not wrong:
+            if not model.fails and not refused(text) and not wrong:
                 kind += ", and again"
         return kind, ["again: " + w for w in wrong], text
 

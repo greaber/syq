@@ -9,7 +9,7 @@ A case is a random source and destination (hard links, symlinks, sparse files, o
 older and newer versions, leftovers of earlier copies), a random command with random options,
 and perhaps something that goes wrong. The tester reads both sides itself and works out what
 should be left without asking syq. After a failure it also runs the command again, which has to
-finish the job. Everything about a case follows from its seed and the options that choose from
+finish the job. A command that fails and leaves nothing wrong only counts as unexplained. Everything about a case follows from its seed and the options that choose from
 routes, faults and places. Only the moment at which something goes wrong can differ.
 
 Every case runs in a sandbox: user, mount, process and network namespaces of its own, where
@@ -95,7 +95,7 @@ def start_sshd(options):
 
 def work(options):
     """Inside a sandbox: run cases, and print a line of JSON about each."""
-    if not os.path.ismount("/mnt") or not os.path.exists("/mnt/syq"):
+    if os.getpid() != 1 or not os.path.ismount("/mnt") or not os.path.exists("/mnt/syq"):
         raise ToolError("a worker runs only in the sandbox that this script makes")
     account = pwd.getpwuid(int(Path("/proc/self/uid_map").read_text().split()[1]))
     options.account = {"HOME": account.pw_dir, "USER": account.pw_name, "LOGNAME": account.pw_name}
@@ -243,8 +243,10 @@ def main():
     for record in [*wrong[:5], *errors[:2]]:
         report(record)
     if records:
-        print(f"\nFailures to look at: {found}")
+        print(f"\nDetails: {found}")
     print(f"{sum(totals.values())} cases, {len(wrong)} wrong, {len(errors)} errors of the tester")
+    if unexplained := len(records) - len(wrong) - len(errors):
+        print(f"{unexplained} commands failed for reasons the model does not know, but left nothing wrong")
     if broken:
         raise ToolError(f"{broken} sandboxes failed")
     return bool(wrong or errors)

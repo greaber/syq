@@ -5,6 +5,13 @@ from .commands import nested
 from .model import expect, identity, linkable, same_time, temporary
 
 UMASK = 0o022
+# Failures that a random command can deserve although the model does not foresee them.
+REFUSALS = ("same entry", "map to the same destination", "refusing to clobber", "both claim",
+            "look like the same file")
+
+
+def refused(text):
+    return any(refusal in text for refusal in REFUSALS)
 
 
 class Judge:
@@ -184,9 +191,9 @@ class Judge:
         named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
         if any(path and path not in after_src for path in named):
             return "source gone", wrong
-        if code != 0:
-            return "failure, and again", wrong
         again = expect(op, after_src, after_dst)
+        if code != 0:
+            return "failure" if again.fails or refused(text) else "failure, and again", wrong
         for path, origin in again.origin.items():
             new, was, between, now = after_src[origin], dst.get(path), after_dst.get(path), final.get(path)
             if now is None and self.missing(again, after_src, final, path):

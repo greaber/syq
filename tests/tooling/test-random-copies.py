@@ -160,8 +160,14 @@ class RandomCopiesTests(unittest.TestCase):
         run.terminate()
         run.wait(30)
         self.assertEqual(list(place.iterdir()), [])
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(run.pid, 0)
+        # The processes of a killed sandbox take a moment to end.
+        for _ in range(1000):
+            try:
+                os.killpg(run.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.01)
+        self.fail("a sandbox goes on")
 
     def test_a_worker_refuses_to_run_outside_a_sandbox(self):
         run = subprocess.run([sys.executable, SCRIPTS / "random-copies.py", "--worker", "0"],
