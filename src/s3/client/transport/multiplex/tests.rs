@@ -333,8 +333,8 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
         .unwrap();
     assert!(futures_util::poll!(&mut driver).is_pending());
     let result = tokio::time::timeout(
-        CONNECT_TIMEOUT * 2,
-        put(stream, SdkBody::from("body"), response, &client),
+        BODY_IDLE_TIMEOUT * 2,
+        put(stream, SdkBody::from("body"), response, 4),
     )
     .await
     .expect("PUT must time out waiting for admission");
@@ -342,22 +342,53 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_put_blocked_on_flow_control_can_be_rejected_but_cannot_succeed() {
+async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
     use tokio::io::AsyncWriteExt;
-    for success in [true, false] {
+    for window in [0, 2] {
         let (wire, mut peer) = tokio::io::duplex(8192);
-        let (mut client, mut driver) = h2::client::handshake(wire).await.unwrap();
-        // SETTINGS_INITIAL_WINDOW_SIZE = 0. No DATA can go out.
-        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+        let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, window])
             .await
             .unwrap();
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, stream) = client.send_request(request, false).unwrap();
-        let send = put(stream, SdkBody::from("body"), response, &client);
+        let send = put(stream, SdkBody::from("body"), response, 4);
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
+        tokio::time::advance(BODY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        if window > 0 {
+            // Progress during the first interval buys another interval.
+            assert!(futures_util::poll!(&mut send).is_pending());
+        }
+        let result = tokio::time::timeout(BODY_IDLE_TIMEOUT * 2, send)
+            .await
+            .unwrap();
+        assert!(result.unwrap_err().is_timeout());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_put_can_be_rejected_but_cannot_succeed_before_the_driver_sends_it() {
+    use tokio::io::AsyncWriteExt;
+    for (window, success) in [(4, true), (4, false), (0, true), (0, false)] {
+        let (wire, mut peer) = tokio::io::duplex(8192);
+        let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+        // Either queue the whole body or have no credit at all.
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, window])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let request = Request::put("https://example.test/a").body(()).unwrap();
+        let (response, stream) = client.send_request(request, false).unwrap();
+        // Flush only the headers.
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let send = put(stream, SdkBody::from("body"), response, 4);
+        tokio::pin!(send);
+        // Let the client queue DATA. Hold the driver
+        // until the peer has sent its response and reset.
+        assert!(futures_util::poll!(&mut send).is_pending());
         // Waiting for connection credit on a slow uplink can outlast
         // the connection timeout even when streams are being accepted.
         tokio::time::advance(CONNECT_TIMEOUT * 2).await;
@@ -377,7 +408,9 @@ async fn a_put_blocked_on_flow_control_can_be_rejected_but_cannot_succeed() {
             .await
             .unwrap();
         if success {
-            assert!(result.unwrap_err().is_user());
+            use aws_sdk_s3::{error::SdkError, operation::put_object::PutObjectError};
+            let error = SdkError::<PutObjectError>::dispatch_failure(result.unwrap_err());
+            assert!(!crate::s3::transfer::retryable(&error));
         } else {
             assert_eq!(result.unwrap().status(), 412);
         }

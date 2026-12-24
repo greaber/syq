@@ -9,7 +9,7 @@ use super::{
     ConnectionMetadata, ConnectorError, HttpResponse, HttpsConnector, SdkBody, Service, Stream,
     TokioIo, CONNECT_TIMEOUT,
 };
-use crate::s3::tuning::FIRST_TRIP as SMALL;
+use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
@@ -89,6 +89,20 @@ fn signed_authority(request: &mut Request<SdkBody>) -> Result<(), ConnectorError
     Ok(())
 }
 
+fn put_size(request: &Request<SdkBody>) -> Option<usize> {
+    if request.method() != Method::PUT {
+        return None;
+    }
+    request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<usize>()
+        .ok()
+        .filter(|&size| (1..=SMALL as usize).contains(&size))
+}
+
 fn eligible(request: &Request<SdkBody>) -> bool {
     if request.uri().scheme_str() != Some("https") {
         return false;
@@ -101,12 +115,7 @@ fn eligible(request: &Request<SdkBody>) -> bool {
         }
         Method::PUT => {
             OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false) && {
-                headers
-                    .get(http::header::CONTENT_LENGTH)
-                    .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
-                    // A nonempty body gives us an admission signal from
-                    // flow control. Empty PUTs keep using HTTP/1.1.
-                    .is_some_and(|size| (1..=SMALL).contains(&size))
+                put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {
                         query.split('&').any(|pair| pair.starts_with("uploadId="))
@@ -191,7 +200,7 @@ impl Origin {
 
 #[derive(Debug)]
 struct Socket {
-    sender: h2::client::SendRequest<Bytes>,
+    sender: h2::client::SendRequest<UploadData>,
     responded: AtomicBool,
     busy: AtomicUsize,
     retired: AtomicBool,
@@ -423,17 +432,17 @@ impl Turn {
             socket.retired.store(true, Relaxed);
             return http1(&usual, request, reuse).await;
         }
-        let upload = request.method() == Method::PUT;
+        let upload = put_size(&request);
         signed_authority(&mut request)?;
         self.pending = true;
         *request.version_mut() = http::Version::HTTP_2;
         let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());
         let (response, stream) = sender
-            .send_request(Request::from_parts(head, ()), !upload)
+            .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
-        let response = if upload {
-            put(stream, body, response, &socket.sender).await?
+        let response = if let Some(size) = upload {
+            put(stream, body, response, size).await?
         } else {
             drop(stream);
             response.await.map_err(failure)?
@@ -455,76 +464,87 @@ impl Turn {
     }
 }
 
-/// A service can reject a PUT before reading its body and reset the stream
-/// immediately afterwards. Preserve that response, including precondition
-/// failures. A success before we could send all the bytes is never valid.
+/// Sending a DATA frame only queues its bytes. If a peer answers and
+/// resets before the driver takes them, h2 keeps the response and drops
+/// the queued frame. Count what the driver actually consumes.
+struct UploadData(Bytes, Arc<AtomicUsize>);
+impl bytes::Buf for UploadData {
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
+    fn chunk(&self) -> &[u8] {
+        &self.0
+    }
+    fn advance(&mut self, n: usize) {
+        self.0.advance(n);
+        self.1.fetch_add(n, Relaxed);
+    }
+}
+
+/// Preserve a service rejection even if it resets the stream immediately
+/// afterwards. Never accept or replay a premature success.
 async fn put(
-    mut stream: h2::SendStream<Bytes>,
+    mut stream: h2::SendStream<UploadData>,
     mut body: SdkBody,
     mut response: h2::client::ResponseFuture,
-    connection: &h2::client::SendRequest<Bytes>,
+    size: usize,
 ) -> Result<http::Response<h2::RecvStream>, ConnectorError> {
     use futures_util::FutureExt;
     let failure = |error: h2::Error| ConnectorError::io(error.into());
+    let sent = Arc::new(AtomicUsize::new(0));
     let send = async {
-        // A sender can be ready even when the stream it just queued
-        // cannot open. h2 grants capacity only to admitted streams.
-        // Check for a peer that stopped admitting streams. A healthy
-        // slow upload may wait longer for shared connection credit.
-        let mut first = true;
+        // These bodies are already buffered and at most SMALL bytes.
+        // Leave flow control and splitting frames to h2.
         loop {
             let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
-            let Some(frame) = frame else {
-                return stream.send_data(Bytes::new(), true).map_err(failure);
+            let done = frame.is_none() || body.is_end_stream();
+            let data = match frame {
+                None => Bytes::new(),
+                Some(frame) => frame
+                    .map_err(ConnectorError::user)?
+                    .into_data()
+                    .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?,
             };
-            let mut data = frame
-                .map_err(ConnectorError::user)?
-                .into_data()
-                .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?;
-            while !data.is_empty() {
-                stream.reserve_capacity(data.len());
-                let grant = poll_fn(|cx| stream.poll_capacity(cx));
-                let granted = if first {
-                    match tokio::time::timeout(CONNECT_TIMEOUT, grant).await {
-                        Ok(grant) => grant,
-                        Err(_) if connection.current_max_send_streams() == 0 => {
-                            return Err(ConnectorError::timeout(ConnectTimedOut.into()));
-                        }
-                        Err(_) => continue,
-                    }
-                } else {
-                    grant.await
-                };
-                let n = granted
-                    .ok_or_else(|| ConnectorError::io("upload stream closed".into()))?
-                    .map_err(failure)?;
-                first = false;
-                let chunk = data.split_to(n.min(data.len()));
-                let end = data.is_empty() && body.is_end_stream();
-                stream.send_data(chunk, end).map_err(failure)?;
-                if end {
-                    return Ok(());
-                }
+            stream
+                .send_data(UploadData(data, sent.clone()), done)
+                .map_err(failure)?;
+            if done {
+                break;
             }
         }
+        // A peer can cut the stream count or stop granting credit at
+        // any point. Bound inactivity, never the total upload duration
+        // or the service's response time after all bytes have gone.
+        let mut last = sent.load(Relaxed);
+        while last < size {
+            tokio::time::sleep(BODY_IDLE_TIMEOUT).await;
+            let now = sent.load(Relaxed);
+            if now == last {
+                return Err(ConnectorError::timeout(
+                    "HTTP/2 upload stopped making progress".into(),
+                ));
+            }
+            last = now;
+        }
+        Ok(())
     };
-    let early = tokio::select! {
+    let received = tokio::select! {
         biased;
         received = &mut response => received,
-        sent = send => match sent {
-            Ok(()) => return response.await.map_err(failure),
-            // The response can arrive between polling it and the send
+        result = send => match result {
+            Ok(()) => response.await,
+            // A response can arrive between polling it and the send
             // failing on the reset. Check it once more in that case.
             Err(error) => response.now_or_never().ok_or(error)?,
         }
-    };
-    let early = early.map_err(failure)?;
-    if early.status().is_success() {
-        return Err(ConnectorError::user(
-            "S3 accepted an object before all of it was sent".into(),
+    }
+    .map_err(failure)?;
+    if received.status().is_success() && sent.load(Relaxed) != size {
+        return Err(crate::s3::retry::Permanent::connector(
+            "S3 accepted an object before all of it was sent",
         ));
     }
-    Ok(early)
+    Ok(received)
 }
 
 impl Socket {
