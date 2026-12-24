@@ -6280,15 +6280,16 @@ impl Planner<'_> {
                 };
             for (base, warning) in warnings {
                 let directory = warning.path.as_ref().map(|path| join(&base, path));
-                // Pruning keeps it, whatever another account's copy left in it,
-                // unless the source has one of that name, too.
-                let is_kept = |directory: &PathBytes| {
+                // Pruning keeps what another account's copy staged files in,
+                // whatever is in it. But if the source has a directory with
+                // such a name, too, this could be its copy.
+                let stages = |directory: &PathBytes| {
                     let name = directory.rsplit(|&c| c == b'/').next();
                     name.is_some_and(|name| {
                         crate::fsops::is_stage_directory_name(OsStr::from_bytes(name))
-                    }) && !walk.seen.contains_key(directory)
+                    })
                 };
-                if directory.as_ref().is_some_and(is_kept) {
+                if directory.as_ref().is_some_and(stages) && !walk.seen.keys().any(stages) {
                     continue;
                 }
                 self.delete_walk_failed = true;

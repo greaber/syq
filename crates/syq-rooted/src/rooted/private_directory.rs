@@ -4,7 +4,7 @@
 //! that was created here, whatever its name leads to by then. The directory
 //! is removed when it is dropped, by when it has to be empty.
 use super::{
-    component_cstring, open_directory_at, unlink_at, RelativePath, Root, SiblingDirectory,
+    component_cstring, open_directory_at, own_uid, unlink_at, RelativePath, Root, SiblingDirectory,
 };
 use crate::sys::{open_at, proc_fd_path, retry_zero};
 use anyhow::{bail, ensure, Result};
@@ -13,13 +13,18 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct PrivateDirectory {
     directory: File,
-    /// The owner that it shows. A mount can show another one than this account
-    /// for everything that is ours.
+    /// The owner that it shows.
     owner: u32,
+    /// Whether that is known to be us. Whoever can write to the parent can
+    /// have put another directory in the place of the new one before it was
+    /// opened. But a mount can show another owner than this account for
+    /// everything that is ours, as a new file tells.
+    ours: AtomicBool,
     entry: Entry,
 }
 
@@ -62,23 +67,26 @@ impl PrivateDirectory {
             metadata.mode() & 0o077 == 0,
             "a new directory is open to others"
         );
+        let owner = metadata.uid();
         Ok(Self {
             directory,
-            owner: metadata.uid(),
+            owner,
+            ours: AtomicBool::new(owner == own_uid()),
             entry,
         })
     }
 
-    /// Create the file `name` for writing. Nobody else creates any here, so
-    /// that this does not insist on a new one, which costs an NFS client a
-    /// further request.
-    ///
-    /// Whoever can write to the parent can have put another directory in the
-    /// place of the new one before that was opened. The file then shows
-    /// another owner than the directory, and is not used.
+    /// Create the file `name` for writing. This fails in somebody else's
+    /// directory. In ours nobody else creates any, so that there it does not
+    /// insist on a new one, which costs an NFS client a further request.
     pub fn create_file(&self, name: &[u8], mode: u32) -> Result<(File, Metadata)> {
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let ours = self.ours.load(Ordering::Relaxed);
+        let flags = libc::O_WRONLY
+            | libc::O_CREAT
+            | if ours { 0 } else { libc::O_EXCL }
+            | libc::O_NOFOLLOW
+            | libc::O_NOCTTY
+            | libc::O_CLOEXEC;
         let name = component_cstring(name);
         let file = open_at(self.directory.as_raw_fd(), &name, flags, mode & 0o777)?;
         let as_asked = |created: &Metadata| {
@@ -92,6 +100,7 @@ impl PrivateDirectory {
             let _ = unlink_at(self.directory.as_raw_fd(), &name, 0);
             bail!("a new file is not as it was asked for");
         };
+        self.ours.store(true, Ordering::Relaxed);
         Ok((file, created))
     }
 
@@ -229,12 +238,20 @@ mod tests {
         let root = Root::open(tree.path()).unwrap();
         let own = root.create_private_directory(&relative("own"));
         let mut own = own.unwrap().unwrap();
+        let names = || fs::read_dir(tree.path().join("own")).unwrap().count();
         // As if somebody else's had been opened.
-        own.owner += 1;
+        (own.owner, own.ours) = (own.owner + 1, false.into());
         assert!(own.create_file(b"file", 0o600).is_err());
-        assert_eq!(fs::read_dir(tree.path().join("own")).unwrap().count(), 0);
+        assert_eq!(names(), 0);
+        // A file that was there before tells nothing, and is not used.
         own.owner -= 1;
+        fs::write(tree.path().join("own/file"), b"").unwrap();
+        assert!(own.create_file(b"file", 0o600).is_err());
+        assert_eq!(names(), 1);
+        own.remove_file(b"file").unwrap();
+        // A new one shows that a mount shows this owner for what is ours.
         assert!(own.create_file(b"file", 0o600).is_ok());
+        assert!(own.ours.load(Ordering::Relaxed));
         own.remove_file(b"file").unwrap();
     }
 
