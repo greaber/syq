@@ -72,6 +72,8 @@ struct Destination {
     source_meta: Option<crate::proto::Meta>,
     metadata: super::metadata::Policy,
     existed: bool,
+    /// The stage stays after a failure, for a later run to go on with.
+    kept: bool,
 }
 impl Destination {
     /// The file whose mode the stage takes, keeping the set-ID bits its
@@ -84,7 +86,9 @@ impl Destination {
 }
 impl Drop for Destination {
     fn drop(&mut self) {
-        let _ = self.root.unlink(&self.temporary);
+        if !self.kept {
+            let _ = self.root.unlink(&self.temporary);
+        }
         crate::fsops::forget_sidecar(self.identity);
     }
 }
@@ -260,6 +264,7 @@ impl FileSession {
                     source_meta,
                     metadata,
                     existed,
+                    kept: false,
                 }),
                 created,
             )
@@ -564,6 +569,17 @@ pub(crate) enum StreamWrite {
     Written(u64),
 }
 
+/// Where the stage of a download is.
+pub(crate) struct StagePlace {
+    pub root: std::sync::Arc<Root>,
+    pub target: RelativePath,
+    pub stage: RelativePath,
+    /// The device and inode of the stage.
+    pub identity: (u64, u64),
+    /// If the download fails, the stage stays for a later run.
+    pub keep: std::cell::Cell<bool>,
+}
+
 /// Stream directly into a local destination using the same placement checks,
 /// private stage and publication path as descriptor downloads.
 pub(crate) fn write_local_stream(
@@ -572,7 +588,7 @@ pub(crate) fn write_local_stream(
     placement: &StreamPlacement,
     source_meta: Option<crate::proto::Meta>,
     check_cancelled: impl Fn() -> Result<()>,
-    write: impl FnOnce(&mut File) -> Result<u64>,
+    write: impl FnOnce(&mut File, &StagePlace) -> Result<u64>,
 ) -> Result<StreamWrite> {
     let mut slot = None;
     let mut ops = crate::fsops::FsOps::default();
@@ -613,7 +629,17 @@ pub(crate) fn write_local_stream(
         destination.mode &= !0o6000;
         destination.replaced = None;
     }
-    let size = write(&mut stage.file)?;
+    let destination = (stage.destination.as_mut()).context("missing download destination")?;
+    let place = StagePlace {
+        root: destination.root.clone(),
+        target: destination.target.clone(),
+        stage: destination.temporary.clone(),
+        identity: destination.identity,
+        keep: std::cell::Cell::new(false),
+    };
+    let written = write(&mut stage.file, &place);
+    destination.kept = written.is_err() && place.keep.get();
+    let size = written?;
     let label = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
     crate::fsops::check_destination_writes(&stage.file, label)?;
     FileSession::handle(
