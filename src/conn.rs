@@ -765,8 +765,7 @@ fn is_ssh_connect_error(error: &anyhow::Error) -> bool {
 
 fn retry_upload_on_control(error: &anyhow::Error) -> bool {
     is_ssh_connect_error(error)
-        || (is_worker_initialization_error(error)
-            && wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::NotFound)))
+        || wire_error_of(error).is_some_and(|e| e.io_kind == Some(WireIoKind::NotFound))
 }
 
 pub(crate) fn is_ssh_authorization_fallback_error(error: &anyhow::Error) -> bool {
@@ -1368,7 +1367,7 @@ impl RemoteConn {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(read_ahead, &ConnectionRole::Control);
-        let output = answers(session.stdout);
+        let output = given_up.control_input(answers(session.stdout));
         let (rx, reader, batch_receipts) =
             spawn_observed_reader(output, replies, None, observation.clone())?;
         let input: Box<dyn Write + Send> = Box::new(session.stdin);
@@ -5242,6 +5241,10 @@ impl RemoteSpec {
                     ),
                     None => (output, Box::new(input)),
                 };
+            let input = match role {
+                ConnectionRole::Control => self.given_up.control_input(input),
+                _ => input,
+            };
             let reader = spawn_opening_reader(
                 input,
                 replies,
@@ -6142,13 +6145,21 @@ impl RemoteConn {
                     ssh_worker_ticket,
                 });
             }
-            // The helper could not find this copy's receiver on its host.
-            // Keep this a worker initialization failure for ordinary workers.
+            // The worker did not find the helper that the control connection
+            // started. If that is open, the login may have reached another of
+            // several machines with this name, and the next one may not.
             Ok(Response::EndpointError(error))
                 if worker && error.io_kind == Some(WireIoKind::NotFound) =>
             {
-                return Err(endpoint_error(error))
-                    .context(WorkerInitializationError(self.label.clone()))
+                let error = endpoint_error(error);
+                return Err(if self.given_up.control_is_open() {
+                    error.context(self.label.clone())
+                } else {
+                    error.context(WorkerInitializationError(format!(
+                        "{}: the connection that this copy started with has ended",
+                        self.label
+                    )))
+                });
             }
             Ok(Response::Err(error)) => {
                 let message = format!("{}: {error}", self.label);

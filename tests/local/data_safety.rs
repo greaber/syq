@@ -3342,3 +3342,77 @@ fn sources_with_one_name_find_each_other_where_case_is_ignored() {
     let expected = "first\nfirst\ndirectory\nfirst\n".repeat(2);
     assert_eq!(stdout, expected, "{output:?}");
 }
+
+/// `/proc`, like some FUSE filesystems, shows files that have contents with a size
+/// of 0. A copy of one would be empty, and a move would then remove it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_is_not_empty_as_its_size_says_fails() {
+    const REFUSED: &str = "its size is shown as 0, but it has contents";
+    let t = Tmp::new();
+    write(&t.path("empty"), b"");
+    write(&t.path("full"), b"contents");
+    let sources = [
+        "/proc/version",
+        &t.s("empty"),
+        &t.s("full"),
+        "/proc/loadavg",
+    ];
+    let rsh = fake_rsh(&t);
+    let syq = env!("CARGO_BIN_EXE_syq");
+    let server = [
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--syq-path",
+        syq,
+        "--no-tcp",
+    ];
+    for (case, before, after) in [
+        ("local", &[][..], &[][..]),
+        ("ranges", &["--performance-tuning", "copy-path=ranges"], &[]),
+        ("limited", &["--resource-limits", "bandwidth=100M"], &[]),
+        ("upload", &server, &["--to", "server"]),
+        (
+            "download",
+            &[&server[..], &["--from", "server"]].concat(),
+            &[],
+        ),
+        ("again", &[], &[]),
+    ] {
+        let into = t.path(if case == "again" { "local" } else { case });
+        if case == "again" {
+            // An empty copy from before is no match.
+            write(&into.join("version"), b"");
+        }
+        let copied = Command::new(syq)
+            .args(["cp", "--no-progress", "--compare", "hash"])
+            .args(before)
+            .args(sources)
+            .args(after)
+            .arg("--into")
+            .arg(&into)
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .run()
+            .unwrap();
+        assert_eq!(copied.status.code(), Some(23), "{case}: {copied:?}");
+        let errors = stderr_of(&copied);
+        assert_eq!(errors.matches(REFUSED).count(), 2, "{case}: {errors}");
+        assert_eq!(read(&into.join("empty")), b"", "{case}");
+        assert_eq!(read(&into.join("full")), b"contents", "{case}");
+        assert!(!into.join("loadavg").exists(), "{case}");
+    }
+    let moved = Command::new(syq)
+        .args(["mv", "/proc/version", &t.s("full"), "--into", &t.s("moved")])
+        .run()
+        .unwrap();
+    assert_eq!(moved.status.code(), Some(23), "{moved:?}");
+    assert_eq!(read(&t.path("full")), b"contents");
+    let streamed = Command::new(syq)
+        .args(["cp", "/proc/version", "--as-fd", "1"])
+        .run()
+        .unwrap();
+    assert!(!streamed.status.success(), "{streamed:?}");
+    assert!(stderr_of(&streamed).contains(REFUSED), "{streamed:?}");
+}

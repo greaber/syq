@@ -10,7 +10,7 @@ pub(super) struct Candidate {
     size: u64,
     path: Vec<u8>,
     // An S3 marker retains its trailing slash; local directories do not.
-    key: Option<String>,
+    pub(super) key: Option<String>,
     kind: &'static str,
     identity: Option<(u64, u64)>,
 }
@@ -37,6 +37,48 @@ impl Candidate {
     }
 }
 
+/// Claim what the walk `found` where its names ignore case or how letters are
+/// composed, and the claim leads there although the walk did not come across it
+/// in that spelling.
+fn keep_other_spellings(
+    plan: &mut Plan,
+    root: &Root,
+    found: &[Candidate],
+    seen: &BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let unseen = |path: &&[u8]| !seen.contains(*path);
+    if !plan.claimed_paths().any(|path| unseen(&path)) {
+        return Ok(());
+    }
+    let mut alike = crate::transfer::spelling::Alike::new();
+    let mut extras: HashMap<u64, Vec<&[u8]>> = HashMap::new();
+    // Also what stays for what is in it, but would lose the rest.
+    for extra in found.iter().filter(|c| !plan.shields(&c.path)) {
+        let number = alike.path(&extra.path);
+        extras.entry(number).or_default().push(&extra.path);
+    }
+    if extras.is_empty() {
+        return Ok(());
+    }
+    let mut same = Vec::new();
+    for claim in plan.claimed_paths().filter(unseen) {
+        if let Some(extras) = extras.get(&alike.path(claim)) {
+            if metadata_optional(root, &RelativePath::new(claim)?)?.is_some() {
+                let shields = plan.shields(claim);
+                same.extend(extras.iter().map(|path| (*path, shields)));
+            }
+        }
+    }
+    for (path, shields) in same {
+        // What is beneath a protected name is protected, too.
+        match shields {
+            true => plan.protect(path),
+            false => plan.claim(path),
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Delete the destination-only objects that a copy which plans as it
     /// lists found, as [`Self::prune`] deletes those it finds: nothing when
@@ -47,6 +89,7 @@ impl Engine {
         if !self.admit_deletions(&found)? {
             return Ok(());
         }
+        self.refuse_deleting_sources(&found).await?;
         if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
@@ -134,6 +177,7 @@ impl Engine {
         if !self.admit_deletions(&found)? {
             return Ok(());
         }
+        self.refuse_deleting_sources(&found).await?;
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
         } else if self.args.dry_run {
@@ -273,7 +317,7 @@ impl Engine {
                 }
             }
         }
-        let mut found = Vec::new();
+        let mut found: Vec<Candidate> = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
             if let Some((dst, directories)) = local {
@@ -412,6 +456,9 @@ impl Engine {
             if !plan.keeps(&c.path) && c.identity.is_some_and(|id| identities.contains(&id)) {
                 plan.protect(&c.path);
             }
+        }
+        if let Some((dst, _)) = local {
+            keep_other_spellings(plan, &dst.root, &found, &seen)?;
         }
         found.retain(|c| {
             if c.key.is_some() {
@@ -661,5 +708,62 @@ pub(super) fn metadata_optional(
             Ok(None)
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_claimed_in_another_spelling_is_kept_if_the_claim_leads_there() {
+        let directory = crate::test_support::tempdir().unwrap();
+        // Stands for a file system that ignores case: the claims lead somewhere, but
+        // the walk came across other names.
+        for path in ["Docs/Guide.txt", "README.md"] {
+            let path = directory.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let root = Root::open(directory.path()).unwrap();
+        let mut plan = Plan::default();
+        plan.scope(b"");
+        for claim in ["README.md", "Docs/Guide.txt", "Away", "kept"] {
+            plan.claim_file(claim.as_bytes());
+        }
+        std::fs::create_dir(directory.path().join("Skipped")).unwrap();
+        plan.protect(b"Skipped");
+        plan.claim_file(b"skipped/kept");
+        let walked = [
+            "readme.md",
+            "docs",
+            "docs/guide.txt",
+            "docs/old",
+            "away",
+            "kept",
+            "skipped",
+            "skipped/file",
+        ];
+        let candidate = |path: &&str| Candidate {
+            depth: 0,
+            size: 0,
+            path: path.as_bytes().to_vec(),
+            key: None,
+            identity: None,
+            kind: "file",
+        };
+        let found: Vec<_> = walked.iter().map(candidate).collect();
+        let seen = walked.iter().map(|path| path.as_bytes().to_vec());
+        keep_other_spellings(&mut plan, &root, &found, &seen.collect()).unwrap();
+        let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
+        let expected = [
+            "readme.md",
+            "docs",
+            "docs/guide.txt",
+            "kept",
+            "skipped",
+            "skipped/file",
+        ];
+        assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
     }
 }

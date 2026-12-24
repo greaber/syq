@@ -4,14 +4,34 @@
 //! given up (`Request::GaveUp`), and the receiver changes nothing more for them.
 
 use crate::proto::Request;
+use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The ones to one receiver, by the numbers it gave them.
 #[derive(Debug, Default)]
 pub(crate) struct GivenUp {
     numbers: Mutex<Vec<u64>>,
     count: AtomicUsize,
+    /// Held while the copy's control connection to that server is open.
+    control: Mutex<Weak<()>>,
+}
+
+impl GivenUp {
+    /// `input` of the control connection. Its reader drops it as that ends.
+    pub(super) fn control_input(&self, input: impl Read + Send + 'static) -> Box<dyn Read + Send> {
+        let open = Arc::new(());
+        *self.control.lock().unwrap() = Arc::downgrade(&open);
+        Box::new(ControlInput(input, open))
+    }
+}
+
+struct ControlInput<R>(R, #[allow(dead_code)] Arc<()>);
+
+impl<R: Read> Read for ControlInput<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(bytes)
+    }
 }
 
 /// A connection to a receiver whose work others can take over.
@@ -65,6 +85,12 @@ impl Membership {
 
     pub(super) fn set_partner(&mut self, partner: Option<Replaced>) {
         self.partner = partner;
+    }
+
+    /// Whether the control connection to that server is open, and so the
+    /// helper there that it started.
+    pub(super) fn control_is_open(&self) -> bool {
+        self.given_up.control.lock().unwrap().strong_count() > 0
     }
 
     /// This connection failed. Say so before anybody can take over its work.
