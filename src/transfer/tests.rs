@@ -49,6 +49,12 @@ fn command_hints_only_supply_exact_operands() {
     );
     assert!(earlier_partials_notice(2, false, &remote, true, b"tree")
         .ends_with("with syq clean-partials"));
+    // Where a source may be among them, only list them.
+    let notice = earlier_partials_notice(2, true, &Endpoint::local(), false, b"tree");
+    assert!(
+        notice.ends_with(" list leftover partials with: syq clean-partials -nv tree"),
+        "{notice}"
+    );
 }
 
 #[test]

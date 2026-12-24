@@ -221,9 +221,8 @@ enum Candidate {
 
 impl FsOps {
     /// Link the donor `try_snapshot` holds. Partials earlier copies left for
-    /// the name are removed with `remove_partials`, which the copy withholds,
-    /// as it does for an ordinary completion, when it writes a file named as
-    /// one of them.
+    /// the name are removed with `remove_partials`, and otherwise only reported,
+    /// as for an ordinary completion.
     pub(super) fn publish_snapshot(
         &mut self,
         path: &[u8],
@@ -260,8 +259,11 @@ impl FsOps {
             true,
         );
         let Err(error) = linked else {
-            let partials_remain =
-                remove_partials && self.remove_earlier_partials(&target) == Some(true);
+            let partials_remain = if remove_partials {
+                self.remove_earlier_partials(&target)
+            } else {
+                self.descriptor_session.partials.contains(&target)
+            } == Some(true);
             return Ok(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,

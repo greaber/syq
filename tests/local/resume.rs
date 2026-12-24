@@ -226,32 +226,46 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
     }
 }
 
-/// A source can be beside a file the copy writes, and named as a partial of
-/// it. Where that is possible, partials are reported and all stay.
+/// A file named as a partial of one the copy writes can be a source itself.
+/// Where that is possible, partials are reported and all stay.
 #[test]
 fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
     const SAVED: &str = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
-    let limit = "--resource-limits=bandwidth=1G";
-    // The command, where the source named as a partial is, and what it is
-    // copied to, if it is.
-    type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>);
-    let cases: [Case; 5] = [
-        (&[SAVED, "--as", "y"], SAVED, Some("y")),
-        (&["--follow-src", "link", "--as", "y"], SAVED, Some("y")),
+    // The command, where the source named as a partial is, what it is copied
+    // to, if it is, and where an earlier copy's partial is.
+    type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, &'a str);
+    let cases: [Case; 8] = [
+        (&["cp", SAVED, "--as", "y"], SAVED, Some("y"), "."),
         (
-            &["--mapping=mapping", "-C", "t", "--into", "."],
+            &["cp", "--follow-src", "link", "--as", "y"],
+            SAVED,
+            Some("y"),
+            ".",
+        ),
+        (
+            &["cp", "--mapping=mapping", "-C", "t", "--into", "."],
             "t/.y.syq-tmp.aaaaaaaaaaaaaaaa",
             Some("t/recovered"),
+            "t",
         ),
         // Writes sub/y beside sub/.y.syq-tmp…, which it copies too.
         (
-            &["--srcs-in", "sub", "--into", "."],
+            &["cp", "--srcs-in", "sub", "--into", "."],
             "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
             Some(SAVED),
+            "sub",
+        ),
+        // The same, with hard links to an earlier copy's file.
+        (
+            &["cp", "--link-dest=old", "--srcs-in", "sub", "--into", "."],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+            "sub",
         ),
         // One source is a link to a file beside the copy of the other.
         (
             &[
+                "cp",
                 "--if-exists=keep",
                 "--follow-src",
                 "a/y",
@@ -261,21 +275,41 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             ],
             "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
             None,
+            "dst",
+        ),
+        (
+            &["rsync", "-a", "--ignore-existing", "a/y", "a/b/", "dst/"],
+            "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            None,
+            "dst",
+        ),
+        // Only the name says that the copy writes it.
+        (
+            &["cp", "--srcs-in", "named", "--into", "dst"],
+            "named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("dst/.y.syq-tmp.aaaaaaaaaaaaaaaa"),
+            "dst",
         ),
     ];
-    for (command, source, copied) in cases {
-        for options in [&["--performance-tuning=workers=1"][..], &[], &[limit]] {
+    for (command, source, copied, beside) in cases {
+        let one = "--performance-tuning=workers=1";
+        let limit = "--resource-limits=bandwidth=1G";
+        for options in [&[one][..], &[], &[limit]] {
+            if command[0] == "rsync" && options == [one] {
+                continue;
+            }
             let t = Tmp::new();
             let data = prng(6 * 1024 * 1024 + 7, 23);
             let other = prng(6 * 1024 * 1024, 29);
             write(&t.path(source), &data);
             std::os::unix::fs::symlink(SAVED, t.path("link")).unwrap();
-            for name in ["t/x", "sub/sub/y", "a/y"] {
+            for name in ["t/x", "sub/sub/y", "old/sub/y", "a/y", "named/y"] {
                 write(&t.path(name), &other);
+                set_mtime(&t.path(name), 1_700_000_000);
             }
             std::os::unix::fs::symlink(format!("../dst/{SAVED}"), t.path("a/b")).unwrap();
             write(&t.path("dst/b"), b"kept");
-            let left = t.path(source).with_file_name(".y.syq-tmp.bbbbbbbbbbbbbbbb");
+            let left = t.path(beside).join(".y.syq-tmp.bbbbbbbbbbbbbbbb");
             write(&left, &data[..1 << 20]);
             let mapping = [("x", "t/y"), (SAVED, "t/recovered")].map(|(src, dst)| {
                 let path = |value| serde_json::json!({"encoding": "utf-8", "value": value});
@@ -285,8 +319,9 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             write(&t.path("mapping"), mapping.concat().as_bytes());
             let out = Command::new(env!("CARGO_BIN_EXE_syq"))
                 .current_dir(&t.0)
-                .args(["cp", "--no-progress"])
-                .args(command)
+                .arg(command[0])
+                .arg("--no-progress")
+                .args(&command[1..])
                 .args(options)
                 .run()
                 .unwrap();
@@ -298,7 +333,7 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             }
             assert!(left.exists(), "{context}");
             assert!(
-                stderr_of(&out).contains("left in place in case this copy read it"),
+                stderr_of(&out).contains("left in place in case this copy read or wrote it"),
                 "{context}"
             );
         }

@@ -2401,26 +2401,18 @@ impl Planner<'_> {
         if self.collision {
             return Ok(());
         }
-        if self.source_partials > 0 {
-            let mut payload = self
-                .progress
-                .partial_named_payload
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            payload.extend(
-                mapped
-                    .others
-                    .iter()
-                    .filter(|planned| {
-                        planned.e.kind == Kind::File
-                            && planned
-                                .dst
-                                .rsplit(|&byte| byte == b'/')
-                                .next()
-                                .is_some_and(|name| is_partial_name(OsStr::from_bytes(name)))
-                    })
-                    .map(|planned| planned.dst.clone()),
-            );
+        // Before any of these files is queued. A mapping can give a file named
+        // as a partial another name, or another file such a name.
+        let named_as_partial = |path: &[u8]| {
+            let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+            is_partial_name(OsStr::from_bytes(name))
+        };
+        if mapped
+            .others
+            .iter()
+            .any(|planned| named_as_partial(&planned.src) || named_as_partial(&planned.dst))
+        {
+            self.progress.partials_may_be_payload.store(true, Relaxed);
         }
         self.inspect_destination_batch(&mut mapped, early.take())?;
         match &mut self.buffer {

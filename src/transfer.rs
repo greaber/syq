@@ -5876,22 +5876,20 @@ fn run_transfer(
     // so attempt it only for local paths or matching SSH endpoints.
     let same_machine = (!srcs[0].is_remote() && !dst.is_remote())
         || (srcs[0].is_remote() && dst.is_remote() && srcs[0].same_host(dst));
-    // Where a source can be beside a file the copy writes, that file's
-    // partials are not removed: one of them can be the source. For sources in
-    // directories, the check below says whether these and the destination
-    // overlap. A named source's own name says it, unless it is a symlink that
-    // is followed.
-    if same_machine && args.follows_native_source_paths()
-        || srcs
-            .iter()
-            .any(|source| is_partial_name(OsStr::from_bytes(&source.basename())))
-    {
-        progress.partials_may_be_sources.store(true, Relaxed);
-    }
     let mut prune_overlap_unsearchable = false;
     let mut source_directories = (opts.delete && same_machine).then(SourceDirectories::default);
     if same_machine {
         let roots = source_roots.get().expect("source roots registered");
+        // A source can be beside a file the copy writes, and be named as its
+        // partial: where the check below finds that they overlap, and where a
+        // source is a link to a file in any place. The planner finds the
+        // others by name.
+        if roots
+            .iter()
+            .any(|root| root.followed_link.is_some() && !root.selection.relative().is_empty())
+        {
+            progress.partials_may_be_payload.store(true, Relaxed);
+        }
         let mut source_checks = Vec::new();
         let mut ancestry_checks = Vec::new();
         let may_prune = opts.delete
@@ -6022,7 +6020,7 @@ fn run_transfer(
                 .chain([(relations.shared, true)]);
             for (relation, checks_prune) in relations {
                 if relation != DirectoryRelation::Separate {
-                    progress.partials_may_be_sources.store(true, Relaxed);
+                    progress.partials_may_be_payload.store(true, Relaxed);
                 }
                 match relation {
                     DirectoryRelation::Separate => {}
@@ -7846,7 +7844,7 @@ fn run_transfer(
         if earlier > 0 {
             progress.eprintln(&earlier_partials_notice(
                 earlier,
-                progress.partials_may_be_sources.load(Relaxed),
+                progress.partials_may_be_payload.load(Relaxed),
                 &dst_ep,
                 args.receiver.restricted_grant.is_some(),
                 &if dst_is_dir {
@@ -8843,13 +8841,13 @@ fn report_snapshot_notices(dst: &mut dyn Conn, progress: &Progress) {
 }
 
 /// Tell the user that partial files an earlier copy left beside `files`
-/// copied files remain, as this copy may have read them or as another may be
-/// writing them, and how to remove them from `directory` at the destination. A
+/// copied files remain, and how to remove them from `directory` at the
+/// destination, or to list them where they `may_be_payload`. A
 /// command-restricted receiver does not remove files, so there the command is
 /// only named.
 fn earlier_partials_notice(
     files: usize,
-    may_be_sources: bool,
+    may_be_payload: bool,
     destination: &Endpoint,
     restricted: bool,
     directory: &[u8],
@@ -8869,8 +8867,9 @@ fn earlier_partials_notice(
         } else {
             ""
         };
+        let list = if may_be_payload { " -nv" } else { "" };
         Some(format!(
-            " with: syq clean-partials{on}{end_options} {}",
+            " with: syq clean-partials{list}{on}{end_options} {}",
             shell_word(directory)?
         ))
     };
@@ -8880,13 +8879,13 @@ fn earlier_partials_notice(
     } else {
         (format!("{files} files"), "partial files", "them")
     };
-    let (reason, condition) = if may_be_sources {
-        ("this copy read", "if it did not")
-    } else {
-        ("another copy is writing", "once none is")
-    };
+    if may_be_payload {
+        return format!(
+            "syq: {files} had {partials} from an earlier copy, left in place in case this copy read or wrote {them} as an ordinary file, or another is writing {them}; list leftover partials{command}"
+        );
+    }
     format!(
-        "syq: {files} had {partials} from an earlier copy, left in place in case {reason} {them}; {condition}, remove leftover partials{command}"
+        "syq: {files} had {partials} from an earlier copy, left in place in case another copy is writing {them}; once none is, remove leftover partials{command}"
     )
 }
 

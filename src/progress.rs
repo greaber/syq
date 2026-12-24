@@ -91,13 +91,9 @@ pub struct Progress {
     /// when this copy first prepared them, and which still do: the receiver
     /// keeps a partial another copy may still be writing.
     pub(crate) earlier_partials: Mutex<std::collections::HashSet<usize>>,
-    /// The destination paths of source files this copy writes whose names
-    /// read as partial files. The receiver must not take them for earlier
-    /// copies' partials.
-    pub(crate) partial_named_payload: Mutex<std::collections::HashSet<Vec<u8>>>,
-    /// A source of this copy can be beside a file it writes, and be named as
-    /// that file's partial. Earlier copies' partials are then only reported.
-    pub(crate) partials_may_be_sources: std::sync::atomic::AtomicBool,
+    /// A file named as an earlier copy's partial can be one this copy reads or
+    /// writes. It then only reports partials, and removes none.
+    pub(crate) partials_may_be_payload: std::sync::atomic::AtomicBool,
     /// Settled creations, mirrored here (like the deletion counters) so a
     /// fatal-error terminal record reports what the run actually did.
     pub directories_created: AtomicU64,
@@ -296,8 +292,7 @@ impl Progress {
             deletions_blocked: AtomicU64::new(0),
             in_place_refusals: Default::default(),
             earlier_partials: Default::default(),
-            partial_named_payload: Default::default(),
-            partials_may_be_sources: Default::default(),
+            partials_may_be_payload: Default::default(),
             directories_created: AtomicU64::new(0),
             symlinks_created: AtomicU64::new(0),
             specials_created: AtomicU64::new(0),

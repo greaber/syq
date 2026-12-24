@@ -2799,10 +2799,9 @@ impl Worker {
     }
 
     fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
-        let path = job.dst();
         SnapshotLink {
-            remove_partials: self.removes_partials_of(&path),
-            path,
+            path: job.dst(),
+            remove_partials: !self.progress.partials_may_be_payload.load(Relaxed),
         }
     }
 
@@ -4472,38 +4471,6 @@ impl Worker {
                 self.sched.sleep_unless_aborted(at);
             }
         }
-    }
-
-    /// Whether the receiver may remove files named as partials of the file at
-    /// `dst` once it is published: not where one can be a source of this copy,
-    /// or a source file it writes there.
-    pub(super) fn removes_partials_of(&self, dst: &[u8]) -> bool {
-        !self.progress.partials_may_be_sources.load(Relaxed)
-            && !self.writes_partial_named_payload_for(dst)
-    }
-
-    /// Whether this copy writes a source file named as a partial of the
-    /// file at `dst`, beside it.
-    fn writes_partial_named_payload_for(&self, dst: &[u8]) -> bool {
-        let payload = self
-            .progress
-            .partial_named_payload
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if payload.is_empty() {
-            return false;
-        }
-        let (parent, name) = match dst.iter().rposition(|&byte| byte == b'/') {
-            Some(at) => (&dst[..=at], &dst[at + 1..]),
-            None => (&dst[..0], dst),
-        };
-        let mut prefix = parent.to_vec();
-        prefix.push(b'.');
-        prefix.extend_from_slice(name);
-        prefix.extend_from_slice(crate::fsops::PARTIAL_MARKER.as_bytes());
-        payload
-            .iter()
-            .any(|path| path.starts_with(&prefix) && !path[prefix.len()..].contains(&b'/'))
     }
 
     pub(super) fn finalize_request(&self, job: &WorkerJob, earlier_partials: bool) -> Request {
