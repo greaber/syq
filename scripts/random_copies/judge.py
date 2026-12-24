@@ -175,7 +175,8 @@ class Judge:
             if new.kind != "file" or op.hardlinks:
                 continue
             # A file that seems unchanged by its size and time is left alone.
-            earlier = (was, between) if op.verb == "rsync" else (was,)
+            # Two versions made shortly after another can look the same there, too.
+            earlier = (was, between) if op.verb == "rsync" or op.coarse or self.fat else (was,)
             if any(old is not None and old.kind == "file" and old.size == new.size and
                    same_time(op, old.mtime, new.mtime) for old in earlier):
                 continue
