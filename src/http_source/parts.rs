@@ -204,14 +204,15 @@ impl Source {
                 *current = (link, Instant::now());
                 Ok((body, end))
             }
-            // It leads elsewhere now, or to another version.
-            Err(error) if matches!(error.downcast_ref(), Some(refusal) if !matches!(refusal, Refusal::Busy(..))) =>
-            {
+            Err(error) => {
+                if matches!(error.downcast_ref(), None | Some(Refusal::Busy(..))) {
+                    // It can be asked again soon.
+                    return Err(error);
+                }
+                // It leads elsewhere now, or to another version.
                 current.1 = Instant::now();
                 Err(refused)
             }
-            // It can be asked again soon.
-            Err(error) => Err(error),
         }
     }
 
