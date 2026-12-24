@@ -37,6 +37,9 @@ pub(crate) struct Session {
     client: Client,
     options: Options,
     authorization: Option<Arc<super::authorization::Authorization>>,
+    // Interrupt all entries without waking thousands of timers. Keep
+    // the HTTP client alive for each entry's multipart cleanup.
+    interrupt: tokio::sync::watch::Sender<bool>,
     cancellation: Arc<super::cancel::Cancellation>,
     window: Arc<Window>,
     objects: Arc<tokio::sync::Semaphore>,
@@ -83,6 +86,7 @@ impl Session {
             )),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
+            interrupt: tokio::sync::watch::Sender::new(false),
             cancellation,
             bandwidth: controls.bandwidth(),
             content_md5: content_md5.into(),
@@ -120,12 +124,31 @@ impl Session {
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
         let requests = &self.window.requests;
-        if objects > requests.capacity() {
+        // A short mapping can fit inside the initial part capacity but
+        // still need more than the starting count of multipart requests.
+        // Keep the part ceiling for large streams in the same mapping.
+        if objects > requests.limit() {
             let (initial, gradual) = super::tuning::small_object_requests(false);
-            requests.configure(initial.max(requests.limit()), objects, gradual);
+            requests.configure(
+                initial.max(requests.limit()),
+                objects.max(requests.capacity()),
+                gradual,
+            );
         }
         objects
     }
+
+    /// One group in flight and one preparing uploads or delivering
+    /// completed downloads. Follow the request controller as it grows
+    /// and backs off instead of opening the whole object window at once.
+    pub(crate) fn queued(&self) -> usize {
+        self.window.requests.room().saturating_mul(2)
+    }
+
+    pub(crate) fn interrupt(&self) {
+        self.interrupt.send_replace(true);
+    }
+
     /// One of the streams `in_all` has ended once this is dropped.
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
@@ -361,6 +384,7 @@ pub(crate) fn run(
             result = &mut interrupt => {
                 result?;
                 cancelled.store(true, Relaxed);
+                session.interrupt();
                 operation.await
             }
         }
@@ -481,9 +505,11 @@ async fn execute(
             )
             .await
         };
+        let mut interrupt = plan.session.interrupt.subscribe();
         tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|stop| *stop) => Err(anyhow::anyhow!("stream cancelled")),
             result = operation => result,
-            _ = async { while !cancelled.load(Relaxed) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(anyhow::anyhow!("stream cancelled")),
         }
     };
     if result.is_err() {
@@ -821,13 +847,16 @@ async fn upload(
                     .raw_response()
                     .is_some_and(|r| r.status().as_u16() == 412)
             {
-                accept_existing(
+                // Only a conditional conflict needs the comparison and
+                // possible metadata rewrite. Keep that state out of the
+                // future for every pending request.
+                Box::pin(accept_existing(
                     client,
                     plan,
                     &[(comparison, length)],
                     metadata.as_ref(),
                     metadata_update,
-                )
+                ))
                 .await?;
             } else {
                 return Err(error.into_service_error()).context("upload object");
@@ -935,7 +964,14 @@ async fn upload(
                 .iter()
                 .map(|(_, hash, length)| (hash.clone(), *length))
                 .collect::<Vec<_>>();
-            accept_existing(client, plan, &hashes, metadata.as_ref(), metadata_update).await?;
+            Box::pin(accept_existing(
+                client,
+                plan,
+                &hashes,
+                metadata.as_ref(),
+                metadata_update,
+            ))
+            .await?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
             return Err(error.into_service_error()).context("complete multipart upload (destination may have completed if the response was lost)");

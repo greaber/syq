@@ -242,6 +242,24 @@ struct Callbacks<'a> {
     live: usize,
 }
 
+impl Callbacks<'_> {
+    fn window(&self) -> usize {
+        let Some(slots) = self.slots.as_ref().filter(|_| self.channel.pipeline) else {
+            return self.live.max(1);
+        };
+        let queued = if self.sessions.files.is_empty() {
+            // Both storage endpoints share one request budget. Callback
+            // pairs alone have no independent network work to queue.
+            self.sessions.objects.values().next().map_or(0, |session| {
+                session.queued().min(self.sessions.object_window)
+            })
+        } else {
+            copy::batch::WINDOW
+        };
+        slots.entries(queued)
+    }
+}
+
 /// Run the callback entries concurrently over the shared sessions, adding
 /// each one's outcome to `totals`. A signal cancels the entries running and
 /// fails those not yet admitted.
@@ -285,24 +303,8 @@ fn run_callback_phase(
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
-        // The v1 client can opt in to independent admission of live
-        // callbacks and pending network work. Old clients retain their
-        // original end-to-end entry bound.
-        let window = match &shared.slots {
-            Some(slots) if shared.channel.pipeline => {
-                let queued = if shared.sessions.files.is_empty() {
-                    shared.sessions.object_window
-                } else {
-                    copy::batch::WINDOW
-                };
-                slots.entries(queued)
-            }
-            _ => shared.live.max(1),
-        };
-        let entries = stream::iter(entries)
-            .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
-            .buffer_unordered(window);
-        tokio::pin!(entries);
+        let mut pending = entries.into_iter();
+        let mut entries = stream::FuturesUnordered::new();
         let signal = async {
             tokio::select! {
                 _ = sigint.recv() => {},
@@ -311,10 +313,23 @@ fn run_callback_phase(
         };
         tokio::pin!(signal);
         loop {
+            let room = shared.window().saturating_sub(entries.len());
+            for entry in pending.by_ref().take(room) {
+                entries.push(run_callback(
+                    args,
+                    entry,
+                    &shared,
+                    &progress,
+                    cancelled.clone(),
+                ));
+            }
             let next = tokio::select! {
                 next = entries.next() => next,
                 _ = &mut signal, if !*cancel.borrow() => {
                     cancel.send_replace(true);
+                    for session in shared.sessions.objects.values() {
+                        session.interrupt();
+                    }
                     continue;
                 }
             };

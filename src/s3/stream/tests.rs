@@ -343,6 +343,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
         authorization: None,
         client,
         options: options.clone(),
+        interrupt: tokio::sync::watch::Sender::new(false),
         cancellation: Arc::default(),
         window: Arc::new(Window::new(
             &options,
@@ -535,6 +536,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
             authorization: None,
             client: client.clone(),
             options: options.clone(),
+            interrupt: tokio::sync::watch::Sender::new(false),
             cancellation: Arc::default(),
             window: Arc::new(Window::new(&options, 1, 1, None, None)),
             objects: tokio::sync::Semaphore::new(2).into(),
@@ -691,11 +693,43 @@ fn session(service: &Service, part: usize) -> Session {
         client,
         window: Arc::new(Window::new(&options, 1, 1, None, None)),
         options,
+        interrupt: tokio::sync::watch::Sender::new(false),
         cancellation: Arc::default(),
         objects: tokio::sync::Semaphore::new(1).into(),
         bandwidth: None,
         content_md5: Default::default(),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_streams_follow_request_capacity_and_stop_together() {
+    let (_, session) = service(5, 4096, Duration::from_secs(3), false);
+    for requests in [32, 512, 16] {
+        session.window.requests.configure(requests, 4096, false);
+        assert_eq!(session.queued(), 2 * requests);
+    }
+
+    // Both streams are waiting for room. Interrupting the copy must
+    // wake both without waiting for a timer or returning the permit.
+    let _hold = session.objects.acquire().await.unwrap();
+    let mut both = std::pin::pin!(async {
+        tokio::join!(
+            copy(&session, "a", input(b""), false, None),
+            copy(&session, "b", input(b"upload"), true, None),
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = &mut both => panic!("a stream started without an object permit"),
+        _ = std::future::ready(()) => (),
+    }
+    let now = tokio::time::Instant::now();
+    session.interrupt();
+    let (a, b) = both.await;
+    for result in [a, b] {
+        assert_eq!(result.unwrap_err().to_string(), "stream cancelled");
+    }
+    assert_eq!(now.elapsed(), Duration::ZERO);
 }
 
 /// Where each connection is slow, a stream uses many. On a path that one part
