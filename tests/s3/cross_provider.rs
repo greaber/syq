@@ -67,6 +67,12 @@ impl Request {
     fn writes(&self) -> bool {
         matches!(self.method.as_str(), "PUT" | "POST" | "DELETE")
     }
+    /// Whether it names the version of the object that it reads.
+    fn names_version(&self) -> bool {
+        let source = self.headers.get("x-amz-copy-source");
+        self.query.contains_key("versionId")
+            || source.is_some_and(|source| source.contains("?versionId="))
+    }
 }
 
 /// What other clients do to the objects.
@@ -170,6 +176,15 @@ struct Faults {
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
+    /// Answers about objects name this version, as in a bucket that keeps
+    /// versions. Requests that name one are refused, as by a policy without
+    /// `s3:GetObjectVersion`.
+    unreadable_version: Option<u32>,
+    /// HEADs that name it are answered all the same.
+    head_may_name_version: bool,
+    /// After the first answer to this method for this key, the same contents
+    /// are written again, which only gives them another version.
+    rewrite_after: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -501,7 +516,7 @@ fn serve_store(
         );
         return;
     }
-    state.lock().unwrap().log.push(request);
+    state.lock().unwrap().log.push(request.clone());
     if method == "PUT"
         && faults.lock().unwrap().require_content_md5
         && !headers.contains_key("content-md5")
@@ -533,6 +548,22 @@ fn serve_store(
         );
         return;
     }
+    let (version, head_may) = {
+        let faults = faults.lock().unwrap();
+        (faults.unreadable_version, faults.head_may_name_version)
+    };
+    if version.is_some() && request.names_version() && !(head_may && method == "HEAD") {
+        let error = b"<Error><Code>AccessDenied</Code></Error>";
+        return reply(&mut socket, 403, &[], error, method == "HEAD");
+    }
+    {
+        // This answer is about the version before.
+        let mut faults = faults.lock().unwrap();
+        let answered = |after: &mut (&str, &str)| *after == (method.as_str(), key.as_str());
+        if faults.rewrite_after.take_if(answered).is_some() {
+            faults.unreadable_version = version.map(|version| version + 1);
+        }
+    }
     let not_found = |socket: &mut TcpStream| {
         reply(
             socket,
@@ -547,6 +578,9 @@ fn serve_store(
             ("ETag".to_owned(), stored.etag.clone()),
             ("Last-Modified".to_owned(), stored.last_modified.to_owned()),
         ];
+        if let Some(version) = version {
+            fields.push(("x-amz-version-id".into(), version.to_string()));
+        }
         for (name, value) in &stored.headers {
             if name == "x-amz-tagging" {
                 let count = url::form_urlencoded::parse(value.as_bytes()).count();
@@ -847,6 +881,11 @@ fn serve_store(
             let Some(stored) = stored else {
                 return not_found(&mut socket);
             };
+            let class = stored.headers.get("x-amz-storage-class");
+            if class.is_some_and(|class| class == "GLACIER") {
+                let error = b"<Error><Code>InvalidObjectState</Code></Error>";
+                return reply(&mut socket, 403, &[], error, false);
+            }
             if headers
                 .get("if-match")
                 .is_some_and(|etag| *etag != stored.etag)
@@ -948,15 +987,20 @@ fn serve_store(
                 let _ = socket.write_all(second);
                 return;
             }
-            reply(&mut socket, status, &fields, &bytes, false);
-            let change = faults.lock().unwrap().change_after_get.clone();
-            if change.as_deref() == Some(key.as_str()) {
-                faults.lock().unwrap().change_after_get = None;
+            // The answer is settled, and no later request may miss the change.
+            let mut faults = faults.lock().unwrap();
+            let change = faults.change_after_get.take_if(|changed| *changed == key);
+            if change.is_some() {
+                faults.unreadable_version = version.map(|version| version + 1);
+            }
+            drop(faults);
+            if change.is_some() {
                 let mut state = state.lock().unwrap();
                 let object = state.objects.get_mut(&(bucket, key)).unwrap();
                 object.body[0] ^= 1;
                 object.etag = format!("\"{}\"", md5_hex(&object.body));
             }
+            reply(&mut socket, status, &fields, &bytes, false);
         }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();
@@ -2790,6 +2834,9 @@ mod resume;
 /// A directory that a download creates stays its destination.
 #[path = "cross_provider/new_directory.rs"]
 mod new_directory;
+
+#[path = "cross_provider/unreadable_versions.rs"]
+mod unreadable_versions;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

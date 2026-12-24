@@ -740,6 +740,11 @@ option selects the source version for a copy between buckets.
 syq cp --from s3://my-bucket reports/january.csv --s3-version-id "$version" --as january.csv
 ```
 
+Naming a version needs the `s3:GetObjectVersion` permission. Other downloads need
+only `s3:GetObject` to read an object, unless another machine signs the requests
+for a versioned bucket, as with `--auth-from` or when you
+[copy from a bucket to a server](#copy-between-a-server-and-a-bucket).
+
 A key with no matching version fails. Prefixes, multiple keys and mappings
 cannot share a version ID. For Glacier Flexible Retrieval or Deep Archive,
 request a restore through the provider and retry after the restore completes.

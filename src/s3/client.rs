@@ -1255,6 +1255,23 @@ pub(super) fn check_version(expected: Option<&str>, received: Option<&str>) -> R
     Ok(())
 }
 
+/// Check that an answer about the object `key` is about the version that was
+/// `planned`. Unless the user has `chosen` that, another one shows that the
+/// object was overwritten.
+pub(super) fn check_planned_version(
+    key: &str,
+    chosen: Option<&str>,
+    planned: Option<&str>,
+    received: Option<&str>,
+) -> Result<()> {
+    check_version(chosen, received)?;
+    anyhow::ensure!(
+        check_version(planned, received).is_ok(),
+        "S3 object {key:?} changed during the copy; rerun the command"
+    );
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 enum RestoreStatus {
     Unavailable,
