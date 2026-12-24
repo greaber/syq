@@ -270,7 +270,9 @@ impl Lookalikes {
             Comparing::Later => Box::new(Names::new(self.one_source)),
             Comparing::Here(names) => names,
             Comparing::Thread { thread, .. } => {
-                return thread.join().ok().context("the names were not compared");
+                let looks = thread.join().ok();
+                let looks = looks.filter(|_| self.written.ends.is_empty());
+                return looks.context("the names were not compared");
             }
         };
         names.compare(&self.written);
@@ -700,7 +702,10 @@ mod tests {
 
     /// What a move of `paths` looks at. Those that end with a slash are directories.
     fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {
-        let mut lookalikes = Lookalikes::new(one_source);
+        looks_of(Lookalikes::new(one_source), batch, paths)
+    }
+
+    fn looks_of(mut lookalikes: Lookalikes, batch: usize, paths: &[String]) -> Vec<Look> {
         for paths in paths.chunks(batch) {
             for path in paths {
                 let name = path.strip_suffix('/');
@@ -741,8 +746,11 @@ mod tests {
                 // The same name elsewhere is another one.
                 paths.push("d/3/name".into());
                 for one_source in [true, false] {
-                    let found = looks(one_source, batch, &paths);
-                    assert_eq!(found, [look(&["d/3/Name", "d/3/name"], "", CASE, 0)]);
+                    let expected = [look(&["d/3/Name", "d/3/name"], "", CASE, 0)];
+                    assert_eq!(looks(one_source, batch, &paths), expected);
+                    let mut no_thread = Lookalikes::new(one_source);
+                    no_thread.comparing = Comparing::Here(Box::new(Names::new(one_source)));
+                    assert_eq!(looks_of(no_thread, batch, &paths), expected);
                 }
             }
         }
