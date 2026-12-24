@@ -6280,12 +6280,13 @@ impl Planner<'_> {
                 };
             for (base, warning) in warnings {
                 let directory = warning.path.as_ref().map(|path| join(&base, path));
-                // Pruning keeps it, whatever another account's copy left in it.
+                // Pruning keeps it, whatever another account's copy left in it,
+                // unless the source has one of that name, too.
                 let is_kept = |directory: &PathBytes| {
                     let name = directory.rsplit(|&c| c == b'/').next();
                     name.is_some_and(|name| {
                         crate::fsops::is_stage_directory_name(OsStr::from_bytes(name))
-                    })
+                    }) && !walk.seen.contains_key(directory)
                 };
                 if directory.as_ref().is_some_and(is_kept) {
                     continue;

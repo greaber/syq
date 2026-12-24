@@ -2472,6 +2472,32 @@ fn only_clean_partials_removes_directories_of_temporary_files() {
     assert!(!t.path(&foreign).exists() && t.path("dst/extra").is_dir());
 }
 
+/// A directory with such a name that the source has, too, is copied like any
+/// other. So pruning has to know what is in it.
+#[test]
+fn a_directory_with_a_temporary_name_that_is_copied_is_not_passed_over() {
+    let t = Tmp::new();
+    let directory = format!(".syq-tmp.{}", "a".repeat(16));
+    write(&t.path(&format!("src/{directory}/copied")), b"copied");
+    write(
+        &t.path(&format!("dst/{directory}/extraneous")),
+        b"extraneous",
+    );
+    write(&t.path("dst/extraneous"), b"extraneous");
+    let preview = |mode| {
+        let path = t.path(&format!("dst/{directory}"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(["cp", "--dry-run", "--prune", "--srcs-in", &t.s("src")]);
+        let out = command.args(["--into", &t.s("dst")]).run().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        (out.status.code(), stderr_of(&out))
+    };
+    assert_eq!(preview(0o700).0, Some(0));
+    let (status, diagnostic) = preview(0o300);
+    assert_eq!(status, Some(23), "{diagnostic}");
+}
+
 /// S3 downloads leave `.syq-s3-HASH.partial` beside the file they resume.
 /// Only regular files with that exact name are removed.
 #[test]
