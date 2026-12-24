@@ -414,7 +414,8 @@ impl Conn for PipelineConn {
     fn finish_streaming_writes(&mut self, sent: u64, fence: Result<()>) -> Result<()> {
         fence?;
         for _ in 0..sent {
-            assert!(matches!(self.recv()?, Response::Ok));
+            let reply = crate::conn::ok(self.recv()?, "write")?;
+            assert!(matches!(reply, Response::Ok));
         }
         Ok(())
     }
@@ -4754,6 +4755,45 @@ fn what_an_ended_connection_did_not_write_is_sent_again() {
     }
 }
 
+/// A download goes on after what this machine has written, unless one of the writes
+/// failed.
+#[test]
+fn a_download_keeps_what_an_ended_connection_has_brought() {
+    let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    connection.can_end(true);
+    connection.end();
+    for fails in [None, Some(512)] {
+        let (sched, h, job) = pipeline_ranges(&[(0, 8192)]);
+        let state = |fail_receive, replaceable| {
+            Arc::new(Mutex::new(PipelineState {
+                auto_ranges: true,
+                auto_fail_write: fails,
+                fail_receive,
+                replaceable,
+                ..Default::default()
+            }))
+        };
+        // The reply to the request, and four blocks.
+        let (src, dst) = (state(Some(6), Some(connection)), state(None, None));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.src_remote, opts.dst_remote) = (true, false);
+        let mut credited = 0;
+        assert!(worker.transfer_range(&h, &mut credited).is_err());
+        assert!(worker.transport_dead() && worker.was_ended());
+        assert_eq!(dst.lock().unwrap().requests.len(), 4);
+        let kept = if fails.is_none() { 2048 } else { 0 };
+        assert_eq!(credited, kept, "{fails:?}");
+        worker.retry_credited_range(&h, 0, credited);
+        assert_eq!(job.done().load(Relaxed), kept);
+        let Item::Range(rest) = sched.next() else {
+            panic!("lost retry range");
+        };
+        let rest = rest.lock().unwrap();
+        assert_eq!((rest.pos, rest.end), (kept, 8192));
+    }
+}
+
 #[test]
 fn multiblock_ranges_refill_windows_and_retry_only_unfinished_shares() {
     for source_sync in [false, true] {
@@ -8119,7 +8159,9 @@ fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
     opts.same_host = true;
     opts.dst_remote = false;
     worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
-    worker.transfer_streaming_range(&range, &mut 0).unwrap();
+    worker
+        .transfer_streaming_range(&range, &mut 0, &mut false)
+        .unwrap();
     assert!(sched.is_aborted());
     assert!(dst.lock().unwrap().requests.is_empty());
     assert!(src.lock().unwrap().replies.is_empty());

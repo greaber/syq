@@ -3766,7 +3766,7 @@ impl Worker {
                 .tuning
                 .stream_range(self.opts.same_host, bytes, self.transfer_block())
         {
-            return self.transfer_streaming_range(h, credited);
+            return self.transfer_streaming_range(h, credited, acknowledged);
         }
         let idx = {
             let g = h.lock().unwrap();
@@ -4289,10 +4289,12 @@ impl Worker {
         result
     }
 
+    /// Like `transfer_range_somehow`.
     pub(super) fn transfer_streaming_range(
         &mut self,
         h: &RangeHandle,
         credited: &mut u64,
+        acknowledged: &mut bool,
     ) -> Result<()> {
         let (idx, start, end) = {
             let range = h.lock().unwrap();
@@ -4525,6 +4527,8 @@ impl Worker {
         // error. No following file can consume this one's data or late errors.
         let (source_end, destination_end, _destination_wait) =
             crate::streaming::finish_range(&mut *self.src, &mut *self.dst, sent);
+        // Then it has written every block, and they follow each other.
+        *acknowledged = destination_end.is_ok();
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
