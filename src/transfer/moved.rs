@@ -462,7 +462,7 @@ impl Worker {
             }
         }
         if self.transport_dead() {
-            self.hand_back(handle, idx, from, &mut search);
+            self.hand_back(job, handle, idx, from, &mut search);
         }
         result
     }
@@ -665,6 +665,8 @@ impl Worker {
             again: false,
         });
         let keep_from = search.keep_from(window.1);
+        // Whoever publishes the file may need the old one's room.
+        let last = window.1 == handle.lock().unwrap().end;
         self.dst.send(Request::SeedMoved {
             path: job.dst(),
             copy_id: self.copy_id(),
@@ -673,8 +675,9 @@ impl Worker {
             clear: search.clear,
             pieces,
             keep_from,
-            last: false,
+            last,
         })?;
+        search.holds = !last;
         search.table.forget(keep_from);
         search.destination.push_back(FromDestination::Seeded {
             unit: number,
@@ -967,7 +970,6 @@ impl Worker {
     fn end_search(&mut self, job: &WorkerJob, idx: usize, search: &mut Search) -> Result<()> {
         self.drain_search(job, idx, search)?;
         if search.holds {
-            // Whoever publishes the file may need its room.
             let released = self.dst.call(Request::SeedMoved {
                 path: job.dst(),
                 copy_id: self.copy_id(),
@@ -1008,7 +1010,21 @@ impl Worker {
     }
 
     /// The connection is lost, and with it what its last requests did.
-    fn hand_back(&mut self, handle: &RangeHandle, idx: usize, from: u64, search: &mut Search) {
+    fn hand_back(
+        &mut self,
+        job: &WorkerJob,
+        handle: &RangeHandle,
+        idx: usize,
+        from: u64,
+        search: &mut Search,
+    ) {
+        // If that was the source's, the destination may have finished windows
+        // meanwhile.
+        search.stopped = true;
+        while !search.destination.is_empty()
+            && !self.dst.is_dead()
+            && self.take_next_destination(job, idx, search).is_ok()
+        {}
         if search
             .destination
             .iter()
