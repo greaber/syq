@@ -141,6 +141,10 @@ class RandomCopiesTests(unittest.TestCase):
         states = [(src, dst, {}), (src, self.seen("left", a=(b"old", 9)), {})]
         judge.look = lambda: states.pop(0)
         self.assert_found("b'extra' is gone", judge.judge_changes(expect(op, src, dst), fault, 23)[1])
+        # Without a source that it names, the command is not repeated at all.
+        op.sources, judge.execute = [("name", b"a")], lambda: self.fail("repeated")
+        judge.look = lambda: ({}, dst, {})
+        self.assertEqual(judge.judge_changes(expect(op, src, dst), fault, 23), ("source gone", []))
 
     def test_files_that_did_not_change_have_to_arrive_while_others_do(self):
         src, outside = self.seen("src", a=b"a", b=b"b"), self.seen("outside", canary=b"c")

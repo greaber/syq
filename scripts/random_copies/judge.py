@@ -182,14 +182,14 @@ class Judge:
         trusts_time = op.compare == "size" or (op.in_place and op.compare == "metadata")
         if op.exists != "update" or op.new or trusts_time:
             return kind, wrong
+        named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
+        if any(path and path not in after_src for path in named):
+            return "source gone", wrong
         # The source rests now, so the same command has to copy what it is.
         code, text = self.execute()
         self.say(f"again: exit {code}\n{text[:3000]}")
         final_src, final, outside = self.look()
         wrong += ["again: " + w for w in self.judge_surroundings(code, outside)]
-        named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
-        if any(path and path not in after_src for path in named):
-            return "source gone", wrong
         again = expect(op, after_src, after_dst)
         if code != 0:
             wrong += ["again: " + w for w in self.judge_failure(again, after_src, after_dst, final_src, final)]
