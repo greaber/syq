@@ -193,7 +193,7 @@ impl Source {
     fn open(&self, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
         let began = Instant::now();
         let link = lock(&self.link).clone();
-        let refused = match self.ask(&link, range) {
+        let refused = match self.ask(Some(&link), range) {
             Err(error) if self.url != self.place && expired(&error) => error,
             result => return result.map(|(body, end, _)| (body, end)),
         };
@@ -202,7 +202,9 @@ impl Source {
         let newer = lock(&self.link).clone();
         if newer != link {
             drop(asked);
-            return self.ask(&newer, range).map(|(body, end, _)| (body, end));
+            return self
+                .ask(Some(&newer), range)
+                .map(|(body, end, _)| (body, end));
         }
         // Another one may have asked just now, for this one as well.
         let known =
@@ -210,7 +212,7 @@ impl Source {
         if asked.is_some_and(known) {
             return Err(refused);
         }
-        let renewed = self.ask(&self.url, range);
+        let renewed = self.ask(None, range);
         let answered = !renewed.as_ref().is_err_and(passing);
         *asked = Some((Instant::now(), answered));
         match renewed {
@@ -224,18 +226,19 @@ impl Source {
         }
     }
 
-    /// Ask at `url` for `range`. Also returns where the response came from.
-    fn ask(&self, url: &Url, range: &Range<u64>) -> Result<(ureq::Body, u64, Url)> {
+    /// Ask for `range` at `link`, or at the URL for a new link. Also returns
+    /// where the response came from.
+    fn ask(&self, link: Option<&Url>, range: &Range<u64>) -> Result<(ureq::Body, u64, Url)> {
         let bytes = format!("bytes={}-{}", range.start, range.end - 1);
         let headers = [
             (header::RANGE, HeaderValue::from_str(&bytes)?),
             (header::IF_RANGE, self.version.1.clone()),
         ];
-        let mut from = url.clone();
+        let mut from = link.unwrap_or(&self.url).clone();
         let (response, _) = request(&self.agent, &mut from, false, &headers)?;
         let end = self.accept(&from, response.status(), response.headers(), range)?;
-        // Only the URL may lead to another link.
-        if from != *url && *url != self.url {
+        // A link does not lead to another one.
+        if link.is_some_and(|link| from != *link) {
             return Err(Refusal::Unfit("from another address").into());
         }
         Ok((response.into_body(), end, from))

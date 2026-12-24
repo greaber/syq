@@ -25,6 +25,9 @@ OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
 REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'expiring': 4, 'renewed': 4, 'misled': 4, 'unrenewed': 4,
             'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
 
+# The query names the resource, or signs the link.
+QUERIES = {'queried': '?id=a', 'resigned': '?sv=1&se=1&sig=a'}
+
 
 class Source(BaseHTTPRequestHandler):
     """The first part of the path names the quirk."""
@@ -106,6 +109,8 @@ class Source(BaseHTTPRequestHandler):
             headers = {'Accept-Ranges': 'bytes', 'Last-Modified': self.date_time_string()}
         if self.path == '/queried?id=a' and asked:
             return self.send(302, {'Location': '/queried?id=b'})
+        if name == 'resigned' and self.path.endswith('=a') and asked:
+            return self.send(302, {'Location': '/resigned?sv=1&se=1&sig=b'})
         if name == 'conflicting':
             # Two answers to how long it is.
             self.send_response(200)
@@ -171,7 +176,8 @@ class Source(BaseHTTPRequestHandler):
             length = -1
         if name in ('turned', 'dropped'):
             length = (last + 1 - first) // 2
-        elsewhere = self.path in ('/moved/elsewhere', '/queried?id=b') or self.path.startswith('/misled/other')
+        elsewhere = (self.path in ('/moved/elsewhere', '/queried?id=b', '/resigned?sv=1&se=1&sig=b')
+                     or self.path.startswith('/misled/other'))
         content = CONTENT[::-1] if elsewhere else CONTENT
         return self.send(206, headers, content[first:last + 1], length)
 
@@ -217,8 +223,7 @@ def download(binary, directory, server, name, error=None):
     target = directory / name
     target.write_bytes(b'keep this file')
     began = time.monotonic()
-    # The query names the resource there.
-    process = command(binary, directory, server, name + '?id=a' * (name == 'queried'), target)
+    process = command(binary, directory, server, name + QUERIES.get(name, ''), target)
     try:
         output = process.communicate(timeout=60)
     finally:
@@ -235,8 +240,8 @@ def download(binary, directory, server, name, error=None):
 
 
 def check(binary, directory, server):
-    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
-             'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
+    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'resigned',
+             'overlong', 'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
              'weak', 'unversioned', 'fresh', 'unannounced']
     # Only a debug build asks for a new link again within ten seconds.
     renewals = ['renewed', 'misled', 'unrenewed'] if 'debug' in Path(binary).parts else []
@@ -259,10 +264,10 @@ def check(binary, directory, server):
     assert any(reused), results
     # A server that refuses more is not asked again and again.
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
-    for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong'):
+    for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'resigned', 'overlong'):
         whole, ranged, _ = results[name]
         # Each of up to 15 further connections is refused once. A redirect takes two requests.
-        most = 15 * (2 if name in ('moved', 'queried') else 1)
+        most = 15 * (2 if name in ('moved', 'queried', 'resigned') else 1)
         assert len(whole) == 1 and 1 <= len(ranged) <= most, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 4)
     # The first response goes on after its address has expired.
