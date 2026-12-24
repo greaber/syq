@@ -6,11 +6,13 @@
 //! written before the first byte arrives, and later writes do not wait either,
 //! as a connection has only a few requests on their way. What is known early is
 //! how long a round trip takes, and links to distant machines are mostly slower
-//! than compression. So a channel to one starts with a strong codec for all but
-//! large files, and keeps it while little gets through.
+//! than compression. So the channels to one start with Zstd for all but large
+//! files. They stop as soon as they get so much through together, or have so
+//! much to do, that LZ4 is the better choice.
 
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const ZSTD: u8 = 1;
@@ -22,31 +24,118 @@ const SAMPLE_TIME: Duration = Duration::from_millis(100);
 /// The shortest round trip that counts as far. Machines in one building or
 /// data center answer sooner, even over SSH.
 const FAR: Duration = Duration::from_millis(2);
-/// The most that a slow channel gets through in a sample. Sooner than that, it
-/// is not slow. Buffers alone can take nearly as much.
-const SLOW_SAMPLE_BYTES: usize = 1 << 20;
-/// The most of its time that a slow channel spends on compressing. Beyond that
-/// a faster codec gets more through.
-const MOST_WORK: f64 = 0.6;
+/// A link is fast if it gets this much through in this time. Send buffers alone
+/// can take a third of it at once.
+const FAST_BYTES: usize = 16 << 20;
+const FAST_TIME: Duration = Duration::from_millis(100);
+/// So is one that keeps this share of the processors at work, whatever it could
+/// get through otherwise.
+const BUSY: f64 = 0.8;
+/// The least time that shows it.
+const BUSY_TIME: Duration = Duration::from_millis(50);
 
-/// How far the peer of some connections is, once one of them has found out.
-/// Clones share it.
+/// What the channels of a copy to one peer know about the way there. Clones
+/// share it.
 #[derive(Clone, Debug, Default)]
-pub struct Distance(Arc<OnceLock<bool>>);
+pub struct Link(Arc<LinkState>);
 
-impl Distance {
+#[derive(Debug, Default)]
+struct LinkState {
+    far: OnceLock<bool>,
+    fast: AtomicBool,
+    sample: Mutex<Option<Sample>>,
+}
+
+/// What all the channels sent since some moment, and the time that this
+/// process had used by then.
+#[derive(Debug)]
+struct Sample {
+    since: Instant,
+    used: Duration,
+    bytes: usize,
+}
+
+impl Link {
     /// The first round trip decides: later ones may have waited behind data.
     pub fn measured(&self, round_trip: Duration) {
         self.set_far(round_trip >= FAR);
     }
 
     pub fn set_far(&self, far: bool) {
-        let _ = self.0.set(far);
+        let _ = self.0.far.set(far);
     }
 
     pub fn is_far(&self) -> bool {
-        self.0.get().copied().unwrap_or(false)
+        self.0.far.get().copied().unwrap_or(false)
     }
+
+    /// Whether it is likely to be slower than compression. Once it was found
+    /// to be fast, it stays so: a pause would look like a slow link.
+    fn is_slow(&self) -> bool {
+        self.is_far() && !self.0.fast.load(Ordering::Relaxed)
+    }
+
+    /// A frame is about to be compressed.
+    fn begin(&self) {
+        if self.is_slow() {
+            let mut sample = self.0.sample.lock().unwrap_or_else(PoisonError::into_inner);
+            sample.get_or_insert_with(Sample::new);
+        }
+    }
+
+    /// A frame of `bytes` was written.
+    fn sent(&self, bytes: usize) {
+        if !self.is_slow() {
+            return;
+        }
+        let mut current = self.0.sample.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(sample) = current.as_mut() else {
+            return;
+        };
+        sample.bytes += bytes;
+        let elapsed = sample.since.elapsed();
+        if sample.bytes < FAST_BYTES && elapsed < BUSY_TIME {
+            return;
+        }
+        let used = processor_time().saturating_sub(sample.used);
+        let processors = std::thread::available_parallelism().map_or(1, usize::from);
+        match is_fast(sample.bytes, elapsed, used, processors) {
+            None => {}
+            Some(false) => *current = None,
+            Some(true) => self.0.fast.store(true, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Sample {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            used: processor_time(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Whether a link that got this much through is a fast one, or its machine was
+/// as busy as if it were. None if it takes a longer sample to say.
+fn is_fast(bytes: usize, elapsed: Duration, used: Duration, processors: usize) -> Option<bool> {
+    let busy = used.as_secs_f64() >= BUSY * elapsed.as_secs_f64() * processors as f64;
+    if bytes >= FAST_BYTES || (elapsed >= BUSY_TIME && busy) {
+        return Some(true);
+    }
+    (elapsed >= FAST_TIME).then_some(false)
+}
+
+/// The processor time that this process has used.
+fn processor_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,16 +160,16 @@ impl Policy {
         }
     }
 
-    fn observe(&mut self, bytes: usize, elapsed: Duration) {
+    fn observe(&mut self, bytes: usize, elapsed: Duration) -> bool {
         if elapsed.is_zero() {
-            return;
+            return false;
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.elapsed = self.elapsed.saturating_add(elapsed);
         if self.bytes < MIN_SAMPLE_BYTES
             || (self.bytes < SAMPLE_BYTES && self.elapsed < SAMPLE_TIME)
         {
-            return;
+            return false;
         }
         let rate = self.bytes as f64 / self.elapsed.as_secs_f64() / (1 << 20) as f64;
         self.bytes = 0;
@@ -88,66 +177,23 @@ impl Policy {
         // Per-channel MiB/s thresholds with hysteresis. Favor Zstd on
         // intermediate-speed paths. Writes include encryption and receiver pressure;
         // this is an effective drain rate, not the physical interface speed.
-        self.mode = match self.mode {
+        let next = match self.mode {
             _ if rate < 6.0 => Mode::Zstd3,
             _ if rate > 200.0 => Mode::Lz4,
             Mode::Lz4 if rate < 150.0 => Mode::Zstd1,
             Mode::Zstd3 if rate > 10.0 => Mode::Zstd1,
             current => current,
         };
-    }
-}
-
-/// Whether a far channel is slow, by all that it sends in some time, pauses
-/// included.
-struct Slowness {
-    slow: bool,
-    /// Since when `bytes` were sent and `work` was spent compressing them.
-    since: Option<Instant>,
-    bytes: usize,
-    work: Duration,
-}
-
-impl Slowness {
-    fn new() -> Self {
-        Self {
-            slow: true,
-            since: None,
-            bytes: 0,
-            work: Duration::ZERO,
-        }
-    }
-
-    /// Take a frame of `bytes` into account that took `work` to compress and
-    /// was written by `now`.
-    fn observe(&mut self, bytes: usize, work: Duration, now: Instant) {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.work = self.work.saturating_add(work);
-        let began = || now.checked_sub(work).unwrap_or(now);
-        let elapsed = now.saturating_duration_since(*self.since.get_or_insert_with(began));
-        if elapsed.is_zero() || (elapsed < SAMPLE_TIME && self.bytes <= SLOW_SAMPLE_BYTES) {
-            return;
-        }
-        let rate = self.bytes as f64 / elapsed.as_secs_f64() / (1 << 20) as f64;
-        let work = self.work.as_secs_f64() / elapsed.as_secs_f64();
-        (self.since, self.bytes, self.work) = (Some(now), 0, Duration::ZERO);
-        self.slow = if self.slow {
-            rate <= 10.0 && work <= MOST_WORK
-        } else {
-            // The strong codec takes twice as long as LZ4, and has more to
-            // read for as many bytes sent.
-            rate < 6.0 && work * 3.5 <= MOST_WORK
-        };
+        let changed = next != self.mode;
+        self.mode = next;
+        changed
     }
 }
 
 pub struct Compressor {
     policy: Policy,
-    distance: Distance,
-    slowness: Slowness,
+    link: Link,
     large_file: bool,
-    /// How long the last frame took to compress.
-    work: Duration,
     output: Vec<u8>,
     zstd: Option<(i32, zstd::bulk::Compressor<'static>)>,
 }
@@ -160,24 +206,22 @@ impl Default for Compressor {
 
 impl Compressor {
     pub fn new() -> Self {
-        Self::to(Distance::default())
+        Self::over(Link::default())
     }
 
-    /// For a channel to a peer at this distance, which may not be known yet.
-    pub fn to(distance: Distance) -> Self {
+    /// For a channel over this link.
+    pub fn over(link: Link) -> Self {
         Self {
             policy: Policy::new(),
-            distance,
-            slowness: Slowness::new(),
+            link,
             large_file: false,
-            work: Duration::ZERO,
             output: Vec::new(),
             zstd: None,
         }
     }
 
-    pub fn distance(&self) -> &Distance {
-        &self.distance
+    pub fn link(&self) -> &Link {
+        &self.link
     }
 
     /// Whether the frames that follow are parts of large files.
@@ -186,8 +230,8 @@ impl Compressor {
     }
 
     fn mode(&self) -> Mode {
-        if !self.large_file && self.distance.is_far() && self.slowness.slow {
-            Mode::Zstd3
+        if !self.large_file && self.link.is_slow() {
+            Mode::Zstd1
         } else {
             self.policy.mode
         }
@@ -207,13 +251,9 @@ impl Compressor {
     /// Every eligible frame is attempted, including after incompressible data.
     /// A compressed representation must save at least 1%, including its prefix.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
-        let start = Instant::now();
-        let encoded = self.encode_as(self.mode(), input);
-        self.work = start.elapsed();
-        encoded
-    }
-
-    fn encode_as(&mut self, mode: Mode, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
+        self.link.begin();
+        // Another channel can find the link to be fast at any moment.
+        let mode = self.mode();
         let bound = Self::bound(mode, input.len())?;
         if self.output.len() < bound {
             self.output
@@ -267,16 +307,13 @@ impl Compressor {
         }
     }
 
-    /// The frame encoded last was written.
-    pub fn sent(&mut self, bytes: usize) {
-        let work = std::mem::take(&mut self.work);
-        if self.distance.is_far() {
-            self.slowness.observe(bytes, work, Instant::now());
-        }
+    /// A frame was written, however long it took.
+    pub fn sent(&self, bytes: usize) {
+        self.link.sent(bytes);
     }
 
-    pub fn observe_write(&mut self, bytes: usize, elapsed: Duration) {
-        self.policy.observe(bytes, elapsed);
+    pub fn observe_write(&mut self, bytes: usize, elapsed: Duration) -> bool {
+        self.policy.observe(bytes, elapsed)
     }
 
     pub fn name(&self) -> &'static str {
@@ -376,78 +413,55 @@ mod tests {
     }
 
     #[test]
-    fn a_far_channel_is_slow_while_little_gets_through_and_there_is_time_to_compress() {
-        // For a second each: MiB sent, the share of the time spent compressing.
-        let mut channel = Slowness::new();
-        let mut now = Instant::now();
-        channel.observe(0, Duration::ZERO, now);
-        for (mib, work, slow) in [
-            (0.1, 0.01, true),
-            (9.9, 0.5, true),
-            // It gets a lot through.
-            (10.5, 0.1, false),
-            (6.5, 0.1, false),
-            (5.5, 0.1, true),
-            // Compressing takes most of the time, and would again.
-            (3.0, 0.7, false),
-            (3.0, 0.2, false),
-            (3.0, 0.1, true),
+    fn a_link_is_fast_if_much_gets_through_or_the_processors_are_busy() {
+        let (mib, ms) = (|n: usize| n << 20, Duration::from_millis);
+        for (bytes, elapsed, used, processors, fast) in [
+            // Buffers took some of it at once. It takes longer to say.
+            (mib(6), ms(10), ms(8), 1, None),
+            (mib(6), ms(60), ms(60), 4, None),
+            (mib(6), ms(100), ms(60), 4, Some(false)),
+            // A small part of what a slow link is given to send.
+            (30 << 10, ms(100), ms(1), 1, Some(false)),
+            (mib(16), ms(90), ms(60), 4, Some(true)),
+            // Compressing less would leave time for the rest.
+            (mib(3), ms(60), ms(50), 1, Some(true)),
+            (mib(3), ms(60), ms(50), 2, None),
+            (mib(3), ms(100), ms(170), 2, Some(true)),
         ] {
-            now += Duration::from_secs(1);
-            channel.observe(
-                (mib * 1048576.0) as usize,
-                Duration::from_secs_f64(work),
-                now,
-            );
-            assert_eq!(channel.slow, slow, "{mib} MiB/s, {work}");
+            let found = is_fast(bytes, elapsed, used, processors);
+            assert_eq!(found, fast, "{bytes} bytes in {elapsed:?}, {used:?}");
         }
     }
 
     #[test]
-    fn a_far_channel_counts_what_gets_through_and_not_how_soon_a_buffer_takes_it() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let work = Duration::from_millis(1);
-        // One of 16 connections over 20 Mbit/s sends little, in writes that
-        // take no time.
-        let mut slow = Slowness::new();
-        for i in 0..100 {
-            slow.observe(30 << 10, work, at(i * 200));
-            assert!(slow.slow);
-        }
-        // A fast one shows it long before a tenth of a second has passed.
-        let mut fast = Slowness::new();
-        fast.observe(800 << 10, 4 * work, at(5));
-        assert!(fast.slow);
-        fast.observe(800 << 10, 4 * work, at(10));
-        assert!(!fast.slow);
-    }
-
-    #[test]
-    fn channels_learn_together_how_far_their_peer_is_and_the_first_time_counts() {
+    fn channels_learn_together_about_the_link_to_their_peer() {
         let text = b"the next block is compressible\n".repeat(64);
-        let distance = Distance::default();
-        let mut channels = [0; 2].map(|_| Compressor::to(distance.clone()));
-        let mut codecs = || {
-            channels
-                .each_mut()
-                .map(|c| c.encode(&text).unwrap().unwrap().0)
-        };
-        assert_eq!(codecs(), [LZ4; 2], "it is not known yet");
-        distance.measured(FAR);
-        assert_eq!(codecs(), [ZSTD; 2]);
-        distance.measured(Duration::from_micros(300));
-        assert_eq!(codecs(), [ZSTD; 2]);
-        // Large files are left to what their writes show.
-        let mut channel = Compressor::to(distance);
-        for (large_file, codec) in [(true, LZ4), (false, ZSTD)] {
-            channel.set_large_file(large_file);
-            assert_eq!(channel.encode(&text).unwrap().unwrap().0, codec);
+        let link = Link::default();
+        let mut channels = [0; 2].map(|_| Compressor::over(link.clone()));
+        fn codecs(channels: &mut [Compressor; 2], text: &[u8]) -> [u8; 2] {
+            let codec = |c: &mut Compressor| c.encode(text).unwrap().unwrap().0;
+            channels.each_mut().map(codec)
         }
+        assert_eq!(codecs(&mut channels, &text), [LZ4; 2], "nothing is known");
+        link.measured(FAR);
+        assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
+        // It counts once. Later ones may have waited behind data.
+        link.measured(Duration::from_micros(300));
+        assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
+        // Large files are left to what their writes show.
+        channels[0].set_large_file(true);
+        assert_eq!(codecs(&mut channels, &text), [LZ4, ZSTD]);
+        channels[0].set_large_file(false);
+        // Neither channel sends that much, but both together do. A machine
+        // that stops in between makes it start over.
+        let together = |channels: &mut [Compressor; 2]| {
+            channels.iter().for_each(|c| c.sent(FAST_BYTES / 2));
+            codecs(channels, &text) == [LZ4; 2]
+        };
+        assert!((0..100).any(|_| together(&mut channels)));
 
-        let near = Distance::default();
+        let near = Link::default();
         near.measured(FAR - Duration::from_nanos(1));
-        // Behind data of its own.
         near.measured(Duration::from_secs(1));
         assert!(!near.is_far());
     }

@@ -1296,7 +1296,7 @@ impl RemoteConn {
         compress: bool,
         label: String,
         given_up: &std::sync::Arc<given_up::GivenUp>,
-        distance: &crate::compression::Distance,
+        link: &crate::compression::Link,
     ) -> Result<Self> {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
@@ -1319,7 +1319,7 @@ impl RemoteConn {
             child: None,
             approved_login: None,
             worker_setup: None,
-            w: FrameWriter::with_preamble_written(input, compress).to(distance.clone()),
+            w: FrameWriter::with_preamble_written(input, compress).over(link.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),
@@ -1707,7 +1707,7 @@ impl Conn for RemoteConn {
         let time = (std::env::var("SYQ_TEST_ROUND_TRIP_MS").ok())
             .and_then(|ms| ms.parse().ok())
             .map_or(time, std::time::Duration::from_millis);
-        self.w.distance().measured(time);
+        self.w.link().measured(time);
     }
     fn transport_paced(&self) -> bool {
         self.transport_stop.is_some()
@@ -1725,7 +1725,7 @@ impl Conn for RemoteConn {
             &mut self.w,
             FrameWriter::new(Box::new(std::io::sink()), false),
         );
-        let (compress, distance) = (old.compress, old.distance().clone());
+        let (compress, link) = (old.compress, old.link().clone());
         let stopped = scheduler.clone();
         let unpaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer: Box<dyn Write + Send> = Box::new(crate::bwlimit::transport::PacedWriter {
@@ -1734,7 +1734,7 @@ impl Conn for RemoteConn {
             unpaced: Some(unpaced.clone()),
             stopped: move || stopped.upgrade().is_none_or(|s| s.is_aborted()),
         });
-        self.w = FrameWriter::with_preamble_written(writer, compress).to(distance);
+        self.w = FrameWriter::with_preamble_written(writer, compress).over(link);
         self.transport_stop = Some(scheduler);
         Ok(OutgoingPacing(unpaced))
     }
@@ -1830,7 +1830,7 @@ impl Conn for RemoteConn {
             let sent = self.w.write_request(news);
             sent.map_err(|e| self.io_err(e.into()))?;
         }
-        if self.peer.is_some() && self.w.has_to_tell_distance() {
+        if self.peer.is_some() && self.w.has_to_tell_far() {
             let sent = self.w.write_request(Request::IsFar);
             sent.map_err(|e| self.io_err(e.into()))?;
         }
@@ -3034,9 +3034,8 @@ pub struct RemoteSpec {
     pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
     /// Shared across clones, since every connection has to name them.
     pub(crate) given_up: std::sync::Arc<given_up::GivenUp>,
-    /// How far away the host is, which the control connection finds out for
-    /// all of them.
-    pub(crate) distance: crate::compression::Distance,
+    /// What a copy finds out about the link to the host. Shared across clones.
+    pub(crate) link: crate::compression::Link,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
@@ -3103,7 +3102,7 @@ impl RemoteSpec {
             ssh_multiplexer: None,
             connections: Default::default(),
             given_up: Default::default(),
-            distance: Default::default(),
+            link: Default::default(),
             no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
@@ -3441,7 +3440,7 @@ impl RemoteSpec {
             compress,
             self.label(),
             &self.given_up,
-            &self.distance,
+            &self.link,
         )
         .ok()?;
         match receive_hello(conn, false) {
@@ -3493,7 +3492,7 @@ impl RemoteSpec {
             true,
             self.label(),
             &self.given_up,
-            &self.distance,
+            &self.link,
         )
         .and_then(|conn| receive_hello(conn, false))
         .and_then(|mut conn| {
@@ -4956,7 +4955,7 @@ impl RemoteSpec {
             approved_login: transport.approved_login,
             worker_setup: transport.worker_setup,
             w: FrameWriter::with_admission(output, compress, transport.admission)
-                .to(self.distance.clone()),
+                .over(self.link.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),

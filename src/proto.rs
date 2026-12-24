@@ -1710,8 +1710,8 @@ pub(crate) enum WireRequest<Data> {
     /// By the time the next request is carried out, nothing that arrived on them
     /// takes effect any more.
     GaveUp(Vec<u64>),
-    /// One-way: the client is far away, as `compression::Distance` has it, so
-    /// this connection's replies are to be compressed for that.
+    /// One-way: the client is far away, as `compression::Link` has it, so
+    /// the replies to this copy are to be compressed for that.
     IsFar,
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.
@@ -3491,23 +3491,21 @@ impl<W: Write> FrameWriter<W> {
         }
     }
 
-    /// Compress for a peer at this distance.
-    pub(crate) fn to(mut self, distance: crate::compression::Distance) -> Self {
-        self.compression = crate::compression::Compressor::to(distance);
+    /// Compress for this link.
+    pub(crate) fn over(mut self, link: crate::compression::Link) -> Self {
+        self.compression = crate::compression::Compressor::over(link);
         self
     }
 
-    /// The distance it compresses for, which it learns with the others that
-    /// share it.
-    pub(crate) fn distance(&self) -> &crate::compression::Distance {
-        self.compression.distance()
+    pub(crate) fn link(&self) -> &crate::compression::Link {
+        self.compression.link()
     }
 
     /// Whether the peer is to hear now, and only once, that it is far away. A
     /// server that sends a read stream takes no such notice before its end, so
     /// this has to be known, and the notice sent, before one starts.
-    pub(crate) fn has_to_tell_distance(&mut self) -> bool {
-        self.compress && self.distance().is_far() && !std::mem::replace(&mut self.told_far, true)
+    pub(crate) fn has_to_tell_far(&mut self) -> bool {
+        self.compress && self.link().is_far() && !std::mem::replace(&mut self.told_far, true)
     }
 
     /// A writer for a stream whose preamble another process already sent:

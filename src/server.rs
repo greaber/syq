@@ -1190,7 +1190,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             },
         },
         false,
-    );
+    )
+    .over(descriptor_session.link.clone());
     // Send our build identity before waiting for the client's first postcard
     // frame. Both peers can therefore diagnose version skew even when their
     // Request or Response enum layouts no longer agree.
@@ -1499,9 +1500,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             given_up::give_up(ops.stage_scope(), numbers);
             continue;
         }
-        // Nor does this, which only changes how its own replies are sent.
+        // Nor does this, which only changes how the copy's replies are sent.
         if matches!(req, Request::IsFar) {
-            w.inner.distance().set_far(true);
+            w.inner.link().set_far(true);
             continue;
         }
         // A connection with a streamed patch open carries nothing else

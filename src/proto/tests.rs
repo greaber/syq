@@ -216,6 +216,56 @@ fn owned_messages_frame_as_borrowed_ones_do() {
 }
 
 #[test]
+fn ranges_of_sparse_files_keep_the_usual_codec_far_away_and_groups_of_files_do_not() {
+    use crate::compression::{LZ4, ZSTD};
+    let text = b"text that compresses\n".repeat(1000);
+    // No span of data is large, though the file is.
+    let extents = || -> Vec<SparseExtent> {
+        let extent = |n: u32| SparseExtent {
+            off: n << 20,
+            data: text.clone(),
+        };
+        (0..3).map(extent).collect()
+    };
+    fn codec<T: Serialize + SizeHint>(message: &T) -> u8 {
+        let mut frame = Vec::new();
+        let mut writer = FrameWriter::with_preamble_written(&mut frame, true);
+        writer.link().set_far(true);
+        writer.write_msg(message).unwrap();
+        drop(writer);
+        frame[4]
+    }
+    let write = Request::WriteSparseRange {
+        path: b"image".to_vec(),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        len: 4 << 20,
+        hash: [0; 32],
+        extents: extents(),
+    };
+    let block = Response::SparseBlock {
+        off: 0,
+        len: 4 << 20,
+        hash: [0; 32],
+        extents: extents(),
+    };
+    assert_eq!([codec(&write), codec(&block)], [LZ4, LZ4]);
+    // Changes in several files travel together, however much of each changed.
+    let changes = |length: usize| {
+        let file = DifferingBlocks {
+            source: None,
+            matching: vec![false],
+            data: text.repeat(length.div_ceil(text.len())),
+            hash: [0; 32],
+        };
+        Response::DifferingBlocks(vec![Ok(file)])
+    };
+    assert_eq!([codec(&changes(1)), codec(&changes(2 << 20))], [ZSTD, ZSTD]);
+}
+
+#[test]
 fn compressed_range_writes_use_the_read_buffer_without_changing_the_frame() {
     let mut random = vec![0; 128 << 10];
     blake3::Hasher::new().finalize_xof().fill(&mut random);
