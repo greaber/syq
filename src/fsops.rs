@@ -161,9 +161,27 @@ pub(crate) fn shares_blocks_safely(file: &File) -> bool {
     }
 }
 
+/// Whether a clone of `file`, or a copy in the kernel, can be one by ZFS on this
+/// machine, or on one that FUSE passes it on to.
 #[cfg(target_os = "linux")]
-pub(crate) fn on_network(file: &File) -> bool {
-    opened_file_system(file).is_ok_and(|(_, traits)| traits.network)
+pub(crate) fn may_clone_on_zfs(file: &File) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
+        return true;
+    }
+    // ZFS that does not clone does not have this, or it is 0. That is the
+    // default in 2.2.
+    static CLONES: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let clones = *CLONES.get_or_init(|| {
+        let enabled = fs::read("/sys/module/zfs/parameters/zfs_bclone_enabled");
+        enabled.ok().map(|enabled| enabled.trim_ascii() != b"0")
+    });
+    clones != Some(false)
+        && !shares_blocks_safely(file)
+        && opened_file_system(file).is_ok_and(|(_, traits)| {
+            let fuse = traits.file_system_type == fs_caps::FUSE_SUPER_MAGIC;
+            !traits.network && (fuse || clones.is_some())
+        })
 }
 
 #[cfg(target_os = "linux")]

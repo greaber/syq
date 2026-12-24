@@ -14,7 +14,7 @@ use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
 /// An overlay and FUSE pass the question on. The server of a network filesystem
 /// is not asked.
 pub(crate) fn settle(source: &File) {
-    if crate::fsops::shares_blocks_safely(source) || crate::fsops::on_network(source) {
+    if !crate::fsops::may_clone_on_zfs(source) {
         return;
     }
     #[cfg(debug_assertions)]
