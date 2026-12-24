@@ -147,26 +147,30 @@ fn pump(
             if !items.is_empty() && waiting() {
                 break;
             }
-            if let Some(job) = next.take().or_else(|| receive.try_recv().ok()) {
-                if job.cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled()
-                {
-                    let _ = job.answer.send(Err("stream cancelled".into()));
+            let job = if let Some(job) = next.take().or_else(|| receive.try_recv().ok()) {
+                job
+            } else if pending.is_empty() || waiting() || Instant::now() >= until {
+                break;
+            } else if let Some(reply) = connection.try_recv_with_arrival() {
+                deliver(pending, reply?.0)?;
+                continue;
+            } else {
+                // A range worker can arrive during recv_timeout. Account
+                // for this job before checking again whether to yield.
+                let Ok(job) = receive.recv_timeout(Duration::from_millis(1)) else {
                     continue;
-                }
-                bytes += job.item.size_hint();
-                items.push(job.item);
-                answers.push(job.answer);
+                };
+                job
+            };
+            if job.cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled() {
+                let _ = job.answer.send(Err("stream cancelled".into()));
                 continue;
             }
-            if pending.is_empty() || waiting() || Instant::now() >= until {
-                break;
-            }
-            if let Some(reply) = connection.try_recv_with_arrival() {
-                deliver(pending, reply?.0)?;
-            } else {
-                next = receive.recv_timeout(Duration::from_millis(1)).ok();
-            }
+            bytes += job.item.size_hint();
+            items.push(job.item);
+            answers.push(job.answer);
         }
+        debug_assert!(next.is_none());
         if !items.is_empty() {
             submitted += items.len();
             pending.push_back(answers);
