@@ -661,7 +661,13 @@ impl Workers {
             let finish = connection.finish_streaming_writes(sent, fence);
             result.and(finish)
         } else {
-            let finish = conn::drain_range_replies(connection, pending, "write stream range");
+            let finish = conn::drain_range_replies(connection, pending, "write stream range")
+                .and_then(|()| {
+                    // The fence also says whether the writes were kept.
+                    connection.begin_streaming_writes()?;
+                    let fence = connection.fence_streaming_writes();
+                    connection.finish_streaming_writes(0, fence)
+                });
             result.and(finish)
         }
     }

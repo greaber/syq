@@ -130,6 +130,148 @@ fn late_close_preserves_relayed_staged_copies() {
     late_close_preserves_staged_copy("relay");
 }
 
+/// FUSE, SMB and others say only once that a write failed, to whatever closes a
+/// descriptor of the file next.
+fn an_error_told_once_fails_the_copy(route: &str) {
+    const RANGED: &str = concat!(
+        "workers=4,copy-path=ranges,comparison-block-size=64K,",
+        "request-size=64K,split-min-size=128K",
+    );
+    for (size, tuning) in [
+        (1024, "workers=1"),
+        (1 << 20, "workers=1"),
+        (1 << 20, RANGED),
+    ] {
+        for options in [&[][..], &["--in-place=new"], &["--in-place=update"]] {
+            let t = Tmp::new();
+            let bytes = vec![b'x'; size];
+            write(&t.path("src/late-error"), &bytes);
+            fs::create_dir_all(t.path("dst")).unwrap();
+            let mut command = copy_command(&t, route, tuning);
+            command
+                .args(["--as", &t.s("dst/late-error")])
+                .args(options)
+                .env("SYQ_TEST_FAIL_FIRST_CLOSE", "100");
+            let output = command.run().unwrap();
+            let context = format!("{route}, size={size}, {tuning}, {options:?}");
+            assert!(!output.status.success(), "{context}: {output:?}");
+            let error = stderr_of(&output);
+            assert!(
+                error.contains("check destination writes"),
+                "{context}: {error}"
+            );
+            if options.is_empty() {
+                assert!(!t.path("dst/late-error").exists(), "{context}");
+            }
+            command
+                .args(["--compare", "hash"])
+                .env_remove("SYQ_TEST_FAIL_FIRST_CLOSE");
+            assert_output_ok(&command.run().unwrap());
+            assert!(read(&t.path("dst/late-error")) == bytes, "{context}");
+        }
+    }
+}
+
+#[test]
+fn an_error_told_once_fails_local_copies() {
+    an_error_told_once_fails_the_copy("local");
+}
+
+#[test]
+fn an_error_told_once_fails_uploads() {
+    for route in ["push-tcp", "push-ssh"] {
+        an_error_told_once_fails_the_copy(route);
+    }
+}
+
+#[test]
+fn an_error_told_once_fails_downloads() {
+    for route in ["pull-tcp", "pull-ssh"] {
+        an_error_told_once_fails_the_copy(route);
+    }
+}
+
+#[test]
+fn an_error_told_once_keeps_the_sources_of_a_move() {
+    for args in [
+        &["mv", "src", "--as", "dst"][..],
+        &["mv", "--in-place=update", "src", "--as", "dst"],
+        &["rsync", "-a", "--remove-source-files", "src/", "dst/"],
+    ] {
+        let t = Tmp::new();
+        let bytes = vec![b'x'; 1 << 20];
+        write(&t.path("src/file"), &bytes);
+        // The directory exists, so that a move copies the file.
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(args)
+            .current_dir(&t.0)
+            .env("SYQ_NO_UPDATE_CHECK", "1")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"));
+        let failed = command
+            .env("SYQ_TEST_FAIL_FIRST_CLOSE", "100")
+            .run()
+            .unwrap();
+        assert!(!failed.status.success(), "{args:?}: {failed:?}");
+        assert!(read(&t.path("src/file")) == bytes, "{args:?}");
+        let retry = command
+            .env_remove("SYQ_TEST_FAIL_FIRST_CLOSE")
+            .run()
+            .unwrap();
+        assert_output_ok(&retry);
+        assert!(read(&t.path("dst/file")) == bytes, "{args:?}");
+        assert!(!t.path("src/file").exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn an_error_told_once_fails_a_streamed_upload() {
+    for (size, options) in [
+        (1024, &[][..]),
+        (3 << 20, &[]),
+        (3 << 20, &["--no-tcp"]),
+        (
+            3 << 20,
+            &["--performance-tuning", "workers=3,pipeline-depth=2"],
+        ),
+    ] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        let bytes = vec![b'x'; size];
+        write(&t.path("input"), &bytes);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--rsh", rsh.to_str().unwrap()])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(options)
+            .args(["--src-fd", "0", "--to", "server", "--as", &t.s("target")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"));
+        let copy = |command: &mut Command| {
+            command
+                .stdin(File::open(t.path("input")).unwrap())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .and_then(|child| child.wait_with_output())
+                .unwrap()
+        };
+        let failed = copy(command.env("SYQ_TEST_FAIL_FIRST_CLOSE", "100"));
+        assert!(!failed.status.success(), "{size} {options:?}: {failed:?}");
+        assert!(
+            stderr_of(&failed).contains("check destination writes"),
+            "{size} {options:?}: {failed:?}"
+        );
+        assert!(!t.path("target").exists(), "{size} {options:?}");
+        assert_output_ok(&copy(command.env_remove("SYQ_TEST_FAIL_FIRST_CLOSE")));
+        assert!(read(&t.path("target")) == bytes, "{size} {options:?}");
+    }
+}
+
 fn retry_before_source_removal(args: &[&str]) {
     let t = Tmp::new();
     let src = t.path("src/file");

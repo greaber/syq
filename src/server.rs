@@ -1662,6 +1662,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         // It must work after expiration/revocation too: preceding writes have
         // already received their individual authorization/error responses.
         if matches!(req, Request::WriteStreamFence) {
+            // One reply more than there were writes: the client fails the stream.
+            if let Err(error) = ops.check_stream_writes() {
+                w.write_msg(&Response::Err(format!("{error:#}")))?;
+            }
             w.write_msg(&Response::WriteStreamDone)?;
             continue;
         }

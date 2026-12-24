@@ -290,7 +290,8 @@ impl Conn for LocalConn {
             state.count == sent,
             "streaming write completion count mismatch"
         );
-        streaming_result(state.error)
+        streaming_result(state.error)?;
+        self.ops.check_stream_writes()
     }
     fn limit_small_read(&mut self, limit: Option<std::time::Duration>) {
         self.ops.small_read_limit = limit;
