@@ -297,6 +297,8 @@ fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Resul
 #[derive(Clone, Copy)]
 pub(crate) enum HoleWrite {
     Punch,
+    /// A hole if the filesystem has them, or else zeros.
+    Keep,
     #[cfg(target_os = "linux")]
     AllocateZeros {
         xfs: bool,
@@ -464,6 +466,18 @@ impl RangeWriter<'_> {
                     Err(e) if extent_unsupported(&e) => zeros(),
                     result => result.map(|()| 0),
                 };
+            }
+            HoleWrite::Keep => {
+                if make_hole(file, offset, end)? {
+                    if end > file.metadata()?.len() {
+                        // Unlike setting the length, this cannot cut off what another
+                        // worker writes further on.
+                        file.write_all_at(&[0], end - 1)?;
+                    }
+                    return Ok(0);
+                }
+                self.mode = HoleWrite::dense(file);
+                return self.gap(offset, len);
             }
             HoleWrite::Punch => {}
         }
@@ -685,7 +699,48 @@ fn punch_limit(_: &File) -> io::Result<u64> {
     Ok(u64::MAX)
 }
 
+/// Make a hole of what the file has in `offset..end`, which then reads as zeros. Returns
+/// whether the filesystem could.
+pub(crate) fn make_hole(file: &File, offset: u64, end: u64) -> io::Result<bool> {
+    #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
+    if crate::fsops::test_fallocate_errno() == Some(libc::EOPNOTSUPP) {
+        return Ok(false);
+    }
+    let limit = punch_limit(file)?;
+    if offset >= limit {
+        return Ok(true);
+    }
+    // Old bytes that end inside a block are cleared with all of it.
+    let end = end.min(limit.checked_next_multiple_of(4096).unwrap_or(limit));
+    // Linux clears the parts of blocks at the ends itself.
+    let block = if cfg!(target_os = "macos") {
+        block_size(file)?
+    } else {
+        1
+    };
+    let start = offset.next_multiple_of(block).min(end);
+    let stop = (end - end % block).max(start);
+    if start < stop {
+        match try_punch(file, start, stop - start) {
+            Err(error) if extent_unsupported(&error) => return Ok(false),
+            punched => punched?,
+        }
+    }
+    write_zeros_at(file, offset, start - offset)?;
+    write_zeros_at(file, stop, end - stop)?;
+    Ok(true)
+}
+
 fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    try_punch(file, offset, len).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("sparse hole creation failed at {offset} for {len} bytes: {error}"),
+        )
+    })
+}
+
+fn try_punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
     let offset = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
     let len = i64::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
     #[cfg(target_os = "linux")]
@@ -710,11 +765,7 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if result == 0 {
         Ok(())
     } else {
-        let error = io::Error::last_os_error();
-        Err(io::Error::new(
-            error.kind(),
-            format!("sparse hole creation failed at {offset} for {len} bytes: {error}"),
-        ))
+        Err(io::Error::last_os_error())
     }
 }
 

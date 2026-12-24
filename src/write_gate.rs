@@ -434,6 +434,11 @@ impl CachedFile {
         &self.file
     }
 
+    /// Leave the holes of a source as holes from now on, where the filesystem can.
+    pub(crate) fn keep_holes(&self) {
+        let _ = self.dense_holes.set(crate::sparse::HoleWrite::Keep);
+    }
+
     #[cfg(any(target_os = "linux", test))]
     fn write_gate(&self) -> io::Result<Option<&Arc<Mutex<()>>>> {
         if let Some(gate) = self.gate.get() {
@@ -861,6 +866,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_kept_hole_replaces_old_bytes_and_reaches_the_end() {
+        use crate::proto::SparseExtent;
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let (offset, len) = (2759, 300_001);
+        let extents = [(100, 1500), (200_003, 10)].map(|(off, len)| SparseExtent {
+            off,
+            data: vec![3; len],
+        });
+        for old_len in [0, 1, offset, 150_000, offset + len, 400_000] {
+            for parts in [&extents[..], &extents[..1], &extents[..0]] {
+                for zeros in [false, true] {
+                    // What a filesystem without holes does.
+                    #[cfg(target_os = "linux")]
+                    crate::fsops::FALLOCATE_ERRNO.set(zeros.then_some(libc::EOPNOTSUPP));
+                    let mut expected = vec![6; old_len];
+                    std::fs::write(&path, &expected).unwrap();
+                    let writer = CachedFile::new(File::options().write(true).open(&path).unwrap());
+                    writer.keep_holes();
+                    writer
+                        .write_sparse_range_at(offset as u64, len as u64, parts, false, true, false)
+                        .unwrap();
+                    expected.resize(old_len.max(offset + len), 0);
+                    expected[offset..offset + len].fill(0);
+                    for part in parts {
+                        let start = offset + part.off as usize;
+                        expected[start..start + part.data.len()].copy_from_slice(&part.data);
+                    }
+                    let actual = std::fs::read(&path).unwrap();
+                    assert!(actual == expected, "{old_len} {} {zeros}", parts.len());
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        crate::fsops::FALLOCATE_ERRNO.set(None);
     }
 
     #[cfg(target_os = "linux")]

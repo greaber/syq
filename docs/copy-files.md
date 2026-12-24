@@ -574,9 +574,14 @@ S3 headers, tags and storage class.
 
 <a id="times-and-sparse-files"></a>
 
-`--sparse` (rsync `-S`) turns runs of zeros into holes in local and SSH
-copies. The destination filesystem must support holes, or the copy fails. It
-isn't part of `-a`.
+In local and SSH copies, the holes of a sparse file, such as a disk image, stay
+holes if its filesystem tells syq where they are and the destination's can have
+holes. Otherwise syq writes zeros, and also for files of up to 64 MiB that go to or
+come from another machine. A new file on another filesystem or machine still needs
+room for its whole length at first.
+
+`--sparse` also turns runs of zeros in the data into holes, and needs room only for
+the rest. Then the destination filesystem must support holes, or the copy fails.
 
 ### Hard links, ACLs, and extended attributes
 

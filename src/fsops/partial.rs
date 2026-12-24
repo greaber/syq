@@ -144,10 +144,11 @@ impl SourceHoles<'_> {
                 "local copy at a hole",
             )?;
             let has_room = if self.keep {
-                // Old bytes that end inside a block are cleared with all of it.
-                let old = end.min(self.old_len.next_multiple_of(4096));
-                let mut output = crate::sparse::HoleWrite::Punch.writer(output);
-                output.gap(at, old.saturating_sub(at)).map(|_| true)
+                if self.old_len == 0 {
+                    Ok(true)
+                } else {
+                    crate::sparse::make_hole(output, at, end)
+                }
             } else if self.old_len != 0 {
                 // What this cannot do for old bytes, writing zeros may still.
                 Ok(allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at).unwrap_or(false))
@@ -1784,8 +1785,20 @@ impl FsOps {
             // Before anything is hashed, too.
             keep_reusable(&output, unit_start(reusable), true)?;
         }
+        // What is a hole in an old file with holes stays one.
+        let holes = match &input {
+            Some(donor) if !self.fills_holes => {
+                let donor = donor.metadata()?;
+                donor.blocks().saturating_mul(512) < donor.len()
+            }
+            _ => false,
+        };
         if basis_size.unwrap_or(0) == 0 && !cloned {
-            self.preallocate_new_partial(&output, len)?;
+            if holes {
+                crate::sparse::set_len(&output, len)?;
+            } else {
+                self.preallocate_new_partial(&output, len)?;
+            }
         }
         // A cached donor can disappear or become unsuitable before opening.
         // Freshly allocated zeros are not old copy data worth scanning.
@@ -1835,7 +1848,7 @@ impl FsOps {
                             "SYQ_TEST_REUSE_CONTINUE_FILE",
                             "reuse buffered bytes",
                         )?;
-                        if self.sparse {
+                        if self.sparse || holes {
                             crate::sparse::write_at(&output, bytes, off, false)
                         } else {
                             output.write_all_at(bytes, off)
@@ -2361,7 +2374,11 @@ impl FsOps {
         // A clone has the holes already.
         let has_holes = has_holes && !cloned;
         // Otherwise the copy gets room for the whole file.
-        let keeps_holes = self.sparse;
+        let keeps_holes = self.sparse || !self.fills_holes;
+        if has_holes && keeps_holes && old_len == 0 {
+            // XFS sets space aside for a file that grows, which would stay in the holes.
+            ensure_copy_length(&d, size)?;
+        }
         let mut holes = has_holes.then(|| SourceHoles {
             source: &s,
             source_label: &source_label,
@@ -2379,7 +2396,11 @@ impl FsOps {
                 None => remaining,
                 // The kernel gets the start, data or not: if it refuses that, nothing is
                 // written yet.
-                Some(_) if at == 0 => size.min(crate::read_ahead::BLOCK),
+                Some(_) if at == 0 => size.min(if keeps_holes {
+                    4096
+                } else {
+                    crate::read_ahead::BLOCK
+                }),
                 Some(holes) => match holes.next(at, &d, pace.as_mut())? {
                     crate::sparse::Span::Data(end) => end - at,
                     crate::sparse::Span::Hole(end) => {
@@ -2498,7 +2519,7 @@ impl FsOps {
 
         if userspace_fallback {
             // Reserve before writing as the range path would.
-            if cross_fs && previously_ranged {
+            if cross_fs && previously_ranged && !(has_holes && keeps_holes) {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
             // Keep every complete block of a successful clone. A refused
@@ -3703,7 +3724,12 @@ impl FsOps {
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
         let units = self.writes_units_at_once();
+        // APFS fills holes when a file grows, as one can that is written in place.
+        let keeps_holes = !self.fills_holes && !(inplace && cfg!(target_os = "macos"));
         self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            if keeps_holes {
+                file.keep_holes();
+            }
             let len = len + padding as u64;
             file.write_sparse_range_at(off, len, extents, sparse, inplace, units)
         })
@@ -4481,6 +4507,7 @@ impl FsOps {
                     self.inode_preservation = *selection;
                     self.sparse = *sparse;
                     self.narrow_new_directories = *narrow_new_directories;
+                    self.fills_holes = *narrow_new_directories && !*sparse;
                     self.skips_unmet_conditions = *skips_unmet_conditions;
                     self.unchecked_keep = *unchecked_keep;
                     if *own_links {
@@ -5984,12 +6011,12 @@ pub(crate) fn fallocate_at(file: &File, mode: i32, offset: i64, len: i64) -> io:
 thread_local! {
     /// Fails the preallocations this thread makes with this error, as
     /// `SYQ_TEST_FALLOCATE_ERRNO` does for a whole process.
-    pub(super) static FALLOCATE_ERRNO: std::cell::Cell<Option<i32>> =
+    pub(crate) static FALLOCATE_ERRNO: std::cell::Cell<Option<i32>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
-pub(super) fn test_fallocate_errno() -> Option<i32> {
+pub(crate) fn test_fallocate_errno() -> Option<i32> {
     #[cfg(test)]
     if let Some(errno) = FALLOCATE_ERRNO.get() {
         return Some(errno);
@@ -6004,7 +6031,7 @@ pub(super) fn test_fallocate_errno() -> Option<i32> {
 }
 
 #[cfg(all(target_os = "linux", not(any(test, debug_assertions))))]
-pub(super) fn test_fallocate_errno() -> Option<i32> {
+pub(crate) fn test_fallocate_errno() -> Option<i32> {
     None
 }
 
