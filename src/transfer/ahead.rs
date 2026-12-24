@@ -1,0 +1,325 @@
+//! The sender's part of `fsops::ahead`: what goes along with the request that
+//! prepares the destination of an upload, and what comes of it.
+//!
+//! An upload that was made before (`last_listing`) sends the files that have
+//! changed since. One that was not probably goes to a new directory. Then it
+//! sends all files if these are so few that the request takes no longer with
+//! them, whatever is there. So does one that will have to send more later.
+//!
+//! The plan is made as if nothing had been sent, whenever the planner looks at
+//! the destination (`Done::hide`). For a file that the receiver has published
+//! already there is just nothing left to do (`Way::Ahead`), and the same goes
+//! for the final metadata of the directories (`Planner::applied_ahead`).
+
+use super::*;
+use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+use std::collections::HashMap;
+
+/// The most files that one worker would send over the control connection.
+const FILES: usize = CONTROL_COPY_FILES;
+/// About what a file and a directory take besides contents and name.
+const FILE_BYTES: usize = 64;
+const DIRECTORY_BYTES: usize = 16;
+
+/// What a copy may send along.
+pub(super) struct Offer<'a> {
+    pub opts: &'a Opts,
+    /// The last change that the copy before has seen, if there was one.
+    pub since: Option<last_listing::Time>,
+    /// The most file data for that case.
+    pub bytes: u64,
+    /// Pruning changes the directories once the files are there.
+    pub prunes: bool,
+}
+
+/// What `scan_ahead` has found.
+pub(super) struct Chosen {
+    /// By their place among the names.
+    files: Vec<(u32, Entry)>,
+    wanted: ContentsAhead,
+    directories: Vec<DirectoryAhead>,
+    finish: bool,
+}
+
+impl Offer<'_> {
+    /// From the entries of the names' directories and others. `room` is what the
+    /// request can still take without a further round trip.
+    pub(super) fn choose(
+        &self,
+        directories: &[&Entry],
+        others: &[&Entry],
+        room: usize,
+    ) -> Option<Chosen> {
+        let mut directories = self.directories(directories);
+        let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
+        if !finish {
+            // The receiver has to know these before it publishes a file.
+            let first = flags::MODE | flags::RECEIVER_MODE | flags::GROUP;
+            directories.retain(|directory| directory.flags & first != 0);
+        }
+        let room = room.checked_sub(directories.len() * DIRECTORY_BYTES)?;
+        let largest = match self.opts.reuses_blocks() {
+            true => small_compare::patch_block(self.opts),
+            false => u64::MAX,
+        };
+        let files: Vec<_> = others
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == Kind::File)
+            .filter(|(_, entry)| self.since < Some((entry.ctime, entry.ctime_nsec)))
+            .collect();
+        // Blocks of a larger one are compared, and a syq sidecar gets a warning.
+        let can_go = |entry: &Entry| {
+            entry.size <= largest && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
+        };
+        // If this may be all that the copy sends, it can take as long as it would
+        // later. If not, the others would have to wait for it. Without a copy
+        // before, some of the files alone save nothing.
+        let is_all = files.iter().all(|(_, entry)| can_go(entry));
+        let (bytes, each) = match (self.since, is_all) {
+            (Some(_), true) => (self.bytes, 0),
+            (None, false) => (0, FILE_BYTES as u64),
+            _ => (room as u64, FILE_BYTES as u64),
+        };
+        let mut chosen = Vec::new();
+        let mut taken = 0u64;
+        for (index, entry) in files.into_iter().filter(|(_, entry)| can_go(entry)) {
+            taken = taken.saturating_add(entry.size + each);
+            if taken > bytes || chosen.len() == FILES {
+                // Workers send them, or some of them, after the plan.
+                chosen.clear();
+                break;
+            }
+            chosen.push((index as u32, (*entry).clone()));
+        }
+        Some(Chosen {
+            files: chosen,
+            wanted: ContentsAhead {
+                bytes: bytes.min(u64::from(u32::MAX)) as u32,
+                since: None,
+                largest: u64::MAX,
+            },
+            directories,
+            finish,
+        })
+    }
+
+    /// The final metadata of the directories as the planner will ask for it, if
+    /// none has to be made but the first, which is the root.
+    fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
+        let of = |index: usize, created| {
+            let entry = entries[index];
+            let (meta, flags) =
+                planner::final_directory_metadata(self.opts, &entry.path, entry, None, created);
+            DirectoryAhead {
+                index: index as u32,
+                meta,
+                flags,
+                created,
+            }
+        };
+        let there = match self.opts.preserve_existing_directory_metadata {
+            true => 0,
+            false => entries.len(),
+        };
+        let there = (0..there).map(|index| of(index, false));
+        let new = (0..entries.len().min(1)).map(|index| of(index, true));
+        there.chain(new).filter(|it| it.flags != 0).collect()
+    }
+}
+
+impl Chosen {
+    /// Read what goes along. None if there is nothing to send.
+    pub(super) fn read(
+        self,
+        src: &mut dyn Conn,
+        source: &RegisteredPath,
+        opts: &Opts,
+    ) -> Option<SentAhead> {
+        let listed: Vec<_> = self.files.iter().map(|(_, entry)| entry.clone()).collect();
+        let read = match listed.is_empty() {
+            true => Vec::new(),
+            // What fails here is reported when it is read in its turn.
+            false => src
+                .read_listed(source, &listed, &self.wanted)
+                .unwrap_or_default(),
+        };
+        let mut read = read.into_iter().peekable();
+        let mut files = Vec::new();
+        for (index, entry) in self.files {
+            let Some((_, block)) = read.next_if(|(path, _)| *path == entry.path) else {
+                continue;
+            };
+            if block.data.len() as u64 != entry.size
+                || opts.source_changed(&entry, block.source.as_ref())
+            {
+                continue;
+            }
+            let mut meta = opts.metadata_for(&entry.path, &entry);
+            meta.mode = file_mode(opts, &entry.path, &entry);
+            files.push(FileAhead {
+                index,
+                data: block.data,
+                hash: block.hash,
+                meta,
+            });
+        }
+        if files.is_empty() && (self.directories.is_empty() || !self.finish) {
+            return None;
+        }
+        Some(SentAhead {
+            copy_id: opts.copy_id,
+            flags: publication_metadata_flags(opts.flags),
+            precise_mtime: opts.precise_mtime,
+            files,
+            directories: self.directories,
+            finish: self.finish,
+        })
+    }
+}
+
+/// What the receiver has done already, by path.
+#[derive(Default)]
+pub(super) struct Done(std::sync::OnceLock<DoneByPath>);
+
+#[derive(Debug)]
+struct DoneByPath {
+    files: Mutex<HashMap<PathBytes, Option<(u64, u64)>>>,
+    directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
+    /// What was at the place of each of these files, and the time of each
+    /// directory, which its files can have changed.
+    files_before: HashMap<PathBytes, Option<Entry>>,
+    times_before: HashMap<PathBytes, (i64, u32)>,
+    /// How many requests the destination had been sent by then.
+    sent: u64,
+}
+
+impl std::fmt::Debug for Done {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.get().fmt(f)
+    }
+}
+
+impl Done {
+    /// `directories` are those that were `SentAhead`, and `created` whether the
+    /// receiver created the root. If it `found` nothing at the names, an
+    /// existing `root` was empty.
+    pub(super) fn keep(
+        &self,
+        names: &PlannedNames,
+        directories: Vec<DirectoryAhead>,
+        (created, done): (bool, DoneAhead),
+        (found, root): (Option<&FoundEntries>, Option<&Entry>),
+        sent: u64,
+    ) {
+        let others = found.and_then(|found| found.others.as_ref());
+        let files_before = done.files.iter().filter_map(|(index, _)| {
+            let index = *index as usize;
+            let before = others.and_then(|others| others.get(index)?.clone());
+            Some((names.others.get(index)?.clone(), before))
+        });
+        let files_before = files_before.collect();
+        let time = |(path, entry): (&PathBytes, Option<&Entry>)| {
+            Some((path.clone(), entry.map(|it| (it.mtime, it.mtime_nsec))?))
+        };
+        let times_before = match found {
+            _ if created => HashMap::new(),
+            Some(found) => {
+                let found = found.directories.iter().map(Option::as_ref);
+                names
+                    .directories
+                    .iter()
+                    .zip(found)
+                    .filter_map(time)
+                    .collect()
+            }
+            None => names
+                .directories
+                .iter()
+                .zip([root])
+                .filter_map(time)
+                .collect(),
+        };
+        let files = done.files.into_iter().filter_map(|(index, identity)| {
+            Some((names.others.get(index as usize)?.clone(), identity))
+        });
+        let directories = directories
+            .into_iter()
+            .filter(|directory| directory.created == created)
+            .zip(done.directories.into_iter().flatten())
+            .filter_map(|(directory, result)| {
+                let path = names.directories.get(directory.index as usize)?;
+                Some((path.clone(), (directory.meta, directory.flags, result)))
+            });
+        let _ = self.0.set(DoneByPath {
+            files: Mutex::new(files.collect()),
+            directories: directories.collect(),
+            files_before,
+            times_before,
+            sent,
+        });
+    }
+
+    /// Make what was `found` at `path` look as before all that.
+    pub(super) fn hide(&self, path: &[u8], found: &mut Option<Entry>) {
+        let Some(done) = self.0.get() else {
+            return;
+        };
+        if let Some(before) = done.files_before.get(path) {
+            found.clone_from(before);
+        } else if let (Some(found), Some(time)) = (found, done.times_before.get(path)) {
+            (found.mtime, found.mtime_nsec) = *time;
+        }
+    }
+
+    /// Whether the receiver has published the file that goes there already.
+    pub(super) fn has(&self, dst: &[u8]) -> bool {
+        let done = self.0.get();
+        done.is_some_and(|done| done.files.lock().unwrap().contains_key(dst))
+    }
+
+    /// The same for the first attempt to copy it.
+    pub(super) fn has_job(&self, job: &FileJobData) -> bool {
+        self.0.get().is_some() && job.attempt == 0 && self.has(&job.dst())
+    }
+
+    /// Take the inode that it got, if the receiver was asked for it.
+    pub(super) fn take(&self, job: &WorkerJob) -> Option<Option<(u64, u64)>> {
+        self.0.get()?.files.lock().unwrap().remove(&job.dst())
+    }
+
+    /// Whether the receiver has given an existing directory this metadata.
+    pub(super) fn has_given(&self, path: &[u8], meta: &Meta, flags: u8) -> bool {
+        let done = self.0.get().and_then(|done| done.directories.get(path));
+        done.is_some_and(|(done_meta, done_flags, result)| {
+            done_meta == meta && *done_flags == flags && result.is_ok()
+        })
+    }
+
+    /// What the receiver has changed of a directory already, as `flags`.
+    pub(super) fn changed(&self, path: &[u8]) -> u8 {
+        let done = self.0.get().and_then(|done| done.directories.get(path));
+        match done {
+            Some((.., Ok(crate::proto::Applied::Metadata(outcome)))) => outcome.changed,
+            _ => 0,
+        }
+    }
+
+    /// The reply to a request for just this metadata, if the receiver has given
+    /// it to the directories, and nothing was `sent` to it since.
+    pub(super) fn applied<'a>(
+        &self,
+        directories: impl ExactSizeIterator<Item = (&'a PathBytes, &'a Meta, u8)>,
+        sent: Option<u64>,
+    ) -> Option<Response> {
+        let done = self.0.get()?;
+        if done.directories.len() != directories.len() || sent != Some(done.sent) {
+            return None;
+        }
+        let results = directories.map(|(path, meta, flags)| {
+            let (done_meta, done_flags, result) = done.directories.get(path)?;
+            (done_meta == meta && *done_flags == flags).then(|| result.clone())
+        });
+        Some(Response::Applied(results.collect::<Option<_>>()?))
+    }
+}

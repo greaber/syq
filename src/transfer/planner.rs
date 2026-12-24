@@ -1062,6 +1062,16 @@ impl Planner<'_> {
         last.then_some(response)
     }
 
+    /// The reply to a request for this metadata, if the receiver has applied it
+    /// already as it prepared the destination (`ahead`).
+    fn applied_ahead(&self, metadata: &[DirectoryMetadata]) -> Option<Response> {
+        let directories = metadata
+            .iter()
+            .map(|(path, meta, flags, ..)| (path, meta, *flags));
+        let sent = self.dst.requests_sent();
+        self.opts.done_ahead.applied(directories, sent)
+    }
+
     /// All workers have joined. Only a clean return permits finalization.
     /// A failed worker may have left unread replies. Its error has already
     /// been reported and no directory modes need restoring in this case.
@@ -3149,6 +3159,12 @@ impl Planner<'_> {
             } else {
                 self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
+            let hide_done = |stats: &mut Vec<Option<Entry>>| {
+                for ((path, ..), found) in dirs.iter().zip(stats) {
+                    opts.done_ahead.hide(path, found);
+                }
+            };
+            hide_done(&mut stats);
             if opts.moving {
                 // Before the copy changes anything about them, such as their mode.
                 for ((path, _, source), found) in dirs.iter().zip(&stats) {
@@ -3171,6 +3187,7 @@ impl Planner<'_> {
                     dirs.iter().map(|(path, _, _)| path.clone()).collect(),
                 )?;
                 stats = self.stat_directories_with_dry_run_overlay(&dirs, None, dst_root)?;
+                hide_done(&mut stats);
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
             }
@@ -3234,8 +3251,22 @@ impl Planner<'_> {
     }
 
     /// The batch's leaves that are still to be planned, each with what the
-    /// destination holds at its path.
+    /// destination holds at its path, or held before something went ahead.
     fn leaf_entries(
+        &mut self,
+        others: Vec<Planned>,
+        other_stats: Option<Vec<Option<Entry>>>,
+        root_entry: Option<&Entry>,
+        dst_root: &[u8],
+    ) -> Result<Vec<(Planned, Option<Entry>)>> {
+        let mut leaves = self.leaf_entries_now(others, other_stats, root_entry, dst_root)?;
+        for (leaf, found) in &mut leaves {
+            self.opts.done_ahead.hide(&leaf.dst, found);
+        }
+        Ok(leaves)
+    }
+
+    fn leaf_entries_now(
         &mut self,
         mut others: Vec<Planned>,
         other_stats: Option<Vec<Option<Entry>>>,
@@ -4269,6 +4300,9 @@ impl Planner<'_> {
                 opts.matching_flags_for(dst_rel)
             };
             let meta = opts.metadata_for(dst_rel, entry);
+            if !created && opts.done_ahead.has_given(path, &meta, flags) {
+                continue;
+            }
             let mut early_flags = 0;
             // A new directory's starting group is unknown here; an existing
             // one needs a change only if its group differs.
@@ -5174,53 +5208,27 @@ impl Planner<'_> {
                 continue;
             }
             let depth = p.iter().filter(|&&c| c == b'/').count();
-            let mut meta = opts.metadata_for(dst_rel, e);
-            let mut flags =
-                if let Some(current) = s.as_ref().filter(|_| !self.created_dirs.contains(p)) {
-                    let flags = opts.matching_flags_for(dst_rel);
-                    // A child write can disturb a directory time the preview
-                    // already accepted. Restore that time at its original
-                    // precision. A mapping's explicit time must still win.
-                    if flags & flags::TIMES != 0
-                        && !opts.rsync_creation
-                        && opts.mtime_matches((meta.mtime, meta.mtime_nsec), current.mtime())
-                        && opts
-                            .mapping_metadata
-                            .get(dst_rel)
-                            .is_none_or(|m| m.mtime.is_none())
-                    {
-                        (meta.mtime, meta.mtime_nsec) = current.mtime();
-                    }
-                    flags
-                } else {
-                    opts.flags_for(dst_rel)
-                };
-            // Existing directories need no mode operation unless metadata was
-            // requested. Actual temporary changes are merged later. A new
-            // private root receives the mode its creation would have given it.
-            // Another new directory was created with owner access to fill it;
-            // `syq rsync` gives a source without that access its own mode
-            // back, limited as its creation limits it, as rsync does. Native
-            // cp leaves it the owner access, so a later copy can update it.
+            let created = self.created_dirs.contains(p);
+            let current = s
+                .as_ref()
+                .filter(|_| !created)
+                .map(|current| current.mtime());
+            let (mut meta, mut flags) =
+                final_directory_metadata(opts, dst_rel, e, current, created);
+            // A new private root receives the mode its creation would have given
+            // it.
             if flags & flags::MODE == 0 && self.created_dirs.contains(p) {
-                match self.private_root.filter(|_| p == &self.dst_root) {
-                    Some(default) => {
-                        // Under `syq rsync` a private root takes its source's
-                        // mode as a new directory does. Its final mode keeps
-                        // the setgid bit it inherited.
-                        let proposed = if opts.rsync_creation {
-                            e.mode & 0o777
-                        } else {
-                            default
-                        };
-                        meta.mode = proposed | 0o2000;
-                        flags |= flags::RECEIVER_MODE;
-                    }
-                    None if opts.rsync_creation && e.mode & 0o700 != 0o700 => {
-                        meta.mode = e.mode & 0o777;
-                        flags |= flags::RECEIVER_MODE;
-                    }
-                    None => {}
+                if let Some(default) = self.private_root.filter(|_| p == &self.dst_root) {
+                    // Under `syq rsync` a private root takes its source's
+                    // mode as a new directory does. Its final mode keeps
+                    // the setgid bit it inherited.
+                    let proposed = if opts.rsync_creation {
+                        e.mode & 0o777
+                    } else {
+                        default
+                    };
+                    meta.mode = proposed | 0o2000;
+                    flags |= flags::RECEIVER_MODE;
                 }
             }
             // An existing directory's final metadata goes only to the
@@ -5950,9 +5958,14 @@ impl Planner<'_> {
         // `--in-place=update` also writes an existing regular file at its
         // name, when the receiver can vouch for it.
         let src_rel = self.mapping_source_rel(&rel_bytes);
-        let replace = dst_entry.as_ref().is_some_and(|destination| {
-            refused.is_some() || self.must_replace((&dst, &rel_bytes), &entry, destination)
-        });
+        // One that the receiver has replaced already needs no decision.
+        let done = self.opts.done_ahead.has(&dst);
+        let replace = dst_entry
+            .as_ref()
+            .filter(|_| !done)
+            .is_some_and(|destination| {
+                refused.is_some() || self.must_replace((&dst, &rel_bytes), &entry, destination)
+            });
         let in_place_refusal = self.update_refusal_for(
             (&dst, &rel_bytes),
             &entry,
@@ -7708,7 +7721,10 @@ impl Planner<'_> {
         let mut in_flight = std::collections::VecDeque::new();
         if !aborted {
             // It is one request then.
-            if let Some(response) = self.applied_behind_files() {
+            let early = self
+                .applied_behind_files()
+                .or_else(|| self.applied_ahead(&d));
+            if let Some(response) = early {
                 if let Some((directories, _)) = requests.next() {
                     in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));
                 }
@@ -7762,7 +7778,7 @@ impl Planner<'_> {
             let capacity_error =
                 first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
             for ((path, ..), result) in directories.iter().zip(results) {
-                let outcome = match result {
+                let mut outcome = match result {
                     Ok(Applied::Metadata(outcome)) => outcome,
                     Ok(Applied::Done) => {
                         failure.get_or_insert_with(|| {
@@ -7787,6 +7803,7 @@ impl Planner<'_> {
                         continue;
                     }
                 };
+                outcome.changed |= self.opts.done_ahead.changed(path);
                 self.directory_restorations.remove(path);
                 if !aborted {
                     if let Some(changes) = self.dry_run_changes.metadata_directories.remove(path) {
@@ -8110,6 +8127,47 @@ pub(super) fn metadata_requests(ops: Vec<Op>) -> Vec<Vec<Op>> {
         .into_iter()
         .flat_map(request_sized)
         .collect()
+}
+
+/// The final metadata of a selected directory, whose time is `current` now if
+/// that is known, or which was `created` by the copy, but not as a private root.
+pub(super) fn final_directory_metadata(
+    opts: &Opts,
+    dst_rel: &[u8],
+    source: &Entry,
+    current: Option<(i64, u32)>,
+    created: bool,
+) -> (Meta, u8) {
+    let mut meta = opts.metadata_for(dst_rel, source);
+    if !created {
+        let flags = opts.matching_flags_for(dst_rel);
+        // A child write can disturb a directory time the preview already
+        // accepted. Restore that time at its original precision. A mapping's
+        // explicit time must still win.
+        if let Some(current) = current.filter(|current| {
+            flags & flags::TIMES != 0
+                && !opts.rsync_creation
+                && opts.mtime_matches((meta.mtime, meta.mtime_nsec), *current)
+                && opts
+                    .mapping_metadata
+                    .get(dst_rel)
+                    .is_none_or(|m| m.mtime.is_none())
+        }) {
+            (meta.mtime, meta.mtime_nsec) = current;
+        }
+        return (meta, flags);
+    }
+    let mut flags = opts.flags_for(dst_rel);
+    // Existing directories need no mode operation unless metadata was
+    // requested. Actual temporary changes are merged later. A new directory was
+    // created with owner access to fill it; `syq rsync` gives a source without
+    // that access its own mode back, limited as its creation limits it, as rsync
+    // does. Native cp leaves it the owner access, so a later copy can update it.
+    if flags & flags::MODE == 0 && opts.rsync_creation && source.mode & 0o700 != 0o700 {
+        meta.mode = source.mode & 0o777;
+        flags |= flags::RECEIVER_MODE;
+    }
+    (meta, flags)
 }
 
 /// The final metadata as one change for each directory. Several sources can give
