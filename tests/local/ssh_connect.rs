@@ -68,7 +68,7 @@ if commands:
             for end in socket.socketpair():
                 end.close()
     if 'FAKE_OTHERS_CLOSE_SOCKETS' in os.environ:
-        threading.Thread(target=close_other_sockets).start()
+        threading.Thread(target=close_other_sockets, daemon=True).start()
     data, descriptors, _, _ = socket.recv_fds(ours, 1, 1)
     received.set()
     ours.close()
@@ -181,8 +181,10 @@ fn a_connection_reaches_ssh_while_other_programs_close_sockets() {
     for _ in 0..5 {
         let log = copy(&t, &ssh, &[("FAKE_OTHERS_CLOSE_SOCKETS", "1")]);
         let connected = format!("syq connected to {port} nodelay True");
+        assert_eq!(log[0], connected);
         assert!(log.iter().all(|line| *line == connected), "{log:?}");
         fs::remove_file(t.path("copy")).unwrap();
+        fs::remove_file(t.path("rsh.log")).unwrap();
     }
 }
 
