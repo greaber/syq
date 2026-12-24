@@ -171,8 +171,8 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     write(&t.path("dst/of my own"), b"private");
     let src = t.s("src");
     let from = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
-    let copy = |options: &[&str]| {
-        let output = pull(&t, &[&from[..], &["--into", "dst"], options].concat(), &[]);
+    let copy_with = |options: &[&str], env: &[(&str, &str)]| {
+        let output = pull(&t, &[&from[..], &["--into", "dst"], options].concat(), env);
         assert_output_ok(&output);
         let same = |i: u64| {
             let path = format!("d{}/f{i}", i % 4);
@@ -180,6 +180,7 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
         };
         (counts(&t), (0..40).all(same))
     };
+    let copy = |options: &[&str]| copy_with(options, &[]);
     assert_eq!(copy(&[]), ((None, 0, 40), true));
     assert_eq!(copy(&[]), ((Some(0), 0, 0), true));
 
@@ -203,16 +204,38 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     let checked = "--integrity-checking=transfer=blake3";
     assert_eq!(copy(&[checked]), ((Some(1), 1, 0), true));
     assert_eq!(inode(), before);
+    // It would be compared by every copy now.
+    write(&t.path("src/d0/f0"), &prng(3000, 103));
+    assert_eq!(copy(&[]), ((Some(1), 1, 0), true));
 
-    // One whose blocks are compared does not come whole.
-    let mut large = prng(300 << 10, 7);
+    // One whose blocks are compared does not come whole. The others do, and are
+    // not requested with it.
+    let mut large = prng(100 << 10, 7);
     write(&t.path("src/d0/large"), &large);
-    assert_eq!(copy(&[]).0 .0, Some(0));
+    assert_eq!(copy(&[]), ((Some(0), 0, 1), true));
     large[5] ^= 1;
     write(&t.path("src/d0/large"), &large);
-    write(&t.path("src/d1/f1"), b"small");
-    assert_eq!(copy(&[]).0 .0, Some(1));
+    for i in 1..6 {
+        write(
+            &t.path(&format!("src/d{}/f{i}", i % 4)),
+            &prng(3000, 200 + i),
+        );
+    }
+    assert_eq!(copy(&[]), ((Some(5), 5, 1), true));
     assert_eq!(read(&t.path("dst/d0/large")), large);
+
+    // One that is copied whole if it differs, and one that was only touched.
+    write(&t.path("src/d1/f1"), &prng(3000, 300));
+    set_mtime(&t.path("src/d2/f2"), 1_600_000_000);
+    let whole = ["--transfer-strategy", "whole-file"];
+    assert_eq!(copy(&whole), ((Some(2), 2, 0), true));
+
+    // Contents that are damaged on the way are requested again, although they
+    // are the ones that are there already.
+    set_mtime(&t.path("src/d3/f3"), 1_600_000_000);
+    let damage = [("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &*t.s("damaged"))];
+    assert_eq!(copy_with(&[checked], &damage), ((Some(1), 0, 1), true));
+    assert!(t.path("damaged").exists());
 
     // Not where other files than those are replaced, or none.
     write(&t.path("src/d1/f1"), b"again");
@@ -231,9 +254,10 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     assert_eq!(counts(&t).0, None);
 }
 
-/// A copy that fails may have left changes out.
+/// What a copy could not take is requested in the usual way by the next one. What
+/// it did take does not come again.
 #[test]
-fn a_copy_that_failed_does_not_count_as_the_last() {
+fn an_error_does_not_make_changes_come_twice() {
     let t = Tmp::new();
     let src = t.s("src");
     let args = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
@@ -248,8 +272,34 @@ fn a_copy_that_failed_does_not_count_as_the_last() {
     assert_eq!(counts(&t).0, Some(2));
     fs::remove_dir_all(t.path("dst/blocked")).unwrap();
     assert_output_ok(&pull(&t, &args, &[]));
-    // Again both, although one has arrived.
-    assert_eq!(counts(&t), (Some(2), 1, 0));
+    assert_eq!(counts(&t), (Some(0), 0, 1));
+    assert_eq!(read(&t.path("dst/blocked")), b"new");
+}
+
+/// Whoever copies such a file, for whatever reason, gets that and no other.
+#[test]
+fn a_copy_of_the_memory_itself_is_left_alone() {
+    let t = Tmp::new();
+    write(&t.path("src/syq/last-listings"), b"theirs");
+    write(&t.path("cache/syq/other"), b"other");
+    fs::set_permissions(t.path("cache/syq"), fs::Permissions::from_mode(0o700)).unwrap();
+    let from = ["cp", "--from", "host", "--no-tcp"];
+    let file = t.s("src/syq/last-listings");
+    let (tree, cache) = (t.s("src"), t.s("cache"));
+    for args in [
+        [&*file, "--into", &*t.s("cache/syq")],
+        [&*file, "--as", &*t.s("cache/syq/last-listings")],
+        ["--srcs-in", &*tree, "--into"],
+    ] {
+        let _ = fs::remove_file(t.path("cache/syq/last-listings"));
+        let mut args = [&from[..], &args].concat();
+        if args.last() == Some(&"--into") {
+            args.push(&cache);
+        }
+        assert_output_ok(&pull(&t, &args, &[]));
+        let copied = read(&t.path("cache/syq/last-listings"));
+        assert_eq!(copied, b"theirs", "{args:?}");
+    }
 }
 
 /// Attributes count as well, which can be much larger than such files.

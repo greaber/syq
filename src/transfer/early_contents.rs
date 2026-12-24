@@ -32,13 +32,10 @@ pub(super) fn wanted(
         since: None,
         largest: u64::MAX,
     };
-    if finds_nothing(args, source, dst) {
+    if finds_nothing(args, source, dst)? {
         return Some(everything);
     }
-    let since = last?
-        .latest_change()
-        .filter(|_| replaces_by_size_and_time(args, opts));
-    since.map(|since| ContentsAhead {
+    last?.latest_change().map(|since| ContentsAhead {
         since: Some(since),
         // The blocks of a larger file are compared.
         largest: match opts.reuses_blocks() {
@@ -50,9 +47,9 @@ pub(super) fn wanted(
 }
 
 /// Whether the copy of `source` finds nothing at the local `dst` where it
-/// goes, but does find what it has to. This is only a guess, on which nothing
-/// but the contents that are asked for depends.
-fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> bool {
+/// goes. None if it does not find what it has to, or may not go there. This is
+/// only a guess, on which nothing but the contents that are asked for depends.
+fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> Option<bool> {
     use crate::fsops::{FoundThere, FsOps};
     let root = clean_root(&dst.path);
     let exact = args.native.placement == Placement::As;
@@ -66,9 +63,10 @@ fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> bool {
     let policy = destination_operator_symlink_policy(args, true);
     let has_to_exist = args.native.target_existence == Existence::Existing;
     match FsOps::look_in_operator_directory(&directory, name.as_deref(), policy) {
-        Ok(FoundThere::NoDirectory) => !has_to_exist,
-        Ok(FoundThere::Nothing) => !(exact && has_to_exist),
-        Ok(FoundThere::Something) | Err(_) => false,
+        Ok(FoundThere::NoDirectory) => (!has_to_exist).then_some(true),
+        Ok(FoundThere::Nothing) => (!(exact && has_to_exist)).then_some(true),
+        Ok(FoundThere::Something) => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -94,57 +92,81 @@ pub(super) fn take(
     taken
 }
 
-/// The reply to a request for the blocks of these files that differ from the
-/// destination's, if the contents of all came with the listing.
+/// Answer a request for the blocks of files that differ from the destination's,
+/// for those whose contents came with the listing. The request keeps the others.
+/// The answers are by the position of each file in it, and none if there are
+/// none.
 pub(super) fn differing(
     contents: &ListedContents,
     policy: crate::hashing::HashPolicy,
-    request: &Request,
-) -> Option<Response> {
+    request: &mut Request,
+) -> Vec<Option<DifferingBlocks>> {
     let (Request::ReadDifferingBatch { block, reads }
     | Request::ReadCompactDifferingBatch { block, reads }) = request
     else {
-        return None;
+        return Vec::new();
     };
     let mut contents = contents.lock().unwrap();
-    let path = |read: &DifferingRead| Some(read.source.as_ref()?.relative().to_vec());
-    let paths: Vec<_> = reads.iter().map(path).collect::<Option<_>>()?;
-    if !paths.iter().all(|path| contents.contains_key(path)) {
-        return None;
+    if contents.is_empty() {
+        return Vec::new();
     }
-    let differing: Vec<_> = reads
-        .iter()
-        .zip(&paths)
-        .map(|(read, path)| {
-            let SmallBlock { source, data, hash } = contents.remove(path)?;
-            // A file of more blocks is not sent ahead if there is one here.
-            if data.len() != read.len as usize || data.len() as u64 > *block {
+    let mut answer = |read: &DifferingRead| {
+        let path = read.source.as_ref()?.relative();
+        let SmallBlock { source, data, hash } = contents.get(path)?;
+        // A file of more blocks is not sent ahead if there is one here.
+        if data.len() != read.len as usize || data.len() as u64 > *block {
+            return None;
+        }
+        // The receiver checks what it is passed, but not what is only compared.
+        let payload_hash = |data: &[u8]| match policy.transfer_integrity {
+            true => policy.payload_algorithm().hash(data),
+            false => [0; 32],
+        };
+        if policy.transfer_integrity {
+            let intact = payload_hash(data) == *hash;
+            #[cfg(debug_assertions)]
+            let intact = intact && !crate::fsops::test_corrupt_payload_once();
+            if !intact {
                 return None;
             }
-            let same = read.expected.first() == Some(&policy.algorithm.hash(&data));
-            let matching = match data.is_empty() {
-                true => Vec::new(),
-                false => vec![same],
-            };
-            // The source's hash of what is passed on, so that the receiver
-            // checks what the source has read.
-            let (data, hash) = match (same || read.compare_only, policy.transfer_integrity) {
-                (false, _) => (data, hash),
-                (true, true) => (Vec::new(), policy.payload_algorithm().hash(&[])),
-                (true, false) => (Vec::new(), [0; 32]),
-            };
-            Some(Ok(DifferingBlocks {
+        }
+        let same = read.expected.first() == Some(&policy.algorithm.hash(data));
+        let matching = if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![same]
+        };
+        if same || read.compare_only {
+            let source = source.clone();
+            // One that differs is copied whole next (`take`).
+            if same {
+                contents.remove(path);
+            }
+            return Some(DifferingBlocks {
                 source,
                 matching,
-                data,
-                hash,
-            }))
+                data: Vec::new(),
+                hash: payload_hash(&[]),
+            });
+        }
+        let SmallBlock { source, data, hash } = contents.remove(path)?;
+        Some(DifferingBlocks {
+            source,
+            matching,
+            data,
+            hash,
         })
-        .collect::<Option<_>>()?;
+    };
+    let answers: Vec<_> = reads.iter().map(&mut answer).collect();
+    let mut answered = answers.iter().map(Option::is_some);
+    reads.retain(|_| answered.next() != Some(true));
     #[cfg(debug_assertions)]
     let _ = crate::fsops::record_test_event(
         "SYQ_TEST_LISTED_CONTENTS",
-        format_args!("used {0} of {0}", reads.len()),
+        format_args!("used {} of {}", answers.len() - reads.len(), answers.len()),
     );
-    Some(Response::DifferingBlocks(differing))
+    if reads.len() == answers.len() {
+        return Vec::new();
+    }
+    answers
 }

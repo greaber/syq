@@ -382,6 +382,9 @@ struct Group {
     files: Vec<usize>,
     /// Files sent to be read.
     reads: Vec<PendingRead>,
+    /// The replies to those of them that came with the listing, by position
+    /// (`early_contents::differing`). Only the others are requested.
+    early: Vec<Option<DifferingBlocks>>,
     /// Most file data the outstanding read can return.
     read_bytes: u64,
     /// Files sent to be published, and the bytes sent and reused.
@@ -1035,12 +1038,16 @@ impl Worker {
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
                 match next {
-                    Some((stage @ Stage::Read, request)) => {
+                    Some((stage @ Stage::Read, mut request)) => {
                         let (listed, policy) = (&self.opts.listed_contents, self.opts.hash_policy);
-                        match early_contents::differing(listed, policy, &request) {
-                            Some(reply) => known.push_back((group, stage, reply)),
-                            None => waiting.push_back((group, request)),
+                        let early = early_contents::differing(listed, policy, &mut request);
+                        if !early.is_empty() && early.iter().all(Option::is_some) {
+                            let nothing_else = Response::DifferingBlocks(Vec::new());
+                            known.push_back((group, stage, nothing_else));
+                        } else {
+                            waiting.push_back((group, request));
                         }
+                        groups[group].early = early;
                     }
                     // A patch whose source was read as the copy was aborted
                     // is not sent: its files are left unfinished.
@@ -1054,8 +1061,13 @@ impl Worker {
                 }
             }
         })();
-        // Files whose reads were never sent were not compared.
-        for (group, _) in waiting {
+        // Files whose reads were never sent, or whose replies were not looked at,
+        // were not compared.
+        let unread = known
+            .into_iter()
+            .filter(|(_, stage, _)| matches!(stage, Stage::Read))
+            .map(|(group, ..)| group);
+        for group in waiting.into_iter().map(|(group, _)| group).chain(unread) {
             for read in &groups[group].reads {
                 outcomes[read.file] = None;
             }
@@ -1834,11 +1846,20 @@ impl Worker {
                 }))
             }
             Stage::Read => {
+                let early = std::mem::take(&mut group.early);
+                let requested = group.reads.len() - early.iter().flatten().count();
                 let differing = match ok(response, "read differing batch") {
                     Ok(Response::DifferingBlocks(differing))
-                        if differing.len() == group.reads.len() =>
+                        if differing.len() == requested && early.is_empty() =>
                     {
                         differing
+                    }
+                    Ok(Response::DifferingBlocks(differing)) if differing.len() == requested => {
+                        let mut differing = differing.into_iter();
+                        let merged = early.into_iter();
+                        merged
+                            .filter_map(|early| early.map(Ok).or_else(|| differing.next()))
+                            .collect()
                     }
                     Ok(other) => bail!("unexpected response {other:?}"),
                     Err(_) => return Ok(None),

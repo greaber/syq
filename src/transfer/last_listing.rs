@@ -32,6 +32,7 @@ pub(super) struct LatestChange {
     /// Later times are wrong, and would hide every change until then.
     until: i64,
     found: Option<Time>,
+    entries: usize,
 }
 
 impl LatestChange {
@@ -41,18 +42,22 @@ impl LatestChange {
             // The clock of the source may be ahead.
             until: now.as_secs() as i64 + 24 * 60 * 60,
             found: None,
+            entries: 0,
         }
     }
 
     pub(super) fn see(&mut self, entry: &super::Entry) {
+        self.entries += 1;
         let time = (entry.ctime, entry.ctime_nsec);
         if entry.kind == super::Kind::File && entry.ctime <= self.until {
             self.found = self.found.max(Some(time));
         }
     }
 
+    /// None as well if there are so many that no contents come with them.
     pub(super) fn found(&self) -> Option<Time> {
         self.found
+            .filter(|_| self.entries < crate::scan::FIRST_BATCH)
     }
 }
 
@@ -65,21 +70,28 @@ pub(super) struct LastListing {
 }
 
 impl LastListing {
-    /// The last listing for a copy from `source` on that server to the local
-    /// `destination`.
+    /// The last listing for a copy from `source`, below `base`, on that server
+    /// to the local `destination`. None if this file would be a part of that.
     pub(super) fn look_up(
         server: &crate::conn::RemoteSpec,
-        source: &super::Location,
-        destination: &[u8],
+        (base, source): (Option<&[u8]>, &super::Location),
+        destination: &super::Location,
+        exact: bool,
     ) -> Option<Self> {
-        let destination = std::path::absolute(OsStr::from_bytes(destination)).ok()?;
+        let mut destination = super::clean_root(&destination.path);
+        if !exact && !source.copies_contents() {
+            destination = super::join(&destination, &source.basename());
+        }
+        let destination = std::path::absolute(OsStr::from_bytes(&destination)).ok()?;
         let copy = (
-            (&server.user, &server.host, server.port),
-            (&source.path, source.copies_contents()),
-            destination,
+            (&server.rsh, &server.user, &server.host, server.port),
+            (base, &source.path, source.copies_contents()),
+            &destination,
         );
-        let cache = crate::user_dirs::cache_dir()?;
-        Some(Self::look_up_in(cache, &format!("{copy:?}")))
+        let found = Self::look_up_in(crate::user_dirs::cache_dir()?, &format!("{copy:?}"));
+        let file = found.directory.join(NAME);
+        let apart = !file.starts_with(&destination) && !destination.starts_with(&found.directory);
+        apart.then_some(found)
     }
 
     fn look_up_in(cache: PathBuf, copy: &str) -> Self {
@@ -177,6 +189,10 @@ mod tests {
         entry.ctime = 8;
         latest.see(&entry);
         assert_eq!(latest.found().unwrap().0, 7);
+        for _ in 0..crate::scan::FIRST_BATCH {
+            latest.see(&entry);
+        }
+        assert_eq!(latest.found(), None);
     }
 
     #[test]

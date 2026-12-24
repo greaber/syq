@@ -4124,6 +4124,8 @@ fn run_transfer(
         start_tuning_history(&progress, history_details);
     }
     drop(setup);
+    // Tells which files have changed since this copy was made before.
+    let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
         let (a, b) = (src_ep.clone(), args.clone());
         // The local receiver inherits our limits. On a local copy sample
@@ -4176,6 +4178,14 @@ fn run_transfer(
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
+        // The cache can be on a network filesystem.
+        if let (Endpoint::Remote(server), [source]) = (&src_ep, srcs) {
+            if !dst_ep.is_remote() && !opts.existing && replaces_by_size_and_time(&args, &opts) {
+                let source = (opts.source_base.as_deref(), source);
+                let exact = args.native.placement == Placement::As;
+                last_listing = last_listing::LastListing::look_up(server, source, dst, exact);
+            }
+        }
         let src_ctl = t
             .join()
             .map_err(|_| anyhow::anyhow!("connect thread panicked"))?;
@@ -4871,13 +4881,7 @@ fn run_transfer(
         // The source is looked at again before its new directory is created.
         && !(args.native.placement == Placement::Into
             && args.native.target_existence == Existence::New);
-    // Tells which files have changed since this copy was made before.
-    let last_listing = match &src_ep {
-        Endpoint::Remote(server) if scan_at_once && !dst_ep.is_remote() && !opts.dry_run => {
-            last_listing::LastListing::look_up(server, &srcs[0], &clean_root(&dst.path))
-        }
-        _ => None,
-    };
+    let last_listing = last_listing.filter(|_| scan_at_once);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => {
@@ -7742,7 +7746,8 @@ fn run_transfer(
         (crate::results::Status::Success, 0)
     };
     drop(finalization);
-    if let (Some(last), Some(latest), 0) = (last_listing, latest_change, exit_code) {
+    // What failed is asked for in the usual way next time.
+    if let (Some(last), Some(latest), false) = (last_listing, latest_change, aborted) {
         last.note(latest);
     }
     progress.finish(exit_code == 0);
