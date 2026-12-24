@@ -1,7 +1,7 @@
 //! Small callback files. One control request can inspect, read and publish
 //! many independent files. All paths stay on the unrestricted control session.
 use super::{controls::Controls, metadata, session::Session, Operation, Plan, Settings};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -15,6 +15,7 @@ const _: () = assert!(ITEMS * BYTES <= crate::proto::MAX_READ_BYTES as usize);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Item {
     path: Vec<u8>,
+    pub(super) admission: Option<u64>,
     root: Option<Vec<u8>>,
     follow: bool,
     only_new: bool,
@@ -53,6 +54,7 @@ impl Item {
     fn new(plan: &Plan, controls: &Controls, action: Action) -> Self {
         Self {
             path: plan.location.as_ref().unwrap().path.clone(),
+            admission: plan.placement.admission,
             root: plan.root.clone(),
             follow: plan.follow,
             only_new: controls.report.only_new,
@@ -64,12 +66,6 @@ impl Item {
     }
 
     pub(super) fn open(&self) -> Operation {
-        let mut metadata = self.metadata;
-        if self.only_new && matches!(self.action, Action::Put { .. }) {
-            // The final rename must respect a file that arrived even
-            // after the publication worker repeated its inspection.
-            metadata.if_exists = Some(crate::cli::IfExists::Error);
-        }
         Operation::Open {
             entry: 0,
             dry_run: matches!(self.action, Action::Inspect),
@@ -79,9 +75,12 @@ impl Item {
             write: !matches!(self.action, Action::Read),
             follow: self.follow,
             root: self.root.clone(),
-            placement: Default::default(),
+            placement: super::StreamPlacement {
+                admission: self.admission,
+                ..Default::default()
+            },
             settings: self.settings,
-            metadata,
+            metadata: self.metadata,
             source_meta: None,
         }
     }
@@ -108,7 +107,7 @@ impl Item {
 /// much larger. Large upload prefixes stay with the original descriptor.
 pub(crate) async fn execute(
     session: Arc<Session>,
-    plan: Plan,
+    mut plan: Plan,
     controls: Arc<Controls>,
     cancelled: Arc<AtomicBool>,
     payload: Arc<crate::stream_mapping::Payload>,
@@ -131,6 +130,8 @@ pub(crate) async fn execute(
         ))
         .await;
     }
+    let mut admission = upload.then(|| session.entry()).transpose()?;
+    plan.placement.admission = admission.as_ref().map(|entry| entry.id);
     let item = Item::new(
         &plan,
         &controls,
@@ -145,6 +146,14 @@ pub(crate) async fn execute(
         controls.report.skip();
         return Ok(());
     }
+    if matches!(outcome, Outcome::Inspected { .. }) {
+        admission
+            .as_mut()
+            .context("unexpected upload inspection")?
+            .opened();
+    } else {
+        plan.placement.admission = None;
+    }
     let slot = payload.admit().await?;
     ensure!(
         !cancelled.load(std::sync::atomic::Ordering::Relaxed),
@@ -156,7 +165,7 @@ pub(crate) async fn execute(
             let (mut input, data) = input.read_chunk(limit + 1).await?;
             if data.len() > limit {
                 input.prepend(data);
-                return Box::pin(super::parallel::execute(
+                let result = Box::pin(super::parallel::execute(
                     session,
                     plan,
                     controls,
@@ -168,6 +177,10 @@ pub(crate) async fn execute(
                     Some(payload),
                 ))
                 .await;
+                if result.is_ok() {
+                    admission.as_mut().unwrap().consumed();
+                }
+                return result;
             }
             drop(input);
             let mut check = controls.expected.start();
@@ -186,6 +199,7 @@ pub(crate) async fn execute(
             );
             drop(data);
             let result = session.submit(item, &cancelled).await?;
+            admission.as_mut().unwrap().consumed();
             ensure!(
                 matches!(result, Outcome::Published),
                 "unexpected upload batch response"
@@ -193,7 +207,7 @@ pub(crate) async fn execute(
             controls.add_bytes(length);
             Ok(())
         }
-        Outcome::Stream if !upload => {
+        Outcome::Stream => {
             Box::pin(super::parallel::execute(
                 session,
                 plan,
@@ -225,4 +239,51 @@ pub(crate) async fn execute(
         }
         _ => anyhow::bail!("unexpected stream batch response"),
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = crate::test_support::tempdir().unwrap();
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    std::fs::write(&old, b"original").unwrap();
+    let settings = Settings {
+        verify: true,
+        request_size: BYTES,
+        ..Default::default()
+    };
+    let items = [&old, &new].map(|path| Item {
+        path: path.as_os_str().as_bytes().to_vec(),
+        admission: None,
+        root: None,
+        follow: false,
+        only_new: false,
+        only_existing: false,
+        settings,
+        metadata: Default::default(),
+        action: Action::Put {
+            data: b"content".to_vec(),
+            hash: settings.hash(b"content"),
+        },
+    });
+    crate::write_gate::FAIL_CLOSES.set(1);
+    let crate::proto::Response::DescriptorBatch(replies) = super::file::Session::handle(
+        &mut Default::default(),
+        &Operation::Batch(items.into()),
+        &Default::default(),
+        &mut Default::default(),
+    )
+    .unwrap() else {
+        panic!("missing batch result")
+    };
+    assert!(replies[0]
+        .as_ref()
+        .unwrap_err()
+        .contains("check destination writes"));
+    assert!(matches!(replies[1], Ok(Outcome::Published)));
+    assert_eq!(std::fs::read(old).unwrap(), b"original");
+    assert_eq!(std::fs::read(new).unwrap(), b"content");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
 }

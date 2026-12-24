@@ -25,11 +25,17 @@ connection and results while they run.
 
 To let syq read ahead and send completed uploads together, reply to the
 handshake with `{"version":1,"pipeline":true}`. The Python SDK does this
-unless you set a concurrency limit. With this option the limit counts entries with live callbacks.
-Once a producer commits and closes both descriptors, another entry can start
-while its upload is still in flight. You still receive a separate
+by default. With this option the limit counts entries with live callbacks.
+Once a small producer commits and closes both descriptors, another entry can
+start while its upload is still in flight. For filesystem entries syq can
+hold up to 128 MiB of file contents this way besides the range buffers.
+You still receive a separate
 `transferred` message and result for each started entry. With a limit of one,
 syq finishes each entry before starting the next.
+
+With `"pipeline":false`, syq can batch work within the entry limit. The
+Python SDK uses this when you set `stream_concurrency` explicitly. Omit
+`pipeline` to keep the original admission and transfer behavior.
 
 The manifest uses the [mapping format](commands/map.md#mapping-format), with
 a stream endpoint in place of either tagged path:

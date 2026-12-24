@@ -860,7 +860,8 @@ pub(crate) async fn execute(
     if !single {
         Controls::record_ranges(args, &controls.progress, controls.settings.request_size);
     }
-    let prepared = if !session.endpoint.is_remote() {
+    let background = session.endpoint.is_remote() || !single;
+    let prepared = if !background {
         prepare(session.clone(), &plan, &controls, input_meta, single)?
     } else {
         let (s, p, c) = (session.clone(), plan.clone(), controls.clone());
@@ -1318,7 +1319,7 @@ pub(crate) async fn execute(
         }
         let is_cancelled = cancelled.clone();
         let mut finish = move || prepared.entry.finish(size, &is_cancelled);
-        if session.endpoint.is_remote() {
+        if background {
             tokio::task::spawn_blocking(finish).await??;
         } else {
             finish()?;

@@ -89,6 +89,9 @@ pub(crate) struct Session {
     // Closed after those connections: some of them can be sessions on its SSH
     // login, which ends only after them.
     control: Mutex<Control>,
+    /// Range opens and finishes use the same connection as the batch pump.
+    waiting: std::sync::atomic::AtomicUsize,
+    turn: std::sync::Condvar,
     batches: Mutex<Option<std::sync::mpsc::Sender<batches::Submission>>>,
     // It holds the directory with that login's socket.
     pub endpoint: Endpoint,
@@ -138,6 +141,8 @@ impl Session {
                 pending_aborts: 0,
             }),
             batches: Mutex::new(None),
+            waiting: Default::default(),
+            turn: Default::default(),
             abandoned: Mutex::new(Vec::new()),
             next_entry: AtomicU64::new(1),
             connections: Mutex::new(Vec::new()),
@@ -166,10 +171,18 @@ impl Session {
     pub fn call(&self, request: Request) -> Result<Response> {
         self.call_unless(&AtomicBool::new(false), request)
     }
+    fn control(&self) -> std::sync::MutexGuard<'_, Control> {
+        self.waiting.fetch_add(1, Relaxed);
+        let control = self.control.lock().unwrap();
+        if self.waiting.fetch_sub(1, Relaxed) == 1 {
+            self.turn.notify_one();
+        }
+        control
+    }
     /// The same unless the copy is `cancelled` by the time it is this call's
     /// turn, or all copies are.
     fn call_unless(&self, cancelled: &AtomicBool, request: Request) -> Result<Response> {
-        let mut control = self.control.lock().unwrap();
+        let mut control = self.control();
         control.send_aborts(self.abandoned())?;
         control.drain()?;
         let is_cancelled =
@@ -194,7 +207,7 @@ impl Session {
         }
         if let Endpoint::Remote(spec) = &self.endpoint {
             if !self.args.no_tcp && spec.tcp.lock().unwrap().is_none() {
-                let mut control = self.control.lock().unwrap();
+                let mut control = self.control();
                 control.send_aborts(self.abandoned())?;
                 control.drain()?;
                 // Serialize both the check and listener setup across entry opens.
@@ -314,6 +327,9 @@ pub(super) struct Entry {
 impl Entry {
     pub fn opened(&mut self) {
         self.complete = false;
+    }
+    pub fn consumed(&mut self) {
+        self.complete = true;
     }
     /// Publish what was copied. A signal does not end the thread that does this.
     pub fn finish(&mut self, size: u64, cancelled: &AtomicBool) -> Result<()> {

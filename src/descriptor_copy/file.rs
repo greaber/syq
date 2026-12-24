@@ -1,4 +1,5 @@
 //! Entry-scoped pinned files and private staging, owned by a control session.
+mod parents;
 use super::{
     batch::{self, Action, Outcome},
     Operation, Settings, StreamPlacement,
@@ -19,6 +20,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Session {
     entries: std::collections::HashMap<u64, FileSession>,
+    parents: parents::Parents,
 }
 impl Session {
     pub(crate) fn handle(
@@ -41,7 +43,7 @@ impl Session {
                 let results = items
                     .iter()
                     .map(|item| {
-                        FileSession::short(item, ops, check_cancelled)
+                        FileSession::short(item, &mut slot.parents, ops, check_cancelled)
                             .map_err(|error| format!("{error:#}"))
                     })
                     .collect();
@@ -54,13 +56,18 @@ impl Session {
                 );
                 *entry
             }
-            Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
+            Operation::Finish { entry, .. } => *entry,
+            Operation::Abort { entry } => {
+                slot.parents.cancel(*entry);
+                *entry
+            }
         };
         let mut file = slot.entries.remove(&entry);
         let result = FileSession::handle(
             &mut file,
             operation,
             Some(descriptors),
+            Some(&mut slot.parents),
             ops,
             check_cancelled,
         );
@@ -230,6 +237,7 @@ impl FileSession {
     /// publication as for range workers. No descriptor escapes this call.
     fn short(
         item: &batch::Item,
+        parents: &mut parents::Parents,
         ops: &mut crate::fsops::FsOps,
         check_cancelled: impl Fn() -> Result<()> + Copy,
     ) -> Result<Outcome> {
@@ -241,13 +249,21 @@ impl FileSession {
             );
         }
         let mut slot = None;
-        if let Response::DescriptorInspected { skipped, .. } =
-            Self::handle(&mut slot, &item.open(), None, ops, check_cancelled)?
-        {
+        if let Response::DescriptorInspected { skipped, .. } = Self::handle(
+            &mut slot,
+            &item.open(),
+            None,
+            Some(parents),
+            ops,
+            check_cancelled,
+        )? {
             anyhow::ensure!(
                 !matches!(item.action, Action::Put { .. }),
                 "stream destination changed after producer admission"
             );
+            if !skipped && item.admission.is_some_and(|id| !parents.contains(id)) {
+                return Ok(Outcome::Stream);
+            }
             return Ok(Outcome::Inspected { skipped });
         }
         let stream = slot.as_ref().context("missing batch stream")?;
@@ -270,12 +286,17 @@ impl FileSession {
             }
             Action::Put { data, .. } => {
                 stream.file.write_all_at(data, 0)?;
+                crate::fsops::check_destination_writes(
+                    &stream.file,
+                    std::path::Path::new("stream"),
+                )?;
                 (data.len() as u64, Outcome::Published)
             }
         };
         Self::handle(
             &mut slot,
             &Operation::Finish { entry: 0, size },
+            None,
             None,
             ops,
             check_cancelled,
@@ -387,6 +408,7 @@ impl FileSession {
         slot: &mut Option<Self>,
         operation: &Operation,
         descriptors: Option<&crate::descriptor_broker::DescriptorSessionSlot>,
+        mut parents: Option<&mut parents::Parents>,
         ops: &mut crate::fsops::FsOps,
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Response> {
@@ -420,7 +442,14 @@ impl FileSession {
                         root.is_none(),
                         "source root does not apply to a destination"
                     );
-                    resolve_destination(path, *follow, placement, !check_only)?
+                    if let Some(id) = placement.admission.filter(|_| !*dry_run) {
+                        parents
+                            .as_deref_mut()
+                            .context("missing stream admissions")?
+                            .take(id)?
+                    } else {
+                        resolve_destination(path, *follow, placement, !check_only)?
+                    }
                 } else {
                     resolve_source(path, root.as_deref(), *follow)?
                 };
@@ -467,6 +496,13 @@ impl FileSession {
                     *only_new
                 };
                 if *dry_run || skipped {
+                    if *write && !skipped {
+                        if let Some(id) = placement.admission {
+                            parents
+                                .context("missing stream admissions")?
+                                .save(id, selected)?;
+                        }
+                    }
                     return Ok(Response::DescriptorInspected {
                         skipped,
                         size,
@@ -482,7 +518,12 @@ impl FileSession {
                 {
                     selected = resolve_destination(path, *follow, placement, true)?;
                 }
-                let mut stream = Self::open(selected, *write, *metadata, source_meta.clone(), ops)?;
+                let mut policy = *metadata;
+                if *write && *only_new {
+                    // The file can appear between inspection and publication.
+                    policy.if_exists = Some(crate::cli::IfExists::Error);
+                }
+                let mut stream = Self::open(selected, *write, policy, source_meta.clone(), ops)?;
                 let size = (!*write).then_some(stream.original.len());
                 let Some(descriptors) = descriptors else {
                     // In-process readers write directly into the same private stage.
@@ -706,7 +747,7 @@ pub(crate) fn write_local_stream(
         source_meta,
     };
     if let Response::DescriptorInspected { skipped, .. } =
-        FileSession::handle(&mut slot, &open, None, &mut ops, &check_cancelled)?
+        FileSession::handle(&mut slot, &open, None, None, &mut ops, &check_cancelled)?
     {
         return Ok(if skipped {
             StreamWrite::Skipped
@@ -737,6 +778,7 @@ pub(crate) fn write_local_stream(
     FileSession::handle(
         &mut slot,
         &Operation::Finish { entry: 0, size },
+        None,
         None,
         &mut ops,
         check_cancelled,

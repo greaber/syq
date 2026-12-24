@@ -93,8 +93,14 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
         let args = &shared;
         let resources = copy::session::Resources::new(args);
         let mut sessions = Sessions::default();
-        let slots = (channel.pipeline
+        // A paced stream budgets each range before requesting data. A
+        // followed path stays pinned from admission through publication.
+        // Both must use the original end-to-end entry bound.
+        let slots = (channel.batch
             && !args.dry_run
+            && args.transfer.bwlimit_bytes == 0
+            && !args.follows_native_destination_paths()
+            && !args.follows_native_source_paths()
             && args.streams.concurrency > 1
             && manifest.callbacks.len() > 1)
             .then(|| Arc::new(tokio::sync::Semaphore::new(args.streams.concurrency)));
@@ -105,12 +111,12 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 args,
                 &manifest,
                 resources.clone(),
-                slots.is_some(),
+                slots.is_some() && channel.pipeline,
             ))?;
             runtime.block_on(sessions.prepare_storage(
                 args,
                 &manifest.callbacks,
-                channel.pipeline,
+                slots.is_some() && channel.pipeline,
             ))?;
             if manifest.paths.entries.is_empty() {
                 if let Some(authorization) = &args.storage.authorization {
@@ -246,7 +252,9 @@ fn run_callback_phase(
         // The v1 client can opt in to independent admission of live
         // callbacks and pending network work. Old clients retain their
         // original end-to-end entry bound.
-        let window = if shared.slots.is_some() && !shared.sessions.files.is_empty() {
+        let window = if !shared.channel.pipeline {
+            args.streams.concurrency
+        } else if shared.slots.is_some() && !shared.sessions.files.is_empty() {
             copy::batch::WINDOW
         } else {
             args.streams.concurrency.max(shared.sessions.object_window)
@@ -542,7 +550,7 @@ impl Sessions {
                 if let Some(other) = self.objects.values().next() {
                     session.share_admission(other);
                 } else if pipeline {
-                    self.object_window = session.pipeline(args, streams)?;
+                    self.object_window = session.pipeline(args, streams);
                 }
                 self.objects.insert(id, Arc::new(session));
             } else if let std::collections::hash_map::Entry::Vacant(slot) = self.files.entry(id) {

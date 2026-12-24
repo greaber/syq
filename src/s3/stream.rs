@@ -95,8 +95,12 @@ impl Session {
     /// or a consumer while GET is in flight. Use the same descriptor check
     /// and request controller as small files. Large streams still share the
     /// original part memory window and the callback limit.
-    pub(crate) fn pipeline(&mut self, args: &crate::cli::Args, entries: usize) -> Result<usize> {
-        let capacity = super::tuning::small_object_capacity(SHORT as u64)?;
+    pub(crate) fn pipeline(&mut self, args: &crate::cli::Args, entries: usize) -> usize {
+        // Optional read-ahead must not require more descriptors than an
+        // ordinary callback session can use.
+        let Ok(capacity) = super::tuning::small_object_capacity(SHORT as u64) else {
+            return self.objects.available_permits().min(entries);
+        };
         let objects = args
             .transfer
             .tuning_options
@@ -117,7 +121,7 @@ impl Session {
             let (initial, gradual) = super::tuning::small_object_requests(false);
             requests.configure(initial.max(requests.limit()), objects, gradual);
         }
-        Ok(objects)
+        objects
     }
     /// One of the streams `in_all` has ended once this is dropped.
     pub(crate) fn ends(&self) -> impl Drop + use<> {
@@ -383,6 +387,12 @@ async fn execute(
     let _cancel = crate::descriptor_copy::fd::CancelOnDrop(cancelled.clone());
     let client = &plan.session.client;
     let controls = plan.controls;
+    let mut unmeasured = match &prepared {
+        Some(Prepared::Upload {
+            unmeasured: true, ..
+        }) => plan.session.authorization.as_ref(),
+        _ => None,
+    };
     let mut upload_id = match &prepared {
         Some(Prepared::Upload { id, .. }) => id.clone(),
         _ => None,
@@ -464,6 +474,7 @@ async fn execute(
                 &mut upload_id,
                 prepared,
                 &mut metadata_update,
+                &mut unmeasured,
             )
             .await
         };
@@ -497,6 +508,12 @@ async fn execute(
     }
     if let Some(update) = metadata_update {
         update.abort(client, &plan.options.bucket).await;
+    }
+    // A terminal rejection (even before the first part arrived) does not
+    // keep the signer attached for the remaining entries. Cleanup that can
+    // still require a signature must come first.
+    if let Some(signer) = unmeasured.take() {
+        signer.stream_measured().await;
     }
     for retired in retirements {
         retired.wait().await;
@@ -690,16 +707,13 @@ async fn upload(
     upload_id: &mut Option<String>,
     prepared: Option<Prepared>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
+    unmeasured: &mut Option<&Arc<super::authorization::Authorization>>,
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
-    let (metadata, unmeasured) = match prepared {
-        Some(Prepared::Upload {
-            metadata,
-            unmeasured,
-            ..
-        }) => (metadata, unmeasured),
-        _ => (upload_metadata(plan), false),
+    let metadata = match prepared {
+        Some(Prepared::Upload { metadata, .. }) => metadata,
+        _ => upload_metadata(plan),
     };
 
     let size = usize::try_from(options.part_size)?;
@@ -737,10 +751,13 @@ async fn upload(
         plan.session.read(input, &share).await?
     };
     check.add(&first)?;
-    if unmeasured {
+    if unmeasured.is_some() && first.len() == size {
         plan.session
-            .measured(plan, &metadata, first.len() == size, upload_id)
+            .prepare_remaining_parts(plan, &metadata, upload_id)
             .await?;
+    }
+    if let Some(signer) = unmeasured.take() {
+        signer.stream_measured().await;
     }
     if first.len() < size {
         drop(share);
@@ -1301,7 +1318,8 @@ async fn download(
     let mut ready = VecDeque::<Bytes>::new();
     if callback.is_some_and(|payload| payload.pipelined()) && size <= SHORT as u64 && count == 1 {
         let share = plan.session.window.enter();
-        let room = share.room(size).await?;
+        // One reusable buffer size for small objects of every length.
+        let room = share.room(SHORT as u64).await?;
         let part = read_part(client, plan, etag, version, size, 0..size, room).await?;
         check.add(&part)?;
         // Release part memory before waiting for a callback. All the

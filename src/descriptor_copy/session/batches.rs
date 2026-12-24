@@ -34,7 +34,7 @@ impl Session {
                 let (send, receive) = mpsc::channel();
                 let session = Arc::downgrade(self);
                 std::thread::Builder::new()
-                    .name("stream-batches".into())
+                    .name("mapping-batches".into())
                     .spawn(move || {
                         while let Ok(first) = receive.recv() {
                             let Some(session) = session.upgrade() else {
@@ -69,7 +69,11 @@ impl Session {
     }
 
     fn batches(&self, first: Submission, receive: &mpsc::Receiver<Submission>) -> Result<()> {
-        let mut control = self.control.lock().unwrap();
+        let waiting = || self.waiting.load(Relaxed) != 0;
+        let mut control = self
+            .turn
+            .wait_while(self.control.lock().unwrap(), |_| waiting())
+            .unwrap();
         control.send_aborts(self.abandoned())?;
         control.drain()?;
         let connection = &mut *control.connection;
@@ -81,7 +85,7 @@ impl Session {
             .pipeline_depth();
         let limit = depth.min(connection.reply_queue().unwrap_or(1));
         let mut pending = VecDeque::new();
-        let result = pump(connection, first, receive, &mut pending, limit);
+        let result = pump(connection, first, receive, &mut pending, limit, waiting);
         if let Err(error) = &result {
             // An unaccounted-for reply must never be taken as another
             // operation's success. Never replay a possibly published put.
@@ -116,6 +120,7 @@ fn pump(
     receive: &mpsc::Receiver<Submission>,
     pending: &mut VecDeque<Vec<Answer>>,
     limit: usize,
+    waiting: impl Fn() -> bool,
 ) -> Result<()> {
     let mut next = Some(first);
     let mut submitted = 0;
@@ -123,7 +128,7 @@ fn pump(
         if pending.len() == limit {
             deliver(pending, connection.recv()?)?;
         }
-        if submitted >= WINDOW {
+        if submitted >= WINDOW || (submitted != 0 && waiting()) {
             break;
         }
         if next.is_none() {
@@ -139,6 +144,9 @@ fn pump(
         // new arrivals until a reply comes in or this group fills.
         let until = Instant::now() + Duration::from_millis(20);
         while items.len() < ITEMS && bytes < crate::proto::MAX_FRAME / 2 {
+            if !items.is_empty() && waiting() {
+                break;
+            }
             if let Some(job) = next.take().or_else(|| receive.try_recv().ok()) {
                 if job.cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled()
                 {
@@ -150,7 +158,7 @@ fn pump(
                 answers.push(job.answer);
                 continue;
             }
-            if pending.is_empty() || Instant::now() >= until {
+            if pending.is_empty() || waiting() || Instant::now() >= until {
                 break;
             }
             if let Some(reply) = connection.try_recv_with_arrival() {

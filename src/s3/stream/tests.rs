@@ -171,6 +171,107 @@ async fn copy(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_multipart_does_not_hold_the_signer_for_a_sibling() {
+    use crate::s3::authorization::{Authorization, Signer, Unsigned};
+    use std::os::unix::net::UnixStream;
+    let args = arguments(true);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let mut options = args.storage.options.clone().unwrap();
+    options.part_size = 4096;
+    options.automatic_part_size = false;
+    options.retries = 0;
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut signer = Signer::fixture(authorization_request(
+        &args,
+        &options,
+        "object",
+        crate::cli::Existence::Any,
+    ));
+    signer.configuration.endpoint = format!("http://{}", http.local_addr().unwrap());
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let authorization = Arc::new(Authorization::new(
+        options.bucket.clone(),
+        signer.configuration.clone(),
+        client,
+    ));
+    let signed = std::thread::spawn(move || {
+        crate::destination::storage::serve_signing(&mut server, &signer, || false)
+    });
+    let store = Arc::new(Mutex::new(Store::default()));
+    let saved = store.clone();
+    let service = tokio::spawn(async move {
+        let (mut socket, _) = http.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+            assert!(headers.len() < 65536);
+        }
+        assert!(headers.starts_with(b"POST /fixture/object/big?"));
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        drop(socket);
+        serve(
+            http.accept().await.unwrap().0,
+            saved,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+    });
+    let session = Session::connect(
+        options.clone(),
+        &controls,
+        2,
+        2,
+        Some(authorization.clone()),
+    )
+    .await
+    .unwrap();
+    let plan = |key: &str| Plan {
+        session: &session,
+        options: options.clone(),
+        controls: &controls,
+        key: key.into(),
+        target: key.into(),
+        placement: Default::default(),
+        source_meta: None,
+    };
+    let big = plan("object/big");
+    let small = plan("object/small");
+    let first = session.prepare(&big, None, true).await.unwrap();
+    let second = session.prepare(&small, None, true).await.unwrap();
+    authorization.finish().await.unwrap();
+    for (plan, prepared, data) in [(&big, first, &[1; 4096][..]), (&small, second, &b"ok"[..])] {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = Descriptor::owned(input(data), true, cancelled.clone()).unwrap();
+        let result = execute(plan, None, Some(source), None, cancelled, None, prepared).await;
+        if plan.key.ends_with("/big") {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("prepare multipart stream upload"),
+                "{error:#}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(authorization
+        .authorize(vec![Unsigned::new("PUT", "object/extra")])
+        .is_err());
+    signed.join().unwrap().unwrap();
+    service.await.unwrap();
+    assert_eq!(
+        store.lock().unwrap().objects["/fixture/object/small"],
+        b"ok"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

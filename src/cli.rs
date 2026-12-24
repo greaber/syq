@@ -2894,6 +2894,7 @@ fn parse_http_copy(
         placement: crate::descriptor_copy::StreamPlacement {
             name,
             existence: option.existence,
+            admission: None,
         },
     });
     args.native.interface = Interface::NativeCp;

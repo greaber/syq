@@ -24,7 +24,7 @@ pub(super) enum Message<'a> {
 struct Hello {
     version: u64,
     #[serde(default)]
-    pipeline: bool,
+    pipeline: Option<bool>,
 }
 
 pub(super) struct Channel {
@@ -32,6 +32,8 @@ pub(super) struct Channel {
     /// The client can accept a new callback before an earlier upload's
     /// transferred message, once it has committed and closed both FDs.
     pub pipeline: bool,
+    /// With an explicit false, batch within the original entry bound.
+    pub batch: bool,
 }
 impl Channel {
     pub fn connect(fd: RawFd) -> Result<Self> {
@@ -53,6 +55,7 @@ impl Channel {
         let mut channel = Self {
             socket: Mutex::new(socket),
             pipeline: false,
+            batch: false,
         };
         channel.send(Message::Hello { version: VERSION }, &[])?;
         let mut socket = channel.socket.lock().unwrap();
@@ -76,21 +79,29 @@ impl Channel {
             "unsupported stream mapping protocol version"
         );
         drop(socket);
-        channel.pipeline = hello.pipeline;
+        channel.pipeline = hello.pipeline.unwrap_or(false);
+        channel.batch = hello.pipeline.is_some();
         Ok(channel)
     }
     pub fn send(&self, message: Message<'_>, descriptors: &[RawFd]) -> Result<()> {
-        let payload = serde_json::to_vec(&message)?;
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(b"S\0\0\0\0");
+        serde_json::to_writer(&mut frame, &message)?;
+        let length = frame.len() - 5;
         ensure!(
-            payload.len() <= MAX_FRAME,
+            length <= MAX_FRAME,
             "stream mapping control message is too large"
         );
+        frame[1..5].copy_from_slice(&(length as u32).to_be_bytes());
         let mut socket = self.socket.lock().unwrap();
-        // Restrict recvmsg to this marker so stream reads cannot split or
-        // accidentally consume the descriptors attached to the next frame.
-        crate::descriptor_broker::send_message(socket.as_raw_fd(), b"S", descriptors)?;
-        socket.write_all(&(payload.len() as u32).to_be_bytes())?;
-        socket.write_all(&payload)?;
+        if descriptors.is_empty() {
+            socket.write_all(&frame)?;
+        } else {
+            // Keep the marker separate. A short write of the body must
+            // never send SCM_RIGHTS twice.
+            crate::descriptor_broker::send_message(socket.as_raw_fd(), b"S", descriptors)?;
+            socket.write_all(&frame[1..])?;
+        }
         Ok(())
     }
 }

@@ -72,6 +72,8 @@ pub(crate) struct Plan {
 pub(crate) struct StreamPlacement {
     pub name: Option<Vec<u8>>,
     pub existence: crate::cli::Existence,
+    /// A callback already selected this file's parent on the control session.
+    pub(crate) admission: Option<u64>,
 }
 
 // Carried by the trailing DescriptorCopy request, behind the exact-build

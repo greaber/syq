@@ -113,6 +113,22 @@ class MappingStreamCopies(unittest.TestCase):
         self.assertEqual(downloaded.bytes_transferred, sum(sizes))
         self.assertEqual(received, dict(enumerate(contents)))
 
+    def test_batch_pins_directory_before_callback_even_when_upload_grows(self):
+        for size in (4096, 65536):
+            folder = self.root / str(size)
+            moved = self.root / f"moved-{size}"
+            folder.mkdir()
+            def replace_directory(out):
+                folder.rename(moved)
+                folder.mkdir()
+                out.write(b"x" * size)
+            self.client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(replace_directory), f"{size}/payload"),
+                syq.MappingEntry(syq.StreamSource(lambda fd: fd.write(b"y")), f"sibling-{size}"),
+            ], into=self.root)
+            self.assertEqual((moved / "payload").read_bytes(), b"x" * size)
+            self.assertEqual(list(folder.iterdir()), [])
+
     def test_batch_rechecks_policy_after_commit_and_keeps_independent_outcomes(self):
         target = self.root / "racing"
         def arrive(out):
@@ -322,7 +338,9 @@ class MappingStreamCopies(unittest.TestCase):
             else:
                 self.assertTrue(release.wait(timeout=5))
             output.write(bytes([index]) * 65536)
-        entries = [syq.MappingEntry(syq.StreamSource(partial(produce, i)), str(i)) for i in range(16)]
+        # A known range-sized entry starts workers before the producer
+        # barrier. An unknown length would wait there for its first byte.
+        entries = [syq.MappingEntry(syq.StreamSource(partial(produce, i), size=65536), str(i)) for i in range(16)]
         with patch.object(Callbacks, "attach", attached):
             result = self.client.cp(mapping=entries, into=self.root, stream_concurrency=16,
                                     performance_tuning="workers=16")

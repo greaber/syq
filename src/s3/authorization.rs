@@ -1058,15 +1058,20 @@ impl Authorization {
         self.unmeasured
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    pub(super) async fn stream_measured(self: &Arc<Self>) -> Result<()> {
+    pub(super) async fn stream_measured(self: &Arc<Self>) {
         if self
             .unmeasured
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
             == 1
         {
-            self.finish().await?;
+            if let Err(error) = self.finish().await {
+                // This stream has all its signatures. A signer that hung
+                // up before Finish cannot invalidate an independent PUT.
+                crate::output::diagnostic!(
+                    "syq: could not confirm the end of storage authorization: {error:#}"
+                );
+            }
         }
-        Ok(())
     }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
         if self.unmeasured.load(std::sync::atomic::Ordering::Acquire) != 0 {

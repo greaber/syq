@@ -827,9 +827,9 @@ async fn pipelined_unknown_uploads_sign_one_put_each_and_disconnect_after_classi
     // The pathname phase of a mixed mapping may finish first.
     authorization.finish().await.unwrap();
     assert_eq!(prepared(&authorization), 2);
-    authorization.stream_measured().await.unwrap();
+    authorization.stream_measured().await;
     assert!(authorization.state.lock().unwrap().connection.is_some());
-    authorization.stream_measured().await.unwrap();
+    authorization.stream_measured().await;
     served.join().unwrap().unwrap();
     assert!(authorization.state.lock().unwrap().connection.is_none());
     let requests = authorization.signed_so_far();
@@ -839,6 +839,27 @@ async fn pipelined_unknown_uploads_sign_one_put_each_and_disconnect_after_classi
         .all(|request| request.method == "PUT" && request.query.is_empty()));
     assert!(authorization.authorize(vec![upload(3)]).is_err());
 }
+#[tokio::test]
+async fn already_signed_upload_survives_a_lost_finish_connection() {
+    let (authorization, served) = session(None);
+    let authorization = Arc::new(authorization);
+    authorization.await_stream_length();
+    let signed = authorization.signed(upload(1)).unwrap();
+    authorization
+        .state
+        .lock()
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let _ = served.join().unwrap();
+    authorization.stream_measured().await;
+    assert_eq!(authorization.signed(upload(1)).unwrap(), signed);
+    assert!(authorization.authorize(vec![upload(2)]).is_err());
+}
+
 fn upload(index: usize) -> Unsigned {
     Unsigned::new("PUT", &format!("allowed/{index}")).header("if-none-match", "*")
 }

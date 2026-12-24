@@ -214,24 +214,16 @@ impl Session {
 
     /// Keep a ready-to-disconnect authorization for all remaining parts
     /// only once a producer really has filled a whole part.
-    pub(super) async fn measured(
+    pub(super) async fn prepare_remaining_parts(
         &self,
         plan: &Plan<'_>,
         metadata: &Option<HashMap<String, String>>,
-        multipart: bool,
         upload_id: &mut Option<String>,
     ) -> Result<()> {
-        if multipart {
-            let mut requests = Vec::new();
-            self.multipart(plan, metadata, 10_000, upload_id, &mut requests)
-                .await?;
-            self.authorize(requests).await?;
-        }
-        self.authorization
-            .as_ref()
-            .context("missing stream signer")?
-            .stream_measured()
-            .await
+        let mut requests = Vec::new();
+        self.multipart(plan, metadata, 10_000, upload_id, &mut requests)
+            .await?;
+        self.authorize(requests).await
     }
 
     pub(crate) async fn abort_prepared(&self, prepared: &Prepared) {
