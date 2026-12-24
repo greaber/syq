@@ -3238,6 +3238,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tower-service",
  "ureq",
  "url",
