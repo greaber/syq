@@ -13368,6 +13368,7 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
 fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     let silent = crate::conn::NoTcpRoute {
         unanswered_after: Some(std::time::Duration::from_millis(250)),
+        tried_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &silent, "--no-tcp", false),
@@ -13375,14 +13376,30 @@ fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     );
     let refused = crate::conn::NoTcpRoute {
         unanswered_after: None,
+        tried_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &refused, "--syq-no-tcp", false),
-        "server: TCP connections did not get through; sending file data over SSH instead, which can be slower. If TCP never works with this host, --syq-no-tcp skips trying it"
+        "server: TCP connections did not get through; sending file data over SSH instead, which can be slower. If TCP never works with this host, --syq-no-tcp skips trying"
     );
     assert_eq!(
         no_tcp_route_notice("server", &silent, "--no-tcp", true),
         "server: no answer over TCP within 0.25s; a copy would send file data over SSH instead, which can be slower. If TCP never works with this host, --no-tcp skips the wait"
+    );
+    let neither = |unanswered_after| {
+        let route = crate::conn::NoTcpRoute {
+            unanswered_after,
+            tried_udp: true,
+        };
+        no_tcp_route_notice("server", &route, "--no-tcp", false)
+    };
+    assert_eq!(
+        neither(silent.unanswered_after),
+        "server: no answer over TCP or UDP within 0.25s; sending file data over SSH instead, which can be slower. If neither ever works with this host, --no-tcp skips the wait"
+    );
+    assert_eq!(
+        neither(None),
+        "server: TCP and UDP did not get through; sending file data over SSH instead, which can be slower. If neither ever works with this host, --no-tcp skips trying"
     );
     // A copy says it once for each host.
     let label = format!("fallback-notice-test-{}", std::process::id());

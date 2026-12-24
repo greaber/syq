@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod batch_progress;
 pub(crate) use batch_progress::BatchProgress;
@@ -2885,6 +2885,7 @@ pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
     /// How long they waited, when some address gave no answer in that time.
     pub(crate) unanswered_after: Option<std::time::Duration>,
+    pub(crate) tried_udp: bool,
     pub(crate) udp: Option<UdpRoute>,
 }
 
@@ -2915,6 +2916,8 @@ pub(crate) fn tcp_probe_wait(ssh_round_trip: Option<std::time::Duration>) -> std
 #[derive(Debug)]
 pub(crate) struct NoTcpRoute {
     pub(crate) unanswered_after: Option<std::time::Duration>,
+    /// UDP did not get through either.
+    pub(crate) tried_udp: bool,
 }
 
 impl std::fmt::Display for NoTcpRoute {
@@ -3106,6 +3109,7 @@ impl RemoteSpec {
     pub fn data_transport(&self) -> DataTransport {
         match self.tcp.lock().unwrap().as_ref() {
             Some(info) if !info.failed && info.uses_udp() => DataTransport::Udp,
+            Some(info) if info.lacks_tcp() => DataTransport::Ssh,
             Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
                 DataTransport::EncryptedTcp
             }
@@ -4165,7 +4169,9 @@ impl RemoteSpec {
                 );
             }
         }
+        let carried = std::sync::Arc::new(AtomicU64::new(0));
         let transport = Transport {
+            carried: carried.clone(),
             child: Some(child),
             approved_login,
             worker_setup,
@@ -4176,11 +4182,14 @@ impl RemoteSpec {
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
             ..Transport::new(
-                kept_login::Answer {
-                    output,
-                    by: answer_by,
-                },
-                input,
+                counted(
+                    kept_login::Answer {
+                        output,
+                        by: answer_by,
+                    },
+                    &carried,
+                ),
+                counted(input, &carried),
                 self.label(),
                 pacing,
             )
@@ -4467,6 +4476,12 @@ impl RemoteSpec {
         // A shorter wait has no time for that.
         let again = wait == usual_wait;
         let spec = self.clone();
+        // Nobody listens at port 9.
+        let probed = if udp::tcp_blocked() && !self.local_process {
+            9
+        } else {
+            port
+        };
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
         let lookup = RouteLookup {
@@ -4478,6 +4493,18 @@ impl RemoteSpec {
                 let start = std::time::Instant::now();
                 let diagnostics = spec.diagnostics.clone();
                 let candidates = spec.route_candidates(advertised);
+                let (candidates, udp) = match candidates {
+                    Ok((candidates, ssh)) => {
+                        let udp = udp.map(|mut udp| {
+                            udp.ssh = ssh
+                                .filter(|ssh| ssh.direct)
+                                .map(|ssh| (ssh.hostname, ssh.port));
+                            udp
+                        });
+                        (Ok(candidates), udp)
+                    }
+                    Err(error) => (Err(error), None),
+                };
                 // Only this thread can outlast the copy from here on.
                 drop((spec, looking));
                 if abandoned.load(Ordering::SeqCst) {
@@ -4490,7 +4517,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|found| probe_candidates(found, port, wait, again, udp));
+                    candidates.and_then(|found| probe_candidates(found, probed, wait, again, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -4526,11 +4553,15 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait, true, None)
+        probe_candidates(self.route_candidates(advertised)?.0, port, wait, true, None)
     }
 
-    /// The addresses to probe, best first.
-    fn route_candidates(&self, advertised: Vec<(String, u32)>) -> Result<Vec<TcpCandidate>> {
+    /// The addresses to probe, best first, and where SSH connects, which is one
+    /// of them.
+    fn route_candidates(
+        &self,
+        advertised: Vec<(String, u32)>,
+    ) -> Result<(Vec<TcpCandidate>, Option<SshDestination>)> {
         if advertised.len() > MAX_ADVERTISED_TCP_ADDRESSES {
             bail!(
                 "TCP listener advertised too many addresses (limit {MAX_ADVERTISED_TCP_ADDRESSES})"
@@ -4540,7 +4571,6 @@ impl RemoteSpec {
         let reached_locally = ssh_target
             .as_ref()
             .is_some_and(|target| target.direct && names_this_machine(&target.hostname));
-        let ssh_target = ssh_target.map(|target| target.hostname);
         let mut candidates: Vec<TcpCandidate> = advertised
             .into_iter()
             .filter(|(address, _)| dials_advertised_address(address, reached_locally))
@@ -4559,7 +4589,7 @@ impl RemoteSpec {
         // what we connected to. It goes after the LAN / fast-NIC addresses
         // (better when reachable) but before CGNAT / Tailscale ones, which
         // are overlay paths and must not win over the direct public address.
-        if let Some(h) = ssh_target {
+        if let Some(h) = ssh_target.as_ref().map(|target| target.hostname.clone()) {
             if !candidates.iter().any(|candidate| candidate.address == h) {
                 let at = candidates
                     .iter()
@@ -4578,7 +4608,7 @@ impl RemoteSpec {
                 );
             }
         }
-        Ok(candidates)
+        Ok((candidates, ssh_target))
     }
 
     fn finish_tcp_setup_inner(&self, pending: PendingTcpSetup) -> Result<()> {
@@ -4598,6 +4628,7 @@ impl RemoteSpec {
         let ProbedRoutes {
             candidates,
             unanswered_after,
+            tried_udp,
             udp,
         } = probe
             .join()
@@ -4614,7 +4645,7 @@ impl RemoteSpec {
             .filter(|candidate| candidate.selected)
             .map(|candidate| candidate.address.clone())
             .collect();
-        if addrs.is_empty() {
+        if addrs.is_empty() && udp.is_none() {
             // A refusal comes back at once and costs a copy no time.
             match unanswered_after {
                 Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
@@ -4623,9 +4654,16 @@ impl RemoteSpec {
                 }
                 _ => {}
             }
-            return Err(NoTcpRoute { unanswered_after }.into());
+            return Err(NoTcpRoute {
+                unanswered_after,
+                tried_udp,
+            }
+            .into());
         }
-        blocked.answered();
+        // Whether TCP would get through as well is not known if UDP was sooner.
+        if !addrs.is_empty() {
+            blocked.answered();
+        }
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -4660,11 +4698,13 @@ impl RemoteSpec {
         if let Some(receiver) = &self.receiver_host {
             return Some(SshDestination {
                 hostname: receiver.hostname.clone(),
+                port: self.port.unwrap_or(22),
                 direct: !receiver.proxied,
             });
         }
         let reached_as_named = SshDestination {
             hostname: self.host.clone(),
+            port: self.port.unwrap_or(22),
             direct: true,
         };
         if !self.rsh[0].ends_with("ssh") {
@@ -4710,13 +4750,14 @@ impl RemoteSpec {
     /// Open one data connection, spreading successive connections across the
     /// reachable data addresses (multipath). Addresses were already probed and
     /// speed-filtered in setup_tcp, so we just round-robin and fall through on
-    /// the rare transient failure.
+    /// the rare transient failure. `None` if TCP does not get through and UDP
+    /// does not any more, or is slower than SSH.
     fn connect_tcp(
         &self,
         info: &TcpInfo,
         compress: bool,
         role: ConnectionRole,
-    ) -> Result<RemoteConn> {
+    ) -> Result<Option<RemoteConn>> {
         #[cfg(debug_assertions)]
         if !self.local_process && std::env::var_os("SYQ_TEST_TCP_FAIL_AFTER_ONE_WORKER").is_some() {
             static ATTEMPTS: std::sync::atomic::AtomicUsize =
@@ -4726,13 +4767,17 @@ impl RemoteSpec {
             }
         }
         if let Some(reverse) = &info.reverse {
-            return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
+            let pacing = info.pacing.as_ref();
+            return self
+                .connect_reverse_tcp(reverse, pacing, compress, role)
+                .map(Some);
         }
         if let Some(conn) = self.try_tcp_instead_of_udp(info, compress, &role)? {
-            return Ok(conn);
+            return Ok(Some(conn));
         }
-        if let Some(conn) = self.try_udp(info, false, compress, &role)? {
-            return Ok(conn);
+        let over_udp = self.try_udp(info, false, compress, &role)?;
+        if over_udp.is_some() || info.lacks_tcp() {
+            return Ok(over_udp);
         }
         let stream = info.connect_socket().map_err(|error| {
             if is_tcp_congestion_error(&error) {
@@ -4746,11 +4791,11 @@ impl RemoteSpec {
         })?;
         if let Some(udp) = &info.udp {
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
-                return Ok(conn);
+                return Ok(Some(conn));
             }
             udp.explain(&stream, &role);
         }
-        self.open_tcp(info, stream, None, compress, role)
+        self.open_tcp(info, stream, None, compress, role).map(Some)
     }
 
     /// Open a data connection over `stream`, in place of one over `udp` if that
@@ -4816,6 +4861,8 @@ struct Transport<R, W> {
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     own_ssh: bool,
+    /// How many bytes went through ssh, if it has one.
+    carried: std::sync::Arc<AtomicU64>,
     /// What an enrolled receiver reads before the preamble.
     admission: Vec<u8>,
     /// The data listener's token, which the Hello carries.
@@ -4838,6 +4885,7 @@ impl<R, W> Transport<R, W> {
             named_socket: None,
             multiplexed_ssh: false,
             own_ssh: false,
+            carried: Default::default(),
             admission: Vec::new(),
             token: Vec::new(),
         }
@@ -4863,8 +4911,9 @@ impl RemoteSpec {
         // recompressing forwarded blocks there adds CPU work to downloads.
         let compress = compress && !self.local_process;
         let handshake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let observation =
-            std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
+        let observation = std::sync::Arc::new(crate::transfer_observations::RemoteSample::of(
+            transport.carried,
+        ));
         let replies = reply_queue(self.read_ahead, &role);
         let started = (|| {
             // A child's output is its stdin pipe, which is not watched.
@@ -4956,6 +5005,18 @@ impl RemoteSpec {
     }
 }
 
+/// `inner`, whose bytes `carried` counts.
+fn counted<T>(
+    inner: T,
+    carried: &std::sync::Arc<AtomicU64>,
+) -> crate::bwlimit::activity::ActivityIo<T> {
+    crate::bwlimit::activity::ActivityIo {
+        inner,
+        bytes: Some(carried.clone()),
+        handshake_pending: Default::default(),
+    }
+}
+
 /// Whether a connection's peer has closed it.
 type ClosedCheck = Box<dyn Fn() -> bool + Send>;
 
@@ -5034,12 +5095,36 @@ fn probe_candidates(
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
-    let udp = udp.and_then(|listener| {
+    let udp = udp.and_then(|mut listener| {
         let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
-        Some((listener, probes))
+        let asked = listener.at(resolved.iter().flatten().copied());
+        // The other addresses of a name that SSH does not connect to are not.
+        let ssh = listener.ssh.as_ref().map_or_else(Vec::new, |(host, port)| {
+            let host = candidates.iter().position(|one| one.address == *host);
+            let addresses = host.map_or(&[][..], |host| &resolved[host]);
+            let ssh = addresses.iter().map(|to| SocketAddr::new(to.ip(), *port));
+            ssh.collect()
+        });
+        Some((listener, probes, asked, ssh))
     });
-    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again)?;
-    let udp = udp.and_then(|(listener, probes)| {
+    let (tried_udp, since) = (udp.is_some(), std::time::Instant::now());
+    let over_udp = |tx: std::sync::mpsc::Sender<Found>| {
+        let Some((listener, probes, asked, _)) = &udp else {
+            return;
+        };
+        // TCP would have been answered as well by now, or nearly so.
+        let (probes, asked, grace) = (probes.clone(), asked.clone(), listener.grace());
+        let shortest = listener.shortest();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let route = probes.first(&asked, std::time::Instant::now() + wait);
+            if route.is_some_and(|route| route.round_trip >= shortest) {
+                std::thread::sleep(grace);
+                let _ = tx.send(Found::Udp);
+            }
+        });
+    };
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
+    let udp = udp.and_then(|(listener, probes, asked, ssh)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
         let chosen = select_tcp_candidates(candidates.clone());
@@ -5049,11 +5134,16 @@ fn probe_candidates(
             .flat_map(|(_, addresses)| addresses)
             .filter(|address| accepted.contains(address))
             .collect();
-        (!addresses.is_empty()).then(|| UdpRoute::new(listener, probes, addresses))
+        if addresses.is_empty() {
+            UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh)
+        } else {
+            Some(UdpRoute::new(listener, probes, addresses))
+        }
     });
     Ok(ProbedRoutes {
         candidates,
         unanswered_after: unanswered.then_some(wait),
+        tried_udp,
         udp,
     })
 }
@@ -5113,6 +5203,7 @@ fn dials_advertised_address(address: &str, reached_locally: bool) -> bool {
 struct SshDestination {
     /// The host name SSH connects to.
     hostname: String,
+    port: u16,
     /// Whether this machine connects to `hostname` itself. Through a
     /// ProxyJump or ProxyCommand, or for a name another machine resolved,
     /// it names a host as the far side sees it.
@@ -5131,6 +5222,9 @@ fn parse_ssh_destination(output: &str) -> Option<SshDestination> {
         .any(|name| value(name).is_some_and(|value| value != "none"));
     Some(SshDestination {
         hostname: value("hostname")?.to_owned(),
+        port: value("port")
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(22),
         direct: !proxied,
     })
 }
@@ -5268,7 +5362,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait, true)?.0)
+    Ok(probe_resolved(candidates, &resolved, wait, true, |_| ())?.0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -5327,11 +5421,13 @@ fn resolve_candidates(
 /// their `resolved` addresses within `wait`, preserving the server's priority
 /// order. Used once per endpoint. Returns whether some address gave no answer
 /// at all, and which ones accepted a connection by the time that settled it.
+/// `over_udp` is to have it told if UDP gets through.
 fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
     again: bool,
+    over_udp: impl FnOnce(std::sync::mpsc::Sender<Found>),
 ) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
@@ -5366,12 +5462,12 @@ fn probe_resolved(
                 if answer == ProbeAnswer::Accepted {
                     accepted.lock().unwrap().push(addr);
                 }
-                let _ = tx.send((t, answer));
+                let _ = tx.send(Found::Tcp(t, answer));
             })
             .map_err(crate::resources::allocation_error)
             .context("start TCP address probe")?;
     }
-    drop(tx);
+    over_udp(tx);
 
     let unanswered = collect_probe_results(
         candidates,
@@ -5410,16 +5506,27 @@ fn mark_ssh_target_addresses(candidates: &mut [TcpCandidate], resolved: &[Vec<So
             .all(|address| advertised.contains(address));
 }
 
+/// What probes find out.
+#[derive(Clone, Copy, Debug)]
+enum Found {
+    /// How the attempt to connect to one of the targets ended.
+    Tcp(usize, ProbeAnswer),
+    /// UDP gets through.
+    Udp,
+}
+
 /// Record the probes' answers until route selection is settled or the
-/// deadline passes. Returns whether some address gave no answer.
+/// deadline passes. Returns whether some address gave no answer. If UDP gets
+/// through before any TCP connection does, there is no need to wait for one.
 fn collect_probe_results(
     candidates: &mut [TcpCandidate],
     targets: &[(SocketAddr, Vec<usize>)],
     mut remaining: Vec<usize>,
-    rx: std::sync::mpsc::Receiver<(usize, ProbeAnswer)>,
+    rx: std::sync::mpsc::Receiver<Found>,
     deadline: std::time::Instant,
 ) -> bool {
     let mut unanswered = false;
+    let accepts = |candidate: &TcpCandidate| candidate.reachable == Some(true);
     let unknown_speeds = candidates.iter().all(|candidate| candidate.speed_mbps == 0);
     let mut undetermined = remaining.iter().filter(|&&count| count > 0).count();
     for (candidate, count) in candidates.iter_mut().zip(&remaining) {
@@ -5460,7 +5567,9 @@ fn collect_probe_results(
             break;
         };
         let (t, answer) = match rx.recv_timeout(wait) {
-            Ok(received) => received,
+            Ok(Found::Tcp(t, answer)) => (t, answer),
+            Ok(Found::Udp) if fastest == 0 && !candidates.iter().any(accepts) => break,
+            Ok(Found::Udp) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 unanswered = true;
                 break;
@@ -5516,6 +5625,7 @@ pub struct TcpInfo {
     pub(crate) pacing: Option<TransportPacing>,
     pub(crate) reverse: Option<std::sync::Arc<ReverseTcp>>,
     /// Reachable, speed-filtered data addresses to spread connections across.
+    /// There are none if only UDP and SSH get through.
     pub addrs: Vec<String>,
     pub port: u16,
     pub key: Option<Vec<u8>>,
@@ -5533,6 +5643,11 @@ pub struct TcpInfo {
 }
 
 impl TcpInfo {
+    /// Whether data goes over SSH if it does not go over UDP.
+    fn lacks_tcp(&self) -> bool {
+        self.addrs.is_empty() && self.reverse.is_none()
+    }
+
     /// Whether data takes a UDP path instead.
     fn uses_udp(&self) -> bool {
         self.udp.as_ref().is_some_and(|udp| udp.works())
@@ -5540,7 +5655,7 @@ impl TcpInfo {
 
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {
         let n = self.addrs.len();
-        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n.max(1);
         let mut last = anyhow!("no data address");
         for k in 0..n {
             let addr = &self.addrs[(start + k) % n];
@@ -6033,8 +6148,18 @@ impl Endpoint {
             Endpoint::Remote(spec) => {
                 let info = spec.tcp.lock().unwrap().clone();
                 if let Some(info) = info.filter(|i| !i.failed) {
+                    let trial = spec.try_ssh_instead_of_udp(&info, compress, &role, setups)?;
+                    if let Some(conn) = trial {
+                        return Ok(Box::new(conn));
+                    }
                     match spec.connect_tcp(&info, compress, role.clone()) {
-                        Ok(c) => return Ok(Box::new(c)),
+                        Ok(Some(c)) => return Ok(Box::new(c)),
+                        Ok(None) => {
+                            if let Some(info) = spec.tcp.lock().unwrap().as_mut() {
+                                info.failed = true;
+                            }
+                            info.udp.iter().for_each(|udp| udp.explain_ssh());
+                        }
                         Err(e)
                             if is_tcp_congestion_error(&e)
                                 || is_worker_initialization_error(&e)

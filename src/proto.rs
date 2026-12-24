@@ -1347,14 +1347,17 @@ pub(crate) enum WireRequest<Data> {
         send_rate: Option<u64>,
     },
     /// Also accept data connections over UDP (`syq_proto::udp`), at the
-    /// addresses the reply to `TcpListen` gives. `secret` seals every packet;
-    /// the other fields are as for `TcpListen`. Signed copies may not.
+    /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
+    /// The client is going to ask for the listener from its `client_port`, which
+    /// the server has its own firewall let in. The other fields are as for
+    /// `TcpListen`. Signed copies may not.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,
         port_lo: u16,
         port_hi: u16,
         send_rate: Option<u64>,
+        client_port: Option<u16>,
     },
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).

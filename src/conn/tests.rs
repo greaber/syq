@@ -614,9 +614,10 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
 #[test]
 fn ssh_destinations_say_when_a_proxy_reaches_the_host() {
     assert_eq!(
-        parse_ssh_destination("user backup\nhostname 10.0.0.5\nport 22\n"),
+        parse_ssh_destination("user backup\nhostname 10.0.0.5\nport 2022\n"),
         Some(SshDestination {
             hostname: "10.0.0.5".into(),
+            port: 2022,
             direct: true,
         })
     );
@@ -625,6 +626,7 @@ fn ssh_destinations_say_when_a_proxy_reaches_the_host() {
             parse_ssh_destination(&format!("hostname localhost\n{proxy}\nport 22\n")),
             Some(SshDestination {
                 hostname: "localhost".into(),
+                port: 22,
                 direct: false,
             })
         );
@@ -1357,6 +1359,7 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
             };
             let conn = spec
                 .connect_tcp(&info, requested, ConnectionRole::Control)
+                .unwrap()
                 .unwrap();
             let expected = requested && !local_process;
             assert_eq!(conn.w.compress, expected);
@@ -3697,7 +3700,7 @@ fn replay_probe_results(
         } else {
             ProbeAnswer::Failed
         };
-        tx.send((target, answer)).unwrap();
+        tx.send(Found::Tcp(target, answer)).unwrap();
     }
     drop(tx);
     collect_probe_results(
@@ -5230,6 +5233,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
         let probed = ProbedRoutes {
             candidates: vec![candidate],
             unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
+            tried_udp: false,
             udp: None,
         };
         spec.finish_tcp_setup(PendingTcpSetup {

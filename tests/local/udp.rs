@@ -219,6 +219,124 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
     }
 }
 
+/// A copy with a server whose firewall lets in SSH, and else only what answers
+/// something that the server has sent.
+fn guarded(t: &Tmp, pull: bool) -> Command {
+    let mut command = command(t, pull);
+    command
+        .env("SYQ_TEST_TCP_BLOCKED", "1")
+        .env("SYQ_TEST_UDP_FIREWALL", "60000")
+        .env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22");
+    command
+}
+
+#[test]
+fn files_arrive_over_udp_where_only_ssh_gets_in() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        tree(&t);
+        let out = guarded(&t, pull).args(paths(&t, pull)).run().unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(log.contains("past a firewall"), "{log}");
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        assert!(!log.contains("over SSH"), "{log}");
+    }
+}
+
+#[test]
+fn a_copy_uses_ssh_where_nothing_else_gets_through() {
+    // The server does not know where the client is, a router has changed the
+    // client's ports, or the network lets no UDP through.
+    for (name, value) in [
+        ("FAKE_SSH_CONNECTION", ""),
+        ("SYQ_TEST_UDP_FIREWALL", "60000,1"),
+        ("SYQ_TEST_UDP_BLOCKED", "1"),
+    ] {
+        let t = Tmp::new();
+        tree(&t);
+        let mut command = guarded(&t, false);
+        command
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_UDP", "impatient")
+            .env(name, value);
+        let out = command.args(paths(&t, false)).run().unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(log.contains("transport: SSH"), "{log}");
+        let said = log.matches("TCP and UDP did not get through").count();
+        assert_eq!(said, 1, "{log}");
+    }
+}
+
+#[test]
+fn a_copy_goes_on_over_ssh_when_udp_fails() {
+    for (name, value) in [
+        ("SYQ_TEST_UDP_CONNECT_FAILS", "unanswered"),
+        ("SYQ_TEST_UDP_CONNECT_FAILS", "1"),
+        ("SYQ_TEST_DROP_AFTER_REQUEST", "write"),
+    ] {
+        let t = Tmp::new();
+        let data = prng(20 << 20, 12);
+        write(&t.path("src/file"), &data);
+        let out = guarded(&t, false)
+            .args(["--no-compress", "--performance-tuning"])
+            .arg("request-size=1M,workers=1")
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env(name, value)
+            .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = stderr_of(&out);
+        assert_eq!(log.matches("over SSH from now on").count(), 1, "{log}");
+        assert!(!log.contains("TCP port"), "{log}");
+        assert_eq!(
+            t.path("dropped").exists(),
+            name == "SYQ_TEST_DROP_AFTER_REQUEST"
+        );
+    }
+}
+
+/// Where only UDP and SSH get through, SSH may be faster as well.
+#[test]
+fn a_copy_tries_ssh_when_udp_seems_held_back() {
+    for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
+        let t = Tmp::new();
+        tree(&t);
+        let out = guarded(&t, pull)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .args(["--performance-tuning", "request-size=256K"])
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_UDP_HELD_BACK", faster)
+            .env("SYQ_DEBUG", "1")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        let said = log.lines().find(|line| line.contains("UDP reached"));
+        let said = said.unwrap_or_else(|| panic!("no comparison: {log}"));
+        assert!(!said.contains(" 0 B/s"), "{said}");
+        let changed = said.contains("sending file data over SSH now");
+        assert_eq!(changed, faster == "tcp", "{log}");
+        for trouble in [
+            "dropped",
+            "UDP failed",
+            "setup failed",
+            "retrying",
+            "cannot try",
+        ] {
+            assert!(!log.contains(trouble), "{log}");
+        }
+    }
+}
+
 /// Workers move from UDP to TCP to find out which is faster, and back if it is
 /// UDP, in the middle of large files too.
 #[test]
