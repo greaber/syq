@@ -4368,17 +4368,18 @@ impl Worker {
                 self.progress.add_bytes(claimed);
                 let before = job.done().fetch_add(claimed, Relaxed);
                 *credited += claimed;
-                if let Some((initial, workers, since)) = download {
-                    let delivered = expected - start;
-                    if before.saturating_sub(initial) > delivered.saturating_mul(2 * workers)
+                // Require a sustained lag behind half the per-worker file
+                // rate. Count the latest frame against this reader before
+                // including it in the file total, to err on the safe side.
+                if download.is_some_and(|(initial, workers, since)| {
+                    before.saturating_sub(initial) > (expected - start).saturating_mul(2 * workers)
                         && since.elapsed() >= 2 * self.range_latency_target()
-                    {
-                        let window = self
-                            .opts
-                            .tuning
-                            .ordinary_range_limit(false, self.opts.block);
-                        self.sched.share_slow_download(h, window);
-                    }
+                }) {
+                    let window = self
+                        .opts
+                        .tuning
+                        .ordinary_range_limit(false, self.opts.block);
+                    self.sched.share_slow_download(h, window);
                 }
             }
             Ok(())

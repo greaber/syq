@@ -1980,7 +1980,7 @@ impl Conn for RemoteConn {
         self.detached = true;
     }
     fn uses_ssh(&self) -> bool {
-        self.data_socket.is_none()
+        self.data_socket.is_none() && self.named_socket.is_none()
     }
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh

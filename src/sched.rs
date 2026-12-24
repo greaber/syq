@@ -2980,34 +2980,40 @@ impl Sched {
         self.release_suffix(h, None);
     }
 
-    /// Offer a slow stream's last few blocks to another worker. Leave
-    /// enough for the reader to drain what is already on its way.
+    /// Share a lagging download with a waiting reader. Keep the suffix
+    /// larger than an ordinary request window so it still streams.
     pub fn share_slow_download(&self, h: &RangeHandle, window: u64) {
         self.release_suffix(h, Some(window));
     }
 
+    /// With no window the worker is leaving and must return everything.
     fn release_suffix(&self, h: &RangeHandle, window: Option<u64>) {
         let mut g = self.inner.lock().unwrap();
-        if window.is_some()
-            && (!g.scan_done || g.waiting_workers < g.inflight.len() || !g.ranges.is_empty())
-        {
+        let mut r = h.lock().unwrap();
+        if r.end <= r.pos {
             return;
         }
-        let mut r = h.lock().unwrap();
         let mut pos = r.pos;
         if let Some(window) = window {
-            // The ordinary steal takes precedence until the range is too
-            // short. Keep two blocks and give away only a streaming range.
-            if r.split.is_some() || r.end - pos >= 2 * self.min_split {
+            // Wait until there is a spare reader for every range still
+            // being copied. Leave ordinary stealing and split hints alone.
+            if !g.scan_done
+                || !g.ranges.is_empty()
+                || g.waiting_workers < g.inflight.len()
+                || r.split.is_some()
+                || r.end - pos >= self.min_split.saturating_mul(2)
+            {
                 return;
             }
-            pos = (pos.div_ceil(self.block) + 2) * self.block;
+            // Leave two full blocks past the next hash boundary to absorb
+            // frames already in flight when the stream is shortened.
+            pos = pos
+                .div_ceil(self.block)
+                .saturating_add(2)
+                .saturating_mul(self.block);
             if r.end.saturating_sub(pos) <= window {
                 return;
             }
-        }
-        if r.end <= pos {
-            return;
         }
         let (idx, end, split) = (r.idx, r.end, r.split);
         r.end = pos;
