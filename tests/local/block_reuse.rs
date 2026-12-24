@@ -1017,7 +1017,8 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
 }
 
 /// A copy of one file over an old one, with a remote end some way off: nothing
-/// is searched for on a very short link.
+/// is searched for on a very short link. Only debug builds take the distance
+/// from the environment, so tests that need the search are for those.
 struct Replacement {
     t: Tmp,
     rsh: std::path::PathBuf,
@@ -1100,6 +1101,7 @@ fn replace_remotely(source: &[u8], old: &[u8], pull: bool) -> u64 {
     copy.succeeded(&copy.run("results", &[]), "results").0
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
     // Files compared in groups, and one that is too large for that, which is
@@ -1121,6 +1123,7 @@ fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_remote_file_with_many_small_changes_is_sent_in_pieces() {
     let old = prng(20 << 20, 888);
@@ -1165,6 +1168,7 @@ fn a_search_in_vain_costs_no_reuse_in_place() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_large_file_finds_contents_behind_a_large_removal() {
     // A log of which the first part was cut off, and one that is all the end
