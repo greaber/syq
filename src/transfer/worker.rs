@@ -2606,13 +2606,15 @@ impl Worker {
             // One receiver turn now both observes resumable state and prepares
             // it. When a final-file basis exists, leave an absent sidecar
             // absent until the content comparison shows a difference, or has an
-            // older version in a snapshot to compare.
+            // older version in a snapshot to compare. An empty file that
+            // replaces another has nothing to compare.
             let prepared = self.prepare_file(
                 idx,
                 &job,
                 inplace
                     || !(final_is_file || from_snapshot)
-                    || (!reuse_blocks && (!checksum || job.replace)),
+                    || (!reuse_blocks && (!checksum || job.replace))
+                    || (size == 0 && job.replace && final_is_file),
             )?;
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
