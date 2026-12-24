@@ -547,7 +547,7 @@ impl Engine {
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
             && self.same_storage_service();
-        if !same_bucket {
+        if !same_bucket && !self.may_be_one_bucket() {
             return Ok(());
         }
         let mut sources = Vec::new();
@@ -578,7 +578,15 @@ impl Engine {
                 }
             }
         }
-        server_copy::check_overlap(&sources, &targets)
+        let overlap = server_copy::check_overlap(&sources, &targets);
+        if same_bucket {
+            return overlap;
+        }
+        if overlap.is_err() {
+            // This is no move (`streams`).
+            let _ = self.shared_keys.set(sources);
+        }
+        Ok(())
     }
 
     /// Copy between buckets, planning as the listings go. `None` when this
