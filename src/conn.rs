@@ -3270,14 +3270,12 @@ impl RemoteSpec {
         kept.take(self.login_key(login, setups), &mux.path)
     }
 
-    /// The login that this command took over does not work, or did not answer
-    /// `by` then.
-    fn give_up_login(&self, by: std::time::Instant) {
+    /// The login that this command took over does not work, or not for this. No
+    /// other command can find it.
+    fn give_up_login(&self) {
         if let Some(mux) = &self.ssh_multiplexer {
-            let now = std::time::Instant::now();
-            if now >= by {
-                end_open_login(&mux.path, now + kept_login::answer_time());
-            }
+            let by = std::time::Instant::now() + kept_login::answer_time();
+            end_open_login(&mux.path, by);
             mux.forget_login();
         }
     }
@@ -4042,7 +4040,7 @@ impl RemoteSpec {
                     }
                     if std::time::Instant::now() >= by {
                         // The login does not answer at all.
-                        self.give_up_login(by);
+                        self.give_up_login();
                         return self.connect_once(
                             compress,
                             ssh_connection,
@@ -4192,7 +4190,7 @@ impl RemoteSpec {
                 pacing,
             )
         };
-        let new_login = answer_by.map(|by| (by, role.clone()));
+        let new_login = answer_by.map(|_| role.clone());
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -4250,10 +4248,10 @@ impl RemoteSpec {
         let conn = match (conn, new_login) {
             // The other command's login is gone, allows no further session, or
             // does not answer.
-            (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
+            (Err(error), Some(role)) if error.is::<SshConnectError>() => {
                 // Or a signal has ended its ssh, and is about to end syq.
                 crate::process::termination::wait_if_terminating();
-                self.give_up_login(by);
+                self.give_up_login();
                 return self.connect_once(
                     compress,
                     ssh_connection,

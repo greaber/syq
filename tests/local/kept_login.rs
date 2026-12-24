@@ -888,7 +888,8 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
     let server = Server::new();
     assert_eq!(server.copy(|_| ()), [KEPT]);
     write(&server.t.path("answers"), b"");
-    assert_eq!(server.copy(|_| ()), ["cannot join", KEPT]);
+    let log = server.copy(|_| ());
+    assert_eq!(log, ["cannot join", "is told to end", KEPT]);
     fs::remove_file(server.t.path("answers")).unwrap();
     assert_eq!(server.copy(|_| ()), ["joins"]);
 
