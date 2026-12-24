@@ -310,31 +310,25 @@ impl Worker {
         blocks.retain(|&block| block < held - held / chunks::END);
         blocks.extend((0..END_PROBES).rev().map(|i| held - 1 - i * step));
         blocks.dedup();
-        let request = |block: u64, path, source| Request::HashBlocks {
+        let (copy_id, attempt) = (self.copy_id(), job.attempt);
+        let hash = |block: u64, path, source| Request::HashBlocks {
             off: block * UNIT,
             path,
             source,
             which: Which::Final,
-            copy_id: self.copy_id(),
+            copy_id,
             block: UNIT,
             len: UNIT,
-            attempt: job.attempt,
+            attempt,
         };
-        let theirs: Vec<_> = blocks
-            .iter()
-            .map(|&b| request(b, job.dst(), None))
-            .collect();
-        let ours: Vec<_> = blocks
-            .iter()
-            .map(|&b| request(b, job.src(), self.source_reference(job)))
-            .collect();
-        for request in theirs {
-            self.dst.send(request)?;
+        for &block in &blocks {
+            self.dst.send(hash(block, job.dst(), None))?;
         }
         let pipelines = self.src.supports_request_pipelining();
         let mut new = Vec::new();
-        for request in ours {
-            self.src.send(request)?;
+        for &block in &blocks {
+            let source = self.source_reference(job);
+            self.src.send(hash(block, job.src(), source))?;
             if !pipelines {
                 new.push(self.src.recv()?);
             }
@@ -396,18 +390,8 @@ impl Worker {
             old.start * SEGMENT,
             (old.end * SEGMENT).min(search.old_size),
         );
-        let list = |(from, to): Span, old, path, source| Request::ListChunks {
-            path,
-            source,
-            attempt: job.attempt,
-            old,
-            from,
-            to,
-            sizes: search.sizes,
-        };
-        self.dst.send(list(old, true, job.dst(), None))?;
-        self.src
-            .send(list(window, false, job.src(), self.source_reference(job)))?;
+        self.dst.send(self.list(job, &search, old, true))?;
+        self.src.send(self.list(job, &search, window, false))?;
         let (new, old) = (self.src.recv()?, self.dst.recv()?);
         let (Response::Chunks(new), Response::Chunks(old)) = (new, old) else {
             // The usual comparison finds out why, and reports it.
@@ -543,15 +527,6 @@ impl Worker {
                 new: None,
             });
         }
-        let request = |(from, to): Span, old: bool, path, source| Request::ListChunks {
-            path,
-            source,
-            attempt: job.attempt,
-            old,
-            from,
-            to,
-            sizes: search.sizes,
-        };
         // The destination first, so that it works while a source in this
         // process does.
         for window in &flow.windows {
@@ -563,7 +538,7 @@ impl Worker {
                 }
                 segments.start = end;
                 let span = (first * SEGMENT, (end * SEGMENT).min(search.old_size));
-                self.dst.send(request(span, true, job.dst(), None))?;
+                self.dst.send(self.list(job, search, span, true))?;
                 search
                     .old
                     .extend((first..end).map(|segment| (segment, None)));
@@ -579,9 +554,7 @@ impl Worker {
         };
         for window in flow.windows.iter_mut().take(most) {
             if !window.asked {
-                let source = self.source_reference(job);
-                self.src
-                    .send(request(window.span, false, job.src(), source))?;
+                self.src.send(self.list(job, search, window.span, false))?;
                 window.asked = true;
             }
         }
@@ -678,6 +651,19 @@ impl Worker {
             flow.windows.clear();
         }
         Ok(())
+    }
+
+    /// Ask for the chunks of the source, or of the old file.
+    fn list(&self, job: &WorkerJob, search: &Search, (from, to): Span, old: bool) -> Request {
+        Request::ListChunks {
+            path: if old { job.dst() } else { job.src() },
+            source: (!old).then(|| self.source_reference(job)).flatten(),
+            attempt: job.attempt,
+            old,
+            from,
+            to,
+            sizes: search.sizes,
+        }
     }
 
     fn seed(&self, job: &WorkerJob, window: Span, pieces: Vec<Piece>) -> Request {
