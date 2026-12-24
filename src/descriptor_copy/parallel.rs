@@ -17,7 +17,10 @@ use anyhow::{bail, Context, Result};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
         Arc,
     },
     time::Instant,
@@ -1303,8 +1306,10 @@ pub(crate) async fn execute(
         if session.endpoint.is_remote() {
             tokio::task::spawn_blocking(finish).await??;
         } else {
+            controls.publishes_here.store(true, SeqCst);
             finish()?;
         }
+        controls.is_published.store(workers.upload, SeqCst);
         if !workers.upload {
             if let Some(payload) = &callback { payload.transferred(None)?; }
             fd::await_commit(commit).await?;

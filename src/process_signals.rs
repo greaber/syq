@@ -39,12 +39,12 @@ pub(crate) fn operation_may_leave_its_login() -> bool {
 
 /// Whether such an operation has received one of them.
 pub(crate) fn operation_is_cancelled() -> bool {
-    OPERATION_SIGNAL.load(Ordering::Relaxed) != 0
+    OPERATION_SIGNAL.load(Ordering::SeqCst) != 0
 }
 
 /// Whether the first one was that its terminal closed.
 pub(crate) fn operation_was_hung_up() -> bool {
-    OPERATION_SIGNAL.load(Ordering::Relaxed) == libc::SIGHUP
+    OPERATION_SIGNAL.load(Ordering::SeqCst) == libc::SIGHUP
 }
 
 /// Whether one of them is about to end this process as if it had no listener.
@@ -197,8 +197,8 @@ impl OperationSignal {
             // The listener can be polled much later, or not any more.
             let signal = kind.as_raw_value();
             let note = move || {
-                let relaxed = Ordering::Relaxed;
-                let _ = OPERATION_SIGNAL.compare_exchange(0, signal, relaxed, relaxed);
+                let order = Ordering::SeqCst;
+                let _ = OPERATION_SIGNAL.compare_exchange(0, signal, order, order);
             };
             // Only an atomic is used in the handler.
             unsafe { signal_hook::low_level::register(signal, note) }?;

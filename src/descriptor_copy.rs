@@ -16,7 +16,10 @@ use crate::process::signals;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicBool, Ordering::Relaxed},
+    atomic::{
+        AtomicBool,
+        Ordering::{Relaxed, SeqCst},
+    },
     Arc,
 };
 
@@ -160,13 +163,24 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         // What failed may have noticed the signal first.
         Some(Ok(result)) if result.is_ok() || !signals::operation_is_cancelled() => result,
         Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        _ => {
-            // Its end removes a partial file here.
+        ended => {
+            // Its end removes a partial file here. While this process publishes
+            // the copy, which it can do no more after the signal, that has to
+            // wait for the disk.
             copy.abort();
-            if !copy.is_finished() {
+            let publishes = controls.publishes_here.load(SeqCst);
+            let limit = if publishes {
+                std::time::Duration::MAX
+            } else {
+                limit
+            };
+            if ended.is_none() {
                 let _ = runtime.block_on(async { tokio::time::timeout(limit, copy).await });
             }
-            Err(anyhow::anyhow!("descriptor copy cancelled"))
+            match controls.is_published.load(SeqCst) {
+                true => Ok(()),
+                false => Err(anyhow::anyhow!("descriptor copy cancelled")),
+            }
         }
     };
     // A caller-owned quiet pipe cannot be interrupted by changing its shared

@@ -69,15 +69,17 @@ if answer == b'e':
     log('finds the login ending')
     sys.exit(255)
 if joined or options.get('ProxyCommand') == 'false':
+    # A client of another ssh ends like this on a signal.
+    signal.signal(signal.SIGINT, lambda *_: os._exit(255))
     log('joins' if joined else 'cannot join', '-A' * ('-A' in words))
     if not joined:
         sys.exit(255)
-    # A client of another ssh ends like this on a signal.
-    signal.signal(signal.SIGINT, lambda *_: os._exit(255))
     status = subprocess.call(['/bin/sh', '-c', arguments[-1]])
     if os.path.exists(root + '/lingers'):
         open(root + '/lingering', 'w')
-        time.sleep(30)
+        until = time.monotonic() + 30
+        while os.path.exists(root + '/lingers') and time.monotonic() < until:
+            time.sleep(0.02)
     sys.exit(status)
 elif master == 'yes':
     fetch_connection()
