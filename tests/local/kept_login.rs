@@ -422,11 +422,9 @@ fn a_session_waits_for_the_next_command() {
     let server = Server::new();
     copy_keeping_sessions(&server, "first", "60", &[]);
     for turn in 1..4 {
-        // In a loop, two can wait, and after a pause, only one.
+        // One more than were used. After commands in quick succession two can
+        // wait, and then a slower one leads to no other.
         wait_for_more_sessions(&server, turn - 1);
-        if turn == 3 {
-            std::thread::sleep(Duration::from_millis(1200));
-        }
         copy_keeping_sessions(&server, &format!("copy{turn}"), "60", &[]);
         assert_eq!(sessions(&server).1, turn);
     }
@@ -680,17 +678,18 @@ fn what_a_command_was_given_is_closed_when_it_ends() {
 fn a_login_in_use_outlasts_the_process_that_keeps_sessions() {
     let server = Server::new();
     let script = format!(
-        "#!/bin/sh\n[ -e '{0}/slow' ] && sleep 5\nexec '{1}' \"$@\"\n",
+        "#!/bin/sh\n[ -e '{0}/slow' ] && sleep 10\nexec '{1}' \"$@\"\n",
         server.t.s(""),
         env!("CARGO_BIN_EXE_syq")
     );
     executable(&server.t.path("slow-syq"), script.as_bytes());
     let program = ["--syq-path", &server.t.s("slow-syq")];
-    copy_keeping_sessions(&server, "first", "3", &program);
+    // The second command begins before this has passed, and ends after that.
+    copy_keeping_sessions(&server, "first", "8", &program);
     wait_for_more_sessions(&server, 0);
     write(&server.t.path("slow"), b"");
     let extra = [&program[..], &["--no-compress"]].concat();
-    copy_keeping_sessions(&server, "second", "3", &extra);
+    copy_keeping_sessions(&server, "second", "8", &extra);
     let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
     assert_eq!(log.matches("logs in").count(), 1, "{log}");
     assert!(!log.contains("is told to end"), "{log}");
