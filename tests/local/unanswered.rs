@@ -270,6 +270,13 @@ fn statistics_go_on_after_a_connection_that_did_not_open() {
             assert_copied(&t);
             let log = stderr_of(&output);
             assert!(!log.contains("telemetry"), "{log}");
+            // What did not arrive is not counted.
+            let sizes = (0..300).map(|n| n * 41).sum::<u64>() + (20 << 20) + (9 << 20) + 5;
+            assert_eq!(
+                block_reuse::stats_bytes(&output, "bytes transferred"),
+                sizes,
+                "{log}"
+            );
         }
     }
 }
