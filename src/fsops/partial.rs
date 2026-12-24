@@ -3028,14 +3028,15 @@ impl FsOps {
             path: &put.path,
             id: &put.copy_id,
         };
-        let data = &put.data;
-        let hash = put.hash;
         let mut meta = Cow::Borrowed(&put.meta);
         let mut flags = put.flags;
         let inplace = put.inplace;
-        self.check_payload(data, hash)?;
+        self.check_put(put)?;
         if inplace && put.expected_hash.is_some() {
             bail!("a file with an expected hash is staged, not written in place");
+        }
+        if inplace && put.clone_of.is_some() {
+            bail!("a clone is staged, not written in place");
         }
         let rooted = self.destination_mutation_target(target.path)?;
         self.uncache_rooted(&rooted.root, &rooted.relative);

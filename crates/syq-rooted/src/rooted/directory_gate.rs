@@ -235,8 +235,8 @@ fn enter(permit: Permit) -> Turn {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
+#[cfg(test)]
+fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
     acquire_on(root, parents, false)
 }
 

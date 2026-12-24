@@ -4079,3 +4079,64 @@ fn any_number_of_threads_replace_files_on_a_network_filesystem() {
     let turns: Vec<_> = (0..64).map(|_| root.replacement_turn()).collect();
     assert_eq!(turns.len(), 64);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn changes_to_different_directories_wait_for_each_other_only_in_one_tree() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let temporary = crate::test_support::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir(temporary.path().join(name)).unwrap();
+    }
+    let path = |name: &str| RelativePath::new(name.as_bytes()).unwrap();
+    for (magic, one_tree) in [
+        (crate::fs_caps::BTRFS_SUPER_MAGIC, true),
+        (crate::fs_caps::XFS_SUPER_MAGIC, false),
+    ] {
+        // Each root would be one of another process's connections.
+        let roots = [(); 3].map(|()| {
+            let root = Root::open(temporary.path()).unwrap();
+            root.type_facts
+                .set(crate::fs_caps::type_facts(magic))
+                .unwrap();
+            root
+        });
+        let (created, creations) = channel();
+        std::thread::scope(|scope| {
+            let holders = ["a", "b"].map(|directory| {
+                let (root, created) = (&roots[usize::from(directory == "b")], created.clone());
+                let (done, wait) = channel::<()>();
+                scope.spawn(move || {
+                    let _turn = root.mutation_turn(&path(&format!("{directory}/x")));
+                    // Whoever has a turn never waits for another.
+                    let file = path(&format!("c/{directory}{magic}"));
+                    root.create_file(&file, 0o600).unwrap();
+                    created.send(directory).unwrap();
+                    let _ = wait.recv();
+                });
+                done
+            });
+            let mut first = [creations.recv().unwrap(), creations.recv().unwrap()];
+            first.sort_unstable();
+            assert_eq!(first, ["a", "b"]);
+            let (root, created) = (&roots[2], created.clone());
+            scope.spawn(move || {
+                let file = path(&format!("c/third{magic}"));
+                root.create_file(&file, 0o600).unwrap();
+                created.send("third").unwrap();
+            });
+            if one_tree {
+                let pause = std::time::Duration::from_millis(50);
+                assert_eq!(
+                    creations.recv_timeout(pause),
+                    Err(RecvTimeoutError::Timeout)
+                );
+                drop(holders);
+                assert_eq!(creations.recv(), Ok("third"));
+            } else {
+                assert_eq!(creations.recv(), Ok("third"));
+                drop(holders);
+            }
+        });
+    }
+}

@@ -400,6 +400,8 @@ impl FsOps {
             let condition = put.condition;
             !put.replaces
                 && put.expected_hash.is_none()
+                // Its source would have to be looked up again (`recheck_clones`).
+                && put.clone_of.is_none()
                 && matches!(condition, TargetCondition::Any | TargetCondition::Absent)
         };
         let most = under_way.most();
@@ -612,6 +614,7 @@ mod tests {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: ScannedDestination::Absent,
+            clone_of: None,
             expected_hash: None,
         }
     }
@@ -933,6 +936,17 @@ mod tests {
             let results = write(&mut ops, puts);
             assert!(results.iter().all(Result::is_ok), "{results:?}");
         }
+        // One that is to be cloned from a source that is not there.
+        let mut cloned = puts(12);
+        cloned[11].clone_of = Some(Box::new(CloneOf {
+            source: postcard::from_bytes(&postcard::to_stdvec(&(1u64, &b"gone"[..])).unwrap())
+                .unwrap(),
+            scanned: fingerprint(&fs::metadata(tree.path()).unwrap()),
+            mtime: (0, 0),
+        }));
+        let results = write(&mut ops, cloned);
+        assert!(results[..11].iter().all(Result::is_ok), "{results:?}");
+        assert!(results[11].is_err());
         // The server has no hard links.
         root.assume_profile_for_test(Profile {
             hard_links: false,
