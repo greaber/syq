@@ -351,7 +351,7 @@ fn send_message(
         // call.
         let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, 0) };
         if sent >= 0 {
-            #[cfg(debug_assertions)]
+            #[cfg(any(test, debug_assertions))]
             super::firewall::sent(socket, to);
             return Ok(());
         }
@@ -430,7 +430,7 @@ impl Receiver {
         socket: &UdpSocket,
         mut packet: impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<bool> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         let mut packet = |data: &mut [u8], arrival: Arrival| {
             if super::firewall::lets_in(socket, arrival.from) {
                 packet(data, arrival);

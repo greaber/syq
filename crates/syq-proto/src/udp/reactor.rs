@@ -1,6 +1,6 @@
 //! The thread that moves packets for all of one end's connections.
 
-use super::connection::{Broken, Connection, STUCK};
+use super::connection::{Broken, Connection, STUCK, UNHEARD};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
 use super::packet::Side;
@@ -38,6 +38,13 @@ const UNASKED: Time = 30 * SECOND;
 /// How long, at least, a port may take to be let in before a connection gets
 /// another one.
 const SHUT_OUT: Time = 500 * MILLISECOND;
+/// How often a server has its firewall let in the client's first port, over
+/// which that asks for more, unless it hears from there.
+const REMIND: Time = if cfg!(test) {
+    100 * MILLISECOND
+} else {
+    UNHEARD
+};
 
 /// A reactor asks for help when it had less than one part in `SPARE_TIME` of
 /// the last `WATCH_TIME` left.
@@ -60,6 +67,7 @@ pub(super) struct Accepting {
     pub(super) stopped: Box<dyn Fn() -> bool + Send>,
     /// Since when it waits for a client's first packet.
     pub(super) unasked_since: Option<Time>,
+    pub(super) caller: Option<Caller>,
 }
 
 struct Entry {
@@ -85,6 +93,25 @@ struct Outside {
     asked: usize,
     /// It has begun to send.
     sends: bool,
+}
+
+impl Outside {
+    fn new(now: Time) -> Self {
+        Self {
+            since: now,
+            asked: 0,
+            sends: false,
+        }
+    }
+}
+
+/// The port from which a client asks to have others let in.
+pub(super) struct Caller {
+    pub(super) peer: Peer,
+    /// Which of the listeners it asks.
+    pub(super) listener: usize,
+    /// When it was last heard from, or else let in.
+    pub(super) known_at: Time,
 }
 
 /// Whether to give up on a server that has gone silent.
@@ -186,6 +213,7 @@ impl Reactor {
         while !self.stopped() {
             self.read_messages();
             self.ring();
+            self.keep_let_in();
             self.receive(&watched);
             self.send();
             self.drop_failed();
@@ -226,7 +254,9 @@ impl Reactor {
         if first || !busy {
             return;
         }
-        // A connection without a socket of its own depends on the listener.
+        // A connection without a socket of its own depends on the listener, and so
+        // does one whose client may still take another port.
+        let serves = self.accepting.is_some();
         let movable: Vec<usize> = (0..self.entries.len())
             .filter(|slot| self.unsent.is_none_or(|(unsent, _)| unsent != *slot))
             .filter(|slot| {
@@ -235,6 +265,7 @@ impl Reactor {
                     entry.socket.is_some() && entry.closed_at.is_none() && entry.outside.is_none()
                 })
             })
+            .filter(|slot| !serves || self.engine.is_confirmed(*slot))
             .collect();
         if movable.len() < 2 {
             return;
@@ -321,7 +352,7 @@ impl Reactor {
                 if let Ok(new) = own.peer_addr().and_then(socket::connected) {
                     *own = new;
                 }
-                (outside.since, outside.asked) = (now, 0);
+                *outside = Outside::new(now);
             }
             let due = REPEATS.get(outside.asked);
             if due.is_some_and(|after| now >= outside.since + after) {
@@ -346,7 +377,22 @@ impl Reactor {
         }
         self.ring_at = next;
         for slot in ready {
+            self.engine.connection(slot).ask_again(now);
             self.exchange(now, slot);
+        }
+    }
+
+    /// Without this the firewall forgets the port that the client asks from,
+    /// before the first connection opens, or while the network is down.
+    fn keep_let_in(&mut self) {
+        let Some(accepting) = &mut self.accepting else {
+            return;
+        };
+        let (listeners, caller) = (&accepting.listeners, &mut accepting.caller);
+        let now = now();
+        if let Some(caller) = caller.as_mut().filter(|one| now >= one.known_at + REMIND) {
+            caller.known_at = now;
+            let _ = socket::let_in(&listeners[caller.listener], &caller.peer);
         }
     }
 
@@ -369,11 +415,7 @@ impl Reactor {
                     self.enter(slot, shared, Some(socket), 0, None);
                     if self.doorbell.is_some() {
                         let entry = self.entries[slot].as_mut().expect("just entered");
-                        entry.outside = Some(Outside {
-                            since: now,
-                            asked: 0,
-                            sends: false,
-                        });
+                        entry.outside = Some(Outside::new(now));
                     }
                 }
                 Message::Changed(id) => {
@@ -594,6 +636,7 @@ impl Reactor {
         let mut opened = Vec::new();
         let mut replies = Vec::new();
         let mut callers = Vec::new();
+        let mut asking = None;
         let mut found = Vec::new();
         let mut known: Vec<usize> = Vec::new();
         let time = now();
@@ -604,8 +647,14 @@ impl Reactor {
                 *arrived += 1;
                 match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
-                    Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
-                    Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
+                    Received::Probe(reply) => {
+                        asking = from.or(asking);
+                        replies.extend(from.map(|from| (reply, from)));
+                    }
+                    Received::LetIn(port) => {
+                        asking = from.or(asking);
+                        callers.extend(from.map(|from| (port, from)));
+                    }
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
                     Received::Known(slot, from_peer) => {
                         if from_peer {
@@ -625,6 +674,12 @@ impl Reactor {
         for (port, from) in callers {
             let address = SocketAddr::new(from.address.ip(), port);
             let _ = socket::let_in(socket, &Peer { address, ..from });
+        }
+        if let (Some(accepting), Some(from)) = (&mut self.accepting, asking) {
+            let caller = accepting.caller.as_mut();
+            if let Some(caller) = caller.filter(|one| one.peer.address == from.address) {
+                caller.known_at = time;
+            }
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
             if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -911,6 +966,7 @@ mod tests {
                 accept: Box::new(|_| true),
                 stopped: Box::new(|| false),
                 unasked_since,
+                caller: None,
             };
             let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);
             let mailbox = Mailbox::new().unwrap();

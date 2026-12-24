@@ -2966,9 +2966,10 @@ pub enum DataTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SshConnection {
     Independent,
-    /// A single batch-mode attempt to free the second upload worker
-    /// from a small window. It can still use the authenticated login.
-    OptionalUpload,
+    /// A login of its own that the copy can do without, so it asks the user
+    /// nothing and takes no more than ten seconds. It frees the second upload
+    /// worker from a small window, or shows whether SSH is faster than UDP.
+    Optional,
     /// One extra session on a private upload login. OpenSSH can fall
     /// back to a new login itself when the server refuses a channel.
     OptionalChannel,
@@ -3158,9 +3159,12 @@ impl RemoteSpec {
         let mut cmd = Command::new(&self.rsh[0]);
         if matches!(
             connection,
-            SshConnection::OptionalUpload | SshConnection::OptionalChannel
+            SshConnection::Optional | SshConnection::OptionalChannel
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
+        }
+        if connection == SshConnection::Optional {
+            cmd.args(["-o", "ConnectTimeout=10"]);
         }
         if connection == SshConnection::Separate {
             // A jump host's ssh knows nothing of BatchMode, but finds no
@@ -3327,7 +3331,7 @@ impl RemoteSpec {
         // is there.
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
-            SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Independent | SshConnection::Optional => {}
             SshConnection::Separate => return self.connections.by_itself(login, &cancelled),
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
@@ -4096,7 +4100,7 @@ impl RemoteSpec {
                 Stdio::null()
             } else if matches!(
                 ssh_connection,
-                SshConnection::OptionalUpload | SshConnection::OptionalChannel
+                SshConnection::Optional | SshConnection::OptionalChannel
             ) && self.quiet
                 && !crate::output::debug()
             {
@@ -4657,7 +4661,7 @@ impl RemoteSpec {
             // A refusal comes back at once and costs a copy no time.
             let no_route = NoTcpRoute {
                 unanswered_after,
-                tried_udp: tried_udp.is_some(),
+                tried_udp: tried_udp.as_ref().is_some_and(|udp| !udp.is_answered()),
             };
             match unanswered_after {
                 Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
@@ -5972,7 +5976,7 @@ impl Endpoint {
         // upstream connection is not the one the receiver measured.
         // Check only on this worker, while the first is already sending.
         if let Some(spec) = self.private_ssh_login().filter(|spec| {
-            let mut login = spec.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
+            let mut login = spec.ssh_command(SshConnection::Optional, crate::output::debug());
             login.arg(spec.session_command(&["--server".into()]));
             crate::ssh_config::SshConfig::for_command(
                 &login,
@@ -5989,7 +5993,7 @@ impl Endpoint {
                 let _slot = connect_slot(Some(setups))?;
                 spec.connect_once(
                     compress,
-                    SshConnection::OptionalUpload,
+                    SshConnection::Optional,
                     role.clone(),
                     false,
                     Some(setups),

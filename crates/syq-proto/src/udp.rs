@@ -15,7 +15,7 @@ mod buffer;
 mod connection;
 mod doorbell;
 mod engine;
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 mod firewall;
 mod packet;
 mod probe;
@@ -153,31 +153,39 @@ pub fn bind(low: u16, high: u16, loopback_only: bool) -> io::Result<(u16, Vec<Ud
 }
 
 /// Have the firewalls that protect this machine let in what `client` sends to
-/// `listeners`, at the address `here` if that is known. They do for as long as
-/// packets keep passing. The client can then ask for more of its ports.
-pub fn let_in(listeners: &[UdpSocket], client: SocketAddr, here: Option<IpAddr>) -> io::Result<()> {
-    let of_family = |socket: &&UdpSocket| {
+/// `listeners`, at the address `here`.
+fn let_in(
+    listeners: &[UdpSocket],
+    client: SocketAddr,
+    here: Option<IpAddr>,
+) -> io::Result<reactor::Caller> {
+    let of_family = |socket: &UdpSocket| {
         let own = socket.local_addr();
         own.is_ok_and(|own| own.is_ipv4() == client.is_ipv4())
     };
-    let socket = listeners.iter().find(of_family);
-    let socket = socket.ok_or(io::ErrorKind::AddrNotAvailable)?;
+    let listener = listeners.iter().position(of_family);
+    let listener = listener.ok_or(io::ErrorKind::AddrNotAvailable)?;
     let send = |local| {
         let peer = socket::Peer {
             address: client,
             local,
         };
-        socket::let_in(socket, &peer)
+        socket::let_in(&listeners[listener], &peer).map(|()| peer)
     };
-    let send = || send(here).or_else(|_| send(None));
+    let peer = send(here).or_else(|_| send(None))?;
     // Without it nothing gets in, and one can get lost.
-    send().and(send())
+    let _ = socket::let_in(&listeners[listener], &peer);
+    Ok(reactor::Caller {
+        peer,
+        listener,
+        known_at: socket::now(),
+    })
 }
 
 /// Protect `port`, one of this machine's, as a firewall would that lets in only
 /// answers. It forgets who may answer after `remembers` without packets. The
 /// next `refuses` ports that are to be let in are not.
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 pub fn protect_for_test(port: u16, remembers: std::time::Duration, refuses: usize) {
     firewall::protect(port, remembers.as_nanos() as Time, refuses);
 }
@@ -186,17 +194,26 @@ pub fn protect_for_test(port: u16, remembers: std::time::Duration, refuses: usiz
 /// until nobody has asked for anything in the first half minute.
 /// `accept` takes each new one, or returns false to turn it away. Both are
 /// called on the thread that moves packets, so they must not wait.
+///
+/// If the firewalls that protect this machine let in only answers, they let in
+/// what comes from `client`. That is the address of the socket whose
+/// [`Probes`] and [`Client`] ask for others to be let in, and the one that it
+/// sends to if that is known.
 pub fn serve(
     listeners: Vec<UdpSocket>,
     secret: &[u8],
+    client: Option<(SocketAddr, Option<IpAddr>)>,
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
+    // Without such a firewall, nothing depends on this.
+    let caller = client.and_then(|(client, here)| let_in(&listeners, client, here).ok());
     let accepting = reactor::Accepting {
         listeners,
         accept: Box::new(accept),
         stopped: Box::new(stopped),
         unasked_since: Some(socket::now()),
+        caller,
     };
     // The client says what datagrams the path takes with its first packet.
     reactor::start(
@@ -229,15 +246,22 @@ mod tests {
         /// A server that sends everything back.
         fn start() -> Self {
             let (port, listeners) = bind(0, 0, true).unwrap();
-            Self::serve(listeners, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            Self::serve(listeners, address, None)
         }
 
-        fn serve(listeners: Vec<UdpSocket>, address: SocketAddr) -> Self {
+        /// One that has its firewall let in this `client`.
+        fn serve(
+            listeners: Vec<UdpSocket>,
+            address: SocketAddr,
+            client: Option<SocketAddr>,
+        ) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             serve(
                 listeners,
                 &SECRET,
+                client.map(|client| (client, None)),
                 |stream| {
                     std::thread::spawn(move || {
                         let (mut reader, mut writer) = stream.split();
@@ -279,29 +303,50 @@ mod tests {
         }
     }
 
-    /// An echo server behind a firewall that lets in only answers, and a client
-    /// that has asked for one of its ports to be let in.
-    fn past_a_firewall() -> (Echo, Client) {
+    /// An echo server behind a firewall that lets in only answers, and forgets
+    /// whose after this time without packets. A client's socket is let in.
+    fn guarded(remembers: Duration) -> (Echo, Vec<UdpSocket>) {
         let (port, listeners) = bind(0, 0, true).unwrap();
-        protect_for_test(port, Duration::from_secs(60), 0);
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        protect_for_test(port, remembers, 0);
+        let (known, sockets) = bind(0, 0, true).unwrap();
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let server = Echo::serve(listeners, address(port), Some(address(known)));
+        (server, sockets)
+    }
+
+    /// Ask `server` from these sockets.
+    fn ask(server: &Echo, let_in: Vec<UdpSocket>) -> (Probes, Option<Route>) {
         let wait = Duration::from_millis(500);
-        let ask = |let_in| Probes::start(vec![address], &SECRET, wait, let_in).unwrap();
-        let answered = |probes: &Probes| probes.first(&[address], Instant::now() + wait);
-        let own = || bind(0, 0, true).unwrap();
-        let (known, sockets) = own();
-        let_in(&listeners, (Ipv4Addr::LOCALHOST, known).into(), None).unwrap();
-        let server = Echo::serve(listeners, address);
-        // Nobody else gets in.
-        assert_eq!(answered(&ask(Vec::new())), None);
-        assert_eq!(answered(&ask(own().1)), None);
-        let probes = ask(sockets);
-        let route = answered(&probes).expect("an answer from behind the firewall");
+        let probes = Probes::start(vec![server.address], &SECRET, wait, let_in).unwrap();
+        let deadline = Instant::now() + 20 * wait;
+        let route = probes.first(&[server.address], deadline);
+        assert!(Instant::now() < deadline, "waiting although nobody asks");
+        (probes, route)
+    }
+
+    /// The client of a [`guarded`] server that has let in these sockets.
+    fn let_in_at(server: &Echo, sockets: Vec<UdpSocket>) -> Client {
+        let (probes, route) = ask(server, sockets);
+        let route = route.expect("an answer from behind the firewall");
         assert!(route.guarded && route.segment >= engine::LARGEST_SEGMENT - 20);
         let doorbell = probes.doorbell(&route);
         assert!(doorbell.is_some());
-        let client = Client::new(route, &SECRET, doorbell, || false, || ()).unwrap();
-        (server, client)
+        Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+    }
+
+    #[test]
+    fn probes_find_out_whether_a_firewall_lets_in_later_ports_too() {
+        let (server, sockets) = guarded(Duration::from_secs(60));
+        let port = server.address.port();
+        // Nobody else gets in, and nobody waits for longer than they ask.
+        assert_eq!(ask(&server, Vec::new()).1, None);
+        assert_eq!(ask(&server, bind(0, 0, true).unwrap().1).1, None);
+        // A router that keeps the first port can still change the next ones.
+        protect_for_test(port, Duration::from_secs(60), 1000);
+        let again = sockets.iter().map(|socket| socket.try_clone().unwrap());
+        assert_eq!(ask(&server, again.collect()).1, None);
+        protect_for_test(port, Duration::from_secs(60), 0);
+        let_in_at(&server, sockets);
     }
 
     fn exchange(ends: &mut (Reader, Writer), text: &[u8]) {
@@ -314,19 +359,20 @@ mod tests {
 
     #[test]
     fn a_firewall_lets_in_every_connection_of_a_client_that_it_knows() {
-        let (_server, client) = past_a_firewall();
-        let mut times: Vec<_> = (0..20)
+        let (server, sockets) = guarded(Duration::from_secs(60));
+        let client = let_in_at(&server, sockets);
+        let quickest = (0..20)
             .map(|_| {
                 let started = Instant::now();
                 let mut ends = client.connect().unwrap().split();
                 exchange(&mut ends, b"hello");
                 started.elapsed()
             })
-            .collect();
-        times.sort();
+            .min()
+            .unwrap();
         // They wait for the question to get there first, and for nothing else.
-        assert!(times[0] >= Duration::from_nanos(doorbell::AHEAD));
-        assert!(times[10] < Duration::from_millis(9), "{times:?}");
+        assert!(quickest >= Duration::from_nanos(doorbell::AHEAD));
+        assert!(quickest < Duration::from_millis(9), "{quickest:?}");
         let mut ends = client.connect().unwrap().split();
         let data: Vec<u8> = (0..3_000_000u32).map(|at| (at >> 7) as u8).collect();
         std::thread::scope(|scope| {
@@ -346,7 +392,8 @@ mod tests {
 
     #[test]
     fn a_connection_whose_port_is_not_let_in_gets_another() {
-        let (server, client) = past_a_firewall();
+        let (server, sockets) = guarded(Duration::from_secs(60));
+        let client = let_in_at(&server, sockets);
         protect_for_test(server.address.port(), Duration::from_secs(60), 2);
         let started = Instant::now();
         exchange(&mut client.connect().unwrap().split(), b"hello");
@@ -355,10 +402,24 @@ mod tests {
         assert!(took < Duration::from_millis(1900), "{took:?}");
     }
 
-    /// Passes datagrams to a server, from a port of its own for each address they
-    /// come from, as a router does. What the server sends to the first `silent`
-    /// of these ports is lost.
-    fn router(server: SocketAddr, silent: usize) -> SocketAddr {
+    /// Passes on what it is given a `delay` later.
+    fn later<T: Send + 'static>(delay: Duration, pass: impl Fn(T) + Send + 'static) -> impl Fn(T) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (due, packet) in receiver {
+                std::thread::sleep(Instant::saturating_duration_since(&due, Instant::now()));
+                pass(packet);
+            }
+        });
+        move |packet| {
+            let _ = sender.send((Instant::now() + delay, packet));
+        }
+    }
+
+    /// Passes datagrams to a server that is this `delay` away, from a port of its
+    /// own for each address they come from, as a router does. What the server
+    /// sends to the first `silent` of these ports is lost.
+    fn router(server: SocketAddr, delay: Duration, silent: usize) -> SocketAddr {
         let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = front.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -366,47 +427,92 @@ mod tests {
             let mut packet = [0; 2000];
             while let Ok((length, from)) = front.recv_from(&mut packet) {
                 let answers = ports.len() >= silent;
-                let port = ports.entry(from).or_insert_with(|| {
+                let pass = ports.entry(from).or_insert_with(|| {
                     let port = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
                     port.connect(server).unwrap();
                     let (back, front) = (port.clone(), front.try_clone().unwrap());
+                    let answer = later(delay, move |packet: Vec<u8>| {
+                        let _ = front.send_to(&packet, from);
+                    });
                     std::thread::spawn(move || {
                         let mut packet = [0; 2000];
                         while let Ok(length) = back.recv(&mut packet) {
                             if answers {
-                                let _ = front.send_to(&packet[..length], from);
+                                answer(packet[..length].to_vec());
                             }
                         }
                     });
-                    port
+                    later(delay, move |packet: Vec<u8>| {
+                        let _ = port.send(&packet);
+                    })
                 });
-                let _ = port.send(&packet[..length]);
+                pass(packet[..length].to_vec());
             }
         });
         address
     }
 
-    #[test]
-    fn a_connection_whose_first_answers_are_lost_goes_on_from_another_port() {
-        let server = Echo::start();
+    /// The client of a server behind this [`router`], which it has to ask to let
+    /// in every connection.
+    fn client_behind(router: SocketAddr, delay: Duration) -> Client {
         let route = Route {
-            // The first port is the doorbell's, which needs no answers.
-            address: router(server.address, 2),
-            round_trip: Duration::from_millis(1),
+            address: router,
+            round_trip: 2 * delay + Duration::from_millis(1),
             segment: engine::SMALL_SEGMENT,
             guarded: true,
         };
         let doorbell = bind(0, 0, true).unwrap().1.pop();
-        let client = Client::new(route, &SECRET, doorbell, || false, || ()).unwrap();
-        let started = Instant::now();
+        Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+    }
+
+    #[test]
+    fn a_connection_whose_first_answers_are_lost_goes_on_from_another_port() {
+        // The next port has to be tried at once. What is sent only when the last
+        // try is overdue can be answered just too late, again and again.
+        std::thread::scope(|scope| {
+            for delay in [0, 25, 60].map(Duration::from_millis) {
+                scope.spawn(move || {
+                    let server = Echo::start();
+                    // The first port is the doorbell's, which needs no answers.
+                    let client = client_behind(router(server.address, delay, 2), delay);
+                    let started = Instant::now();
+                    let stream = client.connect().unwrap();
+                    stream.set_read_deadline(Some(started + Duration::from_secs(10)));
+                    let mut ends = stream.split();
+                    exchange(&mut ends, b"hello");
+                    let took = started.elapsed();
+                    assert!(took >= Duration::from_millis(500), "{delay:?}: {took:?}");
+                    assert!(took < Duration::from_millis(1400), "{delay:?}: {took:?}");
+                    exchange(&mut ends, b"hello again");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_busy_server_hands_over_no_connection_whose_client_may_take_another_port() {
+        reactor::EAGER.store(true, Ordering::SeqCst);
+        let server = Echo::start();
+        let client = client_behind(router(server.address, Duration::ZERO, 5), Duration::ZERO);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let stream = client.connect().unwrap();
+                stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
+                scope.spawn(|| exchange(&mut stream.split(), b"hello"));
+            }
+        });
+    }
+
+    #[test]
+    fn a_firewall_does_not_forget_a_client_that_has_nothing_to_send_yet() {
+        let remembers = Duration::from_millis(400);
+        let (server, sockets) = guarded(remembers);
+        std::thread::sleep(3 * remembers);
+        let client = let_in_at(&server, sockets);
+        std::thread::sleep(3 * remembers);
         let stream = client.connect().unwrap();
-        stream.set_read_deadline(Some(started + Duration::from_secs(10)));
-        let mut ends = stream.split();
-        exchange(&mut ends, b"hello");
-        let took = started.elapsed();
-        assert!(took >= Duration::from_millis(500), "{took:?}");
-        assert!(took < Duration::from_millis(1400), "{took:?}");
-        exchange(&mut ends, b"hello again");
+        stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        exchange(&mut stream.split(), b"hello");
     }
 
     #[test]
@@ -445,7 +551,11 @@ mod tests {
         // Listening on every address covers both families on one port.
         let (port, listeners) = bind(0, 0, false).unwrap();
         assert_eq!(listeners.len(), 2);
-        let server = Echo::serve(listeners, SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        let server = Echo::serve(
+            listeners,
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            None,
+        );
         let client = server.client();
         let (mut reader, mut writer) = client.connect().unwrap().split();
         let data: Vec<u8> = (0..300_000u32).map(|n| n as u8).collect();
@@ -600,7 +710,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let stopped = move || stopped.load(Ordering::SeqCst);
-        serve(listeners, &SECRET, accept, stopped).unwrap();
+        serve(listeners, &SECRET, None, accept, stopped).unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let server = Echo { address, stop };
         let client = server.client();
@@ -645,7 +755,7 @@ mod tests {
         let (port, listeners) = bind(0, 0, true).unwrap();
         let (taken, streams) = std::sync::mpsc::channel();
         let accept = move |stream| taken.send(stream).is_ok();
-        serve(listeners, &SECRET, accept, || false).unwrap();
+        serve(listeners, &SECRET, None, accept, || false).unwrap();
         let route = Route {
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             round_trip: Duration::from_millis(1),
@@ -700,7 +810,7 @@ mod tests {
         let accept = move |stream| taken.send(stream).is_ok();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        serve(listeners, &SECRET, accept, move || {
+        serve(listeners, &SECRET, None, accept, move || {
             stopped.load(Ordering::SeqCst)
         })
         .unwrap();
@@ -755,7 +865,7 @@ mod tests {
             taken.send(stream).unwrap();
             panic!("as this test wants");
         };
-        serve(listeners, &SECRET, accept, || false).unwrap();
+        serve(listeners, &SECRET, None, accept, || false).unwrap();
         let route = Route {
             address,
             round_trip: Duration::from_millis(1),

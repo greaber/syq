@@ -9,8 +9,8 @@
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
 //! this end is going to ask from, and the server sends something there first
-//! (`syq_proto::udp::let_in`). Where that works and TCP does not get through,
-//! the copy's data goes over UDP for as long as it can, and else over SSH.
+//! (`syq_proto::udp::serve`). Where that works and TCP does not get through, the
+//! copy's data goes over UDP for as long as it can, and else over SSH.
 
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
@@ -128,11 +128,20 @@ pub(crate) struct Awaited {
 }
 
 impl Awaited {
+    /// Whether it has come, even if this copy could not use it.
+    pub(super) fn is_answered(&self) -> bool {
+        self.comes(self.since, Duration::ZERO)
+    }
+
     /// Whether it comes within this `time` of when the probes began, and a copy
     /// would use UDP then.
     pub(super) fn comes_within(&self, time: Duration) -> bool {
-        let route = self.probes.first(&self.addresses, self.since + time);
-        route.is_some_and(|route| route.round_trip >= self.shortest)
+        self.comes(self.since + time, self.shortest)
+    }
+
+    fn comes(&self, by: Instant, shortest: Duration) -> bool {
+        let route = self.probes.first(&self.addresses, by);
+        route.is_some_and(|route| route.round_trip >= shortest)
     }
 }
 
@@ -724,10 +733,14 @@ impl RemoteSpec {
         if !udp.comparison.tries_tcp(this_worker()) {
             return Ok(None);
         }
-        let opened = connect_slot(setups).and_then(|_slot| {
-            let login = SshConnection::Independent;
-            self.connect_once(compress, login, role.clone(), false, setups)
-        });
+        let opened = if self.logs_in_unasked(udp) {
+            connect_slot(setups).and_then(|_slot| {
+                let login = SshConnection::Optional;
+                self.connect_once(compress, login, role.clone(), false, setups)
+            })
+        } else {
+            Err(anyhow!("a login could ask for something"))
+        };
         match opened {
             Ok(mut conn) => {
                 let carried = conn.observation.carried.clone();
@@ -741,6 +754,14 @@ impl RemoteSpec {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether `SshConnection::Optional` keeps ssh from asking the user. Another
+    /// remote shell does not know that option, and a jump host's ssh does not
+    /// hear of it.
+    fn logs_in_unasked(&self, udp: &UdpRoute) -> bool {
+        let is_direct = matches!(&udp.instead, Instead::Ssh(addresses) if !addresses.is_empty());
+        self.rsh[0].ends_with("ssh") && is_direct
     }
 
     /// A connection that was to find out whether the other way is faster could
@@ -839,7 +860,7 @@ mod tests {
         fn answer(&mut self) {
             let (sockets, over) = (std::mem::take(&mut self.sockets), self.over.clone());
             let is_over = move || over.load(Ordering::Relaxed);
-            udp::serve(sockets, &self.secret, |_| true, is_over).unwrap();
+            udp::serve(sockets, &self.secret, None, |_| true, is_over).unwrap();
         }
 
         fn listener(&self, round_trip: u64, shortest: u64) -> UdpListener {
@@ -914,6 +935,7 @@ mod tests {
             let addresses = ["127.0.0.1"].into_iter();
             blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
         };
+        // If data goes over SSH, whether the copy says that UDP did not work.
         let finish = |probed: ProbedRoutes| {
             let pending = PendingTcpSetup {
                 pacing: None,
@@ -928,7 +950,8 @@ mod tests {
                 usual_wait: TCP_PROBE_CEILING,
                 _lookup: None,
             };
-            spec.finish_tcp_setup(pending).is_ok()
+            let error = spec.finish_tcp_setup(pending).err()?;
+            Some(error.downcast::<NoTcpRoute>().unwrap().tried_udp)
         };
         look_up().did_not_answer();
         let mut server = Server::silent(false);
@@ -936,10 +959,11 @@ mod tests {
         let probed = server.probed_for(short, &["127.0.0.1"], server.listener(20, 0));
         assert!(probed.udp.is_none());
         // As behind a firewall that does not refuse TCP connections either.
-        assert!(!finish(ProbedRoutes {
+        let probed = ProbedRoutes {
             unanswered_after: Some(short),
             ..probed
-        }));
+        };
+        assert_eq!(finish(probed), Some(true));
         assert!(look_up().is_remembered());
         // This copy goes over SSH, but the next one waits for an answer.
         server.answer();
@@ -950,16 +974,17 @@ mod tests {
         }
 
         look_up().did_not_answer();
-        assert!(finish(
-            server.probed(&["127.0.0.1"], server.listener(20, 0))
-        ));
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+        assert_eq!(finish(probed), None);
         assert!(!look_up().is_remembered());
         // Nobody needs an answer from a server that is too near.
-        let probed = server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
-        assert!(probed.udp.is_none());
-        assert!(!probed.tried_udp.unwrap().comes_within(HELLO_WAIT));
+        let probed = || server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
+        assert!(!probed().tried_udp.unwrap().comes_within(HELLO_WAIT));
+        assert_eq!(finish(probed()), Some(false));
     }
 
+    /// macOS accepts connections for a program that takes none.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_copy_waits_for_tcp_only_until_udp_has_answered() {
         // Nobody takes these connections, so that the system ignores more.

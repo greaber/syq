@@ -8,9 +8,9 @@ use syq_proto::udp;
 /// number unless another program has it.
 ///
 /// Many servers are behind a firewall that lets in little more than SSH. But it
-/// lets in what answers something that this machine has sent. So this sends
-/// something to the client first, at its `client_port` and the address that its
-/// SSH connection comes from.
+/// lets in what answers something that this machine has sent. So something goes
+/// to the client first, at its `client_port` and the address that its SSH
+/// connection comes from.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn listen(
     secret: &[u8],
@@ -38,11 +38,8 @@ pub(super) fn listen(
         .with_context(|| format!("no free UDP port in {}-{}", ports.0, ports.1))?;
     #[cfg(debug_assertions)]
     protect_for_test(port);
-    if let Some((client_port, (client, here))) = client_port.zip(super::interfaces::ssh_addresses())
-    {
-        // Without a firewall in the way, nothing depends on this.
-        let _ = udp::let_in(&listeners, (client, client_port).into(), Some(here));
-    }
+    let client = client_port.zip(super::interfaces::ssh_addresses());
+    let client = client.map(|(port, (client, here))| ((client, port).into(), Some(here)));
     let live = Arc::new(AtomicU32::new(0));
     let ended = descriptor_session.clone();
     let accept = move |stream: udp::Stream| {
@@ -66,7 +63,7 @@ pub(super) fn listen(
         }
         started.is_ok()
     };
-    udp::serve(listeners, secret, accept, move || ended.is_closed())
+    udp::serve(listeners, secret, client, accept, move || ended.is_closed())
         .context("start the UDP listener")?;
     Ok(port)
 }

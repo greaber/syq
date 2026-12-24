@@ -232,10 +232,11 @@ connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
 
 If a server's firewall lets in only SSH, syq can still use UDP. Syq on the server
-first sends packets to your machine, so the firewall lets in what your machine
-sends back, for the copy's own ports only. That takes an SSH login that can run
-syq on the server. [When only SSH is open](server-tuning.md#when-only-ssh-is-open)
-says how to turn this off or prevent it.
+first sends tiny packets towards the address your SSH connection comes from, so
+the firewall lets in what comes back from there, for the copy's own ports only.
+That takes an SSH login that can run syq on the server.
+[When only SSH is open](server-tuning.md#when-only-ssh-is-open) says how to turn
+this off or prevent it.
 
 ## Downloaded executables
 

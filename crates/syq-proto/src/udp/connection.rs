@@ -43,7 +43,7 @@ const KEEPALIVE: Time = 5 * SECOND;
 /// A server that has not heard from the client for this long asks whether it is
 /// there. After an interruption of the network, its firewall may have forgotten
 /// the client, and lets it in again only once the server has sent something.
-const UNHEARD: Time = 10 * SECOND;
+pub(super) const UNHEARD: Time = 10 * SECOND;
 /// A peer not heard from for this long is gone. TCP waits about as long, so
 /// that a copy outlasts an interruption of the network.
 const SILENCE: Time = 900 * SECOND;
@@ -410,7 +410,22 @@ impl Connection {
     /// somebody repeating its packets.
     pub(super) fn is_looked_for(&self, number: u64) -> bool {
         let last = self.arrived.iter().next_back();
-        self.newest_acked.is_none() && last.is_none_or(|(_, end)| number >= end)
+        !self.is_confirmed() && last.is_none_or(|(_, end)| number >= end)
+    }
+
+    /// Whether something that this end sent is known to have arrived.
+    pub(super) fn is_confirmed(&self) -> bool {
+        self.newest_acked.is_some()
+    }
+
+    /// What was sent so far may have gone nowhere, but from now on it can get
+    /// there. Ask at once.
+    pub(super) fn ask_again(&mut self, now: Time) {
+        if self.next_number > 0 {
+            self.backoff = 0;
+            self.probes = 2;
+            self.asked_at = now;
+        }
     }
 
     /// Handle an authenticated packet.

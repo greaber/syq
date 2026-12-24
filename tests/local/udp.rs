@@ -5,9 +5,13 @@
 use super::*;
 
 fn command(t: &Tmp, pull: bool) -> Command {
+    command_over(&fake_rsh(t), t, pull)
+}
+
+fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_syq"));
     cmd.args(["cp", "-vv", "--stats", "--no-progress", "--rsh"])
-        .arg(fake_rsh(t))
+        .arg(shell)
         .args([
             "--syq-path",
             env!("CARGO_BIN_EXE_syq"),
@@ -222,7 +226,8 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
 /// A copy with a server whose firewall lets in SSH, and else only what answers
 /// something that the server has sent.
 fn guarded(t: &Tmp, pull: bool) -> Command {
-    let mut command = command(t, pull);
+    // Only of ssh does syq know how it can be kept from asking for a password.
+    let mut command = command_over(&fake_ssh(t), t, pull);
     command
         .env("SYQ_TEST_TCP_BLOCKED", "1")
         .env("SYQ_TEST_UDP_FIREWALL", "60000")
@@ -302,7 +307,8 @@ fn a_copy_goes_on_over_ssh_when_udp_fails() {
     }
 }
 
-/// Where only UDP and SSH get through, SSH may be faster as well.
+/// Where only UDP and SSH get through, SSH may be faster as well. Finding out
+/// must not ask for a password.
 #[test]
 fn a_copy_tries_ssh_when_udp_seems_held_back() {
     for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
@@ -325,6 +331,12 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         assert!(!said.contains(" 0 B/s"), "{said}");
         let changed = said.contains("sending file data over SSH now");
         assert_eq!(changed, faster == "tcp", "{log}");
+        // The first login is the copy's own, and two workers try SSH next.
+        let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+        let logins = log.lines().filter(|line| line.ends_with(" --server"));
+        let asks = logins.map(|login| !login.contains("BatchMode=yes"));
+        let asks: Vec<bool> = asks.take(3).collect();
+        assert_eq!(asks, [true, false, false], "{log}");
         for trouble in [
             "dropped",
             "UDP failed",

@@ -237,6 +237,13 @@ impl Engine {
             .map_or_else(Counters::default, Connection::counters)
     }
 
+    /// Whether something that was sent on this connection is known to have
+    /// arrived.
+    pub(super) fn is_confirmed(&self, slot: usize) -> bool {
+        let connection = self.connections[slot].as_ref();
+        connection.is_some_and(Connection::is_confirmed)
+    }
+
     /// When the other end last sent anything on this connection, and when data
     /// last got through to it.
     pub(super) fn heard_at(&self, slot: usize) -> (Time, Time) {

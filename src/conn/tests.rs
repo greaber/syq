@@ -2766,7 +2766,7 @@ fn syq_connects_only_for_new_ssh_logins() {
     let logins = [
         SshConnection::Control,
         SshConnection::Independent,
-        SshConnection::OptionalUpload,
+        SshConnection::Optional,
     ];
     // As for a copy that a server runs, or one to an enrolled receiver.
     spec.receiver_host = Some(std::sync::Arc::new(ReceiverHost {
