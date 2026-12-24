@@ -1173,6 +1173,7 @@ fn a_destination_without_documented_order_is_listed_whole_or_asked_about() {
     let few: &[Seed<'static>] = &[
         ("backup", "tree/k010", b"old", &[]),
         ("backup", "tree/other", b"other", &[]),
+        ("backup", "tree/others", b"others", &[]),
     ];
     let many: Vec<String> = (0..50).map(|index| format!("tree/z{index:03}")).collect();
     let many: Vec<Seed<'_>> = many
