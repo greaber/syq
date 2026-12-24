@@ -8,9 +8,9 @@
 //! the rest of the copy could be. A new connection would get as little of the path as the slow
 //! ones. It is only opened for that if nobody else is about to be done.
 //!
-//! The request for that range goes on up to there, and beyond until the other one is well
-//! ahead of it. So little is lost if its connection turns out to be faster than it looked, if
-//! it was the whole path that had got slow, or if the other one is late or never answered.
+//! The request for that range goes on up to there, and beyond until the other one has got
+//! further. So little is lost if its connection turns out to be faster than it looked, if it
+//! was the whole path that had got slow, or if the other one is late or never answered.
 //!
 //! Requests that are not answered yet get no help. The service may take long to find the
 //! object, and then it would for another one as well.
@@ -207,9 +207,6 @@ struct Pace {
     /// Bytes in a second, and how many more in the next.
     speed: f64,
     gains: f64,
-    /// What a new connection has brought so far, and the seconds of a round trip, while it is yet
-    /// to come up to that speed. Then all that it brought doubles with each of them.
-    rises: Option<(f64, f64)>,
 }
 /// How long a request will take by itself, for how many bytes.
 struct Stand {
@@ -277,16 +274,12 @@ impl Progress {
 impl Pace {
     /// The bytes that it brings within so many `seconds`.
     fn brings(&self, seconds: f64) -> f64 {
-        let steady = (self.speed + self.gains / 2.0 * seconds) * seconds;
-        let rising = |(came, round): (f64, f64)| came * ((seconds / round).exp2() - 1.0);
-        self.rises.map_or(steady, |rises| steady.min(rising(rises)))
+        (self.speed + self.gains / 2.0 * seconds) * seconds
     }
     /// The seconds that it takes for so many `bytes`.
     fn takes(&self, bytes: f64) -> f64 {
         let speed = self.speed.max(1.0);
-        let steady = 2.0 * bytes / (speed + (speed * speed + 2.0 * self.gains * bytes).sqrt());
-        let rising = |(came, round): (f64, f64)| round * (1.0 + bytes / came).log2();
-        self.rises.map_or(steady, |rises| steady.max(rising(rises)))
+        2.0 * bytes / (speed + (speed * speed + 2.0 * self.gains * bytes).sqrt())
     }
 }
 
@@ -317,16 +310,12 @@ impl Flying {
         let patience = slow - i32::from(beside && slow > 0);
         let span = span * f64::from(patience).exp2();
         let told = progress.speed(took, span, took < RAMP * round);
-        // What came within the first round trip shows how far it is. That is not sure enough to
-        // replace it.
-        let rises = told.is_none() && patience == 0 && took >= round && !self.heir.replaced;
         // One that gets nothing at all may be stuck by itself.
         let chance = took < CHANCE * self.size as f64 / usual;
         let gains = full && chance && told.is_some_and(|speed| speed > 0.0);
         let pace = Pace {
             speed: told.unwrap_or(usual),
             gains: if gains { PACKET / (round * round) } else { 0.0 },
-            rises: rises.then_some((progress.bytes as f64, round)),
         };
         let wait = progress.began?.saturating_duration_since(self.sent);
         Some(Stand {
@@ -340,8 +329,8 @@ impl Flying {
         })
     }
     /// Have the `slot` take over everything behind what the request keeps, or its own one if there
-    /// is none. Returns whether it did. It does not if nothing is behind that any more, or if it
-    /// would come ahead of its turn and there is no `room`.
+    /// is none. Returns whether it did. It does not if nothing is behind that any more, if it
+    /// would come ahead of its turn and there is no `room`, or if the last one has yet to begin.
     fn give(&self, share: &Share, room: &Arc<Semaphore>, slot: &mut Option<Permit>) -> bool {
         let mut progress = self.progress.lock().unwrap();
         // Only one of both can use its own slot, and its object may have no more requests.
@@ -351,7 +340,7 @@ impl Flying {
         let bytes = progress.until.saturating_sub(from);
         let ahead = u32::try_from(bytes).ok().filter(|_| share.ahead);
         let ahead = ahead.and_then(|bytes| room.clone().try_acquire_many_owned(bytes).ok());
-        if bytes == 0 || share.ahead && ahead.is_none() {
+        if bytes == 0 || share.ahead && ahead.is_none() || progress.waits {
             return false;
         }
         let range = from..std::mem::replace(&mut progress.until, from);
@@ -583,7 +572,7 @@ impl Relief {
                 true => other.after(&stand),
                 false => other,
             };
-            let (rest, told) = (stand.rest, stand.told);
+            let rest = stand.rest;
             let Some(share) = stand.share(usual, other, room) else {
                 continue;
             };
@@ -592,7 +581,7 @@ impl Relief {
             }
             idle = idle.saturating_sub(1);
             shares.push(Share {
-                own: few && told && !share.ahead,
+                own: few && !share.ahead,
                 ..share
             });
         }
@@ -826,9 +815,11 @@ impl Flight {
         self.frees();
         beyond
     }
-    /// The one that got what this one gave away last has begun.
+    /// The last one that was asked for something that this one gave away has begun. Another one
+    /// may not have been asked yet.
     pub fn has_help(&self) {
-        self.progress().waits = false;
+        let mut progress = self.progress();
+        progress.waits = progress.given.is_some();
     }
     /// It is to bring the first `size` bytes of what it had given away after all, as it already
     /// has, or as another one `failed` before it got any further.
@@ -870,6 +861,10 @@ impl Flight {
     pub fn waits_for_others(&self) -> bool {
         self.shares() && self.progress().over.is_some()
     }
+    /// Whether another request could be sent, so that this one keeps its slot from nobody.
+    pub fn has_room(&self) -> bool {
+        self.budget.state.lock().unwrap().admits(Instant::now())
+    }
     /// Whether others bring some of it.
     pub fn shares(&self) -> bool {
         self.progress().until < self.flying.size
@@ -892,11 +887,8 @@ impl Flight {
     /// whether it did, which it does not while it waits for the last one to begin.
     pub fn may_give(&self, keeps: u64, own: bool) -> bool {
         use futures_util::FutureExt;
-        let progress = self.progress();
-        let gives = !progress.waits && !progress.keeps && progress.left() > 0;
-        drop(progress);
         let mut slot = self.budget.acquire().now_or_never().filter(|_| !own);
-        if !gives || slot.is_none() != own {
+        if slot.is_none() != own || self.progress().keeps {
             return false;
         }
         let share = Share {

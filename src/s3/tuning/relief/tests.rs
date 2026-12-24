@@ -526,6 +526,28 @@ async fn a_request_goes_on_until_others_begin() {
     assert_eq!((flight.ends(), flight.brought()), (500, 6500));
 }
 
+/// Another thread may give away more just when the reader finds that the last one has begun.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_given_away_before_the_last_one_has_begun() {
+    let mut copy = Copy::new(16, 8 * MIB);
+    copy.ask(8 * MIB, 0).await;
+    let flight = &copy.requests[0].flight;
+    let cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    let reads = || flight.reads(&cx).1.map(|piece| piece.range);
+    flight.gives_away(5 * MIB);
+    assert!(!flight.may_give(MIB, false));
+    assert_eq!(reads(), Some(5 * MIB..8 * MIB));
+    assert!(!flight.may_give(MIB, false));
+    flight.has_help();
+    flight.gives_away(3 * MIB);
+    // That is still about the first one.
+    flight.has_help();
+    assert!(!flight.may_give(MIB, false));
+    assert_eq!(reads(), Some(3 * MIB..5 * MIB));
+    flight.has_help();
+    flight.gives_away(MIB);
+}
+
 /// Nobody else is about to leave a slot, so a request that crawls has to do with its own.
 #[tokio::test(start_paused = true)]
 async fn the_last_request_is_replaced_if_there_is_no_slot() {

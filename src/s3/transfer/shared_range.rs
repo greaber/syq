@@ -39,9 +39,9 @@ use tokio::{
 /// for what is in front of it, or if it only continues that one.
 const AHEAD: usize = 4096;
 const IN_TURN: usize = 16;
-/// The first request ends once another one has brought so many bytes more. The first few tell
-/// little, since the service may pause after them.
-const AHEAD_BY: u64 = 64 << 10;
+/// The first request ends once another one has got further, if that has brought at least so
+/// much. The first few bytes tell little, since the service may pause after them.
+const ENOUGH: u64 = 64 << 10;
 
 /// What it takes to ask for a part of an object.
 pub(super) struct Source {
@@ -164,13 +164,13 @@ struct Rest {
     _ahead: Option<OwnedSemaphorePermit>,
 }
 impl Rest {
-    /// The first request has brought the first `beyond` bytes of this as well. Ready once so
-    /// many more are there or all that there will be, or if this fails before. `None` if there
-    /// is nothing more.
+    /// The first request has brought the first `beyond` bytes of this as well. Ready once there
+    /// is more than that, and `enough` bytes in all or all of them, or if this fails before.
+    /// `None` if nothing more comes.
     fn poll_further(
         &mut self,
         beyond: u64,
-        more: u64,
+        enough: u64,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<(), Failure>>> {
         loop {
@@ -184,7 +184,7 @@ impl Rest {
                 }
                 self.came.pop_front();
             }
-            if self.further > 0 && self.further >= more.min(self.size - self.twice) {
+            if self.further > 0 && self.further + self.twice >= enough.min(self.size) {
                 return Poll::Ready(Some(Ok(())));
             }
             match ready!(self.chunks.poll_recv(cx)) {
@@ -225,8 +225,8 @@ impl<E: Into<BoxError>> From<E> for Failure {
 }
 
 struct SharedRange {
-    /// What the first request brings. It goes on until the next one of the others is well ahead
-    /// of it, so that nobody waits for those.
+    /// What the first request brings. It goes on until the next one of the others has got
+    /// further, so that nobody waits for those.
     own: Option<SdkBody>,
     /// What all of it adds up to.
     sum: Option<Sum>,
@@ -269,7 +269,9 @@ impl SharedRange {
     /// The first request is to bring the next one of the `rests` after all, as it already has,
     /// or as that `failed` before it got any further.
     fn takes_back(&mut self, failed: bool) {
-        if let Some(rest) = self.rests.pop_front() {
+        if let Some(mut rest) = self.rests.pop_front() {
+            // The service may have told it to leave it alone.
+            self.flight.leaves_alone(rest.quiet());
             self.flight.takes_back(rest.size, failed);
         }
     }
@@ -300,9 +302,11 @@ impl SharedRange {
             }
             // Those behind that have begun already.
             if let Some(rest) = self.rests.front_mut() {
-                // Before its turn, it only matters whether it has begun.
-                let more = if beyond.is_some() { AHEAD_BY } else { 1 };
-                match rest.poll_further(beyond.unwrap_or(0), more, cx) {
+                // Before its turn, it only matters whether it has begun. And if nobody else can have
+                // a slot, that of the first request is worth more than being sure.
+                let sure = beyond.is_some() && self.flight.has_room();
+                let enough = if sure { ENOUGH } else { 1 };
+                match rest.poll_further(beyond.unwrap_or(0), enough, cx) {
                     Poll::Ready(Some(Err(failure))) => {
                         self.flight.leaves_alone(failure.delay);
                         self.takes_back(true);
