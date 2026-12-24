@@ -514,8 +514,8 @@ fn in_own_process(test: &str) -> bool {
     false
 }
 
-/// With a low open-file limit, an upload has no connections opened ahead, as its files
-/// may need the descriptors.
+/// With a low open-file limit, a copy has no connections opened ahead, as its files may need
+/// the descriptors.
 #[test]
 fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
     if !in_own_process("connections_are_opened_ahead_only_with_descriptors_to_spare") {
@@ -528,10 +528,13 @@ fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
         std::fs::write(temp.path().join(name.to_string()), b"1").unwrap();
     }
     let source = temp.path().to_str().unwrap();
-    let expected = |files: u64, extra: &[&str]| {
+    let limit = |files: u64| {
         let mut limits = crate::fsops::nofile_limits().unwrap();
         limits.rlim_cur = files;
         crate::fsops::set_nofile_limits(&limits).unwrap();
+    };
+    let expected = |files: u64, extra: &[&str]| {
+        limit(files);
         let to = ["--to", "s3://bucket", "--into", "tree"];
         let argv = [&["cp", "--srcs-in", source][..], &to, extra].concat();
         let engine = super::super::tests::engine(&argv);
@@ -545,6 +548,12 @@ fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
     let fixed = |files| ["--performance-tuning", files];
     assert_eq!(expected(3072, &fixed("s3-objects=100")), 100);
     assert_eq!(expected(3072, &fixed("s3-objects=300")), 0);
+    for (files, connections) in [(1024, 0), (3072, 16)] {
+        limit(files);
+        let download = planning_engine(&[]);
+        download.expect_downloads();
+        assert_eq!(download.tuning.ahead().expected(), connections);
+    }
 }
 
 /// Where the open-file limit leaves no room beyond the descriptors kept for

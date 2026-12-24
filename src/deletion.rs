@@ -13,6 +13,9 @@ use std::time::Duration;
 
 pub(crate) const SAMPLE: Duration = Duration::from_millis(250);
 pub(crate) const FILESYSTEM_START: usize = 32;
+/// Where removals wait for each other in all directories, as on btrfs, more
+/// workers than this take longer, and several times the processor time.
+const ONE_TREE_START: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Concurrency {
@@ -43,6 +46,15 @@ impl Concurrency {
             maximum,
             automatic: true,
         }
+    }
+
+    /// Start with few workers if they would wait for each other whichever
+    /// directories they are in. More follow where that helps after all.
+    pub fn in_one_tree(mut self, one_tree: impl FnOnce() -> bool) -> Self {
+        if self.automatic && one_tree() {
+            self.initial = self.initial.min(ONE_TREE_START);
+        }
+        self
     }
 
     /// For S3 removal, `initial` is the number of batches it starts with.
@@ -396,9 +408,16 @@ impl Batch {
             }
             return Ok(results);
         }
-        let executor = self
-            .executor
-            .get_or_insert_with(|| workers::Executor::new(Concurrency::filesystem(0), false));
+        let executor = self.executor.get_or_insert_with(|| {
+            // All are beneath the same destination. There is none if every
+            // entry was refused.
+            let first = tasks
+                .first()
+                .and_then(|SelectedTask(entries, _)| entries.first());
+            let one_tree = || first.is_some_and(|(_, entry)| entry.root.one_tree());
+            let concurrency = Concurrency::filesystem(0).in_one_tree(one_tree);
+            workers::Executor::new(concurrency, false)
+        });
         let backlogged = results.len()
             >= executor
                 .pool
@@ -421,6 +440,35 @@ mod tests {
 
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_automatic_removals_in_one_tree_start_with_few_workers() {
+        let start = |initial, maximum, automatic, one_tree| {
+            let concurrency = Concurrency {
+                initial,
+                maximum,
+                automatic,
+            };
+            let concurrency = concurrency.in_one_tree(|| one_tree);
+            assert_eq!(concurrency.maximum, maximum, "more can follow");
+            concurrency.initial
+        };
+        assert_eq!(start(32, 256, true, true), 3);
+        assert_eq!(start(32, 256, true, false), 32);
+        // The limit of open files allows no more.
+        assert_eq!(start(2, 2, true, true), 2);
+        assert_eq!(start(20, 20, false, true), 20);
+    }
+
+    #[test]
+    fn a_batch_of_refused_entries_only_reports_them() {
+        let refused = (0..40)
+            .map(|i| Err(anyhow::anyhow!("refused {i}")))
+            .collect();
+        let results = Batch::default().run(refused).unwrap();
+        assert_eq!(results.len(), 40);
+        assert!(results.iter().all(Result::is_err));
+    }
 
     fn remove(
         batch: &mut DirectoryBatch,

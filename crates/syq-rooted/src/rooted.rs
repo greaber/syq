@@ -646,11 +646,14 @@ impl Root {
     /// other (`TypeFacts::one_tree`). Subvolumes have trees of their own but
     /// are counted in. With another filesystem mounted beneath, which can be
     /// slow, they are not made to wait for it.
-    #[cfg(target_os = "linux")]
-    fn one_tree(&self) -> bool {
-        *self.one_tree.get_or_init(|| {
-            self.type_facts().one_tree && !crate::fs_caps::has_mounts_beneath(&self.directory)
-        })
+    pub fn one_tree(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return *self.one_tree.get_or_init(|| {
+            use crate::fs_caps::{has_mounts_beneath, mounts_here};
+            self.type_facts().one_tree && !has_mounts_beneath(&self.directory, &mounts_here())
+        });
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Take a turn among those who change the same directory, or any directory

@@ -1,12 +1,8 @@
-//! The HTTP client for S3, with a connection for each request in flight.
+//! The HTTP client for S3.
 //!
-//! The SDK's own client takes HTTP/2 wherever a service offers it, and then
-//! sends all requests over one connection. They share its congestion window,
-//! all wait for a packet that one of them lost, and are held back together by
-//! what either end allows to be under way on a connection. How many requests
-//! are in flight then hardly matters, although syq tunes the speed of a copy
-//! by it. So this client only speaks HTTP/1.1, and each request in flight has
-//! a connection of its own.
+//! Most requests have a connection each. Small objects can share several
+//! HTTP/2 connections (see `multiplex`). Keeping independent connections for
+//! large transfers lets each make progress through packet loss on the others.
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
@@ -51,9 +47,11 @@ use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
 
 mod ahead;
+mod multiplex;
 mod pool;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
+pub(in crate::s3) use multiplex::whole_object;
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
@@ -92,6 +90,7 @@ pub(in crate::s3) fn http_client_for(
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
+        small: Arc::new(multiplex::Pools::new(connect)),
         ahead,
     })
 }
@@ -140,6 +139,7 @@ struct Transport {
     apart: legacy::Client<Connect, SdkBody>,
     /// Opens a new one for each request.
     fresh: legacy::Client<Connect, SdkBody>,
+    small: Arc<multiplex::Pools>,
     ahead: Arc<Ahead>,
 }
 impl HttpClient for Transport {
@@ -153,17 +153,12 @@ impl HttpClient for Transport {
 }
 impl HttpConnector for Transport {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let mut request = match request.try_into_http1x() {
+        let request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(error) => {
                 return HttpConnectorFuture::ready(Err(ConnectorError::user(error.into())))
             }
         };
-        let connection = capture_connection(&mut request);
-        if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
-            let connection = connection.clone();
-            capture.set_connection_retriever(move || metadata(&connection));
-        }
         // A copy can prune through this client too. Keep deletion
         // requests on the usual pool without making them wait.
         let reuse = self.ahead.asked(request.uri()).filter(|_| {
@@ -172,29 +167,45 @@ impl HttpConnector for Transport {
                 http::Method::GET | http::Method::HEAD | http::Method::PUT
             )
         });
-        let (pool, reuse) = if super::super::tuning::is_second_try() {
-            (&self.fresh, None)
-        } else if APART.try_with(|()| ()).is_ok() {
-            (&self.apart, None)
-        } else {
-            (&self.usual, reuse)
-        };
-        let response = pool.request(request);
-        HttpConnectorFuture::new(async move {
-            let response = match reuse {
-                Some(wait) => wait.request(connection, response).await,
-                None => response.await,
-            }
-            .map_err(classify)?;
-            // Its connection is free once the task that runs it has noticed. The next
-            // request would open another one before that.
-            if response.body().is_end_stream() {
-                tokio::task::yield_now().await;
-            }
-            HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
-                .map_err(|error| ConnectorError::other(error.into(), None))
-        })
+        if super::super::tuning::is_second_try() {
+            return http1(&self.fresh, request, None);
+        }
+        if APART.try_with(|()| ()).is_ok() {
+            return http1(&self.apart, request, None);
+        }
+        if let Some(turn) = self.small.choose(&request) {
+            let usual = self.usual.clone();
+            return HttpConnectorFuture::new(turn.send(request, usual, reuse));
+        }
+        http1(&self.usual, request, reuse)
     }
+}
+
+fn http1(
+    pool: &legacy::Client<Connect, SdkBody>,
+    mut request: http::Request<SdkBody>,
+    reuse: Option<pool::Wait>,
+) -> HttpConnectorFuture {
+    let connection = capture_connection(&mut request);
+    if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
+        let connection = connection.clone();
+        capture.set_connection_retriever(move || metadata(&connection));
+    }
+    let response = pool.request(request);
+    HttpConnectorFuture::new(async move {
+        let response = match reuse {
+            Some(wait) => wait.request(connection, response).await,
+            None => response.await,
+        }
+        .map_err(classify)?;
+        // Its connection is free once the task that runs it has noticed. The next
+        // request would open another one before that.
+        if response.body().is_end_stream() {
+            tokio::task::yield_now().await;
+        }
+        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
+            .map_err(|error| ConnectorError::other(error.into(), None))
+    })
 }
 
 /// What the SDK needs to give up a connection after an error that may be its
@@ -300,14 +311,20 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let tls = match https.get() {
+    let tls = certificates(&https).await?;
+    HttpsConnector::from((tcp, tls)).call(uri).await
+}
+
+async fn certificates(
+    https: &OnceLock<Arc<rustls::ClientConfig>>,
+) -> Result<Arc<rustls::ClientConfig>, BoxError> {
+    Ok(match https.get() {
         Some(tls) => tls.clone(),
         None => {
             let tls = tokio::task::spawn_blocking(crate::tls::client_config).await?;
             https.get_or_init(|| with_http1(tls)).clone()
         }
-    };
-    HttpsConnector::from((tcp, tls)).call(uri).await
+    })
 }
 fn within_time(
     connect: impl Future<Output = Result<Stream, BoxError>> + Send + 'static,
@@ -323,17 +340,29 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
-        let started = ahead.is_some();
+        if let Some(stream) = multiplex::negotiated(&uri) {
+            return Box::pin(async move { Ok(stream) });
+        }
+        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
+        let started = opening.is_some();
         let (tcp, https) = (self.tcp.clone(), self.https.clone());
         let connect = async move {
-            if let Some(ahead) = ahead {
-                // If it was lost, there is time left for another.
-                if let Ok(Some(mut stream)) = tokio::time::timeout(kept, ahead).await {
-                    if is_open(&mut stream) {
-                        return Ok(stream);
+            // The service may have refused or closed some of those that were opened ahead. Then
+            // another that it has accepted is better than a new one.
+            let any = async {
+                while let Some(one) = opening {
+                    if let Some(mut stream) = one.await {
+                        if is_open(&mut stream) {
+                            return Some(stream);
+                        }
                     }
+                    opening = ahead.take(&uri, ahead::THERE);
                 }
+                None
+            };
+            // If they are stuck, there is time left for another.
+            if let Ok(Some(stream)) = tokio::time::timeout(ahead.kept, any).await {
+                return Ok(stream);
             }
             connect_to(uri, tcp, https).await
         };

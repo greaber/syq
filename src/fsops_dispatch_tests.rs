@@ -246,12 +246,6 @@ fn a_sidecar_with_a_short_name_serves_every_worker() {
             .store(143, std::sync::atomic::Ordering::Relaxed);
         ops
     };
-    let mut first = setup();
-    let reply = first.handle_in_place(&mut Request::ProbePartial {
-        path: path.clone(),
-        copy_id: [9; 16],
-    });
-    assert!(matches!(reply, Response::PartialSize(Some(8))), "{reply:?}");
     let mut prepared = setup();
     let reply = prepared.handle_in_place(&mut Request::Prepare {
         path: path.clone(),
@@ -309,13 +303,7 @@ fn a_sidecar_with_a_short_name_serves_every_worker() {
     assert!(!dir.path().join(&legacy).exists());
     // Only the workers that looked at the name learned its limit; the others
     // found the held sidecar without it.
-    for (ops, queries) in [
-        (&first, 1),
-        (&prepared, 1),
-        (&reader, 0),
-        (&writer, 0),
-        (&publisher, 0),
-    ] {
+    for (ops, queries) in [(&prepared, 1), (&reader, 0), (&writer, 0), (&publisher, 0)] {
         assert_eq!(
             ops.destination_root
                 .as_ref()

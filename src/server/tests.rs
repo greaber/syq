@@ -759,9 +759,10 @@ fn a_request_that_was_cut_short_gets_no_answer() {
 fn a_worker_that_waits_to_reply_holds_nobody_up() {
     let root = crate::test_support::tempdir().unwrap();
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
-    let probe = |name: &str| Request::ProbePartial {
-        path: root.path().join(name).as_os_str().as_bytes().to_vec(),
-        copy_id: CopyId::default(),
+    let probe = |name: &str| Request::StatMany {
+        paths: vec![root.path().join(name).as_os_str().as_bytes().to_vec()],
+        sources: None,
+        follow: false,
     };
     let mut other = TestWorker::new(&authority, &Arc::default());
     // The authority is for the target alone.
@@ -1634,6 +1635,28 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// Only a missing helper can be at home on another machine. A source that has
+/// gone, as a named pipe that is opened by its path can, is missing there too.
+#[test]
+fn a_worker_tells_a_missing_helper_from_a_missing_file() {
+    use crate::descriptor_broker::NoHelper;
+    let missing = || anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound));
+    let refused = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused));
+    for (error, no_helper) in [
+        (missing().context(NoHelper), true),
+        (refused.context(NoHelper), true),
+        (missing().context("open source"), false),
+    ] {
+        let answer = worker_failure(&error.context("initialize source worker"));
+        assert_eq!(
+            matches!(&answer, Response::EndpointError(e) if e.io_kind == Some(WireIoKind::NotFound)),
+            no_helper,
+            "{answer:?}"
+        );
+        assert_eq!(matches!(answer, Response::Err(_)), !no_helper);
+    }
+}
+
 #[test]
 fn rejected_source_ticket_is_not_acknowledged_as_ready() {
     let selected = crate::test_support::tempdir().unwrap();
@@ -1683,7 +1706,9 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
         .unwrap();
     assert!(matches!(
         reader.read_msg::<Response>().unwrap(),
-        Response::Err(error) if error.contains("initialize source worker")
+        Response::EndpointError(error)
+            if error.io_kind == Some(crate::proto::WireIoKind::NotFound)
+                && error.message.contains("initialize source worker")
     ));
     server.join().unwrap();
 }
