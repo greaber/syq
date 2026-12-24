@@ -3386,7 +3386,7 @@ fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
                 };
                 let turns = crate::proto::DirectoryTurns {
                     waited: std::time::Duration::ZERO,
-                    held: std::time::Duration::from_secs(3600),
+                    held: std::time::Duration::from_nanos(1),
                     apart,
                 };
                 Response::AppliedInTurns(vec![Ok(Applied::Done); puts.len()], turns)
@@ -3398,11 +3398,14 @@ fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
         (opts.same_host, opts.block) = (true, 4 << 20);
         worker.fast_batch_files = 8;
         worker.process_item(sched.next()).unwrap();
-        let Some(Item::File(next)) = sched.try_next() else {
-            panic!("expected a file")
-        };
-        let larger = if apart { 16 } else { 8 };
-        assert_eq!(sched.directory_batch(next, 8), Some(larger));
+        let mut next = 0;
+        for _ in 0..4 {
+            let Some(Item::File(file)) = sched.try_next() else {
+                panic!("expected a file")
+            };
+            next = file;
+        }
+        assert_eq!(sched.directory_batch(next, 8), apart.then_some(16));
     }
 }
 

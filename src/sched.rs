@@ -985,7 +985,8 @@ struct Spread {
     /// The files that a worker takes at a time, where it can by itself keep
     /// a directory busy for most of the time.
     batch: Option<usize>,
-    /// The receiver has staged files in a directory of their request's own.
+    /// The receiver staged the files of its last request in a directory of
+    /// their own.
     apart: bool,
 }
 
@@ -1006,6 +1007,9 @@ impl Spread {
     /// The workers for one directory while nothing is known but that the
     /// source is read in no time.
     const AT_FIRST: usize = 8;
+    /// With so many workers for a directory, the receiver can stage the files
+    /// of new requests apart (`fsops::small_batch`).
+    const APART: usize = 4;
 
     fn workers_in(&self, directory: usize) -> usize {
         let inside = self.inside.values();
@@ -1047,11 +1051,17 @@ impl Spread {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
-        // Requests that stage files apart create a directory each, which pays
-        // for more files. Although they leave the directory to others for
-        // much of their time, those would wait longer for even more.
-        let least = if self.apart { 16 } else { 8 };
-        self.batch = (needed < 1.5 || self.apart).then_some((batch as usize).clamp(least, 64));
+        self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
+    }
+
+    /// The files of a request to `directory`. If the receiver stages those
+    /// apart, it creates a directory for each request, which pays for more of
+    /// them. It may as long as enough workers fill the same directory.
+    fn batch_in(&self, directory: usize) -> Option<usize> {
+        if self.apart && self.workers_in(directory) >= Self::APART {
+            return Some(self.batch.unwrap_or(16).max(16));
+        }
+        self.batch
     }
 }
 
@@ -1633,9 +1643,10 @@ impl Sched {
             return None;
         }
         let mut g = self.inner.lock().unwrap();
-        let left = 1 + g.files.groups[g.files.group_of[first]].len();
+        let directory = g.files.group_of[first];
+        let left = 1 + g.files.groups[directory].len();
         let spread = g.files.spread.as_mut()?;
-        let batch = spread.batch.filter(|_| active > 1)?;
+        let batch = spread.batch_in(directory).filter(|_| active > 1)?;
         if let Some(inside) = spread.inside.get_mut(&first) {
             inside.small = true;
         }
@@ -1673,13 +1684,12 @@ impl Sched {
         self.change_spread(|spread| spread.note(files, busy, held));
     }
 
-    /// The receiver can stage new files in a directory of their request's
-    /// own (`fsops::small_batch`). If requests wait for a slow source, their
-    /// size is up to that.
-    pub fn note_staged_apart(&self) {
-        if self.fills_requests() {
-            self.change_spread(|spread| spread.apart = true);
-        }
+    /// Whether the receiver staged the files of its last request apart
+    /// (`fsops::small_batch`). If requests wait for a slow source, their size
+    /// is up to that.
+    pub fn note_staged_apart(&self, apart: bool) {
+        let apart = apart && self.fills_requests();
+        self.change_spread(|spread| spread.apart = apart);
     }
 
     fn change_spread(&self, change: impl FnOnce(&mut Spread)) {

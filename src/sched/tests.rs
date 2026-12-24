@@ -4025,31 +4025,28 @@ fn any_number_of_workers_may_wait_for_a_slow_source() {
 
 #[test]
 fn requests_are_larger_where_the_receiver_stages_apart() {
-    // With so many microseconds for each change, and requests that take so
-    // many times as long as they hold the directory.
-    let batch_from = |reads_fast: bool, apart: bool, change: u64, busy: u32| {
+    // Of the last one of so many workers in a directory.
+    let batch = |reads_fast: bool, replies: &[bool], workers: usize| {
         let sched = spread_over(&[("a", 500)], reads_fast);
-        if apart {
-            sched.note_staged_apart();
+        for &apart in replies {
+            sched.note_staged_apart(apart);
+            let held = Duration::from_millis(320);
+            sched.note_directory_turns(8, 3 * held, held);
         }
-        let held = Duration::from_micros(8 * change);
-        sched.note_directory_turns(8, held * busy, held);
         sched.scan_done();
-        let Some(Item::File(first)) = sched.try_next() else {
-            panic!("expected a file")
-        };
+        let files = std::iter::from_fn(|| match sched.try_next() {
+            Some(Item::File(first)) => Some(first),
+            _ => None,
+        });
+        let first = files.take(workers).last().unwrap();
         sched.directory_batch(first, 8)
     };
-    let batch = |apart, change, busy| batch_from(true, apart, change, busy);
-    assert_eq!(batch(false, 40_000, 1), Some(8));
-    assert_eq!(batch(true, 40_000, 1), Some(16));
-    assert_eq!(batch(false, 40_000, 3), None);
-    assert_eq!(batch(true, 40_000, 3), Some(16));
+    assert_eq!(batch(true, &[true], 4), Some(16));
+    // With fewer workers it does not do so, or has stopped.
+    assert_eq!(batch(true, &[true], 3), None);
+    assert_eq!(batch(true, &[true, false], 4), None);
     // Requests that wait for a slow source hold as many as without it.
-    assert_eq!(batch_from(false, true, 40_000, 3), None);
-    // Where changes take little time, they are large anyway.
-    assert_eq!(batch(false, 100, 1), Some(64));
-    assert_eq!(batch(true, 100, 1), Some(64));
+    assert_eq!(batch(false, &[true], 4), None);
 }
 
 #[test]
