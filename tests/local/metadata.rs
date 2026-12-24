@@ -2333,6 +2333,9 @@ fn directories_get_their_metadata_right_behind_a_few_files() {
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
             .env("SYQ_TEST_NO_SENT_AHEAD", "1")
+            // Workers wait for planning in proportion to this, before they connect
+            // and the files no longer go over the first connection.
+            .env("SYQ_TEST_SSH_SETUP_MS", "10000")
             .envs(env.iter().copied())
             .run()
             .unwrap();
@@ -2427,6 +2430,8 @@ fn a_directory_stays_searchable_until_the_end() {
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+            // Workers wait for planning in proportion to this.
+            .env("SYQ_TEST_SSH_SETUP_MS", "10000")
             .run()
             .unwrap();
         assert_output_ok(&output);
