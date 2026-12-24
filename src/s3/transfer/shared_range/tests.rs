@@ -245,8 +245,8 @@ async fn whatever_connections_do_all_bytes_arrive_in_order() {
             let (asked, took) = download(seed, fault).await.unwrap();
             taken_over += asked.iter().filter(|range| range.start % PART != 0).count();
             // A connection that crawls would take 16 seconds for a part, and syq would wait for
-            // an answer for a minute. Some get none several times in a row.
-            let most = if fault == "silent" { 10.0 } else { 4.0 };
+            // an answer for a minute. Some get none up to six times in a row.
+            let most = if fault == "silent" { 20.0 } else { 4.0 };
             assert!(
                 fault == "refuses" || took < most,
                 "{fault} {seed}: {took} {asked:?}"

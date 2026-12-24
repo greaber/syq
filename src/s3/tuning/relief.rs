@@ -4,9 +4,10 @@
 //! of them end up with hardly any share of it, and need seconds for what the others do in
 //! a moment. While there is more to ask for, the others fill the path. At the end, though,
 //! the copy would wait for those few alone. So once everything has been asked for, each
-//! free slot takes over the end of the range that would take longest.
+//! free slot takes over the end of the range that would take longest, if that would end
+//! later than all together could.
 //!
-//! The request for that range goes on up to there. So nothing is lost if its connection
+//! The request for that range goes on up to there. So little is lost if its connection
 //! turns out to be faster than it looked, or if it was the whole path that had got slow.
 use super::{overdue, Budget, Permit};
 use std::{
@@ -25,18 +26,25 @@ use tokio::{
 /// All of a smaller request is there soon once it is answered, and says little about how
 /// fast its connection is.
 const LEAST: u64 = 64 << 10;
-/// The seconds that another request has to save.
+/// The seconds that another request has to save, beside those that the path takes for `LEAST`.
+/// About as much is under way at least when a connection is given up.
 const WORTH: f64 = 0.02;
 /// A connection with at least this share of the usual speed moves what it keeps while the
 /// other one moves the end. What the latter brings then waits in memory for what is before
-/// it, so it gets this much at most, and all of them together so much. A slower connection,
-/// or one without room for that, only goes on until the other one has begun.
-const USEFUL: f64 = 0.25;
+/// it, so it gets this much at most, and all of them together so much. A slower connection
+/// only goes on until the other one has begun.
+const USEFUL: f64 = 0.5;
 const AHEAD: u64 = 8 << 20;
 const AHEAD_IN_ALL: usize = 64 << 20;
-/// A request's speed is what it moved in so many round trips, and seconds at least.
+/// A request's speed is what it moved in so many round trips, and seconds at least. On a
+/// slow path, it takes others longer than that to move `LEAST`.
 const ROUNDS: f64 = 3.0;
 const SPAN: f64 = 0.1;
+/// The path is full while all requests together move so much of the most that they have.
+/// Then a slow one gets more of it once others are done. As long as there is room, a
+/// connection moves another packet of so many bytes in each round trip.
+const FULL: f64 = 0.8;
+const PACKET: f64 = 1448.0;
 /// A request that gets nothing for so many seconds may be lost, if that is as many times what
 /// others wait, and twice as long as the one before it had waited in vain. The service may
 /// take long to find the object.
@@ -72,6 +80,12 @@ pub(super) struct Relief {
     waits: VecDeque<(f64, f64)>,
     /// The bytes that may still be brought ahead of what is before them.
     ahead: Arc<Semaphore>,
+    /// The bytes that came by requests which have ended. When all together were last
+    /// measured, with what had come by then. How much they moved in a second, and at most.
+    came: u64,
+    measured: Option<(Instant, u64)>,
+    speed: f64,
+    most: f64,
 }
 impl Default for Relief {
     fn default() -> Self {
@@ -85,6 +99,10 @@ impl Default for Relief {
             speeds: VecDeque::new(),
             waits: VecDeque::new(),
             ahead: Arc::new(Semaphore::new(AHEAD_IN_ALL)),
+            came: 0,
+            measured: None,
+            speed: 0.0,
+            most: 0.0,
         }
     }
 }
@@ -140,8 +158,9 @@ pub(in crate::s3) struct Piece {
 /// How much a request brings from now on.
 #[derive(Clone, Copy)]
 struct Pace {
-    /// Bytes in a second.
+    /// Bytes in a second, and how many more in the next.
     speed: f64,
+    gains: f64,
     /// The bytes that came so far and the seconds of a round trip, if its connection is still
     /// to come up to that speed. Then all that it brought doubles with each of them.
     rises: Option<(f64, f64)>,
@@ -198,13 +217,14 @@ impl Progress {
 impl Pace {
     /// The bytes that it brings within so many `seconds`.
     fn brings(&self, seconds: f64) -> f64 {
-        let steady = self.speed * seconds;
+        let steady = (self.speed + self.gains / 2.0 * seconds) * seconds;
         let rising = |(came, round): (f64, f64)| came * ((seconds / round).exp2() - 1.0);
         self.rises.map_or(steady, |rises| steady.min(rising(rises)))
     }
     /// The seconds that it takes for so many `bytes`.
     fn takes(&self, bytes: f64) -> f64 {
-        let steady = bytes / self.speed.max(1.0);
+        let speed = self.speed.max(1.0);
+        let steady = 2.0 * bytes / (speed + (speed * speed + 2.0 * self.gains * bytes).sqrt());
         let rising = |(came, round): (f64, f64)| round * (1.0 + bytes / came).log2();
         self.rises.map_or(steady, |rises| steady.max(rising(rises)))
     }
@@ -216,8 +236,14 @@ impl Flying {
         now.saturating_duration_since(self.sent).as_secs_f64()
     }
     /// How it stands, if that can be told. The service answers a request after `wait`
-    /// seconds, and a connection comes up to the `usual` speed.
-    fn stands(self: &Arc<Self>, now: Instant, round: f64, wait: f64, usual: f64) -> Option<Stand> {
+    /// seconds, and a connection comes up to the `usual` speed. The path may be `full`.
+    fn stands(
+        self: &Arc<Self>,
+        now: Instant,
+        (round, wait, span): (f64, f64, f64),
+        usual: f64,
+        full: bool,
+    ) -> Option<Stand> {
         let mut progress = self.progress.lock().unwrap();
         let rest = progress.left() as f64;
         if rest == 0.0 || progress.given.is_some() {
@@ -230,7 +256,7 @@ impl Flying {
         let told = match took {
             // Another connection would have to wait for the disk as well.
             Some(took) if progress.away.as_secs_f64() > took => return None,
-            Some(took) => progress.speed(took, SPAN.max(ROUNDS * round), took < RAMP * round),
+            Some(took) => progress.speed(took, span, took < RAMP * round),
             None => {
                 let lost = self.waited(now) > self.patience.max(ROUNDS * (wait + round));
                 Some(lost.then_some(0.0)?)
@@ -238,8 +264,11 @@ impl Flying {
         };
         // What came within the first round trip shows how far it is.
         let rises = told.is_none() && took.is_some_and(|took| took >= round);
+        // One that gets nothing at all may be stuck by itself.
+        let gains = full && told.is_some_and(|speed| speed > 0.0);
         let pace = Pace {
             speed: told.unwrap_or(usual),
+            gains: if gains { PACKET / (round * round) } else { 0.0 },
             rises: rises.then_some((progress.bytes as f64, round)),
         };
         Some(Stand {
@@ -289,16 +318,15 @@ impl Flying {
 impl Stand {
     /// What the request should keep if another one, which is answered after `delay` seconds
     /// and then comes up to the `usual` speed, takes over the end. That may take so much
-    /// `room` in memory. `None` if it would hardly be done sooner.
-    fn share(self, usual: f64, delay: f64, room: f64) -> Option<Share> {
+    /// `room` in memory. `None` if it would not be done so many seconds sooner that it is
+    /// `worth` it.
+    fn share(self, usual: f64, delay: f64, worth: f64, room: f64) -> Option<Share> {
         let Self {
             alone, rest, pace, ..
         } = self;
-        let saves = |keeps: &f64| {
-            let ends = pace.takes(*keeps).max(delay + (rest - keeps) / usual);
-            alone - ends > WORTH.max(delay / 2.0)
-        };
-        let beside = || {
+        let replaced = self.flying.replaced;
+        let useful = !replaced && pace.speed >= USEFUL * usual;
+        let keeps = if useful {
             // Both are done at the same time, somewhere between these.
             let (mut least, mut most) = (delay, alone.max(delay));
             for _ in 0..16 {
@@ -308,18 +336,17 @@ impl Stand {
                     false => most = ends,
                 }
             }
-            pace.brings(most)
-                .min(rest)
-                .max(rest - room.min(AHEAD as f64))
+            let ahead = room.min(AHEAD as f64);
+            pace.brings(most).min(rest).max(rest - ahead)
+        } else if replaced {
+            0.0
+        } else {
+            pace.brings(delay)
         };
-        let replaced = self.flying.replaced;
-        let useful = !replaced && pace.speed >= USEFUL * usual;
-        let beside = useful.then(beside).filter(saves);
-        let in_turn = if replaced { 0.0 } else { pace.brings(delay) };
-        let keeps = beside.unwrap_or(in_turn);
-        saves(&keeps).then_some(Share {
+        let ends = pace.takes(keeps).max(delay + (rest - keeps) / usual);
+        (alone - ends > worth).then_some(Share {
             keeps: keeps.ceil() as u64,
-            ahead: beside.is_some(),
+            ahead: useful,
             flying: self.flying,
         })
     }
@@ -350,6 +377,7 @@ impl Relief {
     pub fn restart(&mut self) {
         self.speeds.clear();
         self.waits.clear();
+        (self.measured, self.speed, self.most) = (None, 0.0, 0.0);
     }
     /// The downloads in flight that each take a while: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
@@ -357,13 +385,39 @@ impl Relief {
         let flights = self.flights.iter().filter(long);
         flights.map(|flying| (flying.sent, flying.size))
     }
+    /// Measure how much all requests move, if the last time is `span` seconds ago. Returns
+    /// the bytes that they are still to bring.
+    fn measure(&mut self, now: Instant, span: f64) -> u64 {
+        let (mut came, mut rest) = (self.came, 0);
+        for flying in &self.flights {
+            let progress = flying.progress.lock().unwrap();
+            let given = progress.given.as_ref().map(|piece| &piece.range);
+            came += progress.bytes;
+            rest += progress.left() + given.map_or(0, |given| given.end - given.start);
+        }
+        let (since, before) = *self.measured.get_or_insert((now, came));
+        let took = now.saturating_duration_since(since).as_secs_f64();
+        if took >= span {
+            self.speed = (came - before) as f64 / took;
+            self.most = self.most.max(self.speed);
+            self.measured = Some((now, came));
+        }
+        rest
+    }
     /// What requests should keep of what they are to bring, those that would take longest
     /// first, once all of the `left` bytes have been asked for, or a slot is `free` for long.
+    /// The others would be done before the copy can be.
     fn shares(&mut self, now: Instant, round: f64, left: u64, free: bool) -> Vec<Share> {
         let wait = median(&self.waits).unwrap_or(2.0 * round);
         let usual = median(&self.speeds);
-        let known = usual.unwrap_or(f64::INFINITY);
-        let stands = |flying: &Arc<Flying>| flying.stands(now, round, wait, known);
+        let slow = usual.map_or(0.0, |usual| LEAST as f64 / usual);
+        let span = SPAN.max(ROUNDS * round).max(slow);
+        let rest = self.measure(now, span) as f64;
+        let (known, full) = (
+            usual.unwrap_or(f64::INFINITY),
+            self.speed >= FULL * self.most,
+        );
+        let stands = |flying: &Arc<Flying>| flying.stands(now, (round, wait, span), known, full);
         let mut stands: Vec<_> = self.flights.iter().filter_map(stands).collect();
         self.free = if free { self.free + 1 } else { 0 };
         self.ending =
@@ -371,7 +425,6 @@ impl Relief {
         let Some(usual) = usual.filter(|_| self.ending) else {
             return Vec::new();
         };
-        // One that gets nothing at all may be stuck by itself.
         let speed = |stand: &Stand| stand.pace.speed;
         let took_over =
             |stand: &&Stand| stand.told && speed(stand) > 0.0 && stand.flying.range == 0;
@@ -385,11 +438,12 @@ impl Relief {
         let mut shares = Vec::new();
         for stand in stands {
             let delay = wait + if idle > 0 { 0.0 } else { CONNECT * round };
-            let (alone, rest) = (stand.alone, stand.rest);
-            if alone <= delay {
+            let worth = WORTH.max(delay / 2.0) + LEAST as f64 / self.most;
+            if stand.alone <= delay.max(rest / self.most) + worth {
                 break;
             }
-            let Some(share) = stand.share(usual, delay, room) else {
+            let rest = stand.rest;
+            let Some(share) = stand.share(usual, delay, worth, room) else {
                 continue;
             };
             if share.ahead {
@@ -408,6 +462,7 @@ impl Relief {
     fn ended(&mut self, flying: &Arc<Flying>, round: f64) -> Option<Piece> {
         self.flights.retain(|other| !Arc::ptr_eq(other, flying));
         let mut progress = flying.progress.lock().unwrap();
+        self.came += progress.bytes;
         // Another one can use its connection, unless something is still under way on it.
         self.idle += usize::from(progress.bytes == flying.size);
         let took = progress.took(Instant::now());

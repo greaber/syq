@@ -346,12 +346,12 @@ async fn a_failed_file_does_not_keep_others_from_giving_anything_away() {
 /// room, another one can take over a slow request. It would not save anything with others.
 #[tokio::test(start_paused = true)]
 async fn only_so_much_waits_in_memory() {
-    let mut copy = Copy::new(32, 12 * 200 * MIB + 2 * 8 * MIB + 18 * 8 * MIB);
+    let mut copy = Copy::new(32, 12 * 200 * MIB + 2 * 64 * MIB + 18 * 8 * MIB);
     for _ in 0..12 {
         copy.ask(200 * MIB, 40 * MIB).await;
     }
     for speed in [8, 16] {
-        copy.ask(8 * MIB, speed * MIB).await;
+        copy.ask(64 * MIB, speed * MIB).await;
     }
     copy.with_idle(18).await;
     copy.run(0.02).await;
@@ -362,6 +362,47 @@ async fn only_so_much_waits_in_memory() {
     assert_eq!(given(&copy.requests[..12]), [true; 8]);
     assert_eq!(given(&copy.requests[12..]), [false; 2]);
     assert_eq!(copy.active(), 14 + 10);
+}
+
+/// It need not be sooner than the others.
+#[tokio::test(start_paused = true)]
+async fn a_slow_request_stays_if_it_is_done_before_the_copy_can_be() {
+    for (rest, gives) in [(8, false), (64, true)] {
+        let mut copy = Copy::new(32, 14 * 200 * MIB + rest * MIB + 17 * 8 * MIB);
+        for _ in 0..14 {
+            copy.ask(200 * MIB, 40 * MIB).await;
+        }
+        copy.ask(rest * MIB, 8 * MIB).await;
+        copy.with_idle(17).await;
+        copy.run(0.1).await;
+        assert_eq!(!copy.requests[14].given.is_empty(), gives, "{rest}");
+    }
+}
+
+/// While all of them share a path that is full, more requests only make each slower. A slow
+/// one gets more of it once others are done. If it does not, it gets help.
+#[tokio::test(start_paused = true)]
+async fn nobody_helps_on_a_full_path_until_others_are_done() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    for _ in 0..14 {
+        copy.ask(8 * MIB, 2 * MIB).await;
+    }
+    copy.ask(4 * MIB, MIB / 4).await;
+    // This one is done first, and shows what is usual.
+    copy.ask(MIB, 2 * MIB).await;
+    copy.run(0.6).await;
+    let mut first = copy.requests.pop().unwrap();
+    first.permit.completed(MIB);
+    copy.left.store(14 * 8 * MIB + 4 * MIB, Relaxed);
+    drop(first);
+    copy.run(2.0).await;
+    assert!(copy.requests.iter().all(|request| request.given.is_empty()));
+    let slow = copy.requests.pop().unwrap();
+    copy.requests.clear();
+    copy.left.store(4 * MIB, Relaxed);
+    copy.requests.push(slow);
+    copy.run(0.5).await;
+    assert!(!copy.requests[0].given.is_empty());
 }
 
 /// The user may limit the requests for one object. Then another one replaces a request that
