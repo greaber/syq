@@ -644,6 +644,10 @@ fn serve_store(
                 let first = items.remove(0);
                 items.push(first);
             }
+            // As MinIO does: the marker of the directory listed is all it finds.
+            if max == 1 && items.first().is_some_and(|(key, _)| *key == prefix) {
+                items.truncate(1);
+            }
             let start = token.map_or(0, |(start, _)| start);
             let end = items.len().min(start + max);
             let truncated = end < items.len();
@@ -1289,6 +1293,49 @@ fn syq_metadata(stored: &Stored) -> BTreeMap<String, String> {
                 .map(|name| (name.to_owned(), value.clone()))
         })
         .collect()
+}
+
+/// MinIO answers a request for one key of a directory with its marker, and says
+/// that nothing follows.
+#[test]
+fn a_directory_marker_does_not_hide_the_objects_beside_it() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = Store::start(
+        "source-key",
+        &[
+            ("data", "logs/a.txt", b"alpha", &[]),
+            ("data", "logs/b.txt", b"bravo", &[]),
+            ("data", "logs/c.txt", b"charlie", &[]),
+        ],
+    );
+    let copy = |destination: &Store, divides: &str| {
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, destination);
+        command
+            .args(["cp", "--no-progress"])
+            .args(["--from", "src://data/logs", "--to", "dst://backup/logs"])
+            .env("SYQ_TEST_S3_DIVIDE_LISTINGS", divides)
+            .env("SYQ_TEST_S3_REPORT_PLAN", "1")
+            .capture_output()
+            .unwrap()
+    };
+    // The plan is made before the copy, or while the source is listed.
+    for divides in ["0", source.address.as_str()] {
+        let marker = [("backup", "logs/", b"".as_slice(), [].as_slice())];
+        let destination = Store::start("destination-key", &marker);
+        for written in [3, 0] {
+            let before = destination.log().len();
+            let output = copy(&destination, divides);
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            // Only a debug build does the second, and says so.
+            let streams = cfg!(debug_assertions) && divides != "0";
+            assert_eq!(text.contains("copy plans as it lists"), streams, "{text}");
+            let log = destination.log();
+            let writes = log[before..].iter().filter(|request| request.writes());
+            assert_eq!(writes.count(), written, "{divides} {text}");
+        }
+    }
 }
 
 #[test]

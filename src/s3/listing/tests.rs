@@ -1243,7 +1243,7 @@ async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination
             divides: false,
         };
         for result in [
-            store.first_key("p/").await,
+            store.first_keys("p/").await,
             store.page("p/", false, None, None).await,
             engine::read(&store, "p/", true, None).await,
         ] {

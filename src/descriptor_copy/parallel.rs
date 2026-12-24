@@ -2,14 +2,15 @@
 use super::{
     controls::Controls,
     fd,
-    session::{Entry, Session},
-    Operation, Plan, GRANULE,
+    session::{Entry, Session, Worker},
+    Operation, Plan, BUFFER_BYTES, GRANULE,
 };
 use crate::{
     cli::Args,
     conn::{self, Conn, Endpoint},
     descriptor_broker::DescriptorTicket,
     proto::{Request, Response},
+    resources::Descriptors,
     tune,
 };
 use anyhow::{bail, Context, Result};
@@ -40,7 +41,10 @@ const ONE_LOGIN: u64 = 4 << 20;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 /// If so much waits, the stream is long enough to wait for all logins.
 const LONG: u64 = 32 << 20;
-/// How many jobs can wait for a worker.
+/// The tuner is done after so many trials in which a worker got no connection. A
+/// server may block an address after too many failed logins.
+const FAILED_TRIALS: usize = 3;
+/// How many jobs can wait for a worker, or for the consumer.
 const QUEUE: usize = 64;
 
 struct Prepared {
@@ -206,6 +210,39 @@ fn prepare(
     }))
 }
 
+/// How many workers both ends have room for, by the estimates that other copies
+/// use.
+struct Room {
+    memory: usize,
+    files: usize,
+}
+impl Room {
+    /// `local` is from before any worker started.
+    fn of(session: &Session, local: Option<Descriptors>, upload: bool) -> Self {
+        let mut memory = crate::resources::Capacity::current();
+        let mut files = local.map_or(usize::MAX, |files| files.source_workers(0));
+        if let Endpoint::Remote(spec) = &session.endpoint {
+            let ask = Request::ConfigureTransferHashing(session.args.hashing);
+            if let Ok(Response::Configured(there)) = session.call(ask) {
+                memory = memory.combine(there);
+            }
+            let there = spec.diagnostics().peer.and_then(|peer| peer.descriptors);
+            // Over SSH, each worker there is a process of its own.
+            let shared = spec.data_transport() != conn::DataTransport::Ssh;
+            if let Some(there) = there.filter(|_| shared) {
+                files = files.min(match upload {
+                    true => there.receiver_workers(1),
+                    false => there.source_workers(1),
+                });
+            }
+        }
+        Self {
+            memory: memory.workers(),
+            files,
+        }
+    }
+}
+
 fn without_worker(id: usize, error: &anyhow::Error) {
     if crate::output::debug() {
         crate::output::diagnostic!("syq: the stream goes on without data worker {id}: {error:#}");
@@ -237,11 +274,16 @@ struct Workers {
     gate: Arc<tune::Gate>,
     cancelled: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    /// There will be no more jobs.
+    all_taken: Arc<AtomicBool>,
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
+    single: bool,
     runtime: tokio::runtime::Handle,
     logins: FirstAttempt,
     channels: FirstAttempt,
+    /// The first login that the tuner's last trial made.
+    trial: Arc<std::sync::Mutex<FirstAttempt>>,
     /// Much waits for the workers, or all that can.
     long: Arc<tokio::sync::watch::Sender<bool>>,
     /// The first worker that joins others, instead of starting with them.
@@ -253,9 +295,10 @@ struct Workers {
 /// How a worker that joins the first one gets its connection.
 enum Joining {
     Joined(Box<dyn Conn>),
-    /// It takes an idle connection, or logs in as the workers of other copies
-    /// do. The copy waits for it.
+    /// It connects as the workers of other copies do. The copy waits for it.
     Connects,
+    /// It gets none, and the tuner need not wait for it.
+    Refused,
     /// It gets none, or has nothing left to do.
     Unneeded,
 }
@@ -274,9 +317,6 @@ impl Workers {
     /// fails for want of one. But that takes a first attempt alone, for which a
     /// long stream need not wait.
     async fn join(&self, id: usize) -> Result<Joining> {
-        if self.session.has_idle_connection() {
-            return Ok(Joining::Connects);
-        }
         let Some(turn) = self.turn(&self.logins).await else {
             return Ok(self.join_long());
         };
@@ -294,6 +334,53 @@ impl Workers {
                 () = self.has_ended() => Joining::Unneeded,
                 () = self.is_long() => self.join_long(),
             },
+        })
+    }
+    /// The same for a worker that the tuner only tries, which the copy can
+    /// always do without.
+    async fn try_out(&self, id: usize) -> Result<Joining> {
+        let first = self.trial.lock().unwrap().clone();
+        // A login can take so long that the tuner is at its next trial.
+        let is_over = || {
+            let last = self.trial.lock().unwrap();
+            self.none_left() || !self.gate.connection_needed(id) || !Arc::ptr_eq(&first, &last)
+        };
+        if is_over() {
+            return Ok(Joining::Unneeded);
+        }
+        // The entries of a mapping hand their connections on.
+        if !self.single || self.session.endpoint.separate_logins().is_none() {
+            return Ok(Joining::Connects);
+        }
+        let turn = tokio::select! {
+            () = self.has_ended() => return Ok(Joining::Unneeded),
+            turn = first.lock() => turn,
+        };
+        if is_over() {
+            return Ok(Joining::Unneeded);
+        }
+        let mut login = self.after_first(turn, self.log_in(id)).await?;
+        // If the first one worked, there may have been too many at once.
+        let mut wait = conn::CONNECT_RETRY;
+        for _ in 1..conn::CONNECT_ATTEMPTS {
+            if !matches!(login, Login::Failed) || *first.lock().await == Some(false) {
+                break;
+            }
+            tokio::select! {
+                () = self.has_ended() => return Ok(Joining::Unneeded),
+                () = tokio::time::sleep(wait) => wait *= 2,
+            }
+            // Then it may not even have tried.
+            if is_over() {
+                break;
+            }
+            conn::tighten_connect_limit();
+            login = self.log_in(id).await?;
+        }
+        Ok(match login {
+            Login::Made(conn) => Joining::Joined(conn),
+            Login::Failed if !is_over() => Joining::Refused,
+            _ => Joining::Unneeded,
         })
     }
     fn join_long(&self) -> Joining {
@@ -364,13 +451,18 @@ impl Workers {
             return Ok(Login::Failed);
         };
         let (compress, settings) = (self.args.compress, self.controls.settings);
-        let ticket = self.ticket.clone();
+        let (ticket, gate, trial) = (self.ticket.clone(), self.gate.clone(), self.trial.clone());
+        let first = trial.lock().unwrap().clone();
         let (made, login) = tokio::sync::oneshot::channel();
         // It holds nothing that has to be closed before syq ends.
         let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
-                let _ = made.send(logins.connect(compress, ticket, settings));
+                // It may first wait for others, until the tuner is at its next trial.
+                let is_last = || Arc::ptr_eq(&first, &trial.lock().unwrap());
+                let needed = || !made.is_closed() && gate.connection_needed(id) && is_last();
+                let login = logins.connect(compress, ticket, settings, needed);
+                let _ = made.send(login);
             });
         if let Err(error) = thread {
             without_worker(id, &error.into());
@@ -395,16 +487,40 @@ impl Workers {
     /// Whether all of the stream has gone to a worker, or the copy has failed.
     fn none_left(&self) -> bool {
         // A worker that waits for a job holds the lock.
-        let taken = || self.jobs.try_lock().is_ok_and(|jobs| jobs.is_empty());
-        self.cancelled.load(Relaxed) || (self.draining.load(Relaxed) && taken())
+        let taken = |jobs: &mpsc::Receiver<Job>| jobs.is_closed() && jobs.is_empty();
+        if self.jobs.try_lock().is_ok_and(|jobs| taken(&jobs)) {
+            self.all_taken.store(true, Relaxed);
+        }
+        self.cancelled.load(Relaxed) || self.all_taken.load(Relaxed)
     }
-    /// `joined` is the connection of a worker that joins others.
+    /// Whether the tuner only wants to see if this worker makes the stream
+    /// faster.
+    fn is_trial(&self, id: usize) -> bool {
+        id >= self.gate.active()
+    }
+    /// Whether the stream goes only as fast as its producer or consumer, so that
+    /// its speed says nothing about the number of workers.
+    fn is_held_up(&self) -> bool {
+        let request = self.controls.settings.request_size;
+        if self.upload {
+            // A worker that waits for a job holds the lock. With many workers,
+            // it can also be that nearly all the memory is under way.
+            self.jobs.try_lock().is_err()
+                && self.session.budget.available_permits()
+                    >= (BUFFER_BYTES / 4).max(request).div_ceil(GRANULE)
+        } else {
+            let waiting = self.results.max_capacity() - self.results.capacity();
+            waiting > (QUEUE / 4).min(BUFFER_BYTES / 4 / request).max(1)
+        }
+    }
+    /// `joined` is the connection of a worker that joins others. False if the
+    /// worker gets none, and nothing depends on it.
     fn run(
         &self,
         id: usize,
         joined: Option<Box<dyn Conn>>,
         permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.gate.mark_warming(id);
         let worker = self.session.worker(
             self.ticket.clone(),
@@ -415,6 +531,10 @@ impl Workers {
             permit,
         );
         let mut worker = match worker {
+            Err(error) if self.is_trial(id) && !self.cancelled.load(Relaxed) => {
+                without_worker(id, &error);
+                return Ok(false);
+            }
             // The first one goes on.
             Err(error) if id >= self.first && !self.cancelled.load(Relaxed) => {
                 if !self.args.quiet && !self.told.swap(true, Relaxed) {
@@ -422,7 +542,7 @@ impl Workers {
                         "syq: cannot open more SSH connections, continuing with fewer ({error:#})"
                     );
                 }
-                return Ok(());
+                return Ok(true);
             }
             worker => worker?,
         };
@@ -435,15 +555,28 @@ impl Workers {
             };
             crate::output::diagnostic!("stream data worker {id} ready ({transport})");
         }
-        let result = if self.upload {
-            self.write(worker.connection(), id)
-        } else {
-            self.read(worker.connection(), id)
+        let Some(first) = self.next(id)? else {
+            // Nothing depends on this connection, even if it is broken.
+            let _ = self.release(&mut worker, id);
+            return Ok(true);
         };
-        if result.is_ok() {
-            worker.completed()?;
+        if self.upload {
+            self.write(worker.connection(), id, first)?;
+        } else {
+            self.read(worker.connection(), id, first)?;
         }
-        result
+        self.release(&mut worker, id)?;
+        Ok(true)
+    }
+    /// If the tuner wants fewer workers, the stream closes their connections. One
+    /// could die unnoticed while nobody uses it. The entries of a mapping hand
+    /// theirs on.
+    fn release(&self, worker: &mut Worker, id: usize) -> Result<()> {
+        if self.single && !self.gate.allowed(id) {
+            worker.connection().detach();
+            return Ok(());
+        }
+        worker.completed()
     }
     fn next(&self, id: usize) -> Result<Option<Job>> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "stream cancelled");
@@ -468,7 +601,7 @@ impl Workers {
             }
         })
     }
-    fn write(&self, connection: &mut dyn Conn, id: usize) -> Result<()> {
+    fn write(&self, connection: &mut dyn Conn, id: usize, first: Job) -> Result<()> {
         let streaming = self
             .args
             .transfer
@@ -482,8 +615,14 @@ impl Workers {
         let mut sent = 0;
         let mut bytes = 0;
         let mut pending = 0;
+        let mut first = Some(first);
         let result = (|| {
-            while let Some(job) = self.next(id)? {
+            // Each job has to be gone before the wait for the next one, which may
+            // need its share of the memory.
+            while let Some(job) = match first.take() {
+                None => self.next(id)?,
+                first => first,
+            } {
                 self.session.pace(job.len as u64);
                 if streaming {
                     connection.check_streaming_writes()?;
@@ -526,7 +665,8 @@ impl Workers {
             result.and(finish)
         }
     }
-    fn read(&self, connection: &mut dyn Conn, id: usize) -> Result<()> {
+    fn read(&self, connection: &mut dyn Conn, id: usize, first: Job) -> Result<()> {
+        let mut first = Some(first);
         let mut pending = VecDeque::new();
         let mut bytes = 0u64;
         let window = if connection.supports_request_pipelining() {
@@ -534,11 +674,22 @@ impl Workers {
         } else {
             1
         };
+        // A connection starts slowly. One that joins others takes on more only as
+        // it delivers, or their output would wait for it.
+        let joins = self.controls.progress.bytes_done.load(Relaxed) > 0;
+        let mut depth = if joins { 1 } else { window };
         let mut ended = false;
         loop {
-            while !ended && pending.len() < window {
-                let job = if pending.is_empty() {
+            // The output waits for the slowest worker, so none may take more than
+            // its share of the requests that there is memory for.
+            let share = BUFFER_BYTES / self.controls.settings.request_size / self.gate.active();
+            while !ended && pending.len() < depth.min(share.max(1)) {
+                let job = if first.is_some() {
+                    first.take()
+                } else if pending.is_empty() {
                     self.next(id)?
+                } else if !self.gate.allowed(id) {
+                    break;
                 } else {
                     // Another idle worker may be waiting for the next job.
                     // Do not wait behind it while holding unread responses:
@@ -580,6 +731,7 @@ impl Workers {
                 _ => bail!("invalid stream range response"),
             }
             bytes += job.len as u64;
+            depth = window.min(depth + 1);
             self.results
                 .blocking_send(job)
                 .map_err(|_| anyhow::anyhow!("stream output closed"))?;
@@ -733,9 +885,22 @@ pub(crate) async fn execute(
         .map(fd::Descriptor::metadata_file)
         .transpose()?
         .flatten();
+    // The entries of a mapping share their workers. One that took more than it
+    // starts with could leave none to another.
+    let mut most = if single {
+        prepared.worker_limit
+    } else {
+        prepared.workers
+    };
+    let mut knows_most = most == prepared.workers;
+    let files = if knows_most {
+        None
+    } else {
+        Descriptors::current()
+    };
     let budget = session.budget.clone();
     let (jobs_tx, jobs_rx) = mpsc::channel(QUEUE);
-    let (results_tx, mut results_rx) = mpsc::channel(64);
+    let (results_tx, mut results_rx) = mpsc::channel(QUEUE);
     if let Some(history) = controls.progress.tuning_history.get() {
         let local = crate::conn::Endpoint::local();
         let (source, destination) = if input.is_some() {
@@ -772,11 +937,14 @@ pub(crate) async fn execute(
         gate: gate.clone(),
         cancelled: cancelled.clone(),
         draining: draining.clone(),
+        all_taken: Arc::default(),
         ready: ready.clone(),
         upload: input.is_some(),
+        single,
         runtime: tokio::runtime::Handle::current(),
         logins: Arc::default(),
         channels: Arc::default(),
+        trial: Arc::default(),
         long: Arc::default(),
         first: if alone { prepared.first } else { usize::MAX },
         sharing: prepared.sharing,
@@ -795,17 +963,21 @@ pub(crate) async fn execute(
                     .worker_permit(&worker.cancelled, &worker.draining)
                     .await?
                 else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 started.fetch_add(1, Relaxed);
-                let joined = if id < worker.first {
-                    None
+                let joining = if worker.is_trial(id) {
+                    worker.try_out(id).await?
+                } else if id >= worker.first {
+                    worker.join(id).await?
                 } else {
-                    match worker.join(id).await? {
-                        Joining::Joined(conn) => Some(conn),
-                        Joining::Connects => None,
-                        Joining::Unneeded => return Ok(()),
-                    }
+                    Joining::Connects
+                };
+                let joined = match joining {
+                    Joining::Joined(conn) => Some(conn),
+                    Joining::Connects => None,
+                    Joining::Refused => return Ok(false),
+                    Joining::Unneeded => return Ok(true),
                 };
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let running = worker.clone();
@@ -815,8 +987,14 @@ pub(crate) async fn execute(
                     .name(format!("stream-{id}"))
                     .spawn(move || {
                         let _ = result_tx.send(running.run(id, joined, permit));
-                    })
-                    .context("start stream data worker")?;
+                    });
+                let thread = match thread {
+                    Err(error) if worker.is_trial(id) => {
+                        without_worker(id, &error.into());
+                        return Ok(false);
+                    }
+                    thread => thread.context("start stream data worker")?,
+                };
                 let result = result_rx.await;
                 thread
                     .join()
@@ -824,8 +1002,11 @@ pub(crate) async fn execute(
                 result.context("stream worker stopped")?
             }
             .await;
-            worker.gate.mark_absent(id);
-            result
+            match result {
+                Ok(false) => worker.gate.mark_failed(id),
+                _ => worker.gate.mark_absent(id),
+            }
+            result.map(drop)
         });
     };
     for id in gate.begin_warming(prepared.first) {
@@ -835,14 +1016,16 @@ pub(crate) async fn execute(
     let one_login = ONE_LOGIN.min((QUEUE / 2 * controls.settings.request_size) as u64);
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
-    let mut policy = tune::Policy::new(prepared.first, 1, prepared.worker_limit);
+    let tuner = |workers, most| tune::Policy::new(workers, 1, most).require_gain();
+    let mut policy = tuner(prepared.first, most);
+    let sample = tune::sample_interval();
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
         &policy,
-        tune::SAMPLE,
+        sample,
     );
     let mut sampler = tune::Sampler::default();
-    let mut interval = tokio::time::interval(tune::SAMPLE);
+    let mut interval = tokio::time::interval(sample);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
     let transfer = async {
@@ -991,6 +1174,8 @@ pub(crate) async fn execute(
     let mut transfer = Box::pin(transfer);
     let result = async {
         let mut others_start = !alone;
+        let mut room = None;
+        let mut failed_trials = 0;
         let mut one_is_enough = std::pin::pin!(tokio::time::timeout(PATIENCE, behind.notified()));
         let size = loop {
             tokio::select! {
@@ -1000,16 +1185,32 @@ pub(crate) async fn execute(
                 _ = &mut one_is_enough, if !others_start && !tasks.is_empty() => {
                     others_start = true;
                     say_workers(args, prepared.workers);
-                    policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
+                    policy = tuner(prepared.workers, most);
                     gate.set_active(policy.n);
                     trace.transition(&policy, "one_worker_is_not_enough");
                     last = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     for id in gate.begin_warming(policy.n) { spawn(&mut tasks, id); }
                 }
                 value = &mut transfer => break value?,
-                _ = interval.tick(), if args.transfer.connections_default && others_start => {
+                _ = interval.tick(), if args.transfer.connections_default && others_start && failed_trials < FAILED_TRIALS => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
+                    if policy.n > gate.active() {
+                        if gate.permanent_failure_through(policy.n) {
+                            trace.cancel(&mut policy, "candidate_setup_failed", None, sample);
+                            let active = gate.active();
+                            failed_trials += 1;
+                            // It may have wanted to go back up after a trial with fewer.
+                            if policy.n != active { policy = tuner(active, most); }
+                            gate.set_connect_target(active);
+                            sampler.reset(); last = now; continue;
+                        }
+                        // One that was still leaving when the trial began. Any
+                        // other has left since there is nothing more to do.
+                        for id in gate.begin_warming(policy.n) {
+                            if workers.is_trial(id) { spawn(&mut tasks, id); } else { gate.mark_absent(id); }
+                        }
+                    }
                     if !gate.ready_through(policy.n) {
                         trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"workers_connecting",None);
                         trace.waiting("workers_connecting",&policy);
@@ -1021,18 +1222,53 @@ pub(crate) async fn execute(
                         trace.transition(&policy,"candidate_ready");
                         sampler.reset(); last = (Instant::now(), controls.progress.bytes_done.load(Relaxed)); continue;
                     }
-                    if elapsed < tune::SAMPLE.as_secs_f64() / 2.0 { continue; }
+                    if elapsed < sample.as_secs_f64() / 2.0 { continue; }
+                    if !knows_most {
+                        // The copy goes on meanwhile.
+                        let asked = room.get_or_insert_with(|| {
+                            let (session, upload) = (session.clone(), workers.upload);
+                            tokio::task::spawn_blocking(move || Room::of(&session, files, upload))
+                        });
+                        if asked.is_finished() {
+                            let room = asked.await?;
+                            knows_most = true;
+                            // It has as many as it starts with.
+                            let there_is = room.memory.min(room.files).max(prepared.workers);
+                            if there_is < most {
+                                most = there_is;
+                                policy = tuner(gate.active(), most);
+                                if room.files < room.memory {
+                                    let quiet = args.quiet;
+                                    gate.limit_descriptors(there_is, move || if !quiet {
+                                        crate::output::diagnostic!(
+                                            "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if workers.is_held_up() {
+                        trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,"work_limited",None);
+                        sampler.reset(); last = now; continue;
+                    }
                     let rate = (now.1.saturating_sub(last.1)) as f64 / elapsed;
                     let score = sampler.push(rate);
                     trace.sample((last.1,0),(now.1,0),elapsed,&policy,&gate,sampler.last_status,score);
                     last = now;
-                    if let Some(score) = score {
+                    if let Some(score) = score.filter(|_| knows_most) {
                         trace.observe(&mut policy,score,sampler.last_status);
                         let target = policy.n;
                         if target != gate.active() {
                             if target < gate.active() {
-                                gate.set_active(target); gate.set_connect_target(target.max(2)); policy.activated();
+                                gate.set_active(target); gate.set_connect_target(target); policy.activated();
                                 trace.transition(&policy,"decrease_activated");
+                            } else {
+                                // Also of workers that failed after their trial.
+                                gate.clear_failed_from(gate.active());
+                                *workers.trial.lock().unwrap() = Default::default();
+                                // Otherwise the new workers would leave again.
+                                gate.set_connect_target(target);
                             }
                             for id in gate.begin_warming(target) { spawn(&mut tasks, id); }
                             sampler.reset();
@@ -1055,6 +1291,8 @@ pub(crate) async fn execute(
             }
         }
         draining.store(true, Relaxed);
+        // Those that wait for the tuner now leave at once, and no others begin.
+        gate.set_connect_target(gate.active());
         while let Some(result) = tasks.join_next().await { result??; }
         let mut commit = commit;
         if workers.upload {
@@ -1081,6 +1319,8 @@ pub(crate) async fn execute(
         // The shared session budget remains available to other entries.
     }
     drop(transfer);
+    // Nor can one go on to wait for the consumer.
+    drop(results_rx);
     while let Some(joined) = tasks.join_next().await {
         // Preserve the first copy error; these joins only retire its workers.
         let _ = joined;
