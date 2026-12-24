@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
 pub(crate) use authorization::Prepared;
 use aws_sdk_s3::{
+    operation::head_object::HeadObjectOutput,
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart},
     Client,
@@ -1253,9 +1254,35 @@ async fn download(
     callback: Option<&Arc<crate::stream_mapping::Payload>>,
     cancelled: Arc<AtomicBool>,
     retirements: &mut Vec<Arc<crate::descriptor_copy::fd::Retirement>>,
-    prepared: Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>,
+    mut prepared: Option<HeadObjectOutput>,
 ) -> Result<()> {
     let controls = plan.controls;
+    let pipeline = callback.is_some_and(|payload| payload.pipelined());
+    // A small object normally needs just one request. A larger one can
+    // continue at the next byte with the version and ETag from this GET.
+    // Preauthorized ranges must stay exactly as they were signed.
+    let mut prefix = Bytes::new();
+    if pipeline
+        && prepared.is_none()
+        && plan.session.authorization.is_none()
+        && !controls.report.only_new
+        && !controls.report.dry_run
+        && controls.metadata.preserve == 0
+    {
+        let share = plan.session.window.enter();
+        let room = share.room(SHORT as u64).await?;
+        let part = read_part(
+            client,
+            plan,
+            Object::First(&mut prepared),
+            0..SHORT as u64,
+            room,
+        )
+        .await?;
+        // Release part memory before waiting for a callback. All the
+        // callback slots might belong to uploads waiting for that memory.
+        prefix = Bytes::copy_from_slice(&part);
+    }
     // Read raw objects, including objects carrying another tool's metadata.
     let head = if let Some(head) = prepared {
         head
@@ -1311,22 +1338,22 @@ async fn download(
         return Ok(());
     }
     controls.report.ready();
-    let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
-    // MinIO omits the header for the literal null version.
-    let version = plan.options.source_version.as_deref().or(head.version_id());
+    head.e_tag().context("S3 omitted ETag")?;
     let part_size = window::download_part(&plan.options, size);
-    let count = size.div_ceil(part_size);
     let mut check = controls.expected.start();
     let mut ready = VecDeque::<Bytes>::new();
-    if callback.is_some_and(|payload| payload.pipelined()) && size <= SHORT as u64 && count == 1 {
+    if pipeline && prefix.is_empty() && size > 0 && size <= (SHORT as u64).min(part_size) {
         let share = plan.session.window.enter();
         // One reusable buffer size for small objects of every length.
         let room = share.room(SHORT as u64).await?;
-        let part = read_part(client, plan, etag, version, size, 0..size, room).await?;
-        check.add(&part)?;
-        // Release part memory before waiting for a callback. All the
-        // callback slots might belong to uploads waiting for that memory.
-        ready.push_back(Bytes::copy_from_slice(&part));
+        let part = read_part(client, plan, Object::Known(&head), 0..size, room).await?;
+        prefix = Bytes::copy_from_slice(&part);
+    }
+    let offset = prefix.len() as u64;
+    let count = (size - offset).div_ceil(part_size);
+    if offset != 0 {
+        check.add(&prefix)?;
+        ready.push_back(prefix);
     }
     let _slot = match callback {
         Some(callback) => callback.admit().await,
@@ -1341,9 +1368,9 @@ async fn download(
         }
         None => (output.context("missing stream output")?, None),
     };
-    let length = |index: u64| part_size.min(size - index * part_size);
+    let length = |index: u64| part_size.min(size - offset - index * part_size);
     let mut share = plan.session.window.enter();
-    let mut next = ready.len() as u64;
+    let mut next = 0;
     let mut room = std::pin::pin!(Fuse::terminated());
     let mut reads = FuturesUnordered::new();
     // The finished parts: those that came before an earlier one, and in order
@@ -1371,10 +1398,10 @@ async fn download(
         }
         tokio::select! {
             room = &mut room, if !room.is_terminated() => {
-                let start = next * part_size;
+                let start = offset + next * part_size;
                 let range = start..start + length(next);
                 let (index, room) = (next, room?);
-                let part = read_part(client, plan, etag, version, size, range, room);
+                let part = read_part(client, plan, Object::Known(&head), range, room);
                 reads.push(share.ask(part.map_ok(move |part| (index, part))));
                 next += 1;
             }
@@ -1411,22 +1438,38 @@ async fn write_part(output: Descriptor, part: Bytes) -> Result<(Descriptor, u64)
     Ok((output.write_chunk(part).await?, length))
 }
 
+enum Object<'a> {
+    Known(&'a HeadObjectOutput),
+    First(&'a mut Option<HeadObjectOutput>),
+}
+
+impl Object<'_> {
+    fn head(&self) -> Option<&HeadObjectOutput> {
+        match self {
+            Self::Known(head) => Some(head),
+            Self::First(head) => head.as_ref(),
+        }
+    }
+}
+
 async fn read_part(
     client: &Client,
     plan: &Plan<'_>,
-    etag: &str,
-    version: Option<&str>,
-    size: u64,
-    part: std::ops::Range<u64>,
+    mut source: Object<'_>,
+    mut part: std::ops::Range<u64>,
     room: Room,
 ) -> Result<Bytes> {
-    let length = part.end - part.start;
     let mut buffer = room.buffer()?;
-    plan.session.pace(length).await;
+    plan.session.pace(part.end - part.start).await;
     let mut request = plan.session.window.requests.acquire().await;
-    let range = format!("bytes={}-{}", part.start, part.end - 1);
-    let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
     for attempt in 0..=plan.options.retries {
+        // MinIO omits the header for the literal null version.
+        let version = plan
+            .options
+            .source_version
+            .as_deref()
+            .or_else(|| source.head()?.version_id());
+        let range = format!("bytes={}-{}", part.start, part.end - 1);
         let get = plan.session.source_version.request(version, |version| {
             client
                 .get_object()
@@ -1440,6 +1483,16 @@ async fn read_part(
         });
         let mut response = match request.run(get).await {
             Ok(response) => response,
+            // An empty object has no satisfiable byte range. Confirm its
+            // existence and size with HEAD before starting its consumer.
+            Err(error)
+                if source.head().is_none()
+                    && error
+                        .raw_response()
+                        .is_some_and(|r| r.status().as_u16() == 416) =>
+            {
+                return Ok(Bytes::new());
+            }
             Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
                 request
                     .back_off(super::retry::error_delay(attempt, &e))
@@ -1459,10 +1512,32 @@ async fn read_part(
                 return Err(error).context("download stream part");
             }
         };
+        client::check_version(version, response.version_id())?;
+        if let Object::First(head) = &mut source {
+            if head.is_none() {
+                let size = response
+                    .content_range()
+                    .and_then(|value| value.rsplit_once('/'))
+                    .and_then(|(_, size)| size.parse::<u64>().ok())
+                    .filter(|&size| size > 0)
+                    .context("S3 did not return the source object size")?;
+                part.end = part.end.min(size);
+                **head = Some(
+                    HeadObjectOutput::builder()
+                        .content_length(i64::try_from(size)?)
+                        .e_tag(response.e_tag().context("S3 omitted ETag")?)
+                        .set_version_id(response.version_id().map(String::from))
+                        .build(),
+                );
+            }
+        }
+        let head = source.head().context("missing S3 range identity")?;
+        let size = head.content_length().context("S3 omitted object size")?;
+        let length = part.end - part.start;
+        let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
         if response.content_length() != Some(length as i64)
             || response.content_range() != Some(expected.as_str())
-            || response.e_tag() != Some(etag)
-            || client::check_version(version, response.version_id()).is_err()
+            || response.e_tag() != head.e_tag()
         {
             bail!("S3 object changed or returned an unexpected range");
         }

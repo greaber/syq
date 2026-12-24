@@ -738,7 +738,9 @@ the default 16 MiB part size; set a larger
 Descriptor copies can't be resumed.
 
 For small callback entries syq can start the next request while a previous
-one finishes. These uploads and downloads can hold up to 64 MiB more data
+one finishes. With automatic concurrency and local signing, a download
+can get the size and first bytes in one request. These uploads and
+downloads can hold up to 64 MiB more data
 in all, besides the part buffers. When a mapping uses delegated signing
 and automatic concurrency with several uploads of unknown length, those
 producers can start before **storage authorization ready**. Syq waits to

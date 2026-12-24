@@ -39,8 +39,9 @@ To let syq adjust how many entries run callbacks as the copy proceeds, omit
 `{"version":1,"pipeline":true,"max_callbacks":32}` lets syq start with up to
 four entries and try more when other callbacks are waiting. Syq compares
 completed work at different counts and adjusts up or down. The maximum is
-an entry count from 1 to 256. Allow room for both endpoints of a pair to
-run at once. The Python SDK requests this behavior by default. A paced copy
+an entry count from 1 to 256. It also caps a larger explicit limit. Allow
+room for both endpoints of a pair to run at once. The Python SDK requests
+this behavior by default. A paced copy
 or one following links retains the original entry limit.
 
 With `"pipeline":false`, syq can batch work within the entry limit. The

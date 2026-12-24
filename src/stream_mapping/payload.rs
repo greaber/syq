@@ -40,8 +40,12 @@ impl Payload {
             completed: AtomicBool::new(false),
         }
     }
-    pub(crate) fn pipelined(&self) -> bool {
+    pub(crate) fn batched(&self) -> bool {
         self.slots.is_some()
+    }
+
+    pub(crate) fn pipelined(&self) -> bool {
+        self.batched() && self.channel.pipeline
     }
     pub(crate) async fn admit(&self) -> Option<Slot> {
         match &self.slots {

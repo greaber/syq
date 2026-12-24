@@ -423,6 +423,8 @@ class MappingStreamCopies(unittest.TestCase):
         # requests are in flight than there are callback slots.
         together = threading.Barrier(6, timeout=8)
         objects = {}
+        heads = []
+        requests = []
         class Storage(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -439,6 +441,7 @@ class MappingStreamCopies(unittest.TestCase):
                 self.end_headers()
 
             def do_HEAD(self):
+                heads.append(self.key())
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(objects[self.key()])))
                 self.send_header("ETag", '"stored"')
@@ -446,13 +449,27 @@ class MappingStreamCopies(unittest.TestCase):
 
             def do_GET(self):
                 data = objects[self.key()]
-                together.wait()
+                first, last = map(int, self.headers["Range"][6:].split("-"))
+                requests.append((self.key(), first, last))
+                if self.key().split("/")[-1].isdigit():
+                    together.wait()
+                if not data:
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                last = min(last, len(data) - 1)
+                tag = "other" if self.key().endswith("changed") and first else "stored"
+                if first and urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("versionId") != ["v1"]:
+                    self.send_error(400)
+                    return
                 self.send_response(206)
-                self.send_header("ETag", '"stored"')
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Content-Range", f"bytes 0-{len(data)-1}/{len(data)}")
+                self.send_header("ETag", f'"{tag}"')
+                self.send_header("x-amz-version-id", "v1")
+                self.send_header("Content-Length", str(last - first + 1))
+                self.send_header("Content-Range", f"bytes {first}-{last}/{len(data)}")
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(data[first:last+1])
 
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -474,6 +491,22 @@ class MappingStreamCopies(unittest.TestCase):
                     lambda reader, k=key: received.update({k: reader.read()}))) for key in contents],
                     from_="s3://bucket", **options)
                 self.assertEqual(received, contents)
+                self.assertEqual(heads, [])
+                self.assertCountEqual(requests, [(f"/bucket/{k}", 0, 16383) for k in contents])
+
+                # The probe can find an empty object, or turn into the
+                # first bytes of a stream. Never mix object revisions.
+                data = os.urandom(65536)
+                objects.update({"/bucket/empty": b"", "/bucket/large": data, "/bucket/changed": data})
+                requests.clear()
+                received.clear()
+                result = client.cp(mapping=[syq.MappingEntry(key, syq.StreamDestination(
+                    lambda reader, k=key: received.update({k: reader.read()})))
+                    for key in ("empty", "large", "changed")], check=False, from_="s3://bucket", **options)
+                self.assertEqual((result.files_transferred, result.errors), (2, 1))
+                self.assertEqual(received, {"empty": b"", "large": data})
+                self.assertEqual(heads, ["/bucket/empty"])
+                self.assertIn(("/bucket/large", 16384, len(data)-1), requests)
             finally:
                 server.shutdown()
                 worker.join(timeout=5)

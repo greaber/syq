@@ -111,7 +111,12 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     .maximum
                     .filter(|_| args.streams.concurrency.is_none())
                     .map(|n| admission::capacity(n, manifest.callbacks.len()));
-                Slots::new(args.streams.concurrency(), maximum)
+                // A fixed CLI limit cannot enlarge the client's pool.
+                let fixed = args
+                    .streams
+                    .concurrency()
+                    .min(channel.maximum.unwrap_or(usize::MAX));
+                Slots::new(fixed, maximum)
             });
         let result = (|| {
             // Containers are checked before either phase. Per-entry placement then
@@ -780,7 +785,7 @@ impl Sessions {
             root: (!upload).then(|| args.native.source_root.clone()).flatten(),
             placement: Default::default(),
         };
-        if payload.pipelined() {
+        if payload.batched() {
             return Box::pin(copy::batch::execute(
                 session, plan, controls, cancelled, payload,
             ))
