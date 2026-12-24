@@ -130,12 +130,17 @@ impl LastListing {
             file.map_or(Err(error), |file| file.canonicalize())
         });
         // As much of this path as there is.
-        let Some(directory) = self.directory.ancestors().find_map(|directory| {
+        let Some((directory, rest)) = self.directory.ancestors().find_map(|directory| {
             let rest = self.directory.strip_prefix(directory).ok()?;
-            Some(directory.canonicalize().ok()?.join(rest))
+            Some((directory.canonicalize().ok()?, rest))
         }) else {
             return;
         };
+        let is_name = |part| matches!(part, std::path::Component::Normal(_));
+        if !rest.components().all(is_name) {
+            return;
+        }
+        let directory = directory.join(rest);
         if destination.map_or(true, |copied| directory.join(NAME).starts_with(copied)) {
             return;
         }
@@ -231,6 +236,15 @@ mod tests {
         look_up("one").note((9, 10));
         assert_eq!(look_up("one").latest_change(), Some((9, 10)));
         assert_eq!(look_up("two").latest_change(), Some((7, 8)));
+        // Nobody can tell where this leads.
+        let nowhere = cache.path().join("missing/../new");
+        let nowhere = || {
+            let destination = cache.path().join("elsewhere");
+            LastListing::look_up_in(nowhere.clone(), "three".into(), destination)
+        };
+        nowhere().note((1, 2));
+        assert!(!cache.path().join("missing").exists());
+        assert_eq!(look_up("three").latest_change(), None);
         // The one that was noted the longest ago is forgotten first.
         for copy in 0..COPIES - 1 {
             look_up(&copy.to_string()).note((1, 0));
