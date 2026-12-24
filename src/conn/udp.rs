@@ -44,6 +44,8 @@ pub(super) struct UdpListener {
     /// The host that SSH connects to and its port, if this machine connects to
     /// it itself.
     pub(super) ssh: Option<(String, u16)>,
+    /// What shows whether SSH could be tried (`RemoteSpec::trial_login`).
+    pub(super) login: Option<Box<Command>>,
     /// A round trip over the control connection. One over the network alone
     /// takes no longer.
     round_trip: Duration,
@@ -84,7 +86,8 @@ impl UdpListener {
         if self.answers_in_test() {
             return HELLO_WAIT;
         }
-        self.round_trip + self.grace() + Duration::from_millis(5)
+        // One of the packets that this takes may be lost, and is sent again soon.
+        self.round_trip + self.grace() + Duration::from_millis(15)
     }
 
     /// Whether this is a test that needs the answer, however busy the machine is.
@@ -163,16 +166,26 @@ enum Instead {
     /// Over TCP connections to these addresses, in the order they are tried.
     Tcp(Vec<SocketAddr>),
     /// Over SSH, since nothing else gets through. SSH connects here, if this
-    /// machine does so itself.
-    Ssh(Vec<SocketAddr>),
+    /// machine does so itself. The login shows whether it can be tried.
+    Ssh(Vec<SocketAddr>, Mutex<Option<Box<Command>>>),
 }
 
 impl Instead {
     fn name(&self) -> &'static str {
         match self {
             Self::Tcp(_) => "TCP",
-            Self::Ssh(_) => "SSH",
+            Self::Ssh(..) => "SSH",
         }
+    }
+
+    /// Whether to try how fast this is. Over SSH that takes logins of which the
+    /// user must not notice anything, so see first whether one works like that.
+    fn can_be_tried(&self) -> bool {
+        let Self::Ssh(_, login) = self else {
+            return true;
+        };
+        let login = login.lock().unwrap().take();
+        login.is_some_and(|mut login| works_unasked(&mut login))
     }
 }
 
@@ -219,7 +232,7 @@ impl UdpRoute {
     /// that is far enough away. None of them accepts a TCP connection. SSH
     /// connects to `ssh`.
     pub(super) fn without_tcp(
-        listener: UdpListener,
+        mut listener: UdpListener,
         (probes, since): (&udp::Probes, Instant),
         addresses: &[SocketAddr],
         ssh: Vec<SocketAddr>,
@@ -228,7 +241,8 @@ impl UdpRoute {
         let route = probes.first(addresses, since + listener.answer_time());
         let route = route.filter(|route| listener.is_long(route.round_trip))?;
         let choice = Choice::udp(route, probes);
-        Some(Self::with(listener, Instead::Ssh(ssh), choice))
+        let login = Mutex::new(listener.login.take());
+        Some(Self::with(listener, Instead::Ssh(ssh, login), choice))
     }
 
     fn with(listener: UdpListener, instead: Instead, choice: Choice) -> Self {
@@ -301,6 +315,14 @@ impl UdpRoute {
         let times = Times::new(round_trip, decided.is_some());
         let (label, debug) = (&self.listener.label, crate::output::debug());
         let (tells, other) = (debug || !self.listener.quiet, self.instead.name());
+        if !self.instead.can_be_tried() {
+            if debug {
+                crate::output::diagnostic!(
+                    "syq: {label}: UDP seems to be held back, but {other} cannot be tried without asking for something"
+                );
+            }
+            return;
+        }
         let speeds = |found: &Outcome| {
             [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64))
         };
@@ -352,7 +374,7 @@ impl UdpRoute {
             // When UDP goes quiet, TCP shows whether the network is down, which
             // the copy waits out, or lets no more UDP through. If this machine
             // does not know where SSH connects, only SSH can find out.
-            let (Instead::Tcp(addresses) | Instead::Ssh(addresses)) = &self.instead;
+            let (Instead::Tcp(addresses) | Instead::Ssh(addresses, _)) = &self.instead;
             let addresses = addresses.clone();
             let tcp_works = move || {
                 let connects = |to| TcpStream::connect_timeout(to, HELLO_WAIT).is_ok();
@@ -526,6 +548,32 @@ fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<std::sync::m
     Ok(kept)
 }
 
+/// Whether this login, which does nothing, works without asking the user, and
+/// soon. A jump host's ssh would not know that it must not ask.
+fn works_unasked(login: &mut Command) -> bool {
+    let (group, server) = (crate::ssh_config::Group::Own, "the server");
+    let by = |time| Instant::now() + time;
+    let looked_up = SSH_DESTINATION_LOOKUP;
+    let config =
+        crate::ssh_config::SshConfig::for_command(login, server, group, by(looked_up), &|| false);
+    let destination = config
+        .ok()
+        .and_then(|config| parse_ssh_destination(config.text()));
+    if !destination.is_some_and(|destination| destination.direct) {
+        return false;
+    }
+    login.stdin(Stdio::null());
+    let ended = crate::process::capture_output_bounded(
+        "a login to try SSH",
+        login,
+        by(TRIAL_LOGIN),
+        &|| false,
+        1 << 20,
+    );
+    // What ssh exits with if it, and not the command, failed.
+    ended.is_ok_and(|output| output.status.code().is_some_and(|code| code != 255))
+}
+
 /// Whether `error`, of a new connection of one kind, would meet one of the
 /// other kind too, or the copy was stopped.
 fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
@@ -642,6 +690,7 @@ impl RemoteSpec {
                     secret,
                     let_in,
                     ssh: None,
+                    login: None,
                     round_trip,
                     shortest: if forced().is_some() {
                         Duration::ZERO
@@ -733,14 +782,10 @@ impl RemoteSpec {
         if !udp.comparison.tries_tcp(this_worker()) {
             return Ok(None);
         }
-        let opened = if self.logs_in_unasked(udp) {
-            connect_slot(setups).and_then(|_slot| {
-                let login = SshConnection::Optional;
-                self.connect_once(compress, login, role.clone(), false, setups)
-            })
-        } else {
-            Err(anyhow!("a login could ask for something"))
-        };
+        let opened = connect_slot(setups).and_then(|_slot| {
+            let login = SshConnection::Trial;
+            self.connect_once(compress, login, role.clone(), false, setups)
+        });
         match opened {
             Ok(mut conn) => {
                 let carried = conn.observation.carried.clone();
@@ -756,12 +801,18 @@ impl RemoteSpec {
         }
     }
 
-    /// Whether `SshConnection::Optional` keeps ssh from asking the user. Another
-    /// remote shell does not know that option, and a jump host's ssh does not
-    /// hear of it.
-    fn logs_in_unasked(&self, udp: &UdpRoute) -> bool {
-        let is_direct = matches!(&udp.instead, Instead::Ssh(addresses) if !addresses.is_empty());
-        self.rsh[0].ends_with("ssh") && is_direct
+    /// A login like `SshConnection::Trial` whose session ends at once. None if
+    /// syq cannot keep it from asking the user: another remote shell does not
+    /// know ssh's options, and some logins need an approval each.
+    pub(super) fn trial_login(&self) -> Option<Box<Command>> {
+        let needs_approval = |mux: &Arc<SshMultiplexer>| mux.approved_workers.is_some();
+        let asks = self.ssh_multiplexer.as_ref().is_some_and(needs_approval);
+        if asks || self.local_process || !self.rsh[0].ends_with("ssh") {
+            return None;
+        }
+        let mut login = self.ssh_command(SshConnection::Trial, false);
+        login.arg(self.session_command(&["--server".into()]));
+        Some(Box::new(login))
     }
 
     /// A connection that was to find out whether the other way is faster could
@@ -870,6 +921,7 @@ mod tests {
                 secret: self.secret.clone(),
                 let_in: Vec::new(),
                 ssh: None,
+                login: None,
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
                 quiet: true,
@@ -921,7 +973,7 @@ mod tests {
         assert!(route.works());
         // SSH takes over, and shows whether the network works.
         let ssh = SocketAddr::from((Ipv4Addr::LOCALHOST, 2222));
-        assert!(matches!(&route.instead, Instead::Ssh(at) if *at == [ssh]));
+        assert!(matches!(&route.instead, Instead::Ssh(at, _) if *at == [ssh]));
         // Unless the server is near.
         let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
         assert!(probed.udp.is_none() && probed.tried_udp.is_none());

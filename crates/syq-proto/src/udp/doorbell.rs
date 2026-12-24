@@ -73,7 +73,7 @@ impl Doorbell {
         self.rung_at + KEEPALIVE
     }
 
-    /// Drop the answers to that.
+    /// Drop what comes back.
     pub(super) fn empty(&self, receiver: &mut Receiver) {
         let _ = receiver.receive(&self.socket, |_, _| {});
     }
@@ -82,5 +82,12 @@ impl Doorbell {
         // It is sent again if it does not arrive.
         let _ = Sender::new().send(&self.socket, None, packet, packet.len());
         self.rung_at = now;
+    }
+}
+
+impl Drop for Doorbell {
+    /// The port is free for others now, and the server stops sending there.
+    fn drop(&mut self) {
+        self.ring(0, self.rung_at);
     }
 }

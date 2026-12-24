@@ -169,7 +169,8 @@ pub(super) enum Packet<'a> {
         sent: Time,
     },
     /// The client is going to send from this port too, and asks the server to
-    /// have its firewall let that in.
+    /// have its firewall let that in. Port 0 means that the server need not keep
+    /// the one open that this comes from.
     LetIn {
         port: u16,
     },

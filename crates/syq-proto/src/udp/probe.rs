@@ -246,6 +246,15 @@ impl Asker<'_> {
         }
     }
 
+    /// The server need not keep open the port that this comes from.
+    fn dismiss(&mut self, candidate: &Candidate) {
+        let to = candidate.address;
+        if let Some(let_in) = of_family(&self.sockets.let_in, &to) {
+            let packet = packet::let_in(self.keys, self.number(), 0);
+            Self::send(let_in, to, &packet);
+        }
+    }
+
     /// Once that has had time to be on its way before this: does the next port
     /// get past the firewall as well?
     fn ask_next(&mut self, candidate: &Candidate) {
@@ -288,7 +297,7 @@ fn run(
                     && candidate.known_from().is_some_and(|at| at <= time)
             })
         {
-            return;
+            break;
         }
         if due(asked, 0).is_some_and(|at| time >= at) {
             asked += 1;
@@ -339,6 +348,9 @@ fn run(
                 }
             });
         }
+    }
+    for candidate in candidates.iter().filter(|one| one.open) {
+        asker.dismiss(candidate);
     }
 }
 

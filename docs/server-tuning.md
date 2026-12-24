@@ -50,21 +50,21 @@ your laptop through a [receiving connection](receive.md), never use UDP.
 
 ### When only SSH is open
 
-If a server's firewall lets in nothing but SSH, or nothing but SSH and TCP, syq can
+If a server's firewall lets in nothing but SSH, or SSH and syq's TCP ports, syq can
 often still send data over UDP. Such a firewall lets in answers to what the server
 sends, so syq has the server send first. Your machine tells syq on the server which
 UDP ports it will use, starting with one over SSH. The server sends a few tiny
-packets to each of them, at the address your SSH connection comes from. They expire
-on their way there, but the firewall then takes the copy's data for the answer. It
-lets in nothing from other addresses or ports, and usually forgets this a few
-minutes after the copy. Syq on the server ignores packets that aren't encrypted
-with the copy's own keys.
+packets to each of them, at the address your SSH connection comes from. They get no
+further than five routers, but past the server's firewall, which then takes the
+copy's data for the answer. It lets in nothing from other addresses or ports, and
+usually forgets this a few minutes after the copy. Syq on the server ignores packets
+that aren't encrypted with the copy's own keys.
 
-Data goes over SSH where that doesn't work. Syq tries it before it sends any data,
-along with TCP, so it adds at most about one round trip to the wait. It doesn't work
-if your network sends UDP from other ports than your machine does, as some mobile
-and company networks do, if a firewall on either side blocks outgoing UDP, or if SSH
-goes through a jump host.
+Where that doesn't work, data goes over TCP if it gets through, and else over SSH.
+Syq finds out before it sends any data, while it tries TCP, so this adds at most
+about one round trip to the wait. It doesn't work if your network sends UDP from
+other ports than your machine does, as some mobile and company networks do, if a
+firewall on either side blocks outgoing UDP, or if SSH goes through a jump host.
 
 To turn this off, use `--no-udp`, or set `SYQ_CP_OPTIONS=--no-udp` to turn it off
 for [every `syq cp`](environment.md#add-options-through-the-environment). An

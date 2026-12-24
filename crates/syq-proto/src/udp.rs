@@ -175,10 +175,12 @@ fn let_in(
     let peer = send(here).or_else(|_| send(None))?;
     // Without it nothing gets in, and one can get lost.
     let _ = socket::let_in(&listeners[listener], &peer);
+    let now = socket::now();
     Ok(reactor::Caller {
         peer,
         listener,
-        known_at: socket::now(),
+        heard_at: now,
+        let_in_at: now,
     })
 }
 
@@ -513,6 +515,33 @@ mod tests {
         let stream = client.connect().unwrap();
         stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
         exchange(&mut stream.split(), b"hello");
+    }
+
+    #[test]
+    fn a_server_sends_nothing_more_to_a_port_that_a_client_does_not_need() {
+        let wait = |times| std::thread::sleep(Duration::from_nanos(times * reactor::REMIND));
+        for behind_firewall in [false, true] {
+            let (server, sockets) = guarded(Duration::from_secs(60));
+            if !behind_firewall {
+                firewall::open(server.address.port());
+            }
+            let own = sockets[0].try_clone().unwrap();
+            let is_reminded = || {
+                while own.recv(&mut [0; 2000]).is_ok() {}
+                wait(5);
+                own.recv(&mut [0; 2000]).is_ok()
+            };
+            // The client may only need it later.
+            assert!(is_reminded());
+            if behind_firewall {
+                // It reads what comes there until it is dropped.
+                drop(let_in_at(&server, sockets));
+            } else {
+                assert!(!ask(&server, sockets).1.unwrap().guarded);
+            }
+            wait(2);
+            assert!(!is_reminded(), "{behind_firewall}");
+        }
     }
 
     #[test]

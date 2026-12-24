@@ -1,6 +1,6 @@
 //! The thread that moves packets for all of one end's connections.
 
-use super::connection::{Broken, Connection, STUCK, UNHEARD};
+use super::connection::{Broken, Connection, SILENCE, STUCK, UNHEARD};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
 use super::packet::Side;
@@ -40,7 +40,7 @@ const UNASKED: Time = 30 * SECOND;
 const SHUT_OUT: Time = 500 * MILLISECOND;
 /// How often a server has its firewall let in the client's first port, over
 /// which that asks for more, unless it hears from there.
-const REMIND: Time = if cfg!(test) {
+pub(super) const REMIND: Time = if cfg!(test) {
     100 * MILLISECOND
 } else {
     UNHEARD
@@ -110,8 +110,15 @@ pub(super) struct Caller {
     pub(super) peer: Peer,
     /// Which of the listeners it asks.
     pub(super) listener: usize,
-    /// When it was last heard from, or else let in.
-    pub(super) known_at: Time,
+    /// When it was last heard from, and let in.
+    pub(super) heard_at: Time,
+    pub(super) let_in_at: Time,
+}
+
+impl Caller {
+    fn is_due(&self, now: Time) -> bool {
+        now >= self.heard_at.max(self.let_in_at) + REMIND && now < self.heard_at + SILENCE
+    }
 }
 
 /// Whether to give up on a server that has gone silent.
@@ -390,8 +397,8 @@ impl Reactor {
         };
         let (listeners, caller) = (&accepting.listeners, &mut accepting.caller);
         let now = now();
-        if let Some(caller) = caller.as_mut().filter(|one| now >= one.known_at + REMIND) {
-            caller.known_at = now;
+        if let Some(caller) = caller.as_mut().filter(|one| one.is_due(now)) {
+            caller.let_in_at = now;
             let _ = socket::let_in(&listeners[caller.listener], &caller.peer);
         }
     }
@@ -671,14 +678,22 @@ impl Reactor {
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
+        let mut leaves = false;
         for (port, from) in callers {
-            let address = SocketAddr::new(from.address.ip(), port);
-            let _ = socket::let_in(socket, &Peer { address, ..from });
+            leaves |= port == 0;
+            if port != 0 {
+                let address = SocketAddr::new(from.address.ip(), port);
+                let _ = socket::let_in(socket, &Peer { address, ..from });
+            }
         }
         if let (Some(accepting), Some(from)) = (&mut self.accepting, asking) {
-            let caller = accepting.caller.as_mut();
-            if let Some(caller) = caller.filter(|one| one.peer.address == from.address) {
-                caller.known_at = time;
+            let is_it = |one: &mut Caller| one.peer.address == from.address;
+            match accepting.caller.take_if(is_it) {
+                Some(caller) if !leaves => {
+                    let heard_at = time;
+                    accepting.caller = Some(Caller { heard_at, ..caller });
+                }
+                _ => {}
             }
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
@@ -715,8 +730,8 @@ impl Reactor {
         }
     }
 
-    /// Send to a client where it is now. It takes another port when no answer
-    /// reaches it, for the reason that `ring` has.
+    /// Send to a client where it is now, at once. It takes another port when no
+    /// answer reaches it, for the reason that `ring` has.
     fn follow(&mut self, slot: usize, listener: usize, from: Peer) {
         let (Some(accepting), Some(Some(entry))) = (&self.accepting, self.entries.get_mut(slot))
         else {
@@ -726,6 +741,7 @@ impl Reactor {
             let listeners = &accepting.listeners;
             entry.socket = socket::beside(&listeners[listener], from.local, from.address).ok();
             (entry.peer, entry.listener) = (Some(from), listener);
+            self.engine.connection(slot).ask_again(now());
         }
     }
 

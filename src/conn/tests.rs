@@ -2766,7 +2766,7 @@ fn syq_connects_only_for_new_ssh_logins() {
     let logins = [
         SshConnection::Control,
         SshConnection::Independent,
-        SshConnection::Optional,
+        SshConnection::OptionalUpload,
     ];
     // As for a copy that a server runs, or one to an enrolled receiver.
     spec.receiver_host = Some(std::sync::Arc::new(ReceiverHost {
@@ -5052,6 +5052,30 @@ fn a_copy_waits_for_logins_for_a_time_that_suits_its_link() {
         (ms(60_000), ms(10_000)),
     ] {
         assert_eq!(login_patience(round_trip), patience, "{round_trip:?}");
+    }
+}
+
+#[test]
+fn a_trial_login_has_only_so_much_time() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let time = std::time::Duration::from_millis(200);
+    for is_ready_in_time in [true, false] {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn_guarded()
+            .unwrap();
+        let login = setups.begin().unwrap();
+        login.started(child.id(), false);
+        login.end_after(time);
+        if is_ready_in_time {
+            login.finish().unwrap();
+            std::thread::sleep(2 * time);
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+        }
+        let ended = std::os::unix::process::ExitStatusExt::signal(&child.wait().unwrap());
+        let signal = [libc::SIGTERM, libc::SIGKILL][usize::from(is_ready_in_time)];
+        assert_eq!(ended, Some(signal));
     }
 }
 
