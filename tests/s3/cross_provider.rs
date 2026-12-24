@@ -30,6 +30,10 @@ struct State {
     next_upload: u64,
     /// Each request: method, key and query names, and notable headers.
     log: Vec<Request>,
+    /// Prefixes in the bucket `backup` that were listed to the end.
+    listed: Vec<String>,
+    /// Pages that [`Faults::fail_listing_from`] refused.
+    refused_pages: usize,
     /// The number of each UploadPart whose body has begun to arrive.
     arriving: Vec<u32>,
     aborted: Vec<String>,
@@ -64,6 +68,9 @@ impl Request {
         matches!(self.method.as_str(), "PUT" | "POST" | "DELETE")
     }
 }
+
+/// What other clients do to the objects.
+type Change = fn(&mut State);
 
 #[derive(Clone, Default)]
 struct Faults {
@@ -106,6 +113,26 @@ struct Faults {
     deny_listing: bool,
     /// Listings of this exact prefix are refused.
     deny_listing_prefix: Option<String>,
+    /// Listings of this bucket are refused.
+    deny_listing_bucket: Option<&'static str>,
+    /// Listings of the bucket `backup` are refused unless they are of this
+    /// prefix, or of one beneath it.
+    list_only: Option<&'static str>,
+    /// Listings of the bucket `backup` end after so many objects, and leave open
+    /// whether that is all.
+    cut_listing: Option<usize>,
+    /// What other clients do once listings of the bucket `backup` have shown all
+    /// that is beneath prefixes of these keys.
+    after_listing: Option<(&'static [&'static str], Change)>,
+    /// `If-None-Match` is ignored.
+    ignore_conditions: bool,
+    /// Listings of the bucket `backup` that ask for objects name the directories
+    /// instead that these are in.
+    name_directories: bool,
+    /// Pages of listings of the bucket `backup` from this entry on are refused.
+    fail_listing_from: Option<usize>,
+    /// HEAD tells an object's SHA-256 checksum if asked to.
+    report_checksums: bool,
     /// Listing pages hold at most this many entries.
     page_size: Option<usize>,
     /// Listings return their first entry last, on their last page: out of
@@ -542,11 +569,19 @@ fn serve_store(
             }
         }
     }
+    let conditional = !faults.lock().unwrap().ignore_conditions;
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
                 let faults = faults.lock().unwrap();
                 faults.deny_listing
+                    || faults.deny_listing_bucket == Some(bucket.as_str())
+                    || bucket == "backup"
+                        && faults.list_only.is_some_and(|only| {
+                            !query
+                                .get("prefix")
+                                .is_some_and(|prefix| prefix.starts_with(only))
+                        })
                     || faults.deny_listing_prefix.as_deref().is_some_and(|prefix| {
                         query.get("prefix").map(String::as_str) == Some(prefix)
                     })
@@ -582,7 +617,10 @@ fn serve_store(
                 hold_continued_listing(faults);
             }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
-            let delimiter = query.get("delimiter").cloned();
+            let mut delimiter = query.get("delimiter").cloned();
+            if bucket == "backup" && faults.lock().unwrap().name_directories {
+                delimiter = Some("/".into());
+            }
             // A token continues its own listing: it names where the page
             // starts and the key the listing started after.
             let token = query.get("continuation-token").map(|token| {
@@ -593,6 +631,17 @@ fn serve_store(
                 token.is_none() || !query.contains_key("start-after"),
                 "a page continues or starts, never both"
             );
+            let fails = faults.lock().unwrap().fail_listing_from;
+            let fails = fails.filter(|_| bucket == "backup");
+            if token
+                .as_ref()
+                .zip(fails)
+                .is_some_and(|((start, _), fails)| *start >= fails)
+            {
+                state.lock().unwrap().refused_pages += 1;
+                let text = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[], text, false);
+            }
             let start_after = match &token {
                 Some((_, after)) => after.clone(),
                 None => query.get("start-after").cloned().unwrap_or_default(),
@@ -610,8 +659,8 @@ fn serve_store(
                 wait_for_release(directories.clone());
             }
             let mut items: Vec<Listed> = Vec::new();
-            let state = state.lock().unwrap();
-            for ((b, k), stored) in &state.objects {
+            let locked = state.lock().unwrap();
+            for ((b, k), stored) in &locked.objects {
                 if *b != bucket || !k.starts_with(&prefix) || k.as_str() <= start_after.as_str() {
                     continue;
                 }
@@ -639,7 +688,7 @@ fn serve_store(
                     )),
                 }
             }
-            drop(state);
+            drop(locked);
             if first_listed_last && !items.is_empty() {
                 let first = items.remove(0);
                 items.push(first);
@@ -649,6 +698,9 @@ fn serve_store(
                 items.truncate(1);
             }
             let start = token.map_or(0, |(start, _)| start);
+            let cut = faults.lock().unwrap().cut_listing;
+            let cut = cut.filter(|_| bucket == "backup");
+            items.truncate(cut.map_or(items.len(), |cut| start + cut));
             let end = items.len().min(start + max);
             let truncated = end < items.len();
             let encode = |text: &str| -> String {
@@ -663,6 +715,8 @@ fn serve_store(
                     "<NextContinuationToken>{end} {}</NextContinuationToken>",
                     xml_escape(&start_after)
                 ));
+            } else if cut.is_some() {
+                xml.push_str("<NextContinuationToken></NextContinuationToken>");
             }
             for (item, object) in &items[start..end] {
                 match object {
@@ -678,6 +732,18 @@ fn serve_store(
                 }
             }
             xml.push_str("</ListBucketResult>");
+            if bucket == "backup" && !truncated && delimiter.is_none() {
+                let mut state = state.lock().unwrap();
+                state.listed.push(prefix.clone());
+                let mut faults = faults.lock().unwrap();
+                let change = faults.after_listing.take_if(|(keys, _)| {
+                    let listed = |key: &&str| state.listed.iter().any(|at| key.starts_with(at));
+                    keys.iter().all(listed)
+                });
+                if let Some((_, change)) = change {
+                    change(&mut state);
+                }
+            }
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
             if let (Some(_), Some(directories)) = (delimiter, directories) {
                 directories.store(true, Ordering::SeqCst);
@@ -695,6 +761,12 @@ fn serve_store(
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
+                    let reports = faults.lock().unwrap().report_checksums;
+                    if reports && headers.contains_key("x-amz-checksum-mode") {
+                        let sum = base64_sha256(&stored.body);
+                        fields.push(("x-amz-checksum-sha256".into(), sum));
+                        fields.push(("x-amz-checksum-type".into(), "FULL_OBJECT".into()));
+                    }
                     reply(&mut socket, 200, &fields, b"", true);
                 }
                 None => not_found(&mut socket),
@@ -987,7 +1059,8 @@ fn serve_store(
             }
             let mut state = state.lock().unwrap();
             let id = (bucket, key);
-            if headers.get("if-none-match").is_some_and(|v| v == "*")
+            if conditional
+                && headers.get("if-none-match").is_some_and(|v| v == "*")
                 && state.objects.contains_key(&id)
             {
                 drop(state);
@@ -1068,7 +1141,8 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
-            if headers.get("if-none-match").is_some_and(|v| v == "*")
+            if conditional
+                && headers.get("if-none-match").is_some_and(|v| v == "*")
                 && state.objects.contains_key(&id)
             {
                 drop(state);
@@ -2730,6 +2804,10 @@ mod parts;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/streaming.rs"]
 mod streaming;
+
+#[cfg(debug_assertions)]
+#[path = "cross_provider/existence.rs"]
+mod existence;
 
 // And these tell from a debug build's report that a copy planned as it read
 // its mapping.
