@@ -790,6 +790,16 @@ fn tells_holes(dir: &Path) -> bool {
     [0xef53, 0x5846_5342, 0x9123_683e].contains(&file_system_magic(dir))
 }
 
+/// Whether syq reserves room there. On compressed btrfs that would end compression, so
+/// a copy without `--sparse` reads and writes everything, or the kernel clones it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn reserves_room(dir: &Path) -> bool {
+    let probe = dir.join("probe-compression");
+    let file = File::create(&probe).unwrap();
+    fs::remove_file(probe).unwrap();
+    !syq_rooted::fs_traits::uses_btrfs_compression(&file)
+}
+
 /// How many bytes of holes a copy went past (`SYQ_TEST_COPY_LOCAL_HOLES`).
 #[cfg(all(debug_assertions, target_os = "linux"))]
 fn holes_passed(events: &Path) -> u64 {
@@ -824,6 +834,7 @@ fn local_copies_skip_the_holes_of_their_source() {
     let slices: Vec<_> = extents.iter().map(|(at, data)| (*at, &data[..])).collect();
     let expected = write_sparse_extents(&t.path("src"), total, &slices);
     let zfs = file_system_magic(&t.0) == 0x2fc1_2fc1;
+    let reserves = reserves_room(&t.0);
     let mut runs = 0;
     for sparse in [false, true] {
         for refuse_kernel_copy in [false, true] {
@@ -854,7 +865,7 @@ fn local_copies_skip_the_holes_of_their_source() {
                 assert!(read(&destination) == expected, "{name}");
                 fs::File::open(&destination).unwrap().sync_all().unwrap();
                 let allocated = fs::metadata(&destination).unwrap().blocks() * 512;
-                if !zfs {
+                if !zfs && (sparse || reserves) {
                     let sparse_now = allocated < total / 4;
                     assert_eq!(sparse_now, sparse, "{name}: {allocated} bytes");
                     // XFS clones what the kernel copies at the start, a hole here.
@@ -862,7 +873,7 @@ fn local_copies_skip_the_holes_of_their_source() {
                     assert!(room, "{name}: {allocated} bytes");
                 }
                 // Without `--sparse`, files that the kernel does not copy go in ranges.
-                if tells_holes(&t.0) && (sparse || !refuse_kernel_copy) {
+                if tells_holes(&t.0) && (sparse || reserves && !refuse_kernel_copy) {
                     let passed = holes_passed(&events);
                     assert!(passed > 140 * MIB, "{name}: {passed} bytes");
                 }
@@ -956,7 +967,7 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
             let out = child.wait_with_output().unwrap();
             let name = format!("sparse {sparse}, shrink {shrink}: {out:?}");
             assert_eq!(paused, tells_holes(&t.0), "{name}");
-            if paused {
+            if paused && (sparse || reserves_room(&t.0)) {
                 // It went past the hole as it had seen it.
                 assert!(holes_passed(&events) >= 38 * MIB, "{name}");
             }
@@ -994,9 +1005,7 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
             .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
             .run()
             .unwrap();
-        // Compressed btrfs reserves nothing and writes the zeros.
-        let written = out.status.success() && file_system_magic(&t.0) == 0x9123_683e;
-        if errno == libc::ENOSPC && !sparse && tells_holes(&t.0) && !written {
+        if errno == libc::ENOSPC && !sparse && tells_holes(&t.0) && reserves_room(&t.0) {
             assert!(!out.status.success(), "{out:?}");
             assert!(!t.path("dst").exists());
             assert!(stderr_of(&out).contains("No space left on device"));
@@ -1004,5 +1013,49 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
         }
         assert_output_ok(&out);
         assert!(read(&t.path("dst")) == expected);
+    }
+}
+
+/// Without extents, as in a file that is left from ext3, `SEEK_DATA` can miss data that is
+/// not written out yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn new_data_in_a_file_without_extents_is_copied() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
+    let t = Tmp::new();
+    if file_system_magic(&t.0) != 0xef53 {
+        return;
+    }
+    for (run, option) in [
+        "--sparse",
+        "--performance-tuning=copy-path=ranges",
+        "--in-place=new",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let source = t.path(&format!("src{run}"));
+        let file = File::create(&source).unwrap();
+        let mut flags: libc::c_int = 0;
+        // SAFETY: both requests take an int, whatever their numbers say.
+        let changed = unsafe {
+            let fd = file.as_raw_fd();
+            libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags) == 0 && {
+                flags &= !FS_EXTENT_FL;
+                libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags) == 0
+            }
+        };
+        if !changed {
+            // A filesystem with bigalloc cannot do without.
+            return;
+        }
+        file.set_len(20 << 20).unwrap();
+        file.write_all_at(&prng(9000, 5), 3 << 20).unwrap();
+        let destination = t.path(&format!("dst{run}"));
+        let (from, to) = (source.to_str().unwrap(), destination.to_str().unwrap());
+        run_native_ok(&["cp", option, from, "--as", to]);
+        assert!(read(&source) == read(&destination), "{option}");
     }
 }
