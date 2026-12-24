@@ -53,7 +53,7 @@ pub(super) fn worth_keeping() -> Duration {
 /// that redirect to a signed link sign a new one each time. In the formats that
 /// are known here, what signs a link and limits its time says nothing about the
 /// file, and does not count. All else does, as it is written.
-fn named(url: &Url) -> String {
+pub(super) fn named(url: &Url) -> String {
     let fields: Vec<_> = (url.query().unwrap_or_default().split('&'))
         .map(|field| {
             let name = field.split_once('=').map_or(field, |(name, _)| name);
@@ -76,11 +76,19 @@ fn named(url: &Url) -> String {
         && url
             .domain()
             .is_some_and(|domain| domain.ends_with(".githubusercontent.com"));
+    let signs = |field: &str| {
+        let fields = "algorithm credential date expires signedheaders signature";
+        fields.split(' ').any(|name| name == field)
+    };
     let passes = |name: &str| match name {
         "signature" | "expires" | "policy" => dated,
         "sig" | "se" | "st" | "ske" | "skt" => azure,
         "jwt" => github,
-        _ => s3 && name.starts_with("x-amz-") || google && name.starts_with("x-goog-"),
+        "x-amz-security-token" | "x-amz-s3session-token" | "x-amz-content-sha256" => s3,
+        _ => {
+            let of = |prefix| name.strip_prefix(prefix).is_some_and(signs);
+            s3 && of("x-amz-") || google && of("x-goog-")
+        }
     };
     let mut file = url.clone();
     file.set_query(None);
