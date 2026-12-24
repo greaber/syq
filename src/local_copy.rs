@@ -32,20 +32,26 @@ fn before(types: [u32; 2], enabled: Option<bool>, syncs: Option<bool>) -> Before
     }
 }
 
+/// The parameters for `before`. A sandbox can hide them, so they are read before
+/// it is applied, too.
+pub(crate) fn zfs_parameters() -> [Option<bool>; 2] {
+    static PARAMETERS: OnceLock<[Option<bool>; 2]> = OnceLock::new();
+    let read = |name: &str| {
+        let value = std::fs::read(format!("/sys/module/zfs/parameters/{name}"));
+        value.ok().map(|value| value.trim_ascii() != b"0")
+    };
+    *PARAMETERS.get_or_init(|| ["zfs_bclone_enabled", "zfs_dmu_offset_next_sync"].map(read))
+}
+
 /// Let ZFS write out what was cut out of `source` shortly before, by a
 /// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS clones those blocks
 /// as they were, so that the copy has old data where `source` has zeros, and it
 /// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
 /// To say where the next hole is, ZFS first writes out changes of the file. That
-/// takes no time if there are none, and a clone waits for other changes anyway.
-/// Returns whether the kernel can copy the file then. The server of a network
+/// takes no time if there are none. Otherwise it is one wait for all files that
+/// changed before, and later versions wait to clone new data anyway. Returns whether the kernel can copy the file then. The server of a network
 /// filesystem and what is behind FUSE are not asked.
 pub(crate) fn settle(source: &File, destination: &File) -> bool {
-    static PARAMETERS: OnceLock<[Option<bool>; 2]> = OnceLock::new();
-    let parameter = |name: &str| {
-        let value = std::fs::read(format!("/sys/module/zfs/parameters/{name}"));
-        value.ok().map(|value| value.trim_ascii() != b"0")
-    };
     let kind = |file| {
         crate::fsops::opened_file_system(file).map_or(0, |(_, traits)| traits.file_system_type)
     };
@@ -60,8 +66,7 @@ pub(crate) fn settle(source: &File, destination: &File) -> bool {
         Some(_) => Before::Ask,
         None if before(types, None, None) == Before::Nothing => Before::Nothing,
         None => {
-            let [enabled, syncs] = *PARAMETERS
-                .get_or_init(|| ["zfs_bclone_enabled", "zfs_dmu_offset_next_sync"].map(parameter));
+            let [enabled, syncs] = zfs_parameters();
             before(types, enabled, syncs)
         }
     };

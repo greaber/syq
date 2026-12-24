@@ -1911,24 +1911,26 @@ fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
 fn a_source_on_zfs_is_settled_or_not_left_to_the_kernel() {
     for update in [false, true] {
         for zfs in ["synced", "unsynced"] {
-            for local in [false, true] {
+            // As it is chosen, a clone first, and only `copy_file_range`.
+            for route in [
+                None,
+                Some(("SYQ_TEST_COPY_LOCAL_FS", "local")),
+                Some(("SYQ_TEST_LOCAL_READ_AHEAD", "1")),
+            ] {
                 let t = Tmp::new();
                 let new = prng(3 << 20, 79);
                 write(&t.path("src/file"), &new);
                 write(&t.path("dst/file"), &prng(5 << 20, 80));
                 let mut command = in_place_copy(&t, update);
-                if local {
-                    // Clones first, where that is possible.
-                    command.env("SYQ_TEST_COPY_LOCAL_FS", "local");
-                }
                 let out = command
+                    .envs(route)
                     .env("SYQ_TEST_DESTINATION_ZFS", zfs)
                     .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"))
                     .env("SYQ_TEST_COPY_LOCAL_CLONES", t.path("clones"))
                     .run()
                     .unwrap();
                 assert_output_ok(&out);
-                let case = format!("update {update}, {zfs}, local {local}");
+                let case = format!("update {update}, {zfs}, {route:?}");
                 assert!(read(&t.path("dst/file")) == new, "{case}");
                 let asked = fs::read_to_string(t.path("settled")).unwrap();
                 let expected = if zfs == "synced" {
