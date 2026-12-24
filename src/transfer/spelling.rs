@@ -411,28 +411,15 @@ impl Way {
     }
 }
 
-/// How much two names that look alike are so: most if they differ only in how letters are
-/// composed, and least if not only in that and in case.
-pub(crate) fn likeness(one: &[u8], other: &[u8]) -> u8 {
-    let decomposed = |name| {
-        let name = std::str::from_utf8(name).ok()?;
-        Some(DecomposingNormalizerBorrowed::new_nfd().normalize(name))
-    };
-    let (Some(one), Some(other)) = (decomposed(one), decomposed(other)) else {
-        return 0;
-    };
-    let in_case = in_one_case(&one).eq(in_one_case(&other));
-    u8::from(in_case) + u8::from(one == other)
-}
-
-/// `letter` in the other case, if that is another letter in the same alphabet.
+/// `letter` in the other case, if that is another letter in the same alphabet, and known
+/// everywhere as well.
 fn other_case(letter: char) -> Option<char> {
     let cases = letter.to_lowercase().chain(letter.to_uppercase());
     let mut others = cases.filter(|other| *other != letter);
     let other = others.next().filter(|_| others.next().is_none())?;
-    let same =
-        alphabet(other) == alphabet(letter) && other.to_lowercase().eq(letter.to_lowercase());
-    same.then_some(other)
+    let one = letter.to_string();
+    let way = Way::between(one.as_bytes(), other.to_string().as_bytes());
+    way.map(|_| other)
 }
 
 /// Whether `letter` has been in Unicode since 2.0, and is not a special case. Then all
@@ -462,7 +449,7 @@ fn alphabet(letter: char) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_at, likeness, spelling, Alike, Way};
+    use super::{letter_at, spelling, Alike, Way};
 
     #[test]
     fn names_that_are_one_somewhere_get_one_number() {
@@ -508,20 +495,6 @@ mod tests {
         let [one, other] = names.map(|name| alike.number(7, name));
         assert_eq!(one, other);
         assert_eq!(Way::between(names[0], names[1]), None);
-    }
-
-    #[test]
-    fn the_most_alike_differs_in_composition_only() {
-        for (one, other, much) in [
-            ("\u{e9}\u{fe0f}", "e\u{301}\u{fe0f}", 2),
-            ("\u{e9}", "E\u{301}", 1),
-            ("file", "FILE", 1),
-            ("file", "file.", 0),
-            ("\u{fe0f}\u{e9}", "\u{e9}\u{fe0f}", 0),
-        ] {
-            assert_eq!(likeness(one.as_bytes(), other.as_bytes()), much, "{one:?}");
-        }
-        assert_eq!(likeness(b"\xc9", b"\xe9"), 0);
     }
 
     #[test]
@@ -672,6 +645,8 @@ mod tests {
             // One that changes into another alphabet, or into two letters.
             ("\u{ff}\u{e0}", "\u{ff}\u{c0}", &["\u{ff}\u{c0}"]),
             ("\u{df}\u{e0}", "\u{df}\u{c0}", &["\u{df}\u{c0}"]),
+            // Unicode has a capital for the second only since version 16.
+            ("\u{100}\u{19b}", "\u{101}\u{19b}", &["\u{101}\u{19b}"]),
             ("e\u{301}", "\u{e9}", &[]),
         ] {
             let way = Way::between(one.as_bytes(), other.as_bytes()).unwrap();

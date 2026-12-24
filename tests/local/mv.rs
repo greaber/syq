@@ -1745,6 +1745,17 @@ fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
     // One of two was there in another case, and with another link.
     let there = there("$folded", ["File", "other"]);
     case(&["1", "=file", "=other", "file."], FOLDED, &there, true);
+    // Another name looks like them, which is an entry of its own here.
+    let dotless = ["Images/1", "images/1", "\u{131}mages/2"];
+    case(&dotless, FOLDED, "", false);
+    case(&dotless, FOLDED, numbers, false);
+    // Unicode has got a capital for the second letter, which this may not know.
+    let new = ["\u{100}\u{19b}", "\u{101}\u{19b}"];
+    case(&new, FOLDED, "", false);
+    // A directory that is there under two names, though case counts.
+    let mounted = "mkdir -p $plain/s/A $plain/s/a; mount --bind $plain/s/A $plain/s/a";
+    case(&["A/x", "a/x"], PLAIN, mounted, false);
+    case(&["A/x", "a/y"], PLAIN, mounted, true);
     // Only some leave out what is at the end of these.
     case(&["a", "a.", "a "], FOLDED, "", true);
     // Large directories are listed in parts, and what is in one can come in between.
@@ -1770,6 +1781,7 @@ fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
             rm -rf at/folded/* at/plain/*; unset SYQ_TEST_UNTRUSTED_LINK_COUNTS
             cd $case; eval "$(cat before)"
             eval "$syq mv -q $(cat arguments)" 2>errors; ended=$?; cat errors >&2
+            umount $plain/s/a 2>/dev/null
             there=some; [ $ended != 0 ] || there=$(find $folded $plain ! -type d | wc -l)
             told=$(grep -c 'are one entry' errors); left=$(find s ! -type d 2>/dev/null | wc -l)
             echo "${case#cases/}: exit $ended, $told told, $left left, $there there"

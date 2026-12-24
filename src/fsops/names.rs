@@ -2,12 +2,14 @@
 
 use super::*;
 use crate::proto::NameVerdict;
-use crate::transfer::spelling::{likeness, Alike, Way};
+use crate::transfer::spelling::{Alike, Way};
 use anyhow::ensure;
 use std::collections::BTreeSet;
 
 /// Judge each group of `paths` beneath `root`, of which `groups` has the sizes. From
 /// `minimum` paths on, several threads look at them.
+///
+/// Two names are only told apart by evidence. If there is none, they are one.
 pub(crate) fn judge_names(
     root: &Arc<Root>,
     mut paths: &[PathBytes],
@@ -24,27 +26,41 @@ pub(crate) fn judge_names(
         let (group, rest) = paths.split_at(size);
         paths = rest;
         let found: Vec<_> = found.by_ref().take(size).collect();
-        let missing = found.iter().position(Option::is_none);
-        verdicts.push(match missing {
-            Some(at) => NameVerdict::Missing(at as u32),
-            None => NameVerdict::Apart,
+        if let Some(at) = found.iter().position(Option::is_none) {
+            verdicts.push(NameVerdict::Missing(at as u32));
+            continue;
+        }
+        let sets = with_one_number(root, group, &found)?;
+        let certain = sets.iter().find(|set| set.certain);
+        verdicts.push(match certain.map(|set| &set.members[..]) {
+            Some([one, other, ..]) => NameVerdict::One(*one as u32, *other as u32),
+            _ => NameVerdict::Apart,
         });
-        if missing.is_none() && !have_own_numbers(root, group, &found)? {
-            unsure.push((verdicts.len() - 1, group));
+        if certain.is_none() && !sets.is_empty() {
+            unsure.push((verdicts.len() - 1, group, sets));
         }
     }
     ensure!(paths.is_empty(), "names without a group");
     // If a directory does not take yet another spelling of a name for it, it takes none.
-    let others = unsure.iter().map(|(_, group)| other_spelling(group));
+    let others = unsure.iter().map(|(_, group, _)| other_spelling(group));
     let others: Vec<_> = others.collect();
     let known: Vec<_> = others.iter().flatten().cloned().collect();
     let mut known = look_up(root, &known, minimum)?.into_iter();
-    for ((verdict, group), other) in unsure.into_iter().zip(others) {
+    let mut sets = Vec::new();
+    for ((verdict, group, found), other) in unsure.into_iter().zip(others) {
         if other.is_some() && known.next().flatten().is_none() {
             continue;
         }
-        if let Some((one, other)) = same_place(root, group)? {
-            verdicts[verdict] = NameVerdict::One(one as u32, other as u32);
+        sets.extend(found.into_iter().map(|set| (verdict, group, set)));
+    }
+    let directories = same_directories(root, &sets, minimum)?;
+    let sets = sets.into_iter();
+    let all = sets.map(|(verdict, group, set)| Routes::new(verdict, group, set, &directories));
+    let mut all: Vec<_> = all.collect();
+    follow(root, &mut all)?;
+    for routes in all {
+        if let Some((one, other)) = routes.same_place() {
+            verdicts[routes.verdict] = NameVerdict::One(one as u32, other as u32);
         }
     }
     Ok(verdicts)
@@ -57,24 +73,74 @@ fn look_up(root: &Arc<Root>, paths: &[PathBytes], minimum: usize) -> Result<Vec<
     found.into_iter().collect()
 }
 
-/// Whether the inode numbers show that no two of `paths` are one entry.
-fn have_own_numbers(root: &Root, paths: &[PathBytes], found: &[Option<Entry>]) -> Result<bool> {
-    let mut seen = HashSet::new();
-    for (path, entry) in paths.iter().zip(found.iter().flatten()) {
+/// Some of the names in a group, which inode numbers do not tell apart.
+struct WithOneNumber {
+    members: Vec<usize>,
+    /// They share a number, rather than that numbers mean nothing.
+    numbered: bool,
+    /// They cannot be several links, so they are one entry.
+    certain: bool,
+}
+
+/// Those of `paths` that share an inode number, or all if numbers mean nothing.
+fn with_one_number(
+    root: &Root,
+    paths: &[PathBytes],
+    found: &[Option<Entry>],
+) -> Result<Vec<WithOneNumber>> {
+    let mut sets: HashMap<_, WithOneNumber> = HashMap::new();
+    for (at, entry) in found.iter().flatten().enumerate() {
         let profile = match root.known_profile(entry.dev) {
             Some(profile) => profile,
             None => {
-                let parent = root.open_directory(&RelativePath::new(split_name(path).0)?)?;
+                let parent = split_name(&paths[at]).0;
+                let parent = root.open_directory(&RelativePath::new(parent)?)?;
                 root.profile_on(entry.dev, &parent)
             }
         };
         // FAT, which has no links, makes up numbers.
-        let trusted = profile.link_counts_trusted && profile.hard_links;
-        if !trusted || !seen.insert((entry.dev, entry.ino)) {
-            return Ok(false);
+        if !profile.link_counts_trusted || !profile.hard_links {
+            return Ok(vec![WithOneNumber {
+                members: (0..paths.len()).collect(),
+                numbered: false,
+                certain: false,
+            }]);
         }
+        let links = entry.nlink > 1 && entry.kind != Kind::Dir;
+        let set = sets.entry((entry.dev, entry.ino));
+        let set = set.or_insert_with(|| WithOneNumber {
+            members: Vec::new(),
+            numbered: true,
+            certain: true,
+        });
+        set.members.push(at);
+        set.certain &= !links;
     }
-    Ok(true)
+    let sets = sets.into_values().filter(|set| set.members.len() > 1);
+    let mut sets: Vec<_> = sets.collect();
+    sets.sort_unstable_by_key(|set| set.members[0]);
+    Ok(sets)
+}
+
+/// For the directory of each path in a numbered set, the first path of the same one.
+/// Directories have no links, so numbers tell, even if one is mounted in two places.
+fn same_directories(
+    root: &Arc<Root>,
+    sets: &[(usize, &[PathBytes], WithOneNumber)],
+    minimum: usize,
+) -> Result<HashMap<PathBytes, PathBytes>> {
+    let numbered = sets.iter().filter(|(.., set)| set.numbered);
+    let paths = numbered.flat_map(|(_, group, set)| set.members.iter().map(|at| &group[*at]));
+    let directories: BTreeSet<_> = paths.map(|path| split_name(path).0.to_vec()).collect();
+    let directories: Vec<_> = directories.into_iter().collect();
+    let found = look_up(root, &directories, minimum)?;
+    let mut first = HashMap::new();
+    let same = directories.iter().zip(&found).map(|(path, entry)| {
+        let entry = entry.as_ref().context("a directory is gone")?;
+        let first = first.entry((entry.dev, entry.ino)).or_insert(path);
+        Ok((path.clone(), first.to_vec()))
+    });
+    same.collect()
 }
 
 /// The directory and the name of a path.
@@ -96,77 +162,144 @@ fn other_spelling(paths: &[PathBytes]) -> Option<PathBytes> {
     Some(join(directory, &other))
 }
 
-/// Two of `paths` that lead to one place, by the names that directories list. Where one
-/// is not listed, it leads to the one that looks like it.
-fn same_place(root: &Root, paths: &[PathBytes]) -> Result<Option<(usize, usize)>> {
-    let mut alike = Alike::new();
-    let names = paths.iter().map(|path| path.split(|byte| *byte == b'/'));
-    let names: Vec<Vec<_>> = names.map(Iterator::collect).collect();
-    let above = |level: &usize| {
-        names
-            .iter()
-            .all(|it| it.get(*level) == names[0].get(*level))
-    };
-    let first = (0..names[0].len()).take_while(above).count();
-    let mut places = vec![names[0][..first].join(&b'/'); paths.len()];
-    let levels = names.iter().map(Vec::len).max().unwrap_or(0);
-    for level in first..levels {
-        let mut directories: HashMap<PathBytes, Vec<usize>> = HashMap::new();
-        for (at, place) in places.iter().enumerate() {
-            if names[at].len() > level {
-                directories.entry(place.clone()).or_default().push(at);
-            }
-        }
-        for (directory, members) in directories {
-            let wanted: Vec<_> = members.iter().map(|at| names[*at][level]).collect();
-            let listed = listed_names(root, &directory, &wanted, &mut alike)?;
-            for (at, name) in members.into_iter().zip(listed) {
-                places[at] = join(&directory, &name);
-            }
-        }
-        // What leads to different directories does not meet again.
-        if places.iter().collect::<HashSet<_>>().len() == places.len() {
-            return Ok(None);
-        }
-    }
-    let mut seen = HashMap::new();
-    for (at, place) in places.iter().enumerate() {
-        if let Some(other) = seen.insert(place, at) {
-            return Ok(Some((other, at)));
-        }
-    }
-    Ok(None)
+/// Where some paths of a group lead, by the names that directories list.
+struct Routes<'a> {
+    verdict: usize,
+    members: Vec<usize>,
+    /// What their paths consist of.
+    names: Vec<Vec<&'a [u8]>>,
+    /// The first part in which two of them differ.
+    first: usize,
+    /// Where each leads as far as they have been followed.
+    places: Vec<PathBytes>,
+    /// Nothing more can change whether two lead to one place.
+    settled: bool,
 }
 
-/// The names in the list of `directory` that `names` lead to.
-fn listed_names(
-    root: &Root,
-    directory: &[u8],
-    names: &[&[u8]],
-    alike: &mut Alike,
-) -> Result<Vec<PathBytes>> {
-    let mut listed: HashMap<_, BTreeSet<PathBytes>> = HashMap::new();
-    for name in names {
-        listed.entry(alike.number(0, name)).or_default();
+/// The names in a directory by their numbers (`Alike`), if they were looked for.
+type Listed = HashMap<u64, BTreeSet<PathBytes>>;
+
+impl<'a> Routes<'a> {
+    /// `directories` has another path of the same directory for those of a numbered set.
+    fn new(
+        verdict: usize,
+        group: &'a [PathBytes],
+        set: WithOneNumber,
+        directories: &HashMap<PathBytes, PathBytes>,
+    ) -> Self {
+        let paths = set.members.iter().map(|at| &group[*at]);
+        let names = paths.map(|path| path.split(|byte| *byte == b'/').collect());
+        let mut names: Vec<Vec<&[u8]>> = names.collect();
+        let (first, places) = if set.numbered {
+            let last = names.iter().map(Vec::len).max().unwrap_or(1) - 1;
+            for names in &mut names {
+                let name = names.pop();
+                names.clear();
+                names.resize(last, &[]);
+                names.extend(name);
+            }
+            let paths = set.members.iter().map(|at| split_name(&group[*at]).0);
+            (last, paths.map(|path| directories[path].clone()).collect())
+        } else {
+            let same = |part: &usize| names.iter().all(|it| it.get(*part) == names[0].get(*part));
+            let first = (0..names[0].len()).take_while(same).count();
+            (first, vec![names[0][..first].join(&b'/'); names.len()])
+        };
+        Self {
+            verdict,
+            places,
+            settled: names.iter().all(|names| names.len() == first),
+            members: set.members,
+            names,
+            first,
+        }
     }
-    root.visit_directory_names(&RelativePath::new(directory)?, |name| {
-        if let Some(listed) = listed.get_mut(&alike.number(0, name)) {
-            listed.insert(name.to_vec());
+
+    /// The directory in which the part of each path is to be looked for, and that part.
+    fn wanted(&self, part: usize) -> impl Iterator<Item = (&PathBytes, &'a [u8])> {
+        let open = !self.settled && part >= self.first;
+        let names = self.places.iter().zip(&self.names).filter(move |_| open);
+        names.filter_map(move |(place, names)| Some((place, *names.get(part)?)))
+    }
+
+    /// Follow each path by one part, by what its directory lists. A name that is not in
+    /// the list leads to one that looks like it.
+    fn follow(
+        &mut self,
+        part: usize,
+        listed: &HashMap<PathBytes, Listed>,
+        alike: &mut Alike,
+    ) -> Result<()> {
+        if self.settled || part < self.first {
+            return Ok(());
         }
-    })?;
-    let found = names.iter().map(|name| {
-        let listed = &listed[&alike.number(0, name)];
-        if listed.contains(*name) {
-            return Ok(name.to_vec());
+        let before = self.places.clone();
+        for (at, names) in self.names.iter().enumerate() {
+            let Some(name) = names.get(part) else {
+                continue;
+            };
+            let listed = &listed[&before[at]][&alike.number(0, name)];
+            let found = match listed.first() {
+                _ if listed.contains(*name) => *name,
+                Some(only) if listed.len() == 1 => &only[..],
+                Some(_) => {
+                    // It can lead to each of them, and so can another path.
+                    let mut others = (0..before.len()).filter(|other| *other != at);
+                    if let Some(other) = others.find(|other| before[*other] == before[at]) {
+                        self.places[other] = before[at].clone();
+                        self.places[at] = before[at].clone();
+                        self.settled = true;
+                        return Ok(());
+                    }
+                    *name
+                }
+                None => {
+                    let path = join(&before[at], name);
+                    bail!("{} is not listed", crate::output::display_name(&path));
+                }
+            };
+            self.places[at] = join(&before[at], found);
         }
-        // The most alike, if there are several.
-        let found = listed.iter().max_by_key(|other| likeness(name, other));
-        found.cloned().with_context(|| {
-            let path = join(directory, name);
-            format!("{} is not listed", crate::output::display_name(&path))
-        })
-    });
-    found.collect()
+        // What leads to different directories does not meet again.
+        let places: HashSet<_> = self.places.iter().collect();
+        self.settled = places.len() == self.places.len();
+        Ok(())
+    }
+
+    /// Two members of the group that lead to one place.
+    fn same_place(&self) -> Option<(usize, usize)> {
+        let mut seen = HashMap::new();
+        let mut places = self.places.iter().zip(&self.members);
+        places.find_map(|(place, at)| Some((*seen.insert(place, at)?, *at)))
+    }
+}
+
+/// Follow all paths to their ends. Each directory is read at most once.
+fn follow(root: &Root, all: &mut [Routes]) -> Result<()> {
+    let mut alike = Alike::new();
+    let parts = all.iter().flat_map(|routes| &routes.names).map(Vec::len);
+    for part in 0..parts.max().unwrap_or(0) {
+        let mut listed: HashMap<PathBytes, Listed> = HashMap::new();
+        for (directory, name) in all.iter().flat_map(|routes| routes.wanted(part)) {
+            let number = alike.number(0, name);
+            let listed = match listed.get_mut(directory) {
+                Some(listed) => listed,
+                None => listed.entry(directory.clone()).or_default(),
+            };
+            listed.entry(number).or_default();
+        }
+        for (directory, listed) in &mut listed {
+            root.visit_directory_names(&RelativePath::new(directory)?, |name| {
+                if let Some(listed) = listed.get_mut(&alike.number(0, name)) {
+                    listed.insert(name.to_vec());
+                }
+            })?;
+        }
+        for routes in &mut *all {
+            routes.follow(part, &listed, &mut alike)?;
+        }
+    }
+    Ok(())
 }
 
 impl FsOps {
@@ -244,6 +377,21 @@ mod tests {
         }
     }
 
+    /// Where paths of groups lead, by the names that directories list.
+    fn same_places(root: &Root, groups: &[Vec<PathBytes>]) -> Result<Vec<Option<(usize, usize)>>> {
+        let sets = groups.iter().map(|group| WithOneNumber {
+            members: (0..group.len()).collect(),
+            numbered: false,
+            certain: false,
+        });
+        let groups = groups.iter().zip(sets).enumerate();
+        let none = HashMap::new();
+        let all = groups.map(|(at, (group, set))| Routes::new(at, group, set, &none));
+        let mut all: Vec<_> = all.collect();
+        follow(root, &mut all)?;
+        Ok(all.iter().map(Routes::same_place).collect())
+    }
+
     /// What is not listed leads to what looks like it, as where case does not count.
     #[test]
     fn names_lead_to_what_directories_list() {
@@ -256,21 +404,43 @@ mod tests {
             (&["A/B/x", "a/B/x"], &["A/b/x", "a/b/x"], None),
             // The first and the last of three.
             (&["A/x", "A/x."], &["A/x", "A/x.", "a/x"], Some((0, 2))),
-            // One was there in another case. The other is more like itself.
-            (&["File", "file."], &["file", "file."], None),
-            // The list has accents apart, as on a Mac.
+            (&["\u{e9}"], &["\u{e9}", "e\u{301}"], Some((0, 1))),
+            // Nobody knows to which of two a name leads. So it can be to either.
             (
-                &["e\u{301}\u{fe0f}", "\u{fe0f}e\u{301}"],
-                &["\u{e9}\u{fe0f}", "\u{fe0f}\u{e9}"],
+                &["Images", "\u{131}mages"],
+                &["Images", "images"],
+                Some((0, 1)),
+            ),
+            (&["File", "file."], &["file", "file."], Some((1, 0))),
+            // That does not matter to one that is in another directory.
+            (
+                &["A/File", "A/f\u{131}le", "a/file"],
+                &["A/file", "a/file"],
                 None,
             ),
-            (&["\u{e9}"], &["\u{e9}", "e\u{301}"], Some((0, 1))),
         ] {
             let (_directory, root) = root_with(listed);
-            let found = same_place(&root, &bytes(paths)).unwrap();
+            let found = same_places(&root, &[bytes(paths)]).unwrap();
+            let ordered = |(one, other): (usize, usize)| (one.min(other), one.max(other));
+            let [found, same] = [found[0], same].map(|same| same.map(ordered));
             assert_eq!(found, same, "{listed:?} {paths:?}");
         }
         let (_directory, root) = root_with(&["x"]);
-        assert!(same_place(&root, &bytes(&["y", "Y"])).is_err());
+        assert!(same_places(&root, &[bytes(&["y", "Y"])]).is_err());
+    }
+
+    /// Groups that part at different depths go through the same directories together.
+    #[test]
+    fn groups_are_followed_together() {
+        let (_directory, root) = root_with(&["A/x", "A/y", "A/B/z", "A/b/z"]);
+        let groups = [
+            bytes(&["A/x", "a/x"]),
+            bytes(&["A/y", "A/Y"]),
+            bytes(&["A/B/z", "A/b/z"]),
+            bytes(&["a/B/z", "A/B/z"]),
+            bytes(&["A/x", "a/y"]),
+        ];
+        let same = [Some((0, 1)), Some((0, 1)), None, Some((0, 1)), None];
+        assert_eq!(same_places(&root, &groups).unwrap(), same);
     }
 }

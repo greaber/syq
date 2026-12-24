@@ -3617,8 +3617,21 @@ impl RestrictedAuthority {
                     ino: metadata.ino,
                 });
             }
-            Request::PruneLookup { paths } | Request::JudgeNames { paths, .. } => {
+            Request::PruneLookup { paths } => {
                 for path in paths {
+                    self.check_observation_path(path)?;
+                }
+            }
+            Request::JudgeNames { paths, .. } => {
+                // This reads the directories that they are in, but tells nothing about
+                // other names there. A mapping names all that may be looked at.
+                if self.mapping.is_some() {
+                    bail!("mapping grants do not authorize judging names");
+                }
+                for path in paths {
+                    if *path == self.destination {
+                        bail!("only names in the destination are judged");
+                    }
                     self.check_observation_path(path)?;
                 }
             }

@@ -4581,8 +4581,10 @@ fn names_are_only_judged_where_the_authority_allows() {
         panic!("names not judged: {response:?}")
     };
     assert_eq!(verdicts, [proto::NameVerdict::Missing(1)]);
-    let mut outside = names([&file, &root.join("other")]);
-    assert!(authority.authorize(&mut outside, false).is_err());
+    for outside in [&root.join("other"), &target] {
+        let mut outside = names([&file, outside]);
+        assert!(authority.authorize(&mut outside, false).is_err());
+    }
 }
 
 #[test]
