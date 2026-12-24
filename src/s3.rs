@@ -7,6 +7,7 @@ mod aws;
 mod cancel;
 mod checksum;
 mod client;
+pub(crate) use client::path::{serve as serve_path, Gateway};
 pub(crate) mod compare;
 mod delete;
 mod diagnostics;
@@ -305,6 +306,8 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    pub gateway: Option<Arc<Gateway>>,
+    pub source_gateway: Option<Arc<Gateway>>,
 }
 impl Options {
     fn for_bucket(bucket: String, service: prefix::Service) -> Self {
@@ -328,6 +331,8 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            gateway: None,
+            source_gateway: None,
         }
     }
 
@@ -347,6 +352,8 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
+            gateway: self.source_gateway.clone(),
+            source_gateway: None,
             extra_destination_paths: Vec::new(),
             ..self.clone()
         })
@@ -557,7 +564,8 @@ impl Options {
         ] {
             let allowed = match id {
                 // How this machine reaches the server.
-                "rsh" | "syq_path" | "no_bootstrap" | "pscope" => server,
+                "rsh" | "syq_path" | "no_bootstrap" | "pscope" => server || explicit("data_via"),
+                "no_tcp" | "tcp_ports" | "tcp_congestion" => explicit("data_via"),
                 "delegated_operands_b64" | "relay_results" => started_elsewhere,
                 _ => false,
             };

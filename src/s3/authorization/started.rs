@@ -40,7 +40,7 @@ pub(crate) fn request(args: &crate::cli::Args) -> Result<Request> {
 
 /// Refuse headers that carry a customer-provided encryption key (SSE-C):
 /// the server makes the storage requests, so the key would go to it.
-fn refuse_customer_keys(options: &crate::s3::Options) -> Result<()> {
+pub(crate) fn refuse_customer_keys(options: &crate::s3::Options) -> Result<()> {
     let customer_key = options
         .headers
         .iter()

@@ -553,6 +553,8 @@ impl Signer {
             prefix: super::prefix::DEFAULT.into(),
             credentials,
             source_service: None,
+            gateway: None,
+            source_gateway: None,
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;

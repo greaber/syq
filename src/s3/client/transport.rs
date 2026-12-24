@@ -72,6 +72,14 @@ pub(in crate::s3) fn http_client_for(
     tls: Option<rustls::ClientConfig>,
     short_of_memory: bool,
 ) -> SharedHttpClient {
+    SharedHttpClient::new(transport(ahead, tls, short_of_memory))
+}
+
+pub(super) fn transport(
+    ahead: Arc<Ahead>,
+    tls: Option<rustls::ClientConfig>,
+    short_of_memory: bool,
+) -> impl HttpConnector + HttpClient + Clone {
     let connect = Connect::new(ahead.clone(), tls, short_of_memory);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     ahead.opens_with(move |to, turn| {
@@ -88,12 +96,12 @@ pub(in crate::s3) fn http_client_for(
             .pool_max_idle_per_host(idle)
             .build(connect.clone())
     };
-    SharedHttpClient::new(Transport {
+    Transport {
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
         ahead,
-    })
+    }
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is

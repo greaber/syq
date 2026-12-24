@@ -1,0 +1,184 @@
+//! One duplex link. SSH already provides authentication. TCP uses the same
+//! authenticated records as a native data connection, with a new key for
+//! each attempt. A forwarded connection also has an end-to-end record layer.
+use crate::{
+    bwlimit::BandwidthLimit,
+    tcp_records::{random_bytes, Cipher, RecordReader, RecordWriter, KEY_LEN, RECORD_MAX},
+};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::process::Child;
+use std::sync::mpsc;
+use std::time::Duration;
+
+pub(super) type Input = Box<dyn Read + Send>;
+pub(super) type Output = Box<dyn Write + Send>;
+
+// Never derive Debug or include these messages in diagnostics. Keys only
+// travel in the identity-checked SSH session that started each helper.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Key([u8; KEY_LEN]);
+impl Key {
+    pub fn fresh() -> Self {
+        Self(random_bytes(KEY_LEN).try_into().unwrap())
+    }
+}
+
+pub(super) struct Login(pub Child);
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Lifetime {
+    pub(super) logins: Vec<Login>,
+    pub(super) sockets: Vec<TcpStream>,
+}
+impl Drop for Lifetime {
+    fn drop(&mut self) {
+        for socket in &self.sockets {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+pub(crate) struct Pipe {
+    pub input: Input,
+    pub output: Output,
+    pub lifetime: Lifetime,
+}
+
+impl Pipe {
+    pub(super) fn plain(
+        input: impl Read + Send + 'static,
+        output: impl Write + Send + 'static,
+    ) -> Self {
+        Self {
+            input: Box::new(input),
+            output: Box::new(output),
+            lifetime: Lifetime::default(),
+        }
+    }
+
+    pub(super) fn tcp(stream: TcpStream, congestion: Option<&str>) -> Result<Self> {
+        stream.set_nodelay(true)?;
+        crate::conn::configure_tcp_congestion(&stream, congestion)?;
+        let mut pipe = Self::plain(stream.try_clone()?, stream.try_clone()?);
+        pipe.lifetime.sockets.push(stream);
+        Ok(pipe)
+    }
+
+    pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
+        self.input = Box::new(RecordReader::new(
+            self.input,
+            Some(Cipher::new(&key.0, 0, u8::from(!initiator))),
+        ));
+        self.output = Box::new(RecordWriter::new(
+            self.output,
+            Some(Cipher::new(&key.0, 0, u8::from(initiator))),
+        ));
+        self
+    }
+
+    pub(super) fn paced(mut self, rate: u64) -> Self {
+        if rate != 0 {
+            self.output = Box::new(Paced {
+                inner: self.output,
+                budget: BandwidthLimit::new(rate),
+            });
+        }
+        self
+    }
+
+    pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {
+        for socket in &self.lifetime.sockets {
+            socket.set_read_timeout(value)?;
+            socket.set_write_timeout(value)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn hello(&mut self) -> Result<()> {
+        self.output.write_all(b"syq link\n")?;
+        self.output.flush()?;
+        Ok(())
+    }
+    pub(super) fn check(&mut self) -> Result<()> {
+        let mut bytes = [0; 9];
+        self.input.read_exact(&mut bytes)?;
+        ensure!(&bytes == b"syq link\n", "unexpected peer on syq data path");
+        Ok(())
+    }
+
+    pub(super) fn relay(self, other: Self) -> Result<()> {
+        // Either closed half ends the session. Dropping the lifetimes shuts
+        // down sockets and reaps SSH clients, including on an I/O failure.
+        let (done, ended) = mpsc::channel();
+        for (input, output) in [(self.input, other.output), (other.input, self.output)] {
+            let done = done.clone();
+            std::thread::Builder::new()
+                .name("data-forward".into())
+                .spawn(move || {
+                    let _ = done.send(pump(input, output));
+                })?;
+        }
+        drop(done);
+        ended.recv()??;
+        Ok(())
+    }
+
+    /// The rest of syq uses blocking SSH and record I/O. Bound the handoff
+    /// to the asynchronous multiplexer with a socket pair in each session.
+    pub(crate) fn into_async(self) -> Result<(tokio::net::UnixStream, Lifetime)> {
+        let (client, bridge) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        let out = bridge.try_clone()?;
+        std::thread::Builder::new()
+            .name("data-in".into())
+            .spawn(move || {
+                let _ = pump(self.input, &out);
+                let _ = out.shutdown(Shutdown::Both);
+            })?;
+        std::thread::Builder::new()
+            .name("data-out".into())
+            .spawn(move || {
+                let _ = pump(&bridge, self.output);
+                let _ = bridge.shutdown(Shutdown::Both);
+            })?;
+        Ok((tokio::net::UnixStream::from_std(client)?, self.lifetime))
+    }
+}
+
+fn pump(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut buf = vec![0; RECORD_MAX];
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        output.write_all(&buf[..read])?;
+        output.flush()?;
+    }
+}
+
+struct Paced {
+    inner: Output,
+    budget: BandwidthLimit,
+}
+impl Write for Paced {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(self.budget.request_bytes() as usize);
+        self.budget.wait(n as u64);
+        self.inner.write_all(&data[..n])?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}

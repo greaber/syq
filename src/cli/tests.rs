@@ -2472,6 +2472,7 @@ mod coordinator_argv_roundtrip {
                 },
             route:
                 state::CopyRoute {
+                    path: data_path,
                     coordinate_at,
                     relay,
                     detach,
@@ -2810,6 +2811,7 @@ mod coordinator_argv_roundtrip {
             ctx()
         );
         assert_eq!(*coordinate_at, CoordinateAt::Auto);
+        assert!(data_path.is_none());
         assert!(!*relay);
         assert!(!*detach);
         assert_eq!(*peer_auth, PeerAuth::Restricted);
