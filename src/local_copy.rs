@@ -3,6 +3,7 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::OnceLock;
 use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
 
@@ -31,26 +32,25 @@ impl Zfs {
     /// A sandbox can hide this, so it is looked up before one is applied, too.
     pub(crate) fn here() -> Self {
         static HERE: OnceLock<Zfs> = OnceLock::new();
-        *HERE.get_or_init(|| {
-            // A container can hide this as an empty file or directory.
-            let modules = std::path::Path::new("/sys/module");
-            let set = |name: &str| {
-                let path = modules.join("zfs/parameters").join(name);
-                let value = std::fs::read_to_string(path).ok()?;
-                value.trim_ascii().parse().ok().map(|value: i64| value != 0)
-            };
-            let seen = |module| modules.join(module).is_dir();
-            Self {
-                loaded: match (seen("zfs"), seen("kernel")) {
-                    (true, _) => Some(true),
-                    // There is always the other one.
-                    (false, true) => Some(false),
-                    (false, false) => None,
-                },
-                clones: set("zfs_bclone_enabled"),
-                syncs: set("zfs_dmu_offset_next_sync"),
-            }
-        })
+        *HERE.get_or_init(|| Self::among(Path::new("/sys/module")))
+    }
+    fn among(modules: &Path) -> Self {
+        // A container can hide a file or directory as an empty one.
+        let set = |name: &str| {
+            let path = modules.join("zfs/parameters").join(name);
+            let value = std::fs::read_to_string(path).ok()?;
+            value.trim_ascii().parse().ok().map(|value: i64| value != 0)
+        };
+        // There is always this one.
+        let visible = modules.join("kernel").is_dir();
+        Self {
+            loaded: match modules.join("zfs").try_exists() {
+                Ok(false) => visible.then_some(false),
+                found => found.ok(),
+            },
+            clones: set("zfs_bclone_enabled"),
+            syncs: set("zfs_dmu_offset_next_sync"),
+        }
     }
     /// Both files are on filesystems with these types.
     fn before(self, types: [u32; 2]) -> Before {
@@ -387,6 +387,40 @@ fn shared_extents(file: &File, offset: u64, length: u64) -> Option<Vec<(u64, u64
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn what_is_hidden_of_zfs_is_not_taken_for_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::test_support::tempdir().unwrap();
+        let modules = temp.path();
+        let parameters = modules.join("zfs/parameters");
+        let found = || {
+            let zfs = Zfs::among(modules);
+            (zfs.loaded, zfs.clones, zfs.syncs)
+        };
+        // Nothing of any module.
+        assert_eq!(found(), (None, None, None));
+        std::fs::create_dir(modules.join("kernel")).unwrap();
+        assert_eq!(found(), (Some(false), None, None));
+        std::fs::create_dir(modules.join("zfs")).unwrap();
+        assert_eq!(found(), (Some(true), None, None));
+        std::fs::create_dir(&parameters).unwrap();
+        std::fs::write(parameters.join("zfs_bclone_enabled"), "1\n").unwrap();
+        std::fs::write(parameters.join("zfs_dmu_offset_next_sync"), "").unwrap();
+        assert_eq!(found(), (Some(true), Some(true), None));
+        std::fs::write(parameters.join("zfs_bclone_enabled"), "0\n").unwrap();
+        std::fs::write(parameters.join("zfs_dmu_offset_next_sync"), "1\n").unwrap();
+        assert_eq!(found(), (Some(true), Some(false), Some(true)));
+        // It is there, but may not be looked at. Nothing is hidden from root.
+        if unsafe { libc::geteuid() } != 0 {
+            let allow =
+                |mode| std::fs::set_permissions(modules, PermissionsExt::from_mode(mode)).unwrap();
+            allow(0);
+            let hidden = found();
+            allow(0o700);
+            assert_eq!(hidden, (None, None, None));
+        }
+    }
 
     #[test]
     fn zfs_is_asked_before_it_clones() {
