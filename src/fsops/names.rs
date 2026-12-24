@@ -66,9 +66,7 @@ pub(crate) fn judge_names(
     let mut all: Vec<_> = all.collect();
     follow(root, &mut all)?;
     for routes in all {
-        verdicts[routes.verdict] = match routes.judge() {
-            // It is not certain if there is another that looks like them.
-            Some(NameVerdict::One(one, other)) if secret => NameVerdict::Unsure(one, other),
+        verdicts[routes.verdict] = match routes.judge(secret) {
             Some(verdict) => verdict,
             None if routes.numbered => continue,
             None => NameVerdict::Alone,
@@ -307,8 +305,17 @@ impl<'a> Routes<'a> {
         Ok(())
     }
 
-    /// What it says about the group if two of them lead to one place, or can do so.
-    fn judge(&self) -> Option<NameVerdict> {
+    /// What it says about the group if two of them lead to one place, or can do so. Which two,
+    /// and whether that is certain, can depend on others there. If these are a `secret`, it
+    /// is always the same.
+    fn judge(&self, secret: bool) -> Option<NameVerdict> {
+        self.find().map(|verdict| match secret {
+            true => NameVerdict::Unsure(0, 1),
+            false => verdict,
+        })
+    }
+
+    fn find(&self) -> Option<NameVerdict> {
         let member = |at: usize| self.members[at] as u32;
         if let Some((one, other)) = self.unsure {
             return Some(NameVerdict::Unsure(member(one), member(other)));
@@ -368,7 +375,7 @@ impl FsOps {
     }
 }
 
-/// They need a file system where case counts, which those of most Macs are not.
+/// These need a file system where case counts, which those of most Macs are not.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -486,7 +493,11 @@ mod tests {
     }
 
     /// What the names that directories list say about groups.
-    fn listed(root: &Root, groups: &[Vec<PathBytes>]) -> Result<Vec<Option<NameVerdict>>> {
+    fn listed(
+        root: &Root,
+        groups: &[Vec<PathBytes>],
+        secret: bool,
+    ) -> Result<Vec<Option<NameVerdict>>> {
         let sets = groups.iter().map(|group| WithOneNumber {
             members: (0..group.len()).collect(),
             numbered: false,
@@ -498,7 +509,7 @@ mod tests {
         let all = groups.map(|(at, (group, set))| Routes::new(at, group, set, &none));
         let mut all: Vec<_> = all.collect();
         follow(root, &mut all)?;
-        Ok(all.iter().map(Routes::judge).collect())
+        Ok(all.iter().map(|routes| routes.judge(secret)).collect())
     }
 
     /// What is not listed leads to what looks like it, as where case does not count.
@@ -536,11 +547,29 @@ mod tests {
             ),
         ] {
             let (_directory, root) = root_with(there);
-            let found = listed(&root, &[bytes(paths)]).unwrap();
+            let found = listed(&root, &[bytes(paths)], false).unwrap();
             assert_eq!(found, [verdict], "{there:?} {paths:?}");
         }
         let (_directory, root) = root_with(&["x"]);
-        assert!(listed(&root, &[bytes(&["y", "Y"])]).is_err());
+        assert!(listed(&root, &[bytes(&["y", "Y"])], false).is_err());
+    }
+
+    /// A restricted sender hears the same whether there is one more name like its own.
+    #[test]
+    fn a_secret_name_changes_nothing() {
+        for (there, paths) in [
+            (["File"], &["file", "File"][..]),
+            (["File"], &["File", "file"]),
+            (["FILE"], &["File", "file"]),
+            (["FILe"], &["file", "FILe", "File"]),
+        ] {
+            for more in [&[][..], &["FiLE"], &["FiLE", "FIlE"]] {
+                let (_directory, root) = root_with(&[&there[..], more].concat());
+                let found = listed(&root, &[bytes(paths)], true).unwrap();
+                let same = [Some(NameVerdict::Unsure(0, 1))];
+                assert_eq!(found, same, "{there:?} {more:?} {paths:?}");
+            }
+        }
     }
 
     /// Groups that part at different depths go through the same directories together.
@@ -555,7 +584,10 @@ mod tests {
             bytes(&["A/x", "a/y"]),
         ];
         let one = Some(NameVerdict::One(0, 1));
-        assert_eq!(listed(&root, &groups).unwrap(), [one, one, None, one, None]);
+        assert_eq!(
+            listed(&root, &groups, false).unwrap(),
+            [one, one, None, one, None]
+        );
     }
 
     /// Samba takes a name for another only if it does not have that name itself. So the other
