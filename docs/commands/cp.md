@@ -224,7 +224,7 @@ ignored paths, partial files, or
 If you press Ctrl-C while syq prunes on a server, or the connection breaks, up
 to 16,000 more of the planned deletions can still happen. Syq sends them ahead
 so that a distant server doesn't have to wait for each batch. It's usually
-fewer, because the server starts no further batch once it notices that the
+fewer, because the server starts no further deletion once it notices that the
 connection is closed. In a copy between two servers it can be more, since the
 server that runs the copy goes on until it notices that you're gone. The output
 and the results may not list all of these deletions. Run the copy again to
@@ -368,6 +368,10 @@ or `--as-fd`. The second example waits for a writer and saves its bytes as the
 regular file `saved/incoming.fifo`. Syq reads or writes from a descriptor's
 current position and never truncates it. Progress and `-v` output go to
 standard error, so descriptor 2 cannot carry a payload.
+
+Some files have contents although their size is shown as 0, such as those in
+`/proc` and documents on some rclone mounts. Syq refuses to copy or move them by
+name. Copy one with `syq cp --src-fd 0 --as NAME < FILE`.
 
 ### Completion and failures
 

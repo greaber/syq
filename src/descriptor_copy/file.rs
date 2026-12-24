@@ -386,6 +386,12 @@ impl FileSession {
             }
             let file = leaf.open_read()?;
             let original = file.metadata()?;
+            if original.len() == 0
+                && crate::fsops::file_system_of(&file)
+                    .map_or(true, |file_system| file_system.may_understate_sizes())
+            {
+                crate::fsops::refuse_understated_size(&file)?;
+            }
             (file, None, original)
         };
         Ok(Self {

@@ -1634,6 +1634,28 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// Only a missing helper can be at home on another machine. A source that has
+/// gone, as a named pipe that is opened by its path can, is missing there too.
+#[test]
+fn a_worker_tells_a_missing_helper_from_a_missing_file() {
+    use crate::descriptor_broker::NoHelper;
+    let missing = || anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound));
+    let refused = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused));
+    for (error, no_helper) in [
+        (missing().context(NoHelper), true),
+        (refused.context(NoHelper), true),
+        (missing().context("open source"), false),
+    ] {
+        let answer = worker_failure(&error.context("initialize source worker"));
+        assert_eq!(
+            matches!(&answer, Response::EndpointError(e) if e.io_kind == Some(WireIoKind::NotFound)),
+            no_helper,
+            "{answer:?}"
+        );
+        assert_eq!(matches!(answer, Response::Err(_)), !no_helper);
+    }
+}
+
 #[test]
 fn rejected_source_ticket_is_not_acknowledged_as_ready() {
     let selected = crate::test_support::tempdir().unwrap();
@@ -1683,7 +1705,9 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
         .unwrap();
     assert!(matches!(
         reader.read_msg::<Response>().unwrap(),
-        Response::Err(error) if error.contains("initialize source worker")
+        Response::EndpointError(error)
+            if error.io_kind == Some(crate::proto::WireIoKind::NotFound)
+                && error.message.contains("initialize source worker")
     ));
     server.join().unwrap();
 }
@@ -2834,7 +2858,7 @@ fn a_restricted_receiver_admits_batches_sent_together_one_by_one() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_receiver_whose_client_left_starts_no_further_batch() {
+fn a_receiver_whose_client_left_removes_nothing_more() {
     let tree = crate::test_support::tempdir().unwrap();
     let markers = crate::test_support::tempdir().unwrap();
     let [ready, go_on] = hold_request("apply", markers.path());
@@ -2855,16 +2879,17 @@ fn a_receiver_whose_client_left_starts_no_further_batch() {
     control.socket.shutdown(std::net::Shutdown::Write).unwrap();
     wait_until(&|| control.read_all.load(std::sync::atomic::Ordering::SeqCst));
     std::fs::write(&go_on, b"").unwrap();
+    // The batch under way had removed nothing yet, and says so.
+    assert_eq!(control.answer(), Ran(vec![false]));
     control.server.join().unwrap().unwrap();
-    // The one under way ended.
-    assert_eq!(files.map(|path| path.exists()), [false, true, true, true]);
+    assert!(files.iter().all(|path| path.exists()));
 }
 
 /// A copy to a receiving name is served by a process that handles signals
 /// itself and closes its connections when it can.
 #[cfg(debug_assertions)]
 #[test]
-fn a_service_that_gets_a_signal_starts_no_further_batch() {
+fn a_service_that_gets_a_signal_removes_nothing_more() {
     use crate::process::CommandExt as _;
     // The signal is for the whole process.
     const CHILD: &str = "SYQ_TEST_SERVICE_SIGNAL_CHILD";
@@ -2872,7 +2897,7 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture"])
-                .arg("server::tests::a_service_that_gets_a_signal_starts_no_further_batch")
+                .arg("server::tests::a_service_that_gets_a_signal_removes_nothing_more")
                 .env(CHILD, signal.to_string())
                 .status_guarded()
                 .unwrap();
@@ -2905,10 +2930,11 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
     assert_eq!(unsafe { libc::raise(signal) }, 0);
     assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     std::fs::write(&go_on, b"").unwrap();
-    // The one under way is answered. The connection is still open here.
-    assert_eq!(control.answer(), Ran(vec![true]));
+    // The one under way had removed nothing yet, and says so. The connection
+    // is still open here.
+    assert_eq!(control.answer(), Ran(vec![false]));
     wait_until(&|| control.server.is_finished() || !b.exists());
-    assert_eq!([a, b].map(|path| path.exists()), [false, true]);
+    assert_eq!([a, b].map(|path| path.exists()), [true, true]);
     control.server.join().unwrap().unwrap();
 }
 

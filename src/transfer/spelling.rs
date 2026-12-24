@@ -226,7 +226,7 @@ impl Alike {
     }
 
     /// The number of a directory, or of all that `path` comes through.
-    pub(super) fn path(&mut self, path: &[u8]) -> u64 {
+    pub(crate) fn path(&mut self, path: &[u8]) -> u64 {
         let names = path.split(|byte| *byte == b'/');
         let names = names.filter(|name| !name.is_empty());
         names.fold(0, |number, name| self.number(number, name))

@@ -3052,6 +3052,54 @@ pub(crate) fn time_preserving_test_authority_of(
     authority
 }
 
+/// A client that is gone, or a signal, can stop a batch of removals halfway.
+/// What the receiver signs is what became of each entry.
+#[test]
+fn a_batch_stopped_halfway_is_recorded_entry_by_entry() {
+    use std::sync::atomic::AtomicUsize;
+    const COUNT: usize = 1_000;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let target = temporary.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let names: Vec<String> = (0..COUNT).map(|i| format!("{i:04}")).collect();
+    for name in &names {
+        fs::write(target.join(name), b"").unwrap();
+    }
+    let (secret, recipient) = results_recipient();
+    let mut authority = deleting_test_authority(temporary.path(), COUNT as u64);
+    authority.rules.copy.limits.max_entries = COUNT as u64;
+    authority.rules.results_recipient = recipient;
+    let mut reader = start_results(&authority, secret);
+    let unlink = |name: &String| Op::Unlink {
+        path: path_bytes(&target.join(name)),
+    };
+    let mut request = Request::Apply {
+        ops: names.iter().map(unlink).collect(),
+    };
+    let settlement = authority.authorize(&mut request, false).unwrap();
+    let mut ops = authority.test_ops();
+    let asked = AtomicUsize::new(0);
+    ops.stop_removals_when(move || asked.fetch_add(1, Ordering::Relaxed) >= COUNT / 4);
+    let response = ops.handle(&request);
+    authority.settle(settlement, &response);
+    let results = finish_results(&authority, &mut reader);
+    let mut recorded = results.changes();
+    recorded.sort_by(|a, b| a.1.cmp(&b.1));
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let left = target.join(name).exists();
+            let outcome = if left { "failed" } else { "succeeded" };
+            ("delete".into(), name.clone().into_bytes(), outcome.into())
+        })
+        .collect();
+    assert_eq!(recorded, expected);
+    let gone = expected
+        .iter()
+        .filter(|change: &&(String, _, String)| change.2 == "succeeded");
+    assert_eq!(gone.count(), COUNT / 4);
+}
+
 /// An authority that admits so many deletions, for other modules' tests.
 pub(crate) fn deleting_test_authority(root: &Path, deletions: u64) -> RestrictedAuthority {
     let mut authority = test_authority(root, DeletionPolicy::DeleteDestinationOnly, 1 << 20);

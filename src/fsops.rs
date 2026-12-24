@@ -1271,6 +1271,12 @@ impl FsOps {
         self.stop.clone()
     }
 
+    /// Start on no further removal once `stop` says so, also within a request:
+    /// those that are left fail.
+    pub(crate) fn stop_removals_when(&mut self, stop: impl Fn() -> bool + Send + Sync + 'static) {
+        self.deletions = Some(crate::deletion::Batch::until(stop));
+    }
+
     /// Whether a Finalize was answered as one that already published its
     /// file since this was last asked: it changed nothing.
     pub(crate) fn take_finalize_repeated(&mut self) -> bool {
@@ -4036,10 +4042,12 @@ impl FsOps {
             let results: Vec<ApplyResult> = self
                 .deletions
                 .get_or_insert_with(Default::default)
-                .run(selected)
+                .run_until_stopped(selected)
                 .map(|results| {
+                    let results = results.into_iter().map(|result| {
+                        result.unwrap_or_else(|| Err(anyhow!("not removed: the receiver stopped")))
+                    });
                     results
-                        .into_iter()
                         .map(|result| {
                             result
                                 .map(|()| Applied::Done)
