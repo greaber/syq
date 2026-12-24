@@ -76,6 +76,13 @@ pub(crate) fn clean_up(deadline: std::time::Instant) {
     }
 }
 
+/// The process can end while another thread does this, so `clean_up` has to
+/// know of the directory until it is gone.
+fn remove_noted(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+    unregister_signal_cleanup(path);
+}
+
 fn unregister_signal_cleanup(path: &Path) {
     if let Some(paths) = SIGNAL_CLEANUP_PATHS.get() {
         paths
@@ -119,7 +126,7 @@ impl SignalCleanedDir {
 
 impl Drop for SignalCleanedDir {
     fn drop(&mut self) {
-        unregister_signal_cleanup(self.0.path());
+        remove_noted(self.0.path());
     }
 }
 
@@ -736,7 +743,7 @@ impl Drop for PrivateBroker {
         if let Some(listener) = self.listener_thread.take() {
             let _ = listener.join();
         }
-        unregister_signal_cleanup(self.socket_dir.path());
+        remove_noted(self.socket_dir.path());
     }
 }
 
