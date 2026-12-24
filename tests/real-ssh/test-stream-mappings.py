@@ -38,7 +38,7 @@ def path(name):
     return dict(encoding='utf-8', value=name)
 
 
-def run(directory, upload, options, payloads, *, abort=False, skipped=False):
+def run(directory, upload, options, payloads, *, abort=False, skipped=False, env=None):
     manifest = directory / 'manifest'
     manifest.write_text(''.join(json.dumps(dict(src=dict(stream=i) if upload else path(str(i)),
                                                  dst=path(str(i)) if upload else dict(stream=i))) + '\n'
@@ -51,7 +51,8 @@ def run(directory, upload, options, payloads, *, abort=False, skipped=False):
                                     '--results-fd', str(results.fileno()),
                                     '--stream-concurrency', '2', *options],
                                    pass_fds=(right.fileno(), results.fileno()),
-                                   stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True, env=dict(os.environ, SYQ_DEBUG='1'))
+                                   stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
+                                   env=dict(os.environ if env is None else env, SYQ_DEBUG='1'))
         right.close()
         started, completed, jobs = set(), set(), []
         def worker(index, descriptors):

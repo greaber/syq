@@ -667,6 +667,9 @@ fn run() {
         && std::env::var_os(remote_to_remote::REPORT_OTHER_BUILD).is_some_and(|value| value == "1");
     let prepared = match path {
         Some(pipe) => data_path::attach(&mut args, pipe),
+        // The stream mapping opens its control and results channels
+        // before any helper starts. Report path setup errors on them.
+        None if args.streams.mapping_fd.is_some() => Ok(()),
         None => data_path::prepare(&mut args),
     };
     let result = if let Err(error) = prepared {

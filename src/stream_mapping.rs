@@ -86,9 +86,10 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             .enable_all()
             .build()?;
         let mut shared = args.clone();
-        if let Some(options) = &args.storage.options {
+        crate::data_path::prepare(&mut shared)?;
+        if let Some(options) = &shared.storage.options {
             shared.storage.authorization =
-                runtime.block_on(crate::s3::authorization::connect(args, options))?;
+                runtime.block_on(crate::s3::authorization::connect(&shared, options))?;
         }
         let args = &shared;
         let resources = copy::session::Resources::new(args);

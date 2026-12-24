@@ -28,10 +28,14 @@ REMOTE = '/tmp/syq-server-storage'
 PAYLOAD = b'server-storage!!' * (1024 * 1024)
 
 
+def storage_options(endpoint=None):
+    return ['--s3-profile', 'server-storage-test', '--s3-endpoint', endpoint or ENDPOINT,
+            '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0']
+
+
 def syq(arguments, *, ok=True, endpoint=None, timeout=120):
     """Run `syq cp` on the runner, which signs with the fixture's profile."""
-    command = ['syq', 'cp', '--s3-profile', 'server-storage-test', '--s3-endpoint', endpoint or ENDPOINT,
-               '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0', *arguments]
+    command = ['syq', 'cp', *storage_options(endpoint), *arguments]
     result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, env=profile_only())
     assert (result.returncode == 0) == ok, (command, result)
     assert 'X-Amz-Signature' not in result.stdout + result.stderr, 'a signed URL reached the output'
@@ -86,6 +90,27 @@ def data_paths(root, prefix):
     for item in tree.rglob('*'):
         if item.is_file():
             assert (restored / item.relative_to(tree)).read_bytes() == item.read_bytes(), item
+
+    print('case: storage pipes and stream mappings through two helpers', flush=True)
+    key = prefix + '/pipe'
+    payload = (tree / 'nested/17').read_bytes()
+    common = ['syq', 'cp', *storage_options(), *via, '--quiet']
+    subprocess.run([*common, '--src-fd', '0', '--to', 's3://' + BUCKET, '--as', key],
+                   env=profile_only(), input=payload, check=True, timeout=60)
+    result = subprocess.run([*common, '--from', 's3://' + BUCKET, key, '--as-fd', '1'],
+                            env=profile_only(), stdout=subprocess.PIPE, check=True, timeout=60)
+    assert result.stdout == payload
+    spec = importlib.util.spec_from_file_location('stream_checks', '/usr/local/libexec/syq-test-stream-mappings.py')
+    streams = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(streams)
+    stream_keys = prefix + '/mapping'
+    payloads = [b'', os.urandom(16385), PAYLOAD] + [os.urandom(4096) for _ in range(32)]
+    upload = [*storage_options(), *via, '--to', 's3://' + BUCKET, '--into', stream_keys]
+    download = [*storage_options(), *via, '--from', 's3://' + BUCKET + '/' + stream_keys]
+    streams.run(root, True, upload, payloads, env=profile_only())
+    streams.run(root, True, [*upload, '--if-exists=keep'], payloads, skipped=True, env=profile_only())
+    streams.run(root, True, upload, [b'partial', b'bad'], abort=True, env=profile_only())
+    streams.run(root, False, download, payloads, env=profile_only())
 
     print('case: an SSH endpoint uses a separate storage helper in both directions', flush=True)
     syq(['--from', 'source', '--srcs-in', REMOTE + '/dataset', '--data-via', 'destination',

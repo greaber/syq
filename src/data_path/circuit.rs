@@ -8,7 +8,7 @@ use super::{
 use crate::{
     cli::{Args, Location, NativeEndpoint, SourceSelection},
     conn::Endpoint,
-    destination::{read_framed, write_framed},
+    destination::{read_framed, write_framed, DeadlineIo},
     process::CommandExt as _,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 
 const CONTROL_LIMIT: usize = 1 << 20;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+// Allow interactive login before the greeting. Thereafter an exchange
+// can include both accepting and authenticating a new connection.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn until<T>(inner: &mut T, deadline: Instant) -> DeadlineIo<'_, T> {
+    DeadlineIo {
+        inner,
+        deadline,
+        cancelled: Some(&crate::process::signals::operation_is_cancelled),
+    }
+}
 
 // The greeting is identical on every control channel, and checked by both
 // parties before they decode any private message.
@@ -296,9 +308,15 @@ pub(crate) fn receive() -> Result<Pipe> {
     if let Some(key) = key {
         pipe = pipe.encrypted(key, true);
     }
+    confirm(&mut pipe)?;
+    Ok(pipe.paced(bwlimit))
+}
+
+fn confirm(pipe: &mut Pipe) -> Result<()> {
+    pipe.timeout(Some(CONTROL_TIMEOUT))?;
     pipe.hello()?;
     pipe.check().context("confirm data path")?;
-    Ok(pipe.paced(bwlimit))
+    pipe.timeout(None)
 }
 
 pub(crate) fn serve() -> Result<()> {
@@ -372,19 +390,27 @@ impl Remote {
                         .stdout(Stdio::piped())
                         .spawn_guarded()?,
                 );
-                if let Err(error) = check_identity(BufReader::new(login.0.stdout.as_mut().unwrap()))
-                {
+                if let Err(error) = identify(&mut login.0) {
                     // Bootstrap is only safe before setup. A later failure must
                     // never retry any part of the actual transfer.
-                    if login.0.try_wait()?.is_none() {
-                        login.0.stdin.take();
-                    }
-                    if crate::remote_helper::needs_install(login.0.wait()?.code()) {
-                        return Ok(None);
+                    login.0.stdin.take();
+                    let until = Instant::now() + SETUP_TIMEOUT;
+                    loop {
+                        if let Some(status) = login.0.try_wait()? {
+                            if crate::remote_helper::needs_install(status.code()) {
+                                return Ok(None);
+                            }
+                            break;
+                        }
+                        if Instant::now() >= until
+                            || crate::process::signals::operation_is_cancelled()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     return Err(error);
                 }
-                send_identity(login.0.stdin.as_mut().unwrap())?;
                 Ok(Some(Self {
                     login,
                     host: host.clone(),
@@ -401,21 +427,26 @@ impl Remote {
 }
 
 fn identify(child: &mut Child) -> Result<()> {
-    check_identity(BufReader::new(
+    check_identity(BufReader::new(until(
         child.stdout.as_mut().context("missing setup channel")?,
-    ))?;
-    send_identity(child.stdin.as_mut().context("missing setup channel")?)
+        Instant::now() + LOGIN_TIMEOUT,
+    )))?;
+    send_identity(&mut until(
+        child.stdin.as_mut().context("missing setup channel")?,
+        Instant::now() + CONTROL_TIMEOUT,
+    ))
 }
 
 fn call(child: &mut Child, message: CommandMessage) -> Result<Option<Address>> {
+    let deadline = Instant::now() + CONTROL_TIMEOUT;
     write_framed(
-        child.stdin.as_mut().unwrap(),
+        &mut until(child.stdin.as_mut().unwrap(), deadline),
         &message,
         CONTROL_LIMIT,
         "data path request",
     )?;
     let reply: Answer = read_framed(
-        child.stdout.as_mut().unwrap(),
+        &mut until(child.stdout.as_mut().unwrap(), deadline),
         CONTROL_LIMIT,
         "data path reply",
     )?;
@@ -558,6 +589,12 @@ fn establish(
             }
             Peer::Here(&mut local).call(CommandMessage::Reset)?;
             nodes[0].call(CommandMessage::Reset)?;
+            if !args.quiet {
+                crate::output::diagnostic!(
+                    "syq: using SSH for the link to {} (TCP setup failed: {error:#})",
+                    hops[0].0.label()
+                );
+            }
             stdio = true;
         }
     }
@@ -614,7 +651,6 @@ fn establish(
     if let Some(key) = key {
         pipe = pipe.encrypted(key, true);
     }
-    pipe.hello()?;
-    pipe.check().context("confirm data path")?;
+    confirm(&mut pipe)?;
     Ok(Start::Local(pipe.paced(bwlimit)))
 }
