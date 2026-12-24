@@ -132,6 +132,7 @@ impl HttpConnector for Store {
             .split_once('-')
             .unwrap();
         let range = from.parse().unwrap()..to.parse::<u64>().unwrap() + 1;
+        assert!(!range.is_empty(), "{range:?}");
         let nth = {
             let mut asked = self.asked.lock().unwrap();
             asked.push(range.clone());
@@ -318,10 +319,16 @@ async fn download_by(
 
 #[tokio::test(start_paused = true)]
 async fn whatever_connections_do_all_bytes_arrive_in_order() {
-    for fault in ["", "silent", "breaks", "refuses", "sums"] {
+    let faults = ["", "silent", "breaks", "refuses", "sums"];
+    // An object may also have only so many requests at once.
+    let cases = faults.map(|fault| [(fault, false), (fault, true)]).concat();
+    for (fault, limited) in cases {
         let mut taken_over = 0;
         for seed in 0..40 {
-            let (asked, took) = download(copy(seed, "20", random(fault))).await.unwrap();
+            let mut copy = copy(seed, "20", random(fault));
+            copy.0.options.automatic_concurrency = !limited;
+            copy.0.options.concurrency = PARTS as usize;
+            let (asked, took) = download(copy).await.unwrap();
             taken_over += asked.iter().filter(|range| range.start % PART != 0).count();
             // A connection that crawls would take 16 seconds for a part.
             let most = match fault {
@@ -425,6 +432,17 @@ async fn a_request_goes_on_if_others_cannot_help() {
         let (_, took) = crawls("1", first, refused_once).await.unwrap();
         assert!((3.0..5.0).contains(&took), "{took}");
     }
+    // It also counts if the first one breaks off meanwhile.
+    let breaks = || Reply {
+        breaks: Some(38_000),
+        ..usual()
+    };
+    let refused_once = |nth| Reply {
+        refuses: (nth == 0).then_some(10),
+        ..usual()
+    };
+    let (_, took) = crawls("1", breaks, refused_once).await.unwrap();
+    assert!((10.0..11.0).contains(&took), "{took}");
 }
 
 /// So a copy takes no longer than without them if one request is only somewhat slow, also if just
@@ -597,7 +615,7 @@ async fn an_answer_that_pauses_each_time_does_not_lead_to_ever_more_requests() {
     }
 }
 
-/// One may break off while another one behind it was told to wait.
+/// One may break off while another one behind it was told to wait, or an earlier one.
 #[tokio::test(start_paused = true)]
 async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
     let (engine, object, data, _) = copy(1, "1", |_, _, _| usual());
@@ -611,6 +629,7 @@ async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
             size: 1000,
             chunks: receiver,
             first: None,
+            twice: 0,
             begun: false,
             _task: JoinSet::new(),
             _ahead: None,
@@ -623,8 +642,15 @@ async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
             delay,
         })
     };
-    for seconds in [[0, 20, 2], [20, 0, 0], [0, 0, 0]] {
+    for (earlier, seconds) in [
+        (0, [0, 20, 2]),
+        (0, [20, 0, 0]),
+        (0, [0; 3]),
+        (30, [0, 20, 2]),
+    ] {
         let flight = Arc::new(slot.flight(PART, PART, false, false).unwrap());
+        flight.gives_away(1000);
+        flight.takes_back(PART - 1000, Some(Duration::from_secs(earlier)));
         let rests = seconds.map(|seconds| rest(vec![Ok(data.slice(..9)), failure(seconds)]));
         let source = Source {
             client: engine.client.clone(),
@@ -639,7 +665,7 @@ async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
             start: 0,
             flight: flight.clone(),
             rests: rests.into(),
-            twice: 0,
+            beyond: 0,
             source: source.into(),
         };
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
@@ -651,7 +677,8 @@ async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
             shared.poll_chunk(&mut cx),
             Poll::Ready(Some(Err(_)))
         ));
-        let longest = Duration::from_secs(*seconds.iter().max().unwrap());
+        let longest = seconds.into_iter().chain([earlier]).max().unwrap();
+        let longest = Duration::from_secs(longest);
         assert_eq!(flight.failed_behind(), Some((longest, true)));
     }
 }
@@ -681,6 +708,27 @@ async fn slow_answers_do_not_take_longer_with_others() {
         }
         assert!(took[1] < 1.1 * took[0], "{slots} {one_in} {took:?}");
     }
+}
+
+/// If its object may have no more requests, nothing comes while another one waits for the same
+/// answer.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_was_slow_to_be_answered_is_not_replaced() {
+    let mut took = [0.0; 2];
+    for (took, retries) in took.iter_mut().zip(["0", "1"]) {
+        let replies = |nth, _: &Range<u64>, _: &Random| Reply {
+            after: Some(if nth < 11 { 30 } else { 600 }),
+            speed: if nth < 11 { FAST } else { FAST / 10 },
+            ..usual()
+        };
+        let mut copy = copy(1, retries, replies);
+        copy.0.options.automatic_concurrency = false;
+        copy.0.options.concurrency = 12;
+        let asked;
+        (asked, *took) = download_by(PART, &copy).await.unwrap();
+        assert_eq!(asked.len(), PARTS as usize, "{asked:?}");
+    }
+    assert!(took[1] < took[0] + 0.05, "{took:?}");
 }
 
 /// Some services send the checksum of all of an object with a part of it.
@@ -802,14 +850,65 @@ impl http_body::Body for Giving {
     }
 }
 
+/// Others may begin or break off just when the first request has brought all by itself.
 #[tokio::test(start_paused = true)]
-async fn an_end_can_be_given_away_while_it_comes() {
-    for (piece, keeps) in [(5000, 1), (5000, 4999), (5000, 5000), (1, 1), (900_000, 7)] {
-        let (engine, object, data, _) = copy(3, "20", random(""));
+async fn nobody_waits_for_others_once_all_is_there() {
+    for breaks in [Some(0), Some(8000), None] {
+        let replies = move |_, _: &Range<u64>, _: &Random| Reply {
+            speed: SLOW,
+            breaks,
+            ..usual()
+        };
+        let (engine, object, data, asked) = copy(3, "20", replies);
         let slot = engine.tuning.requests.acquire().await;
         let flight = Arc::new(slot.flight(PART, PART, false, false).unwrap());
         let own = SdkBody::from_body_1_x(Giving {
-            data: data.slice(PART as usize..2 * PART as usize),
+            data: data.slice(..PART as usize),
+            flight: flight.clone(),
+            piece: 400_000,
+            keeps: 1000,
+        });
+        let source = Source {
+            client: engine.client.clone(),
+            bucket: "bucket".into(),
+            object,
+            version: None,
+            cancelled: engine.cancelled.clone(),
+        };
+        let mut body = shared(ByteStream::new(own).into(), 0, flight, source.into());
+        let mut brought = 0;
+        while brought < PART as usize {
+            brought += body.next().await.unwrap().unwrap().len();
+        }
+        // The file may take a while to write.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.len() == 1 && asked[0] == (1000..PART), "{asked:?}");
+        let ends = tokio::time::timeout(Duration::from_millis(1), body.next());
+        assert!(ends.await.unwrap().is_none(), "{breaks:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_can_be_given_away_while_it_comes() {
+    let all = PART as usize;
+    let cases = [
+        (5000, 1),
+        (5000, 4999),
+        (5000, 5000),
+        (1, 1),
+        (900_000, 7),
+        (all, 7),
+    ];
+    // The first request goes on, or its object may have no more.
+    let cases = cases.map(|case| [(case, false), (case, true)]).concat();
+    for ((piece, keeps), replaced) in cases {
+        let (engine, object, data, asked) = copy(3, "20", random(""));
+        let slot = engine.tuning.requests.acquire().await;
+        let flight = Arc::new(slot.flight(PART, PART, false, replaced).unwrap());
+        let data = data.slice(all..2 * all);
+        let own = SdkBody::from_body_1_x(Giving {
+            data: data.clone(),
             flight: flight.clone(),
             piece,
             keeps,
@@ -824,10 +923,14 @@ async fn an_end_can_be_given_away_while_it_comes() {
         let answer = ByteStream::new(own).into();
         let body = shared(answer, PART, flight.clone(), source.into());
         let bytes = body.collect().await.unwrap().into_bytes();
-        assert!(
-            bytes == data.slice(PART as usize..2 * PART as usize),
+        assert!(bytes == data, "{piece} {keeps} {replaced}");
+        assert!(flight.brought() >= keeps, "{piece} {keeps} {replaced}");
+        // Nobody asks for what came meanwhile.
+        let asked = asked.lock().unwrap().len();
+        assert_eq!(
+            asked,
+            usize::from(replaced && piece < all),
             "{piece} {keeps}"
         );
-        assert!(flight.brought() >= keeps, "{piece} {keeps}");
     }
 }

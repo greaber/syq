@@ -1310,7 +1310,8 @@ impl Engine {
                     // checksum has yet to confirm.
                     let slow = e.is::<SlowRead>() && !checked;
                     let goes_on = failed_behind.map_or(slow, |(_, unsure)| !unsure);
-                    drop(flight);
+                    // Others that were to help may have been told so.
+                    let quiet = flight.map_or(Duration::ZERO, |flight| flight.quiet());
                     output.flush().await?;
                     self.check_cancelled()?;
                     if !goes_on {
@@ -1339,7 +1340,7 @@ impl Engine {
                             };
                             let delay = retry_delay
                                 .unwrap_or_else(|| crate::s3::retry::delay(attempt, false));
-                            self.back_off(slot, delay).await;
+                            self.back_off(slot, delay.max(quiet)).await;
                         }
                         attempt += 1;
                     }

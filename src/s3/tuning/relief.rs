@@ -8,9 +8,9 @@
 //! the rest of the copy could be. A new connection would get as little of the path as the slow
 //! ones. It is only opened for that if nobody else is about to be done.
 //!
-//! The request for that range goes on up to there, and beyond until the other one has begun.
-//! So little is lost if its connection turns out to be faster than it looked, if it was the
-//! whole path that had got slow, or if the other one is late or never answered.
+//! The request for that range goes on up to there, and beyond until the other one has got
+//! further. So nothing is lost if its connection turns out to be faster than it looked, if it
+//! was the whole path that had got slow, or if the other one is late or never answered.
 //!
 //! Requests that are not answered yet get no help. The service may take long to find the
 //! object, and then it would for another one as well.
@@ -43,7 +43,7 @@ const LOSES: f64 = (1 << 20) as f64;
 /// A connection with at least this share of the usual speed moves what it keeps while the
 /// other one moves the end. What the latter brings then waits in memory for what is before
 /// it, so it gets this much at most, and all of them together so much. A slower connection
-/// only goes on until the other one has begun.
+/// only goes on until the other one has caught up.
 const USEFUL: f64 = 0.5;
 const AHEAD: u64 = 8 << 20;
 /// No more than this share of the memory, either.
@@ -210,6 +210,8 @@ struct Pace {
 struct Stand {
     alone: f64,
     rest: f64,
+    /// How long it took to be answered.
+    wait: f64,
     pace: Pace,
     /// Whether its speed is what it moved of late, and not only what is usual.
     told: bool,
@@ -311,9 +313,11 @@ impl Flying {
             speed: told.unwrap_or(usual),
             gains: if gains { PACKET / (round * round) } else { 0.0 },
         };
+        let wait = progress.began?.saturating_duration_since(self.sent);
         Some(Stand {
             alone: pace.takes(rest),
             rest,
+            wait: wait.as_secs_f64(),
             pace,
             told: told.is_some(),
             chance,
@@ -356,9 +360,17 @@ impl Flying {
     }
 }
 
+impl Other {
+    /// It replaces the one that stands so, and is not answered sooner. Nothing comes meanwhile.
+    fn after(self, stand: &Stand) -> Self {
+        let delay = self.delay.max(stand.wait);
+        Self { delay, ..self }
+    }
+}
+
 impl Stand {
     /// Whether the request goes on while another one brings the end, instead of only until that
-    /// one is answered.
+    /// one has caught up.
     fn is_useful(&self, usual: f64) -> bool {
         !self.flying.heir.replaced && self.pace.speed >= USEFUL * usual
     }
@@ -432,7 +444,10 @@ fn by_now(usual: f64, stands: &[Stand]) -> f64 {
 fn replace(stands: Vec<Stand>, usual: f64, new: Other) -> Vec<Share> {
     let late = stands.into_iter().take_while(|it| it.alone > new.soon);
     let hopeless = late.filter(|it| !it.chance && !it.is_useful(usual));
-    let shares = hopeless.filter_map(|it| it.share(usual, new, 0.0));
+    let shares = hopeless.filter_map(|it| {
+        let new = new.after(&it);
+        it.share(usual, new, 0.0)
+    });
     shares.map(|share| Share { own: true, ..share }).collect()
 }
 
@@ -544,6 +559,10 @@ impl Relief {
             if idle == 0 && !all_are_slow {
                 break;
             }
+            let other = match few || stand.flying.heir.replaced {
+                true => other.after(&stand),
+                false => other,
+            };
             let rest = stand.rest;
             let Some(share) = stand.share(usual, other, room) else {
                 continue;
@@ -772,8 +791,8 @@ impl Flight {
         let beyond = progress.bytes.checked_sub(progress.until);
         (beyond, progress.given.take())
     }
-    /// The request ends, as another one has begun with what comes next, or replaces it. Returns
-    /// how much of that it has brought as well.
+    /// The request ends, as another one brings what comes next, or replaces it. Returns how much
+    /// of that this one has brought as well.
     pub fn ends(&self) -> u64 {
         let mut progress = self.progress();
         progress.over.get_or_insert_with(Instant::now);
@@ -787,20 +806,28 @@ impl Flight {
         self.progress().waits = false;
     }
     /// It is to bring the first `size` bytes of what it had given away after all. Another one has
-    /// `failed` before it brought any of them, and the service should be left alone for so long.
+    /// `failed` before it got any further, and the service should be left alone for so long.
     pub fn takes_back(&self, size: u64, failed: Option<Duration>) {
         let mut progress = self.progress();
         (progress.until, progress.waits) = (progress.until + size, false);
         if let Some(delay) = failed {
             progress.vain += 1;
             progress.keeps |= progress.vain >= VAIN;
-            progress.quiet = Some(Instant::now() + delay);
+            progress.quiet = progress.quiet.max(Some(Instant::now() + delay));
         }
+    }
+    /// For how long the service should still be left alone, as it told others that were to help.
+    pub fn quiet(&self) -> Duration {
+        let until = self.progress().quiet;
+        until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
     }
     /// A request for what this one gave away has failed, after all in front of that came. The
     /// service should be left alone for the `delay`. If it is `unsure`, what has been passed on
     /// may be wrong: only all of it together could have shown that.
     pub fn fails_behind(&self, delay: Duration, unsure: bool) {
+        let delay = delay.max(self.quiet());
         self.progress().failed_behind = Some((delay, unsure));
     }
     pub fn failed_behind(&self) -> Option<(Duration, bool)> {
@@ -809,8 +836,7 @@ impl Flight {
     /// Whether no new request may take its place now: others bring some of it, or have been told
     /// to leave the service alone.
     pub fn goes_on(&self) -> bool {
-        let quiet = self.progress().quiet;
-        self.shares() || quiet.is_some_and(|until| Instant::now() < until)
+        self.shares() || !self.quiet().is_zero()
     }
     /// Whether it has ended, and others bring the rest.
     pub fn waits_for_others(&self) -> bool {
