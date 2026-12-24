@@ -47,6 +47,7 @@ const OLDEST: Duration = Duration::from_secs(60);
 /// that time.
 const ANSWER: Duration = Duration::from_secs(20);
 
+/// [`ANSWER`], or less in a test in which none comes.
 pub(super) fn answer_time() -> Duration {
     unanswered().unwrap_or(ANSWER)
 }
@@ -56,7 +57,6 @@ pub(super) fn trial_answer_time() -> Duration {
     unanswered().unwrap_or(super::udp_or_tcp::OPENING)
 }
 
-/// How long to wait in a test in which no answer comes.
 fn unanswered() -> Option<Duration> {
     let seconds = std::env::var("SYQ_TEST_ANSWER_SECONDS").ok();
     let seconds = seconds.filter(|_| cfg!(debug_assertions))?;
