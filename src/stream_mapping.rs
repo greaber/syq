@@ -605,6 +605,17 @@ impl Sessions {
         if args.storage.authorization.is_none() {
             return Ok(());
         }
+        // A single unknown-length upload retains its early disconnect,
+        // even in a mapping with other producers and consumers.
+        let pipeline = pipeline
+            && entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry.src, Endpoint::Callback { size: None })
+                        && entry.dst.path().is_some()
+                })
+                .nth(1)
+                .is_some();
         // The signer combines queued requests into exchanges. Bound the
         // number of blocked signers as well as storage requests, and let
         // each preparation record its own failure for stream_result.

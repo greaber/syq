@@ -172,6 +172,12 @@ fn pump(
         }
         debug_assert!(next.is_none());
         if !items.is_empty() {
+            if crate::process::signals::operation_is_cancelled() {
+                for answer in answers {
+                    let _ = answer.send(Err("stream cancelled".into()));
+                }
+                break;
+            }
             submitted += items.len();
             pending.push_back(answers);
             connection.send(Request::DescriptorCopy(Operation::Batch(items)))?;

@@ -98,9 +98,11 @@ impl Session {
     pub(crate) fn pipeline(&mut self, args: &crate::cli::Args, entries: usize) -> usize {
         // Optional read-ahead must not require more descriptors than an
         // ordinary callback session can use.
-        let Ok(capacity) = super::tuning::small_object_capacity(SHORT as u64) else {
-            return self.objects.available_permits().min(entries);
-        };
+        let capacity = super::tuning::small_object_capacity(SHORT as u64).unwrap_or_else(|_| {
+            args.streams
+                .concurrency
+                .min(self.objects.available_permits())
+        });
         let objects = args
             .transfer
             .tuning_options

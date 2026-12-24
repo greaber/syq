@@ -1,15 +1,25 @@
 //! Keep the destination directory selected before a producer starts. A
 //! directory serves many entries, but each reservation is good only once.
 use super::*;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use crate::rooted::OpenDirectoryKey;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum Key {
+    Shared(OpenDirectoryKey),
+    Private(u64),
+}
+
+struct Ticket {
+    directory: Arc<File>,
+    key: Key,
+    name: Vec<u8>,
+}
 
 #[derive(Default)]
 pub(super) struct Parents {
-    entries: HashMap<u64, (Arc<File>, Vec<u8>)>,
-    directories: HashMap<(u64, u64), Weak<File>>,
+    entries: HashMap<u64, Ticket>,
+    directories: HashMap<Key, Arc<File>>,
     limit: Option<usize>,
 }
 
@@ -19,7 +29,16 @@ impl Parents {
     }
 
     pub fn cancel(&mut self, id: u64) {
-        self.entries.remove(&id);
+        self.remove(id);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Ticket> {
+        let ticket = self.entries.remove(&id)?;
+        // Only this ticket and the directory table still hold the handle.
+        if Arc::strong_count(&ticket.directory) == 2 {
+            self.directories.remove(&ticket.key);
+        }
+        Some(ticket)
     }
 
     /// When pinning an additional directory would take the space of
@@ -37,20 +56,21 @@ impl Parents {
             }
             PinnedPath::Missing(missing) => {
                 let (mut parent, mut components) = missing.into_parts();
-                let name = components.pop_back().context("missing stream filename")?;
-                if !components.is_empty() {
-                    let path =
-                        RelativePath::new(&components.into_iter().collect::<Vec<_>>().join(&b'/'))?;
+                if components.len() > 1 {
+                    let path = RelativePath::new(&components.make_contiguous().join(&b'/'))?;
                     let root = Root::from_nearest_directory(parent, &path, false)?;
-                    parent = root.create_open_directory(&path, 0o777)?;
+                    parent = root
+                        .resolve_parent_creating(&path, 0o777)?
+                        .directory()
+                        .try_clone()?;
                 }
+                let name = components.pop_back().context("missing stream filename")?;
                 (parent, name)
             }
             _ => bail!("expected a stream file or an absent path"),
         };
-        let metadata = directory.metadata()?;
-        let key = (metadata.dev(), metadata.ino());
-        let parent = match self.directories.get(&key).and_then(Weak::upgrade) {
+        let key = OpenDirectoryKey::of(&directory)?.map_or(Key::Private(id), Key::Shared);
+        let parent = match self.directories.get(&key).cloned() {
             Some(shared) => shared,
             None => {
                 let limit = *self.limit.get_or_insert_with(|| {
@@ -69,28 +89,30 @@ impl Parents {
                         / 4
                 });
                 if self.directories.len() >= limit {
-                    self.directories
-                        .retain(|_, parent| parent.strong_count() > 0);
-                    if self.directories.len() >= limit {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 let shared = Arc::new(directory);
-                self.directories.insert(key, Arc::downgrade(&shared));
+                self.directories.insert(key, shared.clone());
                 shared
             }
         };
-        self.entries.insert(id, (parent, name));
+        self.entries.insert(
+            id,
+            Ticket {
+                directory: parent,
+                name,
+                key,
+            },
+        );
         Ok(())
     }
 
     /// Inspect the leaf again to enforce the placement policy at the
     /// actual write, beneath the very same directory as before.
     pub fn take(&mut self, id: u64) -> Result<PinnedPath> {
-        let (directory, name) = self
-            .entries
-            .remove(&id)
-            .context("unknown stream admission")?;
+        let Ticket {
+            directory, name, ..
+        } = self.remove(id).context("unknown stream admission")?;
         OperatorResolver::beneath(&directory, true, OperatorSymlinkPolicy::Refuse)?.resolve(
             &name,
             OperatorFinalComponent::UnpinnedEntry {
