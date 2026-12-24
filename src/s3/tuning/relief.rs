@@ -17,7 +17,10 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 /// All of a smaller request is there soon once it is answered, and says little about how
 /// fast its connection is.
@@ -26,10 +29,11 @@ const LEAST: u64 = 64 << 10;
 const WORTH: f64 = 0.02;
 /// A connection with at least this share of the usual speed moves what it keeps while the
 /// other one moves the end. What the latter brings then waits in memory for what is before
-/// it, so it gets this much at most. A slower connection only goes on until the other one
-/// has begun.
+/// it, so it gets this much at most, and all of them together so much. A slower connection
+/// only goes on until the other one has begun.
 const USEFUL: f64 = 0.25;
-const AHEAD: f64 = (8 << 20) as f64;
+const AHEAD: u64 = 8 << 20;
+const AHEAD_IN_ALL: usize = 64 << 20;
 /// A request's speed is what it moved in so many round trips, and seconds at least.
 const ROUNDS: f64 = 3.0;
 const SPAN: f64 = 0.1;
@@ -39,23 +43,46 @@ const RAMP: f64 = 16.0;
 const GAINS: f64 = 1.5;
 /// The round trips that it takes to open one.
 const CONNECT: f64 = 6.0;
-/// How many of the last requests tell what is usual.
+/// How many of the last requests tell what is usual, unless so many that took over since
+/// are all slower. Then the path is by now.
 const RECENT: usize = 32;
+const SOME: usize = 3;
+/// Nobody needs a slot that has been free as often as this when a task looked. What is left
+/// may count files that have failed.
+const UNNEEDED: u32 = 5;
 
 /// What the budget knows of the downloads in flight.
-#[derive(Default)]
 pub(super) struct Relief {
     flights: Vec<Arc<Flying>>,
     /// Whether a task looks at them, and what tells it that a slot is free.
     watched: bool,
     freed: Arc<Notify>,
-    /// Whether everything had been asked for when it last looked.
+    /// Whether everything had been asked for when it last looked, and how often in a row a
+    /// slot had nothing to do.
     ending: bool,
+    free: u32,
     /// Connections that have nothing to do.
     idle: usize,
-    /// The speeds of the last requests, and the seconds until they were answered.
-    speeds: VecDeque<f64>,
-    waits: VecDeque<f64>,
+    /// The bytes and speeds of the last requests, and the seconds until they were answered.
+    speeds: VecDeque<(f64, f64)>,
+    waits: VecDeque<(f64, f64)>,
+    /// The bytes that may still be brought ahead of what is before them.
+    ahead: Arc<Semaphore>,
+}
+impl Default for Relief {
+    fn default() -> Self {
+        Self {
+            flights: Vec::new(),
+            watched: false,
+            freed: Arc::default(),
+            ending: false,
+            free: 0,
+            idle: 0,
+            speeds: VecDeque::new(),
+            waits: VecDeque::new(),
+            ahead: Arc::new(Semaphore::new(AHEAD_IN_ALL)),
+        }
+    }
 }
 
 /// One request of a download, which is under way until this is dropped.
@@ -94,8 +121,8 @@ struct Progress {
 /// that takes it over.
 pub(in crate::s3) struct Piece {
     pub range: Range<u64>,
-    /// Whether it may come while what is before it is still on its way.
-    pub ahead: bool,
+    /// The room in memory for it, if it may come while what is before it is on its way.
+    pub ahead: Option<OwnedSemaphorePermit>,
     pub slot: Permit,
 }
 
@@ -103,12 +130,14 @@ pub(in crate::s3) struct Piece {
 struct Stand {
     alone: f64,
     rest: f64,
+    /// Whether that is what it moved of late, and not only what is usual.
     speed: f64,
+    told: bool,
     flying: Arc<Flying>,
 }
 /// What such a request should keep of that.
 struct Share {
-    keeps: f64,
+    keeps: u64,
     ahead: bool,
     flying: Arc<Flying>,
 }
@@ -151,38 +180,44 @@ impl Flying {
         if rest == 0.0 || progress.given.is_some() {
             return None;
         }
-        let speed = match progress.took(now) {
-            Some(_) if self.size < LEAST => return None,
-            Some(took) => {
-                let speed = progress.speed(took, SPAN.max(ROUNDS * round), took < RAMP * round);
-                speed.unwrap_or(usual)
-            }
+        let told = match progress.took(now) {
+            // Another connection would have to wait for the disk as well.
+            Some(took) if self.size < LEAST || progress.away.as_secs_f64() > took => return None,
+            Some(took) => progress.speed(took, SPAN.max(ROUNDS * round), took < RAMP * round),
             None => {
                 let waited = now.saturating_duration_since(self.sent).as_secs_f64();
-                (waited > ROUNDS * (wait + round)).then_some(0.0)?
+                Some((waited > ROUNDS * (wait + round)).then_some(0.0)?)
             }
         };
+        let speed = told.unwrap_or(usual);
         Some(Stand {
             alone: rest / speed.max(1.0),
             rest,
             speed,
+            told: told.is_some(),
             flying: self.clone(),
         })
     }
-    /// Have `slot` take over everything behind the next `keeps` bytes. Returns it if
-    /// nothing is behind them any more.
-    fn give(&self, keeps: u64, ahead: bool, slot: Permit) -> Option<Permit> {
+    /// Have `slot` take over everything behind what the request keeps, if there is `room` for
+    /// that. Returns it otherwise, and if nothing is behind it any more.
+    fn give(&self, share: &Share, room: &Arc<Semaphore>, slot: Permit) -> Option<Permit> {
         let mut progress = self.progress.lock().unwrap();
-        let from = progress.bytes + keeps;
-        if from >= progress.until {
+        let from = progress.bytes + share.keeps;
+        let room = |bytes: u64| {
+            let bytes = u32::try_from(bytes).ok()?;
+            room.clone().try_acquire_many_owned(bytes).ok()
+        };
+        let ahead = share.ahead.then(|| room(progress.until.checked_sub(from)?));
+        if from >= progress.until || ahead.as_ref().is_some_and(Option::is_none) {
             return Some(slot);
         }
+        let ahead = ahead.flatten();
         let range = from..std::mem::replace(&mut progress.until, from);
         super::super::diagnostics::record(serde_json::json!({
             "phase": "download_shared",
             "bytes": range.end - range.start,
-            "keeps": keeps,
-            "ahead": ahead,
+            "keeps": share.keeps,
+            "ahead": share.ahead,
         }));
         progress.given = Some(Piece { range, ahead, slot });
         if let Some(waker) = progress.waker.take() {
@@ -202,36 +237,43 @@ impl Stand {
             rest,
             speed,
             flying,
+            ..
         } = self;
         let ahead = speed >= USEFUL * usual;
         let keeps = if ahead {
             // Both are done at the same time.
             let together = (rest + usual * delay) / (speed + usual);
-            (speed * together).max(rest - AHEAD)
+            (speed * together).max(rest - AHEAD as f64)
         } else {
             speed * delay
         };
         let ends = (keeps / speed.max(1.0)).max(delay + (rest - keeps) / usual);
         (alone - ends > WORTH.max(delay / 2.0)).then_some(Share {
-            keeps,
+            keeps: keeps.ceil() as u64,
             ahead,
             flying,
         })
     }
 }
 
-/// Add `last` to `all`, which holds a few.
-fn keep(all: &mut VecDeque<f64>, last: f64) {
+/// Add a number and its weight to `all`, which holds a few.
+fn keep(all: &mut VecDeque<(f64, f64)>, weight: f64, last: f64) {
     if all.len() == RECENT {
         all.pop_front();
     }
-    all.push_back(last);
+    all.push_back((weight, last));
 }
-/// The one in the middle.
-fn median(of: &VecDeque<f64>) -> Option<f64> {
-    let mut of: Vec<f64> = of.iter().copied().collect();
-    of.sort_unstable_by(f64::total_cmp);
-    of.get(of.len() / 2).copied()
+/// The one with half of the weight on either side.
+fn median(of: &VecDeque<(f64, f64)>) -> Option<f64> {
+    let mut of: Vec<_> = of.iter().copied().collect();
+    of.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let half = of.iter().map(|(weight, _)| weight).sum::<f64>() / 2.0;
+    let mut below = 0.0;
+    let middle = of.iter().find(|(weight, _)| {
+        below += weight;
+        below >= half
+    });
+    middle.map(|(_, number)| *number)
 }
 
 impl Relief {
@@ -247,16 +289,25 @@ impl Relief {
         flights.map(|flying| (flying.sent, flying.size))
     }
     /// What requests should keep of what they are to bring, those that would take longest
-    /// first, once all of the `left` bytes have been asked for.
-    fn shares(&mut self, now: Instant, round: f64, left: u64) -> Vec<Share> {
+    /// first, once all of the `left` bytes have been asked for, or a slot is `free` for long.
+    fn shares(&mut self, now: Instant, round: f64, left: u64, free: bool) -> Vec<Share> {
         let wait = median(&self.waits).unwrap_or(2.0 * round);
         let usual = median(&self.speeds);
         let known = usual.unwrap_or(f64::INFINITY);
         let stands = |flying: &Arc<Flying>| flying.stands(now, round, wait, known);
         let mut stands: Vec<_> = self.flights.iter().filter_map(stands).collect();
-        self.ending = left <= self.flights.iter().map(|flying| flying.range).sum();
+        self.free = if free { self.free + 1 } else { 0 };
+        self.ending =
+            self.free > UNNEEDED || left <= self.flights.iter().map(|flying| flying.range).sum();
         let Some(usual) = usual.filter(|_| self.ending) else {
             return Vec::new();
+        };
+        // One that gets nothing at all may be stuck by itself.
+        let took_over = |stand: &&Stand| stand.told && stand.speed > 0.0 && stand.flying.range == 0;
+        let speeds = stands.iter().filter(took_over).map(|stand| stand.speed);
+        let usual = match speeds.clone().max_by(f64::total_cmp) {
+            Some(best) if speeds.count() >= SOME => usual.min(best),
+            _ => usual,
         };
         stands.sort_unstable_by(|a, b| b.alone.total_cmp(&a.alone));
         let share = |(i, stand): (usize, Stand)| {
@@ -279,10 +330,11 @@ impl Relief {
         if let Some(took) = took.filter(|_| progress.bytes >= progress.until) {
             let began = progress.began.unwrap_or(flying.sent);
             let wait = began.saturating_duration_since(flying.sent);
-            keep(&mut self.waits, wait.as_secs_f64());
+            keep(&mut self.waits, 1.0, wait.as_secs_f64());
             if flying.size >= LEAST {
                 // All of a short one may come at once.
-                keep(&mut self.speeds, progress.bytes as f64 / (took + round));
+                let bytes = progress.bytes as f64;
+                keep(&mut self.speeds, bytes, bytes / (took + round));
             }
         }
         if self.ending {
@@ -306,12 +358,13 @@ impl Budget {
         let round = job.round();
         let (now, left) = (Instant::now(), (job.left)().0);
         // While the service refuses requests, more of them would not help.
-        for share in state.relief.shares(now, round.as_secs_f64(), left) {
+        let (free, room) = (state.admits(now), state.relief.ahead.clone());
+        for share in state.relief.shares(now, round.as_secs_f64(), left, free) {
             if state.pressure.is_some() || !state.admits(now) {
                 break;
             }
             let slot = self.admit(state, now);
-            spare.extend(share.flying.give(share.keeps as u64, share.ahead, slot));
+            spare.extend(share.flying.give(&share, &room, slot));
         }
         drop(guard);
         spare.into_iter().for_each(Permit::unused);

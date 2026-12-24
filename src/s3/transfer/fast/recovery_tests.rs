@@ -1364,11 +1364,11 @@ impl HttpConnector for SlowRange {
     }
 }
 
-/// One range gets hardly any of the path. It goes on where it was, on another
-/// connection, so the copy does not wait half a minute for it. That is none of
-/// its retries.
+/// One range gets hardly any of the path. Others take over what is behind it, so the
+/// copy does not wait half a minute for it. Once the answer to one of them has broken
+/// off, it goes on from there.
 #[tokio::test(start_paused = true)]
-async fn an_overdue_range_goes_on_where_it_was() {
+async fn others_take_over_from_a_range_that_crawls() {
     const PART: usize = 4 << 20;
     // From 256 MiB on, ranges are written directly where the filesystem can.
     for size in [12 * PART, 64 * PART] {
@@ -1444,10 +1444,11 @@ async fn an_overdue_range_goes_on_where_it_was() {
             .iter()
             .filter(|start| (5 * PART..6 * PART).contains(*start))
             .collect();
-        // It goes on, and starts over once the answer has broken off.
-        assert_eq!((requests.len(), slow.len()), (14, 3), "{requests:?}");
-        assert_eq!((*slow[0], *slow[2]), (5 * PART, 5 * PART));
-        assert!(*slow[1] > 5 * PART || direct, "{requests:?}");
+        // Nothing may have come when the first one took over, and direct writes wait for a
+        // whole megabyte.
+        let again = slow[1..].iter().filter(|start| ***start == 5 * PART);
+        assert!(again.count() <= 1 + usize::from(direct), "{requests:?}");
+        assert!((14..24).contains(&requests.len()), "{requests:?}");
         assert_eq!(engine.progress.bytes_left(), 0);
     }
 }

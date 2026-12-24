@@ -119,7 +119,7 @@ async fn a_free_slot_takes_over_from_a_request_that_crawls() {
     assert_eq!(piece.range.end, 8 * MIB);
     let keeps = piece.range.start - slow.bytes;
     assert!((MIB / 50..MIB / 20).contains(&keeps), "{keeps}");
-    assert!(!piece.ahead);
+    assert!(piece.ahead.is_none());
     assert_eq!(copy.active(), 2);
 }
 
@@ -134,7 +134,7 @@ async fn a_request_of_the_usual_speed_shares_what_is_left() {
         copy.run(0.02).await;
         let piece = &copy.requests[0].given[0];
         let length = piece.range.end - piece.range.start;
-        assert!(piece.ahead);
+        assert!(piece.ahead.is_some());
         assert!((least * MIB..=most * MIB).contains(&length), "{length}");
     }
 }
@@ -156,7 +156,7 @@ async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
             }
             _ => {}
         }
-        copy.run(0.1).await;
+        copy.run(0.08).await;
         assert_eq!(
             copy.requests[0].given.is_empty(),
             !case.is_empty(),
@@ -229,7 +229,7 @@ async fn one_that_comes_up_to_speed_does_not_crawl() {
     assert!(!copy.requests[0].given.is_empty());
     for piece in &copy.requests[0].given {
         assert!(
-            piece.ahead && piece.range.start > 2 * MIB,
+            piece.ahead.is_some() && piece.range.start > 2 * MIB,
             "{:?}",
             piece.range
         );
@@ -276,6 +276,37 @@ async fn a_piece_can_be_given_away_in_turn() {
     assert_eq!(copy.requests[1].given[0].range.end, size);
     // The first one has brought all of its part by now.
     assert!(copy.requests[0].given.is_empty());
+}
+
+/// What failed counts as left for good. A slot that stays free shows that nobody needs it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_file_does_not_keep_others_from_giving_anything_away() {
+    let mut copy = Copy::new(16, 100_000 * MIB);
+    copy.ask(8 * MIB, MIB).await;
+    copy.with_idle(15).await;
+    copy.run(0.05).await;
+    assert!(copy.requests[0].given.is_empty());
+    copy.run(0.15).await;
+    assert_eq!(copy.requests[0].given.len(), 1);
+}
+
+/// What comes ahead of its turn takes memory. It is free again once all of that is there.
+#[tokio::test(start_paused = true)]
+async fn only_so_much_may_come_ahead_of_its_turn() {
+    let mut copy = Copy::new(32, 12 * 200 * MIB + 20 * 8 * MIB);
+    for _ in 0..12 {
+        copy.ask(200 * MIB, 40 * MIB).await;
+    }
+    copy.with_idle(20).await;
+    copy.run(0.02).await;
+    let given = |copy: &Copy| copy.requests.iter().map(|r| r.given.len()).sum::<usize>();
+    assert_eq!(given(&copy), 8);
+    copy.run(0.1).await;
+    assert_eq!(given(&copy), 8);
+    let done = |request: &mut Request| request.given.pop().is_some();
+    assert!(copy.requests.iter_mut().any(done));
+    copy.run(0.02).await;
+    assert_eq!(given(&copy), 8);
 }
 
 /// The range may fail before anybody asks for what it gave away.

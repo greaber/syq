@@ -18,7 +18,10 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, OwnedSemaphorePermit},
+    task::JoinSet,
+};
 
 /// The chunks of some kilobytes each that a request reads ahead, if it runs beside the one
 /// for what is in front of it, or if it only continues that one.
@@ -54,10 +57,11 @@ pub(super) fn check(
     Ok(())
 }
 
-/// What another request brings.
+/// What another request brings, and the room in memory for it if it runs ahead.
 struct Rest {
     chunks: mpsc::Receiver<Result<Bytes, BoxError>>,
     _task: JoinSet<()>,
+    _ahead: Option<OwnedSemaphorePermit>,
 }
 
 struct SharedRange {
@@ -139,8 +143,13 @@ impl http_body::Body for SharedRange {
 }
 
 /// Have another request bring `range` of the object.
-fn ask(source: Arc<Source>, range: Range<u64>, ahead: bool, slot: Permit) -> Rest {
-    let (sender, chunks) = mpsc::channel(if ahead { AHEAD } else { IN_TURN });
+fn ask(
+    source: Arc<Source>,
+    range: Range<u64>,
+    ahead: Option<OwnedSemaphorePermit>,
+    slot: Permit,
+) -> Rest {
+    let (sender, chunks) = mpsc::channel(if ahead.is_some() { AHEAD } else { IN_TURN });
     let mut task = JoinSet::new();
     task.spawn(Box::pin(async move {
         if let Err(error) = bring(source, range, slot, &sender).await {
@@ -151,6 +160,7 @@ fn ask(source: Arc<Source>, range: Range<u64>, ahead: bool, slot: Permit) -> Res
     Rest {
         chunks,
         _task: task,
+        _ahead: ahead,
     }
 }
 
