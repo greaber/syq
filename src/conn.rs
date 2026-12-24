@@ -331,6 +331,16 @@ pub trait Conn: Send {
     ) -> crate::scan::Peeked<Vec<&Entry>> {
         crate::scan::Peeked::No
     }
+    /// The contents of the files among `listed` that are `wanted`
+    /// (`FsOps::read_listed`), if the source is in this process.
+    fn read_listed(
+        &mut self,
+        _source: &RegisteredPath,
+        _listed: &[Entry],
+        _wanted: &crate::proto::ContentsAhead,
+    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
+        bail!("this connection reads nothing ahead")
+    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.
@@ -3295,18 +3305,6 @@ impl RemoteSpec {
         kept.take(self.login_key(login, setups), &mux.path)
     }
 
-    /// The login that this command took over does not work, or did not answer
-    /// `by` then.
-    fn give_up_login(&self, by: std::time::Instant) {
-        if let Some(mux) = &self.ssh_multiplexer {
-            let now = std::time::Instant::now();
-            if now >= by {
-                end_open_login(&mux.path, now + kept_login::answer_time());
-            }
-            mux.forget_login();
-        }
-    }
-
     fn kept_login(&self) -> Option<&kept_login::KeptLogin> {
         self.ssh_multiplexer.as_ref()?.kept.as_ref()
     }
@@ -4067,7 +4065,7 @@ impl RemoteSpec {
                     }
                     if std::time::Instant::now() >= by {
                         // The login does not answer at all.
-                        self.give_up_login(by);
+                        self.give_up_login();
                         return self.connect_once(
                             compress,
                             ssh_connection,
@@ -4227,7 +4225,7 @@ impl RemoteSpec {
                 pacing,
             )
         };
-        let new_login = answer_by.map(|by| (by, role.clone()));
+        let new_login = answer_by.map(|_| role.clone());
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -4285,10 +4283,8 @@ impl RemoteSpec {
         let conn = match (conn, new_login) {
             // The other command's login is gone, allows no further session, or
             // does not answer.
-            (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
-                // Or a signal has ended its ssh, and is about to end syq.
-                crate::process::termination::wait_if_terminating();
-                self.give_up_login(by);
+            (Err(error), Some(role)) if error.is::<SshConnectError>() => {
+                self.give_up_login();
                 return self.connect_once(
                     compress,
                     ssh_connection,

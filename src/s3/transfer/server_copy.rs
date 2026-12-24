@@ -465,6 +465,11 @@ impl Engine {
         local::key_path(key.trim_end_matches('/').as_bytes())?;
         anyhow::ensure!(key.len() <= 1024, "S3 key exceeds 1024 bytes");
         let relay = self.options.route.is_relay();
+        if self.skips_listed(listed, &key) {
+            return Ok(CopyPreparation::Skipped(Outcome::existence_skip(
+                &self.args,
+            )));
+        }
         let copied = match listed {
             Listed::Copied(_) => true,
             Listed::Absent => false,
@@ -476,7 +481,10 @@ impl Engine {
             let basis = match_basis(job.kind, self.args.copy_policy.compare);
             return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
         }
+        let judges = self.args.existing || self.args.ignore_existing;
         let listed = match listed {
+            // These policies decide by what is there when they ask.
+            Listed::Present(_) | Listed::Copied(_) if judges => Listed::Unknown,
             Listed::Copied(size) => Listed::Present(size),
             listed => listed,
         };

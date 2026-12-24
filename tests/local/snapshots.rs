@@ -811,7 +811,7 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
 
 /// A local copy checks its sources and links in groups too, although files
 /// of 80 directories take turns by their size. It looks for partials of
-/// earlier copies once in each directory.
+/// earlier copies once in each directory that was there.
 #[cfg(debug_assertions)]
 #[test]
 fn local_snapshots_are_made_in_groups() {
@@ -849,7 +849,7 @@ fn local_snapshots_are_made_in_groups() {
                 );
             }
         }
-        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap());
+        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap_or_default());
         // With few open files allowed, a group is smaller.
         let groups: Vec<usize> = checks.lines().map(|n| n.parse().unwrap()).collect();
         assert_eq!(groups.iter().sum::<usize>(), 400);
@@ -857,7 +857,8 @@ fn local_snapshots_are_made_in_groups() {
             groups.iter().all(|&n| n <= 64) && groups.len() <= 30,
             "{groups:?}"
         );
-        assert_eq!(scans.lines().count(), 80);
+        // A directory the copy made holds no earlier copy's partials.
+        assert_eq!(scans.lines().count(), if existing { 80 } else { 0 });
     }
 }
 

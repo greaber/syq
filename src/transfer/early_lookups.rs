@@ -293,6 +293,8 @@ impl Planner<'_> {
         if self.early_lookups.rich_batch_deferred {
             return;
         }
+        // Before a lookup that could find one that is then removed.
+        self.note_partial_names(entries.iter().map(|entry| entry.path.as_slice()));
         let mut directories = Vec::new();
         let mut others = Vec::new();
         // `map_batch` joins the same three parts, the last two first.

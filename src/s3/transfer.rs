@@ -31,10 +31,11 @@ use super::{
 };
 use crate::{
     cli::{Args, Existence, Location, Placement, SourceSelection, WidenDirs},
+    fsops::names::judge_names,
     hashing::{Digest, HashAlgorithm},
     progress::Progress,
     rooted::{RelativePath, Root},
-    transfer::CopyProblem,
+    transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
@@ -558,6 +559,9 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Whether pruning goes by it. What was listed only to save requests is
+    /// listed again for that, after the copy.
+    prunes: bool,
 }
 impl DestinationListing {
     fn covers(&self, key: &str) -> bool {
@@ -1204,6 +1208,12 @@ impl Engine {
                         Ok(())
                     }
                 };
+                // Two objects can go to one entry of the destination
+                // (`transfer::lookalikes`). For a move, all are known by now.
+                let moves = self.args.copy_policy.moving && !self.args.dry_run;
+                let paths = plan.iter().filter(|_| moves);
+                let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
+                let alike = lookalikes::among(paths);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
@@ -1235,6 +1245,12 @@ impl Engine {
                 }
                 finishes = true;
                 self.progress.finish_transfer();
+                let root = &destination.root;
+                lookalikes::settle(alike, b"", &self.progress, |paths, sizes| {
+                    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
+                    judge_names(root, &paths, sizes, minimum, false)
+                        .context("look for the moved files")
+                })?;
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
                     "SYQ_TEST_FINALIZATION_READY_FILE",

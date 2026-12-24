@@ -806,7 +806,19 @@ impl Engine {
             // Only what is all of a small copy is divided further.
             self.tuning.usual_parts();
         }
+        // A sample of small server copies can allow more connections than
+        // later objects need. Go back to the usual ceiling before admitting
+        // a larger one, which can itself have many parts.
+        let mut small = self.options.route.is_server_copy()
+            && workers.requests.is_some()
+            && workers.objects > fast::PARTS_IN_PROGRESS;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
+            if small && work.job.size > fast::SMALL_PAYLOAD {
+                small = false;
+                let usual = fast::PARTS_IN_PROGRESS;
+                self.tuning.ahead().wait_for_pool(false);
+                self.tuning.requests.fit(usual, usual);
+            }
             let engine = self.clone();
             let started = started.clone();
             let frontier = frontier.clone();
@@ -878,6 +890,8 @@ struct Planner {
     lookup: lookup::Lookup,
     /// Jobs waiting for the lookup to begin, each with its place in the plan.
     held: Vec<(Download, Option<Shown>, Option<Arc<Mark>>)>,
+    /// Which of them are the first of a source.
+    first_held: Vec<usize>,
     /// Destination objects to delete, of which this many were found
     /// before the selector in hand.
     found: Vec<pruning::Candidate>,
@@ -918,6 +932,7 @@ impl Planner {
             marker: None,
             planned: None,
             held: Vec::new(),
+            first_held: Vec::new(),
             found: Vec::new(),
             found_before: 0,
             prune_failed: None,
@@ -974,6 +989,9 @@ impl Planner {
         self.planned = None;
         self.subtrees.clear();
         self.lookup.restart();
+        if !self.lookup.begun() {
+            self.first_held.push(self.held.len());
+        }
     }
 
     /// Keep `path`, beneath the selector's, and everything beneath it.
@@ -1060,10 +1078,16 @@ impl Planner {
             let key = sources.next().await?.unwrap();
             let joined = match (&destinations, &matched) {
                 (None, _) => Joined::Unlisted,
-                // These policies ask about each key, as when the plan is
-                // listed first: the listing only prunes.
-                _ if engine.args.existing || engine.args.ignore_existing => Joined::Unlisted,
+                // An expression can ask more about the destination.
+                _ if (engine.args.existing || engine.args.ignore_existing)
+                    && !engine.goes_by_existence() =>
+                {
+                    Joined::Unlisted
+                }
                 (Some(_), Some(key)) => Joined::Present(key.size, key.shown),
+                // The write that follows must create the object, so this
+                // policy asks first (`discovery::trusts_listed_absence_of`).
+                (Some(_), None) if engine.args.ignore_existing => Joined::Unlisted,
                 (Some(_), None) => Joined::Absent,
             };
             self.leave(selector, &source).await?;
@@ -1395,6 +1419,9 @@ impl Planner {
         let held = std::mem::take(&mut self.held);
         let count = held.len();
         for (index, (job, shown, mark)) in held.into_iter().enumerate() {
+            if self.first_held.contains(&index) {
+                self.lookup.restart();
+            }
             let remaining = ended.then_some(count - index - 1);
             let listed = self.lookup.listed(&job, shown, remaining).await?;
             self.queue(job, listed, mark).await?;

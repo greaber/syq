@@ -2287,10 +2287,11 @@ impl FsOps {
         let mut destination_offset: libc::off64_t = 0;
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
+        let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         while remaining > 0 && !userspace_fallback {
             // SAFETY: each offset is its own local that outlives the call, so
             // the kernel reads and advances the two through distinct pointers.
-            let n = unsafe {
+            let mut copy = || unsafe {
                 libc::copy_file_range(
                     s.as_raw_fd(),
                     &mut source_offset,
@@ -2313,9 +2314,15 @@ impl FsOps {
                     0,
                 )
             };
+            let n = if settled { copy() } else { -1 };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                let raw = e.raw_os_error().unwrap_or(0);
+                // What is not left to the kernel is as if it refused this file.
+                let raw = if settled {
+                    e.raw_os_error().unwrap_or(0)
+                } else {
+                    libc::EINVAL
+                };
                 // First-block failure with a "can't offload" errno: signal fallback.
                 if remaining == size
                     && matches!(
@@ -4321,6 +4328,10 @@ impl FsOps {
             Request::PutSmallBatch(puts) => Some(self.put_small_batch(puts)),
             _ => None,
         };
+        let ahead = match req {
+            Request::PrepareDestination { ahead, .. } => ahead.take(),
+            _ => None,
+        };
         let r: Result<Response> = match &req {
             Request::DescriptorCopy(operation) => {
                 if !self.source_roots.is_empty() || self.destination_root.is_some() {
@@ -4521,6 +4532,7 @@ impl FsOps {
                 require_search,
                 create,
                 names,
+                ahead: _,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
@@ -4533,6 +4545,10 @@ impl FsOps {
                 )?;
                 if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
                     selected.found = self.look_up_in_root(names, selected);
+                    if let Some(ahead) = ahead {
+                        let root = prepared.entry.as_ref();
+                        selected.ahead = self.do_ahead(names, ahead, root, selected);
+                    }
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
@@ -4552,6 +4568,9 @@ impl FsOps {
                 )?;
                 self.prune_lookup(paths).map(Response::Stats)
             })(),
+            Request::JudgeNames { paths, groups } => {
+                self.judge_names(paths, groups).map(Response::NamesJudged)
+            }
             Request::PlanBatch {
                 directories,
                 others,
@@ -4828,8 +4847,17 @@ impl FsOps {
                 mode,
                 group,
                 update,
-            } => self
-                .copy_local(
+            } => {
+                // Looked for before this copy has a partial of its own there. No
+                // other copy looks for those of a smaller file either: only one
+                // killed outright leaves them.
+                let earlier_partials = !*inplace
+                    && !*replace_partial
+                    && *size >= RESUMABLE_PARTIAL_MIN
+                    && self.destination_mutation_target(dst).is_ok_and(|target| {
+                        self.descriptor_session.partials.contains(&target) == Some(true)
+                    });
+                self.copy_local(
                     source,
                     dst,
                     CopyLocalPolicy {
@@ -4846,9 +4874,10 @@ impl FsOps {
                     *mode,
                 )
                 .map(|outcome| match outcome {
-                    CopyLocalOutcome::Copied => Response::Ok,
+                    CopyLocalOutcome::Copied => Response::CopiedLocal { earlier_partials },
                     CopyLocalOutcome::Unsupported => Response::CopyLocalUnsupported,
-                }),
+                })
+            }
             Request::HashExistingBatch {
                 block,
                 files,
@@ -5076,7 +5105,10 @@ impl FsOps {
             // A lookup beneath an installed root needs search permission on
             // the directories from the root down; before one, the operator's
             // path does.
-            (Request::PruneLookup { paths }, Response::EndpointError(error)) => {
+            (
+                Request::PruneLookup { paths } | Request::JudgeNames { paths, .. },
+                Response::EndpointError(error),
+            ) => {
                 if self.destination_root.is_some() {
                     if let Some(path) = paths.first() {
                         self.annotate_permission_failure(path, 0o100, error);

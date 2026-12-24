@@ -47,6 +47,10 @@ faster. When one breaks, syq asks again for what is missing. The copy fails if
 the file changes on the server and syq can't get the rest of the version it
 began with, or if the file arrives at a different length than announced.
 
+Some servers redirect to a link that expires, often after an hour or less. If a
+download takes longer, syq asks the URL for a new link to the same file and goes
+on.
+
 If a download stops, run the same command again. Syq keeps what it has in a
 hidden partial file beside the destination, and downloads only the rest. It
 starts over if the URL differs or now leads elsewhere, if the file has changed
@@ -445,8 +449,11 @@ give directories the first run created their source permissions, add
 When a rerun finishes a file, it removes its partial files only if it can
 tell that no other program has them open for writing. If a writer is
 still active or syq can't tell, as on macOS and network filesystems, syq
-leaves them and reports how many files have leftovers. Let all copies
-into the directory finish, then preview the cleanup.
+leaves them and reports how many files have leftovers. It does the same when
+one of them could be a file the copy itself reads or writes: when a source
+file has such a name, or the source and destination directories overlap.
+Partial files of files of a few MiB or less can stay without a report. Let all
+copies into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup

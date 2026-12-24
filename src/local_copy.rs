@@ -3,7 +3,109 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
+use std::path::Path;
+use std::sync::OnceLock;
+use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
+
+/// What to do before the kernel clones or copies a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Nothing,
+    /// Ask ZFS for a hole, so that it writes out what is pending.
+    Ask,
+    /// ZFS answers without that, or can. So it is not left to the kernel.
+    Refuse,
+}
+
+/// What is known of ZFS on this machine. `None` is what cannot be seen, as in some
+/// containers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Zfs {
+    loaded: Option<bool>,
+    /// `zfs_bclone_enabled`. It clones by default since 2.2.0, which does not have
+    /// this, except for later versions of 2.2.
+    clones: Option<bool>,
+    /// `zfs_dmu_offset_next_sync`.
+    syncs: Option<bool>,
+}
+impl Zfs {
+    /// A sandbox can hide this, so it is looked up before one is applied, too.
+    pub(crate) fn here() -> Self {
+        static HERE: OnceLock<Zfs> = OnceLock::new();
+        *HERE.get_or_init(|| Self::among(Path::new("/sys/module")))
+    }
+    fn among(modules: &Path) -> Self {
+        // A container can hide a file or directory as an empty one.
+        let set = |name: &str| {
+            let path = modules.join("zfs/parameters").join(name);
+            let value = std::fs::read_to_string(path).ok()?;
+            value.trim_ascii().parse().ok().map(|value: i64| value != 0)
+        };
+        // There is always this one.
+        let visible = modules.join("kernel").is_dir();
+        Self {
+            loaded: match modules.join("zfs").try_exists() {
+                Ok(false) => visible.then_some(false),
+                found => found.ok(),
+            },
+            clones: set("zfs_bclone_enabled"),
+            syncs: set("zfs_dmu_offset_next_sync"),
+        }
+    }
+    /// Both files are on filesystems with these types.
+    fn before(self, types: [u32; 2]) -> Before {
+        // An overlay can have ZFS below it, and 0 is one that cannot be told.
+        let may_be = [ZFS_SUPER_MAGIC, libc::OVERLAYFS_SUPER_MAGIC as u32, 0];
+        let is = types.contains(&ZFS_SUPER_MAGIC);
+        if !types.iter().all(|kind| may_be.contains(kind))
+            || self.clones == Some(false)
+            || (self.loaded == Some(false) && !is)
+        {
+            Before::Nothing
+        } else if self.syncs == Some(true) {
+            Before::Ask
+        } else {
+            Before::Refuse
+        }
+    }
+}
+
+/// Let ZFS write out what was cut out of `source` shortly before, by a
+/// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS clones those blocks
+/// as they were, so that the copy has old data where `source` has zeros, and it
+/// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
+/// To say where the next hole is, ZFS first writes out changes of the file. That
+/// takes no time if there are none. Otherwise it is one wait for all files that
+/// changed before, and later versions wait to clone new data anyway. Returns whether the kernel can copy the file then. The server of a network
+/// filesystem and what is behind FUSE are not asked.
+pub(crate) fn settle(source: &File, destination: &File) -> bool {
+    let kind = |file| {
+        crate::fsops::opened_file_system(file).map_or(0, |(_, traits)| traits.file_system_type)
+    };
+    // Most copies end here.
+    let types = [kind(source), kind(destination)];
+    #[cfg(debug_assertions)]
+    let test = std::env::var("SYQ_TEST_DESTINATION_ZFS").ok();
+    #[cfg(not(debug_assertions))]
+    let test: Option<String> = None;
+    let next = match test.as_deref() {
+        Some("unsynced") => Before::Refuse,
+        Some(_) => Before::Ask,
+        None if Zfs::default().before(types) == Before::Nothing => Before::Nothing,
+        None => Zfs::here().before(types),
+    };
+    let settled = match next {
+        Before::Nothing => return true,
+        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE).is_ok(),
+        Before::Refuse => false,
+    };
+    #[cfg(debug_assertions)]
+    let _ = crate::fsops::record_test_event(
+        "SYQ_TEST_SETTLED_SOURCES",
+        format_args!("{}", if settled { "settled" } else { "refused" }),
+    );
+    settled
+}
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -13,6 +115,9 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     }
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_LOCAL_READ_AHEAD").is_some() {
+        return false;
+    }
+    if !settle(source, destination) {
         return false;
     }
     let range = libc::file_clone_range {
@@ -282,6 +387,82 @@ fn shared_extents(file: &File, offset: u64, length: u64) -> Option<Vec<(u64, u64
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn what_is_hidden_of_zfs_is_not_taken_for_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::test_support::tempdir().unwrap();
+        let modules = temp.path();
+        let parameters = modules.join("zfs/parameters");
+        let found = || {
+            let zfs = Zfs::among(modules);
+            (zfs.loaded, zfs.clones, zfs.syncs)
+        };
+        // Nothing of any module.
+        assert_eq!(found(), (None, None, None));
+        std::fs::create_dir(modules.join("kernel")).unwrap();
+        assert_eq!(found(), (Some(false), None, None));
+        std::fs::create_dir(modules.join("zfs")).unwrap();
+        assert_eq!(found(), (Some(true), None, None));
+        std::fs::create_dir(&parameters).unwrap();
+        std::fs::write(parameters.join("zfs_bclone_enabled"), "1\n").unwrap();
+        std::fs::write(parameters.join("zfs_dmu_offset_next_sync"), "").unwrap();
+        assert_eq!(found(), (Some(true), Some(true), None));
+        std::fs::write(parameters.join("zfs_bclone_enabled"), "0\n").unwrap();
+        std::fs::write(parameters.join("zfs_dmu_offset_next_sync"), "1\n").unwrap();
+        assert_eq!(found(), (Some(true), Some(false), Some(true)));
+        // It is there, but may not be looked at. Nothing is hidden from root.
+        if unsafe { libc::geteuid() } != 0 {
+            let allow =
+                |mode| std::fs::set_permissions(modules, PermissionsExt::from_mode(mode)).unwrap();
+            allow(0);
+            let hidden = found();
+            allow(0o700);
+            assert_eq!(hidden, (None, None, None));
+        }
+    }
+
+    #[test]
+    fn zfs_is_asked_before_it_clones() {
+        let (zfs, xfs) = (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC);
+        let overlay = libc::OVERLAYFS_SUPER_MAGIC as u32;
+        let [on, off] = [Some(true), Some(false)];
+        for (types, loaded, clones, syncs, expected) in [
+            ([zfs, zfs], on, on, on, Before::Ask),
+            ([overlay, zfs], on, on, on, Before::Ask),
+            ([0, overlay], on, on, on, Before::Ask),
+            // 2.2.0
+            ([zfs, zfs], on, None, on, Before::Ask),
+            // It would not wait, or that cannot be seen.
+            ([zfs, zfs], on, on, off, Before::Refuse),
+            ([zfs, zfs], on, on, None, Before::Refuse),
+            ([zfs, overlay], None, None, None, Before::Refuse),
+            ([overlay, overlay], None, None, None, Before::Refuse),
+            ([zfs, zfs], off, None, None, Before::Refuse),
+            // There is no ZFS.
+            ([overlay, overlay], off, None, None, Before::Nothing),
+            ([0, 0], off, None, None, Before::Nothing),
+            // It does not clone at all, or not between these two.
+            ([zfs, zfs], on, off, off, Before::Nothing),
+            ([zfs, xfs], on, on, on, Before::Nothing),
+            ([BTRFS_SUPER_MAGIC, zfs], None, None, off, Before::Nothing),
+            ([xfs, xfs], on, on, off, Before::Nothing),
+            (
+                [libc::NFS_SUPER_MAGIC as u32; 2],
+                None,
+                None,
+                None,
+                Before::Nothing,
+            ),
+        ] {
+            let here = Zfs {
+                loaded,
+                clones,
+                syncs,
+            };
+            assert_eq!(here.before(types), expected, "{types:x?} {here:?}");
+        }
+    }
 
     fn create(tree: &tempfile::TempDir, name: &str) -> File {
         File::options()

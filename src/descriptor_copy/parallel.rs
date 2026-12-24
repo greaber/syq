@@ -857,6 +857,7 @@ pub(crate) async fn execute(
         tokio::task::spawn_blocking(move || prepare(s, &p, &c, input_meta, single)).await??
     };
     let Some(mut prepared) = prepared else {
+        crate::process::signals::mark_operation_complete();
         return Ok(());
     };
     controls.report.ready();
@@ -1312,6 +1313,7 @@ pub(crate) async fn execute(
         if let Some(output) = metadata_output {
             controls.metadata.apply(&output, prepared.source_meta)?;
         }
+        crate::process::signals::mark_operation_complete();
         Ok(())
     }.await;
     draining.store(true, Relaxed);

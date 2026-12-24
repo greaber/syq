@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod ahead;
 mod comparing;
 mod diagnostics;
 mod digests;
@@ -45,13 +46,14 @@ mod foreseen;
 mod hardlinks;
 mod itemize;
 mod last_listing;
+pub(crate) mod lookalikes;
 mod metadata_report;
 mod planner;
 mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
-mod spelling;
+pub(crate) mod spelling;
 mod summary;
 pub(crate) use summary::print_transfer_summary;
 mod work_budget;
@@ -286,21 +288,21 @@ fn control_copy_bytes(download: bool, tcp: bool, replaces: bool) -> u64 {
 
 /// Whether one worker on the control connection suits these jobs, each small
 /// enough for a batch (`batch_limit`).
-fn suits_control_copy(
-    jobs: &crate::sched::Jobs,
-    batch_limit: u64,
-    download: bool,
-    tcp: bool,
-) -> bool {
+fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, opts: &Opts, tcp: bool) -> bool {
     // Look at each only where there are few.
     if jobs.len() > CONTROL_COPY_FILES {
         return false;
     }
-    let replaced = (0..jobs.len()).filter(|&idx| jobs.destination(idx).is_some());
+    // What the receiver has already takes no more time.
+    let (done, left): (Vec<_>, Vec<_>) =
+        (0..jobs.len()).partition(|&idx| opts.done_ahead.has_job(&jobs[idx]));
+    let done: u64 = done.iter().map(|&idx| jobs[idx].entry.size).sum();
+    let bytes = jobs.planned_size().1.saturating_sub(done);
+    let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
     let replaced = replaced.count();
     replaced <= CONTROL_COPY_REPLACEMENTS
-        && jobs.planned_size().1 <= control_copy_bytes(download, tcp, replaced > 0)
-        && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
+        && bytes <= control_copy_bytes(opts.src_remote, tcp, replaced > 0)
+        && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
 }
 
 /// Whether a source's filesystem may be a network one, where each file takes a
@@ -704,6 +706,7 @@ pub struct Opts {
     source_base: Option<PathBytes>,
     source_host: Option<String>,
     hashed_ahead: foreseen::HashedAhead,
+    done_ahead: ahead::Done,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     /// What came with the listing of a small source (`early_contents`).
@@ -1406,11 +1409,9 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                         }
                     };
                     let handing_on = || {
-                        // Debug output would go on after the command, and an
-                        // operation that handles signals itself might not end
-                        // its login when it is interrupted.
+                        // Debug output would go on after the command.
                         let ends = crate::output::debug()
-                            || crate::process::signals::operation_cancels_on_signals();
+                            || crate::process::signals::operation_may_leave_its_login();
                         let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
@@ -3909,6 +3910,7 @@ fn run_transfer(
     };
     let mut opts = Opts {
         hashed_ahead: Default::default(),
+        done_ahead: Default::default(),
         source_base: args
             .native
             .source_root
@@ -4150,6 +4152,19 @@ fn run_transfer(
         && (opts.recursive || !srcs[0].copies_contents())
         && !opts.hardlinks
         && args.transfer.tuning_options.is_none();
+    // The same goes the other way for a directory, along with the request that
+    // prepares the destination (`ahead`).
+    let uploads_whole = opts.dst_remote
+        && !opts.src_remote
+        && !opts.restricted_receiver
+        && srcs.len() == 1
+        && opts.recursive
+        && !opts.dry_run
+        && !opts.existing
+        && opts.takes_whole_sources()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        && args.native.placement != Placement::As;
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -4204,16 +4219,23 @@ fn run_transfer(
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
-        // The cache can be on a network filesystem.
-        if let (true, Endpoint::Remote(server)) = (contents_ahead, &src_ep) {
-            // A new destination is copied to once.
-            if args.native.target_existence != Existence::New
-                && replaces_by_size_and_time(&args, &opts)
-            {
-                let source = (opts.source_base.as_deref(), &srcs[0]);
-                let exact = args.native.placement == Placement::As;
-                last_listing = last_listing::LastListing::look_up(server, source, dst, exact);
-            }
+        // The cache can be on a network filesystem. A new destination is copied
+        // to once.
+        if (contents_ahead || uploads_whole)
+            && args.native.target_existence != Existence::New
+            && replaces_by_size_and_time(&args, &opts)
+        {
+            let base = opts.source_base.as_deref();
+            let exact = args.native.placement == Placement::As;
+            last_listing = match (contents_ahead, &src_ep, &dst_ep) {
+                (true, Endpoint::Remote(server), _) => {
+                    last_listing::LastListing::of_download(server, (base, &srcs[0]), dst, exact)
+                }
+                (false, _, Endpoint::Remote(server)) => {
+                    last_listing::LastListing::of_upload(server, (base, &srcs[0]), dst)
+                }
+                _ => None,
+            };
         }
         let src_ctl = t
             .join()
@@ -4900,7 +4922,7 @@ fn run_transfer(
         && args.transfer.bwlimit_bytes == 0;
     let scan_at_once =
         source_goes_ahead && single_scan && !helpers_hold_the_only_tcp_port(tcp_ports);
-    let last_listing = last_listing.filter(|_| scan_at_once);
+    let last_listing = last_listing.filter(|_| scan_at_once || uploads_whole);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => {
@@ -5236,10 +5258,14 @@ fn run_transfer(
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
     let mut foreseen = None;
+    let mut root_before = None;
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
-    let foreseen_names = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| {
+    let foreseen_names = |src_ctl: &mut dyn Conn,
+                          dst_ctl: &mut dyn Conn,
+                          sends_ahead: bool,
+                          last: Option<last_listing::Time>| {
         let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
             return None;
         };
@@ -5275,7 +5301,35 @@ fn run_transfer(
         });
         // What a worker compares by blocks before it replaces it.
         let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
-        let mut names = foreseen::scan_ahead(
+        // Whatever else the copy does with a file that is there already is for
+        // the planner to decide.
+        let sends_ahead = sends_ahead
+            && replaces_by_size_and_time(&args, &opts)
+            && !opts.update
+            && !opts.hardlinks
+            && !opts.sparse
+            && !opts.moving
+            && opts.source_removals.is_none()
+            && !opts.snapshots.enabled()
+            // Workers then connect in any case, and would find nothing to do.
+            && !destination_path_prepared
+            && args.transfer.tuning_options.is_none()
+            && args.transfer.bwlimit_bytes == 0
+            && !progress.observations.enabled.load(Relaxed)
+            && !may_be_network(root.filesystem.as_ref());
+        // Tests of what comes after that, or of a lack of TCP that is to stop
+        // the copy before it changes anything.
+        #[cfg(debug_assertions)]
+        let sends_ahead = sends_ahead
+            && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
+            && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        let offer = sends_ahead.then(|| ahead::Offer {
+            opts: &opts,
+            since: last,
+            bytes: control_copy_bytes(false, use_tcp, true),
+            prunes: opts.delete,
+        });
+        let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
             (source.path.clone(), Some(root.selection.clone())),
@@ -5287,8 +5341,10 @@ fn run_transfer(
                 compress: args.compress,
                 hash_block: hashes_differing.then(|| small_compare::patch_block(&opts)),
                 keeps_newer: opts.update,
+                ahead: offer,
             },
         )?;
+        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
         #[cfg(debug_assertions)]
@@ -5296,7 +5352,7 @@ fn run_transfer(
             "SYQ_TEST_FORESEEN_LOOKUPS",
             format_args!("told {}", names.directories.len() + names.others.len()),
         );
-        Some(names)
+        Some((names, ahead))
     };
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
@@ -5338,7 +5394,11 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
-            let names = foreseen_names(&mut *src_ctl, &mut *dst_ctl);
+            let last = last_listing.as_ref().and_then(|last| last.latest_change());
+            let (names, ahead) =
+                foreseen_names(&mut *src_ctl, &mut *dst_ctl, creates, last).unzip();
+            let ahead = ahead.flatten();
+            let directories = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5349,10 +5409,23 @@ fn run_transfer(
                     mode: new_directory_mode,
                     require_absent: root_create_condition == TargetCondition::Absent,
                 }),
-                names.clone(),
+                (names.clone(), ahead),
             )
             .map(|mut prepared| {
+                let done = prepared.selected.as_mut().and_then(|selected| {
+                    let created = matches!(selected.created, Some(Ok(_)));
+                    Some((created, selected.ahead.take()?))
+                });
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if found.is_none() && matches!(done, Some((false, _))) {
+                    root_before.clone_from(&prepared.entry);
+                }
+                if let (Some(names), Some(directories), Some(done), Some(sent)) =
+                    (&names, directories, done, dst_ctl.requests_sent())
+                {
+                    let before = (found.as_ref(), prepared.entry.as_ref());
+                    opts.done_ahead.keep(names, directories, done, before, sent);
+                }
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);
                     opts.hashed_ahead.keep(&names, hashes);
@@ -5607,8 +5680,9 @@ fn run_transfer(
         && !args.existing;
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
-    // has just created open: every request reaches that very directory.
-    let mut new_root = None;
+    // has just created open: every request reaches that very directory. An
+    // empty one that something went to ahead needs no other look, either.
+    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
@@ -5811,6 +5885,10 @@ fn run_transfer(
     let destination_empty = initial_destination_filesystem
         .as_ref()
         .and_then(|info| info.empty);
+    let takes_files_ahead = initial_destination_filesystem
+        .as_ref()
+        .is_some_and(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
+    let last_listing = last_listing.filter(|_| opts.src_remote || takes_files_ahead);
     let mut fresh_destination =
         dst_root_entry.is_none() || (dst_entry_is_dir && destination_empty == Some(true));
     let destination_filesystem = initial_destination_filesystem
@@ -5908,6 +5986,18 @@ fn run_transfer(
     // so attempt it only for local paths or matching SSH endpoints.
     let same_machine = (!srcs[0].is_remote() && !dst.is_remote())
         || (srcs[0].is_remote() && dst.is_remote() && srcs[0].same_host(dst));
+    // A source can be beside a file the copy writes, and be named as its
+    // partial. The names of sources given one by one are known, those of links
+    // too. The check below finds directories that overlap. The planner looks at
+    // every name, but can come to one only when others have been copied.
+    if source_roots
+        .get()
+        .expect("source roots registered")
+        .iter()
+        .any(|root| is_partial_name(OsStr::from_bytes(split_name(root.selection.relative()).1)))
+    {
+        progress.partials_may_be_payload.store(true, Relaxed);
+    }
     let mut prune_overlap_unsearchable = false;
     let mut source_directories = (opts.delete && same_machine).then(SourceDirectories::default);
     if same_machine {
@@ -6035,6 +6125,20 @@ fn run_transfer(
             // The source's own effective paths check recursion; its relation
             // to the copied directory roots together decides whether pruning
             // could remove it.
+            // One directory copied under its own name is all that is written
+            // to the container. -R writes and reads only the paths it keeps,
+            // often from a base that everything is below.
+            let written = usize::from(srcs.len() == 1 && suffixes > 1);
+            let overlaps = |relation: &DirectoryRelation| match relation {
+                DirectoryRelation::Separate => false,
+                DirectoryRelation::Descendant if args.relative && !source.is_remote() => {
+                    keeps_paths_inside(&source.path, &dst.path, &args.selection.files_from_lines)
+                }
+                _ => true,
+            };
+            if relations.relations[written..].iter().any(overlaps) {
+                progress.partials_may_be_payload.store(true, Relaxed);
+            }
             let relations = relations
                 .relations
                 .into_iter()
@@ -6952,6 +7056,9 @@ fn run_transfer(
         dst_seen: DestinationClaims::new(
             automatic_scan && opts.src_remote && !opts.delete && args.mapping.input.is_none(),
         ),
+        lookalikes: (opts.moving && !opts.dry_run)
+            .then(|| lookalikes::Lookalikes::new(!multiple_distinct_sources)),
+        all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
         start_streaming: &start_streaming,
@@ -6962,7 +7069,11 @@ fn run_transfer(
         unselected_dirs: Default::default(),
         directory_expression_sources: Default::default(),
         source_partials: 0,
-        latest_change: last_listing::LatestChange::new(),
+        latest_change: last_listing::LatestChange::new(if opts.src_remote {
+            crate::scan::FIRST_BATCH
+        } else {
+            foreseen::ENTRIES
+        }),
         collision: false,
         deferred: Vec::new(),
         scan_warned: false,
@@ -7070,6 +7181,7 @@ fn run_transfer(
                 .selection
                 .clone(),
         );
+        st.note_partial_names(args.selection.files_from_lines.iter().map(Vec::as_slice));
         match st.scan_files_from(
             &mut *src_ctl,
             &src.path,
@@ -7184,7 +7296,7 @@ fn run_transfer(
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
             jobs.is_empty()
-                || (suits_control_copy(&jobs, streaming_batch_limit, opts.src_remote, true)
+                || (suits_control_copy(&jobs, streaming_batch_limit, &opts, true)
                     && st.can_lend_small_copy_control())
         }
     };
@@ -7394,7 +7506,7 @@ fn run_transfer(
                     let suits_control = suits_control_copy(
                         &jobs,
                         streaming_batch_limit,
-                        opts.src_remote,
+                        &opts,
                         all_remote_endpoints_use_tcp,
                     );
                     (share, suits_control, files, bytes)
@@ -7664,7 +7776,9 @@ fn run_transfer(
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
         }
         if opts.moving {
-            if let Err(error) = opts.tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+            if let Err(error) = opts
+                .tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+                .and_then(|()| st.refuse_lookalikes())
             {
                 progress.error(&format!("syq: look at the moved files again: {error:#}"));
             }
@@ -7869,6 +7983,7 @@ fn run_transfer(
         if earlier > 0 {
             progress.eprintln(&earlier_partials_notice(
                 earlier,
+                progress.partials_may_be_payload.load(Relaxed),
                 &dst_ep,
                 args.receiver.restricted_grant.is_some(),
                 &if dst_is_dir {
@@ -8006,6 +8121,28 @@ fn relative_outputs_inside_kept_paths(base: &[u8], destination: &[u8], kept: &[P
                 Err(_) => true,
             })
     })
+}
+
+/// For `-R` on one machine: whether a kept source path, `base/KEPT`, is inside
+/// `destination`. Anything it cannot tell counts as inside.
+fn keeps_paths_inside(base: &[u8], destination: &[u8], kept: &[PathBytes]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity =
+        |path: &std::path::Path| std::fs::metadata(path).map(|found| (found.dev(), found.ino()));
+    let base = crate::fsops::resolve(base);
+    let destination = match identity(&crate::fsops::resolve(destination)) {
+        Ok(destination) => destination,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    kept.iter().any(
+        |kept| match std::fs::canonicalize(base.join(OsStr::from_bytes(kept))) {
+            Ok(source) => source
+                .ancestors()
+                .any(|ancestor| identity(ancestor).map_or(true, |found| found == destination)),
+            // The copy reports a missing path.
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        },
+    )
 }
 
 /// The last line of a copy that stopped on an error while the progress
@@ -8616,7 +8753,7 @@ fn prepare_destination(
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
     create: Option<NewDestinationDirectory>,
-    names: Option<PlannedNames>,
+    (names, ahead): (Option<PlannedNames>, Option<SentAhead>),
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
@@ -8626,6 +8763,7 @@ fn prepare_destination(
             require_search,
             create,
             names,
+            ahead,
         })?,
         "inspect placement target",
     )? {
@@ -8866,14 +9004,21 @@ fn report_snapshot_notices(dst: &mut dyn Conn, progress: &Progress) {
 
 /// Tell the user that partial files an earlier copy left beside `files`
 /// copied files remain, and how to remove them from `directory` at the
-/// destination. A command-restricted receiver does not remove files, so
-/// there the command is only named.
+/// destination, or to list them where they `may_be_payload`. A
+/// command-restricted receiver does not remove files, so there the command is
+/// only named.
 fn earlier_partials_notice(
     files: usize,
+    may_be_payload: bool,
     destination: &Endpoint,
     restricted: bool,
     directory: &[u8],
 ) -> String {
+    let clean = if may_be_payload {
+        "syq clean-partials -nv"
+    } else {
+        "syq clean-partials"
+    };
     let suggestion = || {
         let on = match destination {
             Endpoint::Remote(spec) if !spec.local_process => {
@@ -8890,19 +9035,30 @@ fn earlier_partials_notice(
             ""
         };
         Some(format!(
-            " with: syq clean-partials{on}{end_options} {}",
+            " with: {clean}{on}{end_options} {}",
             shell_word(directory)?
         ))
     };
-    let command = suggestion().unwrap_or_else(|| " with syq clean-partials".into());
+    let command = suggestion().unwrap_or_else(|| format!(" with {clean}"));
     let (files, partials, them) = if files == 1 {
         ("1 file".to_owned(), "a partial file", "it")
     } else {
         (format!("{files} files"), "partial files", "them")
     };
+    if may_be_payload {
+        return format!(
+            "syq: {files} had {partials} from an earlier copy, left in place in case this copy read or wrote {them} as an ordinary file, or another is writing {them}; list leftover partials{command}"
+        );
+    }
     format!(
         "syq: {files} had {partials} from an earlier copy, left in place in case another copy is writing {them}; once none is, remove leftover partials{command}"
     )
+}
+
+/// The directory of `path`, with its slash, and its last component.
+fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
+    let name = path.iter().rposition(|byte| *byte == b'/');
+    path.split_at(name.map_or(0, |separator| separator + 1))
 }
 
 fn parent_path(path: &[u8]) -> PathBytes {

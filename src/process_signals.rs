@@ -10,7 +10,11 @@ use std::sync::OnceLock;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
+/// Which signals such an operation has received.
 static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
+static OPERATION_HUNG_UP: AtomicBool = AtomicBool::new(false);
+static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
+static OPERATION_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
 /// SIGTERM (`interrupt_and_terminate`), such as a descriptor copy: nothing
@@ -24,9 +28,45 @@ pub(crate) fn operation_cancels_on_signals() -> bool {
     OPERATION_CANCELS.load(Ordering::Relaxed)
 }
 
+/// Such an operation handles these signals from now on until it has ended its
+/// SSH login. Until then, one that ends the process could leave it open.
+pub(crate) fn mark_operation_ends_its_login() {
+    OPERATION_ENDS_ITS_LOGIN.store(true, Ordering::Relaxed);
+}
+
+/// Whether a signal can end this process while its SSH login stays open.
+pub(crate) fn operation_may_leave_its_login() -> bool {
+    operation_cancels_on_signals() && !OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed)
+}
+
 /// Whether such an operation has received one of them.
 pub(crate) fn operation_is_cancelled() -> bool {
-    OPERATION_CANCELLED.load(Ordering::Relaxed)
+    OPERATION_CANCELLED.load(Ordering::SeqCst)
+}
+
+/// Whether one of them was that its terminal closed.
+pub(crate) fn operation_was_hung_up() -> bool {
+    OPERATION_HUNG_UP.load(Ordering::SeqCst)
+}
+
+/// Such an operation has done all that it should.
+pub(crate) fn mark_operation_complete() {
+    OPERATION_COMPLETE.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn operation_is_complete() -> bool {
+    OPERATION_COMPLETE.load(Ordering::SeqCst)
+}
+
+/// Whether such an operation ends without that. A signal can be the reason
+/// before it is noted here, if it has ended an ssh of the operation, too.
+pub(crate) fn operation_has_failed() -> bool {
+    OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && !operation_is_complete()
+}
+
+/// Whether one of them is about to end this process as if it had no listener.
+pub(super) fn operation_is_ending() -> bool {
+    OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && operation_is_cancelled()
 }
 
 struct State {
@@ -170,17 +210,24 @@ impl OperationSignal {
         if inherited_is_ignored(kind.as_raw_value())? {
             Ok(Self(None))
         } else {
+            // The listener can be polled much later, or not any more. This comes
+            // first, so that it is known when the listener wakes.
+            let number = kind.as_raw_value();
+            let note = move || {
+                if number == libc::SIGHUP {
+                    OPERATION_HUNG_UP.store(true, Ordering::SeqCst);
+                }
+                OPERATION_CANCELLED.store(true, Ordering::SeqCst);
+            };
+            // Only atomics are used in the handler.
+            unsafe { signal_hook::low_level::register(number, note) }?;
             Ok(Self(Some(signal(kind)?)))
         }
     }
 
     pub(crate) async fn recv(&mut self) -> Option<()> {
         match &mut self.0 {
-            Some(signal) => {
-                let received = signal.recv().await;
-                OPERATION_CANCELLED.store(true, Ordering::Relaxed);
-                received
-            }
+            Some(signal) => signal.recv().await,
             None => std::future::pending().await,
         }
     }
@@ -314,6 +361,27 @@ mod tests {
                     }
                 });
             }
+            "operation-ends-its-login" => {
+                drop(initial);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let entered = runtime.enter();
+                let signals = interrupt_and_terminate().unwrap();
+                let is_terminating = crate::process::termination::is_terminating;
+                assert!(!operation_is_cancelled());
+                // Nothing polls the listeners.
+                terminate();
+                assert!(operation_is_cancelled() && !operation_was_hung_up());
+                assert!(!is_terminating());
+                assert!(!operation_has_failed());
+                mark_operation_ends_its_login();
+                assert!(is_terminating() && operation_has_failed());
+                mark_operation_complete();
+                assert!(is_terminating() && !operation_has_failed());
+                drop((signals, entered));
+            }
             _ => panic!("unknown signal test mode"),
         }
         terminate();
@@ -329,6 +397,7 @@ mod tests {
             "last-drop",
             "failed-install",
             "tokio-ignore-interrupt",
+            "operation-ends-its-login",
             "inherited-ignore",
         ] {
             let mut command = Command::new(std::env::current_exe().unwrap());

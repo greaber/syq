@@ -65,6 +65,15 @@ It can still [install syq on a server](../install.md#automatic-installation-on-s
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
 
+Many filesystems, such as those of most Macs and Windows shares, take two names
+for the same if they differ only in case, like `Report.txt` and `report.txt`, or
+in how an accented letter is stored. A copy of both files there leaves only one.
+`syq mv` notices that after the copy: it names the two, leaves every source where
+it was, and fails. Rename one and run the same command again. Directories with
+such names are merged unless what they hold clashes. An rclone mount of a service
+that ignores case, such as OneDrive or Dropbox, hides this from syq: for a while
+it shows both files, though the service has only one. Don't move such names there.
+
 A source can't be its own destination: then syq leaves every source where it
 was, and the command fails. It notices that behind a server too, if that is this
 machine or shares its storage, such as home directories on NFS. There, it goes by

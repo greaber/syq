@@ -317,8 +317,9 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     // the error path, which removes it, or records what it holds.
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signals = cancel_on_signals(&cancelled)?;
-    let source =
-        length.and_then(|size| parts::Source::new(&agent, &url, response.headers(), size, setup));
+    let source = length.and_then(|size| {
+        parts::Source::new(&agent, (&plan.url, &url), response.headers(), size, setup)
+    });
     let mut recovery = None;
     let mut kept = 0;
     let copied = crate::descriptor_copy::write_local_stream(
