@@ -2315,26 +2315,18 @@ impl Request {
         )
     }
 
-    /// Whether a server that has carried this out answers it in the same way over
-    /// another connection, so that it does not matter if only the answer was lost.
-    /// A patch does so if it is a new file that may replace what is there.
+    /// Whether this is about a part of a file and does the same if a worker sends it
+    /// again over another connection, because it got no answer over this one. A patch
+    /// does if it is a new file that may replace what is there.
     pub(crate) fn can_be_repeated(&self) -> bool {
         self.allowed_on_source_worker()
             || matches!(
                 self,
-                Request::Prepare { .. }
-                    | Request::ProbePartial { .. }
-                    | Request::StageBasis { .. }
-                    | Request::SeedBasis { .. }
-                    | Request::HashAndHold { .. }
-                    | Request::HashExistingBatch { .. }
-                    | Request::HashWindow { .. }
-                    | Request::ReuseComparedRange { .. }
-                    | Request::ValidateDigest { .. }
-                    | Request::TrySnapshots { .. }
-                    | Request::WriteRange { .. }
+                Request::WriteRange { .. }
                     | Request::WriteSparseRange { .. }
                     | Request::WriteStreamFence
+                    | Request::HashWindow { .. }
+                    | Request::ReuseComparedRange { .. }
                     | Request::PatchBegin { .. }
                     | Request::PatchData { .. }
                     | Request::PatchEnd { .. }

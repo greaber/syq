@@ -460,6 +460,7 @@ time.sleep(60)
         let out = guarded_over(&ssh_whose_other_session_is(&t, &session), &t, pull)
             .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
             .env("SYQ_TEST_UDP_HELD_BACK", "udp")
+            .env("SYQ_DEBUG", "1")
             .args(paths(&t, pull))
             .run()
             .unwrap();
@@ -474,12 +475,12 @@ time.sleep(60)
         for trouble in ["dropped", "telemetry"] {
             assert!(!log.contains(trouble), "{log}");
         }
+        assert!(log.contains("ending a connection over SSH"), "{log}");
         assert!(started.elapsed().as_secs() < 45, "{log}");
     };
-    // Before its worker has anything to do, before that knows what there is of a
-    // file already, and when it copies.
+    // Before its worker has anything to do, and when it copies.
     std::thread::scope(|scope| {
-        for (pull, passes, files) in [(false, 2, 5), (false, 4, 5), (true, 4, 1), (true, 20, 1)] {
+        for (pull, passes, files) in [(false, 2, 5), (false, 8, 5), (true, 4, 1), (true, 20, 1)] {
             scope.spawn(move || copy(pull, passes, files));
         }
     });

@@ -440,9 +440,10 @@ impl Worker {
     }
 
     /// Whether they can be ended from now on, since the worker can send all that it
-    /// has under way again. Before anything is sent for which that is not so, as to
-    /// publish a file or set its times, the connection sees to it that it cannot be
-    /// ended any more (`Request::can_be_repeated`).
+    /// has under way again. That is so while it sends or gets data that takes long
+    /// because of the connection. Before anything else is sent, such as to publish a
+    /// file or set its times, the connection sees to it that it cannot be ended any
+    /// more (`Request::can_be_repeated`).
     pub(super) fn can_end(&self, can: bool) {
         let can = can && self.publications.is_empty();
         self.replaceable().for_each(|conn| conn.can_end(can));
@@ -2344,7 +2345,6 @@ impl Worker {
         let opts = self.opts.clone();
         let mut upload_piece = None;
 
-        self.can_end(matches!(job.target_condition, TargetCondition::Any));
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
@@ -2680,7 +2680,6 @@ impl Worker {
             }
             Ok(Plan::Send(full()))
         })();
-        self.can_end(false);
 
         let plan = match planned {
             Ok(plan) => plan,
