@@ -84,7 +84,7 @@ pub(crate) struct Session {
     next_entry: AtomicU64,
     // Idle data connections. Callers hold a `Resources.workers` permit for
     // each leased one, so that semaphore bounds them.
-    pub(super) connections: Mutex<Vec<Box<dyn Conn>>>,
+    connections: Mutex<Vec<Box<dyn Conn>>>,
     // Closed after those connections: some of them can be sessions on its SSH
     // login, which ends only after them.
     control: Mutex<Control>,
@@ -250,7 +250,7 @@ impl Session {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
         let cached = match &login {
             Some(_) => None,
-            None => self.idle_connection(),
+            None => self.connections.lock().unwrap().pop(),
         };
         let mut worker = Worker {
             session: self.clone(),
@@ -260,8 +260,13 @@ impl Session {
         };
         worker.connection = Some(if let Some(login) = login {
             login
-        } else if let Some(connection) = cached {
-            Self::bind(connection, ticket, settings)?
+        } else if let Some(mut connection) = cached {
+            // Release was sent after the previous entry's checked fence. Send
+            // the new bind before draining both replies, costing just one RTT.
+            connection.send(Request::BindStream(Some((ticket, settings))))?;
+            conn::ok(connection.recv()?, "release stream entry")?;
+            conn::ok(connection.recv()?, "bind stream entry")?;
+            connection
         } else {
             let connection =
                 self.endpoint
@@ -271,22 +276,6 @@ impl Session {
             connection
         });
         Ok(worker)
-    }
-    pub(super) fn idle_connection(&self) -> Option<Box<dyn Conn>> {
-        self.connections.lock().unwrap().pop()
-    }
-    /// Give a connection that was idle to another worker.
-    pub(super) fn bind(
-        mut connection: Box<dyn Conn>,
-        ticket: DescriptorTicket,
-        settings: Settings,
-    ) -> Result<Box<dyn Conn>> {
-        // Release was sent after the previous entry's checked fence. Send
-        // the new bind before draining both replies, costing just one RTT.
-        connection.send(Request::BindStream(Some((ticket, settings))))?;
-        conn::ok(connection.recv()?, "release stream entry")?;
-        conn::ok(connection.recv()?, "bind stream entry")?;
-        Ok(connection)
     }
     pub fn resources(&self) -> Arc<Resources> {
         self.resources.clone()

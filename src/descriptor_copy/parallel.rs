@@ -2,7 +2,7 @@
 use super::{
     controls::Controls,
     fd,
-    session::{Entry, Session},
+    session::{Entry, Session, Worker},
     Operation, Plan, BUFFER_BYTES, GRANULE,
 };
 use crate::{
@@ -44,8 +44,6 @@ const LONG: u64 = 32 << 20;
 /// The tuner is done after so many trials in which a worker got no connection. A
 /// server may block an address after too many failed logins.
 const FAILED_TRIALS: usize = 3;
-/// How long a trial waits for a connection that an earlier one left.
-const BIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many jobs can wait for a worker, or for the consumer.
 const QUEUE: usize = 64;
 
@@ -280,6 +278,7 @@ struct Workers {
     all_taken: Arc<AtomicBool>,
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
+    single: bool,
     runtime: tokio::runtime::Handle,
     logins: FirstAttempt,
     channels: FirstAttempt,
@@ -343,18 +342,8 @@ impl Workers {
         if self.trial_is_over(id) {
             return Ok(Joining::Unneeded);
         }
-        while let Some(idle) = self.session.idle_connection() {
-            let (ticket, settings) = (self.ticket.clone(), self.controls.settings);
-            // It may be dead, and nobody notice for minutes.
-            let bind = move |_: &dyn Fn() -> bool| Session::bind(idle, ticket, settings);
-            let bound = tokio::time::timeout(BIND_TIMEOUT, self.attempt(id, bind)).await;
-            match bound.unwrap_or(Ok(Login::Failed))? {
-                Login::Made(conn) => return Ok(Joining::Joined(conn)),
-                Login::Failed => {}
-                Login::Unneeded => return Ok(Joining::Unneeded),
-            }
-        }
-        if self.session.endpoint.separate_logins().is_none() {
+        // The entries of a mapping hand their connections on.
+        if !self.single || self.session.endpoint.separate_logins().is_none() {
             return Ok(Joining::Connects);
         }
         let first = self.trial.lock().unwrap().clone();
@@ -369,12 +358,10 @@ impl Workers {
         // If the first one worked, there may have been too many at once.
         let mut wait = conn::CONNECT_RETRY;
         for _ in 1..conn::CONNECT_ATTEMPTS {
-            if !matches!(login, Login::Failed) || *first.lock().await == Some(false) {
+            let again = matches!(login, Login::Failed) && *first.lock().await == Some(true);
+            // If the trial is over, it may not even have tried.
+            if !again || self.trial_is_over(id) {
                 break;
-            }
-            // Then it may not even have tried.
-            if self.trial_is_over(id) {
-                return Ok(Joining::Unneeded);
             }
             conn::tighten_connect_limit();
             tokio::select! {
@@ -385,8 +372,8 @@ impl Workers {
         }
         Ok(match login {
             Login::Made(conn) => Joining::Joined(conn),
-            Login::Failed => Joining::Refused,
-            Login::Unneeded => Joining::Unneeded,
+            Login::Failed if !self.trial_is_over(id) => Joining::Refused,
+            _ => Joining::Unneeded,
         })
     }
     fn join_long(&self) -> Joining {
@@ -457,25 +444,14 @@ impl Workers {
             return Ok(Login::Failed);
         };
         let (compress, settings) = (self.args.compress, self.controls.settings);
-        let ticket = self.ticket.clone();
-        let login =
-            move |needed: &dyn Fn() -> bool| logins.connect(compress, ticket, settings, needed);
-        self.attempt(id, login).await
-    }
-    /// Runs `connect` until there is nothing left to do. It must hold nothing
-    /// that has to be closed before syq ends, and learns whether the worker is
-    /// still needed.
-    async fn attempt(
-        &self,
-        id: usize,
-        connect: impl FnOnce(&dyn Fn() -> bool) -> Result<Box<dyn Conn>> + Send + 'static,
-    ) -> Result<Login> {
-        let gate = self.gate.clone();
+        let (ticket, gate) = (self.ticket.clone(), self.gate.clone());
         let (made, login) = tokio::sync::oneshot::channel();
+        // It holds nothing that has to be closed before syq ends.
         let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
-                let login = connect(&|| !made.is_closed() && gate.connection_needed(id));
+                let needed = || !made.is_closed() && gate.connection_needed(id);
+                let login = logins.connect(compress, ticket, settings, needed);
                 let _ = made.send(login);
             });
         if let Err(error) = thread {
@@ -575,7 +551,7 @@ impl Workers {
         }
         let Some(first) = self.next(id)? else {
             // Nothing depends on this connection, even if it is broken.
-            let _ = worker.completed();
+            let _ = self.release(&mut worker, id);
             return Ok(true);
         };
         if self.upload {
@@ -583,8 +559,18 @@ impl Workers {
         } else {
             self.read(worker.connection(), id, first)?;
         }
-        worker.completed()?;
+        self.release(&mut worker, id)?;
         Ok(true)
+    }
+    /// If the tuner wants fewer workers, the stream closes their connections. One
+    /// could die unnoticed while nobody uses it. The entries of a mapping hand
+    /// theirs on.
+    fn release(&self, worker: &mut Worker, id: usize) -> Result<()> {
+        if self.single && !self.gate.connection_needed(id) {
+            worker.connection().detach();
+            return Ok(());
+        }
+        worker.completed()
     }
     fn next(&self, id: usize) -> Result<Option<Job>> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "stream cancelled");
@@ -948,6 +934,7 @@ pub(crate) async fn execute(
         all_taken: Arc::default(),
         ready: ready.clone(),
         upload: input.is_some(),
+        single,
         runtime: tokio::runtime::Handle::current(),
         logins: Arc::default(),
         channels: Arc::default(),
