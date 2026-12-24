@@ -164,7 +164,14 @@ impl HttpConnector for Transport {
             let connection = connection.clone();
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        let reuse = self.ahead.asked(request.uri());
+        // A copy can prune through this client too. Keep deletion
+        // requests on the usual pool without making them wait.
+        let reuse = self.ahead.asked(request.uri()).filter(|_| {
+            matches!(
+                *request.method(),
+                http::Method::GET | http::Method::HEAD | http::Method::PUT
+            )
+        });
         let (pool, reuse) = if super::super::tuning::is_second_try() {
             (&self.fresh, None)
         } else if APART.try_with(|()| ()).is_ok() {
@@ -317,6 +324,7 @@ impl Service<http::Uri> for Connect {
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
+        let started = ahead.is_some();
         let (tcp, https) = (self.tcp.clone(), self.https.clone());
         let connect = async move {
             if let Some(ahead) = ahead {
@@ -329,7 +337,7 @@ impl Service<http::Uri> for Connect {
             }
             connect_to(uri, tcp, https).await
         };
-        within_time(pool::open(connect))
+        within_time(pool::open(connect, started))
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It

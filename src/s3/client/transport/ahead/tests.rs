@@ -102,16 +102,8 @@ async fn a_request_can_take_a_connection_while_another_is_opening() {
     assert!(ahead.asked(&uri).is_none());
     ahead.connected(&uri, Duration::from_secs(1));
     ahead.wait_for_pool(true);
-    let spare = || {
-        ahead
-            .state
-            .lock()
-            .unwrap()
-            .reuse
-            .as_ref()
-            .unwrap()
-            .available()
-    };
+    let pool = ahead.asked(&uri).unwrap();
+    let spare = || pool.available();
     let fetch = || get(&client, &service.url);
     let mut first = std::pin::pin!(fetch());
     // Drive the first request up to the point where it waits for an answer.

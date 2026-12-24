@@ -14,24 +14,21 @@ use std::{
 
 /// Connections opening in the background less requests waiting for one.
 /// A connection may finish before the request stops waiting.
-#[derive(Default)]
-pub(super) struct Openings(Arc<AtomicIsize>);
-
 #[derive(Clone)]
 pub(super) struct Wait {
     spare: Arc<AtomicIsize>,
     round: Duration,
 }
 
-impl Openings {
+impl Wait {
     #[cfg(test)]
     pub(super) fn available(&self) -> isize {
-        self.0.load(Relaxed)
+        self.spare.load(Relaxed)
     }
 
-    pub(super) fn wait(&self, round: Duration) -> Wait {
-        Wait {
-            spare: self.0.clone(),
+    pub(super) fn new(round: Duration) -> Self {
+        Self {
+            spare: Arc::default(),
             round: round.min(Duration::from_secs(1)),
         }
     }
@@ -61,6 +58,7 @@ impl Drop for Count<'_> {
 
 pub(super) async fn open<T>(
     connect: impl Future<Output = Result<T, BoxError>>,
+    started: bool,
 ) -> Result<T, BoxError> {
     let Ok((wait, mut request)) = REQUEST.try_with(Clone::clone) else {
         return connect.await;
@@ -78,9 +76,10 @@ pub(super) async fn open<T>(
     };
     tokio::pin!(reused);
     let spare = &wait.spare;
-    if spare
-        .fetch_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1))
-        .is_ok()
+    if !started
+        && spare
+            .fetch_update(Relaxed, Relaxed, |n| (n > 0).then_some(n - 1))
+            .is_ok()
     {
         let _waiting = Count(spare, -1);
         tokio::select! {
@@ -109,30 +108,63 @@ mod tests {
     use crate::s3::client::transport::capture_connection;
     use tokio::time::Instant;
 
+    #[test]
+    fn a_source_listing_keeps_the_destination_pool_separate() {
+        let ahead = Arc::new(super::super::Ahead::default());
+        let dst = "https://dst.example/".parse().unwrap();
+        let src = "https://src.example/".parse().unwrap();
+        // The destination region probe, then the source listing.
+        assert!(ahead.asked(&dst).is_none());
+        ahead.connected(&dst, Duration::from_millis(90));
+        ahead.wait_for_pool(true);
+        assert!(ahead.asked(&src).is_none());
+        ahead.connected(&src, Duration::from_millis(150));
+        let dest = ahead.asked(&dst).unwrap();
+        dest.spare.store(1, Relaxed);
+        let copy = ahead
+            .asked(&"https://dst.example/key".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            (copy.round, copy.available()),
+            (Duration::from_millis(90), 1)
+        );
+        let list = ahead.asked(&src).unwrap();
+        assert_eq!(
+            (list.round, list.available()),
+            (Duration::from_millis(150), 0)
+        );
+        assert!(ahead
+            .asked(&"http://dst.example/key".parse().unwrap())
+            .is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn one_stalled_opening_delays_one_request_for_at_most_a_round() {
-        let openings = Openings::default();
-        openings.0.store(1, Relaxed);
         for round in [Duration::from_millis(150), Duration::from_secs(5)] {
+            let openings = Wait::new(round);
+            openings.spare.store(1, Relaxed);
             let mut request = http::Request::new(());
             let capture = capture_connection(&mut request);
-            let next = || {
+            let next = |started| {
                 openings
-                    .wait(round)
-                    .request(capture.clone(), open(async { Ok(()) }))
+                    .clone()
+                    .request(capture.clone(), open(async { Ok(()) }, started))
             };
             let start = Instant::now();
+            // Take a connection opened ahead immediately, even with a spare.
+            next(true).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
             {
-                let mut waiting = std::pin::pin!(next());
+                let mut waiting = std::pin::pin!(next(false));
                 assert!(futures_util::poll!(&mut waiting).is_pending());
                 assert_eq!(openings.available(), 0);
-                next().await.unwrap();
+                next(false).await.unwrap();
                 assert_eq!(start.elapsed(), Duration::ZERO);
             }
             // Cancellation returns the turn. Even a very slow connection
             // must leave time for the request to open its own.
             assert_eq!(openings.available(), 1);
-            next().await.unwrap();
+            next(false).await.unwrap();
             assert_eq!(start.elapsed(), round.min(Duration::from_secs(1)));
             assert_eq!(openings.available(), 1);
         }
