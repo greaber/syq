@@ -128,6 +128,9 @@ pub(super) struct Held {
     pub(super) created: bool,
     /// The size declared for the file, which no write may go past.
     pub(super) declared: u64,
+    /// The latest search that asked for something to be put in the file, locked
+    /// while that is done (`moved`).
+    search: Arc<Mutex<u32>>,
     /// Shared with each connection that caches a descriptor of the file,
     /// which is then not let go to make room.
     in_use: crate::write_gate::InUse,
@@ -361,7 +364,9 @@ fn hold_if(
             return Ok(None);
         }
         registry.clock += 1;
+        let search = registry.held.get(&key).map(|held| held.search.clone());
         let held = Held {
+            search: search.unwrap_or_default(),
             file,
             opened,
             relative: relative.clone(),
@@ -405,6 +410,13 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
         created: held.created,
         declared: held.declared,
     }))
+}
+
+/// The number of the latest search in the file held for `target`.
+pub(super) fn search(target: For<'_>) -> Option<Arc<Mutex<u32>>> {
+    let registry = registry();
+    let held = registry.held.get(&target.key())?;
+    Some(held.search.clone())
 }
 
 /// Declare the file held for `target` `declared` bytes long, as a request

@@ -3770,10 +3770,7 @@ impl RestrictedAuthority {
             }
             // They would show hashes of pieces smaller than a unit
             // (`proto::MIN_HASH_BLOCK_BYTES`).
-            Request::ListChunks { .. }
-            | Request::SeedMoved { .. }
-            | Request::ReadPieces { .. }
-            | Request::WritePieces { .. } => {
+            Request::ListChunks { .. } | Request::SeedMoved { .. } => {
                 bail!("moved contents are not reused on a restricted destination")
             }
             Request::HashBlocks {

@@ -2718,8 +2718,6 @@ fn is_kind_for_test(variable: &str, request: &Request) -> bool {
         "hash-and-hold" => matches!(request, Request::HashAndHold { .. }),
         "list-chunks" => matches!(request, Request::ListChunks { .. }),
         "seed-moved" => matches!(request, Request::SeedMoved { .. }),
-        "read-pieces" => matches!(request, Request::ReadPieces { .. }),
-        "write-pieces" => matches!(request, Request::WritePieces { .. }),
         _ => false,
     }
 }

@@ -1,258 +1,212 @@
 use super::*;
+use std::io::Write as _;
 
 const SIZES: Sizes = Sizes {
     least: 1024,
     average: 4096,
 };
 
-fn noise(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 32) as u8
+fn random(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let words = std::iter::repeat_with(|| {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    });
+    let bytes = words.flat_map(|z| (z ^ (z >> 31)).to_le_bytes());
+    bytes.take(len).collect()
+}
+
+fn listed(data: &[u8], sizes: Sizes, span: (u64, u64)) -> Vec<Part> {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(data).unwrap();
+    list(&file, sizes, span, &|| false).unwrap()
+}
+
+fn all(data: &[u8]) -> Vec<Part> {
+    listed(data, SIZES, (0, u64::MAX / 2))
+}
+
+fn ends(parts: &[Part]) -> Vec<u64> {
+    let places = parts.iter().flat_map(Part::places);
+    places.map(|(at, c)| at + u64::from(c.len)).collect()
+}
+
+#[test]
+fn chunks_cover_a_file_and_keep_to_their_sizes() {
+    for len in [0, 1, 1023, 1024, 5000, 100_000, 3 << 20] {
+        let data = random(len, 1);
+        let parts = all(&data);
+        let mut at = 0;
+        for (start, chunk) in parts.iter().flat_map(Part::places) {
+            assert_eq!(start, at);
+            at += u64::from(chunk.len);
+            let last = at == len as u64;
+            assert!(chunk.len <= 4 * 4096 && (last || chunk.len >= 1024));
+        }
+        assert_eq!(at, len as u64);
+    }
+    let count = ends(&all(&random(4 << 20, 2))).len();
+    assert!((500..2000).contains(&count), "{count}");
+}
+
+/// Neither where a list begins nor how it is divided makes a difference, but
+/// for the chunk around a border now and then.
+#[test]
+fn lists_agree_wherever_they_begin() {
+    let data = random((2 * SEGMENT + SEGMENT / 2) as usize, 3);
+    let whole = ends(&all(&data));
+    assert_eq!(all(&data).len(), 3);
+    // The segments follow each other without a gap, and none comes twice.
+    assert!(whole.is_sorted_by(|a, b| a < b));
+    assert_eq!(whole.last(), Some(&(data.len() as u64)));
+    let known: std::collections::HashSet<_> = whole.iter().collect();
+    let mut strange = 0;
+    for from in (0..60).map(|i| i * 77_777) {
+        let part = ends(&listed(&data, SIZES, (from, from + 500_000)));
+        assert!(part[0] > from && part[0] <= from + 4 * 4096);
+        strange += part.iter().filter(|end| !known.contains(end)).count();
+    }
+    assert!(strange <= 4, "{strange}");
+}
+
+#[test]
+fn a_file_that_ends_early_or_a_stop_ends_a_list() {
+    let data = random(50_000, 4);
+    assert!(listed(&data, SIZES, (50_000, 90_000)).is_empty());
+    assert_eq!(ends(&listed(&data, SIZES, (0, 90_000))), ends(&all(&data)));
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&data).unwrap();
+    assert!(list(&file, SIZES, (0, 50_000), &|| true).is_err());
+}
+
+/// Fill what `find` returned with the bytes of the old file.
+fn filled(pieces: &[Piece], old: &[u8], len: usize) -> Vec<Option<u8>> {
+    let mut new = vec![None; len];
+    for piece in pieces {
+        for i in 0..piece.len {
+            new[(piece.to + i) as usize] = Some(old[(piece.from + i) as usize]);
+        }
+    }
+    new
+}
+
+#[test]
+fn moved_contents_are_found_in_whole_blocks() {
+    let old = random(3 << 20, 5);
+    let mut new = old.clone();
+    new.splice(100_000..100_000, random(777, 6));
+    new.drain(1_000_000..1_010_000);
+    new[2_000_000] ^= 1;
+    let len = new.len() as u64;
+    let (chunks, parts) = (all(&old), all(&new));
+    let half = len / 2 / BLOCK * BLOCK;
+    let pieces: Vec<Piece> = [(0, half), (half, len)]
+        .into_iter()
+        .flat_map(|window| {
+            let pieces = find(chunks.iter(), &parts, window, 1024);
+            assert!(pieces
+                .iter()
+                .all(|p| window.0 <= p.to && p.to + p.len <= window.1));
+            pieces
         })
-        .collect()
+        .collect();
+    let filled = filled(&pieces, &old, new.len());
+    // Three changes, each in one block or two.
+    let blocks = filled.chunks(BLOCK as usize);
+    assert!(blocks.clone().filter(|b| b.contains(&None)).count() <= 6);
+    for (block, new) in blocks.zip(new.chunks(BLOCK as usize)) {
+        if block.contains(&None) {
+            assert!(block.iter().all(Option::is_none), "only whole blocks");
+        } else {
+            assert!(block.iter().copied().eq(new.iter().copied().map(Some)));
+        }
+    }
 }
 
-fn with_cutter<T>(bytes: &[u8], sizes: Sizes, run: impl FnOnce(Cutter<'_>) -> T) -> T {
-    let dir = crate::test_support::tempdir().unwrap();
-    let path = dir.path().join("file");
-    std::fs::write(&path, bytes).unwrap();
-    let file = File::open(path).unwrap();
-    run(Cutter {
-        file: &file,
-        sizes,
-        algorithm: HashAlgorithm::Blake3,
-        stopped: &|| false,
-    })
-}
-
-fn listed(bytes: &[u8], sizes: Sizes) -> Vec<Chunk> {
-    with_cutter(bytes, sizes, |cutter| {
-        cutter.list(0, bytes.len() as u64).unwrap()
-    })
-}
-
-fn placed(chunks: Vec<Chunk>) -> Vec<(u64, Chunk)> {
-    let mut at = 0;
-    let place = |chunk: Chunk| {
-        at += u64::from(chunk.len);
-        (at - u64::from(chunk.len), chunk)
+/// Whoever lists the chunks could guess at the few bytes at the end of a file.
+#[test]
+fn a_short_chunk_is_never_found() {
+    let old = random(3 * BLOCK as usize + 10, 7);
+    let chunk = |at: usize, len: usize| Chunk {
+        len: len as u32,
+        hash: xxhash_rust::xxh3::xxh3_64(&old[at..at + len]),
     };
-    chunks.into_iter().map(place).collect()
-}
-
-/// Put `new` together in windows, as a copy does, and return the bytes it had
-/// to send.
-fn rebuild(old: &[u8], new: &[u8], sizes: Sizes) -> u64 {
-    let mut table = Table::default();
-    table.add(0, &listed(old, sizes));
-    let chunks = placed(listed(new, sizes));
-    let mut built = vec![0; new.len()];
-    let mut sent = 0;
-    let window = (new.len() / 3).max(1);
-    for start in (0..new.len()).step_by(window) {
-        let part = (start as u64, (start + window).min(new.len()) as u64);
-        let reuse = find(&table, chunks.iter().cloned(), part, sizes.least);
-        let mut found = Vec::new();
-        for piece in &reuse.pieces {
-            let mut to = piece.to;
-            for (from, len, _) in table.run(piece.from, piece.count).unwrap() {
-                let end = to + u64::from(len);
-                let clip = (to.max(part.0), end.min(part.1));
-                let from = from + clip.0 - to;
-                let len = (clip.1 - clip.0) as usize;
-                built[clip.0 as usize..clip.1 as usize]
-                    .copy_from_slice(&old[from as usize..from as usize + len]);
-                add_range(&mut found, clip.0, clip.1);
-                to = end;
-            }
-        }
-        assert_eq!(found, reuse.found);
-        for &(start, end) in &reuse.missing {
-            let range = start as usize..end as usize;
-            built[range.clone()].copy_from_slice(&new[range]);
-        }
-        // Each byte comes from one place.
-        let mut all = [reuse.found, reuse.missing.clone()].concat();
-        all.sort_unstable();
-        let mut at = part.0;
-        for (start, end) in all {
-            assert!(start == at && end > start);
-            at = end;
-        }
-        assert_eq!(at, part.1);
-        sent += bytes(&reuse.missing);
-    }
-    assert!(built == new);
-    sent
-}
-
-#[test]
-fn chunks_keep_to_their_sizes_and_cover_the_file() {
-    for bytes in [noise(3 << 20, 9), vec![0; 1 << 20], noise(500, 3), vec![]] {
-        let chunks = listed(&bytes, SIZES);
-        let total: usize = chunks.iter().map(|chunk| chunk.len as usize).sum();
-        assert_eq!(total, bytes.len());
-        for (i, chunk) in chunks.iter().enumerate() {
-            assert!(chunk.len as usize <= SIZES.most());
-            assert!(chunk.len >= SIZES.least || i + 1 == chunks.len());
-        }
-    }
-    let mean = (8 << 20) / listed(&noise(8 << 20, 5), SIZES).len();
-    assert!((2048..8192).contains(&mean), "{mean}");
-}
-
-#[test]
-fn changes_anywhere_send_only_the_chunks_around_them() {
-    let old = noise(6 << 20, 1);
-    let most = SIZES.most() as u64;
-    let inserted = [&old[..100], b"new", &old[100..]].concat();
-    assert!(rebuild(&old, &inserted, SIZES) <= 2 * most);
-    let removed = [&old[..1 << 20], &old[(1 << 20) + 12_345..]].concat();
-    assert!(rebuild(&old, &removed, SIZES) <= 2 * most);
-    let appended = [&old[..], &noise(50_000, 2)].concat();
-    assert!(rebuild(&old, &appended, SIZES) <= 50_000 + 2 * most);
-    let swapped = [&old[3 << 20..], &old[..3 << 20]].concat();
-    assert!(rebuild(&old, &swapped, SIZES) <= 4 * most);
-    assert_eq!(rebuild(&old, &old, SIZES), 0);
-    let other = noise(1 << 20, 77);
-    assert_eq!(rebuild(&old, &other, SIZES), 1 << 20);
-}
-
-/// However many threads and requests it takes, a file has one list of chunks.
-/// Otherwise something of each part would be sent again.
-#[test]
-fn a_file_is_cut_alike_in_any_parts() {
-    let large = Sizes {
-        least: 65536,
-        average: 131_072,
+    let block = BLOCK as usize;
+    let part = Part {
+        start: 0,
+        chunks: vec![
+            chunk(0, block),
+            chunk(block, 2 * block),
+            chunk(3 * block, 10),
+        ],
     };
-    let half = [vec![7; 9 << 20], noise(9 << 20, 3)].concat();
-    for (bytes, sizes) in [
-        (noise((SEGMENT * 2 + 12_345) as usize, 4), SIZES),
-        (noise((SEGMENT * 3) as usize, 5), large),
-        (half, SIZES),
-        (vec![0; (SEGMENT + 999) as usize], large),
-    ] {
-        with_cutter(&bytes, sizes, |cutter| {
-            let len = bytes.len() as u64;
-            let whole = cutter.chain(0, len, len, &mut Vec::new()).unwrap();
-            assert!(cutter.list(0, len).unwrap() == whole);
-            let mut parts = Vec::new();
-            let mut at = 0;
-            for to in (0..=len).step_by(5 << 20).skip(1).chain([len]) {
-                let part = cutter.list(at, to).unwrap();
-                at += part.iter().map(|c| u64::from(c.len)).sum::<u64>();
-                assert!(at >= to);
-                parts.extend(part);
-            }
-            assert!(parts == whole);
-        });
-    }
-}
-
-#[test]
-fn large_chunks_cost_no_more_than_the_ones_around_a_change() {
-    let sizes = Sizes::for_file(100 << 30, 65536);
-    let old = noise((SEGMENT * 3) as usize, 6);
-    let new = [b"8 bytes.", &old[..]].concat();
-    assert!(rebuild(&old, &new, sizes) <= 2 * sizes.most() as u64);
-    let new = [&noise(5 << 20, 7), &old[..]].concat();
-    assert!(rebuild(&old, &new, sizes) <= (5 << 20) + 2 * sizes.most() as u64);
-}
-
-#[test]
-fn repeated_contents_are_found() {
-    let page = noise(20_000, 8);
-    let repeated = page.repeat(100);
-    let longer = [&page[..700], &repeated[..]].concat();
-    assert!(rebuild(&repeated, &longer, SIZES) <= 4 * SIZES.most() as u64);
-}
-
-fn chunk(byte: u8, len: u32) -> Chunk {
-    Chunk {
-        len,
-        digest: [byte; 32],
-    }
-}
-
-#[test]
-fn short_chunks_are_never_found() {
-    let mut old = Table::default();
-    old.add(0, &[chunk(1, 5000), chunk(3, 5000), chunk(4, 20)]);
-    let missing = |new: Vec<Chunk>| {
-        let len = new.iter().map(|c| u64::from(c.len)).sum();
-        find(&old, placed(new), (0, len), 1024).missing
-    };
-    // A source could otherwise try what the last bytes of the old file are.
-    assert_eq!(missing(vec![chunk(1, 5000), chunk(4, 20)]), [(5000, 5020)]);
-    assert_eq!(missing(vec![chunk(4, 20), chunk(3, 5000)]), [(0, 20)]);
-    // The same digest for another length is not the same chunk.
-    assert_eq!(missing(vec![chunk(1, 4999)]), [(0, 4999)]);
-    assert_eq!(missing(vec![chunk(1, 5000)]), []);
-}
-
-#[test]
-fn a_table_forgets_what_lies_before() {
-    let mut table = Table::default();
-    table.add(0, &[chunk(1, 10), chunk(2, 10), chunk(1, 10)]);
-    table.add(50, &[chunk(3, 10)]);
+    let window = (0, old.len() as u64);
+    let found = find([&part].into_iter(), &[part.clone()], window, BLOCK as u32);
     assert_eq!(
-        (table.len(), table.last(1), table.last(4)),
-        (4, Some(50), Some(0))
+        found,
+        [Piece {
+            to: 0,
+            from: 0,
+            len: 3 * BLOCK
+        }]
     );
-    assert_eq!(table.run(0, 3).unwrap().len(), 3);
-    // There is a gap, or no chunk begins there.
-    assert!(table.run(20, 2).is_none() && table.run(5, 1).is_none());
-    table.forget(10);
-    assert!(table.run(0, 1).is_none());
-    // An equal chunk further on is still found.
-    assert_eq!(table.find(&chunk(1, 10), None), Some(20));
-    table.forget(50);
-    assert_eq!(table.find(&chunk(1, 10), None), None);
-    assert_eq!((table.len(), table.places.len()), (1, 1));
+    let found = find([&part].into_iter(), &[part.clone()], window, 1);
+    assert_eq!(found[0].len, old.len() as u64);
 }
 
+/// A list can come from a machine that is up to no good.
 #[test]
-fn sizes_follow_the_file_and_stay_valid() {
-    for least in [1024, 65536] {
-        for len in [0, 1 << 20, 100 << 20, 1 << 30, 1 << 40, u64::MAX / 2] {
-            let sizes = Sizes::for_file(len, least);
-            assert!(sizes.valid() && sizes.least >= least, "{len} {sizes:?}");
+fn strange_lists_do_no_harm() {
+    let chunk = |len, hash| Chunk { len, hash };
+    let old = Part {
+        start: 0,
+        chunks: (0..64).map(|i| chunk(1 << 16, i)).collect(),
+    };
+    let new = [
+        Part {
+            start: u64::MAX - 5,
+            chunks: vec![chunk(u32::MAX, 1), chunk(1 << 16, 2)],
+        },
+        Part {
+            start: 1 << 20,
+            chunks: vec![chunk(1 << 16, 3), chunk(0, 0), chunk(1 << 16, 4)],
+        },
+        Part {
+            start: 1,
+            chunks: vec![chunk(1 << 16, 5); 3],
+        },
+    ];
+    let window = (1 << 20, 2 << 20);
+    for parts in [&new[..], &new[1..], &[new[2].clone(), new[1].clone()]] {
+        for piece in find([&old].into_iter(), parts, window, 1) {
+            assert!(window.0 <= piece.to && piece.to + piece.len <= window.1);
+            assert!(piece.from + piece.len <= 64 << 16);
         }
     }
-    assert_eq!(Sizes::for_file(1 << 20, 1024), SIZES);
-    assert_eq!(Sizes::for_file(1 << 30, 1024).average, 32768);
-    // Larger ones would cost more around each change than they save.
-    assert_eq!(Sizes::for_file(1 << 40, 1024).average, 65536);
-    assert_eq!(Sizes::for_file(1 << 40, 65536).average, 131_072);
-    let bad = |least, average| !Sizes { least, average }.valid();
-    assert!(bad(0, 4096) && bad(8192, 4096) && bad(1024, 5000) && bad(1024, 1024));
 }
 
 #[test]
-fn only_a_changed_old_end_seems_moved() {
-    // `ends` blocks at the old end differ, and before them one in ten.
-    let compared = |held: usize, ends: usize, added: usize| {
-        let matching: Vec<bool> = (0..held + added)
-            .map(|i| i < held - ends && i % 10 != 9)
-            .collect();
-        seem_moved(&matching, held, 64 << 10)
+fn contents_seem_to_have_moved_if_nothing_matches_up_to_the_end() {
+    let block = 65536;
+    let same = |matching: &[(bool, usize)]| -> Vec<bool> {
+        let parts = matching.iter();
+        parts.flat_map(|&(same, n)| vec![same; n]).collect()
     };
-    // It grew, or was changed in place, also at its end.
-    assert!(!compared(1000, 0, 500));
-    assert!(!compared(1000, 1, 500));
-    assert!(!compared(1000, 20, 0));
-    // So little is sent sooner than it is found.
-    assert!(!compared(100, 14, 100));
-    // Something was inserted, or removed.
-    assert!(compared(1000, 400, 1));
-    assert!(compared(1000, 40, 0));
-    assert!(compared(20, 20, 0));
-    assert!(!seem_moved(&[], 0, 64 << 10));
-    assert!(!seem_moved(&[false], 2, 1 << 30));
+    for (matching, held, moved) in [
+        // An insertion near the start, and one near the end.
+        (same(&[(true, 2), (false, 98)]), 100, true),
+        (same(&[(true, 80), (false, 20)]), 100, true),
+        // Changed in place, and grown.
+        (same(&[(false, 50), (true, 50)]), 100, false),
+        (same(&[(true, 100), (false, 60)]), 100, false),
+        (same(&[(true, 95), (false, 5)]), 100, false),
+        // A tail of a large file that is small beside it.
+        (same(&[(true, 960), (false, 40)]), 1000, true),
+        (same(&[(true, 980), (false, 20)]), 1000, false),
+        (same(&[(false, 5)]), 9, false),
+        (Vec::new(), 0, false),
+    ] {
+        assert_eq!(seem_moved(&matching, held, block), moved, "{held}");
+    }
 }

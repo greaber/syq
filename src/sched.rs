@@ -279,13 +279,14 @@ impl ScannedFile for Destination {
 }
 
 /// Which copy of the destination to compare against in bounded windows.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RangeComparison {
+    #[default]
     Off,
     Staged,
     Final,
-    /// A grouped comparison found that the contents seem to have moved
-    /// (`transfer::moved`), and no partial to resume. Nothing is staged yet.
+    /// The grouped comparison found that the contents seem to have moved
+    /// (`transfer::moved`). Nothing is staged yet.
     Moved,
 }
 
@@ -758,11 +759,15 @@ pub struct RangeSplit {
 
 impl RangeSplit {
     /// One worker looks for the contents of this range elsewhere in the old
-    /// file (`transfer::moved`). Until it gives the rest up, nobody else takes
-    /// a part of it.
+    /// file (`transfer::moved`), and gives it to the others part by part.
     pub const SEARCHED: Self = Self {
         block: 1,
         minimum: u64::MAX,
+    };
+    /// The staged file holds what was found for this range.
+    pub const SEEDED: Self = Self {
+        block: 1 << 20,
+        minimum: 8 << 20,
     };
 }
 
@@ -1294,6 +1299,8 @@ struct Inner {
     users: usize,
     files: FileQueue,
     ranges: RangeQueue,
+    /// Searches to go on with once no range waits (`RangeSplit::SEARCHED`).
+    searches: Vec<(usize, u64, u64)>,
     finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
@@ -1393,6 +1400,14 @@ impl Inner {
         handle
     }
 
+    fn queue(&mut self, range: (usize, u64, u64), split: Option<RangeSplit>) {
+        if split == Some(RangeSplit::SEARCHED) {
+            self.searches.push(range);
+        } else {
+            self.ranges.push(range, split);
+        }
+    }
+
     fn finished(&self) -> bool {
         self.scan_done && self.empty()
     }
@@ -1404,6 +1419,7 @@ impl Inner {
             && self.inflight.is_empty()
             && self.files.is_empty()
             && self.ranges.is_empty()
+            && self.searches.is_empty()
             && self.finishes.is_empty()
             && self.patches.is_empty()
     }
@@ -1815,6 +1831,7 @@ impl Sched {
                 users: 0,
                 files: FileQueue::default(),
                 ranges: RangeQueue::default(),
+                searches: Vec::new(),
                 finishes: Vec::new(),
                 finishing: 0,
                 large_publishing: 0,
@@ -3045,40 +3062,32 @@ impl Sched {
         r.end = pos;
         drop(r);
         *g.outstanding.entry(idx).or_insert(0) += 1;
-        g.ranges.push((idx, pos, end), split);
+        g.queue((idx, pos, end), split);
         self.wake_takers(g, 1);
     }
 
-    /// Add ranges of a file that has one in flight.
-    pub fn add_ranges(&self, idx: usize, ranges: &[(u64, u64)], split: Option<RangeSplit>) {
-        if ranges.is_empty() {
-            return;
-        }
+    /// Queue the part of an in-flight range that is at either end of it.
+    pub fn give_part(&self, h: &RangeHandle, part: (u64, u64), split: Option<RangeSplit>) {
         let mut g = self.inner.lock().unwrap();
-        *g.outstanding.get_mut(&idx).expect("a range in flight") += ranges.len() as u32;
-        g.ranges.extend(idx, ranges);
-        if let Some(split) = split {
-            let splits = ranges.iter().map(|&(off, _)| ((idx, off), split));
-            g.ranges.splits.extend(splits);
+        let mut r = h.lock().unwrap();
+        if part.1 == r.end {
+            r.end = part.0;
+        } else {
+            assert_eq!(part.0, r.pos, "a part at an end");
+            r.pos = part.1;
         }
-        self.wake_takers(g, ranges.len());
+        let idx = r.idx;
+        drop(r);
+        *g.outstanding.entry(idx).or_insert(0) += 1;
+        g.queue((idx, part.0, part.1), split);
+        self.wake_takers(g, 1);
     }
 
-    /// Take a queued range of the file of at most `most` bytes, whether or not
-    /// others wait for one.
-    pub fn take_range_of(&self, idx: usize, most: u64) -> Option<RangeHandle> {
-        let mut g = self.inner.lock().unwrap();
-        let (idx, off, end, split) = g.ranges.take_short(idx, most)?;
-        Some(g.claim_range(idx, off, end, split))
-    }
-
-    /// What the file's queued ranges of at most `most` bytes hold.
-    pub fn queued_bytes_of(&self, idx: usize, most: u64) -> u64 {
+    /// What waits in the queue of the file.
+    pub fn queued_bytes_of(&self, idx: usize) -> u64 {
         let g = self.inner.lock().unwrap();
-        g.ranges.by_file.get(&idx).map_or(0, |ranges| {
-            let lens = ranges.iter().map(|(len, _)| *len);
-            lens.take_while(|len| *len <= most).sum()
-        })
+        let ranges = g.ranges.by_file.get(&idx);
+        ranges.map_or(0, |ranges| ranges.iter().map(|(len, _)| len).sum())
     }
 
     /// Return an assignment claimed while a worker was being retired, before
@@ -3104,8 +3113,7 @@ impl Sched {
                 g.inflight.retain(|h| !Arc::ptr_eq(h, &handle));
                 let range = handle.lock().unwrap();
                 // The queued range keeps the assignment's outstanding share.
-                g.ranges
-                    .push((range.idx, range.pos, range.end), range.split);
+                g.queue((range.idx, range.pos, range.end), range.split);
                 drop(range);
                 g
             }
@@ -3158,6 +3166,12 @@ impl Sched {
                 if let Some((idx, off, end, split)) = queued {
                     let range = g.claim_range(idx, off, end, split);
                     self.wake_thief_for(&g, &range);
+                    return Some(Item::Range(range));
+                }
+                let mut searches = g.searches.iter();
+                let search = searches.position(|(idx, ..)| upload_only.is_none_or(|i| i == *idx));
+                if let Some((idx, off, end)) = search.map(|i| g.searches.swap_remove(i)) {
+                    let range = g.claim_range(idx, off, end, Some(RangeSplit::SEARCHED));
                     return Some(Item::Range(range));
                 }
             }
@@ -3442,7 +3456,7 @@ impl Sched {
         self.start_ranges_with(idx, ranges, upload_piece, None)
     }
 
-    /// The first range gets the policy `split`, if any, and stays whole.
+    /// With a policy `split` for the first range, that one stays whole.
     pub fn start_ranges_with(
         &self,
         idx: usize,
@@ -3465,11 +3479,8 @@ impl Sched {
         };
         // Expose the initial parallelism before any worker's progress
         // makes balanced stealing impossible.
-        if workers > 1
-            && split.is_none()
-            && (g.files.is_empty() || self.shares_upload(idx))
-            && ranges.len() == 1
-        {
+        let alone = split.is_none() && ranges.len() == 1;
+        if workers > 1 && (g.files.is_empty() || self.shares_upload(idx)) && alone {
             let (start, end) = ranges[0];
             // While SSH channels or independent logins open, let the first
             // workers refill their pipelines. Count the senders, not the
@@ -3584,7 +3595,7 @@ impl Sched {
         let range = h.lock().unwrap();
         let mut added = 1;
         if start < range.end {
-            g.ranges.push((range.idx, start, range.end), range.split);
+            g.queue((range.idx, start, range.end), range.split);
         } else {
             let n = g.outstanding.get_mut(&range.idx).expect("outstanding");
             *n -= 1;

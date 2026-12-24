@@ -1188,8 +1188,12 @@ impl Opts {
     /// of their own, such as SSHFS. exFAT has neither: a file there that Linux
     /// numbers anew gets its modification time for its change time as well.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
+        source_changed(before, now) || (self.moving && self.source_replaced(before, now))
+    }
+
+    fn source_replaced(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
-        let another = |now: &Entry| {
+        now.is_some_and(|now| {
             let same_number = (now.dev, now.ino) == (dev, ino);
             let relinked = same_number && now.nlink != before.nlink();
             let changed_now = (now.ctime, now.ctime_nsec);
@@ -1197,8 +1201,7 @@ impl Opts {
             let made_up = renumbered && changed_now == (now.mtime, now.mtime_nsec);
             let renamed = changed_now != (changed, changed_nsec) && !relinked && !made_up;
             renamed || (!same_number && self.numbers_files(dev))
-        };
-        source_changed(before, now) || (self.moving && now.is_some_and(another))
+        })
     }
 
     /// Whether another inode number is another file on `device`. Elsewhere, as on
@@ -4338,6 +4341,7 @@ fn run_transfer(
     };
     let opts = Arc::new(opts);
     let sched = Arc::new(Sched::new(block, opts.tuning.split_min_size(block)));
+    let moves = Arc::new(moved::Moves::default());
     sched.watch_worker_setups();
     let _close_setups = crate::conn::CloseSetups(sched.worker_setups().clone());
 
@@ -4389,6 +4393,7 @@ fn run_transfer(
         let compress = args.compress;
         let collect_tcp_stats = progress.observations.enabled.load(Relaxed);
         Arc::new(move |id: usize| {
+            let moves = moves.clone();
             let (
                 src_ep,
                 dst_ep,
@@ -4696,7 +4701,8 @@ fn run_transfer(
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
-                        link: moved::Link::new(
+                        moves: moves.clone(),
+                        searches: moved::may_pay(
                             sched.worker_setups().round_trip(),
                             [&connector.src_ep, &connector.dst_ep],
                         ),

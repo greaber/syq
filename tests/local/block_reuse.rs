@@ -1016,13 +1016,14 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
     }
 }
 
-/// A copy of one file over an old one, with a remote end some way off: nothing
-/// is searched for on a very short link. Only debug builds take the distance
-/// from the environment, so tests that need the search are for those.
+/// A copy of files over old ones, with a remote end some way off: nothing is
+/// searched for on a very short link. Only debug builds take the distance from
+/// the environment, so tests that need the search are for those.
 struct Replacement {
     t: Tmp,
     rsh: std::path::PathBuf,
     pull: bool,
+    more: Vec<String>,
     /// The last run found a partial of an earlier one.
     resumed: std::cell::Cell<bool>,
 }
@@ -1032,18 +1033,30 @@ impl Replacement {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         t.expose_remote_syq();
-        write(&t.path("src/file"), source);
-        write(&t.path("dst/file"), old);
-        set_mtime(&t.path("dst/file"), 1);
-        Self {
+        let copy = Self {
             t,
             rsh,
             pull,
+            more: Vec::new(),
             resumed: Default::default(),
-        }
+        };
+        copy.add("file", source, old);
+        copy
     }
 
-    fn run(&self, results: &str, variables: &[(&str, &str)]) -> std::process::Output {
+    fn add(&self, name: &str, source: &[u8], old: &[u8]) {
+        write(&self.t.path(&format!("src/{name}")), source);
+        let old_path = self.t.path(&format!("dst/{name}"));
+        write(&old_path, old);
+        set_mtime(&old_path, 1);
+    }
+
+    fn with(mut self, arguments: &[&str]) -> Self {
+        self.more = arguments.iter().map(|a| a.to_string()).collect();
+        self
+    }
+
+    fn command(&self, results: &str, variables: &[(&str, &str)]) -> Command {
         let t = &self.t;
         self.resumed.set(!partial_files(&t.path("dst")).is_empty());
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -1058,40 +1071,49 @@ impl Replacement {
             .arg(&self.rsh)
             .args(["--into", &t.s("dst"), "--results"])
             .arg(t.path(results))
+            .args(&self.more)
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_SSH_SETUP_MS", "5")
-            .env("SYQ_DEBUG", "1");
-        for (name, value) in variables {
-            command.env(name, value);
-        }
-        command.run().unwrap()
+            .env("SYQ_DEBUG", "1")
+            .envs(variables.iter().copied());
+        command
+    }
+
+    fn run(&self, results: &str, variables: &[(&str, &str)]) -> std::process::Output {
+        self.command(results, variables).run().unwrap()
     }
 
     /// The bytes that a copy sent and kept, once it has succeeded.
     fn succeeded(&self, out: &std::process::Output, results: &str) -> (u64, u64) {
         assert_output_ok(out);
-        let source = read(&self.t.path("src/file"));
-        assert!(read(&self.t.path("dst/file")) == source, "{self:?}");
+        let (mut files, mut size) = (0, 0);
+        for entry in fs::read_dir(self.t.path("src")).unwrap() {
+            let entry = entry.unwrap();
+            let source = read(&entry.path());
+            let copy = read(&self.t.path("dst").join(entry.file_name()));
+            assert!(copy == source, "{self:?} {entry:?}");
+            (files, size) = (files + 1, size + source.len() as u64);
+        }
         // On macOS, nothing shows that no other program writes an earlier
         // partial, so it stays.
         let left = usize::from(cfg!(target_os = "macos") && self.resumed.get());
         let names = fs::read_dir(self.t.path("dst")).unwrap().count();
-        assert!((1..=1 + left).contains(&names), "{names} files");
+        assert!((files..=files + left).contains(&names), "{names} files");
         let records = fs::read_to_string(self.t.path(results)).unwrap();
         let summary: serde_json::Value =
             serde_json::from_str(records.lines().last().unwrap()).unwrap();
         let bytes = |name: &str| summary[name].as_u64().unwrap();
         let (sent, kept) = (bytes("bytes_transferred"), bytes("bytes_unchanged"));
-        assert_eq!(sent + kept, source.len() as u64, "{self:?}: {summary}");
+        assert_eq!(sent + kept, size, "{self:?}: {summary}");
         (sent, kept)
     }
 }
 
 impl std::fmt::Debug for Replacement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "pull={}", self.pull)
+        write!(f, "pull={} {:?}", self.pull, self.more)
     }
 }
 
@@ -1104,8 +1126,8 @@ fn replace_remotely(source: &[u8], old: &[u8], pull: bool) -> u64 {
 #[cfg(debug_assertions)]
 #[test]
 fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
-    // Files compared in groups, and one that is too large for that, which is
-    // settled in several windows.
+    // Files compared in groups, and larger ones, which are searched in several
+    // windows.
     for mib in [6, 70, 200] {
         let old = prng(mib << 20, 887);
         let cut = old.len() / 3;
@@ -1116,24 +1138,28 @@ fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
                 let sent = replace_remotely(&source, &old, pull);
                 // Chunks are larger where a remote source could learn from
                 // them what the old file holds.
-                let most = if pull { 1_500_000 } else { 300_000 };
+                let most = if pull { 1_000_000 } else { 200_000 };
                 assert!(sent > 0 && sent < most, "{mib} pull={pull}: {sent}");
             }
         }
     }
 }
 
+/// Around each change, whole blocks are sent.
 #[cfg(debug_assertions)]
 #[test]
-fn a_remote_file_with_many_small_changes_is_sent_in_pieces() {
-    let old = prng(20 << 20, 888);
+fn a_remote_file_with_many_changes_is_sent_in_blocks() {
+    let old = prng(80 << 20, 888);
     let mut source = Vec::new();
-    for part in old.chunks(100_000) {
+    for part in old.chunks(2 << 20) {
         source.extend_from_slice(part);
         source.extend_from_slice(b"one more record");
     }
-    let sent = replace_remotely(&source, &old, false);
-    assert!((210 * 15..210 * 16_384).contains(&sent), "{sent}");
+    for (pull, blocks) in [(false, 2), (true, 8)] {
+        let sent = replace_remotely(&source, &old, pull);
+        let most = 40 * blocks * 65536;
+        assert!((40 * 15..most).contains(&sent), "pull={pull}: {sent}");
+    }
 }
 
 #[test]
@@ -1166,6 +1192,19 @@ fn a_search_in_vain_costs_no_reuse_in_place() {
             );
         }
     }
+    // Small changes in place, and then a tail that is new: only the blocks with
+    // changes are sent.
+    let old = prng(30 << 20, 907);
+    let mut source = [&old[..], &prng(3000, 908)].concat();
+    for at in (0..old.len()).step_by(256 << 10) {
+        source[at] ^= 1;
+    }
+    let tail = old.len() - (1 << 20);
+    source[tail..].copy_from_slice(&prng((1 << 20) + 3000, 909));
+    for pull in [false, true] {
+        let sent = replace_remotely(&source, &old, pull);
+        assert!(sent <= 121 * 65536 + (1 << 20), "pull={pull}: {sent}");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -1183,21 +1222,136 @@ fn a_large_file_finds_contents_behind_a_large_removal() {
     }
 }
 
-/// A source that ends early for a moment, while its chunks are listed, must not
-/// shift what comes after that.
+/// The search goes on behind a new part if it went well until then.
 #[cfg(debug_assertions)]
 #[test]
-fn a_source_that_is_short_for_a_moment_is_copied_right() {
-    let old = prng(200 << 20, 900);
+fn contents_on_both_sides_of_a_large_insertion_are_found() {
+    let old = prng(420 << 20, 910);
+    let middle = 210 << 20;
+    let source = [
+        &old[..5000],
+        b"inserted",
+        &old[5000..middle],
+        &prng(270 << 20, 911),
+        &old[middle..],
+    ]
+    .concat();
+    for pull in [false, true] {
+        let sent = replace_remotely(&source, &old, pull);
+        let new = 270 << 20;
+        // Of a window that has little in common, that is not used.
+        assert!((new..new + (12 << 20)).contains(&sent), "{pull}: {sent}");
+    }
+}
+
+/// However few workers there are, and however much waits in the queue, the
+/// search never sends anything itself, and nobody waits for it.
+#[cfg(debug_assertions)]
+#[test]
+fn several_large_files_at_a_time_are_copied_whatever_the_limits() {
+    let part = |seed| prng(40 << 20, seed);
+    let kept: Vec<Vec<u8>> = (0..5).map(|i| part(920 + i)).collect();
+    let old = kept.concat();
+    // Moved and new parts in turn, and nothing in common.
+    let mut mixed = b"inserted".to_vec();
+    for (i, kept) in kept.iter().enumerate() {
+        mixed.extend_from_slice(kept);
+        mixed.extend_from_slice(&part(930 + i as u64)[..30 << 20]);
+    }
+    let rewritten = prng(330 << 20, 940);
+    for (pull, limits) in [
+        (false, &["--resource-limits", "workers=1"][..]),
+        (true, &["--resource-limits", "workers=1"]),
+        (false, &["--resource-limits", "workers=2"]),
+        (true, &["--resource-limits", "workers=2"]),
+        (false, &[]),
+        (true, &[]),
+        (false, &["--resource-limits", "bandwidth=300M"]),
+        (true, &["--resource-limits", "bandwidth=300M"]),
+    ] {
+        let copy = Replacement::new(&mixed, &old, pull).with(limits);
+        copy.add("rewritten", &rewritten, &old);
+        copy.succeeded(&copy.run("results", &[]), "results");
+    }
+}
+
+/// The search only prepares: what it puts in the wrong place is sent.
+#[cfg(debug_assertions)]
+#[test]
+fn a_search_that_is_wrong_costs_bytes_and_nothing_else() {
+    let old = prng(150 << 20, 950);
+    let mut large = [b"inserted", &old[..]].concat();
+    large.splice(70 << 20..70 << 20, prng(100_000, 951));
+    let small = [b"inserted", &old[..9 << 20]].concat();
+    for pull in [false, true] {
+        let mut least = u64::MAX;
+        for wrong in ["", "places", "order", "half", "ends", "window"] {
+            let copy = Replacement::new(&large, &old, pull);
+            copy.add("small", &small, &old[..9 << 20]);
+            let out = copy.run("results", &[("SYQ_TEST_SPOIL_SEARCH", wrong)]);
+            let (sent, _) = copy.succeeded(&out, "results");
+            if wrong.is_empty() {
+                least = sent;
+            } else {
+                assert!(sent > least, "pull={pull} {wrong}: {sent} {least}");
+            }
+        }
+    }
+}
+
+/// Neither file has to stay what it was when the search looked at it.
+#[cfg(debug_assertions)]
+#[test]
+fn files_replaced_during_the_search_do_not_mix() {
+    let old = prng(90 << 20, 960);
     let source = [b"inserted", &old[..]].concat();
-    let copy = Replacement::new(&source, &old, false);
-    for (results, end) in [("one", 96 << 20), ("two", 10 << 20)] {
-        write(&copy.t.path("dst/file"), &old);
-        set_mtime(&copy.t.path("dst/file"), 1);
-        let end: u64 = end;
-        let end = end.to_string();
-        let out = copy.run(results, &[("SYQ_TEST_SHORT_SOURCE_LIST", &end)]);
-        copy.succeeded(&out, results);
+    let other = [b"another!", &prng(90 << 20, 961)[..]].concat();
+    for (pull, replaced) in [(false, "src"), (true, "src"), (false, "dst"), (true, "dst")] {
+        let copy = Replacement::new(&source, &old, pull);
+        let (ready, go_on) = (copy.t.path("ready"), copy.t.path("go-on"));
+        let mut command = copy.command(
+            "results",
+            &[
+                ("SYQ_TEST_HOLD_REQUEST", "seed-moved"),
+                ("SYQ_TEST_HOLD_REQUEST_READY_FILE", ready.to_str().unwrap()),
+                (
+                    "SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE",
+                    go_on.to_str().unwrap(),
+                ),
+            ],
+        );
+        let child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let deadline = std::time::Duration::from_secs(30);
+        wait_for("the search", deadline, || ready.exists());
+        // Of the same size and time, as when a snapshot is restored.
+        let path = copy.t.path(&format!("{replaced}/file"));
+        let next = copy.t.path("next");
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let contents = if replaced == "src" { &other } else { &source };
+        write(
+            &next,
+            &contents[..fs::metadata(&path).unwrap().len() as usize],
+        );
+        fs::File::options()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        fs::rename(&next, &path).unwrap();
+        fs::write(&go_on, b"").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        // All of the one, or all of the other.
+        let copied = read(&copy.t.path("dst/file"));
+        assert!(
+            copied == source || replaced == "src" && copied == other,
+            "pull={pull} {replaced}"
+        );
     }
 }
 
@@ -1222,37 +1376,35 @@ fn an_earlier_partial_of_a_large_file_is_used_before_the_old_one() {
 fn a_connection_lost_during_the_search_costs_little() {
     let old = prng(300 << 20, 903);
     let mut source = [b"inserted", &old[..]].concat();
-    // Something for each kind of request, and more than one chunk further on.
     source.splice(200 << 20..200 << 20, prng(3 << 20, 904));
-    source.splice(10 << 20..10 << 20, prng(400_000, 906));
-    for (pull, request) in [
-        (false, "list-chunks"),
-        (false, "seed-moved"),
-        (false, "write-pieces"),
-        (true, "list-chunks"),
-        (true, "read-pieces"),
-    ] {
-        for after in ["1", "2"] {
-            let copy = Replacement::new(&source, &old, pull);
-            let marker = copy.t.path("dropped");
-            let out = copy.run(
-                "results",
-                &[
-                    ("SYQ_TEST_DROP_AFTER_REQUEST", request),
-                    ("SYQ_TEST_DROP_AFTER_N_REQUESTS", after),
-                    ("SYQ_TEST_DROP_MARKER", marker.to_str().unwrap()),
-                ],
-            );
-            assert!(marker.exists(), "{request} {pull}");
-            let (sent, _) = copy.succeeded(&out, "results");
-            // Windows that were under way are searched again.
-            assert!(sent < 20 << 20, "{request} {pull}: {sent}");
+    for pull in [false, true] {
+        for request in ["list-chunks", "seed-moved"] {
+            // The destination of a download is in this process.
+            if pull && request == "seed-moved" {
+                continue;
+            }
+            for after in ["1", "2", "3", "5"] {
+                let copy = Replacement::new(&source, &old, pull);
+                let marker = copy.t.path("dropped");
+                let out = copy.run(
+                    "results",
+                    &[
+                        ("SYQ_TEST_DROP_AFTER_REQUEST", request),
+                        ("SYQ_TEST_DROP_AFTER_N_REQUESTS", after),
+                        ("SYQ_TEST_DROP_MARKER", marker.to_str().unwrap()),
+                    ],
+                );
+                assert!(marker.exists(), "{request} {after} {pull}");
+                let (sent, _) = copy.succeeded(&out, "results");
+                // The search goes on where it was.
+                assert!(sent < 5 << 20, "{request} {after} {pull}: {sent}");
+            }
         }
     }
-    // A file that is settled in one window, and is not staged beforehand.
+    // A file that is searched at once.
     let old = prng(9 << 20, 905);
     let source = [b"inserted", &old[..]].concat();
-    for request in ["list-chunks", "seed-moved", "write-pieces"] {
+    for request in ["list-chunks", "seed-moved"] {
         let copy = Replacement::new(&source, &old, false);
         let marker = copy.t.path("dropped");
         let out = copy.run(
@@ -1267,11 +1419,9 @@ fn a_connection_lost_during_the_search_costs_little() {
     }
 }
 
-/// The source is read again where the pieces failed, and what the copy finds
-/// then decides.
 #[cfg(debug_assertions)]
 #[test]
-fn a_read_that_fails_while_pieces_are_sent_fails_the_file_and_keeps_the_old_one() {
+fn a_read_that_fails_after_the_search_fails_the_file_and_keeps_the_old_one() {
     let old = prng(6 << 20, 891);
     let source = [b"inserted", &old[..]].concat();
     let copy = Replacement::new(&source, &old, false);
@@ -1296,1470 +1446,23 @@ fn a_rewritten_remote_file_is_sent_whole() {
     }
 }
 
+/// A copy of which the first files were searched for nothing does not go on
+/// with that.
 #[cfg(debug_assertions)]
 #[test]
-fn a_patch_whose_payload_fails_its_check_is_copied_whole() {
-    // With transfer integrity, the receiver checks the differing blocks a
-    // patch carries against the payload hash the source sent. Here one
-    // payload check fails, as for data corrupted in transit: the patch is
-    // refused and the file is copied whole instead. With --inplace, nothing
-    // of the patch is written into the file, which is then updated in place
-    // on the per-file path and keeps its inode.
-    for (remote, cloning, inplace) in [
-        (false, true, false),
-        (false, false, false),
-        (true, true, false),
-        (false, true, true),
-        (true, true, true),
-    ] {
-        let t = Tmp::new();
-        let source = prng(8 << 20, 874);
-        let mut old = source.clone();
-        old[4 << 20] ^= 1;
-        write(&t.path("src/file"), &source);
-        write(&t.path("dst/file"), &old);
-        set_mtime(&t.path("dst/file"), 1);
-        let before = fs::metadata(t.path("dst/file")).unwrap().ino();
-        let marker = t.path("corrupted-once");
-        let (source_dir, destination_dir) = (t.s("src/"), t.s("dst/"));
-        let remote_destination = format!("fake:{destination_dir}");
-        let mut args = vec![
-            "-a",
-            "--no-whole-file",
-            "--integrity-checking=transfer=blake3",
-        ];
-        if inplace {
-            args.push("--inplace");
-        }
-        let mut command = if remote {
-            let rsh = fake_rsh(&t);
-            args.extend([
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                source_dir.as_str(),
-                remote_destination.as_str(),
-            ]);
-            remote_syq_command(&t, &rsh, &args)
-        } else {
-            args.extend([source_dir.as_str(), destination_dir.as_str()]);
-            let mut command = compat_command();
-            command.args(&args).arg("--no-progress");
-            command
-        };
-        command
-            .env("SYQ_DEBUG", "1")
-            .env("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &marker);
-        if !cloning {
-            command.env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1");
-        }
-        let out = command.run().unwrap();
-        assert_output_ok(&out);
-        let case = format!("remote={remote} cloning={cloning} inplace={inplace}");
-        assert!(marker.exists(), "{case}: the payload check never ran");
-        assert_eq!(read(&t.path("dst/file")), source, "{case}");
-        if inplace {
-            assert_eq!(
-                fs::metadata(t.path("dst/file")).unwrap().ino(),
-                before,
-                "{case}"
-            );
-        }
-        let observed = tuning_observed(&out);
-        assert_eq!(observed["compared_files"], 1, "{case}");
-        assert_eq!(observed["patched_files"], 0, "{case}");
-        assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
-    }
-}
-
-/// What vouched for each compared file, and for the blocks its stage took
-/// from it, as the receiver recorded them (`SYQ_TEST_REUSE_GUARDS`): one
-/// line per event, the event and then the file's name.
-#[cfg(all(debug_assertions, target_os = "linux"))]
-fn reuse_guards(events: &Path) -> Vec<String> {
-    fs::read_to_string(events)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Whether the receiver trusted leases on the test filesystem. It does not
-/// on network and overlay filesystems, where a file keeps only its
-/// fingerprint to vouch for it, as before leases.
-#[cfg(all(debug_assertions, target_os = "linux"))]
-fn leases_trusted(events: &[String], case: &str) -> bool {
-    let trusted = !events.iter().any(|event| event.starts_with("untrusted "));
-    if !trusted {
-        eprintln!("note: {case}: the test filesystem's leases are not trusted");
-    }
-    trusted
-}
-
-/// A file the copy replaces that differs from its source in its first
-/// `changed` bytes, of `len` bytes in all, at `src/name` and `dst/name`.
-/// Returns the source's contents.
-#[cfg(all(debug_assertions, target_os = "linux"))]
-fn replaced_file(t: &Tmp, name: &str, len: usize, changed: usize, seed: u64) -> Vec<u8> {
-    let source = prng(len, seed);
-    let mut old = source.clone();
-    old[..changed].fill(b'x');
-    write(&t.path(&format!("src/{name}")), &source);
-    write(&t.path(&format!("dst/{name}")), &old);
-    set_mtime(&t.path(&format!("dst/{name}")), 1);
-    source
-}
-
-/// A copy that reuses blocks, one worker at a time, held once its first
-/// group has been compared (`ready`, `continuation`), on a filesystem whose
-/// change times are too coarse to show a write, recording what vouched for
-/// each file in `events`.
-#[cfg(all(debug_assertions, target_os = "linux"))]
-fn held_after_comparison(t: &Tmp, route: &str, extra: &[&str]) -> (Command, PathBuf, PathBuf) {
-    let mut command = reusing_copy(t, route, extra);
-    let (ready, continuation) = (t.path("hashed"), t.path("continue"));
-    command
-        .env("SYQ_TEST_SMALL_HASHED_READY_FILE", &ready)
-        .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &continuation)
-        .env("SYQ_TEST_REUSE_GUARDS", t.path("guards"))
-        .env("SYQ_TEST_COARSE_CHANGE_TIMES", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    (command, ready, continuation)
-}
-
-#[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn a_reused_block_written_after_its_comparison_does_not_reach_the_published_file() {
-    // A file the copy replaces is leased before it is compared. A program
-    // that then writes a block its patch reuses, keeping the file's length
-    // and, where change times are coarse, its fingerprint, breaks the lease
-    // and waits only until the receiver lets it go. The patch's stage, which
-    // took a copy of the file, is read back, and the published file has the
-    // source's bytes. So for a patch sent in a batch and for one streamed;
-    // an unchanged file of the same group is kept.
-    use std::os::unix::fs::FileExt as _;
-    for route in ["local", "push"] {
-        for streamed in [false, true] {
-            let case = format!("{route} streamed={streamed}");
-            let t = Tmp::new();
-            // A streamed patch carries more than 16 MiB, and reuses at least
-            // half its file, for its stage to take a copy of it.
-            let (len, changed, planted_at) = if streamed {
-                (48 << 20, 20 << 20, (40 << 20) + 5)
-            } else {
-                (2 << 20, 1 << 16, (1 << 20) + 5)
-            };
-            let source = replaced_file(&t, "file", len, changed, 990);
-            let same = prng((1 << 20) + 4096, 991);
-            if !streamed {
-                write(&t.path("src/same"), &same);
-                write(&t.path("dst/same"), &same);
-                set_mtime(&t.path("dst/same"), 1);
-            }
-            let (mut command, ready, continuation) = held_after_comparison(&t, route, &[]);
-            let mut child = command.start().unwrap();
-            wait_for_confinement_marker(&mut child, &ready, "the comparison");
-            let started = std::time::Instant::now();
-            let writer = OpenOptions::new()
-                .write(true)
-                .open(t.path("dst/file"))
-                .unwrap();
-            let waited = started.elapsed();
-            writer.write_all_at(b"planted", planted_at).unwrap();
-            drop(writer);
-            release_confinement_barrier(&continuation);
-            let out = child.wait_with_output().unwrap();
-            assert_output_ok(&out);
-            let events = reuse_guards(&t.path("guards"));
-            if !leases_trusted(&events, &case) {
-                continue;
-            }
-            assert!(
-                read(&t.path("dst/file")) == source,
-                "{case}: the planted bytes reached the published file"
-            );
-            // Far less than the kernel's break time, 45 s by default.
-            assert!(
-                waited < std::time::Duration::from_secs(5),
-                "{case}: the writer waited {waited:?}"
-            );
-            eprintln!("{case}: the writer's open waited {waited:?}");
-            assert!(events.contains(&"leased file".into()), "{case}: {events:?}");
-            assert!(
-                events.contains(&"checked file".into()),
-                "{case}: {events:?}"
-            );
-            if !streamed {
-                assert!(events.contains(&"leased same".into()), "{case}: {events:?}");
-                assert!(read(&t.path("dst/same")) == same, "{case}");
-            }
-            assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
-        }
-    }
-}
-
-#[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn a_store_through_a_mapping_made_before_the_comparison_does_not_reach_the_published_file() {
-    // A program that has had the file mapped writable and shared since
-    // before the comparison stores into a block the patch reuses. Such a
-    // store changes nothing `stat` shows, but the mapping keeps the file's
-    // lease from being granted, so the patch's stage is read back, and the
-    // published file has the source's bytes.
-    use std::os::fd::AsRawFd as _;
-    for route in ["local", "push"] {
-        let t = Tmp::new();
-        let len = 2 << 20;
-        let source = replaced_file(&t, "file", len, 1 << 16, 992);
-        let mapped = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(t.path("dst/file"))
-            .unwrap();
-        // SAFETY: a fresh shared mapping of the whole file, unmapped below;
-        // only this test stores through it.
-        let mapping = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                mapped.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(mapping, libc::MAP_FAILED);
-        drop(mapped);
-        let (mut command, ready, continuation) = held_after_comparison(&t, route, &[]);
-        let mut child = command.start().unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "the comparison");
-        let planted_at = (1 << 20) + 5;
-        // SAFETY: within the mapping made above.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                b"planted".as_ptr(),
-                mapping.cast::<u8>().add(planted_at),
-                7,
-            );
-        }
-        release_confinement_barrier(&continuation);
-        let out = child.wait_with_output().unwrap();
-        // SAFETY: the mapping made above.
-        assert_eq!(unsafe { libc::munmap(mapping, len) }, 0);
-        assert_output_ok(&out);
-        let events = reuse_guards(&t.path("guards"));
-        if !leases_trusted(&events, route) {
-            continue;
-        }
-        assert!(
-            read(&t.path("dst/file")) == source,
-            "{route}: the planted bytes reached the published file"
-        );
-        assert!(
-            events.contains(&"refused file".into()),
-            "{route}: {events:?}"
-        );
-        assert!(
-            events.contains(&"checked file".into()),
-            "{route}: {events:?}"
-        );
-        assert!(partial_files(&t.path("dst")).is_empty(), "{route}");
-    }
-}
-
-#[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn a_file_whose_lease_is_refused_has_its_stage_read_back() {
-    // A receiver may not lease a file another account owns, unless it has
-    // CAP_LEASE (here simulated). The blocks the patch's stage takes are
-    // read back, so a write after the comparison does not reach the
-    // published file; with no lease to break, the writer does not wait.
-    use std::os::unix::fs::FileExt as _;
-    let t = Tmp::new();
-    let source = replaced_file(&t, "file", 2 << 20, 1 << 16, 993);
-    let (mut command, ready, continuation) = held_after_comparison(&t, "local", &[]);
-    command.env("SYQ_TEST_LEASES", "refuse");
-    let mut child = command.start().unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the comparison");
-    OpenOptions::new()
-        .write(true)
-        .open(t.path("dst/file"))
-        .unwrap()
-        .write_all_at(b"planted", (1 << 20) + 5)
-        .unwrap();
-    release_confinement_barrier(&continuation);
-    let out = child.wait_with_output().unwrap();
-    assert_output_ok(&out);
-    let events = reuse_guards(&t.path("guards"));
-    if !leases_trusted(&events, "refused") {
-        return;
-    }
-    assert!(
-        read(&t.path("dst/file")) == source,
-        "the planted bytes reached the published file"
-    );
-    assert_eq!(events, ["refused file", "checked file"]);
-    assert!(partial_files(&t.path("dst")).is_empty());
-}
-
-#[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn where_leases_are_not_trusted_a_files_fingerprint_vouches_for_it_as_before() {
-    // On a filesystem whose files can change without an open in this
-    // kernel, such as NFS, FUSE or overlayfs (here simulated), no lease is
-    // taken, and a stage built from a file that keeps its fingerprint is
-    // kept unread.
-    for route in ["local", "push"] {
-        let t = Tmp::new();
-        let source = replaced_file(&t, "file", 2 << 20, 1 << 16, 994);
-        let out = reusing_copy(&t, route, &[])
-            .env("SYQ_TEST_LEASES", "unsupported")
-            .env("SYQ_TEST_REUSE_GUARDS", t.path("guards"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert_eq!(
-            reuse_guards(&t.path("guards")),
-            ["untrusted file", "fingerprint file"],
-            "{route}"
-        );
-        assert!(read(&t.path("dst/file")) == source, "{route}");
-    }
-}
-
-#[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn a_file_its_lease_vouches_for_is_trusted_unread() {
-    // With no writer, the lease is intact once the stage holds its copy of
-    // the file, which is kept unread; files under 1 MiB take no lease.
-    for route in ["local", "push"] {
-        let t = Tmp::new();
-        let source = replaced_file(&t, "file", 2 << 20, 1 << 16, 995);
-        let small = replaced_file(&t, "small", 512 << 10, 4096, 996);
-        let out = reusing_copy(&t, route, &[])
-            .env("SYQ_TEST_REUSE_GUARDS", t.path("guards"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let events = reuse_guards(&t.path("guards"));
-        if !leases_trusted(&events, route) {
-            continue;
-        }
-        assert_eq!(events, ["leased file", "trusted file"], "{route}");
-        assert!(read(&t.path("dst/file")) == source, "{route}");
-        assert!(read(&t.path("dst/small")) == small, "{route}");
-    }
-}
-
-#[test]
-fn a_leftover_partial_sends_a_replaced_file_to_the_resuming_path() {
-    let t = Tmp::new();
-    let source = prng(8 << 20, 871);
-    let mut old = source.clone();
-    old[..4 << 20].fill(b'x');
-    write(&t.path("src"), &source);
-    write(&t.path("dst"), &old);
-    set_mtime(&t.path("dst"), 1);
-    // An interrupted earlier run left the new first half.
-    write(&t.path(".dst.syq-tmp.abcdefghijklmnop"), &source[..4 << 20]);
-    let out = compat_command()
-        .args([
-            "-a",
-            "--no-progress",
-            "--performance-tuning=workers=1",
-            "--no-whole-file",
-            &t.s("src"),
-            &t.s("dst"),
-        ])
-        .env("SYQ_DEBUG", "1")
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst")), source);
-    // Compared in a group, then copied on the per-file path, which resumes
-    // from partials.
-    let observed = tuning_observed(&out);
-    assert_eq!(observed["compared_files"], 1);
-    assert_eq!(observed["patched_files"], 0);
-    assert!(observed["range_requests"].as_u64().unwrap() > 0);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn a_small_destination_that_grows_while_compared_is_replaced_not_kept() {
-    let t = Tmp::new();
-    let contents = vec![b'a'; 64 << 10];
-    write(&t.path("src"), &contents);
-    write(&t.path("dst"), &contents);
-    set_mtime(&t.path("src"), 1_600_000_001);
-    set_mtime(&t.path("dst"), 1_600_000_000);
-    let ready = t.path("compared");
-    let continuation = t.path("continue");
-    let mut child = compat_command()
-        .args([
-            "-a",
-            "--performance-tuning",
-            "workers=1",
-            "--no-whole-file",
-            "--no-progress",
-            &t.s("src"),
-            &t.s("dst"),
-        ])
-        .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
-        .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &continuation)
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "small-file comparison");
-    OpenOptions::new()
-        .append(true)
-        .open(t.path("dst"))
-        .unwrap()
-        .write_all(b"trailing data")
-        .unwrap();
-    release_confinement_barrier(&continuation);
-    assert!(child.wait().unwrap().success());
-    assert_eq!(read(&t.path("dst")), contents);
-    assert!(partial_files(&t.0).is_empty());
-}
-
-#[test]
-fn on_keeps_whole_file_copy_for_fresh_files_in_a_mixed_batch() {
-    for fallback in [false, true] {
-        let t = Tmp::new();
-        let source = prng(8 << 20, 838);
-        write(&t.path("src/fresh"), &source);
-        write(&t.path("src/existing"), &source);
-        let mut old = source.clone();
-        old[..4 << 20].fill(b'x');
-        write(&t.path("dst/existing"), &old);
-        set_mtime(&t.path("dst/existing"), 1);
-        let mut cmd = compat_command();
-        cmd.args([
-            "-a",
-            "--syq-no-tcp",
-            "--performance-tuning=workers=1",
-            "--no-whole-file",
-            &t.s("src/"),
-            &t.s("dst/"),
-        ])
-        .env("SYQ_DEBUG", "1")
-        // Permit the userspace whole-file fallback even on test filesystems
-        // without kernel offload. Exercise normal offload and forced fallback.
-        .env("SYQ_TEST_COPY_LOCAL_FS", "local");
-        if fallback {
-            cmd.env("SYQ_TEST_COPY_LOCAL_EXDEV", "1");
-        }
-        let out = cmd.run().unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst/fresh")), source);
-        assert_eq!(read(&t.path("dst/existing")), source);
-        assert_eq!(tuning_observed(&out)["local_whole_files"], 1);
-        assert_eq!(tuning_observed(&out)["range_requests"], 0);
-        assert_eq!(tuning_observed(&out)["patched_files"], 1);
-        assert!(partial_files(&t.path("dst")).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn pipeline_restarts_after_mismatch_and_skips_identical_contents() {
-    for matching in [0, 1, 2] {
-        let t = Tmp::new();
-        let source = prng((8 << 20) + 17, 839);
-        let mut old = source.clone();
-        if matching < 2 {
-            old[4 << 20..].fill(b'x');
-        }
-        if matching == 0 {
-            old[..4 << 20].fill(b'y');
-        }
-        write(&t.path("src"), &source);
-        write(&t.path("dst"), &old);
-        set_mtime(&t.path("dst"), 1);
-        let out = compat_command()
-            .args([
-                "-a",
-                "--no-progress",
-                "--performance-tuning=workers=1,copy-path=ranges",
-                "--no-whole-file",
-                &t.s("src"),
-                &t.s("dst"),
-            ])
-            .env("SYQ_DEBUG", "1")
-            .env("SYQ_TEST_SOURCE_READ_EVENTS", t.path("reads"))
-            .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst")), source);
-        let events = fs::read_to_string(t.path("reads")).unwrap_or_default();
-        let mut next = 0u64;
-        for event in events.lines() {
-            let fields: Vec<_> = event.split_whitespace().collect();
-            assert_eq!(fields[1].parse::<u64>().unwrap(), next, "{events}");
-            next += fields[2].parse::<u64>().unwrap();
-        }
-        assert_eq!(
-            next,
-            if matching == 2 {
-                0
-            } else {
-                source.len() as u64
-            }
-        );
-        assert_eq!(tuning_observed(&out)["range_requests"], [3, 2, 0][matching]);
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn pipeline_handles_final_mutation_after_staging() {
-    let t = Tmp::new();
-    let source = prng(8 << 20, 840);
-    let mut old = source.clone();
-    old[4 << 20..].fill(b'x');
-    write(&t.path("src"), &source);
-    write(&t.path("dst"), &old);
-    set_mtime(&t.path("dst"), 1);
-    let ready = t.path("ready");
-    let continuation = t.path("continue");
-    let mut child = compat_command()
-        .args([
-            "-a",
-            "--performance-tuning=workers=1,copy-path=ranges",
-            "--no-whole-file",
-            &t.s("src"),
-            &t.s("dst"),
-        ])
-        .env("SYQ_TEST_STAGED_BASIS_READY_FILE", &ready)
-        .env("SYQ_TEST_STAGED_BASIS_CONTINUE_FILE", &continuation)
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "private comparison basis");
-    // Change the same donor inode after staging. A clone preserves the old
-    // bytes; without cloning, comparison must detect the new donor bytes.
-    write(&t.path("dst"), &vec![b'z'; source.len()]);
-    release_confinement_barrier(&continuation);
-    assert!(child.wait().unwrap().success());
-    assert_eq!(read(&t.path("dst")), source);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn pipeline_parallel_copy_ranges_read_each_source_byte_once() {
-    let t = Tmp::new();
-    let source = prng(128 << 20, 841);
-    let mut old = source.clone();
-    for block in old.chunks_mut(4 << 20).step_by(2) {
-        block.fill(b'x');
-    }
-    write(&t.path("src"), &source);
-    write(&t.path("dst"), &old);
-    set_mtime(&t.path("dst"), 1);
-    let out = compat_command()
-        .args([
-            "-a",
-            "--no-progress",
-            "--bwlimit=64M",
-            "--performance-tuning=workers=2",
-            "--no-whole-file",
-            &t.s("src"),
-            &t.s("dst"),
-        ])
-        .env("SYQ_TEST_SOURCE_READ_EVENTS", t.path("reads"))
-        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-        .env("SYQ_TEST_WORKER_EVENTS", t.path("workers"))
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst")), source);
-    let events = fs::read_to_string(t.path("reads")).unwrap();
-    let mut reads: Vec<(u64, u64)> = events
-        .lines()
-        .map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            (fields[1].parse().unwrap(), fields[2].parse().unwrap())
-        })
-        .collect();
-    reads.sort_unstable();
-    let mut next = 0;
-    for (off, len) in reads {
-        assert_eq!(off, next, "{events}");
-        next += len;
-    }
-    assert_eq!(next, source.len() as u64);
-    let workers = fs::read_to_string(t.path("workers")).unwrap();
-    let ids: std::collections::BTreeSet<_> = workers
-        .lines()
-        .filter(|line| line.starts_with("compare-range "))
-        .map(|line| line.split_whitespace().nth(1).unwrap())
-        .collect();
-    assert_eq!(ids.len(), 2, "{workers}");
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn pipeline_recovers_dropped_write_with_matching_prefix() {
-    let t = Tmp::new();
-    let rsh = fake_rsh(&t);
-    t.expose_remote_syq();
-    let source = prng(24 << 20, 842);
-    let mut old = source.clone();
-    old[4 << 20..].fill(b'x');
-    write(&t.path("src"), &source);
-    write(&t.path("dst/file"), &old);
-    set_mtime(&t.path("dst/file"), 1);
-    let out = remote_syq_command(
-        &t,
-        &rsh,
-        &[
-            "-a",
-            "--stats",
-            "--performance-tuning=pipeline-depth=4,copy-path=ranges",
-            &t.s("src"),
-            &format!("fake:{}/file", t.s("dst")),
-        ],
-    )
-    .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-    .env("SYQ_TEST_DROP_AFTER_REQUEST", "write")
-    .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "2")
-    .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))
-    .run()
-    .unwrap();
-    assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst/file")), source);
-    assert!(t.path("dropped").exists());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("connection dropped; reopening"));
-    assert!(partial_files(&t.path("dst")).is_empty());
-}
-
-#[test]
-fn pipeline_handles_growing_shrinking_and_empty_files() {
-    for (source_len, destination_len) in [
-        (9 << 20, 5 << 20),
-        (5 << 20, 9 << 20),
-        (0, 5 << 20),
-        (5 << 20, 0),
-    ] {
-        let t = Tmp::new();
-        let contents = prng(source_len.max(destination_len), 843);
-        write(&t.path("src"), &contents[..source_len]);
-        write(&t.path("dst"), &contents[..destination_len]);
-        set_mtime(&t.path("dst"), 1);
-        let output = compat_command()
-            .args([
-                "-a",
-                "--performance-tuning=workers=1",
-                "--no-whole-file",
-                &t.s("src"),
-                &t.s("dst"),
-            ])
-            .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&output);
-        assert_eq!(read(&t.path("dst")), &contents[..source_len]);
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[test]
-fn pipeline_equality_probe_spans_windows_and_handles_late_difference() {
-    for mismatch in [None, Some((76 << 20) + 3)] {
-        let t = Tmp::new();
-        let source = vec![b's'; (80 << 20) + 17];
-        let mut old = source.clone();
-        if let Some(offset) = mismatch {
-            old[offset] = b'x';
-        }
-        write(&t.path("src"), &source);
-        write(&t.path("dst"), &old);
-        set_mtime(&t.path("dst"), 1);
-        let before = fs::metadata(t.path("dst")).unwrap();
-        let out = compat_command()
-            .args([
-                "-a",
-                "--no-progress",
-                "--performance-tuning=workers=1",
-                "--no-whole-file",
-                &t.s("src"),
-                &t.s("dst"),
-            ])
-            .env("SYQ_DEBUG", "1")
-            .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst")), source);
-        let after = fs::metadata(t.path("dst")).unwrap();
-        if mismatch.is_none() {
-            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
-            assert_eq!(tuning_observed(&out)["range_requests"], 0);
-        } else {
-            assert_eq!(tuning_observed(&out)["range_requests"], 1);
-        }
-        let src = fs::metadata(t.path("src")).unwrap();
-        assert_eq!(
-            (src.mtime(), src.mtime_nsec()),
-            (after.mtime(), after.mtime_nsec())
-        );
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
-    // Replace a directory entry between scan and comparison. Restore it
-    // before publication, including its original mtime and inode.
-    const M: usize = 1 << 20;
+fn a_copy_stops_searching_when_that_brings_little() {
     for pull in [false, true] {
-        let t = Tmp::new();
-        fs::create_dir(t.path("src")).unwrap();
-        fs::create_dir(t.path("dst")).unwrap();
-        let mut bytes = vec![b'a'; 65 * M];
-        bytes[4 * M..].fill(b'x');
-        write(&t.path("src/file"), &bytes);
-        bytes[4 * M..].fill(b'y');
-        write(&t.path("dst/file"), &bytes);
-        set_mtime(&t.path("dst/file"), 1);
-        bytes.resize(66 * M, b'z');
-        bytes[4 * M..].fill(b'z');
-        write(&t.path("larger"), &bytes);
-        drop(bytes);
-        let mut src = t.s("src/");
-        let mut dst = t.s("dst/");
-        if pull {
-            src.insert_str(0, "fake:");
-        } else {
-            dst.insert_str(0, "fake:");
+        let limits = ["--resource-limits", "workers=1"];
+        let name = |i| format!("rewritten{i:02}");
+        let copy = Replacement::new(b"new", b"old", pull).with(&limits);
+        for i in 0..12 {
+            let (new, old) = (prng((3 << 20) + 9, 970 + i), prng(3 << 20, 990 + i));
+            copy.add(&name(i), &new, &old);
         }
-        let mut child = remote_syq_command(
-            &t,
-            &fake_rsh(&t),
-            &[
-                "-a",
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                &src,
-                &dst,
-            ],
-        )
-        .env("SYQ_TEST_EQUALITY_READY_FILE", t.path("probe"))
-        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", t.path("compare"))
-        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", t.path("written"))
-        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", t.path("publish"))
-        .start()
-        .unwrap();
-        wait_for_confinement_marker(&mut child, &t.path("probe"), "the equality check");
-        fs::rename(t.path("src/file"), t.path("saved")).unwrap();
-        fs::rename(t.path("larger"), t.path("src/file")).unwrap();
-        release_confinement_barrier(&t.path("compare"));
-        wait_for_confinement_marker(&mut child, &t.path("written"), "the source recheck");
-        fs::rename(t.path("saved"), t.path("src/file")).unwrap();
-        release_confinement_barrier(&t.path("publish"));
-        assert!(child.wait().unwrap().success(), "pull={pull}");
-        assert!(
-            read(&t.path("dst/file")) == read(&t.path("src/file")),
-            "pull={pull}"
-        );
-        assert!(partial_files(&t.path("dst")).is_empty());
+        let out = copy.run("results", &[]);
+        copy.succeeded(&out, "results");
+        let stderr = stderr_of(&out);
+        let searched = stderr.lines().filter(|line| line.starts_with("found "));
+        assert!((1..12).contains(&searched.count()), "pull={pull}: {stderr}");
     }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn remote_equality_retries_when_the_source_grows_before_the_tail_check() {
-    const M: usize = 1 << 20;
-    for pull in [false, true] {
-        let t = Tmp::new();
-        let mut source = vec![b'a'; 68 * M + 1];
-        write(&t.path("dst"), &source);
-        source[0] = b'b';
-        write(&t.path("src"), &source);
-        set_mtime(&t.path("dst"), 1);
-        let mut src = t.s("src");
-        let mut dst = t.s("dst");
-        if pull {
-            src.insert_str(0, "fake:");
-        } else {
-            dst.insert_str(0, "fake:");
-        }
-        let (ready, continuation) = (t.path("ready"), t.path("continue"));
-        let mut child = remote_syq_command(
-            &t,
-            &fake_rsh(&t),
-            &[
-                "-a",
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                &src,
-                &dst,
-            ],
-        )
-        .env("SYQ_TEST_EQUALITY_READY_FILE", &ready)
-        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", &continuation)
-        .start()
-        .unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "the start of equality comparison");
-        OpenOptions::new()
-            .append(true)
-            .open(t.path("src"))
-            .unwrap()
-            .write_all(b"more")
-            .unwrap();
-        source.extend_from_slice(b"more");
-        release_confinement_barrier(&continuation);
-        assert!(child.wait().unwrap().success(), "pull={pull}");
-        assert!(read(&t.path("dst")) == source);
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[test]
-fn remote_equality_checks_the_tail_before_reading_the_middle() {
-    use std::os::unix::fs::FileExt as _;
-    const M: usize = 1 << 20;
-    let source = vec![b'a'; 68 * M + 1];
-    for pull in [false, true] {
-        let t = Tmp::new();
-        write(&t.path("src"), &source);
-        write(&t.path("dst"), &source);
-        OpenOptions::new()
-            .write(true)
-            .open(t.path("dst"))
-            .unwrap()
-            .write_all_at(b"x", (68 * M) as u64)
-            .unwrap();
-        set_mtime(&t.path("dst"), 1);
-        let mut src = t.s("src");
-        let mut dst = t.s("dst");
-        if pull {
-            src.insert_str(0, "fake:");
-        } else {
-            dst.insert_str(0, "fake:");
-        }
-        let out = remote_syq_command(
-            &t,
-            &fake_rsh(&t),
-            &[
-                "-a",
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                &src,
-                &dst,
-            ],
-        )
-        .env("SYQ_DEBUG", "1")
-        .env("SYQ_TEST_BASIS_HASH_EVENTS", t.path("hashes"))
-        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-        .run()
-        .unwrap();
-        assert_output_ok(&out);
-        assert!(read(&t.path("dst")) == source);
-        #[cfg(debug_assertions)]
-        {
-            let hashes = fs::read_to_string(t.path("hashes")).unwrap();
-            assert_eq!(
-                hashes.lines().collect::<Vec<_>>(),
-                [
-                    format!("hash 0 {}", 4 * M),
-                    format!("hash {} {}", 64 * M, 4 * M + 1)
-                ],
-                "pull={pull}"
-            );
-        }
-        assert_eq!(tuning_observed(&out)["range_requests"], 1);
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[test]
-fn stale_partial_does_not_replace_an_identical_final_with_different_metadata() {
-    for capped_pull in [false, true] {
-        for donor_len in [5, 8 << 20] {
-            let t = Tmp::new();
-            let source = prng(8 << 20, 864);
-            write(&t.path("src"), &source);
-            write(&t.path("dst"), &source);
-            let donor = t.path(".dst.syq-tmp.abcdefghijklmnop");
-            write(&donor, &vec![b'z'; donor_len]);
-            let inode = fs::metadata(t.path("dst")).unwrap().ino();
-            let rsh = fake_rsh(&t);
-            // Leftover donors persist. Neither this run nor a subsequent
-            // metadata repair should rewrite an already matching final file.
-            for _ in 0..2 {
-                set_mtime(&t.path("dst"), 1);
-                let mut command = if capped_pull {
-                    remote_syq_command(
-                        &t,
-                        &rsh,
-                        &[
-                            "-a",
-                            "--rsync-path",
-                            env!("CARGO_BIN_EXE_syq"),
-                            "--syq-no-bootstrap",
-                            "--bwlimit=64M",
-                            "--no-whole-file",
-                            &format!("fake:{}", t.s("src")),
-                            &t.s("dst"),
-                        ],
-                    )
-                } else {
-                    let mut command = compat_command();
-                    command.args([
-                        "-a",
-                        "--no-progress",
-                        "--performance-tuning=workers=1",
-                        "--no-whole-file",
-                        &t.s("src"),
-                        &t.s("dst"),
-                    ]);
-                    command
-                };
-                let out = command.env("SYQ_DEBUG", "1").run().unwrap();
-                assert_output_ok(&out);
-                assert_eq!(read(&t.path("dst")), source);
-                assert_eq!(fs::metadata(t.path("dst")).unwrap().ino(), inode);
-                assert_eq!(tuning_observed(&out)["range_requests"], 0);
-                assert_eq!(read(&donor), vec![b'z'; donor_len]);
-            }
-        }
-    }
-}
-
-#[test]
-fn bandwidth_limited_pulls_transfer_only_differing_blocks() {
-    for changed in [0, 1 << 19, 1 << 20] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        let source = prng(1 << 20, 863);
-        let mut old = source.clone();
-        old[..changed].fill(0);
-        write(&t.path("src"), &source);
-        write(&t.path("dst"), &old);
-        set_mtime(&t.path("dst"), 1);
-        let src = format!("fake:{}", t.s("src"));
-        let out = remote_syq_command(
-            &t,
-            &rsh,
-            &[
-                "-a",
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                "--bwlimit=1M",
-                "--performance-tuning",
-                "copy-path=ranges,request-size=128K,comparison-block-size=256K",
-                &src,
-                &t.s("dst"),
-            ],
-        )
-        .env("SYQ_DEBUG", "1")
-        .run()
-        .unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst")), source);
-        assert_eq!(
-            tuning_observed(&out)["range_requests"],
-            changed / (128 << 10)
-        );
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[test]
-fn bandwidth_limited_relays_transfer_only_differing_blocks() {
-    for changed in [0, 1 << 19, 1 << 20] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        let source = prng(1 << 20, 865);
-        let mut old = source.clone();
-        old[..changed].fill(0);
-        write(&t.path("src"), &source);
-        write(&t.path("dst"), &old);
-        set_mtime(&t.path("dst"), 1);
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--rsh"]).arg(&rsh)
-            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-tcp",
-                "--no-progress", "--resource-limits=bandwidth=1M",
-                "--performance-tuning=workers=1,copy-path=ranges,request-size=128K,comparison-block-size=256K",
-                "--from", "hostA", &t.s("src"), "--to", "hostB",
-                "--coordinate-at", "local", "--as", &t.s("dst")])
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("SYQ_DEBUG", "1")
-            .run().unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst")), source);
-        assert_eq!(
-            tuning_observed(&out)["range_requests"],
-            changed / (128 << 10)
-        );
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn staging_recovery_preserves_patch_sources() {
-    // Patches carry no payload hash of their own: with transfer integrity
-    // on, the recovery path must still publish them rather than refuse them.
-    for (network, integrity) in [(false, false), (true, false), (false, true), (true, true)] {
-        let t = Tmp::new();
-        // A comparison group must fit more than two files so the failure
-        // leaves two staged patches to write on the network worker threads.
-        // Groups carry at most 4 MiB of source, so the files are 1 MiB.
-        let source = prng(1 << 20, 8317);
-        let mut old = source.clone();
-        old[..512 << 10].fill(b'x');
-        for index in 0..8 {
-            write(&t.path(&format!("src/f{index}")), &source);
-            write(&t.path(&format!("dst/f{index}")), &old);
-            set_mtime(&t.path(&format!("dst/f{index}")), 1);
-        }
-        let mut command = compat_command();
-        command
-            .args([
-                "-a",
-                "--no-progress",
-                "--no-whole-file",
-                "--performance-tuning=workers=2,batch-files=8",
-                &t.s("src/"),
-                &t.s("dst/"),
-            ])
-            .env("SYQ_TEST_STAGING_LIMIT", "2")
-            .env("SYQ_DEBUG", "1");
-        if network {
-            command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
-        }
-        if integrity {
-            command.arg("--integrity-checking=transfer=blake3");
-        }
-        let out = command.run().unwrap();
-        assert_output_ok(&out);
-        assert!(
-            stderr_of(&out).contains("reducing small-file staging"),
-            "{}",
-            stderr_of(&out)
-        );
-        assert_eq!(tuning_observed(&out)["patched_files"], 8);
-        for index in 0..8 {
-            assert_eq!(read(&t.path(&format!("dst/f{index}"))), source);
-        }
-        assert!(partial_files(&t.path("dst")).is_empty());
-    }
-}
-
-/// A file whose block hashes do not fit one response is still compared
-/// whole, in windows: in place, with or without `--compare hash`, and against a
-/// protected destination. Under `--compare hash` a differing one is staged and
-/// compared in windows rather than seeded from all its hashes. Debug builds
-/// shrink the response to four blocks.
-#[cfg(debug_assertions)]
-#[test]
-fn whole_file_comparisons_of_files_beyond_one_hash_response_use_windows() {
-    let block = 64 << 10;
-    let size = 10 * block + 17;
-    for (options, differs) in [
-        (&["--in-place=update"][..], true),
-        (&["--compare=hash", "--in-place=update"][..], false),
-        (&["--compare=hash", "--in-place=update"][..], true),
-        (&["--if-exists=error-if-different"][..], false),
-        (&["--compare=hash"][..], true),
-    ] {
-        let t = Tmp::new();
-        let source = prng(size, 912);
-        let mut old = source.clone();
-        if differs {
-            old[7 * block + 5] ^= 0xff;
-        }
-        write(&t.path("src/file"), &source);
-        write(&t.path("dst/file"), &old);
-        // Different times, so that a matching size does not settle it.
-        set_mtime(&t.path("dst/file"), 1);
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", "--performance-tuning"])
-            .arg("workers=1,comparison-block-size=64K")
-            .arg("--transfer-strategy=aligned-block")
-            .args(options)
-            .arg(t.path("src/file"))
-            .arg("--into")
-            .arg(t.path("dst"))
-            // Compared through the worker, not copied by the receiver.
-            .env("SYQ_TEST_COPY_LOCAL_EXDEV", "1")
-            .env("SYQ_TEST_COPY_LOCAL_FS", "unsupported")
-            .env("SYQ_TEST_PER_FILE_COMPARISON", "1")
-            .env("SYQ_TEST_HASH_WINDOW_BLOCKS", "4")
-            .env("SYQ_TEST_BASIS_HASH_EVENTS", t.path("hashes"))
-            .env("SYQ_DEBUG", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let copied = read(&t.path("dst/file"));
-        assert!(
-            copied == source,
-            "{options:?}: first difference at {:?}",
-            copied.iter().zip(&source).position(|(a, b)| a != b),
-        );
-        let hashes = fs::read_to_string(t.path("hashes")).unwrap();
-        let windows: Vec<_> = hashes.lines().collect();
-        assert_eq!(
-            windows,
-            [
-                format!("hash 0 {}", 4 * block),
-                format!("hash {} {}", 4 * block, 4 * block),
-                format!("hash {} {}", 8 * block, 2 * block + 17),
-            ],
-            "{options:?}"
-        );
-        if differs {
-            // Only the differing block was sent.
-            assert_eq!(tuning_observed(&out)["range_requests"], 1, "{options:?}");
-        }
-        assert!(partial_files(&t.0).is_empty());
-    }
-}
-
-/// An explicit comparison block over half of what a receiver holds of a
-/// file it compares hashes one window at a time, with no window ahead, and
-/// the copy completes. The receiver here cannot clone, so it holds every
-/// block it hashed until the block is used.
-#[cfg(debug_assertions)]
-#[test]
-fn explicit_blocks_above_half_the_receivers_hold_still_compare() {
-    for block in ["32M", "64M"] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        for (name, first) in [("src", b'a'), ("dst", b'b')] {
-            let file = fs::File::create(t.path(name)).unwrap();
-            file.set_len(160 << 20).unwrap();
-            std::os::unix::fs::FileExt::write_all_at(&file, &[first], 0).unwrap();
-        }
-        set_mtime(&t.path("dst"), 1);
-        let tuning = format!("--performance-tuning=copy-path=ranges,comparison-block-size={block}");
-        let destination = format!("fake:{}", t.s("dst"));
-        let out = remote_syq_command(
-            &t,
-            &rsh,
-            &[
-                "-a",
-                "--stats",
-                "--rsync-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--syq-no-bootstrap",
-                &tuning,
-                &t.s("src"),
-                &destination,
-            ],
-        )
-        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
-        .run()
-        .unwrap();
-        assert_output_ok(&out);
-        let block_bytes = if block == "32M" { 32 << 20 } else { 64 << 20 };
-        assert_eq!(
-            stats_bytes(&out, "bytes transferred"),
-            block_bytes,
-            "{block}"
-        );
-        let (mut source, mut copied) = (
-            fs::File::open(t.path("src")).unwrap(),
-            fs::File::open(t.path("dst")).unwrap(),
-        );
-        let (mut a, mut b) = (vec![0; 1 << 20], vec![0; 1 << 20]);
-        loop {
-            let n = source.read(&mut a).unwrap();
-            copied.read_exact(&mut b[..n]).unwrap();
-            assert!(a[..n] == b[..n], "{block}: contents differ");
-            if n == 0 {
-                break;
-            }
-        }
-        assert_eq!(copied.read(&mut b).unwrap(), 0, "{block}");
-    }
-}
-
-#[test]
-fn fresh_leader_does_not_force_individual_comparisons_of_neighbours() {
-    // At one worker a fresh, slightly larger leader can claim all its
-    // neighbours. Each existing file should still reach grouped comparison.
-    for fresh_first in [true, false] {
-        let t = Tmp::new();
-        let same = vec![b'a'; 257];
-        let changed = vec![b'b'; 257];
-        let mut inodes = Vec::new();
-        for n in 0..513 {
-            let name = format!("file{n:04}");
-            write(
-                &t.path(&format!("src/{name}")),
-                if n % 17 == 0 { &changed } else { &same },
-            );
-            let path = t.path(&format!("dst/{name}"));
-            write(&path, &same);
-            set_mtime(&path, 1);
-            inodes.push(fs::metadata(path).unwrap().ino());
-        }
-        let fresh = vec![b'z'; if fresh_first { 258 } else { 256 }];
-        write(&t.path("src/new"), &fresh);
-        let out = compat_command()
-            .args([
-                "-a",
-                "--no-progress",
-                "--performance-tuning=workers=1",
-                "--no-whole-file",
-                &t.s("src/"),
-                &t.s("dst/"),
-            ])
-            .env("SYQ_DEBUG", "1")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert_eq!(tuning_observed(&out)["compared_files"], 513);
-        assert_eq!(tuning_observed(&out)["range_requests"], 0);
-        assert_eq!(read(&t.path("dst/new")), fresh);
-        for (n, ino) in inodes.iter().enumerate() {
-            let name = format!("file{n:04}");
-            let path = t.path(&format!("dst/{name}"));
-            assert_eq!(read(&path), read(&t.path(&format!("src/{name}"))));
-            if n % 17 != 0 {
-                assert_eq!(fs::metadata(path).unwrap().ino(), *ino);
-            }
-        }
-        assert!(partial_files(&t.path("dst")).is_empty());
-    }
-}
-
-/// A remote copy with automatic request and worker settings. Limit the
-/// number of workers so the same connection can take several files.
-fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
-    remote_new_files(t, pull, tcp, "-a")
-}
-
-fn remote_new_files(t: &Tmp, pull: bool, tcp: bool, attributes: &str) -> Command {
-    let source = t.s("src/");
-    let destination = t.s("dst/");
-    let mut command = compat_command();
-    command
-        .arg("-e")
-        .arg(fake_rsh(t))
-        .args([
-            attributes,
-            "--stats",
-            "--no-progress",
-            "--syq-no-bootstrap",
-            "--rsync-path",
-            env!("CARGO_BIN_EXE_syq"),
-            "--resource-limits=workers=1",
-        ])
-        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-        .env("FAKE_RSH_LOG", t.path("rsh.log"))
-        .env("XDG_CONFIG_HOME", t.path("config"))
-        .env("XDG_CACHE_HOME", t.path("cache"))
-        .env("SYQ_DEBUG", "1");
-    if tcp {
-        command
-            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-            .env("SYQ_TEST_REQUIRE_TCP", "1");
-    } else {
-        command.arg("--syq-no-tcp");
-    }
-    if pull {
-        command.arg(format!("localhost:{source}")).arg(destination);
-    } else {
-        command.arg(source).arg(format!("localhost:{destination}"));
-    }
-    command
-}
-
-#[test]
-fn automatic_new_files_use_one_pipeline_across_the_request_boundary() {
-    for (pull, tcp) in [(false, true), (true, true), (false, false), (true, false)] {
-        let t = Tmp::new();
-        let data = prng((4 << 20) + 1, 6751);
-        let mut bytes = 0;
-        for len in [
-            (1 << 20) - 1,
-            1 << 20,
-            (1 << 20) + 1,
-            (4 << 20) - 1,
-            4 << 20,
-            (4 << 20) + 1,
-        ] {
-            write(&t.path(&format!("src/{len}")), &data[..len]);
-            bytes += len as u64;
-        }
-        let out = automatic_new_files(&t, pull, tcp).run().unwrap();
-        assert_output_ok(&out);
-        let observed = tuning_observed(&out);
-        assert_eq!(
-            observed["streamed_patches"], 5,
-            "pull={pull} tcp={tcp} {observed}"
-        );
-        assert_eq!(observed["range_requests"], 0, "{observed}");
-        assert_eq!(stats_bytes(&out, "bytes transferred"), bytes);
-        for name in listing(&t.path("src")) {
-            assert_eq!(
-                read(&t.path(&format!("dst/{name}"))),
-                read(&t.path(&format!("src/{name}")))
-            );
-        }
-        assert!(partial_files(&t.path("dst")).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
-    for (pull, tcp, len) in [
-        (false, false, 4 << 20),
-        (false, true, (4 << 20) + 1),
-        (true, false, (4 << 20) + 1),
-        (true, true, (4 << 20) - 1),
-    ] {
-        let t = Tmp::new();
-        let data = prng(len, 6752);
-        write(&t.path("src/file"), &data);
-        let partial = interrupted_partial(
-            &[
-                "-a",
-                "--block-size=1M",
-                "--resource-limits=bandwidth=1G",
-                &t.s("src/"),
-                &t.s("dst/"),
-            ],
-            &t.path("dst"),
-        );
-        // The barrier created the real donor name before writing a byte.
-        // Leave the contents of a complete transfer awaiting publication.
-        fs::write(&partial, &data).unwrap();
-        let out = automatic_new_files(&t, pull, tcp).run().unwrap();
-        assert_output_ok(&out);
-        assert_eq!(
-            stats_bytes(&out, "bytes unchanged or reused"),
-            len as u64,
-            "{}",
-            stderr_of(&out)
-        );
-        assert_eq!(stats_bytes(&out, "bytes transferred"), 0);
-        assert_eq!(read(&t.path("dst/file")), data);
-        assert_earlier_partial_removed_where_possible(&partial);
-        assert!(partial_files(&t.path("dst"))
-            .iter()
-            .all(|path| path == &partial));
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn a_new_file_disconnect_reuses_the_received_prefix() {
-    let t = Tmp::new();
-    let data = prng((8 << 20) + 17, 6753);
-    write(&t.path("src/file"), &data);
-    let marker = t.path("dropped");
-    let (request, count) = {
-        // Four pieces leave the first default block available for reuse.
-        ("patch-data", "4")
-    };
-    let out = automatic_new_files(&t, false, true)
-        .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
-        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", count)
-        .env("SYQ_TEST_DROP_MARKER", &marker)
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert!(marker.exists(), "{}", stderr_of(&out));
-    assert_eq!(read(&t.path("dst/file")), data);
-    assert!(
-        stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
-        "{}",
-        stderr_of(&out)
-    );
-    assert!(partial_files(&t.path("dst")).is_empty());
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn a_new_file_download_recovers_when_its_source_connection_drops() {
-    for tcp in [false, true] {
-        let t = Tmp::new();
-        let data = prng((12 << 20) + 17, 6724);
-        write(&t.path("src/file"), &data);
-        let marker = t.path("dropped");
-        let out = automatic_new_files(&t, true, tcp)
-            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
-            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "6")
-            .env("SYQ_TEST_DROP_MARKER", &marker)
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert!(marker.exists(), "{}", stderr_of(&out));
-        assert_eq!(read(&t.path("dst/file")), data);
-        assert!(partial_files(&t.path("dst")).is_empty());
-    }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn a_new_file_abandons_a_changed_source_before_publication() {
-    let t = Tmp::new();
-    let original = prng((4 << 20) + 1, 6754);
-    write(&t.path("src/file"), &original);
-    let ready = t.path("checked");
-    let continuation = t.path("continue");
-    let barrier = "SYQ_TEST_PATCH_STREAM_RECHECK";
-    let mut child = automatic_new_files(&t, false, true)
-        .env(format!("{barrier}_READY_FILE"), &ready)
-        .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "new file source recheck");
-    assert!(!t.path("dst/file").exists());
-    let changed = prng((2 << 20) + 5, 6755);
-    write(&t.path("src/file"), &changed);
-    release_confinement_barrier(&continuation);
-    let out = child.wait_with_output().unwrap();
-    assert_output_ok(&out);
-    assert!(stderr_of(&out).contains("changed during transfer, retrying"));
-    assert_eq!(read(&t.path("dst/file")), changed);
-    assert!(partial_files(&t.path("dst")).is_empty());
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn a_new_file_keeps_its_creation_mode_when_a_destination_appears() {
-    let t = Tmp::new();
-    let source = t.path("src/file");
-    let destination = t.path("dst/file");
-    let data = prng((4 << 20) + 1, 6756);
-    write(&source, &data);
-    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-    let ready = t.path("ready");
-    let continuation = t.path("continue");
-    let barrier = "SYQ_TEST_PATCH_STREAM_END";
-    // Without -p, the planner's scan decides between creation and replacement.
-    let mut child = remote_new_files(&t, false, true, "-r")
-        .env(format!("{barrier}_READY_FILE"), &ready)
-        .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "new file before publication");
-    write(&destination, b"other");
-    fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).unwrap();
-    release_confinement_barrier(&continuation);
-    let out = child.wait_with_output().unwrap();
-    assert_output_ok(&out);
-    assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o777, 0o600);
-    assert_eq!(read(&destination), data);
 }

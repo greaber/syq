@@ -3,27 +3,25 @@
 //! change, wherever an insertion or a removal moved them to.
 //!
 //! The cut points come from a Gear hash with normalized chunk sizes, as in
-//! FastCDC (Xia et al., USENIX ATC 2016). Both ends of a copy run the same
-//! build, so nothing here needs to stay as it is between versions.
+//! FastCDC (Xia et al., USENIX ATC 2016). Chunks only say where contents are
+//! probably the same: the copy compares what it takes from there. So their
+//! hashes are short, and nothing here needs to stay the same between versions.
 
-use crate::hashing::HashAlgorithm;
-use crate::proto::ContentDigest;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-/// Most bytes one request lists, apart from the end of its last chunk.
-pub(crate) const WINDOW: u64 = 64 << 20;
-/// Bytes that one thread cuts at a time.
-const SEGMENT: u64 = 16 << 20;
+/// Contents are taken from elsewhere in whole blocks of this size, the
+/// smallest that a comparison sees.
+pub(crate) const BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
+/// What one thread cuts at a time.
+pub(crate) const SEGMENT: u64 = 16 << 20;
+/// Most bytes one request lists.
+pub(crate) const MOST_LISTED: u64 = 1 << 30;
 const THREADS: usize = 4;
-/// Most bytes and ranges that travel in one request for pieces.
-pub(crate) const PIECES_BYTES: u64 = 1 << 20;
-pub(crate) const PIECES: usize = 4096;
-/// The usual average size of a chunk in a large file. Of a file of 100 GiB, the
-/// digests then take 60 MB.
+/// The usual average size of a chunk in a large file.
 const LARGE: u64 = 64 << 10;
 const MOST_AVERAGE: u32 = 1 << 20;
 
@@ -61,10 +59,27 @@ impl Sizes {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Chunk {
     pub len: u32,
-    pub digest: ContentDigest,
+    pub hash: u64,
+}
+
+/// Chunks that follow each other, from `start` on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Part {
+    pub start: u64,
+    pub chunks: Vec<Chunk>,
+}
+
+impl Part {
+    fn places(&self) -> impl Iterator<Item = (u64, Chunk)> + '_ {
+        self.chunks.iter().scan(self.start, |at, &chunk| {
+            let start = *at;
+            *at = start.saturating_add(u64::from(chunk.len));
+            Some((start, chunk))
+        })
+    }
 }
 
 const GEAR: [u64; 256] = gear();
@@ -86,7 +101,7 @@ const fn gear() -> [u64; 256] {
 }
 
 /// The length of the first chunk of `data`, which reaches at least to the
-/// largest chunk or to the end of what is cut.
+/// largest chunk or to the end of the file.
 fn cut(data: &[u8], sizes: Sizes) -> usize {
     let least = sizes.least as usize;
     if data.len() <= least {
@@ -111,135 +126,103 @@ fn cut(data: &[u8], sizes: Sizes) -> usize {
     scan(middle.max(least), end, after).map_or(end, |at| middle.max(least) + at + 1)
 }
 
-/// How to read and cut a file.
-#[derive(Clone, Copy)]
-pub(crate) struct Cutter<'a> {
-    pub file: &'a File,
-    pub sizes: Sizes,
-    pub algorithm: HashAlgorithm,
-    pub stopped: &'a (dyn Fn() -> bool + Sync),
+/// The chunks of `file` that begin between `from` and `to`, and the one that
+/// reaches over `from`: a part for each `SEGMENT`.
+pub(crate) fn list(
+    file: &File,
+    sizes: Sizes,
+    (from, to): (u64, u64),
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> io::Result<Vec<Part>> {
+    let end = file.metadata()?.len();
+    let to = to.min(end);
+    let starts: Vec<u64> = (from..to).step_by(SEGMENT as usize).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || -> io::Result<Vec<Part>> {
+        let mut parts = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&start) = starts.get(i) else {
+                return Ok(parts);
+            };
+            let stop = to.min(start + SEGMENT);
+            parts.push(segment(file, sizes, (start, stop, end), i == 0, stopped)?);
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| (n.get() / 2).clamp(1, THREADS))
+        .min(starts.len());
+    let mut parts = std::thread::scope(|scope| {
+        // What a thread that could not be started would do, the others do.
+        let others: Vec<_> = (1..threads)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut parts = work();
+        for other in others {
+            let more = other
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            parts = parts.and_then(|mut parts| {
+                parts.extend(more?);
+                Ok(parts)
+            });
+        }
+        parts
+    })?;
+    parts.sort_unstable_by_key(|part| part.start);
+    Ok(parts)
 }
 
-impl Cutter<'_> {
-    /// The chunks from `from` on, up to the first that ends at `to` or after
-    /// it, or at the end of the file. They are the same however far one call
-    /// goes: the next one starts where this ends.
-    pub fn list(&self, from: u64, to: u64) -> io::Result<Vec<Chunk>> {
-        let end = self.file.metadata()?.len();
-        let to = to.min(end);
-        let starts: Vec<u64> = (from..to).step_by(SEGMENT as usize).collect();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| (n.get() / 2).clamp(1, THREADS))
-            .min(starts.len());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || -> io::Result<Vec<(usize, Vec<Chunk>)>> {
-            let mut buffer = Vec::new();
-            let mut done = Vec::new();
-            loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&start) = starts.get(i) else {
-                    return Ok(done);
-                };
-                let stop = to.min(start + SEGMENT);
-                done.push((i, self.chain(start, stop, end, &mut buffer)?));
+/// The chunks that begin in one segment, and with `over` the one before.
+///
+/// Cutting starts a little earlier, wherever that is. A few chunks later, the
+/// cuts are nearly always those that any other start would have led to.
+fn segment(
+    file: &File,
+    sizes: Sizes,
+    (start, stop, end): (u64, u64, u64),
+    over: bool,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> io::Result<Part> {
+    let most = sizes.most();
+    let mut buffer = vec![0; (most * 2).max(1 << 20)];
+    let mut at = start.saturating_sub(most as u64 * 2);
+    let (mut first, mut held) = (0, 0);
+    let mut part = Part {
+        start,
+        chunks: Vec::new(),
+    };
+    while at < stop {
+        let read = at + held as u64;
+        // A cut can depend on as many bytes as the largest chunk has.
+        if held < most && read < end {
+            if stopped() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-        };
-        let mut lists = std::thread::scope(|scope| -> io::Result<_> {
-            // What a thread that could not be started would do, the others do.
-            let others: Vec<_> = (1..threads)
-                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
-                .collect();
-            let mut lists = work();
-            for other in others {
-                let more = other
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                lists = lists.and_then(|mut lists| {
-                    lists.extend(more?);
-                    Ok(lists)
-                });
-            }
-            lists
-        })?;
-        lists.sort_unstable_by_key(|(i, _)| *i);
-        self.join(from, to, end, &starts, lists)
-    }
-
-    /// Put the parts together as if one thread had cut the file from `from`
-    /// on. A part that was begun in the middle of a chunk soon ends one where
-    /// the chain does too, and is right from there on.
-    fn join(
-        &self,
-        from: u64,
-        to: u64,
-        end: u64,
-        starts: &[u64],
-        lists: Vec<(usize, Vec<Chunk>)>,
-    ) -> io::Result<Vec<Chunk>> {
-        let mut chunks: Vec<Chunk> = Vec::new();
-        let mut at = from;
-        let mut buffer = Vec::new();
-        for (i, list) in lists {
-            let stop = starts.get(i + 1).copied().unwrap_or(to);
-            let mut list = list.into_iter();
-            let mut part = starts[i];
-            while at < stop {
-                while part < at {
-                    let Some(chunk) = list.next() else {
-                        break;
-                    };
-                    part += u64::from(chunk.len);
-                }
-                if part == at {
-                    at += list
-                        .as_slice()
-                        .iter()
-                        .map(|c| u64::from(c.len))
-                        .sum::<u64>();
-                    chunks.extend(list);
-                    break;
-                }
-                let one = self.chain(at, at + 1, end, &mut buffer)?;
-                at += one.iter().map(|chunk| u64::from(chunk.len)).sum::<u64>();
-                chunks.extend(one);
-            }
+            buffer.copy_within(first..first + held, 0);
+            first = 0;
+            let last = (stop + most as u64).min(end).max(read + 1);
+            let want = ((buffer.len() - held) as u64).min(last - read) as usize;
+            file.read_exact_at(&mut buffer[held..held + want], read)?;
+            held += want;
+            continue;
         }
-        Ok(chunks)
-    }
-
-    /// Cut from `from` until a chunk ends at `to` or after it.
-    fn chain(&self, from: u64, to: u64, end: u64, buffer: &mut Vec<u8>) -> io::Result<Vec<Chunk>> {
-        let most = self.sizes.most();
-        buffer.resize((most * 2).max(1 << 20), 0);
-        let mut chunks = Vec::new();
-        let (mut at, mut start, mut held) = (from, 0, 0);
-        while at < to {
-            let read = at + held as u64;
-            // A cut can depend on as many bytes as the largest chunk has.
-            if held < most && read < end {
-                if (self.stopped)() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                buffer.copy_within(start..start + held, 0);
-                start = 0;
-                let last = (to + most as u64).min(end).max(read + 1);
-                let want = ((buffer.len() - held) as u64).min(last - read) as usize;
-                self.file
-                    .read_exact_at(&mut buffer[held..held + want], read)?;
-                held += want;
-                continue;
+        let data = &buffer[first..first + held];
+        let len = cut(data, sizes);
+        if at >= start || over && at + len as u64 > start {
+            if part.chunks.is_empty() {
+                part.start = at;
             }
-            let n = cut(&buffer[start..start + held], self.sizes);
-            chunks.push(Chunk {
-                len: n as u32,
-                digest: self.algorithm.hash(&buffer[start..start + n]),
+            part.chunks.push(Chunk {
+                len: len as u32,
+                hash: xxhash_rust::xxh3::xxh3_64(&data[..len]),
             });
-            start += n;
-            held -= n;
-            at += n as u64;
         }
-        Ok(chunks)
+        first += len;
+        held -= len;
+        at += len as u64;
     }
+    Ok(part)
 }
 
 /// Fewer bytes are sent sooner than they are looked for.
@@ -259,136 +242,83 @@ pub(crate) fn seem_moved(matching: &[bool], held: usize, block: u64) -> bool {
     differing >= LEAST_MOVED.max(held.len() as u64 * block / END)
 }
 
-/// `count` chunks of the old file, from the one at `from` on, which the new
-/// file holds at `to`.
+/// Bytes that the new file probably holds at `to`, and the old one at `from`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Piece {
     pub to: u64,
     pub from: u64,
-    pub count: u32,
+    pub len: u64,
 }
 
-/// Chunks of the old file, by where they are and by what they hold.
-#[derive(Default)]
-pub(crate) struct Table {
-    chunks: BTreeMap<u64, (u32, ContentDigest)>,
-    places: HashMap<ContentDigest, u64>,
-}
-
-impl Table {
-    pub fn add(&mut self, mut at: u64, chunks: &[Chunk]) {
-        for chunk in chunks {
-            self.chunks.insert(at, (chunk.len, chunk.digest));
-            // Of equal chunks, the last stays longest.
-            self.places.insert(chunk.digest, at);
-            at += u64::from(chunk.len);
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Where the last `count` chunks begin.
-    pub fn last(&self, count: usize) -> Option<u64> {
-        self.chunks.keys().rev().nth(count.checked_sub(1)?).copied()
-    }
-
-    /// Forget the chunks before `at`.
-    pub fn forget(&mut self, at: u64) {
-        let kept = self.chunks.split_off(&at);
-        for (at, (_, digest)) in std::mem::replace(&mut self.chunks, kept) {
-            if self.places.get(&digest) == Some(&at) {
-                self.places.remove(&digest);
-            }
-        }
-    }
-
-    /// Chunks from the one at `from` on, if there are as many without a gap.
-    pub fn run(&self, from: u64, count: u32) -> Option<Vec<(u64, u32, ContentDigest)>> {
-        let mut next = from;
-        let run: Vec<_> = self
-            .chunks
-            .range(from..)
-            .take(count as usize)
-            .take_while(|(&at, (len, _))| {
-                let follows = at == next;
-                next = at + u64::from(*len);
-                follows
-            })
-            .map(|(&at, &(len, digest))| (at, len, digest))
-            .collect();
-        (run.len() == count as usize).then_some(run)
-    }
-
-    fn find(&self, chunk: &Chunk, expected: Option<u64>) -> Option<u64> {
-        let holds = |at: &u64| self.chunks.get(at) == Some(&(chunk.len, chunk.digest));
-        // Prefer what follows the last piece: a chunk can occur often.
-        expected
-            .filter(holds)
-            .or_else(|| self.places.get(&chunk.digest).copied().filter(holds))
-    }
-}
-
-/// How a part of the new file is made from chunks of the old one.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Reuse {
-    pub pieces: Vec<Piece>,
-    /// What the pieces cover, in order.
-    pub found: Vec<(u64, u64)>,
-    /// What the old file does not hold, in order.
-    pub missing: Vec<(u64, u64)>,
-    /// How much further on in the old file the last piece is.
-    pub shift: Option<i64>,
-}
-
-pub(crate) fn add_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-    match ranges.last_mut() {
-        Some(last) if last.1 >= start => last.1 = last.1.max(end),
-        _ => ranges.push((start, end)),
-    }
-}
-
-pub(crate) fn bytes(ranges: &[(u64, u64)]) -> u64 {
-    ranges.iter().map(|(start, end)| end - start).sum()
-}
-
-/// Find the chunks of the new file that hold bytes of `part`. They cover it
-/// and can reach beyond it. Chunks under `least` bytes, which only the end of
-/// a file leaves, are never found: whoever sent them would learn from what is
-/// asked for whether a guess at a few bytes was right.
-pub(crate) fn find(
-    old: &Table,
-    new: impl IntoIterator<Item = (u64, Chunk)>,
-    part: (u64, u64),
+/// What of `window`, a part of the new file that begins and ends where blocks
+/// do, the old one probably holds: in order, and in whole blocks. Chunks under
+/// `least` bytes, which only the end of a file leaves, are never found: whoever
+/// sent them would learn whether a guess at a few bytes was right.
+pub(crate) fn find<'a>(
+    old: impl Iterator<Item = &'a Part>,
+    new: &[Part],
+    window: (u64, u64),
     least: u32,
-) -> Reuse {
-    let mut reuse = Reuse::default();
-    let mut expected = None;
-    for (to, chunk) in new {
-        let found = (chunk.len >= least)
-            .then(|| old.find(&chunk, expected))
-            .flatten();
-        let end = to + u64::from(chunk.len);
-        let (start, stop) = (to.max(part.0), end.min(part.1));
-        let follows = found.is_some() && found == expected;
-        expected = found.map(|at| at + u64::from(chunk.len));
-        if start >= stop {
+) -> Vec<Piece> {
+    let (mut by_place, mut by_chunk) = (HashMap::new(), HashMap::new());
+    for (at, chunk) in old.flat_map(Part::places) {
+        by_place.insert(at, chunk);
+        by_chunk.insert(chunk, at);
+    }
+    let mut found: Vec<Piece> = Vec::new();
+    for (to, chunk) in new.iter().flat_map(Part::places) {
+        let len = u64::from(chunk.len);
+        let last = found.last().copied();
+        if chunk.len < least || last.is_some_and(|last| to < last.to) {
             continue;
         }
-        match found {
-            Some(from) => {
-                match reuse.pieces.last_mut() {
-                    Some(piece) if follows => piece.count += 1,
-                    _ => reuse.pieces.push(Piece { to, from, count: 1 }),
-                }
-                add_range(&mut reuse.found, start, stop);
-                reuse.shift = Some(from as i64 - to as i64);
-            }
-            None => add_range(&mut reuse.missing, start, stop),
+        // Prefer what follows the last piece: a chunk can occur often.
+        let follows = last
+            .filter(|last| last.to.checked_add(last.len) == Some(to))
+            .map(|last| last.from + last.len)
+            .filter(|from| by_place.get(from) == Some(&chunk));
+        match (follows, by_chunk.get(&chunk)) {
+            (Some(_), _) => found.last_mut().expect("it follows").len += len,
+            (None, Some(&from)) => found.push(Piece { to, from, len }),
+            (None, None) => {}
         }
     }
-    reuse
+    whole_blocks(&found, window)
+}
+
+/// The parts of `pieces` in blocks of the window that they cover entirely.
+fn whole_blocks(pieces: &[Piece], (start, end): (u64, u64)) -> Vec<Piece> {
+    let mut blocks = Vec::new();
+    let mut rest = pieces;
+    while let Some(first) = rest.first() {
+        // As far as one piece begins where the last one ends, or before.
+        let mut stop = first.to;
+        let mut n = 0;
+        while let Some(piece) = rest.get(n).filter(|piece| piece.to <= stop) {
+            stop = stop.max(piece.to.saturating_add(piece.len));
+            n += 1;
+        }
+        let from = first.to.max(start).div_ceil(BLOCK).saturating_mul(BLOCK);
+        // The last block of the file can be a short one.
+        let to = if stop >= end {
+            end
+        } else {
+            stop / BLOCK * BLOCK
+        };
+        for piece in &rest[..n] {
+            let high = piece.to.saturating_add(piece.len).min(to);
+            let low = piece.to.max(from);
+            if low < high {
+                blocks.push(Piece {
+                    to: low,
+                    from: piece.from + (low - piece.to),
+                    len: high - low,
+                });
+            }
+        }
+        rest = &rest[n..];
+    }
+    blocks
 }
 
 #[cfg(test)]

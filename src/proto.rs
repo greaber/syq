@@ -1622,52 +1622,33 @@ pub(crate) enum WireRequest<Data> {
         /// As in `Prepare`.
         update: Option<Box<InPlaceUpdate>>,
     },
-    /// List the content-defined chunks (`chunks`) of a source file, or with
-    /// `hold` of the final destination file, which the receiver keeps open
-    /// for `SeedMoved`. Start at `from`, or else where the connection's last
-    /// list of the file ended, and stop at the first chunk that ends at `to`
-    /// or after it.
+    /// List content-defined chunks (`chunks::list`) of a source file, or with
+    /// `old` of the file at the destination.
     ListChunks {
         path: PathBytes,
         source: Option<RegisteredPath>,
-        hold: bool,
-        from: Option<u64>,
+        attempt: u32,
+        old: bool,
+        from: u64,
         to: u64,
         sizes: crate::chunks::Sizes,
     },
-    /// Put chunks that `ListChunks` listed from the file it holds into a
-    /// window of the private output, which is cleared first if a source must
-    /// not learn what a clone left there. Replies with the parts whose chunks
-    /// no longer hold what was listed. Afterwards, no chunk before
-    /// `keep_from` is asked for, and with `last` none at all: the receiver
-    /// lets go of the file.
+    /// Copy pieces of the existing file to other places in the private output,
+    /// within `window`. With `fill`, blocks that no piece covers get what the
+    /// existing file holds at their own place. The caller compares it all: it
+    /// is only likely to be right.
+    ///
+    /// Nothing is written once a later `search` has asked for something, even
+    /// for no pieces: what was asked for on a connection that has been lost
+    /// must not be written after the comparison.
     SeedMoved {
         path: PathBytes,
         copy_id: CopyId,
         attempt: u32,
+        search: u32,
         window: (u64, u64),
-        clear: bool,
+        fill: bool,
         pieces: Vec<crate::chunks::Piece>,
-        keep_from: u64,
-        last: bool,
-    },
-    /// Read many short ranges of a source file, which travel together so that
-    /// they compress together.
-    ReadPieces {
-        path: PathBytes,
-        source: Option<RegisteredPath>,
-        attempt: u32,
-        ranges: Vec<(u64, u32)>,
-    },
-    /// Write what `ReadPieces` read into the prepared private output.
-    WritePieces {
-        path: PathBytes,
-        copy_id: CopyId,
-        attempt: u32,
-        ranges: Vec<(u64, u32)>,
-        hash: ContentDigest,
-        #[serde(with = "serde_bytes")]
-        data: Data,
     },
     HashBlocks {
         off: u64,
@@ -2344,8 +2325,7 @@ impl Request {
                 | Request::Scan { .. }
                 | Request::StatMany { .. }
                 | Request::HashBlocks { .. }
-                | Request::ListChunks { hold: false, .. }
-                | Request::ReadPieces { .. }
+                | Request::ListChunks { old: false, .. }
                 | Request::ReadRange { .. }
                 | Request::ReadComparedRange { .. }
                 | Request::ReadStream(_)
@@ -2566,17 +2546,7 @@ pub(crate) enum WireResponse<Data> {
     WriteStreamDone,
     Prepared(Preparation),
     SeededBasis(SeededBasis),
-    Chunks {
-        start: u64,
-        chunks: Vec<crate::chunks::Chunk>,
-    },
-    Pieces {
-        hash: ContentDigest,
-        #[serde(with = "serde_bytes")]
-        data: Data,
-    },
-    /// Parts of the window of `SeedMoved` whose chunks had changed.
-    MovedSeeded(Vec<(u64, u64)>),
+    Chunks(Vec<crate::chunks::Part>),
     /// A pinned stream source length, or None for a destination.
     DescriptorOpened {
         size: Option<u64>,
@@ -3145,9 +3115,6 @@ impl SizeHint for Request {
                     + 80
             }
             Request::PatchData { data, .. } => data.len() + 48,
-            Request::WritePieces {
-                path, ranges, data, ..
-            } => data.len() + ranges.len() * 16 + path.len() + 80,
             Request::PatchBegin { patch, .. } => {
                 patch.reuse.len() * 33 + patch.path.len() + patch.meta.size_hint() + 136
             }
@@ -3445,8 +3412,13 @@ impl SizeHint for Response {
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
-            Response::Chunks { chunks, .. } => chunks.len() * 36 + 32,
-            Response::Pieces { data, .. } => data.len() + 48,
+            Response::Chunks(parts) => {
+                parts
+                    .iter()
+                    .map(|part| part.chunks.len() * 13 + 16)
+                    .sum::<usize>()
+                    + 8
+            }
             Response::DestinationResults(v) => v.len() + 16,
             Response::DestinationPrepared(prepared) => {
                 let found = prepared.selected.as_ref().and_then(|s| s.found.as_ref());

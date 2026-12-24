@@ -108,6 +108,10 @@ pub(super) struct SourceReader<'a> {
 }
 
 impl SourceReader<'_> {
+    pub(super) fn file(&self) -> &File {
+        self.cached.file()
+    }
+
     fn sparse_range(
         &mut self,
         off: u64,
@@ -144,7 +148,7 @@ impl SourceReader<'_> {
         Ok(Some(extents))
     }
 
-    pub(super) fn dense_block(&mut self, off: u64, len: u32, compress: bool) -> Result<Vec<u8>> {
+    fn dense_block(&mut self, off: u64, len: u32, compress: bool) -> Result<Vec<u8>> {
         let len = len as usize;
         // The codecs need about 0.4% headroom. Allow twice that on bulk
         // reads for the frame metadata as well. Growing after serialization
@@ -3462,7 +3466,7 @@ impl FsOps {
         })
     }
 
-    pub(super) fn dense_range_hash(&self, data: &[u8]) -> ContentDigest {
+    fn dense_range_hash(&self, data: &[u8]) -> ContentDigest {
         if self.hash_policy.transfer_integrity {
             let _hash = self
                 .operation
@@ -4324,18 +4328,6 @@ impl FsOps {
         // HashAndHold's next request must consume the retained descriptor.
         // Any other request means the controller abandoned that comparison
         // (for example because the source hash failed), so release it here.
-        // So does the file held to reuse its chunks, once a request comes that
-        // is no part of that.
-        if self.moved_basis.is_some()
-            && !matches!(
-                req,
-                Request::ListChunks { .. }
-                    | Request::SeedMoved { .. }
-                    | Request::WritePieces { .. }
-            )
-        {
-            self.moved_basis = None;
-        }
         // A small-file batch is carried out with the receiver choosing its
         // modes, which it records in the batch's puts.
         let put_results = match req {
@@ -4725,8 +4717,10 @@ impl FsOps {
                 block,
                 allow_final,
                 attempt,
-            } => self
-                .seed_basis_impl(
+            } => {
+                // What a grouped comparison held to patch it is of no more use.
+                self.forget_compared(path);
+                self.seed_basis_impl(
                     PartialTarget { path, id: copy_id },
                     *len,
                     *block,
@@ -4737,7 +4731,8 @@ impl FsOps {
                         clone_final: false,
                     },
                 )
-                .map(|(_, compare_final)| Response::BasisStaged { compare_final }),
+                .map(|(_, compare_final)| Response::BasisStaged { compare_final })
+            }
             Request::HashWindow {
                 final_basis,
                 path,
@@ -4931,57 +4926,25 @@ impl FsOps {
             Request::ListChunks {
                 path,
                 source,
-                hold,
+                attempt,
+                old,
                 from,
                 to,
                 sizes,
             } => self
-                .list_chunks(path, source.as_ref(), *hold, (*from, *to), *sizes)
-                .map(|(start, chunks)| Response::Chunks { start, chunks }),
-            Request::ReadPieces {
-                path,
-                source,
-                attempt,
-                ranges,
-            } => self.read_pieces(path, source.as_ref(), *attempt, ranges),
-            Request::WritePieces {
-                path,
-                copy_id,
-                attempt,
-                ranges,
-                hash,
-                data,
-            } => self
-                .write_pieces(
-                    PartialTarget { path, id: copy_id },
-                    *attempt,
-                    ranges,
-                    *hash,
-                    data,
-                )
-                .map(|()| Response::Ok),
+                .list_chunks(path, source.as_ref(), *attempt, *old, (*from, *to), *sizes)
+                .map(Response::Chunks),
             Request::SeedMoved {
                 path,
                 copy_id,
                 attempt,
+                search,
                 window,
-                clear,
+                fill,
                 pieces,
-                keep_from,
-                last,
-            } => {
-                let seeded = self.seed_moved(
-                    PartialTarget { path, id: copy_id },
-                    *attempt,
-                    moved::Seed {
-                        window: *window,
-                        clear: *clear,
-                        pieces,
-                    },
-                );
-                self.forget_moved(*keep_from, *last || seeded.is_err());
-                seeded.map(Response::MovedSeeded)
-            }
+            } => self
+                .seed_moved(path, copy_id, *attempt, (*search, *window, *fill), pieces)
+                .map(|()| Response::Ok),
             Request::HashBlocks {
                 off,
                 path,

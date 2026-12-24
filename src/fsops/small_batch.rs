@@ -1001,6 +1001,15 @@ impl FsOps {
         })
     }
 
+    /// The file at `path` leaves the group it was compared in, whichever
+    /// connection that was on.
+    pub(super) fn forget_compared(&mut self, path: &[u8]) {
+        let forgotten = self
+            .compared_key(path)
+            .and_then(|key| compared_guards().remove(&key));
+        drop(forgotten);
+    }
+
     /// Guard an existing file a patch may build a stage on, before it is
     /// compared: lease it, where its filesystem lets a lease show every
     /// writer (`leases`), when it and its source are both large enough that

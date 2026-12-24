@@ -138,8 +138,10 @@ pub(super) struct Worker {
     pub(super) setup_latency: Option<SetupLatency>,
     /// Comparison sizes this worker has learned during the copy.
     pub(super) comparison: super::comparing::ComparisonSizing,
-    /// What the data travels over, as far as that is known.
-    pub(super) link: super::moved::Link,
+    /// What this copy's searches for moved contents share, and whether its
+    /// link is slow enough for them.
+    pub(super) moves: Arc<super::moved::Moves>,
+    pub(super) searches: bool,
     pub(super) setup_elapsed: std::time::Duration,
     /// Files whose publication is in flight, oldest first
     /// (`transfer::publication`).
@@ -2307,7 +2309,7 @@ impl Worker {
         let size = job.entry.size;
         let opts = self.opts.clone();
         let mut upload_piece = None;
-        // The first range to send is searched for elsewhere in the old file.
+        // The first range is searched for elsewhere in the old file.
         let mut searched = false;
 
         let planned: Result<Plan> = (|| {
@@ -2335,8 +2337,9 @@ impl Worker {
                 return Ok(Plan::Matched(outcome));
             }
 
-            if job.comparison == RangeComparison::Moved {
+            if job.comparison == RangeComparison::Moved && self.goes_on_searching() {
                 searched = true;
+                self.stage_comparison(idx, &job, true)?;
                 return Ok(Plan::Send(vec![(0, size)]));
             }
 
@@ -3104,7 +3107,7 @@ impl Worker {
             && source == destination)
     }
 
-    fn bandwidth_limited_remote_source(&self) -> bool {
+    pub(super) fn bandwidth_limited_remote_source(&self) -> bool {
         self.bwlimit.is_some() && self.opts.src_remote
     }
 
@@ -3165,12 +3168,7 @@ impl Worker {
         })
     }
 
-    pub(super) fn stage_comparison(
-        &mut self,
-        idx: usize,
-        job: &WorkerJob,
-        allow_final: bool,
-    ) -> Result<()> {
+    fn stage_comparison(&mut self, idx: usize, job: &WorkerJob, allow_final: bool) -> Result<()> {
         self.receiver_holds(idx);
         let compare_final = match change_ok(
             self.dst.call(Request::StageBasis {
@@ -3814,12 +3812,13 @@ impl Worker {
     pub(super) fn hash_window_request(
         &self,
         job: &WorkerJob,
+        basis: RangeComparison,
         start: u64,
         end: u64,
         block: u64,
     ) -> Request {
         Request::HashWindow {
-            final_basis: job.comparison == RangeComparison::Final,
+            final_basis: basis == RangeComparison::Final,
             path: job.dst(),
             copy_id: self.copy_id(),
             off: start,
@@ -4511,7 +4510,7 @@ impl Worker {
         // Remove uncertain credit before making work visible to another worker.
         let (idx, start) = {
             let range = handle.lock().unwrap();
-            // A search has seen to what it had begun.
+            // A search gives away what it has finished.
             let searched = range.split == Some(crate::sched::RangeSplit::SEARCHED);
             (range.idx, if searched { range.pos } else { start })
         };
@@ -4731,8 +4730,11 @@ impl Worker {
         now: Option<Entry>,
     ) -> Result<bool> {
         let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
-        let changed = self.opts.source_changed(&job.entry, now.as_ref());
-        if changed {
+        // The workers that compare what a search left open the source later
+        // than it did, and could each have another version of it.
+        let replaced =
+            self.moves.searched(idx) && self.opts.source_replaced(&job.entry, now.as_ref());
+        if replaced || self.opts.source_changed(&job.entry, now.as_ref()) {
             // A retry is held to the same condition, which a file this
             // attempt already completed at the destination would fail.
             if job.attempt + 1 < MAX_ATTEMPTS

@@ -241,7 +241,7 @@ pub(super) enum Compared {
     SourceChanged(Option<Entry>),
     /// Compare individually, retaining block reuse and partial recovery.
     ComparePerFile,
-    /// Look for contents that moved (`Worker::reuse_moved`).
+    /// Look for contents that moved (`transfer::moved`).
     Moved,
     /// The file could not be compared or patched: replace it whole.
     Differs,

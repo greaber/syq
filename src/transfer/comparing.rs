@@ -52,6 +52,7 @@ const _: () = assert!(MAX_WINDOW_BLOCKS * MIN_BLOCK >= MAX_WINDOW);
 const BLOCK_COST: Duration = Duration::from_micros(25);
 /// File data the source's queued replies may carry (`conn::SOURCE_REPLY_BYTES`).
 const SOURCE_DATA_IN_FLIGHT: u64 = 16 << 20;
+const LIMITED_REQUESTS: usize = 8;
 /// Measurements count for about this many compared bytes, and the link's
 /// rate for about this much differing data, so that sizes follow a file or
 /// link whose character changes.
@@ -172,6 +173,8 @@ struct Sizes {
     adaptive: bool,
     /// Fixed block and window when not adaptive.
     block: u64,
+    /// Else no block is larger than this.
+    ceiling: u64,
     window: u64,
     /// Most bytes hashed ahead and not yet used.
     ahead: u64,
@@ -227,6 +230,8 @@ struct Read {
 /// What a comparing range has outstanding and has learned.
 #[derive(Default)]
 struct Flow {
+    /// What the range is compared with.
+    basis: RangeComparison,
     writes: ChangedWrites,
     windows: VecDeque<Window>,
     awaited: VecDeque<Awaited>,
@@ -284,8 +289,11 @@ impl Worker {
         self.opts.block.min(self.transfer_block().max(least))
     }
 
-    fn comparison_sizes(&self) -> Sizes {
-        let configured = self.largest_comparison_block();
+    /// With `seeded`, only small blocks around what a search did not find
+    /// differ.
+    fn comparison_sizes(&self, seeded: bool) -> Sizes {
+        let most = if seeded { MIN_BLOCK } else { u64::MAX };
+        let configured = self.largest_comparison_block().min(most);
         let src_pipelines = self.src.supports_request_pipelining();
         let dst_pipelines = self.dst.supports_request_pipelining();
         let compact = self.compact_windows;
@@ -312,6 +320,7 @@ impl Worker {
             return Sizes {
                 adaptive: false,
                 block: configured,
+                ceiling: configured,
                 window,
                 ahead: (window * 2).min(crate::proto::MAX_READ_BYTES).max(window),
                 source_requests: if src_pipelines { depth } else { 1 },
@@ -320,7 +329,7 @@ impl Worker {
                 source_answers_at_once: !src_pipelines,
             };
         }
-        let block = self.comparison.block(self.adaptive_ceiling());
+        let block = self.comparison.block(self.adaptive_ceiling().min(most));
         let queue = |conn: &dyn Conn| {
             conn.reply_queue()
                 .unwrap_or(crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH)
@@ -328,6 +337,7 @@ impl Worker {
         Sizes {
             adaptive: true,
             block,
+            ceiling: self.adaptive_ceiling().min(most),
             window: self.comparison.window(block),
             // A remote source's replies are waited on as a matter of course;
             // only a push learns how far ahead it needs to hash.
@@ -336,7 +346,14 @@ impl Worker {
             } else {
                 self.comparison.ahead()
             },
-            source_requests: if src_pipelines { queue(&*self.src) } else { 1 },
+            source_requests: if self.bandwidth_limited_remote_source() {
+                // What differs counts against the limit only once it is here.
+                LIMITED_REQUESTS
+            } else if src_pipelines {
+                queue(&*self.src)
+            } else {
+                1
+            },
             destination_requests: if dst_pipelines { queue(&*self.dst) } else { 1 },
             prefetch: dst_pipelines,
             source_answers_at_once: !src_pipelines,
@@ -353,14 +370,25 @@ impl Worker {
         credited: &mut u64,
     ) -> Result<()> {
         // Scheduler methods acquire its lock before inspecting range handles.
-        let idx = handle.lock().unwrap().idx;
-        let mut sizes = self.comparison_sizes();
+        let (idx, split) = {
+            let range = handle.lock().unwrap();
+            (range.idx, range.split)
+        };
+        let seeded = split == Some(crate::sched::RangeSplit::SEEDED);
+        let mut sizes = self.comparison_sizes(seeded);
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event(
             "SYQ_TEST_COMPARISON_REQUESTS",
             format_args!("{} {}", self.id, sizes.destination_requests),
         )?;
-        let mut flow = Flow::default();
+        let mut flow = Flow {
+            basis: if seeded {
+                RangeComparison::Staged
+            } else {
+                job.comparison
+            },
+            ..Flow::default()
+        };
         let result = self.compare_flow(job, handle, idx, &mut sizes, &mut flow, credited);
         if result.as_ref().is_err_and(|e| e.is::<RangeReplyMismatch>()) {
             return result;
@@ -472,7 +500,6 @@ impl Worker {
         sizes: &Sizes,
         flow: &mut Flow,
     ) -> Result<()> {
-        let ceiling = self.adaptive_ceiling();
         while !flow.claimed_all && flow.awaited.len() < sizes.destination_requests {
             // Without pipelining, the destination answers each request before
             // the next: hash a window only once the last has been used.
@@ -482,14 +509,14 @@ impl Worker {
                 break;
             }
             let (block, window) = if sizes.adaptive {
-                let block = self.comparison.block(ceiling);
+                let block = self.comparison.block(sizes.ceiling);
                 (block, self.comparison.window(block))
             } else {
                 (sizes.block, sizes.window)
             };
             // What the receiver holds of a final basis; else what is hashed
             // and not yet used.
-            let held = if job.comparison == RangeComparison::Final {
+            let held = if flow.basis == RangeComparison::Final {
                 flow.retained
             } else {
                 flow.ahead
@@ -502,7 +529,7 @@ impl Worker {
                 break;
             };
             self.dst
-                .send(self.hash_window_request(job, start, end, block))?;
+                .send(self.hash_window_request(job, flow.basis, start, end, block))?;
             flow.awaited.push_back(Awaited::Hashes(Instant::now()));
             flow.windows.push_back(Window {
                 start,
@@ -580,7 +607,7 @@ impl Worker {
         let differs = match response {
             Response::RangeMatched { off, len } => {
                 validate_range_reply(read.off, read.len, off, len as usize)?;
-                if job.comparison == RangeComparison::Final {
+                if flow.basis == RangeComparison::Final {
                     self.dst.send(Request::ReuseComparedRange {
                         path: job.dst(),
                         copy_id: self.copy_id(),
@@ -809,6 +836,7 @@ mod tests {
         let sizes = |push: bool| Sizes {
             adaptive: true,
             block: 256 << 10,
+            ceiling: 256 << 10,
             window: 4 << 20,
             ahead: if push { START_AHEAD } else { MAX_AHEAD },
             source_requests: if push { 1 } else { 256 },
