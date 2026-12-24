@@ -443,17 +443,21 @@ mod tests {
 
     #[test]
     fn only_automatic_removals_in_one_tree_start_with_few_workers() {
-        let initial = |workers, one_tree| {
-            let concurrency = Concurrency::filesystem(workers);
-            let maximum = concurrency.maximum;
+        let start = |initial, maximum, automatic, one_tree| {
+            let concurrency = Concurrency {
+                initial,
+                maximum,
+                automatic,
+            };
             let concurrency = concurrency.in_one_tree(|| one_tree);
             assert_eq!(concurrency.maximum, maximum, "more can follow");
             concurrency.initial
         };
-        assert_eq!(initial(0, true), ONE_TREE_START);
-        assert!(initial(0, false) > ONE_TREE_START);
-        assert_eq!(initial(20, true), 20);
-        assert_eq!(initial(1, true), 1);
+        assert_eq!(start(32, 256, true, true), 3);
+        assert_eq!(start(32, 256, true, false), 32);
+        // The limit of open files allows no more.
+        assert_eq!(start(2, 2, true, true), 2);
+        assert_eq!(start(20, 20, false, true), 20);
     }
 
     #[test]

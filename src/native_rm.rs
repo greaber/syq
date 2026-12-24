@@ -1131,6 +1131,28 @@ pub(crate) fn remove(
     )
 }
 
+/// The workers for these. Only removals wait for each other `in_one_tree`. To
+/// say what would go, or to look for partial files, takes as many as elsewhere.
+fn concurrency<'a>(
+    workers: usize,
+    dry_run: bool,
+    resolved: &'a [ResolvedSelection],
+    in_one_tree: impl FnOnce(Vec<&'a File>) -> bool,
+) -> crate::deletion::Concurrency {
+    let only_looks = dry_run
+        || resolved.iter().any(|selected| match selected {
+            ResolvedSelection::Directory(directory) => directory.partials_only,
+            _ => false,
+        });
+    crate::deletion::Concurrency::filesystem(workers).in_one_tree(|| {
+        let directories = resolved.iter().filter_map(ResolvedSelection::directory);
+        // Those that name entries in the same directory share its handle.
+        let mut directories: Vec<_> = directories.collect();
+        directories.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        !only_looks && in_one_tree(directories)
+    })
+}
+
 /// `remove`, limited to the entries in `listed` when it is given: others are
 /// reported as kept, and a directory is removed only when nothing in it is
 /// kept.
@@ -1235,11 +1257,7 @@ pub(crate) fn remove_listed(
         }
     }
 
-    let concurrency = crate::deletion::Concurrency::filesystem(workers).in_one_tree(|| {
-        let directories = resolved.iter().filter_map(ResolvedSelection::directory);
-        // Those that name entries in the same directory share its handle.
-        let mut directories: Vec<_> = directories.collect();
-        directories.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    let concurrency = concurrency(workers, dry_run, &resolved, |directories| {
         syq_rooted::fs_caps::in_one_tree(directories.into_iter())
     });
     let shared = Arc::new(Shared {
