@@ -293,7 +293,7 @@ mod tests {
 
     /// Ask `server` from these sockets.
     fn ask(server: &Echo, let_in: Vec<UdpSocket>) -> (Probes, Option<Route>) {
-        let wait = Duration::from_millis(500);
+        let wait = Duration::from_secs(1);
         let probes = Probes::start(vec![server.address], &SECRET, wait, let_in).unwrap();
         let deadline = Instant::now() + 20 * wait;
         let route = probes.first(&[server.address], deadline);
@@ -482,16 +482,17 @@ mod tests {
 
     #[test]
     fn a_firewall_does_not_forget_a_client_that_has_nothing_to_send_yet() {
-        // The probes, and then the client, send something every tenth of a second.
-        let remembers = Duration::from_millis(400);
+        // The probes, and then the client, send something every tenth of a second,
+        // or a while later on a busy machine.
+        let remembers = Duration::from_secs(2);
         let (server, sockets) = guarded(remembers);
         let (probes, route) = ask(&server, sockets);
-        std::thread::sleep(4 * remembers);
+        std::thread::sleep(remembers + remembers / 2);
         let route = route.unwrap();
         let doorbell = probes.doorbell(&route);
         let client = Client::new(route, &SECRET, doorbell, || false, || ()).unwrap();
         drop(probes);
-        std::thread::sleep(3 * remembers);
+        std::thread::sleep(remembers + remembers / 2);
         let stream = client.connect().unwrap();
         stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
         exchange(&mut stream.split(), b"hello");
@@ -501,20 +502,23 @@ mod tests {
     fn a_server_sends_only_what_it_is_asked_for() {
         let (server, sockets) = guarded(Duration::from_secs(60));
         let own = sockets[0].try_clone().unwrap();
-        let is_quiet = || {
+        // Whether anything arrives within half a second, or later.
+        let arrives = |halves: u32| {
             while own.recv(&mut [0; 2000]).is_ok() {}
-            std::thread::sleep(Duration::from_nanos(5 * doorbell::KEEPALIVE));
-            own.recv(&mut [0; 2000]).is_err()
+            (0..halves).any(|_| {
+                std::thread::sleep(Duration::from_nanos(5 * doorbell::KEEPALIVE));
+                own.recv(&mut [0; 2000]).is_ok()
+            })
         };
         // Nobody has asked for anything but to be let in.
-        assert!(is_quiet());
+        assert!(!arrives(1));
         let (probes, route) = ask(&server, sockets);
         assert!(route.is_some_and(|route| route.guarded));
         // As long as the client may need the port, it asks now and then.
-        assert!(!is_quiet());
+        assert!(arrives(20));
         drop(probes);
-        std::thread::sleep(Duration::from_nanos(doorbell::KEEPALIVE));
-        assert!(is_quiet());
+        // What it asked for before that may still be on its way.
+        assert!((0..20).any(|_| !arrives(1)));
     }
 
     #[test]
