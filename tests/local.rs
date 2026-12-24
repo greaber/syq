@@ -633,6 +633,8 @@ fn fake_rsh(t: &Tmp) -> PathBuf {
     executable(
         &path,
         br#"#!/bin/sh
+# Give relays distinct SSH logins on the same loopback address.
+if [ "$1" = -l ]; then shift 2; fi
 shift
 HOME="$FAKE_REMOTE_HOME"
 if [ -n "${FAKE_REMOTE_PATH:-}" ]; then

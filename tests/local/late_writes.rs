@@ -23,11 +23,11 @@ fn copy_command(t: &Tmp, route: &str, tuning: &str) -> Command {
         command.arg("--no-tcp");
     }
     if route.starts_with("pull") || route == "relay" {
-        command.args(["--from", "127.0.0.1"]);
+        command.args(["--from", "source@127.0.0.1"]);
     }
     command.arg(t.s("src/late-error"));
     if route.starts_with("push") || route == "relay" {
-        command.args(["--to", "127.0.0.1"]);
+        command.args(["--to", "destination@127.0.0.1"]);
     }
     if route == "relay" {
         command.args(["--coordinate-at", "local"]);

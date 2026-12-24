@@ -1053,11 +1053,11 @@ fn dry_run_hash_compares_contents_and_metadata_without_writing() {
             command.arg("--no-tcp");
         }
         if route.starts_with("pull") || route == "relay" {
-            command.args(["--from", "127.0.0.1"]);
+            command.args(["--from", "source@127.0.0.1"]);
         }
         command.args(["--srcs-in", &t.s("src")]);
         if route.starts_with("push") || route == "relay" {
-            command.args(["--to", "127.0.0.1"]);
+            command.args(["--to", "destination@127.0.0.1"]);
         }
         if route == "relay" {
             command.args(["--coordinate-at", "local"]);

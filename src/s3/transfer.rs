@@ -6304,10 +6304,20 @@ impl Drop for PartialCleanup<'_> {
 mod tests {
     use super::*;
     use aws_smithy_runtime_api::client::{
-        http::{HttpConnector, HttpConnectorFuture},
+        http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
         orchestrator::{HttpRequest, HttpResponse},
     };
     use futures_util::FutureExt;
+
+    // A listing can start a request on its very first poll. Keep it
+    // pending here without ever resolving a provider's hostname.
+    #[derive(Debug)]
+    struct Pending;
+    impl HttpConnector for Pending {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            HttpConnectorFuture::new(std::future::pending())
+        }
+    }
 
     /// An engine for `argv`, a `syq` command line, that sends nothing.
     pub(super) fn engine(argv: &[&str]) -> Engine {
@@ -6328,6 +6338,7 @@ mod tests {
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .http_client(http_client_fn(|_, _| SharedHttpConnector::new(Pending)))
             .build();
         let source_version = SourceVersion::new(&options, false);
         Engine {
