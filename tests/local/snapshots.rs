@@ -1325,6 +1325,251 @@ fn snapshot_pull_reports_links_copies_and_metadata_repairs_separately() {
     assert_eq!(result["bytes_unchanged"], 8);
 }
 
+/// A file that cannot be linked, because it changed or its metadata did,
+/// starts from its older version, and only the blocks that differ are sent.
+#[test]
+fn a_pull_sends_only_what_changed_since_the_snapshot() {
+    const MIB: usize = 1 << 20;
+    let data = prng(6 * MIB + 77, 41);
+    let changed = |at: usize| {
+        let mut older = data.clone();
+        older[at] ^= 1;
+        older
+    };
+    let (early, late) = (changed(9), changed(3 * MIB + 5));
+    let other = prng(data.len(), 43);
+    let longer = [data.as_slice(), &other[..MIB]].concat();
+    // What each snapshot and the destination hold, and which of them the
+    // copy is to start from.
+    type Case<'a> = (&'a str, [Option<&'a [u8]>; 2], Option<&'a [u8]>, &'a [u8]);
+    let cases: [Case; 9] = [
+        ("no snapshot has it", [None, None], None, b""),
+        ("one byte differs", [Some(&late), None], None, &late),
+        ("only the second has it", [None, Some(&late)], None, &late),
+        ("the first is empty", [Some(b""), Some(&late)], None, &late),
+        (
+            "it grew",
+            [Some(&data[..4 * MIB]), None],
+            None,
+            &data[..4 * MIB],
+        ),
+        // The server gets no hash of less than 64 KiB inside a file.
+        ("it shrank", [Some(&longer), None], None, &longer[..6 * MIB]),
+        (
+            "only its metadata differs",
+            [Some(&data), None],
+            None,
+            &data,
+        ),
+        ("all of it differs", [Some(&other), None], None, &other),
+        ("it exists", [Some(&other), None], Some(&early), &early),
+    ];
+    let settings: [(&[&str], usize); 3] = [
+        (&[], MIB / 4),
+        (&["--performance-tuning=comparison-block-size=1M"], MIB),
+        (
+            &[
+                "--performance-tuning=comparison-block-size=1M",
+                "--resource-limits=bandwidth=1G",
+            ],
+            MIB,
+        ),
+    ];
+    let copy = |options: &[&str], block: usize| {
+        for (case, snapshots, existing, basis) in cases {
+            let tree = Tmp::new();
+            let context = format!("{case}, {options:?}");
+            fixture(&tree, "src/item", &data);
+            for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
+                fs::create_dir_all(tree.path(snapshot)).unwrap();
+                if let Some(older) = older {
+                    let name = format!("{snapshot}/item");
+                    fixture(&tree, &name, older);
+                    let private = fs::Permissions::from_mode(0o600);
+                    fs::set_permissions(tree.path(&name), private).unwrap();
+                    set_mtime(&tree.path(&name), TIME - 1);
+                }
+            }
+            if let Some(existing) = existing {
+                fixture(&tree, "dst/item", existing);
+                set_mtime(&tree.path("dst/item"), TIME - 1);
+            }
+            let output = ssh_pull_command(&tree, "--link-dest=new")
+                .args(["--link-dest=old", "--results-fd=1"])
+                .arg("--copy-metadata=permissions,mtime")
+                .args(options)
+                .arg("--srcs-in")
+                .arg(tree.path("src"))
+                .args(["--into", "dst"])
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            assert!(read(&tree.path("dst/item")) == data, "{context}");
+            let mode = |path: &str| tree.path(path).metadata().unwrap().mode() & 0o777;
+            assert_eq!(mode("dst/item"), mode("src/item"), "{context}");
+            for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
+                if let Some(older) = older {
+                    let kept = read(&tree.path(&format!("{snapshot}/item"))) == older;
+                    assert!(kept, "{context}");
+                }
+            }
+            let names = fs::read_dir(tree.path("dst")).unwrap().count();
+            assert_eq!(names, 1, "{context}");
+            // An existing file is compared in smaller blocks by default.
+            let block = match existing {
+                Some(_) if options.is_empty() => 64 << 10,
+                _ => block,
+            };
+            let sent: usize = (0..data.len())
+                .step_by(block)
+                .map(|start| start..data.len().min(start + block))
+                .filter(|range| basis.get(range.clone()) != Some(&data[range.clone()]))
+                .map(|range| range.len())
+                .sum();
+            let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+            let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+            assert_eq!(result["bytes_transferred"], sent, "{context}: {result}");
+            assert_eq!(result["bytes_unchanged"], data.len() - sent, "{context}");
+        }
+    };
+    std::thread::scope(|scope| {
+        for (options, block) in settings {
+            let copy = &copy;
+            scope.spawn(move || copy(options, block));
+        }
+    });
+}
+
+/// Bytes sent for `dst/item` by a pull from `src` with `--link-dest=old`.
+fn sent_with_an_older_version(tree: &Tmp, options: &[&str]) -> u64 {
+    let output = ssh_pull_command(tree, "--link-dest=old")
+        .arg("--results-fd=1")
+        .args(options)
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert!(read(&tree.path("dst/item")) == read(&tree.path("src/item")));
+    let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+    let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+    result["bytes_transferred"].as_u64().unwrap()
+}
+
+/// A pull with `--sparse` keeps the source's hole where the older version holds
+/// zeros. A clone shares the older version's blocks instead. On ZFS there is
+/// none.
+#[test]
+fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
+    let mut without_clone = Vec::new();
+    // Only debug builds can be told not to clone.
+    if cfg!(debug_assertions) {
+        without_clone.push(Some("SYQ_TEST_BASIS_CLONE_UNSUPPORTED"));
+        if cfg!(target_os = "linux") {
+            without_clone.push(Some("SYQ_TEST_DESTINATION_ZFS"));
+        }
+    }
+    for without_clone in without_clone.into_iter().chain([None]) {
+        let tree = Tmp::new();
+        let zeros = vec![0; 8 << 20];
+        fixture(&tree, "old/item", &zeros);
+        set_mtime(&tree.path("old/item"), TIME - 1);
+        let mut data = zeros;
+        data[5 << 20] = 1;
+        fixture(&tree, "src/item", &data);
+        let mut pull = ssh_pull_command(&tree, "--link-dest=old");
+        if let Some(variable) = without_clone {
+            pull.env(variable, "1");
+        }
+        let output = pull
+            .args(["--sparse", "--results-fd=1", "--srcs-in"])
+            .arg(tree.path("src"))
+            .args(["--into", "dst"])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert!(read(&tree.path("dst/item")) == data);
+        let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+        let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        let sent = result["bytes_transferred"].as_u64().unwrap();
+        assert!(sent <= 256 << 10, "{sent}");
+        let own = tree.path("dst/item").metadata().unwrap().blocks() * 512;
+        assert!(
+            without_clone.is_none() || own <= 1 << 20,
+            "{without_clone:?} {own}"
+        );
+    }
+}
+
+/// `whole-file`, and a file under 1 MiB, take nothing from an older version,
+/// even where an earlier copy left a partial that holds nothing.
+#[test]
+fn a_pull_that_reuses_no_blocks_leaves_the_older_version_alone() {
+    for (len, options, reuses) in [
+        (4 << 20, &[][..], true),
+        (4 << 20, &["--transfer-strategy=whole-file"], false),
+        (512 << 10, &[], false),
+    ] {
+        for partial in [false, true] {
+            let tree = Tmp::new();
+            let data = prng(len, 47);
+            fixture(&tree, "src/item", &data);
+            fixture(&tree, "old/item", &data);
+            set_mtime(&tree.path("old/item"), TIME - 1);
+            if partial {
+                fixture(&tree, "dst/.item.syq-tmp.aaaaaaaaaaaaaaaa", b"");
+            }
+            let sent = sent_with_an_older_version(&tree, options);
+            let expected = if reuses { 0 } else { len as u64 };
+            assert_eq!(sent, expected, "{len} {options:?} {partial}");
+        }
+    }
+}
+
+/// Within one machine a changed file is copied whole, unless blocks are to be
+/// reused.
+#[test]
+fn a_local_copy_reuses_an_older_versions_blocks_when_asked() {
+    for (strategy, sent) in [("locality", 6 << 20), ("aligned-block", 1 << 20)] {
+        let tree = Tmp::new();
+        let mut data = prng(6 << 20, 59);
+        fixture(&tree, "old/item", &data);
+        set_mtime(&tree.path("old/item"), TIME - 1);
+        data[5] ^= 1;
+        fixture(&tree, "src/item", &data);
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--transfer-strategy", strategy])
+            .arg("--performance-tuning=comparison-block-size=1M")
+            .args(["--results-fd=1", "--srcs-in", "src", "--into", "dst"])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert!(read(&tree.path("dst/item")) == data);
+        let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+        let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        assert_eq!(result["bytes_transferred"], sent, "{strategy}");
+    }
+}
+
+/// `--open-noatime` holds for the older version too: it can have a name in the
+/// new copy already.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_older_version_is_read_without_changing_its_access_time() {
+    let tree = Tmp::new();
+    let data = prng(2 << 20, 53);
+    fixture(&tree, "src/item", &data);
+    fixture(&tree, "old/item", &data);
+    set_mtime(&tree.path("old/item"), TIME - 1);
+    set_atime(&tree.path("old/item"), TIME - 2);
+    let sent = sent_with_an_older_version(&tree, &["--open-noatime"]);
+    assert_eq!(sent, 0);
+    let old = tree.path("old/item").metadata().unwrap();
+    assert_eq!(old.atime(), TIME - 2);
+}
+
 #[test]
 fn snapshot_pull_coordinates_aliases_between_workers() {
     let tree = Tmp::new();

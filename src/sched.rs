@@ -480,6 +480,9 @@ pub struct Jobs {
     /// One bit for each job whose snapshot file changed before its link
     /// (`snapshot_changed`).
     snapshots_changed: Vec<u64>,
+    /// One bit for each job of which a snapshot has an older version
+    /// (`found_older_snapshot`).
+    snapshots_older: Vec<u64>,
 }
 
 /// Set the bit for job `idx`, and return whether it was clear.
@@ -620,6 +623,16 @@ impl Jobs {
     /// Whichever worker looks again compares the contents then.
     pub fn snapshot_changed(&mut self, idx: usize) {
         mark(&mut self.snapshots_changed, idx);
+    }
+
+    /// An earlier snapshot has a file of job `idx`'s name, which was not linked
+    /// but can give the copy its blocks.
+    pub fn found_older_snapshot(&mut self, idx: usize) {
+        mark(&mut self.snapshots_older, idx);
+    }
+
+    pub fn has_older_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_older, idx)
     }
 
     pub fn has_changed_snapshot(&self, idx: usize) -> bool {
