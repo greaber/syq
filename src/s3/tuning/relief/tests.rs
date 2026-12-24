@@ -44,7 +44,7 @@ impl Copy {
     }
     async fn ask(&mut self, size: u64, speed: u64) {
         let permit = self.budget.acquire().await;
-        let flight = permit.flight(size, size, false).unwrap();
+        let flight = permit.flight(size, size, false, false).unwrap();
         self.requests.push(Request::new(flight, permit, speed));
     }
     /// Let the requests move for `seconds`. Those that have brought all they are to bring wait.
@@ -187,7 +187,7 @@ async fn a_request_without_an_answer_is_given_up() {
     let mut copy = Copy::new(16, 16 * 8 * MIB);
     copy.with_idle(15).await;
     copy.ask(8 * MIB, 0).await;
-    copy.run(0.1).await;
+    copy.run(0.25).await;
     let request = &copy.requests[0];
     assert!(request.flight.given_up().now_or_never().is_none());
     // Whoever waits for it is woken.
@@ -198,6 +198,47 @@ async fn a_request_without_an_answer_is_given_up() {
         unreachable!()
     };
     assert_eq!(piece.range, 0..8 * MIB);
+}
+
+/// Each request for something waits longer than the one before it did, so in the end one gets
+/// its answer. What others wait may say little about that.
+#[tokio::test(start_paused = true)]
+async fn a_slow_answer_is_waited_for_in_the_end() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.with_idle(15).await;
+    copy.ask(8 * MIB, 0).await;
+    let mut sent = Instant::now();
+    let mut waited = Vec::new();
+    while waited.last().is_none_or(|last| *last < 5.0) {
+        copy.run(0.01).await;
+        let request = copy.requests.last_mut().unwrap();
+        if let Some(piece) = request.given.pop() {
+            waited.push(sent.elapsed().as_secs_f64());
+            sent = Instant::now();
+            let flight = piece.flight();
+            copy.requests.push(Request::new(flight, piece.slot, 0));
+        }
+    }
+    assert!((0.3..0.4).contains(&waited[0]), "{waited:?}");
+    assert!(
+        waited.windows(2).all(|two| two[1] > 1.9 * two[0]),
+        "{waited:?}"
+    );
+}
+
+/// The first request for an object has often been answered before anything follows it. That
+/// was no quick answer.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_there_took_as_long_as_others() {
+    let copy = Copy::new(16, 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    tokio::time::sleep(ANSWER).await;
+    let flight = permit.flight(8 * MIB, 8 * MIB, true, false).unwrap();
+    flight.arrived(8 << 20);
+    drop(flight);
+    let state = copy.budget.state.lock().unwrap();
+    let waited = median(&state.relief.waits).unwrap();
+    assert!((waited - ANSWER.as_secs_f64()).abs() < 0.001, "{waited}");
 }
 
 /// All of a small one is there soon once it is answered. Until then, it may be lost.
@@ -272,7 +313,7 @@ async fn a_piece_can_be_given_away_in_turn() {
     copy.run(0.02).await;
     let piece = copy.requests[0].given.pop().unwrap();
     let size = piece.range.end - piece.range.start;
-    let flight = piece.slot.piece(size, false);
+    let flight = piece.flight();
     copy.requests
         .push(Request::new(flight, piece.slot, MIB / 2));
     copy.run(0.3).await;
@@ -316,7 +357,7 @@ async fn a_request_can_be_replaced_if_its_object_may_have_no_more() {
     for (speed, replaced) in [(1, true), (40, false)] {
         let mut copy = Copy::new(16, 16 * 8 * MIB);
         let permit = copy.budget.acquire().await;
-        let flight = permit.flight(64 * MIB, 8 * MIB, true).unwrap();
+        let flight = permit.flight(64 * MIB, 8 * MIB, false, true).unwrap();
         copy.requests
             .push(Request::new(flight, permit, speed * MIB));
         copy.with_idle(15).await;
@@ -355,7 +396,7 @@ async fn what_is_followed() {
     assert!(budget
         .acquire()
         .await
-        .flight(8 * MIB, 8 * MIB, false)
+        .flight(8 * MIB, 8 * MIB, false, false)
         .is_none());
 }
 
@@ -371,18 +412,21 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
         slower: f64,
     }
     impl Path {
-        /// Bring `size` bytes for `slot`, and what others bring of them.
+        /// Bring a whole part, or a piece of one, and what others bring of that.
         fn bring(
             self: Arc<Self>,
-            slot: Permit,
-            size: u64,
-            range: u64,
+            work: Result<Permit, Piece>,
         ) -> futures_util::future::BoxFuture<'static, ()> {
             async move {
-                let mut slot = slot;
-                let flight = match range {
-                    0 => Some(slot.piece(size, false)),
-                    range => slot.flight(size, range, false),
+                let (mut slot, size, flight) = match work {
+                    Ok(slot) => {
+                        let flight = slot.flight(PART, PART, false, false);
+                        (slot, PART, flight)
+                    }
+                    Err(piece) => {
+                        let (size, flight) = (piece.range.end - piece.range.start, piece.flight());
+                        (piece.slot, size, Some(flight))
+                    }
                 };
                 // As good as random, but the same each time.
                 let starved = ((self.asked.fetch_add(1, Relaxed) * 2_654_435_761) >> 7) % 8 == 0;
@@ -404,10 +448,7 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
                     let (end, given) = flight.reads(&mut cx);
                     until = end;
-                    if let Some(piece) = given {
-                        let size = piece.range.end - piece.range.start;
-                        others.push(tokio::spawn(self.clone().bring(piece.slot, size, 0)));
-                    }
+                    others.extend(given.map(|piece| tokio::spawn(self.clone().bring(Err(piece)))));
                 }
                 self.sharing.fetch_sub(usize::from(!starved), Relaxed);
                 slot.completed(bytes);
@@ -435,7 +476,7 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
     });
     let parts = (0..256).map(|_| async {
         let slot = budget.acquire().await;
-        path.clone().bring(slot, PART, PART).await;
+        path.clone().bring(Ok(slot)).await;
         left.fetch_sub(PART, Relaxed);
     });
     futures_util::future::join_all(parts).await;

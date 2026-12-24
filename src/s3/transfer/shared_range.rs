@@ -3,7 +3,7 @@
 use super::Permanent;
 use crate::s3::{
     client::{self, Object},
-    tuning::{Flight, Permit},
+    tuning::{Flight, Piece},
 };
 use anyhow::Result;
 use aws_sdk_s3::{operation::get_object::GetObjectOutput, primitives::ByteStream, Client};
@@ -104,14 +104,7 @@ impl http_body::Body for SharedRange {
         let this = &mut *self;
         let (until, given) = this.flight.reads(cx);
         if let Some(piece) = given {
-            let range = this.start + piece.range.start..this.start + piece.range.end;
-            let replaced = this.flight.is_replaced();
-            let rest = ask(
-                this.source.clone(),
-                range,
-                piece.ahead,
-                (piece.slot, replaced),
-            );
+            let rest = ask(this.source.clone(), this.start, piece);
             this.rests.push_front(rest);
         }
         while let Some(own) = &mut this.own {
@@ -148,18 +141,13 @@ impl http_body::Body for SharedRange {
     }
 }
 
-/// Have another request bring `range` of the object, in this slot. That one can only be
-/// replaced in turn if the first one could.
-fn ask(
-    source: Arc<Source>,
-    range: Range<u64>,
-    ahead: Option<OwnedSemaphorePermit>,
-    slot: (Permit, bool),
-) -> Rest {
+/// Have another request bring `piece` of what is at `start` of the object and behind it.
+fn ask(source: Arc<Source>, start: u64, mut piece: Piece) -> Rest {
+    let ahead = piece.ahead.take();
     let (sender, chunks) = mpsc::channel(if ahead.is_some() { AHEAD } else { IN_TURN });
     let mut task = JoinSet::new();
     task.spawn(Box::pin(async move {
-        if let Err(error) = bring(source, range, slot, &sender).await {
+        if let Err(error) = bring(source, start, piece, &sender).await {
             // Nobody may wait for it any more.
             let _ = sender.send(Err(error.into())).await;
         }
@@ -173,12 +161,14 @@ fn ask(
 
 async fn bring(
     source: Arc<Source>,
-    range: Range<u64>,
-    (mut slot, replaced): (Permit, bool),
+    start: u64,
+    mut piece: Piece,
     sender: &mpsc::Sender<Result<Bytes, BoxError>>,
 ) -> Result<()> {
+    let range = start + piece.range.start..start + piece.range.end;
     let length = range.end - range.start;
-    let flight = Arc::new(slot.piece(length, replaced));
+    let flight = Arc::new(piece.flight());
+    let slot = &mut piece.slot;
     let object = &source.object;
     let request = source
         .client

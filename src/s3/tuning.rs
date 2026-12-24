@@ -70,8 +70,8 @@ pub(super) use overdue::is_second_try;
 use overdue::Overdue;
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
-pub(super) use relief::Flight;
 use relief::Relief;
+pub(super) use relief::{Flight, Piece};
 use std::{
     collections::VecDeque,
     future::Future,

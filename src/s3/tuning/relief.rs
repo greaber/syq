@@ -37,6 +37,10 @@ const AHEAD_IN_ALL: usize = 64 << 20;
 /// A request's speed is what it moved in so many round trips, and seconds at least.
 const ROUNDS: f64 = 3.0;
 const SPAN: f64 = 0.1;
+/// A request that gets nothing for so many seconds may be lost, if that is as many times what
+/// others wait, and twice as long as the one before it had waited in vain. The service may
+/// take long to find the object.
+const LOST: f64 = 0.3;
 /// A new connection comes up to speed within so many round trips. One that moved so much
 /// more in the second half of the time above is still about to.
 const RAMP: f64 = 16.0;
@@ -98,15 +102,18 @@ struct Flying {
     range: u64,
     /// Its object may have no more requests in flight. Another one can only replace it.
     replaced: bool,
+    /// When it was sent, and the seconds that it may take until its first bytes.
     sent: Instant,
+    patience: f64,
     progress: Mutex<Progress>,
 }
 struct Progress {
     /// How much has arrived, and at how much it is to stop.
     bytes: u64,
     until: u64,
-    /// When its first bytes came, for how long nobody was ready for more since, and since
-    /// when nobody has been.
+    /// Whether the service has answered. When its first bytes came, for how long nobody was
+    /// ready for more since, and since when nobody has been.
+    answered: bool,
     began: Option<Instant>,
     away: Duration,
     since: Option<Instant>,
@@ -126,6 +133,8 @@ pub(in crate::s3) struct Piece {
     /// The room in memory for all of it, unless it has to wait for what is before it.
     pub ahead: Option<OwnedSemaphorePermit>,
     pub slot: Permit,
+    replaced: bool,
+    patience: f64,
 }
 
 /// How long a request will take by itself, for how many bytes at what speed.
@@ -174,6 +183,10 @@ impl Progress {
 }
 
 impl Flying {
+    /// The seconds since it was sent.
+    fn waited(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.sent).as_secs_f64()
+    }
     /// How it stands, if that can be told. The service answers a request after `wait`
     /// seconds, and a connection comes up to the `usual` speed.
     fn stands(self: &Arc<Self>, now: Instant, round: f64, wait: f64, usual: f64) -> Option<Stand> {
@@ -182,13 +195,16 @@ impl Flying {
         if rest == 0.0 || progress.given.is_some() {
             return None;
         }
+        if self.size < LEAST && progress.answered {
+            return None;
+        }
         let told = match progress.took(now) {
             // Another connection would have to wait for the disk as well.
-            Some(took) if self.size < LEAST || progress.away.as_secs_f64() > took => return None,
+            Some(took) if progress.away.as_secs_f64() > took => return None,
             Some(took) => progress.speed(took, SPAN.max(ROUNDS * round), took < RAMP * round),
             None => {
-                let waited = now.saturating_duration_since(self.sent).as_secs_f64();
-                Some((waited > ROUNDS * (wait + round)).then_some(0.0)?)
+                let lost = self.waited(now) > self.patience.max(ROUNDS * (wait + round));
+                Some(lost.then_some(0.0)?)
             }
         };
         let speed = told.unwrap_or(usual);
@@ -218,7 +234,17 @@ impl Flying {
             "keeps": share.keeps,
             "ahead": ahead.is_some(),
         }));
-        progress.given = Some(Piece { range, ahead, slot });
+        let in_vain = progress
+            .began
+            .is_none()
+            .then(|| self.waited(Instant::now()));
+        progress.given = Some(Piece {
+            range,
+            ahead,
+            slot,
+            replaced: self.replaced,
+            patience: in_vain.map_or(LOST, |waited| 2.0 * waited),
+        });
         if let Some(waker) = progress.waker.take() {
             waker.wake();
         }
@@ -383,26 +409,28 @@ impl Budget {
 
 impl Permit {
     /// Follow the request for `size` bytes of a download, unless the copy does not follow any.
-    /// It counts the `range` that they belong to as left until all of it is there. Another
-    /// request can only be `replaced` if its object may have no more in flight.
-    pub fn flight(&self, size: u64, range: u64, replaced: bool) -> Option<Flight> {
-        let follow = self.turn.budget.job.get().is_some();
-        follow.then(|| self.follow(size, range, replaced))
+    /// It counts the `range` that they belong to as left until all of it is there. It may have
+    /// been `sent` with the slot. If its object may have no more in flight, another one can
+    /// only replace it.
+    pub fn flight(&self, size: u64, range: u64, sent: bool, replaced: bool) -> Option<Flight> {
+        self.turn.budget.job.get()?;
+        let since = sent.then(|| self.turn.place.lock().unwrap().since);
+        let sent = since.unwrap_or_else(Instant::now);
+        Some(self.follow(size, range, sent, (replaced, LOST)))
     }
-    /// The same for `size` bytes that another request gave away, whose range counts already.
-    pub fn piece(&self, size: u64, replaced: bool) -> Flight {
-        self.follow(size, 0, replaced)
-    }
-    fn follow(&self, size: u64, range: u64, replaced: bool) -> Flight {
+    fn follow(&self, size: u64, range: u64, sent: Instant, how: (bool, f64)) -> Flight {
+        let (replaced, patience) = how;
         let budget = &self.turn.budget;
         let flying = Arc::new(Flying {
             size,
             range,
             replaced,
-            sent: Instant::now(),
+            sent,
+            patience,
             progress: Mutex::new(Progress {
                 bytes: 0,
                 until: size,
+                answered: false,
                 began: None,
                 away: Duration::ZERO,
                 since: None,
@@ -425,13 +453,21 @@ impl Permit {
         }
     }
 }
+impl Piece {
+    /// Follow the request for it. The range that it belongs to counts already.
+    pub fn flight(&self) -> Flight {
+        let size = self.range.end - self.range.start;
+        let how = (self.replaced, self.patience);
+        self.slot.follow(size, 0, Instant::now(), how)
+    }
+}
 impl Flight {
     fn progress(&self) -> MutexGuard<'_, Progress> {
         self.flying.progress.lock().unwrap()
     }
     /// The service has answered. Returns whether the request can still give anything away.
     pub fn answered(&self) -> bool {
-        self.progress().began.get_or_insert_with(Instant::now);
+        self.progress().answered = true;
         self.flying.size >= LEAST
     }
     /// `bytes` have arrived. Nobody is ready for more until [`Self::reads`] is called.
@@ -470,10 +506,6 @@ impl Flight {
     }
     pub fn failed_behind(&self) -> bool {
         self.progress().failed_behind
-    }
-    /// Whether another one can only replace it.
-    pub fn is_replaced(&self) -> bool {
-        self.flying.replaced
     }
     /// The bytes that this request brought by itself.
     pub fn brought(&self) -> u64 {

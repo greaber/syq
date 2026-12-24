@@ -920,7 +920,10 @@ impl Engine {
             // copy, which may be uploads.
             let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
             let flight = copies
-                .then(|| slot.flight(attempt_length, length, !self.all_for_one()))
+                .then(|| {
+                    let alone = !self.all_for_one();
+                    slot.flight(attempt_length, length, initial.is_some(), alone)
+                })
                 .flatten()
                 .map(Arc::new);
             // Whether this attempt's GET succeeded. A body or local write that
