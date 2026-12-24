@@ -1,7 +1,10 @@
 //! Recognize SSH failures another authorizing machine may resolve.
+use crate::descriptor_copy::fd::stream_ready;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::ChildStderr;
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -30,43 +33,79 @@ pub(crate) struct Diagnosis {
     pub(crate) names_marker: bool,
 }
 
-/// Pass `stderr` through live and report what it showed once it closes.
+/// The diagnostics of a connection that is being passed through (`capture`).
+pub(crate) struct Captured(Receiver<Option<Diagnosis>>);
+
+impl Captured {
+    /// What they showed, if they end within `limit`. This also gives them that
+    /// long to be passed on, so that what the caller says comes after them.
+    pub(crate) fn diagnosis(self, limit: Duration) -> Option<Diagnosis> {
+        let deadline = Instant::now() + limit;
+        let diagnosis = self.0.recv_timeout(limit).ok().flatten();
+        // The sender goes once everything has been passed on.
+        let _ = self
+            .0
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        diagnosis
+    }
+}
+
+/// How much to hold of what nobody has taken yet. A connection that fails says
+/// far less, also with `-vvv`.
+const HELD: usize = 256 * 1024;
+/// How long to wait for more from ssh before looking for room again.
+const LOOK_FOR_ROOM_MS: i32 = 50;
+
+/// Pass `stderr` through live, and find out what it showed once it closes. How
+/// fast somebody reads what is passed on makes no difference to that.
 pub(crate) fn capture(
     mut stderr: ChildStderr,
     marker: Option<&'static str>,
-) -> std::io::Result<Receiver<Option<Diagnosis>>> {
+) -> std::io::Result<Captured> {
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         // Keep diagnostics live, including partial lines, with bounded storage.
         // Successful persistent SSH connections may keep this pipe open; nobody
         // waits for the reader after a successful helper handshake.
+        let mut output = crate::output::stderr();
         let mut tail = Vec::new();
+        let mut held = Vec::new();
         let mut chunk = [0; 4096];
-        loop {
-            match stderr.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let _ = crate::output::stderr().write_all(&chunk[..count]);
-                    tail.extend_from_slice(&chunk[..count]);
-                    if tail.len() > 8192 {
-                        tail.drain(..tail.len() - 8192);
+        let ended = loop {
+            let full = held.len() >= HELD;
+            let more = || stream_ready(stderr.as_raw_fd(), libc::POLLIN, LOOK_FOR_ROOM_MS) > 0;
+            if held.is_empty() || !full && more() {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break true,
+                    Ok(count) => {
+                        held.extend_from_slice(&chunk[..count]);
+                        tail.extend_from_slice(&chunk[..count]);
+                        if tail.len() > 8192 {
+                            tail.drain(..tail.len() - 8192);
+                        }
                     }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    let _ = send.send(None);
-                    return;
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
                 }
             }
-        }
+            while !held.is_empty() {
+                match output.write_ready(&held, if full { LOOK_FOR_ROOM_MS } else { 0 }) {
+                    Ok(0) => break,
+                    Ok(count) => drop(held.drain(..count)),
+                    Err(_) => held.clear(),
+                }
+            }
+        };
         let names_marker =
             marker.is_some_and(|marker| String::from_utf8_lossy(&tail).contains(marker));
-        let _ = send.send(Some(Diagnosis {
+        let _ = send.send(ended.then(|| Diagnosis {
             failure: classify(&tail),
             names_marker,
         }));
+        // Under one lock, so that what this process says next comes after it.
+        let _ = output.lock().write_all(&held);
     })?;
-    Ok(receive)
+    Ok(Captured(receive))
 }
 
 /// Advice for a login that ssh's error output shows the server will keep
@@ -141,6 +180,67 @@ pub(super) fn classify(stderr: &[u8]) -> Option<Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    /// Then a slow reader does not decide whether another machine is asked.
+    #[test]
+    fn a_failed_login_is_judged_before_anybody_reads_its_messages() {
+        const NAME: &str =
+            "conn::ssh_auth::tests::a_failed_login_is_judged_before_anybody_reads_its_messages";
+        const CHILD: &str = "SYQ_TEST_JUDGES_LOGIN";
+        // More than a pipe holds, as an ssh can say with -vvv.
+        const LOGIN: &str = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); \
+            echo \"debug1: this line is long enough: $i\" >&2; done; \
+            echo 'user@host: Permission denied (publickey).' >&2; exit 255";
+        if std::env::var_os(CHILD).is_some() {
+            let mut login = Command::new("sh")
+                .args(["-c", LOGIN])
+                .stderr(Stdio::piped())
+                .spawn_guarded()
+                .unwrap();
+            let captured = capture(login.stderr.take().unwrap(), None).unwrap();
+            let shown = captured.0.recv_timeout(Duration::from_secs(20));
+            println!("judged {:?}", shown.unwrap().unwrap().failure);
+            login.wait().unwrap();
+            // This comes after ssh's messages, all of them.
+            crate::output::diagnostic!("syq: no login");
+            return;
+        }
+        for waits in [true, false] {
+            let (mut reader, writer, filled) = crate::test_support::full_pipe(waits);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            let mut child = command
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(std::os::fd::OwnedFd::from(writer)))
+                .spawn_guarded()
+                .unwrap();
+            drop(command);
+            let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut lines = String::new();
+            while !lines.contains("judged") {
+                let count = std::io::BufRead::read_line(&mut said, &mut lines).unwrap();
+                assert_ne!(count, 0, "waits={waits}: {lines}");
+            }
+            assert!(lines.contains("judged Some(Credentials)"), "{lines}");
+            let mut passed_on = Vec::new();
+            reader.read_to_end(&mut passed_on).unwrap();
+            assert!(child.wait().unwrap().success());
+            let passed_on = String::from_utf8(passed_on.split_off(filled)).unwrap();
+            let expected: Vec<String> = (1..=3000)
+                .map(|line| format!("debug1: this line is long enough: {line}"))
+                .chain(["user@host: Permission denied (publickey).".into()])
+                .chain(["syq: no login".into()])
+                .collect();
+            assert!(
+                passed_on.lines().eq(expected),
+                "waits={waits}:\n{passed_on}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_failures_another_authorizer_can_resolve() {
@@ -198,8 +298,7 @@ mod tests {
                 .unwrap();
             let diagnosis = capture(child.stderr.take().unwrap(), marker)
                 .unwrap()
-                .recv()
-                .unwrap()
+                .diagnosis(Duration::from_secs(30))
                 .unwrap();
             child.wait().unwrap();
             (diagnosis.failure, diagnosis.names_marker)

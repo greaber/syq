@@ -9,7 +9,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
@@ -19,49 +19,119 @@ pub(crate) fn terminal_control(ch: char) -> bool {
 /// Output that waits for room, also where a write would fail for lack of it.
 /// An `ssh` makes its output streams such, and with them what syq writes to,
 /// where they are the same pipe, as under `2>&1 |`.
-pub(crate) struct Waiting<W>(W);
+///
+/// With `ended`, it waits only until that says so and then fails, so that a
+/// cancelled operation ends although nobody reads what it has to say.
+pub(crate) struct Waiting<W, E = fn() -> bool> {
+    output: W,
+    ended: Option<E>,
+}
+
+/// How long a wait for room lasts before it looks again.
+const LOOK_AGAIN_MS: i32 = 100;
+
+/// What a pipe that has room takes at once.
+const AT_ONCE: usize = if cfg!(target_os = "linux") { 4096 } else { 512 };
+
+/// For a process that handles the signals that would end it: whether to stop
+/// waiting for room on stdout and stderr.
+static ENDED: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub(crate) fn wait_for_room_until(ended: fn() -> bool) {
+    let _ = ENDED.set(ended);
+}
 
 pub(crate) fn stdout() -> Waiting<io::Stdout> {
-    Waiting(io::stdout())
+    Waiting {
+        output: io::stdout(),
+        ended: ENDED.get().copied(),
+    }
 }
 
 pub(crate) fn stderr() -> Waiting<io::Stderr> {
-    Waiting(io::stderr())
+    Waiting {
+        output: io::stderr(),
+        ended: ENDED.get().copied(),
+    }
 }
 
 impl<W> Waiting<W> {
     pub(crate) fn new(output: W) -> Self {
-        Self(output)
+        Self {
+            output,
+            ended: None,
+        }
     }
 }
 
 impl Waiting<io::Stdout> {
     pub(crate) fn lock(&self) -> Waiting<io::StdoutLock<'static>> {
-        Waiting(self.0.lock())
+        Waiting {
+            output: self.output.lock(),
+            ended: self.ended,
+        }
     }
 }
 
 impl Waiting<io::Stderr> {
     pub(crate) fn lock(&self) -> Waiting<io::StderrLock<'static>> {
-        Waiting(self.0.lock())
+        Waiting {
+            output: self.output.lock(),
+            ended: self.ended,
+        }
     }
 }
 
 impl<W: IsTerminal> Waiting<W> {
     pub(crate) fn is_terminal(&self) -> bool {
-        self.0.is_terminal()
+        self.output.is_terminal()
     }
 }
 
-// `write_all` stays the one that calls `write` for each part: another does
-// not say how much it wrote before it failed.
-impl<W: Write + AsFd> Write for Waiting<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+impl<W: Write + AsFd, E: Fn() -> bool> Waiting<W, E> {
+    pub(crate) fn until(output: W, ended: E) -> Self {
+        Self {
+            output,
+            ended: Some(ended),
+        }
+    }
+
+    /// Write as much as there is room for within `wait_ms`, which can be
+    /// nothing.
+    pub(crate) fn write_ready(&mut self, buffer: &[u8], wait_ms: i32) -> io::Result<usize> {
+        if !has_room(self.output.as_fd(), wait_ms)? {
+            return Ok(0);
+        }
+        match self.output.write(&buffer[..buffer.len().min(AT_ONCE)]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            result => result,
+        }
+    }
+
+    fn wait_for_room(&self) -> io::Result<()> {
+        while !has_room(self.output.as_fd(), LOOK_AGAIN_MS)? {
+            if self.ended.as_ref().is_some_and(|ended| ended()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "nobody reads the output",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write + AsFd, E: Fn() -> bool> Write for Waiting<W, E> {
+    fn write(&mut self, mut buffer: &[u8]) -> io::Result<usize> {
+        if self.ended.is_some() {
+            // On an ordinary pipe, the write itself would wait, and nothing
+            // could end that.
+            self.wait_for_room()?;
+            buffer = &buffer[..buffer.len().min(AT_ONCE)];
+        }
         loop {
-            match self.0.write(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_for_room(self.0.as_fd())?;
-                }
+            match self.output.write(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait_for_room()?,
                 result => return result,
             }
         }
@@ -69,34 +139,41 @@ impl<W: Write + AsFd> Write for Waiting<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         loop {
-            match self.0.flush() {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_for_room(self.0.as_fd())?;
-                }
+            match self.output.flush() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait_for_room()?,
                 result => return result,
             }
         }
     }
+
+    // `write_all` stays the one that calls `write` for each part: that of
+    // stdout does not say how much it wrote before it failed. So a line and
+    // its end have to be one part, or what another process writes to the same
+    // pipe can come between them.
+    fn write_fmt(&mut self, args: Arguments<'_>) -> io::Result<()> {
+        self.write_all(args.to_string().as_bytes())
+    }
 }
 
-fn wait_for_room(output: BorrowedFd<'_>) -> io::Result<()> {
-    let mut room = libc::pollfd {
-        fd: output.as_raw_fd(),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: one valid entry, borrowed for the call.
-    if unsafe { libc::poll(&mut room, 1, -1) } < 0 {
+/// Whether `output` takes more within `wait_ms`, or has an error to tell. A
+/// signal ends the wait.
+fn has_room(output: BorrowedFd<'_>, wait_ms: i32) -> io::Result<bool> {
+    let ready =
+        crate::descriptor_copy::fd::stream_ready(output.as_raw_fd(), libc::POLLOUT, wait_ms);
+    if ready < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
-    // Darwin cannot poll some devices, and says so at once.
-    if room.revents & libc::POLLNVAL != 0 {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    #[cfg(debug_assertions)]
+    if ready <= 0 {
+        // Tests go on once the process has found no room.
+        if let Some(path) = std::env::var_os("SYQ_TEST_NO_ROOM_FILE") {
+            let _ = std::fs::write(path, []);
+        }
     }
-    Ok(())
+    Ok(ready > 0)
 }
 
 /// One name in a human-readable line. Quote literal backslashes and quotes

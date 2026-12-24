@@ -4,14 +4,18 @@
 #[path = "../src/process_spawn.rs"]
 mod process;
 use crate::process::CommandExt as _;
+#[path = "support/full_pipe.rs"]
+mod full_pipe;
 #[path = "support/temp.rs"]
 mod test_support;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 fn broken_output() -> Stdio {
@@ -395,104 +399,279 @@ fn a_copy_refused_before_it_starts_shows_only_the_error() {
     }
 }
 
-/// A pipe for both of a command's output streams that does not wait for its
-/// reader. An `ssh` that a command starts makes the one it shares like that.
-fn shared_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
-    // As for `broken_output`.
-    let (reader, writer) = process::with_inheritance_guard(|| std::io::pipe().unwrap());
-    let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-    assert_eq!(set, 0);
-    (reader, writer)
+/// A pipe that is full from the start.
+struct FullPipe {
+    reader: std::io::PipeReader,
+    writer: std::io::PipeWriter,
+    filled: usize,
 }
 
-/// What `command` writes to such a pipe, and its status, if nobody reads
-/// before the pipe is full.
-fn read_once_full(mut command: Command) -> (std::process::ExitStatus, String) {
-    let (mut reader, writer) = shared_pipe();
-    command
-        .stdout(Stdio::from(OwnedFd::from(writer.try_clone().unwrap())))
-        .stderr(Stdio::from(OwnedFd::from(writer.try_clone().unwrap())));
-    let mut child = command.spawn_guarded().unwrap();
-    // It holds the pipe, too.
-    drop(command);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let mut room = libc::pollfd {
-            fd: writer.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut room, 1, 0) } == 0 {
-            break;
+impl FullPipe {
+    fn new(waits: bool) -> Self {
+        let (reader, writer, filled) = full_pipe::full_pipe(waits);
+        Self {
+            reader,
+            writer,
+            filled,
         }
-        assert!(Instant::now() < deadline, "the pipe never filled");
+    }
+
+    fn output(&self) -> Stdio {
+        Stdio::from(OwnedFd::from(self.writer.try_clone().unwrap()))
+    }
+
+    /// What was written to it since it was full. Everything that `output` gave
+    /// has to be closed.
+    fn read(self) -> String {
+        let Self {
+            mut reader,
+            writer,
+            filled,
+        } = self;
+        drop(writer);
+        let mut text = Vec::new();
+        reader.read_to_end(&mut text).unwrap();
+        String::from_utf8(text.split_off(filled)).unwrap()
+    }
+}
+
+/// Wait until `ready`, or fail with what `child` wrote if it ends before that.
+fn wait_until(mut child: Child, pipe: FullPipe, ready: impl Fn() -> bool) -> (Child, FullPipe) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        let ended = child.try_wait().unwrap();
+        if ended.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("{ended:?} too early; its output:\n{}", pipe.read());
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    drop(writer);
-    let mut text = String::new();
-    reader.read_to_string(&mut text).unwrap();
+    (child, pipe)
+}
+
+/// The status of `command`, and what it writes to a pipe that is full until it
+/// has found no room there.
+fn read_once_waiting(mut command: Command, root: &Path) -> (ExitStatus, String) {
+    let waits = root.join("found-no-room");
+    let _ = fs::remove_file(&waits);
+    let pipe = FullPipe::new(false);
+    let child = command
+        .env("SYQ_TEST_NO_ROOM_FILE", &waits)
+        .stdout(pipe.output())
+        .stderr(pipe.output())
+        .spawn_guarded()
+        .unwrap();
+    // It holds the pipe, too.
+    drop(command);
+    let (mut child, pipe) = wait_until(child, pipe, || waits.exists());
+    let text = pipe.read();
     (child.wait().unwrap(), text)
+}
+
+/// Create `count` files in the new directory `path`, and return their names.
+fn named_files(path: &Path, count: usize) -> Vec<String> {
+    fs::create_dir(path).unwrap();
+    let name = |index| format!("file-{index:04}-of-{}", path.file_name().unwrap().display());
+    let names: Vec<String> = (0..count).map(name).collect();
+    for name in &names {
+        fs::write(path.join(name), b"x").unwrap();
+    }
+    names
+}
+
+/// The names of `named_files` in `text`, sorted, the first of each line.
+fn names_in(text: &str) -> Vec<String> {
+    let name = |line: &str| {
+        let name = &line[line.find("file-")?..];
+        let end = name.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-');
+        Some(name[..end.unwrap_or(name.len())].to_string())
+    };
+    let mut names: Vec<String> = text.lines().filter_map(name).collect();
+    names.sort_unstable();
+    names
 }
 
 #[test]
 fn a_pipe_that_does_not_wait_loses_no_output() {
-    const FILES: usize = 2000;
     let directory = crate::test_support::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    fs::create_dir(root.join("src")).unwrap();
-    for index in 0..FILES {
-        let name = format!("a-name-that-is-long-enough-to-fill-a-pipe-soon-{index:05}");
-        fs::write(root.join("src").join(name), b"x").unwrap();
-    }
-    let copy = ["cp", "src", "--no-progress", "--as"];
-    for (arguments, results) in [
-        (vec!["find", "src"], false),
-        (vec!["find", "src", "--json"], false),
-        (vec!["ls", "src"], false),
-        (vec!["map", "src"], false),
-        ([&copy[..], &["one", "-v"]].concat(), false),
-        ([&copy[..], &["two", "--results-fd", "1"]].concat(), true),
-        (vec!["rm", "--src-dir", "one", "-v"], false),
+    let names = named_files(&root.join("src"), 2000);
+    for arguments in [
+        &["find", "src"][..],
+        &["find", "src", "--json"],
+        &["ls", "src"],
+        &["map", "src"],
+        &["cp", "src", "--no-progress", "--as", "one", "-v"],
+        &["rm", "--src-dir", "one", "-v"],
     ] {
         let mut listing = command(&root);
-        listing.args(&arguments);
-        let (status, text) = read_once_full(listing);
-        assert!(status.success(), "{arguments:?}: {status}");
-        let named = |line: &&str| line.contains("a-name-that-is-long-enough");
-        assert_eq!(text.lines().filter(named).count(), FILES, "{arguments:?}");
-        if results {
-            let last: serde_json::Value =
-                serde_json::from_str(text.lines().last().unwrap()).unwrap();
-            assert_eq!(last["type"], "result");
-        }
+        listing.args(arguments);
+        let (status, text) = read_once_waiting(listing, &root);
+        assert!(status.success(), "{arguments:?}: {status}\n{text}");
+        assert!(names_in(&text) == names, "{arguments:?}:\n{text}");
     }
 }
 
-/// Another descriptor for the results can be the same pipe.
+/// Also if they go to another descriptor that is the same pipe.
 #[test]
 fn results_on_a_pipe_that_does_not_wait_are_complete() {
-    const FILES: usize = 1000;
     let directory = crate::test_support::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    fs::create_dir(root.join("src")).unwrap();
-    for index in 0..FILES {
-        fs::write(root.join(format!("src/file-{index:05}")), b"x").unwrap();
+    let names = named_files(&root.join("src"), 1000);
+    let copy = r#"exec "$0" cp src --as "$1" --no-progress --results-fd "$1" 3>&1"#;
+    for descriptor in ["1", "3"] {
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .current_dir(&root)
+            .env("SYQ_NO_UPDATE_CHECK", "1")
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .stdin(Stdio::null())
+            .args(["-c", copy, env!("CARGO_BIN_EXE_syq"), descriptor]);
+        let (status, text) = read_once_waiting(shell, &root);
+        assert!(status.success(), "{descriptor}: {status}\n{text}");
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let numbers: Vec<_> = records
+            .iter()
+            .map(|record| record["seq"].as_u64())
+            .collect();
+        let expected: Vec<_> = (0..records.len() as u64).map(Some).collect();
+        assert!(numbers == expected, "{descriptor}:\n{text}");
+        let mut copied: Vec<_> = records
+            .iter()
+            .filter(|record| record["action"] == "transfer_file")
+            .filter_map(|record| record["dst"]["value"].as_str())
+            .collect();
+        copied.sort_unstable();
+        assert!(copied == names, "{descriptor}:\n{text}");
+        assert_eq!(records.last().unwrap()["type"], "result");
     }
-    let mut shell = Command::new("/bin/sh");
-    shell
-        .current_dir(&root)
-        .env("SYQ_NO_UPDATE_CHECK", "1")
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .stdin(Stdio::null())
-        .args(["-c", r#"exec "$0" cp src --as dst --results-fd 3 3>&1"#])
-        .arg(env!("CARGO_BIN_EXE_syq"));
-    let (status, text) = read_once_full(shell);
-    assert!(status.success(), "{status}");
-    let records: Vec<serde_json::Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let copied = |record: &&serde_json::Value| record["action"] == "transfer_file";
-    assert_eq!(records.iter().filter(copied).count(), FILES);
-    assert_eq!(records.last().unwrap()["type"], "result");
+}
+
+/// Another process can write to the same output between any two writes.
+#[test]
+fn a_line_and_its_end_are_one_write() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let names = named_files(&root.join("src"), 10);
+    fs::create_dir(root.join("into")).unwrap();
+    for (arguments, times) in [
+        (&["rm", "--src-dir", "src", "-nv"][..], 1),
+        (&["cp", "src", "--as", "one", "-v", "--no-progress"], 1),
+        // Copied and removed.
+        (&["mv", "one", "--as", "into", "-v", "--no-progress"], 2),
+        (&["rm", "--src-dir", "into", "-v"], 1),
+    ] {
+        // This socket keeps each write apart.
+        let (reader, writer) = process::with_inheritance_guard(|| UnixDatagram::pair().unwrap());
+        reader
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut child = command(&root)
+            .args(arguments)
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::inherit())
+            .spawn_guarded()
+            .unwrap();
+        let mut writes = Vec::new();
+        let mut status = None;
+        let mut buffer = [0; 4096];
+        loop {
+            match reader.recv(&mut buffer) {
+                Ok(count) => {
+                    writes.push(String::from_utf8(buffer[..count].to_vec()).unwrap());
+                }
+                Err(_) if status.is_some() => break,
+                Err(_) => status = child.try_wait().unwrap(),
+            }
+        }
+        assert!(status.unwrap().success(), "{arguments:?}: {writes:?}");
+        assert!(
+            writes.iter().all(|write| write.ends_with('\n')),
+            "{arguments:?}: {writes:?}"
+        );
+        let named = writes.iter().filter(|write| write.contains("file-"));
+        let expected: Vec<&String> = names
+            .iter()
+            .flat_map(|name| std::iter::repeat_n(name, times))
+            .collect();
+        assert_eq!(named.count(), expected.len(), "{arguments:?}: {writes:?}");
+        assert!(
+            names_in(&writes.concat()).iter().eq(expected),
+            "{arguments:?}: {writes:?}"
+        );
+    }
+}
+
+#[test]
+fn lines_of_processes_that_share_a_pipe_stay_apart() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut names = Vec::new();
+    let (mut reader, writer) = process::with_inheritance_guard(|| std::io::pipe().unwrap());
+    let trees = ["one", "two", "three", "four"];
+    for tree in trees {
+        names.extend(named_files(&root.join(tree), 500));
+    }
+    names.sort_unstable();
+    let children = trees.map(|tree| {
+        command(&root)
+            .args(["rm", "--src-dir", tree, "-nv"])
+            .stdout(Stdio::from(OwnedFd::from(writer.try_clone().unwrap())))
+            .stderr(Stdio::inherit())
+            .spawn_guarded()
+            .unwrap()
+    });
+    drop(writer);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    for mut child in children {
+        assert!(child.wait().unwrap().success(), "{text}");
+    }
+    assert!(names_in(&text) == names, "{text}");
+    for line in text.lines() {
+        let tree = trees.iter().find(|tree| line.starts_with(**tree));
+        let whole =
+            tree.is_some_and(|tree| line == *tree || line.ends_with(&format!("-of-{tree}")));
+        assert!(whole || line.starts_with("syq: "), "{line:?} in:\n{text}");
+    }
+}
+
+/// It still has to say that the copy did not finish.
+#[test]
+fn a_cancelled_move_ends_although_nobody_reads_its_messages() {
+    for waits in [true, false] {
+        let directory = crate::test_support::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let names = named_files(&root.join("src"), 1000);
+        fs::create_dir(root.join("into")).unwrap();
+        let pipe = FullPipe::new(waits);
+        let child = command(&root)
+            .args(["mv", "src", "--as", "into", "-v", "--no-progress"])
+            .stdout(pipe.output())
+            .stderr(pipe.output())
+            .spawn_guarded()
+            .unwrap();
+        let (mut child, pipe) = wait_until(child, pipe, || {
+            fs::read_dir(root.join("into")).unwrap().next().is_some()
+        });
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("waits={waits}: still waiting; its output:\n{}", pipe.read());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "waits={waits}");
+        assert_eq!(fs::read_dir(root.join("src")).unwrap().count(), names.len());
+    }
 }

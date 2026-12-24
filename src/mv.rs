@@ -1954,7 +1954,8 @@ mod signals {
     static CHILDREN: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 
     /// Passing the signals on, until dropped. A signal this process
-    /// inherited as ignored stays ignored, for it and its children.
+    /// inherited as ignored stays ignored, for it and its children. After
+    /// one, no message waits for somebody to read it.
     pub(super) struct Forwarding {
         _listeners: crate::process::signals::Owned<crate::process::signals::Registrations>,
     }
@@ -1966,6 +1967,7 @@ mod signals {
                 signals.push(signal);
             }
         }
+        crate::output::wait_for_room_until(|| received().is_some());
         crate::process::signals::owned(&signals, || {
             let mut registrations = crate::process::signals::Registrations::default();
             for &signal in &signals {

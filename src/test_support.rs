@@ -35,6 +35,10 @@ pub(crate) fn with_broken_stderr(name: &str) -> bool {
     false
 }
 
+#[path = "../tests/support/full_pipe.rs"]
+mod full_pipe;
+pub(crate) use full_pipe::full_pipe;
+
 /// Whether the temporary filesystem accepts file names that are not valid
 /// UTF-8. APFS on macOS rejects them with `EILSEQ`, so tests that exercise raw
 /// byte names have nothing to test there.

@@ -4196,12 +4196,8 @@ impl RemoteSpec {
                 // Drain diagnostics before reporting any error, including helper
                 // errors. A ProxyCommand descendant may keep stderr open after ssh
                 // exits, so bound the wait and leave unclassified failures alone.
-                let diagnosis = ssh_failure.and_then(|diagnosis| {
-                    diagnosis
-                        .recv_timeout(std::time::Duration::from_millis(100))
-                        .ok()
-                        .flatten()
-                });
+                let diagnosis = ssh_failure
+                    .and_then(|errors| errors.diagnosis(std::time::Duration::from_millis(100)));
                 if let (Some((_, name)), Some(diagnosis)) = (approving, &diagnosis) {
                     // ssh names the approving machine's entries with a label no
                     // file here has, and suggests fixing this machine's files.

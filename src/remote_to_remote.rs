@@ -2932,7 +2932,7 @@ fn run_coordinated(
                 .with_context(|| format!("spawn {program:?}"))
         })?;
         // ssh's and the coordinator's messages pass through as they come.
-        let diagnosis = crate::conn::ssh_auth::capture(
+        let errors = crate::conn::ssh_auth::capture(
             child.stderr.take().context("receiver errors missing")?,
             approving.map(|(named, _)| *named),
         )
@@ -2956,10 +2956,7 @@ fn run_coordinated(
             .join()
             .map_err(|_| anyhow::anyhow!("receiver input writer panicked"))?;
         drop(written);
-        let diagnosis = diagnosis
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .ok()
-            .flatten();
+        let diagnosis = errors.diagnosis(std::time::Duration::from_millis(100));
         if status.code() == Some(255) {
             if let (Some((_, name)), Some(diagnosis)) = (approving, diagnosis) {
                 // ssh names the approving machine's entries with a label no

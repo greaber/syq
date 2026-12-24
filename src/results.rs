@@ -1131,7 +1131,8 @@ impl ResultsWriter {
         }
         let written = encoded
             .map_err(std::io::Error::from)
-            .and_then(|()| out.write_all(&lines));
+            .and_then(|()| out.write_all(&lines))
+            .and_then(|()| out.flush());
         if let Err(error) = written {
             drop(out);
             self.mark_dead(&error);
@@ -1175,9 +1176,8 @@ impl ResultsWriter {
                 line.push(b'\n');
                 out.write_all(&line)
             })
-            // The terminal record leaves the process with the stream, so it
-            // flushes inside the same critical section that seals it.
-            .and_then(|()| if seal { out.flush() } else { Ok(()) });
+            // Stdout can keep the end of what a pipe took only in part.
+            .and_then(|()| out.flush());
         if let Err(error) = written {
             drop(out);
             self.mark_dead(&error);
@@ -1395,6 +1395,27 @@ mod tests {
             let expected: Vec<_> = expected.map(|(_, record)| *record).collect();
             assert_eq!(records.collect::<Vec<_>>(), expected);
         }
+    }
+
+    /// Stdout can keep the end of what a pipe that does not wait took only in
+    /// part.
+    #[test]
+    fn records_do_not_wait_in_a_buffer_for_the_next_ones() {
+        let sink = Sink::default();
+        let buffer = std::io::BufWriter::new(sink.clone());
+        let writer = ResultsWriter::new(Box::new(buffer));
+        let written = || {
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+        };
+        writer.emit_error_classified("one", None, None);
+        assert_eq!(written(), 1);
+        writer.emit_values(vec![serde_json::json!({ "type": "warning" }); 3]);
+        assert_eq!(written(), 4);
     }
 
     #[test]
