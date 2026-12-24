@@ -1366,46 +1366,39 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
     }
 }
 
-/// The control connection's first round trip tells the distance, which the
-/// connections of the workers then say in their Hello.
+/// The control connection's first round trip tells the distance for all, and
+/// each tells it to the server before its next request.
 #[test]
-fn a_worker_tells_a_distant_server_that_it_is_far() {
+fn a_distant_server_is_told_once_per_connection_that_it_is() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
-    for delay in [None, Some(std::time::Duration::from_millis(40))] {
-        let (mut control, mut replies, _requests) = connection_with_peer();
-        let mut spec = RemoteSpec::local_receiver(false);
-        spec.local_process = false;
-        control.w = FrameWriter::new(Box::new(std::io::sink()) as Box<dyn Write + Send>, false)
-            .to(spec.distance.clone());
-        control.send_timing_ok(configure(), "configure").unwrap();
-        // Without a delay, only the time that this takes is measured.
-        delay.map(std::thread::sleep);
-        replies.write_msg(&Response::Ok).unwrap();
-        replies.write_msg(&Response::Stats(vec![])).unwrap();
-        control.call(Request::Shutdown).unwrap();
-        let round_trip = control.take_timed_round_trip().unwrap();
-        let far = round_trip >= std::time::Duration::from_millis(2);
-        assert!(far || delay.is_none());
+    let far = |round_trip| {
+        let (mut conn, mut replies, mut requests) = connection_with_peer();
+        conn.w.compress = true;
+        conn.w.distance().measured(round_trip);
+        for _ in 0..2 {
+            conn.send_timing_ok(configure(), "configure").unwrap();
+            replies.write_msg(&Response::Ok).unwrap();
+        }
+        let mut told = Vec::new();
+        for _ in 0..if conn.w.distance().is_far() { 3 } else { 2 } {
+            let request = requests.read_msg::<Request>().unwrap();
+            told.push(matches!(request, Request::IsFar));
+        }
+        told
+    };
+    use std::time::Duration;
+    assert_eq!(far(Duration::from_millis(30)), [true, false, false]);
+    assert_eq!(far(Duration::from_micros(300)), [false, false]);
 
-        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut reader = FrameReader::new(peer.try_clone().unwrap());
-            let hello = reader.read_msg::<Request>().unwrap();
-            FrameWriter::new(peer, false)
-                .write_msg(&hello_ok())
-                .unwrap();
-            hello
-        });
-        let role = ConnectionRole::SourceWorker {
-            roots: Vec::new(),
-            send_budget: None,
-        };
-        let worker = spec.stream_connection(client, true, role).unwrap();
-        let Request::Hello { far: said, .. } = server.join().unwrap() else {
-            panic!("expected Hello");
-        };
-        assert_eq!((said, worker.w.distance().is_far()), (far, far));
-    }
+    // Measured by one connection, for those that share its distance.
+    let (mut conn, mut replies, _requests) = connection_with_peer();
+    let distance = conn.w.distance().clone();
+    conn.send_timing_ok(configure(), "configure").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    replies.write_msg(&Response::Ok).unwrap();
+    replies.write_msg(&Response::Stats(vec![])).unwrap();
+    conn.call(Request::Shutdown).unwrap();
+    assert!(distance.is_far());
 }
 
 #[test]

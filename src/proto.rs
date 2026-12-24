@@ -1329,9 +1329,6 @@ pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
 pub(crate) enum WireRequest<Data> {
     Hello {
         compress: bool,
-        /// This machine is far from the server, as `Distance` has it. A control
-        /// connection says hello before it can know.
-        far: bool,
         debug: bool,
         token: Vec<u8>,
         role: ConnectionRole,
@@ -1713,6 +1710,9 @@ pub(crate) enum WireRequest<Data> {
     /// By the time the next request is carried out, nothing that arrived on them
     /// takes effect any more.
     GaveUp(Vec<u64>),
+    /// One-way: the client is far away, as `compression::Distance` has it, so
+    /// this connection's replies are to be compressed for that.
+    IsFar,
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.
     /// StopReadStream is still required, even if the source has passed `end`.
@@ -3447,6 +3447,8 @@ pub(crate) struct FrameWriter<W: Write> {
     /// admission frame.
     admission: Vec<u8>,
     compression: crate::compression::Compressor,
+    /// The peer has heard that it is far away.
+    told_far: bool,
 }
 
 impl<W: Write> FrameWriter<W> {
@@ -3468,6 +3470,7 @@ impl<W: Write> FrameWriter<W> {
             preamble_written: false,
             admission,
             compression: crate::compression::Compressor::new(),
+            told_far: false,
         }
     }
 
@@ -3483,6 +3486,11 @@ impl<W: Write> FrameWriter<W> {
         self.compression.distance()
     }
 
+    /// Whether the peer is to hear now, and only once, that it is far away.
+    pub(crate) fn has_to_tell_distance(&mut self) -> bool {
+        self.compress && self.distance().is_far() && !std::mem::replace(&mut self.told_far, true)
+    }
+
     /// A writer for a stream whose preamble another process already sent:
     /// a control session taken from the session pool.
     pub fn with_preamble_written(w: W, compress: bool) -> Self {
@@ -3492,6 +3500,7 @@ impl<W: Write> FrameWriter<W> {
             preamble_written: true,
             admission: Vec::new(),
             compression: crate::compression::Compressor::new(),
+            told_far: false,
         }
     }
 

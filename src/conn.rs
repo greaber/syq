@@ -1822,6 +1822,10 @@ impl Conn for RemoteConn {
             let sent = self.w.write_request(news);
             sent.map_err(|e| self.io_err(e.into()))?;
         }
+        if self.peer.is_some() && self.w.has_to_tell_distance() {
+            let sent = self.w.write_request(Request::IsFar);
+            sent.map_err(|e| self.io_err(e.into()))?;
+        }
         self.w.write_request(req).map_err(|e| self.io_err(e.into()))
     }
     fn capacity(&self) -> crate::resources::Capacity {
@@ -3516,7 +3520,7 @@ impl RemoteSpec {
         let mut args = vec!["--server".to_owned()];
         if self.runs_this_build() {
             args.push("--hello".into());
-            let hello = hello_request(true, false, false, Vec::new(), ConnectionRole::Control);
+            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control);
             args.push(encoded_hello(true, hello)?);
         }
         Ok(crate::session_pool::PoolEndpoint {
@@ -3964,13 +3968,7 @@ impl RemoteSpec {
             server_args.push("--hello".into());
             server_args.push(encoded_hello(
                 compress,
-                hello_request(
-                    compress,
-                    false,
-                    crate::output::debug(),
-                    Vec::new(),
-                    role.clone(),
-                ),
+                hello_request(compress, crate::output::debug(), Vec::new(), role.clone()),
             )?);
         }
         // An enrolled receiver reads its admission frame before anything
@@ -5614,14 +5612,12 @@ impl std::fmt::Debug for TcpInfo {
 /// command's behalf with a default command's flags.
 pub(crate) fn hello_request(
     compress: bool,
-    far: bool,
     debug: bool,
     token: Vec<u8>,
     role: ConnectionRole,
 ) -> Request {
     Request::Hello {
         compress,
-        far,
         debug,
         token,
         role,
@@ -5652,14 +5648,7 @@ fn hello(
     role: ConnectionRole,
 ) -> Result<RemoteConn> {
     let worker = !matches!(role, ConnectionRole::Control);
-    let far = conn.w.distance().is_far();
-    conn.send(hello_request(
-        compress,
-        far,
-        crate::output::debug(),
-        token,
-        role,
-    ))?;
+    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
     receive_hello(conn, worker)
 }
 

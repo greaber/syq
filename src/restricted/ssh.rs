@@ -256,7 +256,6 @@ mod tests {
         let mut writer = FrameWriter::new(input, false);
         writer.write_msg(&Request::Hello {
             compress: false,
-            far: false,
             debug: false,
             token: Vec::new(),
             role,

@@ -1206,7 +1206,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     match hello {
         Request::Hello {
             compress,
-            far,
             debug: d,
             token,
             role: requested_role,
@@ -1248,7 +1247,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             };
             role = requested_role;
             w.compress = compress;
-            w.distance().set_far(far);
         }
         _ => bail!("expected Hello"),
     }
@@ -1499,6 +1497,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         // It only holds back this copy's own workers, so it needs no authority.
         if let Request::GaveUp(numbers) = &req {
             given_up::give_up(ops.stage_scope(), numbers);
+            continue;
+        }
+        // Nor does this, which only changes how its own replies are sent.
+        if matches!(req, Request::IsFar) {
+            w.inner.distance().set_far(true);
             continue;
         }
         // A connection with a streamed patch open carries nothing else

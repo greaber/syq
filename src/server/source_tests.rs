@@ -36,7 +36,6 @@ impl Channel {
     fn hello(&mut self, role: ConnectionRole) -> Response {
         self.request(Request::Hello {
             compress: false,
-            far: false,
             debug: false,
             token: Vec::new(),
             role,
@@ -138,7 +137,6 @@ fn restricted_controls_report_only_requested_capacity_after_authorization() {
         let mut channel = Channel::new(client, thread);
         let hello = channel.request(Request::Hello {
             compress,
-            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
@@ -297,7 +295,6 @@ fn a_restricted_receiver_checks_each_of_several_scans() {
     let mut control = Channel::new(client, thread);
     let hello = control.request(Request::Hello {
         compress: true,
-        far: false,
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
@@ -504,7 +501,6 @@ fn tree_reads_require_an_ordinary_control() {
     let mut control = Channel::new(client, thread);
     let hello = control.request(Request::Hello {
         compress: true,
-        far: false,
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
@@ -1043,7 +1039,6 @@ fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
-            far: false,
             debug: false,
             token,
             role: ConnectionRole::SourceWorker {
@@ -1213,7 +1208,6 @@ fn approved_source_control_disconnect_revokes_tcp_while_control_response_is_busy
     writer
         .write_msg(&Request::Hello {
             compress: false,
-            far: false,
             debug: false,
             token,
             role: role.clone(),
