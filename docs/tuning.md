@@ -55,8 +55,13 @@ the same machine, it can reach 256 workers within a second or two.
 On a network mount, changes to one directory happen one after another. On
 Linux, a copy within one machine therefore spreads its workers over the
 directories when it writes small files there, unless it writes them in
-place. Thousands of files in a single directory take much longer than the
-same files in several, and more workers help little.
+place. On NFS and FUSE mounts such as SSHFS, workers that add many new files
+to the same directory put their temporary files in hidden directories of
+their own there, and remove those again. That is often much faster. If files
+arrive too slowly that way, for example because the server has too much to do,
+syq does it less, or not at all for a while. Thousands of files in a single
+directory still take much longer than the same files in several, and more
+workers help little.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
@@ -107,7 +112,7 @@ across both.
 
 Fixed counts can leave slots idle. Automatic counts can drop when memory
 or open files are scarce, when a service throttles requests (HTTP 429 or
-503), or when requests [get stuck](object-storage.md#retries). On Linux,
+503), or when uploads [get stuck](object-storage.md#retries). On Linux,
 leave both `s3-objects` and `s3-requests` automatic if you want syq to
 reduce simultaneous uploads when memory is low.
 

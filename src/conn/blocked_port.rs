@@ -1,4 +1,4 @@
-//! Remembers the servers whose data port did not answer.
+//! Remembers the servers whose data port did not answer, over TCP or UDP.
 //!
 //! A firewall that drops packets looks like a slow network. To be sure, a copy
 //! waits for an answer much longer than one usually takes, and then sends its

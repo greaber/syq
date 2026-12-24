@@ -11,6 +11,7 @@ mod pruning;
 mod recall;
 mod selection;
 mod server_copy;
+mod shared_range;
 mod streaming;
 mod subtrees;
 mod upload_hashes;
@@ -521,7 +522,7 @@ enum DownloadCheck {
 }
 
 enum SingleBody {
-    Request(Option<ByteStream>, Option<super::tuning::Permit>),
+    Request(Option<shared_range::Answer>, Option<super::tuning::Permit>),
     Compared(ComparedBody, super::tuning::Permit),
 }
 
@@ -4217,7 +4218,8 @@ impl Engine {
                 return Ok(Outcome::Skipped("copy condition not met"));
             }
         }
-        let mut initial = initial.map(|output| output.body);
+        let answer = |answer| shared_range::Answer::new(answer, &self.client);
+        let mut initial = initial.map(answer);
         let mut metadata = object.metadata_or_plain();
         let source_time = (metadata.mtime, metadata.nsec);
         let explicit = job.metadata().unwrap_or_default();
@@ -4301,6 +4303,7 @@ impl Engine {
             if object.size > 1024 * 1024 {
                 bail!("S3 symlink target is too large");
             }
+            let initial = initial.map(|answer| answer.body);
             let bytes = self.get_small(&object, initial, initial_slot).await?;
             if let Some(hash) = metadata
                 .hash

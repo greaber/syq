@@ -152,6 +152,17 @@ pub fn proc_fd_path(file: &impl AsRawFd) -> String {
     format!("{PROC_FD_DIRECTORY}/{}", file.as_raw_fd())
 }
 
+/// A handle of the object that `file` holds which does not keep it open: the
+/// server of a network filesystem knows nothing of it.
+#[cfg(target_os = "linux")]
+pub fn path_handle(file: &File) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(proc_fd_path(file))
+}
+
 /// Have a network filesystem ask its server for the attributes of the regular
 /// file `file` now, for later stats to find. A local one has nothing to ask.
 #[cfg(target_os = "linux")]

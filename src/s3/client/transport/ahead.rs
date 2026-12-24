@@ -221,6 +221,10 @@ impl Ahead {
     pub fn expect(&self, requests: usize) {
         self.state.lock().unwrap().wanted = requests;
     }
+    /// How long a round trip to the service took for the first connection.
+    pub fn round(&self) -> Option<Duration> {
+        self.state.lock().unwrap().round
+    }
     #[cfg(test)]
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted

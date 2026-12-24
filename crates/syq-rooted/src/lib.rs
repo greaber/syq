@@ -185,10 +185,16 @@ pub fn is_recovery_name(name: &OsStr) -> bool {
     decimal(fields.next()) && decimal(fields.next()) && fields.next().is_none()
 }
 
-/// The device `file` is on, from what the kernel already holds: on NFS a
-/// plain `fstat` can ask the server for fresh attributes, which the device
-/// needs none of.
+/// The device `file` is on, from what the kernel already holds
+/// (`cached_identity`).
 pub fn cached_device(file: &File) -> Option<u64> {
+    cached_identity(file).map(|(dev, _)| dev)
+}
+
+/// The device `file` is on and its inode number, from what the kernel already
+/// holds: on NFS a plain `fstat` can ask the server for fresh attributes,
+/// which these need none of.
+pub fn cached_identity(file: &File) -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
         let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
@@ -197,7 +203,7 @@ pub fn cached_device(file: &File) -> Option<u64> {
                 file.as_raw_fd(),
                 c"".as_ptr(),
                 libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-                0,
+                libc::STATX_INO,
                 stat.as_mut_ptr(),
             )
         };
@@ -205,11 +211,13 @@ pub fn cached_device(file: &File) -> Option<u64> {
             return None;
         }
         let stat = unsafe { stat.assume_init() };
-        Some(libc::makedev(stat.stx_dev_major, stat.stx_dev_minor))
+        let dev = libc::makedev(stat.stx_dev_major, stat.stx_dev_minor);
+        Some((dev, stat.stx_ino))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        file.metadata().ok().map(|metadata| metadata.dev())
+        let metadata = file.metadata().ok()?;
+        Some((metadata.dev(), metadata.ino()))
     }
 }
 

@@ -17,7 +17,9 @@ direct transfer therefore exercises the entry key that syq hands to the source
 for its connections to the destination's restricted receiver.
 The destination's network namespace also rejects one dedicated TCP port with a
 real firewall rule; a transfer aimed at that port must automatically fall back
-to SSH data connections.
+to SSH data connections. At ten more ports, its firewall lets in only answers to
+what the destination has sent, as one that opens nothing but SSH does; data must
+get past it over UDP.
 
 Run the suite from any syq checkout:
 
@@ -119,7 +121,7 @@ The first build downloads the pinned Rust toolchain image, Debian packages, and
 Cargo dependencies. Test execution itself uses only the Compose project's
 internal Docker network: no ports are published and no real SSH configuration,
 agent, keys, homes, or remote hosts are used. The destination service alone gets
-`NET_ADMIN`, solely to install the test's port-specific firewall rule.
+`NET_ADMIN`, solely to install the test's port-specific firewall rules.
 
 Endpoint binary stores (`~/.local/lib/syq`) start empty. The suite copies a
 file to each endpoint using the source build, exercising automatic executable

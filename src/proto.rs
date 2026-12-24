@@ -1370,14 +1370,17 @@ pub(crate) enum WireRequest<Data> {
         send_rate: Option<u64>,
     },
     /// Also accept data connections over UDP (`syq_proto::udp`), at the
-    /// addresses the reply to `TcpListen` gives. `secret` seals every packet;
-    /// the other fields are as for `TcpListen`. Signed copies may not.
+    /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
+    /// The client is going to ask for the listener from its `client_port`, which
+    /// the server has its own firewall let in. The other fields are as for
+    /// `TcpListen`. Signed copies may not.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,
         port_lo: u16,
         port_hi: u16,
         send_rate: Option<u64>,
+        client_port: Option<u16>,
     },
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).
@@ -2335,6 +2338,24 @@ impl Request {
         )
     }
 
+    /// Whether this is about a part of a file and does the same if a worker sends it
+    /// again over another connection, because it got no answer over this one. A patch
+    /// does if it is a new file that may replace what is there.
+    pub(crate) fn can_be_repeated(&self) -> bool {
+        self.allowed_on_source_worker()
+            || matches!(
+                self,
+                Request::WriteRange { .. }
+                    | Request::WriteSparseRange { .. }
+                    | Request::WriteStreamFence
+                    | Request::HashWindow { .. }
+                    | Request::ReuseComparedRange { .. }
+                    | Request::PatchBegin { .. }
+                    | Request::PatchData { .. }
+                    | Request::PatchEnd { .. }
+            )
+    }
+
     pub(crate) fn writes_small_files(&self) -> bool {
         matches!(
             self,
@@ -2417,6 +2438,9 @@ pub(crate) type Response = WireResponse<Payload>;
 pub struct DirectoryTurns {
     pub waited: std::time::Duration,
     pub held: std::time::Duration,
+    /// It staged new files in a directory of its own, to hold theirs for
+    /// only one change each.
+    pub apart: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
