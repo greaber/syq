@@ -3836,11 +3836,6 @@ fn run_transfer(
         let mut receiver = RemoteSpec::local_receiver(args.quiet);
         receiver.snapshots = args.copy_policy.snapshots.clone();
         receiver.snapshots.follow = args.follows_native_destination_paths();
-        receiver.snapshots.reuse_blocks = args
-            .transfer
-            .strategy
-            .unwrap_or_default()
-            .reuse_destination_blocks(!src_ep.is_remote());
         // The receiver opens these again; a missing one is reported here,
         // before the receiver starts.
         for directory in receiver.snapshots.open_directories()? {

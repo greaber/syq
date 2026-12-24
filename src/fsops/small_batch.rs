@@ -1809,7 +1809,7 @@ impl FsOps {
                     &source.old,
                     &stage.file,
                     len,
-                    (target.is_some(), false),
+                    target.is_some(),
                     None,
                     || {
                         let old = source.old.metadata()?;

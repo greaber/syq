@@ -18,9 +18,6 @@ pub(crate) struct Options {
     /// `--follow-dst` let destination paths be.
     #[arg(skip)]
     pub follow: bool,
-    /// Start a file that cannot be linked from its version in a directory.
-    #[arg(skip)]
-    pub reuse_blocks: bool,
 }
 
 /// The local receiver's arguments: the copy's options, and how its
@@ -31,8 +28,6 @@ struct ReceiverOptions {
     options: Options,
     #[arg(long)]
     follow_link_dest: bool,
-    #[arg(long)]
-    reuse_link_dest_blocks: bool,
 }
 
 impl Options {
@@ -51,9 +46,6 @@ impl Options {
         }
         if self.follow && self.enabled() {
             command.arg("--follow-link-dest");
-        }
-        if self.reuse_blocks && self.enabled() {
-            command.arg("--reuse-link-dest-blocks");
         }
     }
 
@@ -109,7 +101,6 @@ struct Snapshots {
     roots: Vec<Root>,
     #[cfg(target_os = "linux")]
     dedupe: bool,
-    reuse_blocks: bool,
     /// What request paths add before a snapshot path: the `--as` name of a
     /// directory copy. Learned from the first plan, for `dedupe`, whose
     /// request has none.
@@ -122,7 +113,6 @@ pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
     let ReceiverOptions {
         options: mut opts,
         follow_link_dest,
-        reuse_link_dest_blocks,
     } = ReceiverOptions::try_parse_from(
         std::iter::once(OsStr::new("local receiver")).chain(argv.iter().map(OsString::as_os_str)),
     )?;
@@ -138,7 +128,6 @@ pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
             roots,
             #[cfg(target_os = "linux")]
             dedupe: opts.dedupe,
-            reuse_blocks: reuse_link_dest_blocks,
             prefix: OnceLock::new(),
         })
         .map_err(|_| anyhow!("snapshot directories already configured"))
@@ -700,25 +689,27 @@ fn known_snapshot_path(snapshots: &Snapshots, target: &RootedTarget) -> Relative
         .unwrap_or_else(|| target.relative.clone())
 }
 
-/// The file of `target`'s name in the first snapshot that has one with
-/// contents, for a new file to start from: what it holds is compared with the
-/// source. An existing file is compared itself. `len` is the source's length:
-/// a small file is sent whole (`Worker::starts_from_snapshot`).
-pub(super) fn older_file(target: &RootedTarget, len: u64, open_noatime: bool) -> Option<File> {
-    let snapshots = SNAPSHOTS.get().filter(|s| s.reuse_blocks)?;
-    if len < RESUMABLE_PARTIAL_MIN {
-        return None;
-    }
-    if !matches!(target.root.metadata_optional(&target.relative), Ok(None)) {
-        return None;
-    }
+/// The file at `target`, or where there is none, the one of its name in the
+/// first snapshot that has one with contents, and whether it is that one: what
+/// a copy that may reuse blocks compares with its source.
+pub(super) fn final_or_older_file(
+    target: &RootedTarget,
+    open_noatime: bool,
+) -> Option<(File, bool)> {
+    let error = match target.root.open_regular_read(&target.relative) {
+        Ok(file) => return Some((file, false)),
+        Err(error) => error,
+    };
+    let snapshots = SNAPSHOTS
+        .get()
+        .filter(|_| error_is_kind(&error, io::ErrorKind::NotFound))?;
     let lookup = known_snapshot_path(snapshots, target);
     let file = snapshots.roots.iter().find_map(|root| {
         open_donor(root, &lookup)
             .filter(|file| file.metadata().is_ok_and(|metadata| metadata.len() > 0))
     })?;
     crate::inode_metadata::prepare_read(&file, open_noatime);
-    Some(file)
+    Some((file, true))
 }
 
 #[cfg(target_os = "linux")]
@@ -808,7 +799,6 @@ mod tests {
             roots: Vec::new(),
             #[cfg(target_os = "linux")]
             dedupe: false,
-            reuse_blocks: true,
             prefix: OnceLock::new(),
         };
         let target = |relative: &[u8]| RootedTarget {

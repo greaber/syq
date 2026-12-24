@@ -1353,7 +1353,8 @@ fn a_pull_sends_only_what_changed_since_the_snapshot() {
             None,
             &data[..4 * MIB],
         ),
-        ("it shrank", [Some(&longer), None], None, &longer),
+        // The server gets no hash of less than 64 KiB inside a file.
+        ("it shrank", [Some(&longer), None], None, &longer[..6 * MIB]),
         (
             "only its metadata differs",
             [Some(&data), None],
@@ -1456,6 +1457,28 @@ fn sent_with_an_older_version(tree: &Tmp, options: &[&str]) -> u64 {
     result["bytes_transferred"].as_u64().unwrap()
 }
 
+/// A pull with `--sparse` keeps the source's hole where the older version holds
+/// zeros.
+#[test]
+fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
+    let tree = Tmp::new();
+    let zeros = vec![0; 8 << 20];
+    fixture(&tree, "old/item", &zeros);
+    set_mtime(&tree.path("old/item"), TIME - 1);
+    let mut data = zeros;
+    data[5 << 20] = 1;
+    fixture(&tree, "src/item", &data);
+    let sent = sent_with_an_older_version(&tree, &["--sparse"]);
+    assert!(sent <= 256 << 10, "{sent}");
+    // A clone shares the older version's blocks instead of having its own.
+    let private = tree.path("dst/item").metadata().unwrap().blocks() * 512;
+    let cloned = tree.path("old/item").metadata().unwrap().blocks() * 512;
+    assert!(
+        private <= 1 << 20 || private == cloned,
+        "{private} {cloned}"
+    );
+}
+
 /// `whole-file`, and a file under 1 MiB, take nothing from an older version,
 /// even where an earlier copy left a partial that holds nothing.
 #[test]
@@ -1478,6 +1501,32 @@ fn a_pull_that_reuses_no_blocks_leaves_the_older_version_alone() {
             let expected = if reuses { 0 } else { len as u64 };
             assert_eq!(sent, expected, "{len} {options:?} {partial}");
         }
+    }
+}
+
+/// Within one machine a changed file is copied whole, unless blocks are to be
+/// reused.
+#[test]
+fn a_local_copy_reuses_an_older_versions_blocks_when_asked() {
+    for (strategy, sent) in [("locality", 6 << 20), ("aligned-block", 1 << 20)] {
+        let tree = Tmp::new();
+        let mut data = prng(6 << 20, 59);
+        fixture(&tree, "old/item", &data);
+        set_mtime(&tree.path("old/item"), TIME - 1);
+        data[5] ^= 1;
+        fixture(&tree, "src/item", &data);
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--transfer-strategy", strategy])
+            .arg("--performance-tuning=comparison-block-size=1M")
+            .args(["--results-fd=1", "--srcs-in", "src", "--into", "dst"])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert!(read(&tree.path("dst/item")) == data);
+        let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+        let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        assert_eq!(result["bytes_transferred"], sent, "{strategy}");
     }
 }
 

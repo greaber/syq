@@ -1432,7 +1432,6 @@ impl FsOps {
             self.try_clone_basis(
                 &target,
                 copy_id,
-                len,
                 final_ranges.is_none_or(|ranges| !ranges.is_empty()),
             )?;
         }
@@ -1509,9 +1508,10 @@ impl FsOps {
             && basis_size.unwrap_or(0) == 0
             && input.is_none()
         {
-            input = held
-                .map(|held| held.file)
-                .or_else(|| target.root.open_regular_read(&target.relative).ok());
+            let open_noatime = self.inode_preservation.open_noatime;
+            input = held.map(|held| held.file).or_else(|| {
+                snapshots::final_or_older_file(&target, open_noatime).map(|(file, _)| file)
+            });
             selected_final = input.as_ref().and(final_ranges);
             final_donor = input.is_some();
         }
@@ -1526,12 +1526,6 @@ impl FsOps {
         {
             input = None;
             final_donor = false;
-        }
-        // With `--link-dest`, a snapshot can hold an older version.
-        if input.is_none() && basis_size.unwrap_or(0) == 0 && len > 0 {
-            let open_noatime = self.inode_preservation.open_noatime;
-            input = snapshots::older_file(&target, len, open_noatime)
-                .filter(|donor| access.admits(donor));
         }
         // A donor's bytes go only into a sidecar created for them: an empty
         // one found at the name may have been opened while its mode was
@@ -1634,7 +1628,7 @@ impl FsOps {
                         input,
                         &output,
                         kept,
-                        (!self.sparse, self.sparse),
+                        !self.sparse,
                         stop,
                         || {
                             // Preserve sparse extents and successful clones. Dense
@@ -1818,7 +1812,6 @@ impl FsOps {
         &mut self,
         target: &RootedTarget,
         copy_id: &CopyId,
-        len: u64,
         allow_final: bool,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
@@ -1847,10 +1840,8 @@ impl FsOps {
                 }
             }
             if donor.is_none() && allow_final {
-                donor = target.root.open_regular_read(&target.relative).ok();
-            }
-            if donor.is_none() {
-                donor = snapshots::older_file(target, len, self.inode_preservation.open_noatime);
+                let open_noatime = self.inode_preservation.open_noatime;
+                donor = snapshots::final_or_older_file(target, open_noatime).map(|(file, _)| file);
             }
             let Some(file) = donor else {
                 return Ok(None);
@@ -3223,7 +3214,8 @@ impl FsOps {
             // Only the bytes need to survive this request. Keeping a donor
             // descriptor in the window would pin replaced files after an error
             // or cancellation, while the connection continues serving other work.
-            let Ok(file) = target.root.open_regular_read(&target.relative) else {
+            let open_noatime = self.inode_preservation.open_noatime;
+            let Some((file, older)) = snapshots::final_or_older_file(&target, open_noatime) else {
                 return Ok(vec![
                     self.hash_policy.algorithm.hash(&[]);
                     u64::from(len).div_ceil(block) as usize
@@ -3279,6 +3271,12 @@ impl FsOps {
                                 Ok(0) => break,
                                 Ok(n) => got += n,
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                // The copy does not need a snapshot: the
+                                // source has these bytes.
+                                Err(_) if older => {
+                                    got = 0;
+                                    break;
+                                }
                                 Err(e) => return Err(e.into()),
                             }
                         }

@@ -34,16 +34,14 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    seed_stage(input, output, len, (false, false), None, prepare_copy)
+    seed_stage(input, output, len, false, None, prepare_copy)
 }
 
-/// `seed` for a stage: paced when it is `dense`, and without the donor's blocks
-/// of zeros when it is `sparse`.
 pub(super) fn seed_stage(
     input: &File,
     output: &File,
     len: u64,
-    (dense, sparse): (bool, bool),
+    dense_stage: bool,
     stop: Option<&super::Stop>,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -68,16 +66,15 @@ pub(super) fn seed_stage(
     let probe = crate::sparse::reliable_extent_map(input, &metadata);
     let mut copy = DonorCopy::new(input, output);
     copy.stop = stop.cloned();
-    copy.sparse = sparse;
     #[cfg(target_os = "linux")]
-    if dense {
+    if dense_stage {
         copy.pace(super::writeback::Target::on_file(
             output,
             std::os::unix::fs::MetadataExt::dev(&output.metadata()?),
         ));
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = dense;
+    let _ = dense_stage;
     copy.data(0, len, probe)?;
     #[cfg(target_os = "linux")]
     copy.finish()?;
@@ -90,8 +87,6 @@ pub(super) struct DonorCopy<'a> {
     input: &'a File,
     output: &'a File,
     stop: Option<super::Stop>,
-    /// Leave out the donor's blocks of zeros: a kernel copy writes them.
-    sparse: bool,
     #[cfg(target_os = "linux")]
     pending: Option<super::writeback::Stream>,
     #[cfg(target_os = "linux")]
@@ -106,7 +101,6 @@ impl<'a> DonorCopy<'a> {
             input,
             output,
             stop: None,
-            sparse: false,
             #[cfg(target_os = "linux")]
             pending: None,
             #[cfg(target_os = "linux")]
@@ -189,9 +183,6 @@ impl<'a> DonorCopy<'a> {
     }
 
     fn extent(&mut self, start: u64, end: u64) -> io::Result<()> {
-        if self.sparse {
-            return self.buffered(start, end);
-        }
         #[cfg(target_os = "linux")]
         {
             let input = self.input;
@@ -388,32 +379,6 @@ mod tests {
         output.sync_all().unwrap();
         assert!(output.metadata().unwrap().blocks() * 512 < end / 4);
         assert!(std::fs::read(tree.path().join("output")).unwrap() == std::fs::read(path).unwrap());
-    }
-
-    #[test]
-    fn a_sparse_stage_leaves_out_a_donors_blocks_of_zeros() {
-        use std::os::unix::fs::MetadataExt;
-        let tree = crate::test_support::tempdir().unwrap();
-        let path = |name: &str| tree.path().join(name);
-        let mut data = vec![0; 8 << 20];
-        data[5 << 20] = 1;
-        std::fs::write(path("donor"), &data).unwrap();
-        let input = File::open(path("donor")).unwrap();
-        let output = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path("stage"))
-            .unwrap();
-        // As `seed_stage` copies where it cannot clone.
-        let len = data.len() as u64;
-        output.set_len(len).unwrap();
-        let mut copy = DonorCopy::new(&input, &output);
-        copy.sparse = true;
-        copy.data(0, len, true).unwrap();
-        output.sync_all().unwrap();
-        assert!(std::fs::read(path("stage")).unwrap() == data);
-        assert!(output.metadata().unwrap().blocks() * 512 < 1 << 20);
     }
 
     #[test]
