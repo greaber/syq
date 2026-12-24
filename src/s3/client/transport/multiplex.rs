@@ -70,6 +70,25 @@ fn listing(request: &Request<SdkBody>) -> bool {
             .is_some_and(|query| query.split('&').any(|pair| pair == "list-type=2"))
 }
 
+/// SigV4 uses the host without the default port when the SDK leaves
+/// Host to the transport. Match that spelling in HTTP/2's :authority.
+fn signed_authority(request: &mut Request<SdkBody>) -> Result<(), ConnectorError> {
+    if request.uri().port_u16() == Some(443) && !request.headers().contains_key(http::header::HOST)
+    {
+        let mut parts = request.uri().clone().into_parts();
+        parts.authority = Some(
+            request
+                .uri()
+                .host()
+                .unwrap()
+                .parse()
+                .map_err(|error: http::uri::InvalidUri| ConnectorError::user(error.into()))?,
+        );
+        *request.uri_mut() = Uri::from_parts(parts).map_err(|e| ConnectorError::user(e.into()))?;
+    }
+    Ok(())
+}
+
 fn eligible(request: &Request<SdkBody>) -> bool {
     if request.uri().scheme_str() != Some("https") {
         return false;
@@ -85,7 +104,9 @@ fn eligible(request: &Request<SdkBody>) -> bool {
                 headers
                     .get(http::header::CONTENT_LENGTH)
                     .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
-                    .is_some_and(|size| size <= SMALL)
+                    // A nonempty body gives us an admission signal from
+                    // flow control. Empty PUTs keep using HTTP/1.1.
+                    .is_some_and(|size| (1..=SMALL).contains(&size))
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {
                         query.split('&').any(|pair| pair.starts_with("uploadId="))
@@ -171,6 +192,7 @@ impl Origin {
 #[derive(Debug)]
 struct Socket {
     sender: h2::client::SendRequest<Bytes>,
+    responded: AtomicBool,
     busy: AtomicUsize,
     retired: AtomicBool,
     idle: AtomicBool,
@@ -231,17 +253,26 @@ impl Pools {
         // When the peer allows fewer streams, open enough for its limit.
         // Try only one connection until ALPN has confirmed HTTP/2.
         let paths = state.ready.len() + state.opening;
+        // The initial limit of one lets a connection send the first
+        // request safely. Until SETTINGS or a reply confirms a limit,
+        // don't turn that provisional value into a socket per object.
+        let limit = if best.is_none() {
+            state
+                .ready
+                .iter()
+                .filter_map(|s| {
+                    let limit = s.sender.current_max_send_streams();
+                    (limit != 1 || s.responded.load(Relaxed)).then_some(limit)
+                })
+                .max()
+        } else {
+            None
+        };
         let grow = if state.ready.is_empty() {
             (list || state.active > INDEPENDENT) && state.opening == 0
         } else if paths.saturating_mul(paths) < state.active {
             true
-        } else if best.is_none() {
-            let limit = state
-                .ready
-                .iter()
-                .map(|s| s.sender.current_max_send_streams())
-                .max()
-                .unwrap();
+        } else if let Some(limit) = limit {
             limit > 0 && (state.opening == 0 || paths.saturating_mul(limit) < state.active)
         } else {
             false
@@ -252,7 +283,7 @@ impl Pools {
         } else if let Some(socket) = best {
             socket.busy.fetch_add(1, Relaxed);
             turn.socket = Some(socket);
-        } else if !state.ready.is_empty() && state.opening != 0 {
+        } else if !state.ready.is_empty() && (state.opening != 0 || limit.is_none()) {
             // A whole burst needn't open one HTTP/1.1 connection per
             // request while its HTTP/2 connections are still on the way.
             turn.wait = Some((
@@ -393,46 +424,21 @@ impl Turn {
             return http1(&usual, request, reuse).await;
         }
         let upload = request.method() == Method::PUT;
+        signed_authority(&mut request)?;
         self.pending = true;
         *request.version_mut() = http::Version::HTTP_2;
-        let (head, mut body) = request.into_parts();
+        let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());
-        let (response, mut stream) = sender
+        let (response, stream) = sender
             .send_request(Request::from_parts(head, ()), !upload)
             .map_err(failure)?;
-        if upload {
-            // SETTINGS can change between selection and dispatch. A pending
-            // stream holds back this sender's readiness. Bound that wait
-            // without putting a deadline on sending or receiving the object.
-            match tokio::time::timeout(CONNECT_TIMEOUT, sender.ready()).await {
-                Ok(ready) => {
-                    ready.map_err(failure)?;
-                }
-                Err(_) => {
-                    stream.send_reset(h2::Reason::CANCEL);
-                    return Err(ConnectorError::timeout(ConnectTimedOut.into()));
-                }
-            }
-            // Only already-buffered single PUTs of at most SMALL bytes
-            // come here. h2 can queue those bytes under its flow control.
-            loop {
-                let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
-                let done = frame.is_none() || body.is_end_stream();
-                let data = match frame {
-                    None => Bytes::new(),
-                    Some(frame) => frame
-                        .map_err(ConnectorError::user)?
-                        .into_data()
-                        .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?,
-                };
-                stream.send_data(data, done).map_err(failure)?;
-                if done {
-                    break;
-                }
-            }
-        }
-        drop(stream);
-        let response = response.await.map_err(failure)?;
+        let response = if upload {
+            put(stream, body, response, &socket.sender).await?
+        } else {
+            drop(stream);
+            response.await.map_err(failure)?
+        };
+        socket.responded.store(true, Relaxed);
         let remaining = response
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -449,6 +455,78 @@ impl Turn {
     }
 }
 
+/// A service can reject a PUT before reading its body and reset the stream
+/// immediately afterwards. Preserve that response, including precondition
+/// failures. A success before we could send all the bytes is never valid.
+async fn put(
+    mut stream: h2::SendStream<Bytes>,
+    mut body: SdkBody,
+    mut response: h2::client::ResponseFuture,
+    connection: &h2::client::SendRequest<Bytes>,
+) -> Result<http::Response<h2::RecvStream>, ConnectorError> {
+    use futures_util::FutureExt;
+    let failure = |error: h2::Error| ConnectorError::io(error.into());
+    let send = async {
+        // A sender can be ready even when the stream it just queued
+        // cannot open. h2 grants capacity only to admitted streams.
+        // Check for a peer that stopped admitting streams. A healthy
+        // slow upload may wait longer for shared connection credit.
+        let mut first = true;
+        loop {
+            let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            let Some(frame) = frame else {
+                return stream.send_data(Bytes::new(), true).map_err(failure);
+            };
+            let mut data = frame
+                .map_err(ConnectorError::user)?
+                .into_data()
+                .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?;
+            while !data.is_empty() {
+                stream.reserve_capacity(data.len());
+                let grant = poll_fn(|cx| stream.poll_capacity(cx));
+                let granted = if first {
+                    match tokio::time::timeout(CONNECT_TIMEOUT, grant).await {
+                        Ok(grant) => grant,
+                        Err(_) if connection.current_max_send_streams() == 0 => {
+                            return Err(ConnectorError::timeout(ConnectTimedOut.into()));
+                        }
+                        Err(_) => continue,
+                    }
+                } else {
+                    grant.await
+                };
+                let n = granted
+                    .ok_or_else(|| ConnectorError::io("upload stream closed".into()))?
+                    .map_err(failure)?;
+                first = false;
+                let chunk = data.split_to(n.min(data.len()));
+                let end = data.is_empty() && body.is_end_stream();
+                stream.send_data(chunk, end).map_err(failure)?;
+                if end {
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let early = tokio::select! {
+        biased;
+        received = &mut response => received,
+        sent = send => match sent {
+            Ok(()) => return response.await.map_err(failure),
+            // The response can arrive between polling it and the send
+            // failing on the reset. Check it once more in that case.
+            Err(error) => response.now_or_never().ok_or(error)?,
+        }
+    };
+    let early = early.map_err(failure)?;
+    if early.status().is_success() {
+        return Err(ConnectorError::user(
+            "S3 accepted an object before all of it was sent".into(),
+        ));
+    }
+    Ok(early)
+}
+
 impl Socket {
     async fn start(stream: Stream, available: Arc<Notify>) -> Result<Arc<Self>, ConnectorError> {
         let (sender, mut driver) = h2::client::Builder::new()
@@ -461,6 +539,7 @@ impl Socket {
             .map_err(|error| ConnectorError::io(error.into()))?;
         let socket = Arc::new(Self {
             sender,
+            responded: AtomicBool::new(false),
             busy: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),

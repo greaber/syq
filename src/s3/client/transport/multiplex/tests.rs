@@ -66,6 +66,9 @@ impl Peer {
                     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                     let mut connection = h2::server::Builder::new()
                         .max_concurrent_streams(streams)
+                        // Force the four-byte test PUT to wait for credit
+                        // in the middle of a single body frame.
+                        .initial_window_size(2)
                         .handshake(stream)
                         .await
                         .unwrap();
@@ -79,7 +82,9 @@ impl Peer {
                             let mut body = request.into_body();
                             let mut data = Vec::new();
                             while let Some(frame) = body.data().await {
-                                data.extend_from_slice(&frame.unwrap());
+                                let frame = frame.unwrap();
+                                body.flow_control().release_capacity(frame.len()).unwrap();
+                                data.extend_from_slice(&frame);
                             }
                             let response = http::Response::builder()
                                 .header("socket", id)
@@ -218,6 +223,55 @@ async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
 }
 
 #[test]
+fn http2_uses_the_port_spelling_that_was_signed() {
+    for (authority, signed) in [
+        ("example.test:443", "example.test"),
+        ("[::1]:443", "[::1]"),
+        ("example.test:9443", "example.test:9443"),
+    ] {
+        let mut request = Request::get(format!("https://{authority}/a%20b?key=value"))
+            .body(SdkBody::empty())
+            .unwrap();
+        signed_authority(&mut request).unwrap();
+        assert_eq!(request.uri().authority().unwrap(), signed);
+        assert_eq!(request.uri().path_and_query().unwrap(), "/a%20b?key=value");
+    }
+}
+
+#[tokio::test]
+async fn the_provisional_limit_does_not_open_a_socket_per_request() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let request = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    let choose = || OBJECT_SIZE.sync_scope(4, || pools.choose(&request).unwrap());
+    let mut turns: Vec<_> = (0..=INDEPENDENT).map(|_| choose()).collect();
+    let opening = turns.last_mut().unwrap();
+    assert!(opening.opening.take().is_some());
+    let (wire, _peer) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::Builder::new()
+        .initial_max_send_streams(1)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = Arc::new(Socket {
+        sender,
+        responded: AtomicBool::new(false),
+        busy: AtomicUsize::new(1),
+        retired: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+    });
+    Origin::add(&opening.origin, socket.clone(), Duration::from_millis(100));
+    opening.socket = Some(socket.clone());
+    turns.extend((0..100).map(|_| choose()));
+    assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), 10);
+    assert_eq!(turns.iter().filter(|t| t.wait.is_some()).count(), 90);
+    // A real limit of one is binding after the peer has responded.
+    socket.responded.store(true, Relaxed);
+    assert!(choose().opening.is_some());
+}
+
+#[test]
 fn only_known_tiny_objects_with_compatible_headers_can_share() {
     let get = |url| Request::get(url).body(SdkBody::empty()).unwrap();
     let url = "https://example.test/a";
@@ -246,17 +300,88 @@ fn only_known_tiny_objects_with_compatible_headers_can_share() {
     assert!(!eligible(&put(4)));
     OBJECT_SIZE.sync_scope(4, || {
         assert!(eligible(&put(4)));
+        assert!(!eligible(&put(0)));
         assert!(!eligible(&put(SMALL + 1)));
         let mut part = put(1);
         *part.uri_mut() = "https://example.test/a?partNumber=3&uploadId=opaque"
             .parse()
             .unwrap();
         assert!(!eligible(&part));
-        let mut copy = put(0);
+        let mut copy = put(4);
         copy.headers_mut()
             .insert("x-amz-copy-source", "/source/a".parse().unwrap());
         assert!(!eligible(&copy));
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_drop_after_submission_cannot_strand_a_put() {
+    use tokio::io::AsyncWriteExt;
+    let (wire, mut peer) = tokio::io::duplex(8192);
+    let (mut client, mut driver) = h2::client::Builder::new()
+        .initial_max_send_streams(8)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let request = Request::put("https://example.test/a").body(()).unwrap();
+    let (response, stream) = client.send_request(request, false).unwrap();
+    // The sender is ready for another request. The driver has yet to
+    // open even the first one and will see MAX_CONCURRENT_STREAMS = 0.
+    assert!(futures_util::poll!(client.clone().ready()).is_ready());
+    peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    let result = tokio::time::timeout(
+        CONNECT_TIMEOUT * 2,
+        put(stream, SdkBody::from("body"), response, &client),
+    )
+    .await
+    .expect("PUT must time out waiting for admission");
+    assert!(result.unwrap_err().is_timeout());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_put_blocked_on_flow_control_can_be_rejected_but_cannot_succeed() {
+    use tokio::io::AsyncWriteExt;
+    for success in [true, false] {
+        let (wire, mut peer) = tokio::io::duplex(8192);
+        let (mut client, mut driver) = h2::client::handshake(wire).await.unwrap();
+        // SETTINGS_INITIAL_WINDOW_SIZE = 0. No DATA can go out.
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let request = Request::put("https://example.test/a").body(()).unwrap();
+        let (response, stream) = client.send_request(request, false).unwrap();
+        let send = put(stream, SdkBody::from("body"), response, &client);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        // Waiting for connection credit on a slow uplink can outlast
+        // the connection timeout even when streams are being accepted.
+        tokio::time::advance(CONNECT_TIMEOUT * 2).await;
+        assert!(futures_util::poll!(&mut send).is_pending());
+        // A final response, followed by RST_STREAM(NO_ERROR).
+        let headers: &[u8] = if success {
+            &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]
+        } else {
+            &[0, 0, 5, 1, 5, 0, 0, 0, 1, 8, 3, b'4', b'1', b'2']
+        };
+        peer.write_all(headers).await.unwrap();
+        peer.write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let result = tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .unwrap();
+        if success {
+            assert!(result.unwrap_err().is_user());
+        } else {
+            assert_eq!(result.unwrap().status(), 412);
+        }
+    }
 }
 
 #[tokio::test]

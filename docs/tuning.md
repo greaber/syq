@@ -97,10 +97,11 @@ the count, both to list the sources and to delete them.
 
 Each request counts once, even when several share a connection. With HTTPS
 services that offer HTTP/2, syq can spread small whole-object downloads and
-buffered uploads (up to about 14 KB each) over several connections. As more
-requests run at once, syq can use both more connections and more streams on
-each one. A copy can negotiate HTTP/2 on its first listing. Large transfers,
-ranged reads and uploads streamed from disk use HTTP/1.1.
+nonempty buffered uploads (up to about 14 KB each) over several connections.
+As more requests run at once, syq can use both more connections and more
+streams on each one. A copy can negotiate HTTP/2 on its first listing.
+Large transfers, ranged reads, empty uploads and uploads streamed from disk
+use HTTP/1.1.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small
