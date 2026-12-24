@@ -10,7 +10,7 @@ import sys
 
 from . import faults
 from .commands import nested, random_op, respell, utf8
-from .judge import Judge, alike, differences
+from .judge import Judge
 from .model import expect, folded
 from .processes import clear_processes
 from .trees import (Node, look, mutate_into_destination, parent_of, random_tree, write_file,
@@ -314,20 +314,20 @@ class Case(Judge):
         """What kind of result this is, everything that is wrong, and the command's messages."""
         op = self.op
         op.snapshots = [look(where) for where in op.snapshots]
-        self.before = src, dst, outside = self.look()
+        self.before = src, dst, _ = self.look()
         model = expect(op, src, dst)
         self.say("command: " + " ".join(show(a) for a in self.cmd) + (" (as user)" if op.user else ""))
         fault = faults.KINDS[self.fault_kind](self)
-        code, text = self.execute(**fault.arguments())
+        try:
+            code, text = self.execute(**fault.arguments())
+        finally:
+            fault.stop()
         self.say(f"exit {code}; {fault}\n{text[:3000]}")
         if self.fault_kind == "change":
-            fault.ended.wait()
             return *self.judge_changes(model, fault, code), text
         self.make_room()
         after = self.look()
-        wrong = [] if code != "hangs" else ["it hangs"]
-        if not alike(outside, after[2]):
-            wrong.append("something outside the destination changed: " + differences(outside, after[2]))
+        wrong = self.judge_surroundings(code, after[2])
         if code == 0:
             wrong += self.judge_success(model, *after[:2])
             return "ok", wrong, text
@@ -347,7 +347,7 @@ class Case(Judge):
 
     def check_again(self, model, kind, after):
         """The same command, now undisturbed, has to finish the job."""
-        op, (src, dst, outside) = self.op, self.before
+        op, (src, dst, _) = self.op, self.before
         if op.in_place and op.compare in ("metadata", "size") and not op.hash_or_copy:
             # An interrupted write in place can leave a file with the right size and time.
             op.compare = "hash"
@@ -360,9 +360,7 @@ class Case(Judge):
         code, text = self.execute()
         self.say(f"again: exit {code}\n{text[:3000]}")
         src2, dst2, outside2 = self.look()
-        wrong = []
-        if not alike(outside, outside2):
-            wrong.append("something outside changed: " + differences(outside, outside2))
+        wrong = self.judge_surroundings(code, outside2)
         if code == 0:
             wrong += self.judge_success(model, src2, dst2, second=True)
         else:

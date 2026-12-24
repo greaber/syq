@@ -77,26 +77,27 @@ class Fault:
 
     def __init__(self, case):
         self.case, self.rng = case, case.rng
+        self.timers = []
         self.choose()
 
     def choose(self):
         pass
+
+    def after(self, delay, action):
+        self.timers.append(threading.Timer(delay, action))
+        self.timers[-1].start()
+
+    def stop(self):
+        """The command has ended: what has not struck yet must not hit the next one."""
+        for timer in self.timers:
+            timer.cancel()
+            timer.join()
 
     def arguments(self):
         return {}
 
     def __str__(self):
         return self.text
-
-
-def after(delay, action):
-    def run():
-        time.sleep(delay)
-        try:
-            action()
-        except (OSError, subprocess.SubprocessError):
-            pass
-    threading.Thread(target=run, daemon=True).start()
 
 
 def delay_of(rng):
@@ -125,7 +126,7 @@ class Kill(Fault):
                         os.kill(pid, self.signal)
                     except OSError:
                         pass
-            after(self.delay, strike)
+            self.after(self.delay, strike)
         return {"disturb": disturb}
 
 
@@ -207,7 +208,7 @@ class Cut(Fault):
 
         def disturb(process):
             for delay in self.times:
-                after(delay, cut)
+                self.after(delay, cut)
         return {"disturb": disturb}
 
 
@@ -222,7 +223,6 @@ class Change(Fault):
         self.first = delay_of(rng) / 3
         self.versions, self.landed = {}, {}  # path -> all contents it had, and the last ones
         self.touched, self.removed = set(), set()  # files written to where they are, and files that went
-        self.ended = threading.Event()
         self.text = (f"{self.edits} changes of the source from {self.first * 1000:.1f} ms on, "
                      f"{self.gap * 1000} ms apart")
 
@@ -277,11 +277,14 @@ class Change(Fault):
                 except OSError:
                     pass
                 time.sleep(self.gap)
-            self.ended.set()
 
         def disturb(process):
-            threading.Thread(target=work, daemon=True).start()
+            self.worker = threading.Thread(target=work)
+            self.worker.start()
         return {"disturb": disturb}
+
+    def stop(self):
+        self.worker.join()  # all changes are made, some perhaps after the command
 
 
 def any_fault(case):

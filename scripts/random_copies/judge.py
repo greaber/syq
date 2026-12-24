@@ -11,6 +11,13 @@ class Judge:
     """The judging part of a `Case`. `before` holds the source, the destination and what is
     outside it as they were; `after_src` and `after_dst` are what the command left."""
 
+    def judge_surroundings(self, code, outside):
+        """What holds for every command."""
+        wrong = ["it hangs"] if code == "hangs" else []
+        if not alike(self.before[2], outside):
+            wrong.append("something outside the destination changed: " + differences(self.before[2], outside))
+        return wrong
+
     def judge_success(self, model, after_src, after_dst, second=False):
         """`second`: the command ran again to finish what an interrupted one began."""
         op, wrong, (src, dst, _) = self.op, [], self.before
@@ -41,6 +48,8 @@ class Judge:
         for path in src:
             if path in after_src and path in moved:
                 wrong.append(f"source {path} is still there")
+            elif path in after_src and differ(src[path], after_src[path]):
+                wrong.append(f"source {path} changed: {src[path]} -> {after_src[path]}")
             elif path not in after_src and path not in moved | op.merged:
                 wrong.append(f"source {path} went too")
         return wrong
@@ -103,14 +112,15 @@ class Judge:
                 elif path not in model.maybe:
                     wrong.append(f"{path} is gone after a failure, was {was}")
                 continue
-            if temporary(path) or (origin and op.in_place and now.kind == "file" and
-                                   (was is None or path in model.written)):
+            if temporary(path):
                 continue
-            allowed = set(model.final.get(path, ())) if was is None or origin else set()
+            # A file written where it is can be left with any contents.
+            if now.kind == "file" and path in model.written and op.in_place and (
+                    was is None or op.in_place == "update"):
+                continue
+            allowed = set(model.final.get(path, ()))
             if was is not None:
                 allowed.add(identity(was))
-                if origin in src:
-                    allowed.add(identity(src[origin]))
             if identity(now) not in allowed:
                 wrong.append(f"{path} is {now} after a failure, was {was}, source {src.get(origin)}")
         if op.verb != "mv":
@@ -128,9 +138,9 @@ class Judge:
                 wrong.append(f"source {path} is gone, and not at {copies[path]}: {was}")
         return wrong
 
-    def missing(self, model, src, after_dst):
-        """Something that was to be copied and is not there."""
-        for path, origin in model.origin.items():
+    def missing(self, model, src, after_dst, only=None):
+        """Something that was to be copied and is not there, of everything or `only` one path."""
+        for path, origin in model.origin.items() if only is None else [(only, model.origin[only])]:
             if origin not in src or path in model.skipped or any(nested(path, b) for b in model.blocked):
                 continue
             now = after_dst.get(path)
@@ -141,12 +151,17 @@ class Judge:
     def judge_changes(self, model, fault, code):
         """Somebody changed the source meanwhile: the kind of result, and what is wrong."""
         op, (src, dst, _) = self.op, self.before
-        after_src, after_dst, _ = self.look()
-        wrong = ["it hangs"] if code == "hangs" else []
+        after_src, after_dst, outside = self.look()
+        wrong = self.judge_surroundings(code, outside)
         for path, origin in model.origin.items():
-            now = after_dst.get(path)
-            if now is None or now.kind != "file" or src[origin].kind != "file" or origin in fault.touched or \
-                    op.in_place or op.hardlinks:
+            now, rested = after_dst.get(path), origin in after_src and not differ(src[origin], after_src[origin])
+            if now is None:
+                if code == 0 and rested and op.verb != "mv" and self.missing(model, src, after_dst, path):
+                    wrong.append(f"{path} is missing, source {src[origin]}")
+                continue
+            if now.kind != "file" or src[origin].kind != "file" or origin in fault.touched or op.in_place:
+                continue
+            if op.hardlinks and src[origin].nlink > 1:
                 continue
             versions = {src[origin].sum, *fault.versions.get(origin, [])}
             versions |= {contents for _, contents in linkable(op, path, src[origin])}
@@ -164,15 +179,19 @@ class Judge:
         # The source rests now, so the same command has to copy what it is.
         code, text = self.execute()
         self.say(f"again: exit {code}\n{text[:3000]}")
+        _, final, outside = self.look()
+        wrong += ["again: " + w for w in self.judge_surroundings(code, outside)]
         named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
         if any(path and path not in after_src for path in named):
             return "source gone", wrong
         if code != 0:
             return "failure, and again", wrong
-        final = self.look()[1]
-        for path, origin in expect(op, after_src, after_dst).origin.items():
+        again = expect(op, after_src, after_dst)
+        for path, origin in again.origin.items():
             new, was, between, now = after_src[origin], dst.get(path), after_dst.get(path), final.get(path)
-            if new.kind != "file" or op.hardlinks:
+            if now is None and self.missing(again, after_src, final, path):
+                wrong.append(f"again: {path} is missing, source {new}")
+            if now is None or new.kind != "file" or (op.hardlinks and new.nlink > 1):
                 continue
             # A file that seems unchanged by its size and time is left alone.
             # Two versions made shortly after another can look the same there, too.
@@ -180,7 +199,7 @@ class Judge:
             if any(old is not None and old.kind == "file" and old.size == new.size and
                    same_time(op, old.mtime, new.mtime) for old in earlier):
                 continue
-            if now is None or now.sum != new.sum and identity(now) not in linkable(op, path, new):
+            if now.sum != new.sum and identity(now) not in linkable(op, path, new):
                 wrong.append(f"again: {path} is {now}, source {new}, was {between} in between")
         return kind, wrong
 

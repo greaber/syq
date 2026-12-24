@@ -72,9 +72,8 @@ scripts/random-copies.py --seed N [the same options] -v      # one case again
 `--help` explains routes and faults. Look into every case it calls wrong: the
 model covers only what it knows, so some are its own mistakes, and fixing
 those keeps it useful. Injected errors can also be unlike any real one, such
-as a lookup that finds nothing where there is a file. When a new option or
-behavior changes what a copy leaves, teach the model in the same PR. CI runs
-only the checks of the tester itself. A fault strikes at a certain time or
+as a lookup that finds nothing where there is a file. CI runs only the checks
+of the tester itself. A fault strikes at a certain time or
 call, so on a busy machine a case may need several tries to fail again.
 
 ## The `dispatched-checks` merge gate

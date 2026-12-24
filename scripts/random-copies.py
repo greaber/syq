@@ -38,8 +38,10 @@ from pathlib import Path
 import pwd
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -127,9 +129,9 @@ def sandbox(options, number):
     """Start this script once more, as a worker in namespaces of its own."""
     disks = []
     for n, place in enumerate(options.places):
-        disks.append((f"/mnt/{n}", place / f"syq-random-copies-{os.getpid()}-{number}"))
-        disks[-1][1].mkdir()
-    options.scratch += [disk for _, disk in disks]
+        disk = Path(tempfile.mkdtemp(prefix="syq-random-copies-", dir=place))
+        options.scratch.append(disk)
+        disks.append((f"/mnt/{n}", disk))
     # Nothing but the data is writable.
     setup = ["set -e", "ip link set lo up", "mount --make-rprivate /",
              "mount -o remount,bind,ro=recursive /",
@@ -200,6 +202,8 @@ def main():
         options.jobs = 1
     options.places, options.scratch = [place.resolve(strict=True) for place in options.places], []
     totals, records, lock = collections.Counter(), [], threading.Lock()
+    found = ROOT / f"target/random-copies/{options.base}.ndjson"
+    found.parent.mkdir(parents=True, exist_ok=True)
 
     def follow(process):
         for line in process.stdout:
@@ -208,18 +212,27 @@ def main():
                 totals[record["verb"], record["route"], record["kind"]] += 1
                 if "text" in record:
                     records.append(record)
+                    with found.open("a") as out:
+                        out.write(line)
 
-    workers = [sandbox(options, number) for number in range(options.jobs)]
-    threads = [threading.Thread(target=follow, args=(worker,)) for worker in workers]
+    workers, threads, broken = [], [], 0
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(1))
     try:
-        for thread in threads:
-            thread.start()
+        for number in range(options.jobs):
+            workers.append(sandbox(options, number))
+            threads.append(threading.Thread(target=follow, args=(workers[-1],), daemon=True))
+            threads[-1].start()
         for thread in threads:
             thread.join()
+        broken = sum(worker.wait() != 0 for worker in workers)
     finally:
+        # A second signal must not keep this from cleaning up.
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_IGN)
         for worker in workers:
-            worker.terminate()
-        broken = [worker for worker in workers if worker.wait() not in (0, -15)]
+            worker.kill()  # and with it all processes of its sandbox
+            worker.wait()
         for path in options.scratch:
             subprocess.run(["chmod", "-R", "u+rwX", path], stderr=subprocess.DEVNULL)
             shutil.rmtree(path)
@@ -230,13 +243,10 @@ def main():
     for record in [*wrong[:5], *errors[:2]]:
         report(record)
     if records:
-        found = ROOT / f"target/random-copies/{options.base}.ndjson"
-        found.parent.mkdir(parents=True, exist_ok=True)
-        found.write_text("".join(json.dumps(record) + "\n" for record in records))
         print(f"\nFailures to look at: {found}")
     print(f"{sum(totals.values())} cases, {len(wrong)} wrong, {len(errors)} errors of the tester")
     if broken:
-        raise ToolError(f"{len(broken)} sandboxes failed")
+        raise ToolError(f"{broken} sandboxes failed")
     return bool(wrong or errors)
 
 
