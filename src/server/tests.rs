@@ -1840,7 +1840,8 @@ fn a_refused_tcp_connection_ends_in_order() {
     std::thread::sleep(Duration::from_millis(50));
     let mut replies = Vec::new();
     (&client).read_to_end(&mut replies).unwrap();
-    client.shutdown(std::net::Shutdown::Both).unwrap();
+    // macOS refuses `Both` once the server has ended its side.
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     let error = serving.join().unwrap().unwrap_err();
     assert!(error.to_string().contains("control role"), "{error:#}");
     let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
