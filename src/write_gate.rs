@@ -175,11 +175,27 @@ pub(crate) struct FileWrites {
     /// The held file's length, which stays the one others find by its inode
     /// for as long as any connection caches the file.
     length: OnceLock<Arc<Length>>,
+    /// The first error that closing one of the file's descriptors reported.
+    close_error: Mutex<Option<i32>>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
 
 impl FileWrites {
+    /// Close `file`, a descriptor of the file, and return the first error that
+    /// closing one of them ever reported. One descriptor is closed at a time, so
+    /// that none finds nothing to report while another is still being told.
+    pub(crate) fn close(&self, file: File) -> io::Result<()> {
+        let mut first = self
+            .close_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = close(file) {
+            first.get_or_insert(error.raw_os_error().unwrap_or(libc::EIO));
+        }
+        first.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
+    }
+
     /// Hold a file with this `length`, declared `size` bytes long.
     pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
         length.alone().declare(size);
@@ -190,6 +206,15 @@ impl FileWrites {
     /// it since.
     pub(crate) fn keep(&self, length: Arc<Length>) {
         let _ = self.length.set(length);
+    }
+
+    /// The first error that closing one of the file's descriptors ever reported.
+    pub(crate) fn closed(&self) -> io::Result<()> {
+        let first = self
+            .close_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        first.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
     }
 
     pub(crate) fn redeclare_length(&self, size: u64) {
@@ -216,15 +241,140 @@ impl FileWrites {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many of this thread's next closes report an error.
+    pub(crate) static FAIL_CLOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Close `file` and return what that reports.
+pub(crate) fn close(file: File) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    #[cfg(debug_assertions)]
+    let test_error = first_close_error_for_test(&file);
+    // SAFETY: into_raw_fd transfers ownership. Close exactly once: retrying an
+    // interrupted close can close a descriptor reused by another thread.
+    if unsafe { libc::close(file.into_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(debug_assertions)]
+    if let Some(error) = test_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// As a FUSE filesystem that could not store what was written: the first close of
+/// each file longer than `SYQ_TEST_FAIL_FIRST_CLOSE` bytes reports it, and no
+/// later one does.
+#[cfg(debug_assertions)]
+fn first_close_error_for_test(file: &File) -> Option<io::Error> {
+    #[cfg(test)]
+    if let Some(left) = FAIL_CLOSES.get().checked_sub(1) {
+        FAIL_CLOSES.set(left);
+        return Some(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    use std::collections::HashSet;
+    static REPORTED: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+    let longer_than: u64 = std::env::var("SYQ_TEST_FAIL_FIRST_CLOSE")
+        .ok()?
+        .parse()
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let first = metadata.len() > longer_than
+        && REPORTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((metadata.dev(), metadata.ino()));
+    first.then(|| io::Error::from_raw_os_error(libc::ENOSPC))
+}
+
+/// A descriptor of a file the receiver writes for a copy, or of any it caches.
+/// SMB, FUSE and other filesystems report that a write failed when a descriptor
+/// is next closed, whichever that is, and then no more. So whatever closes one
+/// of a held file, its error stays with the file, and Finalize finds it there
+/// (`FileWrites::close`). Only what a program that syq starts is told, as it
+/// closes the descriptors it got, is lost.
+#[derive(Debug)]
+pub(crate) struct HeldFile {
+    /// Taken only when it is closed.
+    file: Option<File>,
+    writes: Option<InUse>,
+}
+
+/// A file that nothing was written to through another descriptor yet.
+impl From<File> for HeldFile {
+    fn from(file: File) -> Self {
+        Self {
+            file: Some(file),
+            writes: Some(InUse::default()),
+        }
+    }
+}
+
+impl HeldFile {
+    /// Another descriptor of the file, which counts as a use of it too.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: Some(File::try_clone(self)?),
+            writes: self.writes.clone(),
+        })
+    }
+
+    pub(crate) fn writes(&self) -> Option<&InUse> {
+        self.writes.as_ref()
+    }
+
+    /// The descriptor alone, for a caller that closes it itself.
+    pub(crate) fn into_file(mut self) -> File {
+        self.file.take().expect("the descriptor is open")
+    }
+
+    /// Close it, and return the first error that closing a descriptor of the
+    /// file ever reported.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn close(mut self) -> io::Result<()> {
+        self.close_once()
+    }
+
+    fn close_once(&mut self) -> io::Result<()> {
+        match (self.file.take(), &self.writes) {
+            (Some(file), Some(writes)) => writes.close(file),
+            (Some(file), None) => close(file),
+            (None, _) => Ok(()),
+        }
+    }
+}
+
+impl std::ops::Deref for HeldFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        self.file.as_ref().expect("the descriptor is open")
+    }
+}
+
+impl std::ops::DerefMut for HeldFile {
+    fn deref_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("the descriptor is open")
+    }
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        let _ = self.close_once();
+    }
+}
+
 pub(crate) struct CachedFile {
-    file: File,
+    /// For a file the receiver holds for a copy, with a share of its use count,
+    /// which keeps it held while this descriptor is cached.
+    file: HeldFile,
     /// The file's write gate, or `None` where writes are not serialized.
     #[cfg(any(target_os = "linux", test))]
     gate: OnceLock<Option<Arc<Mutex<()>>>>,
-    /// For a file the receiver holds for a copy, a share of its use count,
-    /// which keeps it held while this descriptor is cached.
-    _in_use: Option<InUse>,
-    /// For such a file, the size declared for it (`fsops::stages`).
+    /// For a held file, the size declared for it (`fsops::stages`).
     declared: Option<u64>,
     source_extents: crate::sparse::SourceExtents,
     dense_holes: OnceLock<crate::sparse::HoleWrite>,
@@ -234,11 +384,17 @@ pub(crate) struct CachedFile {
 
 impl CachedFile {
     pub(crate) fn new(file: File) -> Self {
+        Self::with(HeldFile {
+            file: Some(file),
+            writes: None,
+        })
+    }
+
+    fn with(file: HeldFile) -> Self {
         Self {
             file,
             #[cfg(any(target_os = "linux", test))]
             gate: OnceLock::new(),
-            _in_use: None,
             declared: None,
             source_extents: Default::default(),
             dense_holes: OnceLock::new(),
@@ -257,11 +413,10 @@ impl CachedFile {
 
     /// A descriptor of a file the receiver holds, `declared` bytes long,
     /// with a share of its use count.
-    pub(crate) fn held(file: File, in_use: InUse, declared: u64) -> Self {
+    pub(crate) fn held(file: HeldFile, declared: u64) -> Self {
         Self {
-            _in_use: Some(in_use),
             declared: Some(declared),
-            ..Self::new(file)
+            ..Self::with(file)
         }
     }
 
@@ -272,15 +427,11 @@ impl CachedFile {
 
     /// The length of a held file.
     pub(crate) fn length(&self) -> Option<&Length> {
-        self._in_use.as_ref().and_then(|in_use| in_use.length())
+        self.file.writes().and_then(|writes| writes.length())
     }
 
-    pub(crate) fn file(&self) -> &File {
+    pub(crate) fn file(&self) -> &HeldFile {
         &self.file
-    }
-
-    pub(crate) fn into_file(self) -> File {
-        self.file
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -338,7 +489,7 @@ impl CachedFile {
         #[cfg(target_os = "macos")]
         // A different connection can send dense data into a formerly sparse
         // range. It must withdraw any remembered hole before writing too.
-        if let Some(growth) = self._in_use.as_ref().and_then(|held| held.growth.get()) {
+        if let Some(growth) = self.file.writes().and_then(|held| held.growth.get()) {
             let end = _offset
                 .checked_add(_len)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
@@ -350,7 +501,7 @@ impl CachedFile {
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_fs(&self) -> Option<u32> {
         *self.stage_fs.get_or_init(|| {
-            crate::fsops::file_system_of(&self.file)
+            crate::fsops::file_system_of(&*self.file)
                 .ok()
                 .map(|fs| fs.magic())
         })
@@ -477,11 +628,11 @@ mod tests {
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("file");
         let file = File::create(&path).unwrap();
-        let in_use = InUse::default();
-        in_use.growing();
+        let file = HeldFile::from(file);
+        file.writes().unwrap().growing();
         let end = 64 << 10;
-        let sparse = CachedFile::held(file.try_clone().unwrap(), in_use.clone(), end + 4);
-        let dense = CachedFile::held(file, in_use, end + 4);
+        let sparse = CachedFile::held(file.try_clone().unwrap(), end + 4);
+        let dense = CachedFile::held(file, end + 4);
         sparse
             .write_sparse_range_at(0, end, &[], true, true, false)
             .unwrap();

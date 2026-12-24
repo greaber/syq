@@ -6071,6 +6071,7 @@ impl Planner<'_> {
                 attempt: u32::from(retry),
                 inplace,
                 wrote_in_place: false,
+                not_cloned: false,
                 in_place_refusal,
                 scanned,
             },
