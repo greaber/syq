@@ -31,6 +31,8 @@ pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod blocked_port;
 mod kept_login;
+mod mark;
+mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
 mod tcp_socket;
@@ -2860,6 +2862,19 @@ pub(crate) struct RequestedTcpListener {
     udp: Option<udp::RequestedUdp>,
 }
 
+impl RequestedTcpListener {
+    /// It is for the data of files, which the server sends if it has the `source`.
+    pub(crate) fn for_files(mut self, source: bool) -> Self {
+        let way = if source {
+            slow_udp::Way::FromServer
+        } else {
+            slow_udp::Way::ToServer
+        };
+        self.udp.iter_mut().for_each(|udp| udp.way = Some(way));
+        self
+    }
+}
+
 enum TcpListenReply {
     Pending(PendingReply),
     /// Named destinations set up their reverse listener at once.
@@ -5059,12 +5074,12 @@ fn probe_candidates(
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
-    let udp = udp.and_then(|listener| {
-        let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
-        Some((listener, probes))
+    let udp = udp.and_then(|mut listener| {
+        let choice = listener.probe(resolved.iter().flatten().copied(), wait)?;
+        Some((listener, choice))
     });
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again)?;
-    let udp = udp.and_then(|(listener, probes)| {
+    let udp = udp.and_then(|(listener, choice)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
         let chosen = select_tcp_candidates(candidates.clone());
@@ -5074,7 +5089,7 @@ fn probe_candidates(
             .flat_map(|(_, addresses)| addresses)
             .filter(|address| accepted.contains(address))
             .collect();
-        (!addresses.is_empty()).then(|| UdpRoute::new(listener, probes, addresses))
+        (!addresses.is_empty()).then(|| UdpRoute::new(listener, choice, addresses))
     });
     Ok(ProbedRoutes {
         candidates,

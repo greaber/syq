@@ -15,6 +15,7 @@ pub use syq_proto::{compression, hashing, tcp_records, udp, wire_budget};
 pub mod payload;
 pub(crate) use payload::{FrameBuffer, Payload};
 
+use crate::compression::Content;
 use crate::descriptor_broker::{DescriptorTicket, RegisteredRootId};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -2441,6 +2442,8 @@ pub(crate) enum WireResponse<Data> {
     },
     UdpListening {
         port: u16,
+        /// Where the client's SSH connection comes from, as seen from here.
+        client: Option<std::net::IpAddr>,
     },
     /// The peer understood the requested per-socket override but its kernel
     /// could not honor it. Keep this distinct from ordinary TCP reachability
@@ -3052,11 +3055,8 @@ pub(crate) trait SizeHint {
     fn direct_payload(&self) -> bool {
         false
     }
-    /// It carries part of one file that is too large for a group of files, and
-    /// others like it follow. Their size, not that of any span of data in them,
-    /// is what fills a connection.
-    fn is_part_of_file(&self) -> bool {
-        false
+    fn content(&self) -> Content {
+        Content::Other
     }
 }
 
@@ -3089,13 +3089,13 @@ impl SizeHint for Request {
             _ => false,
         }
     }
-    fn is_part_of_file(&self) -> bool {
-        matches!(
-            self,
+    fn content(&self) -> Content {
+        match self {
             Request::WriteRange { .. }
-                | Request::WriteSparseRange { .. }
-                | Request::PatchData { .. }
-        )
+            | Request::WriteSparseRange { .. }
+            | Request::PatchData { .. } => Content::PartOfFile,
+            _ => Content::Other,
+        }
     }
     fn frame_limit(&self) -> usize {
         match self {
@@ -3321,8 +3321,15 @@ impl SizeHint for Response {
             _ => false,
         }
     }
-    fn is_part_of_file(&self) -> bool {
-        matches!(self, Response::Block { .. } | Response::SparseBlock { .. })
+    fn content(&self) -> Content {
+        match self {
+            Response::Block { .. } | Response::SparseBlock { .. } => Content::PartOfFile,
+            // The contents of small files that go along with it are few.
+            Response::ScanBatch(_) | Response::ScanContents(_) | Response::TreeRows(_) => {
+                Content::Listing
+            }
+            _ => Content::Other,
+        }
     }
     fn frame_limit(&self) -> usize {
         match self {
@@ -3619,7 +3626,7 @@ impl<W: Write> FrameWriter<W> {
             })?;
             return self.w.flush();
         }
-        self.compression.set_large_file(msg.is_part_of_file());
+        self.compression.set_content(msg.content());
         let payload = Self::serialize(msg)?;
         self.write_payload(payload)
     }
@@ -3638,7 +3645,7 @@ impl<W: Write> FrameWriter<W> {
             return self.write_msg(&msg);
         }
         self.write_preamble()?;
-        self.compression.set_large_file(msg.is_part_of_file());
+        self.compression.set_content(msg.content());
         let payload = Self::serialize(&msg)?;
         drop(msg);
         self.write_payload(payload)
@@ -3653,7 +3660,7 @@ impl<W: Write> FrameWriter<W> {
         }
         let payload = if self.compress {
             self.write_preamble()?;
-            self.compression.set_large_file(true);
+            self.compression.set_content(Content::PartOfFile);
             Some(Self::serialize(&req)?)
         } else {
             self.write_msg(&req)?;

@@ -2640,6 +2640,8 @@ printf '%s\n' "$*" >> "$FAKE_RSH_LOG""#,
         .unwrap();
     assert_output_ok(&first);
     assert!(!first.stdout.is_empty(), "{first:?}");
+    // The first command's own session must not authenticate either, so only an
+    // option that nothing but the pool passes tells that its helper is there.
     wait_for(
         "the approved completion pool's first helper",
         std::time::Duration::from_secs(10),
@@ -2647,7 +2649,9 @@ printf '%s\n' "$*" >> "$FAKE_RSH_LOG""#,
             fs::read_to_string(t.path("rsh.log"))
                 .unwrap_or_default()
                 .lines()
-                .any(|line| line.contains("PubkeyAuthentication=no") && line.contains("--server"))
+                .any(|line| {
+                    line.contains("GSSAPIDelegateCredentials=no") && line.contains("--server")
+                })
         },
     );
     // The existing pool inherited no prohibition. Only this invocation must

@@ -788,6 +788,9 @@ impl Controller {
             self.deviation = (3 * self.deviation + off) / 4;
             self.round_trip = (7 * self.round_trip + round_trip) / 8;
         } else {
+            // The next packets were to wait for the round trip assumed until now.
+            // The real one has just passed.
+            self.next_send = self.next_send.min(now);
             self.measured_round_trip = true;
             self.min_round_trip = round_trip;
             self.round_trip = round_trip;

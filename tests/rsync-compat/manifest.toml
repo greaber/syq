@@ -260,7 +260,7 @@ baseline = "pass"
 platforms = ["linux", "macos"]
 tags = ["local", "resume", "partial-files"]
 requirements = ["signals", "bandwidth limiting"]
-note = "An interrupted transfer leaves SYQ's private partial; a rerun completes a fresh file using checked candidate bytes."
+note = "An interrupted transfer leaves SYQ's private partial; a rerun completes the file and removes the partial, or reports it if another program could still be writing it."
 
 [[tests]]
 name = "protected-regular"

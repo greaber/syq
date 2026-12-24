@@ -26,6 +26,20 @@ fn clock(id: libc::clockid_t) -> Time {
     time.tv_sec as Time * super::SECOND + time.tv_nsec as Time
 }
 
+/// The time, and how far the wall clock is ahead of the one it is from.
+///
+/// This thread can lose its processor between the two. The wall clock comes
+/// first, so that a time converted with this can then only be too late, as if a
+/// packet had been held up on its way. If packets seemed to arrive too early, the
+/// sender would take the path to be shorter than it is, and send next to nothing
+/// until it looks again, up to ten seconds later.
+#[cfg(target_os = "linux")]
+fn read_clocks(wall: impl FnOnce() -> Time, now: impl FnOnce() -> Time) -> (Time, Time) {
+    let wall = wall();
+    let now = now();
+    (now, wall.wrapping_sub(now))
+}
+
 fn new_socket(address: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(
         Domain::for_address(address),
@@ -450,9 +464,8 @@ impl Receiver {
             };
         }
         let count = count as usize;
-        let now = now();
         // The kernel stamps packets with the wall clock.
-        let ahead = clock(libc::CLOCK_REALTIME).wrapping_sub(now);
+        let (now, ahead) = read_clocks(|| clock(libc::CLOCK_REALTIME), now);
         for (index, data) in self.data.chunks_exact_mut(DATAGRAM).take(count).enumerate() {
             let length = messages[index].msg_len as usize;
             let details = read_control(&messages[index].msg_hdr);
@@ -660,6 +673,29 @@ pub(super) fn wait(sockets: &mut [libc::pollfd], limit: Time) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_packet_never_seems_to_arrive_before_it_did() {
+        const MILLISECOND: Time = super::super::MILLISECOND;
+        // The wall clock can be ahead of the other one or behind it.
+        for ahead in [1_798_000_000 * super::super::SECOND, 0, Time::MAX - 5] {
+            for lost in [0, 1, 12 * MILLISECOND] {
+                let time = std::cell::Cell::new(100 * MILLISECOND);
+                // Whichever is read first, the thread loses its processor then.
+                let read = |ahead: Time| {
+                    let clock = time.get().wrapping_add(ahead);
+                    time.set(time.get() + lost);
+                    clock
+                };
+                let arrived = 99 * MILLISECOND;
+                let stamp = arrived.wrapping_add(ahead);
+                let (now, ahead) = read_clocks(|| read(ahead), || read(0));
+                let seems = stamp.wrapping_sub(ahead);
+                assert!((arrived..=now).contains(&seems), "{lost}: {seems} by {now}");
+            }
+        }
+    }
 
     fn receive_all(receiver: &mut Receiver, socket: &UdpSocket, bytes: usize) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
