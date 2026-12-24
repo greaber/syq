@@ -84,6 +84,9 @@ impl Link {
     }
 }
 
+/// Starts and ends.
+type Ranges = Vec<(u64, u64)>;
+
 /// How far one version of the file has been listed.
 #[derive(Default)]
 struct Listing {
@@ -100,7 +103,7 @@ struct Unit {
     start: u64,
     end: u64,
     /// Parts of it that went to the other ranges of the file.
-    given: Vec<(u64, u64)>,
+    given: Ranges,
     waiting: usize,
     reused: u64,
     sent: u64,
@@ -110,7 +113,7 @@ struct Unit {
 
 impl Unit {
     /// What the search has to answer for.
-    fn own(&self) -> Vec<(u64, u64)> {
+    fn own(&self) -> Ranges {
         let mut own = Vec::new();
         let mut at = self.start;
         for &(start, end) in &self.given {
@@ -138,7 +141,7 @@ enum FromSource {
 enum FromDestination {
     Staged,
     List { to: u64 },
-    Seeded { unit: u64, found: Vec<(u64, u64)> },
+    Seeded { unit: u64, found: Ranges },
     Written { unit: u64, bytes: u64 },
 }
 
@@ -276,7 +279,7 @@ impl Search {
 
 /// Divide what a window lacks into short ranges to send here and long ones,
 /// which begin and end where a comparison block may.
-fn divide(missing: &[(u64, u64)], size: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+fn divide(missing: &[(u64, u64)], size: u64) -> (Ranges, Ranges) {
     let (mut short, mut long) = (Vec::new(), Vec::new());
     for &(start, end) in missing {
         let inner = start.next_multiple_of(UNIT);
