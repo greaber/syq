@@ -682,6 +682,17 @@ impl Root {
         crate::fs_caps::leases_show_writers(file)
     }
 
+    /// `FileSystem::may_understate_sizes` for a file on device `dev` beneath
+    /// this root, where anything can be mounted.
+    pub fn may_understate_sizes_on(&self, dev: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        let may = self.type_facts().may_understate_sizes();
+        #[cfg(not(target_os = "linux"))]
+        let may = crate::fs_caps::file_system_of(&self.directory)
+            .map_or(true, |file_system| file_system.may_understate_sizes());
+        may || dev != self.identity.dev
+    }
+
     #[cfg(target_os = "linux")]
     pub fn on_nfs(&self) -> bool {
         self.type_facts().magic == libc::NFS_SUPER_MAGIC as u32

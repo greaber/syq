@@ -467,6 +467,13 @@ impl FsOps {
             )?;
         }
         let mut entries = self.stat_many_unadorned_request(paths, sources, follow, read_here)?;
+        if let Some(sources) = sources {
+            for (source, entry) in sources.iter().zip(&entries) {
+                if let Some(entry) = entry.as_ref().filter(|entry| entry.size == 0) {
+                    self.refuse_understated_size(source, entry)?;
+                }
+            }
+        }
         if !self.inode_preservation.any() {
             return Ok(entries);
         }
@@ -483,6 +490,43 @@ impl FsOps {
         self.capture_found(paths, sources, follow, readers, &mut entries)?;
         Ok(entries)
     }
+}
+
+impl FsOps {
+    /// `refuse_understated_size` for a source seen as `entry`, where its size may
+    /// not be right. One that can't be opened is taken to be empty, as anywhere.
+    fn refuse_understated_size(&self, source: &RegisteredPath, entry: &Entry) -> Result<()> {
+        if entry.kind != Kind::File {
+            return Ok(());
+        }
+        let target = self.registered_source_target(source)?;
+        if !target.root.may_understate_sizes_on(entry.dev) {
+            return Ok(());
+        }
+        match open_registered_source(&target, self.inode_preservation.open_noatime) {
+            Ok(file) => refuse_understated_size(&file),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Fail if `file`, whose size is 0, holds something all the same. Nothing reads
+/// it otherwise: the copy would be empty, and a move would then remove the file.
+pub(crate) fn refuse_understated_size(file: &File) -> Result<()> {
+    // Some files in `/proc` would wait for something to happen.
+    // SAFETY: the descriptor is open, and only its own flags change.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let found = loop {
+        match file.read_at(&mut [0], 0) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            found => break found,
+        }
+    };
+    anyhow::ensure!(
+        !matches!(found, Ok(1)),
+        "its size is shown as 0, but it has contents; copy it from a pipe instead (--src-fd 0)"
+    );
+    Ok(())
 }
 
 const LOCAL_READERS: usize = 8;
