@@ -122,15 +122,40 @@ impl Known {
                 continue;
             }
             // Only signs that stand for whole words come to more.
+            let mut buffer = [0; 4];
+            let part = match korean(part) {
+                Some(letter) => {
+                    buffer[0] = letter;
+                    &buffer[..1]
+                }
+                None => part.encode_utf8(&mut buffer).as_bytes(),
+            };
             let at = usize::from(known.len);
-            if let Some(room) = known.text.get_mut(at..at + part.len_utf8()) {
-                part.encode_utf8(room);
-                known.len += room.len() as u8;
+            if let Some(room) = known.text.get_mut(at..at + part.len()) {
+                room.copy_from_slice(part);
+                known.len += part.len() as u8;
             }
         }
         known
     }
 }
+
+/// A byte for each letter that Korean syllables consist of: consonants at the start,
+/// vowels, and consonants at the end from 1 on. No other letter starts with one of these
+/// in UTF-8, but for a control character.
+fn korean(letter: char) -> Option<u8> {
+    let (kind, first) = match letter {
+        '\u{1100}'..='\u{1112}' => (FIRST, '\u{1100}'),
+        '\u{1161}'..='\u{1175}' => (VOWEL, '\u{1161}'),
+        '\u{11a8}'..='\u{11c2}' => (LAST, '\u{11a7}'),
+        _ => return None,
+    };
+    Some(kind + (letter as u32 - first as u32) as u8)
+}
+
+const FIRST: u8 = 0x7f;
+const VOWEL: u8 = FIRST + 19;
+const LAST: u8 = VOWEL + 20;
 
 /// Whether `letter` shows nothing by itself, so that some file systems leave it
 /// out of names (`Default_Ignorable_Code_Point`).
@@ -156,6 +181,26 @@ fn mixed(number: u64) -> u64 {
 fn word(bytes: &[u8], at: usize) -> Option<u64> {
     let bytes = bytes.get(at..at + 8)?;
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The letter beyond ASCII that starts at `at`, if `bytes` are text there.
+#[inline]
+fn letter_at(bytes: &[u8], at: usize) -> Option<char> {
+    let first = u32::from(bytes[at]);
+    let next = |place| {
+        let byte = *bytes.get(at + place)?;
+        (byte & 0xc0 == 0x80).then_some(u32::from(byte & 0x3f))
+    };
+    let (letter, len) = match first {
+        0xc0..=0xdf => ((first & 0x1f) << 6 | next(1)?, 2),
+        0xe0..=0xef => ((first & 0x0f) << 12 | next(1)? << 6 | next(2)?, 3),
+        0xf0..=0xf7 => {
+            let start = (first & 0x07) << 18 | next(1)? << 12;
+            (start | next(2)? << 6 | next(3)?, 4)
+        }
+        _ => return None,
+    };
+    char::from_u32(letter).filter(|letter| letter.len_utf8() == len)
 }
 
 /// The eight bytes of `word` with ASCII letters in lower case.
@@ -193,8 +238,7 @@ impl Alike {
         let mut bytes = name;
         if !name.is_ascii() {
             // What is no text can only be one with another in its ASCII part.
-            if let Ok(text) = std::str::from_utf8(name) {
-                let (len, marks) = self.spell(text);
+            if let Some((len, marks)) = self.spell(name) {
                 number = number.wrapping_add(marks);
                 bytes = &self.text[..len];
             }
@@ -216,11 +260,10 @@ impl Alike {
         mixed(number ^ bytes.len() as u64)
     }
 
-    /// Put into `text` what `name` comes to, but for capitals in ASCII. Returns how
-    /// long that is, and the sum of the marks.
-    fn spell(&mut self, name: &str) -> (usize, u64) {
+    /// Put into `text` what a name comes to, but for capitals in ASCII. Returns how long
+    /// that is, and the sum of the marks. None if `bytes` are no text.
+    fn spell(&mut self, bytes: &[u8]) -> Option<(usize, u64)> {
         const PLACES: usize = 2048;
-        let bytes = name.as_bytes();
         // No letter has less than two bytes.
         let room = bytes.len() * Known::MOST / 2 + Known::MOST;
         if self.text.len() < room {
@@ -243,34 +286,24 @@ impl Alike {
                 to += 1;
                 continue;
             }
-            let letter = name[from..].chars().next();
-            let letter = letter.expect("there are more bytes");
+            let letter = letter_at(bytes, from)?;
             let start = from;
             from += letter.len_utf8();
             match letter {
                 // Chinese characters have no case or accent.
                 '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2f7ff}' | '\u{30000}'..='\u{3ffff}' => {
-                    self.text[to..to + from - start].copy_from_slice(&bytes[start..from]);
-                    to += from - start;
+                    let len = from - start;
+                    self.text[to..to + len].copy_from_slice(&bytes[start..from]);
+                    to += len;
                 }
                 // Korean syllables consist of two or three letters.
                 '\u{ac00}'..='\u{d7a3}' => {
-                    let index = u32::from(letter) - 0xac00;
-                    let last = index % 28;
-                    let letters = [
-                        0x1100 + index / 588,
-                        0x1161 + index % 588 / 28,
-                        0x11a7 + last,
-                    ];
-                    for letter in &letters[..2 + usize::from(last != 0)] {
-                        let bytes = [
-                            0xe1,
-                            0x80 | (letter >> 6 & 0x3f) as u8,
-                            0x80 | (letter & 0x3f) as u8,
-                        ];
-                        self.text[to..to + 3].copy_from_slice(&bytes);
-                        to += 3;
-                    }
+                    let index = letter as u32 - 0xac00;
+                    let last = (index % 28) as u8;
+                    let vowel = VOWEL + (index % 588 / 28) as u8;
+                    let letters = [FIRST + (index / 588) as u8, vowel, LAST + last];
+                    self.text[to..to + 3].copy_from_slice(&letters);
+                    to += 2 + usize::from(last != 0);
                 }
                 _ => {
                     if self.known.is_empty() {
@@ -286,7 +319,7 @@ impl Alike {
                 }
             }
         }
-        (to, marks)
+        Some((to, marks))
     }
 }
 
@@ -305,6 +338,9 @@ pub(super) enum Way {
 
 impl Way {
     pub(super) fn between(one: &[u8], other: &[u8]) -> Option<Self> {
+        if one.is_ascii() && other.is_ascii() {
+            return one.eq_ignore_ascii_case(other).then_some(Self::Case(1));
+        }
         let text = |name| std::str::from_utf8(name).ok();
         let (one, other) = (text(one)?, text(other)?);
         // A file system may take a name with a letter that it does not know for
@@ -315,10 +351,11 @@ impl Way {
         let mut alphabets = 0;
         let mut letters = one.chars().zip(other.chars());
         let in_case = letters.all(|(one, other)| {
-            let alphabet = [one, other].map(alphabet);
-            if one != other {
-                alphabets |= alphabet[0];
+            if one == other {
+                return true;
             }
+            let alphabet = [one, other].map(alphabet);
+            alphabets |= alphabet[0];
             alphabet[0] == alphabet[1] && one.to_lowercase().eq(other.to_lowercase())
         });
         if in_case && one.chars().count() == other.chars().count() {
@@ -326,10 +363,17 @@ impl Way {
         }
         // One by one, since not all put accents in order.
         let decomposer = DecomposingNormalizerBorrowed::new_nfd();
-        let decomposed = |letter| decomposer.normalize_iter(std::iter::once(letter));
-        let one = one.chars().flat_map(decomposed);
-        let same = one.eq(other.chars().flat_map(decomposed));
-        same.then_some(Self::Composition)
+        let decomposed = |name: &str| {
+            let mut letters = String::with_capacity(2 * name.len());
+            for letter in name.chars() {
+                match letter.is_ascii() {
+                    true => letters.push(letter),
+                    false => letters.extend(decomposer.normalize_iter(std::iter::once(letter))),
+                }
+            }
+            letters
+        };
+        (decomposed(one) == decomposed(other)).then_some(Self::Composition)
     }
 
     /// How all of `names` differ from each other.
@@ -371,7 +415,7 @@ fn alphabet(letter: char) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{spelling, Alike, Way};
+    use super::{letter_at, spelling, Alike, Way};
 
     #[test]
     fn names_that_are_one_somewhere_get_one_number() {
@@ -458,6 +502,35 @@ mod tests {
                 number(1, format!("{:x<length$}{count:04}.jpg", "").into());
                 number(1, format!("\u{e9}{:x<length$}{count:04}", "").into());
             }
+        }
+    }
+
+    #[test]
+    fn letters_are_read_from_text_only() {
+        let letters = (0x80..=0x10ffff).filter_map(char::from_u32);
+        for letter in letters.step_by(7) {
+            let mut bytes = [0; 4];
+            let bytes = letter.encode_utf8(&mut bytes).as_bytes();
+            assert_eq!(letter_at(bytes, 0), Some(letter));
+            assert_eq!(letter_at(&bytes[..bytes.len() - 1], 0), None);
+        }
+        // Any two bytes, and others that look like a letter.
+        for two in 0x8000..=u16::MAX {
+            let bytes = two.to_be_bytes();
+            let text = std::str::from_utf8(&bytes).ok();
+            let letter = text.and_then(|text| text.chars().next());
+            assert_eq!(letter_at(&bytes, 0), letter, "{bytes:x?}");
+        }
+        for bytes in [
+            &b"\xe0\x80\x80"[..],
+            b"\xed\xa0\x80",
+            b"\xf0\x80\x80\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xe2\x28\xa1",
+            b"\xfc\x80\x80\x80\x80\x80",
+        ] {
+            assert!(std::str::from_utf8(bytes).is_err());
+            assert_eq!(letter_at(bytes, 0), None, "{bytes:x?}");
         }
     }
 

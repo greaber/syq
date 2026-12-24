@@ -565,7 +565,18 @@ impl Looks {
     fn add_all<'a>(&mut self, table: &Table, path: impl Fn(u32) -> &'a [u8]) {
         let mut others = table.others.clone();
         others.sort_unstable();
+        // Most are pairs, and one look answers for many of them.
+        let mut pairs = HashMap::new();
         for others in others.chunk_by(|one, other| one.0 == other.0) {
+            let pair = match others {
+                [(first, other)] => PairOf::names(table.at(*first), table.at(*other)),
+                _ => None,
+            };
+            if let Some(look) = pair.and_then(|pair| pairs.get(&pair)) {
+                let look: &mut Look = &mut self.looks[*look];
+                look.more += 1;
+                continue;
+            }
             let places = std::iter::once(others[0].0).chain(others.iter().map(|(_, at)| *at));
             // Directories that are one get what both hold, and the copy fails if a file
             // is one with a directory.
@@ -578,13 +589,14 @@ impl Looks {
             paths.sort_unstable();
             paths.dedup();
             if paths.len() > 1 {
-                self.add(paths);
+                let look = self.add(paths);
+                pair.map(|pair| pairs.insert(pair, look));
             }
         }
     }
 
-    /// `paths` look alike, and are in order.
-    fn add(&mut self, mut paths: Vec<PathBytes>) {
+    /// `paths` look alike, and are in order. Returns which look is about them.
+    fn add(&mut self, mut paths: Vec<PathBytes>) -> usize {
         // They part in one directory. What comes there is a name, and then the rest.
         let (first, last) = (&paths[0], &paths[paths.len() - 1]);
         let same = first
@@ -600,7 +612,7 @@ impl Looks {
         let rest = first[end(first)..].to_vec();
         if paths.iter().any(|path| path[end(path)..] != rest) {
             self.looks.push(Look::new(paths, Vec::new(), None));
-            return;
+            return self.looks.len() - 1;
         }
         // So they are different entries only if those names are.
         for path in &mut paths {
@@ -616,17 +628,41 @@ impl Looks {
             }
             None if rest.is_empty() => {
                 self.looks.push(Look::new(paths, rest, None));
-                return;
+                return self.looks.len() - 1;
             }
             None => paths.join(&0),
         };
         match self.known.entry((about, way)) {
-            hash_map::Entry::Occupied(look) => self.looks[*look.get()].more += 1,
+            hash_map::Entry::Occupied(look) => {
+                self.looks[*look.get()].more += 1;
+                *look.get()
+            }
             hash_map::Entry::Vacant(place) => {
-                place.insert(self.looks.len());
                 self.looks.push(Look::new(paths, rest, way));
+                *place.insert(self.looks.len() - 1)
             }
         }
+    }
+}
+
+/// Which files a pair of them is like, so that one look answers for all.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PairOf {
+    /// They are in one directory, and their names differ in one way.
+    Names(u32, Way),
+    /// They have the same name in two directories.
+    Directories(u32, u32),
+}
+
+impl PairOf {
+    fn names(one: Name, other: Name) -> Option<Self> {
+        if one.directory != other.directory {
+            let same = one.name == other.name;
+            return same.then_some(Self::Directories(one.directory, other.directory));
+        }
+        let files = !one.is_directory && !other.is_directory;
+        let way = files.then(|| Way::between(one.name, other.name))??;
+        Some(Self::Names(one.directory, way))
     }
 }
 
