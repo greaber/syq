@@ -182,9 +182,9 @@ struct Faults {
     unreadable_version: Option<u32>,
     /// HEADs that name it are answered all the same.
     head_may_name_version: bool,
-    /// After the first GET of this key, the same contents are written again,
-    /// which only gives them another version.
-    rewrite_after_get: Option<String>,
+    /// After the first answer to this method for this key, the same contents
+    /// are written again, which only gives them another version.
+    rewrite_after: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -556,6 +556,14 @@ fn serve_store(
         let error = b"<Error><Code>AccessDenied</Code></Error>";
         return reply(&mut socket, 403, &[], error, method == "HEAD");
     }
+    {
+        // This answer is about the version before.
+        let mut faults = faults.lock().unwrap();
+        let answered = |after: &mut (&str, &str)| *after == (method.as_str(), key.as_str());
+        if faults.rewrite_after.take_if(answered).is_some() {
+            faults.unreadable_version = version.map(|version| version + 1);
+        }
+    }
     let not_found = |socket: &mut TcpStream| {
         reply(
             socket,
@@ -873,6 +881,11 @@ fn serve_store(
             let Some(stored) = stored else {
                 return not_found(&mut socket);
             };
+            let class = stored.headers.get("x-amz-storage-class");
+            if class.is_some_and(|class| class == "GLACIER") {
+                let error = b"<Error><Code>InvalidObjectState</Code></Error>";
+                return reply(&mut socket, 403, &[], error, false);
+            }
             if headers
                 .get("if-match")
                 .is_some_and(|etag| *etag != stored.etag)
@@ -974,11 +987,10 @@ fn serve_store(
                 let _ = socket.write_all(second);
                 return;
             }
-            reply(&mut socket, status, &fields, &bytes, false);
+            // The answer is settled, and no later request may miss the change.
             let mut faults = faults.lock().unwrap();
-            let is_key = |changed: &mut String| *changed == key;
-            let change = faults.change_after_get.take_if(is_key);
-            if faults.rewrite_after_get.take_if(is_key).is_some() || change.is_some() {
+            let change = faults.change_after_get.take_if(|changed| *changed == key);
+            if change.is_some() {
                 faults.unreadable_version = version.map(|version| version + 1);
             }
             drop(faults);
@@ -988,24 +1000,7 @@ fn serve_store(
                 object.body[0] ^= 1;
                 object.etag = format!("\"{}\"", md5_hex(&object.body));
             }
-        }
-        "PUT" if headers.contains_key("x-amz-copy-source-range") => {
-            let source = headers["x-amz-copy-source"].split_once('/').unwrap();
-            let range = headers["x-amz-copy-source-range"].strip_prefix("bytes=");
-            let (start, end) = range.unwrap().split_once('-').unwrap();
-            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
-            let key = percent_encoding::percent_decode_str(source.1);
-            let key = key.decode_utf8().unwrap().into_owned();
-            let mut state = state.lock().unwrap();
-            let source = &state.objects[&(source.0.to_owned(), key)];
-            assert_eq!(headers["x-amz-copy-source-if-match"], source.etag);
-            let part = source.body[start..=end].to_vec();
-            let etag = xml_escape(&format!("\"{}\"", md5_hex(&part)));
-            let upload = state.uploads.get_mut(&query["uploadId"]).unwrap();
-            upload.parts.insert(number.unwrap(), part);
-            drop(state);
-            let result = format!("<CopyPartResult><ETag>{etag}</ETag></CopyPartResult>");
-            reply(&mut socket, 200, &[], result.as_bytes(), false);
+            reply(&mut socket, status, &fields, &bytes, false);
         }
         "PUT" if query.contains_key("partNumber") => {
             let number: u32 = query["partNumber"].parse().unwrap();

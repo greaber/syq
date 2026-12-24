@@ -4131,11 +4131,11 @@ impl Engine {
         }
         let mut initial_slot = None;
         let clock = self.tuning.service_clock();
+        let known_version = job.source_object.as_deref();
+        let known_version = known_version.and_then(|object| object.version.as_deref());
         let initial = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
-            let known = job.source_object.as_deref();
-            let known = known.and_then(|object| object.version.as_deref());
-            let get = self.source_version.request(known, |version| {
+            let get = self.source_version.request(known_version, |version| {
                 self.client
                     .get_object()
                     .bucket(&self.options.bucket)
@@ -4151,11 +4151,10 @@ impl Engine {
             None
         };
         let object = if let Some(output) = &initial {
-            let expected_version = self.options.source_version.as_deref().or_else(|| {
-                job.source_object
-                    .as_deref()
-                    .and_then(|object| object.version.as_deref())
-            });
+            let chosen = self.options.source_version.as_deref();
+            let received = output.version_id();
+            client::check_planned_version(&job.key, chosen, known_version, received)?;
+            let expected_version = chosen.or(known_version);
             let object =
                 client::from_get(&job.key, job.size, range_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
@@ -5306,11 +5305,10 @@ impl Engine {
                     client::get_error(e).context(Permanent("object request refused".into()))
                 }
             })?;
-        client::check_version(
-            self.options
-                .source_version
-                .as_deref()
-                .or(object.version.as_deref()),
+        client::check_planned_version(
+            &object.key,
+            self.options.source_version.as_deref(),
+            object.version.as_deref(),
             response.version_id(),
         )
         .map_err(|error| Permanent(error.to_string()))?;

@@ -41,6 +41,15 @@ impl Buckets {
         self.copy(&[&in_turn, args].concat())
     }
 
+    /// Store `key` with these `headers`.
+    fn set_headers(&self, key: &str, headers: &[(&str, &str)]) {
+        let key = ("data".to_owned(), key.to_owned());
+        let headers = headers.iter().copied();
+        let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut state = self.source.state.lock().unwrap();
+        state.objects.get_mut(&key).unwrap().headers = headers.collect();
+    }
+
     fn read(&self, path: &str) -> Vec<u8> {
         std::fs::read(self.temp.path().join(path)).unwrap()
     }
@@ -55,18 +64,6 @@ impl Buckets {
 #[track_caller]
 fn succeeded(output: &Output) {
     assert!(output.status.success(), "{}", output_text(output));
-}
-
-/// The copy was given another object than it asked for, and did not take it.
-#[track_caller]
-fn found_a_change(output: &Output) {
-    let text = output_text(output);
-    assert!(!output.status.success(), "{text}");
-    let changed = [
-        "did not confirm the requested object version",
-        "object changed",
-    ];
-    assert!(changed.iter().any(|change| text.contains(change)), "{text}");
 }
 
 #[test]
@@ -125,29 +122,28 @@ fn a_stream_reads_its_parts() {
     assert_eq!(buckets.refused(), 1);
 }
 
+/// Its answer would come too late to tell that another version was copied.
 #[test]
-fn a_copy_within_the_service_reads_its_source() {
+fn a_copy_within_the_service_still_names_the_version() {
     let buckets = Buckets::new();
-    // Without a tag count, a copy in parts reads the tags, which takes
-    // another permission.
-    let headers = [("x-amz-tagging-count", "0")];
-    let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
-    let key = ("data".to_owned(), "logs/big.bin".to_owned());
-    let mut state = buckets.source.state.lock().unwrap();
-    state.objects.get_mut(&key).unwrap().headers = headers.into();
-    drop(state);
-    succeeded(&buckets.copy(&["--from", "src://data/logs", "--to", "src://copy/logs"]));
-    let copied = |key| buckets.source.object("copy", key).unwrap().body;
-    assert_eq!(copied("logs/a.txt"), b"alpha");
-    assert!(copied("logs/big.bin") == buckets.big);
-    assert!(buckets.refused() > 0);
-    // Then only its ETag tells an object that changed from the right one.
-    for request in buckets.source.log() {
-        if request.headers.contains_key("x-amz-copy-source") {
-            let condition = "x-amz-copy-source-if-match";
-            assert!(request.headers.contains_key(condition), "{request:?}");
-        }
+    // Without a tag count, a copy in parts reads the tags first.
+    buckets.set_headers("logs/big.bin", &[("x-amz-tagging-count", "0")]);
+    let output = buckets.copy(&["--from", "src://data/logs", "--to", "src://copy/logs"]);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let log = buckets.source.log();
+    let copies = |in_parts| {
+        let copies = log.iter().filter(move |request| {
+            request.headers.contains_key("x-amz-copy-source")
+                && request.query.contains_key("partNumber") == in_parts
+        });
+        copies.collect::<Vec<_>>()
+    };
+    for copies in [copies(false), copies(true)] {
+        assert!(!copies.is_empty(), "{log:?}");
+        assert!(copies.iter().all(|copy| copy.names_version()), "{copies:?}");
     }
+    let copied = buckets.source.keys("copy");
+    assert!(!copied.contains("logs/a.txt") && !copied.contains("logs/big.bin"));
 }
 
 #[test]
@@ -162,39 +158,70 @@ fn a_copy_between_services_reads_what_it_looked_up() {
 }
 
 /// Neither other contents nor another version with the same ones may be mixed
-/// with the parts that are there.
+/// with what the copy has planned or read before.
 #[test]
-fn an_object_that_changes_between_its_parts_fails() {
-    for same_contents in [false, true] {
-        let changing = || {
-            let buckets = Buckets::new();
-            let key = Some("logs/big.bin".to_owned());
-            let mut faults = buckets.source.faults.lock().unwrap();
-            match same_contents {
-                true => faults.rewrite_after_get = key,
-                false => faults.change_after_get = key,
-            }
-            drop(faults);
-            buckets
+fn an_object_that_changes_between_its_requests_fails() {
+    const SMALL: &str = "logs/a.txt";
+    const BIG: &str = "logs/big.bin";
+    let file = ["--as", "copied"];
+    let stream = ["--as-fd", "1"];
+    // The attributes take a HEAD, which shows the version.
+    let service = ["--copy-metadata=storage-class", "--to", "dst://backup"];
+    let compared = ["--compare=hash", "--as", "existing"];
+    for (after, to) in [
+        (None, &file[..]),
+        (None, &stream),
+        (None, &service),
+        (Some(("GET", BIG)), &file),
+        (Some(("GET", BIG)), &stream),
+        (Some(("GET", BIG)), &service),
+        (Some(("HEAD", SMALL)), &file),
+        (Some(("HEAD", SMALL)), &stream),
+        (Some(("HEAD", SMALL)), &service),
+        (Some(("HEAD", SMALL)), &compared),
+    ] {
+        let buckets = Buckets::new();
+        std::fs::write(buckets.temp.path().join("existing"), b"ALPHA").unwrap();
+        let mut faults = buckets.source.faults.lock().unwrap();
+        faults.rewrite_after = after;
+        if after.is_none() {
+            faults.change_after_get = Some(BIG.into());
+        }
+        drop(faults);
+        let (_, key) = after.unwrap_or(("GET", BIG));
+        let name = key.strip_prefix("logs/").unwrap();
+        let from = ["--from", "src://data/logs", name];
+        let output = buckets.copy_in_turn(&[&from[..], to].concat());
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{after:?} {to:?}: {text}");
+        let changed = match to == stream {
+            true => "S3 object changed",
+            false => "changed during the copy; rerun the command",
         };
+        assert!(text.contains(changed), "{after:?} {to:?}: {text}");
+        assert!(output.stdout.len() <= 5 << 20, "{after:?} {to:?}");
+        assert!(!buckets.temp.path().join("copied").exists());
+        assert_eq!(buckets.read("existing"), b"ALPHA");
+        assert!(buckets.destination.keys("backup").is_empty());
+    }
+}
+
+/// The refusal comes from the GET without the version. The HEAD that explains it
+/// may name none either.
+#[test]
+fn an_archived_object_reports_its_restore() {
+    let archived = [
+        ("x-amz-storage-class", "GLACIER"),
+        ("x-amz-restore", "ongoing-request=\"true\""),
+    ];
+    for to in [["--as", "big"], ["--as-fd", "1"], ["--to", "dst://backup"]] {
+        let buckets = Buckets::new();
+        buckets.set_headers("logs/big.bin", &archived);
         let from = ["--from", "src://data/logs", "big.bin"];
-
-        let buckets = changing();
-        let output = buckets.copy_in_turn(&[&from[..], &["--as", "big"]].concat());
-        found_a_change(&output);
-        assert!(!buckets.temp.path().join("big").exists());
-
-        let buckets = changing();
-        let output = buckets.copy_in_turn(&[&from[..], &["--as-fd", "1"]].concat());
-        found_a_change(&output);
-        assert!(output.stdout.len() <= 5 << 20, "{}", output.stdout.len());
-
-        let buckets = changing();
-        let attributes = ["--copy-metadata=storage-class"];
-        let to = ["--to", "dst://backup"];
-        let output = buckets.copy_in_turn(&[&attributes[..], &from, &to].concat());
-        found_a_change(&output);
-        assert!(buckets.destination.object("backup", "big.bin").is_none());
+        let output = buckets.copy(&[&from[..], &to].concat());
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(text.contains("A restore is in progress"), "{to:?}: {text}");
     }
 }
 

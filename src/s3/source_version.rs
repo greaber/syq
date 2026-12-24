@@ -6,6 +6,10 @@
 //! (`s3:GetObjectVersion`), which public buckets and many policies do not
 //! grant. Without it, requests ask for the object as it is now, as they do in
 //! a bucket without versions.
+//!
+//! Only requests whose answer is compared with the version and the ETag that
+//! were planned may do so. Copies within a service always name the version:
+//! the service has written the destination by the time it answers.
 use super::client;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
@@ -32,15 +36,10 @@ impl SourceVersion {
         }
     }
 
-    /// `version`, if requests are to name it.
-    pub fn named<'a>(&self, version: Option<&'a str>) -> Option<&'a str> {
-        version.filter(|_| !self.refused.load(Relaxed))
-    }
-
     /// Make the request that `send` makes for the version it is given, which
-    /// is `version` or none. The answer can be about another version then, so
-    /// the caller has to compare it with what it expects, or make the request
-    /// depend on the object's ETag.
+    /// is `version` or none. The answer can be about another version then.
+    /// Before the caller uses any of it, it has to compare the answer's version
+    /// and ETag with those it expects.
     pub async fn request<T, E, F>(
         &self,
         version: Option<&str>,
@@ -50,7 +49,7 @@ impl SourceVersion {
         E: ProvideErrorMetadata,
         F: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
     {
-        let named = self.named(version);
+        let named = version.filter(|_| !self.refused.load(Relaxed));
         let answer = send(named.map(str::to_owned)).await;
         let refused = |error| forbidden(error) && !client::archived(error);
         if named.is_none() || self.required || !answer.as_ref().is_err_and(refused) {
@@ -142,7 +141,8 @@ mod tests {
             let answer = ask(&version, Err((status, code)), Ok("current")).await;
             assert_eq!(answer, (Err(code.into()), vec![v1()]));
         }
-        assert_eq!(version.named(Some("v1")), Some("v1"));
+        let answer = ask(&version, Ok("planned"), Ok("current")).await;
+        assert_eq!(answer, (Ok("planned"), vec![v1()]));
     }
 
     #[tokio::test]

@@ -553,8 +553,11 @@ impl Engine {
             });
             let error = match reading.slot.run(send).await {
                 Ok(output) => {
-                    client::check_version(relay.version.as_deref(), output.version_id())?;
-                    if etag.is_some_and(|expected| output.e_tag() != Some(expected)) {
+                    let (chosen, received) = (&self.options.source_version, output.version_id());
+                    client::check_version(chosen.as_deref(), received)?;
+                    if client::check_version(relay.version.as_deref(), received).is_err()
+                        || etag.is_some_and(|expected| output.e_tag() != Some(expected))
+                    {
                         source.outage.responded();
                         return Err(anyhow::anyhow!(
                             "S3 source object {:?} changed during the copy; rerun the command",

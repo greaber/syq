@@ -1085,11 +1085,10 @@ impl Engine {
                                     .context(Permanent("object request refused".into()))
                             }
                         })?;
-                    client::check_version(
-                        self.options
-                            .source_version
-                            .as_deref()
-                            .or(object.version.as_deref()),
+                    client::check_planned_version(
+                        &object.key,
+                        self.options.source_version.as_deref(),
+                        object.version.as_deref(),
                         response.version_id(),
                     )
                     .map_err(|error| Permanent(error.to_string()))?;

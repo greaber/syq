@@ -1335,7 +1335,7 @@ async fn read_part(
                     plan.session.authorization.is_none().then_some(client),
                     &plan.options.bucket,
                     &plan.key,
-                    plan.session.source_version.named(version),
+                    plan.options.source_version.as_deref(),
                 )
                 .await;
                 return Err(error).context("download stream part");
