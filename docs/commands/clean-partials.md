@@ -4,10 +4,11 @@ An interrupted copy keeps partial files so that a retry can resume (see
 [Resume an interrupted copy](../copy-files.md#resume-an-interrupted-copy)).
 A retry removes the partial files of each file it finishes, but only where it
 can tell that no other program has them open for writing: on Linux, on local
-filesystems such as ext4, XFS, Btrfs, ZFS and tmpfs. Temporary files from a
-killed copy can also remain beside files a local retry copies whole. When you
-no longer need to resume, or a retry left some, remove them with this command.
-Let copies into the directories finish first, and preview:
+filesystems such as ext4, XFS, Btrfs, ZFS and tmpfs. It also leaves those that
+could be files the retry itself reads or writes, and may leave partial files of
+small files. When you no longer need to resume, or a retry left some, remove
+them with this command. Let copies into the directories finish first, and
+preview:
 
 ```sh
 syq clean-partials --dry-run -v backup

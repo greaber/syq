@@ -93,6 +93,9 @@ pub(super) struct DonorCopy<'a> {
     kernel_step: Option<u64>,
     #[cfg(target_os = "linux")]
     defer_until_checked: bool,
+    /// Whether the kernel can copy the input, once that is known.
+    #[cfg(target_os = "linux")]
+    settled: Option<bool>,
 }
 
 impl<'a> DonorCopy<'a> {
@@ -107,6 +110,8 @@ impl<'a> DonorCopy<'a> {
             kernel_step: None,
             #[cfg(target_os = "linux")]
             defer_until_checked: false,
+            #[cfg(target_os = "linux")]
+            settled: None,
         }
     }
 
@@ -187,6 +192,10 @@ impl<'a> DonorCopy<'a> {
         {
             let input = self.input;
             let output = self.output;
+            let settle = || crate::local_copy::settle(input, output);
+            if !*self.settled.get_or_insert_with(settle) {
+                return self.buffered(start, end);
+            }
             let limit = self.kernel_step.unwrap_or(16 << 20);
             let mut pos = start;
             while pos < end {
@@ -268,8 +277,8 @@ pub(super) fn copy_extent(input: &File, output: &File, start: u64, end: u64) -> 
     DonorCopy::new(input, output).extent(start, end)
 }
 
-#[cfg(test)]
-fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
+/// The same without the kernel's help.
+pub(super) fn buffered(input: &File, output: &File, start: u64, end: u64) -> io::Result<()> {
     DonorCopy::new(input, output).buffered(start, end)
 }
 

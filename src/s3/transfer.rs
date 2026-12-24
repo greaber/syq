@@ -558,6 +558,9 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Whether pruning goes by it. What was listed only to save requests is
+    /// listed again for that, after the copy.
+    prunes: bool,
 }
 impl DestinationListing {
     fn covers(&self, key: &str) -> bool {
@@ -1812,7 +1815,7 @@ impl Engine {
     /// nothing, record that every planned key beneath it is absent, where
     /// the copy may rely on that ([`Self::trusts_empty`]).
     async fn probe_destination(&self, prefix: &str) -> Result<()> {
-        let page = client::list_one(&self.client, &self.options.bucket, prefix).await?;
+        let page = client::list_first(&self.client, &self.options.bucket, prefix).await?;
         if discovery::shows_empty(&page) && self.trusts_empty() {
             let _ = self.empty_destination.set(prefix.to_owned());
         }
@@ -5993,7 +5996,14 @@ pub(crate) fn seed_download_parts(
         "SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE",
         "download seeding",
     )?;
-    let cloned = crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
+    // Not where that may be ZFS, on which `copy_file_range` clones too. Several
+    // threads write into `output` soon, and OpenZFS can corrupt its lists of
+    // changed blocks when they write into one that was just cloned
+    // (openzfs/zfs#19739). Before 2.3.10 and 2.4.5 it can also free blocks twice
+    // that were cut out of the donor shortly before (#18853).
+    let shares = crate::fsops::shares_blocks_safely(output);
+    let cloned =
+        shares && crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
         .iter()
         .map(|(&index, hash)| (index, hash))
@@ -6008,7 +6018,8 @@ pub(crate) fn seed_download_parts(
         let offset = index * part_size;
         let length = part_size.min(size - offset);
         if !cloned {
-            crate::fsops::copy_donor_range(donor, output, offset, offset + length)?;
+            let range = (offset, offset + length);
+            crate::fsops::copy_donor_range(donor, output, range, shares)?;
         }
         let mut sum = recorded.again(hash);
         let mut converted = (!new.keeps(hash, recorded)).then(|| new.sum());

@@ -12,7 +12,7 @@ fn command_hints_only_supply_exact_operands() {
         let error = named_symlink_sources_error(&[name], 1).to_string();
         assert!(error.contains("name it with --src-non-dir"), "{error}");
         assert!(!error.chars().any(crate::output::terminal_control));
-        let notice = earlier_partials_notice(1, &Endpoint::local(), false, name);
+        let notice = earlier_partials_notice(1, false, &Endpoint::local(), false, name);
         assert!(notice.ends_with("with syq clean-partials"), "{notice}");
     }
     let name = "O'Brien {a,b}!";
@@ -33,7 +33,7 @@ fn command_hints_only_supply_exact_operands() {
         Some(2222),
         vec!["ssh".into()],
     ));
-    let notice = earlier_partials_notice(2, &remote, false, b"-backup's dir");
+    let notice = earlier_partials_notice(2, false, &remote, false, b"-backup's dir");
     let command = notice.split_once(" with: ").unwrap().1;
     assert!(command.contains("'alice@[fe80::1%eth0]:2222'"), "{command}");
     assert_eq!(
@@ -47,7 +47,16 @@ fn command_hints_only_supply_exact_operands() {
             "-backup's dir"
         ]
     );
-    assert!(earlier_partials_notice(2, &remote, true, b"tree").ends_with("with syq clean-partials"));
+    assert!(earlier_partials_notice(2, false, &remote, true, b"tree")
+        .ends_with("with syq clean-partials"));
+    // Where a source may be among them, only list them.
+    let notice = earlier_partials_notice(2, true, &Endpoint::local(), false, b"tree");
+    assert!(
+        notice.ends_with(" list leftover partials with: syq clean-partials -nv tree"),
+        "{notice}"
+    );
+    let notice = earlier_partials_notice(1, true, &Endpoint::local(), false, b"a\tb");
+    assert!(notice.ends_with(" with syq clean-partials -nv"), "{notice}");
 }
 
 #[test]
@@ -127,6 +136,7 @@ struct PipelineState {
     peer: Option<Arc<Mutex<PipelineState>>>,
     peer_sent_at_receive: Vec<usize>,
     synchronous: bool,
+    ssh: bool,
     fail_send: Option<usize>,
     fail_receive: Option<usize>,
     gate_changes: Vec<(usize, Arc<Gate>, usize)>,
@@ -281,6 +291,10 @@ impl PipelineConn {
 }
 
 impl Conn for PipelineConn {
+    fn uses_ssh(&self) -> bool {
+        self.0.lock().unwrap().ssh
+    }
+
     fn observe(
         &mut self,
         _observations: &crate::transfer_observations::Observations,
@@ -2431,6 +2445,44 @@ fn a_worker_does_not_wait_for_its_hashing_configuration() {
         allowance
     );
     assert_eq!(worker.settle_setup_latency(), None, "settled once");
+}
+
+#[test]
+fn a_streaming_ssh_download_uses_the_deferred_setup_latency_before_sharing() {
+    use std::time::Duration;
+    let (sched, range, _) = pipeline_ranges(&[(0, 4096)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        ssh: true,
+        auto_ranges: true,
+        timed: Some(Duration::from_millis(250)),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        timed_round_trip: Some(Duration::ZERO),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    let configure = Request::ConfigureHashing(opts.hash_policy);
+    worker
+        .src
+        .send_timing_ok(configure, "configure hashing")
+        .unwrap();
+    worker.setup_latency = Some(Default::default());
+    assert_eq!(worker.settle_setup_latency(), None);
+    assert_eq!(
+        worker.batch_budget.latency_target(),
+        Duration::from_millis(250)
+    );
+
+    // Opening the stream reads the outstanding configuration reply.
+    worker.transfer_range(&range, &mut 0).unwrap();
+    assert_eq!(worker.benchmark.streaming_ranges, 1);
+    assert_eq!(worker.batch_budget.latency_target(), Duration::from_secs(1));
+    assert!(worker.setup_latency.is_none());
 }
 
 #[test]
@@ -6582,7 +6634,9 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
                 if failure == "error" {
                     Response::Err("injected copy failure".into())
                 } else {
-                    Response::Ok
+                    Response::CopiedLocal {
+                        earlier_partials: false,
+                    }
                 },
                 Response::Ok, // finalize
             ]);
@@ -6595,7 +6649,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
             .unwrap()
             .replies
             .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
-        let result = worker.try_copy_local(&job);
+        let result = worker.try_copy_local(0, &job);
         assert_eq!(result.is_ok(), failure == "none", "{failure}: {result:?}");
         if result.is_ok() {
             sched.ranges_ready(0, vec![]);
@@ -7575,7 +7629,9 @@ fn local_copy_dispatch_keeps_retirement_guard_through_progress_and_failures() {
         let dst = Arc::new(Mutex::new(PipelineState {
             replies: [
                 Response::CopyLocalProgress(64 << 10),
-                Response::Ok,
+                Response::CopiedLocal {
+                    earlier_partials: false,
+                },
                 Response::Ok,
             ]
             .into(),
@@ -14384,7 +14440,10 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
                 if file.path[0] < b'c' {
                     SnapshotReply::Ready { partials: false }
                 } else {
-                    SnapshotReply::Unused { partials: false }
+                    SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    }
                 }
             }),
             Request::PublishSnapshots(links) => linked(&links),
@@ -14515,7 +14574,10 @@ fn snapshot_pull_compares_contents_before_the_last_source_check() {
             match (file.path[0], &file.plan.hash) {
                 (b'a' | b'b', None) => SnapshotReply::NeedsHash,
                 (b'a', Some(_)) => SnapshotReply::Ready { partials: false },
-                _ => SnapshotReply::Unused { partials: false },
+                _ => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
             }
         })),
         _ => None,
@@ -14649,7 +14711,10 @@ fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
     answer_instead(&dst, |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
             match (file.path[0], file.reserved) {
-                (b'c'.., _) => SnapshotReply::Unused { partials: false },
+                (b'c'.., _) => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
                 (name, None) => SnapshotReply::Shared((1, name.into())),
                 (name, reserved) => {
                     assert_eq!(reserved, Some((1, name.into())));
@@ -14715,7 +14780,10 @@ fn snapshot_pull_lets_others_copy_while_names_of_one_file_are_linked_in_turn() {
                 match (file.path[0] < b'e', file.reserved) {
                     (true, None) => SnapshotReply::Shared((1, 2)),
                     (true, _) => SnapshotReply::Ready { partials: false },
-                    (false, _) => SnapshotReply::Unused { partials: false },
+                    (false, _) => SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    },
                 }
             }))
         }
@@ -14774,7 +14842,10 @@ fn snapshot_pull_leaves_a_miss_with_earlier_partials_to_a_look_of_its_own() {
             if file.path[0] < b'c' {
                 SnapshotReply::Ready { partials }
             } else {
-                SnapshotReply::Unused { partials }
+                SnapshotReply::Unused {
+                    partials,
+                    older: false,
+                }
             }
         })),
         _ => None,

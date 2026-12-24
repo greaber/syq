@@ -356,7 +356,7 @@ impl Engine {
                 let listed = match self
                     .upload_keys
                     .get()
-                    .filter(|listed| listed.covers(&prefix))
+                    .filter(|listed| listed.prunes && listed.covers(&prefix))
                 {
                     Some(listed) => listed
                         .keys
@@ -471,7 +471,10 @@ impl Engine {
                 )
             })
             .buffer_unordered(discovery::LISTINGS);
-        let mut found = DestinationListing::default();
+        let mut found = DestinationListing {
+            prunes: true,
+            ..Default::default()
+        };
         while let Some(listing) = listings.next().await {
             found.keys.extend(listing?.into_objects());
         }

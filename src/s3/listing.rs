@@ -135,12 +135,19 @@ pub(super) fn aws_endpoint(endpoint: &str) -> bool {
     super::aws::endpoint(host).is_some_and(|endpoint| endpoint.general_purpose)
 }
 
-/// The request [`S3::first_key`] sends, as storage signing names it.
-pub(super) fn first_key_request(prefix: &str) -> super::authorization::Unsigned {
+/// How many keys a request asks for that only looks whether a prefix holds
+/// any, or no more than so many. Two, since MinIO answers a request for one
+/// key with what it knows of the prefix's own directory marker, and says that
+/// the listing is complete whatever else the prefix holds: with the marker, or
+/// with nothing if it has expired.
+pub(super) const FIRST_KEYS: usize = 2;
+
+/// The request [`S3::first_keys`] sends, as storage signing names it.
+pub(super) fn first_keys_request(prefix: &str) -> super::authorization::Unsigned {
     super::authorization::Unsigned::new("GET", "")
         .query("list-type", "2")
         .query("prefix", prefix)
-        .query("max-keys", "1")
+        .query("max-keys", &FIRST_KEYS.to_string())
         .query("encoding-type", "url")
 }
 
@@ -218,10 +225,11 @@ impl Store for S3 {
 }
 
 impl S3 {
-    /// The first key under `prefix`, if any, and whether more follow: the
-    /// request [`first_key_request`] names.
-    pub(super) async fn first_key(&self, prefix: &str) -> Result<Page> {
-        self.request(prefix, false, None, None, 1).await
+    /// The first [`FIRST_KEYS`] keys under `prefix`, if any, and whether more
+    /// follow: the request [`first_keys_request`] names.
+    pub(super) async fn first_keys(&self, prefix: &str) -> Result<Page> {
+        self.request(prefix, false, None, None, FIRST_KEYS as i32)
+            .await
     }
 
     /// A page of at most `max_keys` keys.
@@ -313,6 +321,17 @@ impl S3 {
             complete,
         };
         // Here, where every page comes from, so that no listing can forget it.
+        if !delimiter && !page.prefixes.is_empty() {
+            return Err(InvalidPagination(
+                "incomplete S3 listing: the service named directories instead of the objects in them",
+                Some(Page {
+                    next: None,
+                    complete: false,
+                    ..page
+                }),
+            )
+            .into());
+        }
         if page.next.is_none() && response.is_truncated().is_none() {
             return Err(InvalidPagination(
                 "incomplete S3 listing: the service did not say whether more objects follow. Try again, and tell the storage provider if it keeps happening",

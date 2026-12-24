@@ -36,24 +36,10 @@ fn signal_cleanup_paths() -> Arc<Mutex<HashSet<PathBuf>>> {
 }
 
 fn register_signal_cleanup(path: &Path) -> Result<()> {
-    let paths = signal_cleanup_paths();
     let result = SIGNAL_CLEANUP.get_or_init(|| {
-        let cleanup_paths = Arc::clone(&paths);
         // Removing a socket directory is quick; it runs before slower
         // cleanup, such as removing a copy's temporary files.
-        let cleanup = crate::process::termination::add_first(move |deadline| {
-            let paths: Vec<_> = cleanup_paths
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned()
-                .collect();
-            for path in paths {
-                // An SSH login in the background does not get the signal.
-                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
-                let _ = std::fs::remove_dir_all(path);
-            }
-        })?;
+        let cleanup = crate::process::termination::add_first(clean_up)?;
         // Brokers come and go; the paths they leave registered are removed
         // whenever the process is interrupted.
         std::mem::forget(cleanup);
@@ -63,11 +49,38 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
         return Err(io::Error::new(error.kind(), error.to_string()))
             .context("register private broker signal cleanup");
     }
-    paths
+    note_for_cleanup(path);
+    Ok(())
+}
+
+/// Include a directory in `clean_up`, whatever calls that.
+fn note_for_cleanup(path: &Path) {
+    signal_cleanup_paths()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(path.to_path_buf());
-    Ok(())
+}
+
+/// Remove the directories that a signal would leave behind.
+pub(crate) fn clean_up(deadline: std::time::Instant) {
+    let paths: Vec<_> = signal_cleanup_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for path in paths {
+        // An SSH login in the background does not get the signal.
+        crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// The process can end while another thread does this, so `clean_up` has to
+/// know of the directory until it is gone.
+fn remove_noted(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+    unregister_signal_cleanup(path);
 }
 
 fn unregister_signal_cleanup(path: &Path) {
@@ -102,10 +115,7 @@ impl SignalCleanedDir {
     /// then removes it by dropping it.
     pub(crate) fn when_signals_are_handled(parent: &Path, prefix: &str) -> Result<Self> {
         let directory = private_dir_in(parent, prefix)?;
-        signal_cleanup_paths()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(directory.path().to_path_buf());
+        note_for_cleanup(directory.path());
         Ok(Self(directory))
     }
 
@@ -116,7 +126,7 @@ impl SignalCleanedDir {
 
 impl Drop for SignalCleanedDir {
     fn drop(&mut self) {
-        unregister_signal_cleanup(self.0.path());
+        remove_noted(self.0.path());
     }
 }
 
@@ -669,6 +679,8 @@ impl PrivateBroker {
         listener.set_nonblocking(true)?;
         if signal_cleanup {
             register_signal_cleanup(socket_dir.path())?;
+        } else {
+            note_for_cleanup(socket_dir.path());
         }
 
         Ok(BoundPrivateBroker {
@@ -731,7 +743,7 @@ impl Drop for PrivateBroker {
         if let Some(listener) = self.listener_thread.take() {
             let _ = listener.join();
         }
-        unregister_signal_cleanup(self.socket_dir.path());
+        remove_noted(self.socket_dir.path());
     }
 }
 

@@ -275,6 +275,11 @@ modification time and requested metadata match instead of copying it. Add
 hard-linked snapshots as read-only: editing a shared file through either name
 changes both.
 
+From another machine, syq sends only the blocks of a changed file that differ
+from the earlier version, as when it
+[replaces a file](#choose-a-transfer-strategy). It sends files under 1 MiB
+whole.
+
 Relative `--link-dest` directories start at your current working directory.
 Supply up to 20, in the order syq should try them; a missing one stops the
 copy. A matching file whose permissions or other metadata must differ is
@@ -438,8 +443,11 @@ give directories the first run created their source permissions, add
 When a rerun finishes a file, it removes its partial files only if it can
 tell that no other program has them open for writing. If a writer is
 still active or syq can't tell, as on macOS and network filesystems, syq
-leaves them and reports how many files have leftovers. Let all copies
-into the directory finish, then preview the cleanup.
+leaves them and reports how many files have leftovers. It does the same when
+one of them could be a file the copy itself reads or writes: when a source
+file has such a name, or the source and destination directories overlap.
+Partial files of files of a few MiB or less can stay without a report. Let all
+copies into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup

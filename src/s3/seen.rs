@@ -725,6 +725,11 @@ impl Seen {
         let listed = self.unknown.lock().unwrap().get(&key_id(key)).copied();
         listed.filter(|listed| *listed != Shown::UNSURE)
     }
+    /// Whether a listing has shown any object at `key`, if they are to be
+    /// compared.
+    pub fn shows(&self, key: &str) -> bool {
+        self.compares() && self.unknown.lock().unwrap().contains_key(&key_id(key))
+    }
     /// Note whether a file has the contents of its listed object. After many
     /// that differ, and none that does not, the ETags are probably no MD5s.
     pub fn compared(&self, same: bool) {

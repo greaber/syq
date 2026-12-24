@@ -816,9 +816,7 @@ fn serve(
                 } else {
                     // No other destination here can match by checksum: none is
                     // listed with the source's size, or it is kept anyway.
-                    // Only-existing copies list nothing, so syq cannot tell
-                    // before the HEADs.
-                    assert!(fault.ends_with("missing") || fault.ends_with("denied") || !checksums);
+                    assert!(fault.ends_with("denied") || !checksums);
                     let mut fields = vec![
                         ("Content-Length".into(), "4".into()),
                         ("ETag".into(), "\"source\"".into()),
@@ -838,8 +836,11 @@ fn serve(
             let keys: &[&str] = if path.starts_with("/source?") || path.starts_with("/source/?") {
                 &["data/a", "data/b"]
             } else {
+                // A copy that goes by what exists lists it before it copies, and
+                // again to prune.
+                let twice = fault.ends_with("skipped") || fault.ends_with("missing");
                 assert!(
-                    !gate.1.swap(true, Ordering::SeqCst),
+                    !gate.1.swap(true, Ordering::SeqCst) || twice,
                     "destination listing was not reused for prune"
                 );
                 if fault.ends_with("skipped") || fault.ends_with("missing") {
@@ -1462,7 +1463,7 @@ fn serve(
         } else {
             assert_eq!(method, "GET");
             assert!(
-                first.contains("max-keys=1"),
+                first.contains("max-keys=2&"),
                 "existence probe must be bounded"
             );
             assert!(first.contains("prefix=tree%2F"));
@@ -2091,7 +2092,7 @@ fn serve(
                     false,
                 ),
                 "listing-exists" => {
-                    assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("1"));
+                    assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("2"));
                     (object("data/other"), true)
                 }
                 "listing-budget" | "listing-budget-many" => {
@@ -6799,7 +6800,7 @@ fn serve_upload_pages(socket: &mut TcpStream, first: &str, probes: &AtomicUsize,
         );
         return;
     }
-    if query.get("max-keys").map(|n| n.as_ref()) == Some("1") {
+    if query.get("max-keys").map(|n| n.as_ref()) == Some("2") {
         // The one request a copy sends when it will not rely on a listing.
         reply(
             socket,
@@ -6967,13 +6968,13 @@ fn s3_bucket_copy_into_an_empty_prefix_checks_keys_it_must_not_replace() {
     // protects existing objects asks about each key, however empty the
     // destination looked; one that writes nothing over a key it finds absent
     // does not.
-    for (flags, heads, lists) in [
-        (&["--if-exists=keep"][..], 64, false),
-        (&["--if-exists=update-if-older"], 64, true),
-        (&["--copy-if", "not dst.exists"], 64, true),
-        (&["--if-exists=error-if-different"], 64, true),
-        (&["--only-existing"], 0, true),
-        (&["--if-exists=error", "--dry-run"], 0, true),
+    for (flags, heads) in [
+        (&["--if-exists=keep"][..], 64),
+        (&["--if-exists=update-if-older"], 64),
+        (&["--copy-if", "not dst.exists"], 64),
+        (&["--if-exists=error-if-different"], 64),
+        (&["--only-existing"], 0),
+        (&["--if-exists=error", "--dry-run"], 0),
     ] {
         let server = Server::start("copy-empty");
         let temp = test_support::tempdir().unwrap();
@@ -6995,8 +6996,7 @@ fn s3_bucket_copy_into_an_empty_prefix_checks_keys_it_must_not_replace() {
             output_text(&output)
         );
         assert_eq!(server.probes.load(Ordering::Relaxed), heads, "{flags:?}");
-        // Under --if-exists=keep no listing is sent at all.
-        assert_eq!(server.gate.0.load(Ordering::Relaxed), lists, "{flags:?}");
+        assert!(server.gate.0.load(Ordering::Relaxed), "{flags:?}");
     }
 }
 
@@ -7959,9 +7959,12 @@ fn server_copy_automatic_sizing_uses_one_copy_request() {
 
 #[test]
 fn server_copy_prune_protects_keys_under_skip_options() {
-    for (fault, option) in [
-        ("server-tree-skipped", "--if-exists=keep"),
-        ("server-tree-missing", "--only-existing"),
+    for (fault, option, requests) in [
+        // The name of the source, its listing, and two of the destination. They
+        // leave out two objects. Before it writes one, a copy that must keep
+        // what is there asks, and finds them.
+        ("server-tree-skipped", "--if-exists=keep", 8),
+        ("server-tree-missing", "--only-existing", 4),
     ] {
         let server = Server::start(fault);
         let temp = crate::test_support::tempdir().unwrap();
@@ -7981,7 +7984,7 @@ fn server_copy_prune_protects_keys_under_skip_options() {
             ],
         );
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
-        assert_eq!(server.requests.load(Ordering::Relaxed), 7);
+        assert_eq!(server.requests.load(Ordering::Relaxed), requests);
     }
 }
 

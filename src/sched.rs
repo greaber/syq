@@ -480,6 +480,9 @@ pub struct Jobs {
     /// One bit for each job whose snapshot file changed before its link
     /// (`snapshot_changed`).
     snapshots_changed: Vec<u64>,
+    /// One bit for each job of which a snapshot has an older version
+    /// (`found_older_snapshot`).
+    snapshots_older: Vec<u64>,
 }
 
 /// Set the bit for job `idx`, and return whether it was clear.
@@ -620,6 +623,16 @@ impl Jobs {
     /// Whichever worker looks again compares the contents then.
     pub fn snapshot_changed(&mut self, idx: usize) {
         mark(&mut self.snapshots_changed, idx);
+    }
+
+    /// An earlier snapshot has a file of job `idx`'s name, which was not linked
+    /// but can give the copy its blocks.
+    pub fn found_older_snapshot(&mut self, idx: usize) {
+        mark(&mut self.snapshots_older, idx);
+    }
+
+    pub fn has_older_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_older, idx)
     }
 
     pub fn has_changed_snapshot(&self, idx: usize) -> bool {
@@ -3011,12 +3024,45 @@ impl Sched {
     /// worker being parked). The caller's range ends at its current position
     /// and drains normally.
     pub fn release_rest(&self, h: &RangeHandle) {
+        self.release_suffix(h, None);
+    }
+
+    /// Share a lagging download with a waiting reader. Keep the suffix
+    /// larger than an ordinary request window so it still streams.
+    pub fn share_slow_download(&self, h: &RangeHandle, window: u64) {
+        self.release_suffix(h, Some(window));
+    }
+
+    /// With no window the worker is leaving and must return everything.
+    fn release_suffix(&self, h: &RangeHandle, window: Option<u64>) {
         let mut g = self.inner.lock().unwrap();
         let mut r = h.lock().unwrap();
         if r.end <= r.pos {
             return;
         }
-        let (idx, pos, end, split) = (r.idx, r.pos, r.end, r.split);
+        let mut pos = r.pos;
+        if let Some(window) = window {
+            // Wait until there is a spare reader for every range still
+            // being copied. Leave ordinary stealing and split hints alone.
+            if !g.scan_done
+                || !g.ranges.is_empty()
+                || g.waiting_workers < g.inflight.len()
+                || r.split.is_some()
+                || r.end - pos >= self.min_split.saturating_mul(2)
+            {
+                return;
+            }
+            // Leave two full blocks past the next hash boundary to absorb
+            // frames already in flight when the stream is shortened.
+            pos = pos
+                .div_ceil(self.block)
+                .saturating_add(2)
+                .saturating_mul(self.block);
+            if r.end.saturating_sub(pos) <= window {
+                return;
+            }
+        }
+        let (idx, end, split) = (r.idx, r.end, r.split);
         r.end = pos;
         drop(r);
         *g.outstanding.entry(idx).or_insert(0) += 1;

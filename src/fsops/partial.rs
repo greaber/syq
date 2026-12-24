@@ -1508,9 +1508,10 @@ impl FsOps {
             && basis_size.unwrap_or(0) == 0
             && input.is_none()
         {
-            input = held
-                .map(|held| held.file)
-                .or_else(|| target.root.open_regular_read(&target.relative).ok());
+            let open_noatime = self.inode_preservation.open_noatime;
+            input = held.map(|held| held.file).or_else(|| {
+                snapshots::final_or_older_file(&target, open_noatime).map(|(file, _)| file)
+            });
             selected_final = input.as_ref().and(final_ranges);
             final_donor = input.is_some();
         }
@@ -1602,9 +1603,13 @@ impl FsOps {
                     .span(crate::transfer_observations::Stage::FilesystemCopy);
                 if final_donor {
                     let donor = input.metadata()?;
+                    // Several workers write into the stage next, which ZFS
+                    // may not take in a file that was just cloned
+                    // (openzfs/zfs#19739).
                     #[cfg(target_os = "linux")]
-                    let cloned =
-                        reusable > 0 && super::basis_copy::try_clone(input, &output, reusable);
+                    let cloned = reusable > 0
+                        && shares_blocks_safely(&output)
+                        && super::basis_copy::try_clone(input, &output, reusable);
                     #[cfg(not(target_os = "linux"))]
                     let cloned = false;
                     // APFS was tried before creating the sidecar. Without a
@@ -1839,7 +1844,8 @@ impl FsOps {
                 }
             }
             if donor.is_none() && allow_final {
-                donor = target.root.open_regular_read(&target.relative).ok();
+                let open_noatime = self.inode_preservation.open_noatime;
+                donor = snapshots::final_or_older_file(target, open_noatime).map(|(file, _)| file);
             }
             let Some(file) = donor else {
                 return Ok(None);
@@ -2281,10 +2287,11 @@ impl FsOps {
         let mut destination_offset: libc::off64_t = 0;
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
+        let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         while remaining > 0 && !userspace_fallback {
             // SAFETY: each offset is its own local that outlives the call, so
             // the kernel reads and advances the two through distinct pointers.
-            let n = unsafe {
+            let mut copy = || unsafe {
                 libc::copy_file_range(
                     s.as_raw_fd(),
                     &mut source_offset,
@@ -2307,9 +2314,15 @@ impl FsOps {
                     0,
                 )
             };
+            let n = if settled { copy() } else { -1 };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                let raw = e.raw_os_error().unwrap_or(0);
+                // What is not left to the kernel is as if it refused this file.
+                let raw = if settled {
+                    e.raw_os_error().unwrap_or(0)
+                } else {
+                    libc::EINVAL
+                };
                 // First-block failure with a "can't offload" errno: signal fallback.
                 if remaining == size
                     && matches!(
@@ -2609,33 +2622,39 @@ impl FsOps {
         Ok(Response::SmallBlocks(blocks))
     }
 
-    /// The files among `listed`, which are entries of `source`, if there are
-    /// few and they take no more than `bytes` together with their attributes.
-    /// Those that cannot be read are left out, and so are the last ones if
-    /// reading takes long.
+    /// The files among `listed`, which are entries of `source`, that the
+    /// receiver wants, if there are few and they take no more than it asked for
+    /// together with their attributes. Those that cannot be read are left out,
+    /// and so are the last ones if reading takes long.
     pub(crate) fn read_listed(
         &mut self,
         source: &RegisteredPath,
         listed: &[Entry],
-        bytes: u32,
+        wanted: &ContentsAhead,
     ) -> Result<Vec<(PathBytes, SmallBlock)>> {
-        let bytes = u64::from(bytes);
+        let bytes = u64::from(wanted.bytes);
+        let files: Vec<_> = listed
+            .iter()
+            .filter(|entry| entry.kind == Kind::File && entry.size <= wanted.largest)
+            .filter(|entry| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .collect();
         let attributes = |entry: &Entry| {
             let attributes = entry.inode_metadata.as_ref();
             attributes.map_or(0, |attributes| attributes.size_hint()) as u64
         };
-        let files = || listed.iter().filter(|entry| entry.kind == Kind::File);
-        let total = files().try_fold(0u64, |total, entry| {
+        let total = files.iter().try_fold(0u64, |total, entry| {
             total
                 .checked_add(entry.size)?
                 .checked_add(attributes(entry))
         });
-        if total.is_none_or(|total| total > bytes) || files().count() > LISTED_FILES {
+        let too_many = total.is_none_or(|total| total > bytes) || files.len() > LISTED_FILES;
+        if files.is_empty() || too_many {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
             return Ok(Vec::new());
         }
-        let reads = files()
+        let reads = files
+            .iter()
             .map(|entry| {
                 Ok(SmallRead {
                     path: entry.path.clone(),
@@ -2646,9 +2665,6 @@ impl FsOps {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if reads.is_empty() {
-            return Ok(Vec::new());
-        }
         self.small_read_limit = Some(LISTED_READING);
         #[cfg(debug_assertions)]
         if let Ok(milliseconds) = std::env::var("SYQ_TEST_LISTED_READING_MS") {
@@ -3212,7 +3228,8 @@ impl FsOps {
             // Only the bytes need to survive this request. Keeping a donor
             // descriptor in the window would pin replaced files after an error
             // or cancellation, while the connection continues serving other work.
-            let Ok(file) = target.root.open_regular_read(&target.relative) else {
+            let open_noatime = self.inode_preservation.open_noatime;
+            let Some((file, older)) = snapshots::final_or_older_file(&target, open_noatime) else {
                 return Ok(vec![
                     self.hash_policy.algorithm.hash(&[]);
                     u64::from(len).div_ceil(block) as usize
@@ -3232,7 +3249,9 @@ impl FsOps {
                     copy_id: *partial.id,
                     attempt,
                     blocks: Vec::new(),
-                    sparse: metadata.blocks().saturating_mul(512) < metadata.len(),
+                    // A snapshot's holes can be on a filesystem that has them
+                    // when this one does not.
+                    sparse: !older && metadata.blocks().saturating_mul(512) < metadata.len(),
                 });
             let retained: u64 = window
                 .blocks
@@ -3268,6 +3287,12 @@ impl FsOps {
                                 Ok(0) => break,
                                 Ok(n) => got += n,
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                // The copy does not need a snapshot: the
+                                // source has these bytes.
+                                Err(_) if older => {
+                                    got = 0;
+                                    break;
+                                }
                                 Err(e) => return Err(e.into()),
                             }
                         }
@@ -3316,6 +3341,7 @@ impl FsOps {
         while pos < end {
             let n = (end - pos).min(block) as usize;
             let bytes = &mut buffer[..n];
+            let mut lost = false;
             {
                 let reading = self
                     .operation
@@ -3324,8 +3350,13 @@ impl FsOps {
                     let known = file.metadata()?;
                     self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
                         .context("invalid hash window")?;
-                } else {
-                    file.read_exact_at(bytes, pos)?;
+                } else if let Err(error) = file.read_exact_at(bytes, pos) {
+                    // As a clone, the stage can hold damaged blocks of an
+                    // older file: the source sends them again.
+                    lost = error.raw_os_error() == Some(libc::EIO);
+                    if !lost {
+                        return Err(error.into());
+                    }
                 }
                 reading.bytes(n as u64);
             }
@@ -3333,6 +3364,7 @@ impl FsOps {
                 let _hash = self
                     .operation
                     .span(crate::transfer_observations::Stage::Hashing);
+                let bytes = if lost { &[] } else { &*bytes };
                 hashes.push(self.hash_policy.algorithm.hash(bytes));
             }
             pos += n as u64;
@@ -4803,8 +4835,17 @@ impl FsOps {
                 mode,
                 group,
                 update,
-            } => self
-                .copy_local(
+            } => {
+                // Looked for before this copy has a partial of its own there. No
+                // other copy looks for those of a smaller file either: only one
+                // killed outright leaves them.
+                let earlier_partials = !*inplace
+                    && !*replace_partial
+                    && *size >= RESUMABLE_PARTIAL_MIN
+                    && self.destination_mutation_target(dst).is_ok_and(|target| {
+                        self.descriptor_session.partials.contains(&target) == Some(true)
+                    });
+                self.copy_local(
                     source,
                     dst,
                     CopyLocalPolicy {
@@ -4821,9 +4862,10 @@ impl FsOps {
                     *mode,
                 )
                 .map(|outcome| match outcome {
-                    CopyLocalOutcome::Copied => Response::Ok,
+                    CopyLocalOutcome::Copied => Response::CopiedLocal { earlier_partials },
                     CopyLocalOutcome::Unsupported => Response::CopyLocalUnsupported,
-                }),
+                })
+            }
             Request::HashExistingBatch {
                 block,
                 files,

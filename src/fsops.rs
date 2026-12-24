@@ -65,13 +65,13 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// How much of a file of `old_len` bytes a new one of `len` may take over. With
-/// `whole_units`, as for a restricted receiver, that is whole units
-/// (`proto::MIN_HASH_BLOCK_BYTES`), or all of a file that is as long. The source
-/// sends what follows, as it gets no hash of it.
+/// How much of a file of `old_len` bytes a new one of `len` may take over: of a
+/// longer one, whole units (`proto::MIN_HASH_BLOCK_BYTES`), so that nobody gets
+/// a hash of less of it. With `whole_units`, as for a restricted receiver, that
+/// goes for a shorter one too. The source sends what follows.
 fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
     let common = old_len.min(len);
-    if whole_units && old_len != len {
+    if old_len > len || (whole_units && old_len < len) {
         unit_start(common)
     } else {
         common
@@ -137,6 +137,53 @@ fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()
     Ok(())
 }
 
+/// Whether the kernel can share or copy blocks between files where `file` is, and
+/// several threads can write into the result at once. On ZFS they cannot, see
+/// `s3::seed_download_parts`. An overlay, FUSE or the server of a network
+/// filesystem can pass a clone on to ZFS, so only these count.
+pub(crate) fn shares_blocks_safely(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const SAFE: [u32; 4] = [
+            fs_caps::BTRFS_SUPER_MAGIC,
+            fs_caps::XFS_SUPER_MAGIC,
+            libc::EXT4_SUPER_MAGIC as u32,
+            libc::TMPFS_MAGIC as u32,
+        ];
+        !is_zfs(file)
+            && opened_file_system(file)
+                .is_ok_and(|(_, traits)| SAFE.contains(&traits.file_system_type))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_zfs(file: &File) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
+        return true;
+    }
+    opened_file_system(file)
+        .is_ok_and(|(_, traits)| traits.file_system_type == fs_caps::ZFS_SUPER_MAGIC)
+}
+
+/// Whether `preallocate_download` can have reserved room for `file`.
+pub(crate) fn reserves_room(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_zfs(file) && !opened_file_system(file).is_ok_and(|(_, traits)| traits.is_nfs)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// Clone all of `input` into `output`, if the filesystem can.
 pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
     #[cfg(target_os = "linux")]
@@ -151,15 +198,19 @@ pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
 }
 
 /// Copy the bytes of `input` from `start` to `end` to the same offsets of
-/// `output`, in the kernel where it can, else through a bounded buffer. A
-/// shorter `input` leaves the rest as it was.
+/// `output`, in the kernel where it can and with `in_kernel`, else through a
+/// bounded buffer. A shorter `input` leaves the rest as it was.
 pub(crate) fn copy_donor_range(
     input: &File,
     output: &File,
-    start: u64,
-    end: u64,
+    (start, end): (u64, u64),
+    in_kernel: bool,
 ) -> io::Result<()> {
-    basis_copy::copy_extent(input, output, start, end)
+    if in_kernel {
+        basis_copy::copy_extent(input, output, start, end)
+    } else {
+        basis_copy::buffered(input, output, start, end)
+    }
 }
 #[cfg(all(target_os = "linux", test))]
 use syq_rooted::btrfs;
@@ -354,7 +405,7 @@ pub(crate) fn failure_class(error: &WireError) -> &'static str {
 /// check runs after `SYQ_TEST_CORRUPT_PAYLOAD_ONCE` names a missing file fails
 /// its check, and that file is created so later payloads pass.
 #[cfg(debug_assertions)]
-fn test_corrupt_payload_once() -> bool {
+pub(crate) fn test_corrupt_payload_once() -> bool {
     std::env::var_os("SYQ_TEST_CORRUPT_PAYLOAD_ONCE").is_some_and(|marker| {
         fs::OpenOptions::new()
             .write(true)
@@ -4053,20 +4104,23 @@ impl FsOps {
             // A directory created without replacing anything is one this
             // receiver made, empty: recorded through the directory it was
             // made in, on the same filesystem.
-            let record = |parent: &File| {
+            let lookups = lookups.filter(|_| {
+                matches!(
+                    op,
+                    Op::Mkdir {
+                        condition: TargetCondition::Absent,
+                        ..
+                    }
+                )
+            });
+            let partials = &self.descriptor_session.partials;
+            let record = |made: &RootedTarget, parent: &File| {
+                partials.made(&made.root, &made.relative);
                 if let (Some(lookups), Some(root)) = (lookups, scope.root) {
                     lookups.record_empty(root, op_path(op), parent);
                 }
             };
-            let made: apply::MadeDirectory<'_> = matches!(
-                op,
-                Op::Mkdir {
-                    condition: TargetCondition::Absent,
-                    ..
-                }
-            )
-            .then_some(&record as &(dyn Fn(&File) + Sync))
-            .filter(|_| lookups.is_some());
+            let made: apply::MadeDirectory<'_> = Some(&record);
             let result = match op {
                 Op::Mkdir { path, mode, .. }
                     if groups.get(path.as_slice()).is_some_and(|&group| {

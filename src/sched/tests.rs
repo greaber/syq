@@ -2978,6 +2978,61 @@ fn slow_range_budget_wakes_idle_workers_without_sharing_issued_bytes() {
 }
 
 #[test]
+fn slow_download_wakes_a_reader_and_retry_keeps_the_two_shares_disjoint() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let end = (48 << 20) + 1;
+    sched.push_file(test_job(b"file", end));
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let owner = sched.ranges_ready(0, vec![(0, end)]).unwrap();
+    owner.lock().unwrap().pos = 6 << 20;
+    // Nothing to hand off until a reader actually waits.
+    sched.share_slow_download(&owner, 16 << 20);
+    assert_eq!(owner.lock().unwrap().end, end);
+
+    let other = sched.clone();
+    let peer = std::thread::spawn(move || other.next());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sched.inner.lock().unwrap().waiting_workers == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    sched.share_slow_download(&owner, 16 << 20);
+    let Item::Range(suffix) = peer.join().unwrap() else {
+        panic!("the idle worker should get the suffix")
+    };
+    // Leave two full blocks past the next hash boundary. A disconnect
+    // replays the owner's entire claim, but never into the new one.
+    let interval = |h: &RangeHandle| {
+        let r = h.lock().unwrap();
+        (r.pos, r.end)
+    };
+    assert_eq!(interval(&owner), (6 << 20, 16 << 20));
+    assert_eq!(interval(&suffix), (16 << 20, end));
+    sched.retry_range(&owner, 0);
+    let Some(Item::Range(retry)) = sched.try_next() else {
+        panic!("the prefix must still be owed")
+    };
+    assert_eq!(interval(&retry), (0, 16 << 20));
+    assert!(!sched.range_done(&suffix));
+    assert!(sched.range_done(&retry));
+    assert!(matches!(sched.next(), Item::Exit));
+}
+
+#[test]
+fn slow_download_preserves_the_ordinary_split_and_streaming_thresholds() {
+    for (remaining, expected_end) in [(24, 24), (25, 8), (63, 8), (64, 64)] {
+        let sched = Sched::new(4 << 20, 32 << 20);
+        sched.inner.lock().unwrap().probing = 1;
+        let owner = sched.ranges_ready(0, vec![(0, remaining << 20)]).unwrap();
+        sched.scan_done();
+        sched.inner.lock().unwrap().waiting_workers = 1;
+        sched.share_slow_download(&owner, 16 << 20);
+        assert_eq!(owner.lock().unwrap().end, expected_end << 20, "{remaining}");
+    }
+}
+
+#[test]
 fn destination_names_count_the_jobs_planned_for_each_linked_file() {
     let mut jobs = Jobs::default();
     let planned = |ino, nlink| {

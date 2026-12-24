@@ -251,7 +251,7 @@ impl Segment {
 /// size its concurrency from. So when no prefix has that many planned keys,
 /// the one with the most is listed, if it has at least two: that request then
 /// decides them too (where the order is unknown, only when the prefix holds
-/// at most one object). Like a plan of one key, a single key under a prefix
+/// at most two objects). Like a plan of one key, a single key under a prefix
 /// is always checked with HEAD.
 pub(super) fn segments(keys: &Keys, prefixes: &[String]) -> Vec<Segment> {
     let mut prefixes: Vec<&String> = prefixes.iter().collect();
@@ -314,7 +314,7 @@ pub(super) fn first_pages<'a>(
     let probe = segments
         .first()
         .filter(|_| ordered && !divides)
-        .map(|first| listing::first_key_request(&first.prefix));
+        .map(|first| listing::first_keys_request(&first.prefix));
     probe.into_iter().chain(
         segments
             .iter()
@@ -383,11 +383,14 @@ impl Decisions {
         if self.withdrawn.load(Relaxed) {
             return Listed::Unknown;
         }
-        match self.sizes[index].load(Relaxed) {
-            UNKNOWN => Listed::Unknown,
-            ABSENT => Listed::Absent,
-            size => Listed::Present(size),
-        }
+        decision(self.sizes[index].load(Relaxed))
+    }
+}
+fn decision(size: u64) -> Listed {
+    match size {
+        UNKNOWN => Listed::Unknown,
+        ABSENT => Listed::Absent,
+        size => Listed::Present(size),
     }
 }
 
@@ -409,19 +412,30 @@ struct Walk {
     token: Option<String>,
 }
 
+/// Which decisions of a listing spare a request.
 #[derive(Clone, Copy)]
-enum HeadSavings {
+pub(super) enum HeadSavings {
     AnyDecision,
     Present,
     Absent,
 }
 
 impl HeadSavings {
-    fn counts(self, size: u64) -> bool {
-        match self {
-            Self::AnyDecision => size != UNKNOWN,
-            Self::Present => size < ABSENT,
-            Self::Absent => size == ABSENT,
+    /// For a copy that skips objects by what exists alone.
+    pub(super) fn of(args: &Args) -> Self {
+        if args.ignore_existing {
+            Self::Present
+        } else if args.existing {
+            Self::Absent
+        } else {
+            Self::AnyDecision
+        }
+    }
+    pub(super) fn count(self, listed: Listed) -> bool {
+        match listed {
+            Listed::Unknown => false,
+            Listed::Absent => !matches!(self, Self::Present),
+            Listed::Present(_) | Listed::Copied(_) => !matches!(self, Self::Absent),
         }
     }
 }
@@ -517,7 +531,7 @@ impl Walk {
                 _ => UNKNOWN,
             };
             self.decisions.store(self.decided, size);
-            saved_heads += usize::from(self.saves_head.counts(size));
+            saved_heads += usize::from(self.saves_head.count(decision(size)));
             self.decided += 1;
         }
         if complete || self.decided == end {
@@ -719,13 +733,7 @@ impl Discovery {
             .map(|(index, segment)| (segment.range.clone(), index % listings))
             .collect();
         let keys = Arc::new(keys);
-        let saves_head = if args.ignore_existing {
-            HeadSavings::Present
-        } else if args.existing {
-            HeadSavings::Absent
-        } else {
-            HeadSavings::AnyDecision
-        };
+        let saves_head = HeadSavings::of(args);
         let mut walks: Vec<Walk> = (0..listings)
             .map(|listing| {
                 let segments = segments.iter().skip(listing).step_by(listings);
@@ -807,7 +815,7 @@ impl Discovery {
             divides: false,
         };
         // A destination that cannot be listed still fails the copy here, from
-        // one short request. When the prefix holds at most one object, that
+        // one short request. When the prefix holds at most two objects, that
         // request lists it completely.
         let prefix = walk.segments[0].prefix.clone();
         // A few keys arrive as soon as one does, and show whether the files
@@ -819,7 +827,7 @@ impl Discovery {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
                 (page.await, SAMPLE)
             }
-            (None, false) => (store.first_key(&prefix).await, 1),
+            (None, false) => (store.first_keys(&prefix).await, listing::FIRST_KEYS),
         };
         let first = Page::shown(first)?;
         walk.keys.tell(&first);

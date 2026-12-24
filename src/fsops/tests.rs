@@ -522,12 +522,19 @@ fn a_file_whose_early_read_failed_is_opened_again() {
             ..lstat_entry(name.as_bytes().to_vec(), &path(name)).unwrap()
         })
         .collect();
-    let files = worker.read_listed(&selections[0], &listed, 100).unwrap();
+    let wanted = |bytes| ContentsAhead {
+        bytes,
+        since: None,
+        largest: u64::MAX,
+    };
+    let files = worker
+        .read_listed(&selections[0], &listed, &wanted(100))
+        .unwrap();
     let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
     assert_eq!(names, [b"whole"]);
     assert_eq!(files[0].1.data, b"whole");
     assert!(worker
-        .read_listed(&selections[0], &listed, 9)
+        .read_listed(&selections[0], &listed, &wanted(9))
         .unwrap()
         .is_empty());
     fs::write(path("new"), b"newer").unwrap();
@@ -542,6 +549,50 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         panic!("{response:?}");
     };
     assert_eq!(blocks[0].as_ref().unwrap().data, b"newer");
+}
+
+/// A receiver that has made the same copy before gets what has changed since.
+/// Larger files and those that have not changed do not count against the limit.
+#[test]
+fn only_files_with_a_later_change_are_read_ahead() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let selected = directory.path().join("source");
+    fs::create_dir(&selected).unwrap();
+    let changes = [
+        ("old", 10, 5),
+        ("last", 10, 6),
+        ("new", 11, 0),
+        ("large", 12, 0),
+    ];
+    let mut listed = Vec::new();
+    for (name, ctime, ctime_nsec) in changes {
+        let contents = if name == "large" { "12345678" } else { name };
+        fs::write(selected.join(name), contents).unwrap();
+        listed.push(Entry {
+            ctime,
+            ctime_nsec,
+            ..lstat_entry(name.as_bytes().to_vec(), &selected.join(name)).unwrap()
+        });
+    }
+    let (mut worker, selections, _control) = registered_source_worker(&[&selected]);
+    let mut read = |since, bytes, largest| {
+        let wanted = ContentsAhead {
+            bytes,
+            since,
+            largest,
+        };
+        let files = worker.read_listed(&selections[0], &listed, &wanted);
+        let names = files.unwrap().into_iter().map(|(path, _)| path);
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read(Some((10, 5)), 100, 7),
+        [b"last".to_vec(), b"new".to_vec()]
+    );
+    assert_eq!(read(Some((10, 6)), 3, 7), [b"new".to_vec()]);
+    assert_eq!(read(Some((10, 6)), 3, 8), [] as [PathBytes; 0]);
+    assert_eq!(read(Some((12, 0)), 100, 8), [] as [PathBytes; 0]);
+    assert_eq!(read(None, 100, 8).len(), 4);
 }
 
 #[test]
@@ -10101,17 +10152,20 @@ fn unconsumed_comparison_windows_do_not_pin_deleted_donors_after_failure() {
 #[cfg(target_os = "macos")]
 #[test]
 fn staged_basis_uses_apfs_clone_and_keeps_an_independent_snapshot() {
-    for len in [4097, 8192, 16384] {
+    let unit = MIN_HASH_BLOCK_BYTES;
+    let old = 3 * unit;
+    // A shorter file takes over whole units only.
+    for (len, kept) in [(old - 1, old - unit), (old, old), (old * 2, old)] {
         let tree = crate::test_support::tempdir().unwrap();
         let path = tree.path().join("file");
-        fs::write(&path, vec![7; 8192]).unwrap();
+        fs::write(&path, vec![7; old as usize]).unwrap();
         let id = [105; 16];
         let mut ops = destination_ops(tree.path());
         let response = ops.handle(&Request::StageBasis {
             path: path_bytes(&path),
             copy_id: id,
             len,
-            block: MIN_HASH_BLOCK_BYTES,
+            block: unit,
             allow_final: true,
             attempt: 0,
         });
@@ -10127,10 +10181,10 @@ fn staged_basis_uses_apfs_clone_and_keeps_an_independent_snapshot() {
             "APFS clone was not used: {response:?}"
         );
         let partial = partial_path(&path, &id).unwrap();
-        fs::write(&path, vec![9; 8192]).unwrap();
-        let mut expected = vec![7; 8192];
+        fs::write(&path, vec![9; old as usize]).unwrap();
+        let mut expected = vec![7; kept as usize];
         expected.resize(len as usize, 0);
-        assert_eq!(fs::read(partial).unwrap(), expected);
+        assert!(fs::read(partial).unwrap() == expected, "{len}");
     }
 }
 

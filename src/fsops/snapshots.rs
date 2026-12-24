@@ -221,9 +221,8 @@ enum Candidate {
 
 impl FsOps {
     /// Link the donor `try_snapshot` holds. Partials earlier copies left for
-    /// the name are removed with `remove_partials`, which the copy withholds,
-    /// as it does for an ordinary completion, when it writes a file named as
-    /// one of them.
+    /// the name are removed with `remove_partials`, and otherwise only reported,
+    /// as for an ordinary completion.
     pub(super) fn publish_snapshot(
         &mut self,
         path: &[u8],
@@ -239,7 +238,10 @@ impl FsOps {
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
-            Ok(SnapshotReply::Unused { partials: false })
+            Ok(SnapshotReply::Unused {
+                partials: false,
+                older: true,
+            })
         };
         let identity = (pending.checked.dev, pending.checked.ino);
         // The source was rechecked while we kept this exact candidate open.
@@ -260,8 +262,11 @@ impl FsOps {
             true,
         );
         let Err(error) = linked else {
-            let partials_remain =
-                remove_partials && self.remove_earlier_partials(&target) == Some(true);
+            let partials_remain = if remove_partials {
+                self.remove_earlier_partials(&target)
+            } else {
+                self.descriptor_session.partials.contains(&target)
+            } == Some(true);
             return Ok(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,
@@ -337,6 +342,7 @@ impl FsOps {
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
+        let mut older = false;
         for root in &snapshots.roots {
             self.stop.check()?;
             // Opening a file to compare its contents asks the server, too.
@@ -344,6 +350,7 @@ impl FsOps {
             let Some((file, metadata)) = hold_donor(root, &lookup, &mut nearby.donor, ask) else {
                 continue;
             };
+            older |= metadata.len() > 0;
             let identity = (metadata.dev(), metadata.ino());
             // Directories often hold the same file.
             if ruled_out.contains(&identity) {
@@ -399,7 +406,7 @@ impl FsOps {
             }
         }
         notice(passed_over);
-        Ok(SnapshotReply::Unused { partials })
+        Ok(SnapshotReply::Unused { partials, older })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -672,6 +679,41 @@ fn open_donor(root: &Root, name: &RelativePath) -> Option<File> {
     root.open_regular_read(name).ok()
 }
 
+/// Where snapshot directories hold `target`, as an earlier lookup of this copy
+/// found (`snapshot_path`).
+fn known_snapshot_path(snapshots: &Snapshots, target: &RootedTarget) -> RelativePath {
+    snapshots
+        .prefix
+        .get()
+        .and_then(|prefix| target.relative.as_bytes().strip_prefix(prefix.as_slice()))
+        .and_then(|lookup| RelativePath::new(lookup).ok())
+        .filter(|lookup| !lookup.is_empty())
+        .unwrap_or_else(|| target.relative.clone())
+}
+
+/// The file at `target`, or where there is none, the one of its name in the
+/// first snapshot that has one with contents, and whether it is that one: what
+/// a copy that may reuse blocks compares with its source.
+pub(super) fn final_or_older_file(
+    target: &RootedTarget,
+    open_noatime: bool,
+) -> Option<(File, bool)> {
+    let error = match target.root.open_regular_read(&target.relative) {
+        Ok(file) => return Some((file, false)),
+        Err(error) => error,
+    };
+    let snapshots = SNAPSHOTS
+        .get()
+        .filter(|_| error_is_kind(&error, io::ErrorKind::NotFound))?;
+    let lookup = known_snapshot_path(snapshots, target);
+    let file = snapshots.roots.iter().find_map(|root| {
+        open_donor(root, &lookup)
+            .filter(|file| file.metadata().is_ok_and(|metadata| metadata.len() > 0))
+    })?;
+    crate::inode_metadata::prepare_read(&file, open_noatime);
+    Some((file, true))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn dedupe(target: &RootedTarget, file: &File) {
     let Some(snapshots) = SNAPSHOTS.get().filter(|s| s.dedupe) else {
@@ -684,13 +726,7 @@ pub(super) fn dedupe(target: &RootedTarget, file: &File) {
     // NFS cannot share, and finding that out for each file is a request.
     // Another filesystem can be mounted below the root.
     let on_nfs = target.root.on_nfs() && metadata.dev() == target.root.identity().dev;
-    let lookup = snapshots
-        .prefix
-        .get()
-        .and_then(|prefix| target.relative.as_bytes().strip_prefix(prefix.as_slice()))
-        .and_then(|lookup| RelativePath::new(lookup).ok())
-        .filter(|lookup| !lookup.is_empty())
-        .unwrap_or_else(|| target.relative.clone());
+    let lookup = known_snapshot_path(snapshots, target);
     for root in &snapshots.roots {
         let Some(donor) = open_donor(root, &lookup) else {
             continue;
