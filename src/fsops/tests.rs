@@ -13222,7 +13222,7 @@ fn the_short_end_of_an_old_file_is_not_staged_beside_nothing() {
     for (id, len) in [(1, 5 * BLOCK), (2, 2 * BLOCK + 9), (3, old.len())] {
         let copy_id = [id; 16];
         let staged = ops.handle(&Request::StageBasis {
-            path: b"file".to_vec(),
+            path: path.as_os_str().as_bytes().to_vec(),
             copy_id,
             len: len as u64,
             block: BLOCK as u64,
