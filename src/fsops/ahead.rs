@@ -8,9 +8,12 @@
 //!
 //! - A file is written only if nothing is at its place, or a regular file that
 //!   differs in size or time, and in contents. It is written just as with
-//!   `PutSmallBatch`, and only over what the lookup found.
+//!   `PutSmallBatch`.
+//! - None is written if the sender would first change the mode or group of a
+//!   directory, so that nobody can reach the contents who may not.
 //! - A directory gets its final metadata only if every file of the copy then
-//!   looks like its source.
+//!   looks like its source. Its mode and group are the right ones already, as
+//!   what the sender may still create in it can depend on them.
 //!
 //! The reply holds what the lookups found before that, and what was done. The
 //! sender plans with the first, and takes the second for the replies to what it
@@ -28,14 +31,8 @@ impl FsOps {
         selected: &SelectedDestination,
     ) -> Option<DoneAhead> {
         let filesystem = selected.filesystem.as_ref()?.as_ref()?;
-        // Several workers write faster where each file takes a while. Rounded
-        // times are for the sender to compare. And what was found has to be
-        // known again.
-        let kind = filesystem.filesystem.as_ref().map(|it| &it.kind);
         if !selected.is_root
-            || filesystem.network
-            || !filesystem.inode_numbers_trusted
-            || kind.is_some_and(|kind| kind_has_two_second_mtimes(kind))
+            || !filesystem.takes_files_ahead()
             || names.files.len() != names.others.len()
         {
             return None;
@@ -49,14 +46,33 @@ impl FsOps {
         let (directories, others) = match &selected.found {
             Some(found) => (found.directories.clone(), found.others.as_ref()?),
             // Only the root itself is there, and is empty.
-            None if (created.is_some() || filesystem.empty == Some(true))
-                && names.directories.len() == 1 =>
-            {
+            None if created.is_some() || filesystem.empty == Some(true) => {
+                let [only] = names.directories.as_slice() else {
+                    return None;
+                };
+                if !self.destination_relative(only).ok()?.is_empty() {
+                    return None;
+                }
+                // As `plan_batch` requires it: the sender would widen it first.
+                let is_open = |it: &&Entry| it.kind == Kind::Dir && it.mode & 0o700 == 0o700;
+                let root = created.or(root).filter(is_open)?;
                 nothing = vec![None; names.others.len()];
-                (vec![created.or(root).cloned()], &nothing)
+                (vec![Some(root.clone())], &nothing)
             }
             None => return None,
         };
+        let directories: Vec<_> = ahead
+            .directories
+            .into_iter()
+            .filter(|last| last.created == created.is_some())
+            .map(|last| Some((directories.get(last.index as usize)?.clone()?, last)))
+            .collect::<Option<_>>()?;
+        if directories
+            .iter()
+            .any(|(found, last)| changes_first(found, last))
+        {
+            return None;
+        }
         // Anything else in the place of a file is a conflict, or takes more.
         let in_the_way = |(source, found): (&Option<_>, &Option<Entry>)| {
             let found = found.as_ref().map(|found| found.kind);
@@ -105,9 +121,11 @@ impl FsOps {
                 done.files.push((index as u32, identity));
             }
         }
-        if missing.is_empty() {
-            done.directories =
-                self.finish_ahead(names, ahead.directories, &directories, created.is_some());
+        let has_mode = |(found, last): &(Entry, DirectoryAhead)| {
+            last.flags & flags::MODE == 0 || (found.mode ^ last.meta.mode) & 0o7777 == 0
+        };
+        if ahead.finish && missing.is_empty() && directories.iter().all(has_mode) {
+            done.directories = self.finish_ahead(names, &directories);
         }
         #[cfg(debug_assertions)]
         let _ = record_test_event(
@@ -127,7 +145,8 @@ impl FsOps {
 
     /// What the sender would ask for to publish `file` where the lookup `found`
     /// this, whose hashes may be `known`. None if it would not, as the file there
-    /// has the same contents.
+    /// has the same contents, or may have: hashing it here would have taken too
+    /// long (`hash_differing`).
     fn put_ahead(
         &mut self,
         names: &PlannedNames,
@@ -154,21 +173,8 @@ impl FsOps {
                 return None;
             }
             if found.size == size {
-                let read = ExistingRead {
-                    path: path.clone(),
-                    len: size,
-                    condition,
-                };
-                let there = match known {
-                    Some(known) => known.hashes.first().copied(),
-                    None => {
-                        let mut buffer = Vec::new();
-                        let there = self.hash_existing(hashing.block, &read, &mut buffer, false);
-                        there.ok()?.hashes.first().copied()
-                    }
-                };
-                let ours = self.hash_policy.algorithm.hash(&file.data);
-                if there.is_none_or(|there| there == ours) {
+                let there = known?.hashes.first()?;
+                if *there == self.hash_policy.algorithm.hash(&file.data) {
                     return None;
                 }
             }
@@ -191,27 +197,21 @@ impl FsOps {
     fn finish_ahead(
         &mut self,
         names: &PlannedNames,
-        directories: Vec<DirectoryAhead>,
-        found: &[Option<Entry>],
-        created: bool,
+        directories: &[(Entry, DirectoryAhead)],
     ) -> Option<Vec<ApplyResult>> {
         let ops: Vec<_> = directories
-            .into_iter()
-            .filter(|directory| directory.created == created)
-            .map(|directory| {
-                let index = directory.index as usize;
-                let there = found.get(index)?.as_ref()?;
+            .iter()
+            .map(|(found, last)| {
+                let path = names.directories.get(last.index as usize)?;
                 Some(Op::SetMeta {
-                    path: self
-                        .destination_relative(names.directories.get(index)?)
-                        .ok()?,
-                    meta: directory.meta,
-                    flags: directory.flags,
-                    condition: match created {
+                    path: self.destination_relative(path).ok()?,
+                    meta: last.meta.clone(),
+                    flags: last.flags,
+                    condition: match last.created {
                         true => TargetCondition::Any,
                         false => TargetCondition::Matches {
-                            dev: there.dev,
-                            ino: there.ino,
+                            dev: found.dev,
+                            ino: found.ino,
                         },
                     },
                     directory: true,
@@ -225,4 +225,44 @@ impl FsOps {
         self.clone_staging.flush().ok()?;
         Some(self.apply(&ops))
     }
+}
+
+impl DestinationFilesystemInfo {
+    /// Whether files that go there are sent ahead. Several workers write faster
+    /// where each file takes a while. Rounded times are for the sender to
+    /// compare. And what was found has to be known again.
+    pub(crate) fn takes_files_ahead(&self) -> bool {
+        let kind = self.filesystem.as_ref().map(|it| &it.kind);
+        !self.network
+            && self.inode_numbers_trusted
+            && !kind.is_some_and(|kind| kind_has_two_second_mtimes(kind))
+    }
+}
+
+/// Whether the sender would change the mode or group of the directory that was
+/// `found` before it copies something there (`early_directory_metadata`).
+fn changes_first(found: &Entry, last: &DirectoryAhead) -> bool {
+    if last.created {
+        return last.flags & (flags::MODE | flags::RECEIVER_MODE | flags::GROUP) != 0;
+    }
+    let narrows = last.flags & flags::MODE != 0 && found.mode & 0o077 & !last.meta.mode != 0;
+    let regroups = last.flags & flags::GROUP != 0
+        && found.gid != last.meta.gid
+        && (last.flags & flags::REQUIRE_GROUP != 0 || may_set_group(last.meta.gid));
+    narrows || regroups
+}
+
+/// Whether this process may be able to give something of its own this group.
+fn may_set_group(gid: u32) -> bool {
+    // macOS does not list all groups.
+    if is_superuser() || cfg!(not(target_os = "linux")) {
+        return true;
+    }
+    // SAFETY: without room, this only counts them.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let mut groups = vec![0; count.max(0) as usize];
+    // SAFETY: the array has as much room as this says.
+    let found = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    // SAFETY: this takes nothing and cannot fail.
+    count < 0 || found != count || groups.contains(&gid) || gid == unsafe { libc::getegid() }
 }

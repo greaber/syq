@@ -12238,6 +12238,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                     flags: flags::TIMES,
                     created: false,
                 }],
+                finish: true,
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12300,6 +12301,134 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
         fs::write(root.join("sub"), "").unwrap();
     };
     assert_eq!(run(&[other], &all[..1], &[0], gone), (vec![], false));
+}
+
+/// A directory that the sender would first close to others, or give to another
+/// group, gets no contents before that. One that it changes in another way gets
+/// that change at the end.
+#[test]
+fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
+    let hashing = |most| HashingAhead {
+        block: MIN_HASH_BLOCK_BYTES,
+        keeps_newer: false,
+        most,
+    };
+    let long = std::time::Duration::from_secs(60);
+    // The mode of the directory that is there, if one is, what the sender will
+    // make of it, and if that is all. Then what this has written and finished.
+    let run = |there: Option<u32>, last: (Meta, u8), finish: bool, most, old: &str| {
+        let tree = crate::test_support::tempdir().unwrap();
+        let root = tree.path().join("root");
+        let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+        if let Some(mode) = there {
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("file"), old).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let before = fs::metadata(&root).ok();
+        let response = FsOps::new().handle(&Request::PrepareDestination {
+            root: bytes(&root),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: Some(NewDestinationDirectory {
+                mode: 0o700,
+                require_absent: false,
+            }),
+            names: Some(PlannedNames {
+                directories: vec![bytes(&root)],
+                others: vec![bytes(&root.join("file"))],
+                files: vec![Some((3, 1_700_000_000, 0))],
+                hashing: Some(hashing(most)),
+                ..Default::default()
+            }),
+            ahead: Some(SentAhead {
+                copy_id: [7; 16],
+                flags: flags::TIMES,
+                precise_mtime: true,
+                files: vec![FileAhead {
+                    index: 0,
+                    data: b"new".to_vec(),
+                    hash: content_digest(b"new"),
+                    meta: Meta {
+                        mtime: 1_700_000_000,
+                        ..Default::default()
+                    },
+                }],
+                directories: [false, true]
+                    .map(|created| DirectoryAhead {
+                        index: 0,
+                        meta: last.0.clone(),
+                        flags: last.1,
+                        created,
+                    })
+                    .to_vec(),
+                finish,
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        let done = prepared.selected.unwrap().ahead;
+        let written = done.as_ref().is_some_and(|done| !done.files.is_empty());
+        let contents = fs::read(root.join("file")).unwrap_or_default();
+        assert_eq!(contents == b"new", written);
+        let after = fs::metadata(&root).unwrap();
+        if let Some(before) = before {
+            assert_eq!((before.mode(), before.gid()), (after.mode(), after.gid()));
+        }
+        let finished = done.is_some_and(|done| done.directories.is_some());
+        assert_eq!(finished, after.mtime() == last.0.mtime);
+        (written, finished)
+    };
+    let mode = |mode| {
+        let meta = Meta {
+            mode,
+            mtime: 1_600_000_000,
+            ..Default::default()
+        };
+        (meta, flags::MODE | flags::TIMES)
+    };
+    let (none, written, all) = ((false, false), (true, false), (true, true));
+    for (there, last, expected) in [
+        (0o755, 0o755, all),
+        (0o755, 0o700, none),
+        (0o750, 0o705, none),
+        (0o700, 0o755, written),
+        (0o2755, 0o755, written),
+        (0o755, 0o2755, written),
+    ] {
+        let found = run(Some(there), mode(last), true, long, "older");
+        assert_eq!(found, expected, "{there:o} {last:o}");
+    }
+    assert_eq!(run(Some(0o755), mode(0o755), false, long, "older"), written);
+    assert_eq!(run(Some(0o755), mode(0o700), false, long, "older"), none);
+    // One that has just been created is only open once it has all of that.
+    let times = |flags| (mode(0).0, flags | flags::TIMES);
+    assert_eq!(run(None, times(0), true, long, ""), all);
+    for flags in [flags::MODE, flags::GROUP, flags::RECEIVER_MODE] {
+        assert_eq!(run(None, times(flags), true, long, ""), none);
+    }
+    // Giving it a group that this process is not in fails quietly.
+    let tree = crate::test_support::tempdir().unwrap();
+    let mut group = times(flags::GROUP);
+    group.0.gid = fs::metadata(tree.path()).unwrap().gid();
+    assert_eq!(run(Some(0o755), group.clone(), true, long, "older"), all);
+    group.0.gid = 3_000_000_000;
+    let other = if is_superuser() || cfg!(not(target_os = "linux")) {
+        none
+    } else {
+        all
+    };
+    assert_eq!(run(Some(0o755), group.clone(), true, long, "older"), other);
+    group.1 |= flags::REQUIRE_GROUP;
+    assert_eq!(run(Some(0o755), group, true, long, "older"), none);
+    // Contents of the same size that could not be hashed in time are for the
+    // sender to compare.
+    assert_eq!(run(Some(0o755), times(0), true, long, "old"), all);
+    let short = std::time::Duration::ZERO;
+    assert_eq!(run(Some(0o755), times(0), true, short, "old"), none);
+    assert_eq!(run(Some(0o755), times(0), true, short, "older"), all);
 }
 
 /// What the copy will ask about first is looked up in the directory that was

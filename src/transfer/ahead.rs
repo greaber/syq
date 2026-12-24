@@ -29,8 +29,6 @@ pub(super) struct Offer<'a> {
     pub bytes: u64,
     /// Pruning changes the directories once the files are there.
     pub prunes: bool,
-    /// A new root gets its metadata in more than one step.
-    pub private_root: bool,
 }
 
 /// What `scan_ahead` has found.
@@ -39,14 +37,26 @@ pub(super) struct Chosen {
     files: Vec<(u32, Entry)>,
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
+    finish: bool,
 }
 
 impl Offer<'_> {
     /// From the entries of the names' directories and others. `room` is what the
     /// request can still take without a further round trip.
-    pub(super) fn choose(&self, directories: &[&Entry], others: &[&Entry], room: usize) -> Chosen {
-        let directories = self.directories(directories, room);
-        let room = room - directories.len() * DIRECTORY_BYTES;
+    pub(super) fn choose(
+        &self,
+        directories: &[&Entry],
+        others: &[&Entry],
+        room: usize,
+    ) -> Option<Chosen> {
+        let mut directories = self.directories(directories);
+        let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
+        if !finish {
+            // The receiver has to know these before it publishes a file.
+            let first = flags::MODE | flags::RECEIVER_MODE | flags::GROUP;
+            directories.retain(|directory| directory.flags & first != 0);
+        }
+        let room = room.checked_sub(directories.len() * DIRECTORY_BYTES)?;
         let largest = match self.opts.reuses_blocks() {
             true => small_compare::patch_block(self.opts),
             false => u64::MAX,
@@ -81,7 +91,7 @@ impl Offer<'_> {
             }
             chosen.push((index as u32, (*entry).clone()));
         }
-        Chosen {
+        Some(Chosen {
             files: chosen,
             wanted: ContentsAhead {
                 bytes: bytes.min(u64::from(u32::MAX)) as u32,
@@ -89,16 +99,13 @@ impl Offer<'_> {
                 largest: u64::MAX,
             },
             directories,
-        }
+            finish,
+        })
     }
 
     /// The final metadata of the directories as the planner will ask for it, if
-    /// none has to be made but the first, which is the root, and if that takes
-    /// one request.
-    fn directories(&self, entries: &[&Entry], room: usize) -> Vec<DirectoryAhead> {
-        if self.prunes || (entries.len() + 1) * DIRECTORY_BYTES > room {
-            return Vec::new();
-        }
+    /// none has to be made but the first, which is the root.
+    fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
         let of = |index: usize, created| {
             let entry = entries[index];
             let (meta, flags) =
@@ -110,20 +117,13 @@ impl Offer<'_> {
                 created,
             }
         };
-        let there = (0..entries.len()).map(|index| of(index, false));
-        let new = usize::from(!entries.is_empty() && !self.private_root);
-        let new = (0..new).map(|index| of(index, true));
-        let all: Vec<_> = there.chain(new).filter(|it| it.flags != 0).collect();
-        // Something can still have to be replaced in it.
-        let open = |directory: &DirectoryAhead| {
-            directory.flags & (flags::MODE | flags::RECEIVER_MODE) == 0
-                || directory.meta.mode & 0o700 == 0o700
+        let there = match self.opts.preserve_existing_directory_metadata {
+            true => 0,
+            false => entries.len(),
         };
-        if all.iter().all(open) {
-            all
-        } else {
-            Vec::new()
-        }
+        let there = (0..there).map(|index| of(index, false));
+        let new = (0..entries.len().min(1)).map(|index| of(index, true));
+        there.chain(new).filter(|it| it.flags != 0).collect()
     }
 }
 
@@ -163,7 +163,7 @@ impl Chosen {
                 meta,
             });
         }
-        if files.is_empty() && self.directories.is_empty() {
+        if files.is_empty() && (self.directories.is_empty() || !self.finish) {
             return None;
         }
         Some(SentAhead {
@@ -172,6 +172,7 @@ impl Chosen {
             precise_mtime: opts.precise_mtime,
             files,
             directories: self.directories,
+            finish: self.finish,
         })
     }
 }
@@ -237,6 +238,23 @@ impl Done {
     /// Take the inode that it got, if the receiver was asked for it.
     pub(super) fn take(&self, job: &WorkerJob) -> Option<Option<(u64, u64)>> {
         self.0.get()?.files.lock().unwrap().remove(&job.dst())
+    }
+
+    /// Whether the receiver has given an existing directory this metadata.
+    pub(super) fn has_given(&self, path: &[u8], meta: &Meta, flags: u8) -> bool {
+        let done = self.0.get().and_then(|done| done.directories.get(path));
+        done.is_some_and(|(done_meta, done_flags, result)| {
+            done_meta == meta && *done_flags == flags && result.is_ok()
+        })
+    }
+
+    /// What the receiver has changed of a directory already, as `flags`.
+    pub(super) fn changed(&self, path: &[u8]) -> u8 {
+        let done = self.0.get().and_then(|done| done.directories.get(path));
+        match done {
+            Some((.., Ok(crate::proto::Applied::Metadata(outcome)))) => outcome.changed,
+            _ => 0,
+        }
     }
 
     /// The reply to a request for just this metadata, if the receiver has given

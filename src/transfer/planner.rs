@@ -3513,9 +3513,11 @@ impl Planner<'_> {
             }
             return;
         }
-        let same = dst_entry
-            .as_ref()
-            .is_some_and(|d| opts.metadata_matches(&dst_rel, &e, d));
+        // What the receiver has just put there counts as copied (`Way::Ahead`).
+        let same = !opts.done_ahead.has(&dst_path)
+            && dst_entry
+                .as_ref()
+                .is_some_and(|d| opts.metadata_matches(&dst_rel, &e, d));
         let dst_newer = opts.update
             && dst_entry.as_ref().is_some_and(|d| {
                 (d.kind == Kind::File || opts.if_exists.is_some())
@@ -4261,6 +4263,9 @@ impl Planner<'_> {
                 opts.matching_flags_for(dst_rel)
             };
             let meta = opts.metadata_for(dst_rel, entry);
+            if !created && opts.done_ahead.has_given(path, &meta, flags) {
+                continue;
+            }
             let mut early_flags = 0;
             // A new directory's starting group is unknown here; an existing
             // one needs a change only if its group differs.
@@ -7736,7 +7741,7 @@ impl Planner<'_> {
             let capacity_error =
                 first_capacity_error(results.iter().filter_map(|r| r.as_ref().err()));
             for ((path, ..), result) in directories.iter().zip(results) {
-                let outcome = match result {
+                let mut outcome = match result {
                     Ok(Applied::Metadata(outcome)) => outcome,
                     Ok(Applied::Done) => {
                         failure.get_or_insert_with(|| {
@@ -7761,6 +7766,7 @@ impl Planner<'_> {
                         continue;
                     }
                 };
+                outcome.changed |= self.opts.done_ahead.changed(path);
                 self.directory_restorations.remove(path);
                 if !aborted {
                     if let Some(changes) = self.dry_run_changes.metadata_directories.remove(path) {

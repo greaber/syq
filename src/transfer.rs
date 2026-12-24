@@ -287,21 +287,21 @@ fn control_copy_bytes(download: bool, tcp: bool, replaces: bool) -> u64 {
 
 /// Whether one worker on the control connection suits these jobs, each small
 /// enough for a batch (`batch_limit`).
-fn suits_control_copy(
-    jobs: &crate::sched::Jobs,
-    batch_limit: u64,
-    download: bool,
-    tcp: bool,
-) -> bool {
+fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, opts: &Opts, tcp: bool) -> bool {
     // Look at each only where there are few.
     if jobs.len() > CONTROL_COPY_FILES {
         return false;
     }
-    let replaced = (0..jobs.len()).filter(|&idx| jobs.destination(idx).is_some());
+    // What the receiver has already takes no more time.
+    let (done, left): (Vec<_>, Vec<_>) =
+        (0..jobs.len()).partition(|&idx| opts.done_ahead.has_job(&jobs[idx]));
+    let done: u64 = done.iter().map(|&idx| jobs[idx].entry.size).sum();
+    let bytes = jobs.planned_size().1.saturating_sub(done);
+    let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
     let replaced = replaced.count();
     replaced <= CONTROL_COPY_REPLACEMENTS
-        && jobs.planned_size().1 <= control_copy_bytes(download, tcp, replaced > 0)
-        && (0..jobs.len()).all(|idx| jobs[idx].entry.size <= batch_limit)
+        && bytes <= control_copy_bytes(opts.src_remote, tcp, replaced > 0)
+        && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
 }
 
 /// Whether a source's filesystem may be a network one, where each file takes a
@@ -4158,7 +4158,8 @@ fn run_transfer(
         && !opts.existing
         && opts.takes_whole_sources()
         && args.files_from.is_none()
-        && args.mapping.input.is_none();
+        && args.mapping.input.is_none()
+        && args.native.placement != Placement::As;
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -5252,6 +5253,7 @@ fn run_transfer(
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
     let mut foreseen = None;
+    let mut root_before = None;
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
@@ -5319,7 +5321,6 @@ fn run_transfer(
             since: last,
             bytes: control_copy_bytes(false, use_tcp, true),
             prunes: opts.delete,
-            private_root: new_root_is_private,
         });
         let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
@@ -5408,6 +5409,7 @@ fn run_transfer(
                     let created = matches!(selected.created, Some(Ok(_)));
                     Some((created, selected.ahead.take()?))
                 });
+                let changed_there = matches!(done, Some((false, _)));
                 if let (Some(names), Some(directories), Some((created, done)), Some(sent)) =
                     (&names, directories, done, dst_ctl.requests_sent())
                 {
@@ -5415,6 +5417,9 @@ fn run_transfer(
                         .keep(names, directories, created, done, sent);
                 }
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if changed_there && found.is_none() {
+                    root_before = prepared.entry.clone();
+                }
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);
                     opts.hashed_ahead.keep(&names, hashes);
@@ -5670,7 +5675,8 @@ fn run_transfer(
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory.
-    let mut new_root = None;
+    // An empty one is planned for as it was before something went ahead there.
+    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
@@ -5873,6 +5879,10 @@ fn run_transfer(
     let destination_empty = initial_destination_filesystem
         .as_ref()
         .and_then(|info| info.empty);
+    let takes_files_ahead = initial_destination_filesystem
+        .as_ref()
+        .is_some_and(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
+    let last_listing = last_listing.filter(|_| opts.src_remote || takes_files_ahead);
     let mut fresh_destination =
         dst_root_entry.is_none() || (dst_entry_is_dir && destination_empty == Some(true));
     let destination_filesystem = initial_destination_filesystem
@@ -7277,7 +7287,7 @@ fn run_transfer(
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
             jobs.is_empty()
-                || (suits_control_copy(&jobs, streaming_batch_limit, opts.src_remote, true)
+                || (suits_control_copy(&jobs, streaming_batch_limit, &opts, true)
                     && st.can_lend_small_copy_control())
         }
     };
@@ -7487,7 +7497,7 @@ fn run_transfer(
                     let suits_control = suits_control_copy(
                         &jobs,
                         streaming_batch_limit,
-                        opts.src_remote,
+                        &opts,
                         all_remote_endpoints_use_tcp,
                     );
                     (share, suits_control, files, bytes)

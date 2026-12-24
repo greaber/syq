@@ -2742,7 +2742,11 @@ pub(crate) struct SentAhead {
     /// Times are compared more precisely than by the second.
     pub precise_mtime: bool,
     pub files: Vec<FileAhead>,
+    /// Those whose metadata the copy will change at the end.
     pub directories: Vec<DirectoryAhead>,
+    /// Change it if nothing else is left to do. Otherwise `directories` only
+    /// tell whether files may already be published in them.
+    pub finish: bool,
 }
 
 /// The contents of one of the others.
