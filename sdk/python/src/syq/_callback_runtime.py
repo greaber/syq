@@ -24,7 +24,10 @@ def _async(function) -> bool:
 
 
 class Callbacks:
-    def __init__(self, entries: dict[int, MappingEntry], concurrency: int, *, loop=None) -> None:
+    def __init__(self, entries: dict[int, MappingEntry], concurrency: int | None, *, loop=None) -> None:
+        self._pipeline = concurrency is None
+        if self._pipeline:
+            concurrency = 4
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 256:
             raise SyqInvocationError("stream_concurrency must be an integer from 1 to 256")
         self.entries = entries
@@ -86,9 +89,8 @@ class Callbacks:
             finally:
                 for fd in fds:
                     os.close(fd)
-            # Once a producer has committed, native code may publish in the
-            # background. Keep serial mappings strictly in entry order.
-            send(self.channel, {"version": VERSION, "pipeline": self.concurrency > 1})
+            # Explicit limits cover whole entries, including publication.
+            send(self.channel, {"version": VERSION, "pipeline": self._pipeline})
             while True:
                 record, fds = receive(self.channel)
                 try:

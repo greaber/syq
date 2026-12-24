@@ -25,7 +25,7 @@ connection and results while they run.
 
 To let syq read ahead and send completed uploads together, reply to the
 handshake with `{"version":1,"pipeline":true}`. The Python SDK does this
-automatically. With this option the limit counts entries with live callbacks.
+unless you set a concurrency limit. With this option the limit counts entries with live callbacks.
 Once a producer commits and closes both descriptors, another entry can start
 while its upload is still in flight. You still receive a separate
 `transferred` message and result for each started entry. With a limit of one,

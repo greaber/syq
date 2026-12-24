@@ -87,7 +87,7 @@ what they do.
 | `into`, `into_new`, `into_existing` | Destination directory |
 | `as_`, `as_new`, `as_existing` | Exact destination path |
 | `mapping` | `Mapping`, `MapStream`, manifest path, or iterable of `MappingEntry`, instead of selectors; conflicts with `as_*`, `prune`, and `prune_before`. Async clients also accept `AsyncMapping` and async iterables |
-| `stream_concurrency` | Most entries running callbacks at once, from `1` to `256` (default `4`) |
+| `stream_concurrency` | Limit active entries to `1` through `256`. By default (`None`), run callbacks for up to four entries at once and overlap network work |
 | `follow_dst` | Follow destination symlinks |
 | `prune`, `dry_run` | Mirror or preview the copy |
 | `compare` | `"metadata"` (size and modification time, the default), `"size"`, `"hash"` (BLAKE3), `"blake3"`, `"sha256"`, `"md5"`, or `"xxh3-128"` |
@@ -394,10 +394,11 @@ Use callbacks to produce or consume an entry's bytes in your own code.
 `dst` of a `MappingEntry` whose `kind` is `None` or `"file"`. Callbacks work
 only in a `cp(mapping=...)` call, not in a saved manifest.
 
-Entries with paths copy first. Syq then runs callbacks for up to
-`stream_concurrency` entries at once. It can read ahead and send small files
+Entries with paths copy first. By default syq then runs callbacks for up
+to four entries at once. It can read ahead and send small files
 together. After a producer returns, the next one can start while syq finishes
-publishing the previous upload. Use `stream_concurrency=1` if each entry
+publishing the previous upload. If you set `stream_concurrency`, the limit
+counts each entry until it finishes. Use `stream_concurrency=1` if each entry
 must finish before the next starts. A failed entry does not undo the others.
 
 A producer gets a writable binary file object. Its entry is published only if

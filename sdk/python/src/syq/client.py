@@ -1531,7 +1531,7 @@ class Client:
         as_new: PathArgument | None = None,
         as_existing: PathArgument | None = None,
         mapping: PathArgument | Iterable[MappingEntry] | None = None,
-        stream_concurrency: int = 4,
+        stream_concurrency: int | None = None,
         results: BinaryIO | None = None,
         prune: bool = False,
         prune_before: bool = False,

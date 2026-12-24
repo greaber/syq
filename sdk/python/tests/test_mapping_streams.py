@@ -67,6 +67,19 @@ class MappingStreamCopies(unittest.TestCase):
         self.env["XDG_CACHE_HOME"] = str(fixture / "cache")
         self.client = syq.Client(executable=self.binary, env=self.env, timeout=10)
 
+    def test_only_automatic_concurrency_allows_overlapping_publication(self):
+        from unittest.mock import patch
+        replies = []
+        def handshake(channel, reply):
+            replies.append(reply)
+            send(channel, reply)
+        with patch("syq._callback_runtime.send", handshake):
+            for options in ({}, {"stream_concurrency": 4}, {"stream_concurrency": 1}):
+                entries = [syq.MappingEntry(syq.StreamSource(lambda fd: fd.write(b"payload")), str(i))
+                           for i in range(6)]
+                self.client.cp(mapping=entries, into=self.root, **options)
+        self.assertEqual([reply["pipeline"] for reply in replies], [True, False, False])
+
     def test_batch_and_range_callbacks_share_a_bounded_pool_and_run_once(self):
         import hashlib
         import threading

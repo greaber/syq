@@ -912,7 +912,7 @@ class AsyncClient:
             | AsyncIterable[MappingEntry]
             | None
         ) = None,
-        stream_concurrency: int = 4,
+        stream_concurrency: int | None = None,
         results: BinaryIO | None = None,
         prune: bool = False,
         prune_before: bool = False,
