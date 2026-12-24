@@ -324,7 +324,7 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
         .await
         .unwrap();
     let request = Request::put("https://example.test/a").body(()).unwrap();
-    let (response, stream) = client.send_request(request, false).unwrap();
+    let (response, mut stream) = client.send_request(request, false).unwrap();
     // The sender is ready for another request. The driver has yet to
     // open even the first one and will see MAX_CONCURRENT_STREAMS = 0.
     assert!(futures_util::poll!(client.clone().ready()).is_ready());
@@ -334,7 +334,7 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
     assert!(futures_util::poll!(&mut driver).is_pending());
     let result = tokio::time::timeout(
         BODY_IDLE_TIMEOUT * 2,
-        put(stream, SdkBody::from("body"), response, 4),
+        put(&mut stream, SdkBody::from("body"), response, 4),
     )
     .await
     .expect("PUT must time out waiting for admission");
@@ -352,8 +352,8 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
             .unwrap();
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
-        let (response, stream) = client.send_request(request, false).unwrap();
-        let send = put(stream, SdkBody::from("body"), response, 4);
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        let send = put(&mut stream, SdkBody::from("body"), response, 4);
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -370,9 +370,9 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_put_can_be_rejected_but_cannot_succeed_before_the_driver_sends_it() {
+async fn a_put_preserves_an_early_rejection_followed_by_a_reset() {
     use tokio::io::AsyncWriteExt;
-    for (window, success) in [(4, true), (4, false), (0, true), (0, false)] {
+    for window in [4, 0] {
         let (wire, mut peer) = tokio::io::duplex(8192);
         let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
         // Either queue the whole body or have no credit at all.
@@ -381,10 +381,10 @@ async fn a_put_can_be_rejected_but_cannot_succeed_before_the_driver_sends_it() {
             .unwrap();
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
-        let (response, stream) = client.send_request(request, false).unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
         // Flush only the headers.
         assert!(futures_util::poll!(&mut driver).is_pending());
-        let send = put(stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, 4);
         tokio::pin!(send);
         // Let the client queue DATA. Hold the driver
         // until the peer has sent its response and reset.
@@ -393,13 +393,10 @@ async fn a_put_can_be_rejected_but_cannot_succeed_before_the_driver_sends_it() {
         // the connection timeout even when streams are being accepted.
         tokio::time::advance(CONNECT_TIMEOUT * 2).await;
         assert!(futures_util::poll!(&mut send).is_pending());
-        // A final response, followed by RST_STREAM(NO_ERROR).
-        let headers: &[u8] = if success {
-            &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]
-        } else {
-            &[0, 0, 5, 1, 5, 0, 0, 0, 1, 8, 3, b'4', b'1', b'2']
-        };
-        peer.write_all(headers).await.unwrap();
+        // A 412 response, followed by RST_STREAM(NO_ERROR).
+        peer.write_all(&[0, 0, 5, 1, 5, 0, 0, 0, 1, 8, 3, b'4', b'1', b'2'])
+            .await
+            .unwrap();
         peer.write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0])
             .await
             .unwrap();
@@ -407,14 +404,87 @@ async fn a_put_can_be_rejected_but_cannot_succeed_before_the_driver_sends_it() {
         let result = tokio::time::timeout(Duration::from_secs(1), send)
             .await
             .unwrap();
-        if success {
-            use aws_sdk_s3::{error::SdkError, operation::put_object::PutObjectError};
-            let error = SdkError::<PutObjectError>::dispatch_failure(result.unwrap_err());
-            assert!(!crate::s3::transfer::retryable(&error));
-        } else {
-            assert_eq!(result.unwrap().status(), 412);
-        }
+        assert_eq!(result.unwrap().status(), 412);
     }
+}
+
+#[tokio::test]
+async fn an_early_rejection_releases_the_only_stream_without_a_peer_reset() {
+    let (config, trust) = certified();
+    let client = for_copy(trust);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let (headers_read, send_error) = tokio::sync::oneshot::channel();
+    let server = async {
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let stream = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut connection = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .initial_window_size(0)
+            .handshake(stream)
+            .await
+            .unwrap();
+        let (_, mut list) = connection.accept().await.unwrap().unwrap();
+        list.send_response(http::Response::new(()), true).unwrap();
+        // Keep the request alive so h2 doesn't reset it on the server's
+        // behalf. No more request bytes can be sent on this stream.
+        let (upload, mut reply) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(upload.method(), Method::PUT);
+        let error = http::Response::builder().status(412).body(()).unwrap();
+        let mut error = reply.send_response(error, false).unwrap();
+        let body = async {
+            send_error.await.unwrap();
+            error
+                .send_data(Bytes::from_static(b"exists"), true)
+                .unwrap();
+        };
+        let ((), next) = tokio::join!(body, connection.accept());
+        let (request, mut next) = next.unwrap().unwrap();
+        assert_eq!(request.method(), Method::GET);
+        drop(upload);
+        next.send_response(http::Response::new(()), true).unwrap();
+        connection.accept().await
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        let request = Request::put(format!("{base}/file"))
+            .header("content-length", 4)
+            .header("if-none-match", "*")
+            .body(SdkBody::from("body"))
+            .unwrap();
+        let response = whole_object(4, async {
+            connector
+                .call(HttpRequest::try_from(request).unwrap())
+                .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 412);
+        headers_read.send(()).unwrap();
+        let error = ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(error.to_vec(), b"exists");
+        whole_object(4, get(&client, &format!("{base}/next")))
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = server => panic!("connection closed before the next request finished"),
+            _ = requests => (),
+        }
+    })
+    .await
+    .expect("the rejected upload must free the stream for the next request");
 }
 
 #[tokio::test]

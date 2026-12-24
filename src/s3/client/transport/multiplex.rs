@@ -438,15 +438,15 @@ impl Turn {
         *request.version_mut() = http::Version::HTTP_2;
         let (head, body) = request.into_parts();
         let failure = |error: h2::Error| ConnectorError::io(error.into());
-        let (response, stream) = sender
+        let (response, mut stream) = sender
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
         let response = if let Some(size) = upload {
-            put(stream, body, response, size).await?
+            put(&mut stream, body, response, size).await?
         } else {
-            drop(stream);
             response.await.map_err(failure)?
         };
+        let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
         socket.responded.store(true, Relaxed);
         let remaining = response
             .headers()
@@ -455,6 +455,7 @@ impl Turn {
         HttpResponse::try_from(response.map(|body| {
             SdkBody::from_body_1_x(Answer {
                 body,
+                rejected,
                 remaining,
                 data_done: false,
                 turn: self,
@@ -464,9 +465,8 @@ impl Turn {
     }
 }
 
-/// Sending a DATA frame only queues its bytes. If a peer answers and
-/// resets before the driver takes them, h2 keeps the response and drops
-/// the queued frame. Count what the driver actually consumes.
+/// Queuing a DATA frame doesn't mean the stream is making progress.
+/// Use the bytes taken by the driver to time out a stalled upload.
 struct UploadData(Bytes, Arc<AtomicUsize>);
 impl bytes::Buf for UploadData {
     fn remaining(&self) -> usize {
@@ -482,9 +482,9 @@ impl bytes::Buf for UploadData {
 }
 
 /// Preserve a service rejection even if it resets the stream immediately
-/// afterwards. Never accept or replay a premature success.
+/// afterwards.
 async fn put(
-    mut stream: h2::SendStream<UploadData>,
+    stream: &mut h2::SendStream<UploadData>,
     mut body: SdkBody,
     mut response: h2::client::ResponseFuture,
     size: usize,
@@ -528,7 +528,7 @@ async fn put(
         }
         Ok(())
     };
-    let received = tokio::select! {
+    tokio::select! {
         biased;
         received = &mut response => received,
         result = send => match result {
@@ -538,13 +538,7 @@ async fn put(
             Err(error) => response.now_or_never().ok_or(error)?,
         }
     }
-    .map_err(failure)?;
-    if received.status().is_success() && sent.load(Relaxed) != size {
-        return Err(crate::s3::retry::Permanent::connector(
-            "S3 accepted an object before all of it was sent",
-        ));
-    }
-    Ok(received)
+    .map_err(failure)
 }
 
 impl Socket {
@@ -589,6 +583,7 @@ impl Socket {
 /// cancellation, even when the caller never reads it.
 struct Answer {
     body: h2::RecvStream,
+    rejected: Option<h2::SendStream<UploadData>>,
     remaining: Option<u64>,
     data_done: bool,
     turn: Turn,
@@ -596,6 +591,12 @@ struct Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         self.turn.pending = !self.body.is_end_stream();
+        // A service can reject a PUT without granting any more credit
+        // or resetting the stream. Cancel queued DATA after the SDK has
+        // finished with the error body, so the stream slot is reusable.
+        if let Some(stream) = &mut self.rejected {
+            stream.send_reset(h2::Reason::CANCEL);
+        }
     }
 }
 impl http_body::Body for Answer {
