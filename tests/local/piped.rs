@@ -989,14 +989,21 @@ fn a_download_can_get_fewer_workers() {
 /// Its workers can be waiting for the producer, which does not notice.
 #[test]
 fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGINT, libc::SIGTERM] {
+    for (signal, server) in [
+        (libc::SIGINT, &["--to", "server"][..]),
+        (libc::SIGTERM, &["--to", "server"]),
+        (libc::SIGINT, &[]),
+        (libc::SIGTERM, &[]),
+    ] {
         let t = Tmp::new();
         write(&t.path("go"), b"");
         fs::create_dir(t.path("into")).unwrap();
         let target = t.s("into/target");
-        let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+        let place = [&["--src-fd", "0"][..], server, &["--as", &target]].concat();
         let mut command = command(&t, &place);
-        command.env_remove("SYQ_DEBUG");
+        command
+            .env_remove("SYQ_DEBUG")
+            .env_remove("XDG_RUNTIME_DIR");
         // Whatever the test runner ignores.
         unsafe {
             command.pre_exec(move || {
@@ -1012,7 +1019,7 @@ fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
         let output = child.wait_with_output().unwrap();
         drop(pipe);
-        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
         let told = String::from_utf8_lossy(&output.stderr);
         assert_eq!(told, "syq: descriptor copy cancelled\n");
         assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);

@@ -49,11 +49,16 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
         return Err(io::Error::new(error.kind(), error.to_string()))
             .context("register private broker signal cleanup");
     }
+    note_for_cleanup(path);
+    Ok(())
+}
+
+/// Include a directory in `clean_up`, whatever calls that.
+fn note_for_cleanup(path: &Path) {
     signal_cleanup_paths()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(path.to_path_buf());
-    Ok(())
 }
 
 /// Remove the directories that a signal would leave behind.
@@ -103,10 +108,7 @@ impl SignalCleanedDir {
     /// then removes it by dropping it.
     pub(crate) fn when_signals_are_handled(parent: &Path, prefix: &str) -> Result<Self> {
         let directory = private_dir_in(parent, prefix)?;
-        signal_cleanup_paths()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(directory.path().to_path_buf());
+        note_for_cleanup(directory.path());
         Ok(Self(directory))
     }
 
@@ -670,6 +672,8 @@ impl PrivateBroker {
         listener.set_nonblocking(true)?;
         if signal_cleanup {
             register_signal_cleanup(socket_dir.path())?;
+        } else {
+            note_for_cleanup(socket_dir.path());
         }
 
         Ok(BoundPrivateBroker {
