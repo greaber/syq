@@ -105,7 +105,13 @@ impl http_body::Body for SharedRange {
         let (until, given) = this.flight.reads(cx);
         if let Some(piece) = given {
             let range = this.start + piece.range.start..this.start + piece.range.end;
-            let rest = ask(this.source.clone(), range, piece.ahead, piece.slot);
+            let replaced = this.flight.is_replaced();
+            let rest = ask(
+                this.source.clone(),
+                range,
+                piece.ahead,
+                (piece.slot, replaced),
+            );
             this.rests.push_front(rest);
         }
         while let Some(own) = &mut this.own {
@@ -142,12 +148,13 @@ impl http_body::Body for SharedRange {
     }
 }
 
-/// Have another request bring `range` of the object.
+/// Have another request bring `range` of the object, in this slot. That one can only be
+/// replaced in turn if the first one could.
 fn ask(
     source: Arc<Source>,
     range: Range<u64>,
     ahead: Option<OwnedSemaphorePermit>,
-    slot: Permit,
+    slot: (Permit, bool),
 ) -> Rest {
     let (sender, chunks) = mpsc::channel(if ahead.is_some() { AHEAD } else { IN_TURN });
     let mut task = JoinSet::new();
@@ -167,11 +174,11 @@ fn ask(
 async fn bring(
     source: Arc<Source>,
     range: Range<u64>,
-    mut slot: Permit,
+    (mut slot, replaced): (Permit, bool),
     sender: &mpsc::Sender<Result<Bytes, BoxError>>,
 ) -> Result<()> {
     let length = range.end - range.start;
-    let flight = Arc::new(slot.piece(length));
+    let flight = Arc::new(slot.piece(length, replaced));
     let object = &source.object;
     let request = source
         .client

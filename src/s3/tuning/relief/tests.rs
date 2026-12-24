@@ -44,7 +44,7 @@ impl Copy {
     }
     async fn ask(&mut self, size: u64, speed: u64) {
         let permit = self.budget.acquire().await;
-        let flight = permit.flight(size, size).unwrap();
+        let flight = permit.flight(size, size, false).unwrap();
         self.requests.push(Request::new(flight, permit, speed));
     }
     /// Let the requests move for `seconds`. Those that have brought all they are to bring wait.
@@ -272,7 +272,7 @@ async fn a_piece_can_be_given_away_in_turn() {
     copy.run(0.02).await;
     let piece = copy.requests[0].given.pop().unwrap();
     let size = piece.range.end - piece.range.start;
-    let flight = piece.slot.piece(size);
+    let flight = piece.slot.piece(size, false);
     copy.requests
         .push(Request::new(flight, piece.slot, MIB / 2));
     copy.run(0.3).await;
@@ -293,23 +293,40 @@ async fn a_failed_file_does_not_keep_others_from_giving_anything_away() {
     assert_eq!(copy.requests[0].given.len(), 1);
 }
 
-/// What comes ahead of its turn takes memory. It is free again once all of that is there.
+/// What comes ahead of its turn takes memory. Without room for that, another request can
+/// start all the same.
 #[tokio::test(start_paused = true)]
-async fn only_so_much_may_come_ahead_of_its_turn() {
+async fn only_so_much_waits_in_memory() {
     let mut copy = Copy::new(32, 12 * 200 * MIB + 20 * 8 * MIB);
     for _ in 0..12 {
         copy.ask(200 * MIB, 40 * MIB).await;
     }
     copy.with_idle(20).await;
     copy.run(0.02).await;
-    let given = |copy: &Copy| copy.requests.iter().map(|r| r.given.len()).sum::<usize>();
-    assert_eq!(given(&copy), 8);
-    copy.run(0.1).await;
-    assert_eq!(given(&copy), 8);
-    let done = |request: &mut Request| request.given.pop().is_some();
-    assert!(copy.requests.iter_mut().any(done));
-    copy.run(0.02).await;
-    assert_eq!(given(&copy), 8);
+    let given: Vec<_> = copy.requests.iter().flat_map(|r| &r.given).collect();
+    assert_eq!(given.len(), 12);
+    let ahead = given.iter().filter(|piece| piece.ahead.is_some());
+    assert_eq!(ahead.count(), 8);
+}
+
+/// The user may limit the requests for one object. Then another one replaces a request that
+/// crawls, and others stay.
+#[tokio::test(start_paused = true)]
+async fn a_request_can_be_replaced_if_its_object_may_have_no_more() {
+    for (speed, replaced) in [(1, true), (40, false)] {
+        let mut copy = Copy::new(16, 16 * 8 * MIB);
+        let permit = copy.budget.acquire().await;
+        let flight = permit.flight(64 * MIB, 8 * MIB, true).unwrap();
+        copy.requests
+            .push(Request::new(flight, permit, speed * MIB));
+        copy.with_idle(15).await;
+        copy.run(0.05).await;
+        let request = &copy.requests[0];
+        assert_eq!(request.given.len(), usize::from(replaced));
+        for piece in &request.given {
+            assert_eq!(piece.range.start, request.bytes);
+        }
+    }
 }
 
 /// The range may fail before anybody asks for what it gave away.
@@ -335,7 +352,11 @@ async fn what_is_followed() {
     copy.run(0.02).await;
     assert_eq!(copy.requests[0].given.len(), 1);
     let budget = Arc::new(Budget::new(None, None));
-    assert!(budget.acquire().await.flight(8 * MIB, 8 * MIB).is_none());
+    assert!(budget
+        .acquire()
+        .await
+        .flight(8 * MIB, 8 * MIB, false)
+        .is_none());
 }
 
 /// Copy 256 parts of 8 MiB over a path of 1 GiB/s, 20 ms away, with 64 slots. One in eight
@@ -360,8 +381,8 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
             async move {
                 let mut slot = slot;
                 let flight = match range {
-                    0 => Some(slot.piece(size)),
-                    range => slot.flight(size, range),
+                    0 => Some(slot.piece(size, false)),
+                    range => slot.flight(size, range, false),
                 };
                 // As good as random, but the same each time.
                 let starved = ((self.asked.fetch_add(1, Relaxed) * 2_654_435_761) >> 7) % 8 == 0;

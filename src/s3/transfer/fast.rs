@@ -716,9 +716,9 @@ impl Engine {
         seed.max(least_part(size))
     }
 
-    /// Whether free slots may take over the ends of ranges. An object can then have as many
-    /// requests in flight as the copy, unless the user allows it fewer.
-    fn shares_ranges(&self) -> bool {
+    /// Whether an object can have as many requests in flight as the copy. The user may allow
+    /// it fewer.
+    fn all_for_one(&self) -> bool {
         let fixed = !self.options.automatic_concurrency;
         let most = if fixed {
             self.options.concurrency
@@ -919,8 +919,8 @@ impl Engine {
             // How fast a comparison reads says nothing about the requests of the
             // copy, which may be uploads.
             let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
-            let flight = (copies && self.shares_ranges())
-                .then(|| slot.flight(attempt_length, length))
+            let flight = copies
+                .then(|| slot.flight(attempt_length, length, !self.all_for_one()))
                 .flatten()
                 .map(Arc::new);
             // Whether this attempt's GET succeeded. A body or local write that

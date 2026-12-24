@@ -28,9 +28,9 @@ const LEAST: u64 = 64 << 10;
 /// The seconds that another request has to save.
 const WORTH: f64 = 0.02;
 /// A connection with at least this share of the usual speed moves what it keeps while the
-/// other one moves the end. What the latter brings then waits in memory for what is before
-/// it, so it gets this much at most, and all of them together so much. A slower connection
-/// only goes on until the other one has begun.
+/// other one moves the end. What the latter brings then waits for what is before it, so it
+/// gets this much at most. All of them together may keep so much in memory. The rest has to
+/// wait on its connections. A slower connection only goes on until the other one has begun.
 const USEFUL: f64 = 0.25;
 const AHEAD: u64 = 8 << 20;
 const AHEAD_IN_ALL: usize = 64 << 20;
@@ -96,6 +96,8 @@ struct Flying {
     /// What the copy counts as left until the whole range is there. The one that brings a
     /// piece of another one's range adds nothing.
     range: u64,
+    /// Its object may have no more requests in flight. Another one can only replace it.
+    replaced: bool,
     sent: Instant,
     progress: Mutex<Progress>,
 }
@@ -121,7 +123,7 @@ struct Progress {
 /// that takes it over.
 pub(in crate::s3) struct Piece {
     pub range: Range<u64>,
-    /// The room in memory for it, if it may come while what is before it is on its way.
+    /// The room in memory for all of it, unless it has to wait for what is before it.
     pub ahead: Option<OwnedSemaphorePermit>,
     pub slot: Permit,
 }
@@ -198,26 +200,23 @@ impl Flying {
             flying: self.clone(),
         })
     }
-    /// Have `slot` take over everything behind what the request keeps, if there is `room` for
-    /// that. Returns it otherwise, and if nothing is behind it any more.
+    /// Have `slot` take over everything behind what the request keeps, ahead of its turn if
+    /// there is `room` for that. Returns it if nothing is behind it any more.
     fn give(&self, share: &Share, room: &Arc<Semaphore>, slot: Permit) -> Option<Permit> {
         let mut progress = self.progress.lock().unwrap();
         let from = progress.bytes + share.keeps;
-        let room = |bytes: u64| {
-            let bytes = u32::try_from(bytes).ok()?;
-            room.clone().try_acquire_many_owned(bytes).ok()
-        };
-        let ahead = share.ahead.then(|| room(progress.until.checked_sub(from)?));
-        if from >= progress.until || ahead.as_ref().is_some_and(Option::is_none) {
+        let bytes = progress.until.saturating_sub(from);
+        if bytes == 0 {
             return Some(slot);
         }
-        let ahead = ahead.flatten();
         let range = from..std::mem::replace(&mut progress.until, from);
+        let ahead = u32::try_from(bytes).ok().filter(|_| share.ahead);
+        let ahead = ahead.and_then(|bytes| room.clone().try_acquire_many_owned(bytes).ok());
         super::super::diagnostics::record(serde_json::json!({
             "phase": "download_shared",
-            "bytes": range.end - range.start,
+            "bytes": bytes,
             "keeps": share.keeps,
-            "ahead": share.ahead,
+            "ahead": ahead.is_some(),
         }));
         progress.given = Some(Piece { range, ahead, slot });
         if let Some(waker) = progress.waker.take() {
@@ -239,8 +238,10 @@ impl Stand {
             flying,
             ..
         } = self;
-        let ahead = speed >= USEFUL * usual;
-        let keeps = if ahead {
+        let ahead = speed >= USEFUL * usual && !flying.replaced;
+        let keeps = if flying.replaced {
+            0.0
+        } else if ahead {
             // Both are done at the same time.
             let together = (rest + usual * delay) / (speed + usual);
             (speed * together).max(rest - AHEAD as f64)
@@ -382,20 +383,22 @@ impl Budget {
 
 impl Permit {
     /// Follow the request for `size` bytes of a download, unless the copy does not follow any.
-    /// It counts the `range` that they belong to as left until all of it is there.
-    pub fn flight(&self, size: u64, range: u64) -> Option<Flight> {
+    /// It counts the `range` that they belong to as left until all of it is there. Another
+    /// request can only be `replaced` if its object may have no more in flight.
+    pub fn flight(&self, size: u64, range: u64, replaced: bool) -> Option<Flight> {
         let follow = self.turn.budget.job.get().is_some();
-        follow.then(|| self.follow(size, range))
+        follow.then(|| self.follow(size, range, replaced))
     }
-    /// The same for a [`Piece`] of `size` bytes. The range that it belongs to counts already.
-    pub fn piece(&self, size: u64) -> Flight {
-        self.follow(size, 0)
+    /// The same for `size` bytes that another request gave away, whose range counts already.
+    pub fn piece(&self, size: u64, replaced: bool) -> Flight {
+        self.follow(size, 0, replaced)
     }
-    fn follow(&self, size: u64, range: u64) -> Flight {
+    fn follow(&self, size: u64, range: u64, replaced: bool) -> Flight {
         let budget = &self.turn.budget;
         let flying = Arc::new(Flying {
             size,
             range,
+            replaced,
             sent: Instant::now(),
             progress: Mutex::new(Progress {
                 bytes: 0,
@@ -467,6 +470,10 @@ impl Flight {
     }
     pub fn failed_behind(&self) -> bool {
         self.progress().failed_behind
+    }
+    /// Whether another one can only replace it.
+    pub fn is_replaced(&self) -> bool {
+        self.flying.replaced
     }
     /// The bytes that this request brought by itself.
     pub fn brought(&self) -> u64 {
