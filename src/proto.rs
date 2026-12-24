@@ -486,6 +486,27 @@ pub(crate) struct SmallPut {
     /// The staged file must have this hash, read back from it, before it is
     /// published. Not for a file written in place.
     pub expected_hash: Option<crate::hashing::ExpectedHashes>,
+    /// The file to take the contents from, in place of `data`.
+    pub clone_of: Option<Box<CloneOf>>,
+}
+
+/// A source file on the receiver's own machine, whose contents the receiver
+/// clones instead of being sent them. It fails with `WireIoKind::NotCloned`
+/// unless the file is still as the scan found it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct CloneOf {
+    pub source: RegisteredPath,
+    pub scanned: FileFingerprint,
+}
+
+impl SmallPut {
+    /// The file's length.
+    pub(crate) fn size(&self) -> u64 {
+        match &self.clone_of {
+            Some(clone) => clone.scanned.len,
+            None => self.data.len() as u64,
+        }
+    }
 }
 
 /// What a sender's scan found at the path a file is published to. It spares
@@ -2892,6 +2913,9 @@ pub(crate) enum WireIoKind {
     /// Data the receiver was sent failed its integrity check
     /// (`fsops::CorruptedInTransit`): copying it again may succeed.
     CorruptedInTransit,
+    /// The receiver did not take a file's contents from its source
+    /// (`SmallPut::clone_of`): the copy reads and sends them.
+    NotCloned,
 }
 
 /// Why the receiver will not change an existing file in place, and the copy
@@ -3140,7 +3164,11 @@ impl SizeHint for Request {
             }
             Request::PutSmallBatch(puts) => {
                 puts.iter()
-                    .map(|put| put.data.len() + put.path.len() + put.meta.size_hint() + 96)
+                    .map(|put| {
+                        let source = (put.clone_of.as_ref())
+                            .map_or(0, |clone| clone.source.relative().len() + 64);
+                        put.data.len() + source + put.path.len() + put.meta.size_hint() + 96
+                    })
                     .sum::<usize>()
                     + 16
             }

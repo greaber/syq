@@ -266,6 +266,115 @@ fn small_existing_files_are_replaced_in_batches() {
     assert_eq!(observed["range_requests"], 0);
 }
 
+/// The two directories hold the same files and nothing else.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn assert_same_files(source: &Path, destination: &Path) {
+    let names = |directory: &Path| {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(source), names(destination));
+    for name in names(source) {
+        assert_same_tree(&source.join(&name), &destination.join(&name));
+    }
+}
+
+/// As between two places on one btrfs filesystem. Elsewhere the receiver copies
+/// what it cannot clone.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn the_receiver_takes_small_files_from_the_source() {
+    let t = Tmp::new();
+    for i in 0..300 {
+        let size = [0, 1, 100, 4096, 5000, 65536][i % 6];
+        write(
+            &t.path(&format!("src/d{}/file{i}", i / 40)),
+            &prng(size, i as u64),
+        );
+    }
+    let copy = |dst: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+            .args(["--into", &t.s(dst)])
+            .args(args)
+            .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
+            .env("SYQ_TEST_SMALL_CLONES", t.path(&format!("{dst}.clones")))
+            .env(
+                "SYQ_TEST_SOURCE_READ_EVENTS",
+                t.path(&format!("{dst}.reads")),
+            )
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for directory in fs::read_dir(t.path("src")).unwrap() {
+            let name = directory.unwrap().file_name();
+            assert_same_files(&t.path("src").join(&name), &t.path(dst).join(&name));
+        }
+        ["clones", "reads"].map(|kind| {
+            fs::read_to_string(t.path(&format!("{dst}.{kind}")))
+                .map_or(0, |events| events.lines().count())
+        })
+    };
+    // Empty files have nothing to clone.
+    assert_eq!(copy("new", &[]), [250, 0]);
+    // Files that are compared by their contents and differ are cloned too.
+    for i in 0..300 {
+        write(&t.path(&format!("new/d{}/file{i}", i / 40)), b"old");
+    }
+    fs::remove_file(t.path("new.clones")).unwrap();
+    assert_eq!(
+        copy("new", &["--transfer-strategy", "whole-file"]),
+        [250, 0]
+    );
+    // What needs the contents to pass through this process reads them.
+    assert_eq!(copy("inplace", &["--in-place=new"]), [0, 250]);
+    let limited = copy("limited", &["--resource-limits=bandwidth=1G"]);
+    assert_eq!(limited, [0, 250]);
+}
+
+/// A source that changes before the receiver has cloned it is copied as it is
+/// then, and one that cannot be opened fails alone.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
+    let t = Tmp::new();
+    for i in 0..300 {
+        write(&t.path(&format!("src/file{i:03}")), &prng(4096, i as u64));
+    }
+    let (ready, continuation) = (t.path("ready"), t.path("continue"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--performance-tuning=workers=1"])
+        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "small stages before their contents");
+    write(&t.path("src/file007"), b"changed meanwhile");
+    fs::remove_file(t.path("src/file100")).unwrap();
+    fs::remove_file(t.path("src/file200")).unwrap();
+    write(&t.path("src/file200"), &prng(4096, 1000));
+    release_confinement_barrier(&continuation);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(errors.contains("file100"), "{errors}");
+    assert_eq!(errors.matches("syq: file").count(), 3, "{errors}");
+    // All others are cloned.
+    let clones = fs::read_to_string(t.path("clones")).unwrap();
+    assert_eq!(clones.lines().count(), 297, "{errors}");
+    assert!(!t.path("dst/file100").exists());
+    assert_same_files(&t.path("src"), &t.path("dst"));
+}
+
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn unsupported_offload_is_attempted_once_not_for_every_file() {

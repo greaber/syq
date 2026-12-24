@@ -1589,6 +1589,7 @@ impl FsOps {
             condition: patch.condition,
             replaces: true,
             scanned,
+            clone_of: None,
             expected_hash: patch.expected_hash.clone(),
         };
         let reused = patch.len - patch.data.len() as u64;
@@ -2091,8 +2092,16 @@ impl FsOps {
         results
     }
 
+    /// With transfer integrity, check the contents a put carries.
+    pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
+        if put.clone_of.is_some() {
+            return Ok(());
+        }
+        self.check_payload(&put.data, put.hash)
+    }
+
     fn small_target(&mut self, put: &SmallPut) -> Result<RootedTarget> {
-        self.check_payload(&put.data, put.hash)?;
+        self.check_put(put)?;
         self.destination_mutation_target(&put.path)
     }
 
@@ -2543,6 +2552,9 @@ impl FsOps {
         )?;
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
+        } else if let Some(clone) = &put.clone_of {
+            self.clone_small_contents(stage, clone, unobserved)
+                .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
         }
@@ -2566,6 +2578,53 @@ impl FsOps {
             crate::rooted::Root::prepare_link_from(&stage.file);
         }
         Ok(())
+    }
+
+    /// Clone the source file into a new stage, or copy it where the
+    /// filesystem cannot clone it. Whatever is wrong with the source, the
+    /// copy finds out when it reads the file as usual.
+    fn clone_small_contents(
+        &self,
+        stage: &SmallStage,
+        clone: &CloneOf,
+        unobserved: Option<&AtomicU64>,
+    ) -> Result<()> {
+        let check = |file: &File| -> Result<()> {
+            let now = fingerprint(&file.metadata()?);
+            anyhow::ensure!(now == clone.scanned, "the source changed");
+            Ok(())
+        };
+        let source = self
+            .registered_source_target(&clone.source)
+            .and_then(|target| {
+                open_registered_source(&target, self.inode_preservation.open_noatime)
+            })
+            .and_then(|file| check(&file).map(|()| file))
+            .context(NotCloned)?;
+        let size = clone.scanned.len;
+        let copying = unobserved.is_none().then(|| {
+            self.operation
+                .span(crate::transfer_observations::Stage::FilesystemCopy)
+        });
+        #[cfg(target_os = "linux")]
+        let cloned = crate::local_copy::try_clone(&source, &stage.file, size);
+        #[cfg(not(target_os = "linux"))]
+        let cloned = false;
+        if cloned {
+            if let Some(copying) = copying {
+                copying.bytes(size);
+            } else if let Some(total) = unobserved {
+                total.fetch_add(size, Ordering::Relaxed);
+            }
+        } else {
+            drop(copying);
+            let mut data = vec![0; size as usize];
+            source.read_exact_at(&mut data, 0).context(NotCloned)?;
+            self.write_small_contents(stage, &data, unobserved)?;
+        }
+        #[cfg(debug_assertions)]
+        record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("{size}"))?;
+        check(&source).context(NotCloned)
     }
 
     pub(super) fn write_small_contents(
@@ -2700,6 +2759,7 @@ mod tests {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         }
     }

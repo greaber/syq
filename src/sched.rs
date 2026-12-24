@@ -60,6 +60,18 @@ pub struct SourceFile {
     pub inode_metadata: Option<Box<crate::inode_metadata::InodeMetadata>>,
 }
 
+impl SourceFile {
+    pub(crate) fn fingerprint(&self) -> crate::proto::FileFingerprint {
+        crate::proto::FileFingerprint {
+            dev: self.dev,
+            ino: self.ino,
+            len: self.size,
+            ctime: self.ctime,
+            ctime_nsec: self.ctime_nsec,
+        }
+    }
+}
+
 impl From<Entry> for SourceFile {
     fn from(entry: Entry) -> Self {
         Self {

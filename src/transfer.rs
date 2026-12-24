@@ -842,6 +842,8 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
+    /// Small files are cloned as well (`Worker::clones_small`).
+    pub clones_small_files: AtomicBool,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
     /// The devices of a move's sources on which another inode number is another
@@ -3374,7 +3376,7 @@ pub(crate) fn wire_os_kind(error: &WireError) -> Option<&'static str> {
         WireIoKind::NoSpace => "no_space",
         WireIoKind::QuotaExceeded => "quota_exceeded",
         WireIoKind::ReadOnly => "read_only",
-        WireIoKind::Other | WireIoKind::ReplaceRequired(_) => "other",
+        WireIoKind::Other | WireIoKind::ReplaceRequired(_) | WireIoKind::NotCloned => "other",
     })
 }
 
@@ -4024,6 +4026,7 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
+        clones_small_files: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         cards: Default::default(),
@@ -5900,6 +5903,18 @@ fn run_transfer(
     let numbers = |it: &&FilesystemHint| crate::fsops::kind_numbers_files(&it.kind);
     if let Some(filesystem) = destination_filesystem.as_ref().filter(numbers) {
         let _ = opts.numbered_destination.set(filesystem.device);
+    }
+    // On btrfs a clone takes no longer than writing even the smallest file,
+    // and its contents need not be read. On XFS a clone takes longer than
+    // copying what is in the page cache.
+    let on_btrfs = |it: Option<&FilesystemHint>| it.is_some_and(|it| it.kind == "btrfs");
+    let clones_small = on_btrfs(destination_filesystem.as_ref())
+        && (source_roots.get().into_iter().flatten())
+            .all(|root| on_btrfs(root.filesystem.as_ref()));
+    #[cfg(debug_assertions)]
+    let clones_small = clones_small || std::env::var_os("SYQ_TEST_CLONE_SMALL_FILES").is_some();
+    if clones_small {
+        opts.clones_small_files.store(true, Relaxed);
     }
     if opts.moving && opts.same_host {
         let sources = source_roots.get().into_iter().flatten();

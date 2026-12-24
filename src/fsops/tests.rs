@@ -2823,6 +2823,7 @@ fn destination_mutations_need_a_registered_or_restricted_root() {
         condition: TargetCondition::Absent,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
         expected_hash: None,
     }]);
 
@@ -2902,6 +2903,7 @@ fn put_small_stages_with_final_mode_and_truncates_reused_sidecar() {
         condition: TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
         expected_hash: None,
     };
     let response = rooted.handle(&Request::PutSmallBatch(vec![
@@ -2965,6 +2967,7 @@ fn a_replacement_keeps_set_id_bits_only_with_the_owner_and_group_they_were_for()
         condition: TargetCondition::Any,
         replaces: false,
         scanned,
+        clone_of: None,
         expected_hash: None,
     };
     let existing = |name: &str, mode: u32, group: Option<u32>| {
@@ -4573,6 +4576,7 @@ fn destination_writes_publish_inside_the_adopted_root() {
             condition: TargetCondition::Absent,
             replaces: false,
             scanned: crate::proto::ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         })
         .unwrap();
@@ -4598,6 +4602,7 @@ fn destination_writes_publish_inside_the_adopted_root() {
             },
             replaces: false,
             scanned: crate::proto::ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         })
         .unwrap();
@@ -4706,6 +4711,7 @@ fn destination_writes_publish_inside_the_adopted_root() {
             condition: TargetCondition::Absent,
             replaces: false,
             scanned: crate::proto::ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         })
         .is_err());
@@ -10245,6 +10251,7 @@ fn late_close_is_reported_before_identity_conditioned_publication() {
                 condition,
                 replaces: true,
                 scanned: crate::proto::ScannedDestination::Unknown,
+                clone_of: None,
                 expected_hash: None,
             })
             .unwrap_err()
@@ -10340,6 +10347,7 @@ fn written_files_are_checked_at_close_only_where_a_close_reports() {
                     condition: TargetCondition::Absent,
                     replaces: false,
                     scanned: crate::proto::ScannedDestination::Unknown,
+                    clone_of: None,
                     expected_hash: None,
                 })
                 .unwrap();
@@ -11527,6 +11535,7 @@ fn a_keeping_copy_links_new_names_only_to_files_it_created() {
         condition: TargetCondition::Absent,
         replaces: false,
         scanned: ScannedDestination::Absent,
+        clone_of: None,
         expected_hash: None,
     }]));
     assert!(
@@ -11657,6 +11666,7 @@ fn every_receiver_links_new_names_and_renames_over_replaced_ones() {
             condition,
             replaces: matches!(condition, TargetCondition::Matches { .. }),
             scanned: ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         };
         crate::rooted::Root::take_checked_renames_for_test();
@@ -11794,6 +11804,7 @@ fn an_unchecked_keep_renames_where_no_replace_would_cost_a_link() {
             condition: TargetCondition::Absent,
             replaces: false,
             scanned: ScannedDestination::Absent,
+            clone_of: None,
             expected_hash: None,
         }]));
         let Response::Applied(errors) = response else {
@@ -11844,6 +11855,7 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         condition: TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
         expected_hash: None,
     };
     let patch = |name: &str, update_in_place| SmallPatch {

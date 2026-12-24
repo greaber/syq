@@ -385,6 +385,26 @@ impl std::fmt::Display for CorruptedInTransit {
 
 impl std::error::Error for CorruptedInTransit {}
 
+/// The receiver did not take a small file's contents from its source
+/// (`SmallPut::clone_of`, `WireIoKind::NotCloned` across the wire). Nothing
+/// was published.
+#[derive(Debug)]
+pub(crate) struct NotCloned;
+
+impl std::fmt::Display for NotCloned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the source could not be cloned")
+    }
+}
+
+impl std::error::Error for NotCloned {}
+
+/// Whether the receiver reported `NotCloned`.
+pub(crate) fn not_cloned(error: &anyhow::Error) -> bool {
+    crate::conn::wire_error_of(error)
+        .is_some_and(|error| error.io_kind == Some(WireIoKind::NotCloned))
+}
+
 /// Whether `error` is, or came from, data corrupted in transit, here or as
 /// the receiver reported it.
 pub(crate) fn corrupted_in_transit(error: &anyhow::Error) -> bool {
@@ -594,10 +614,15 @@ fn errstr(e: &anyhow::Error) -> String {
 
 pub(crate) fn wire_error(error: &anyhow::Error) -> WireError {
     let condition_not_met = is_condition_not_met(error);
-    if error.chain().any(|cause| cause.is::<CorruptedInTransit>()) {
+    let marked = if error.chain().any(|cause| cause.is::<CorruptedInTransit>()) {
+        Some(WireIoKind::CorruptedInTransit)
+    } else {
+        (error.downcast_ref::<NotCloned>()).map(|_| WireIoKind::NotCloned)
+    };
+    if marked.is_some() {
         return WireError {
             message: errstr(error),
-            io_kind: Some(WireIoKind::CorruptedInTransit),
+            io_kind: marked,
             raw_os_error: None,
             condition_not_met,
         };

@@ -4024,6 +4024,9 @@ impl RestrictedAuthority {
                 if puts.iter().any(|put| put.inplace) {
                     self.require_publication_mode(true, "small-file publication")?;
                 }
+                if puts.iter().any(|put| put.clone_of.is_some()) {
+                    bail!("a restricted receiver reads no source files");
+                }
                 for (index, put) in puts.iter_mut().enumerate() {
                     // As for `Prepare`, the receiver looks for itself
                     // unless it knows (`constrain_publication`).

@@ -224,6 +224,7 @@ impl FsOps {
             condition: patch.condition,
             replaces: true,
             scanned: ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         };
         let mut stream = Box::new(PatchStream {
