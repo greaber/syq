@@ -451,13 +451,16 @@ impl Workers {
             return Ok(Login::Failed);
         };
         let (compress, settings) = (self.args.compress, self.controls.settings);
-        let (ticket, gate) = (self.ticket.clone(), self.gate.clone());
+        let (ticket, gate, trial) = (self.ticket.clone(), self.gate.clone(), self.trial.clone());
+        let first = trial.lock().unwrap().clone();
         let (made, login) = tokio::sync::oneshot::channel();
         // It holds nothing that has to be closed before syq ends.
         let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
-                let needed = || !made.is_closed() && gate.connection_needed(id);
+                // It may first wait for others, until the tuner is at its next trial.
+                let is_last = || Arc::ptr_eq(&first, &trial.lock().unwrap());
+                let needed = || !made.is_closed() && gate.connection_needed(id) && is_last();
                 let login = logins.connect(compress, ticket, settings, needed);
                 let _ = made.send(login);
             });
