@@ -289,7 +289,10 @@ fn stage_directories(directory: &Path) -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 fn copy_into_one_directory(t: &Tmp) -> Command {
     let mut command = local_copy(t, "workers=8");
-    command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
+    command
+        .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+        // It still counts as btrfs, too, where that is what the test runs on.
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "0");
     command
 }
 
