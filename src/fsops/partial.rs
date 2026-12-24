@@ -1436,6 +1436,7 @@ impl FsOps {
             self.try_clone_basis(
                 &target,
                 copy_id,
+                len,
                 final_ranges.is_none_or(|ranges| !ranges.is_empty()),
             )?;
         }
@@ -1581,13 +1582,13 @@ impl FsOps {
             None => 0,
         };
         // A comparison of what is staged would show a hash of the short end of
-        // the older contents. The block with that end never matches anyway.
-        let whole_units = self.whole_unit_writes || stage_only;
+        // the old file. The block with that end never matches anyway.
+        let whole_units = self.whole_unit_writes || (stage_only && final_donor);
         let reusable = reusable_len(old_len, len, whole_units);
         if input.is_none() {
             // The stage's own contents, before anything is hashed: the hashes
             // tell what it keeps.
-            keep_reusable(&output, len, whole_units)?;
+            keep_reusable(&output, len, self.whole_unit_writes)?;
         }
         // Another process can change the donor all the same. A sender that may
         // read what the destination holds learns nothing from that.
@@ -1823,6 +1824,7 @@ impl FsOps {
         &mut self,
         target: &RootedTarget,
         copy_id: &CopyId,
+        len: u64,
         allow_final: bool,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
@@ -1850,7 +1852,8 @@ impl FsOps {
                     }
                 }
             }
-            if donor.is_none() && allow_final {
+            let of_final = donor.is_none() && allow_final;
+            if of_final {
                 let open_noatime = self.inode_preservation.open_noatime;
                 donor = snapshots::final_or_older_file(target, open_noatime).map(|(file, _)| file);
             }
@@ -1860,14 +1863,19 @@ impl FsOps {
             let metadata = file.metadata()?;
             // Clone the donor's actual size; preparation resizes it to the
             // planned output length, including growth and shrinkage.
-            target
+            let clone = target
                 .root
-                .clone_file_open(&file, &metadata, relative, metadata.len())
+                .clone_file_open(&file, &metadata, relative, metadata.len())?;
+            Ok(clone.map(|clone| (clone, of_final)))
         })?;
-        if let Some(clone) = cloned {
+        if let Some((clone, of_final)) = cloned {
             creation.register_with(&target.root, &relative, Sidecar::Partial, || {
                 clone.metadata().map(|metadata| identity_of(&metadata))
             })?;
+            if of_final {
+                // As without a clone.
+                keep_reusable(&clone, len, true)?;
+            }
             // Preparation resizes the clone and declares its size.
             let cloned = clone.metadata()?.len();
             stages::hold(

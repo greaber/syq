@@ -13209,6 +13209,47 @@ fn moved_contents_are_put_into_the_staged_file() {
     assert!(staged() == expected);
 }
 
+/// A comparison would show a hash of it, and it can be so short that somebody
+/// can guess it.
+#[test]
+fn the_short_end_of_an_old_file_is_not_staged_beside_nothing() {
+    const BLOCK: usize = crate::chunks::BLOCK as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = temporary.path().join("file");
+    let old = vec![7; 3 * BLOCK + 100];
+    fs::write(&path, &old).unwrap();
+    let mut ops = destination_ops(temporary.path());
+    for (id, len) in [(1, 5 * BLOCK), (2, 2 * BLOCK + 9), (3, old.len())] {
+        let copy_id = [id; 16];
+        let staged = ops.handle(&Request::StageBasis {
+            path: b"file".to_vec(),
+            copy_id,
+            len: len as u64,
+            block: BLOCK as u64,
+            allow_final: true,
+            attempt: 0,
+        });
+        let Response::BasisStaged { compare_final } = staged else {
+            panic!("{staged:?}");
+        };
+        if compare_final {
+            eprintln!("note: the test filesystem does not clone files");
+            return;
+        }
+        let partial = partial_path(&path, &copy_id).unwrap();
+        let staged = fs::read(&partial).unwrap();
+        let kept = if len == old.len() {
+            len
+        } else {
+            len.min(old.len()) / BLOCK * BLOCK
+        };
+        assert_eq!(staged.len(), len);
+        assert!(staged[..kept].iter().all(|&byte| byte == 7));
+        assert!(staged[kept..].iter().all(|&byte| byte == 0), "{len}");
+        fs::remove_file(partial).unwrap();
+    }
+}
+
 #[test]
 fn a_restricted_receiver_neither_lists_nor_moves_contents() {
     let temporary = crate::test_support::tempdir().unwrap();
