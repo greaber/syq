@@ -659,6 +659,14 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_gets_no_more_workers_than_there_is_room_for() {
+    // It gets no more workers while it waits for its input. So nothing else holds
+    // the producer up, and a busy machine keeps up with this rate.
+    let limits = [
+        "--resource-limits",
+        "bandwidth=10M",
+        "--performance-tuning",
+        "request-size=64K",
+    ];
     for (over, limit, files, expected) in [
         ("ssh", "FILES", "400", 8..16),
         ("ssh", "FAR_FILES", "400", 16..1000),
@@ -669,10 +677,10 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
         let (history, stderr) = (t.path("history.sqlite"), t.path("stderr"));
         let target = t.s("target");
         let place = ["--src-fd", "0", "--to", "127.0.0.1", "--as", &target];
-        let mut child = command(&t, &[&[over][..], &STEADY, &place].concat())
+        let mut child = command(&t, &[&[over][..], &limits, &place].concat())
             .env(limit, files)
             .env("SYQ_TUNING_HISTORY", &history)
-            .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+            .env("SYQ_TEST_TUNE_SAMPLE_MS", "100")
             .stderr(fs::File::create(&stderr).unwrap())
             .start()
             .unwrap();
@@ -689,8 +697,6 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
             false => 0,
         };
         let restricted = usize::from(expected.end < 1000);
-        // It gets no more workers while it waits for its input, so nothing else
-        // holds that up.
         let (done, stop) = std::sync::mpsc::channel::<()>();
         let producer = std::thread::spawn(move || {
             while stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
