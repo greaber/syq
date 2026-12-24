@@ -11,6 +11,7 @@ mod pruning;
 mod recall;
 mod selection;
 mod server_copy;
+mod shared_range;
 mod streaming;
 mod subtrees;
 mod upload_hashes;

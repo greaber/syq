@@ -1,5 +1,5 @@
 //! Automatic request scheduling and bounded writers, independent of hash policy.
-use super::*;
+use super::{shared_range::Source, *};
 use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
@@ -716,6 +716,18 @@ impl Engine {
         seed.max(least_part(size))
     }
 
+    /// Whether free slots may take over the ends of ranges. An object can then have as many
+    /// requests in flight as the copy, unless the user allows it fewer.
+    fn shares_ranges(&self) -> bool {
+        let fixed = !self.options.automatic_concurrency;
+        let most = if fixed {
+            self.options.concurrency
+        } else {
+            usize::MAX
+        };
+        self.cap_part_workers(most) >= self.tuning.request_capacity()
+    }
+
     /// Only a lone object needs to fill the path by itself. Keep existing
     /// geometry under pacing, fixed part settings or a tight resource budget.
     pub(super) fn local_download_limit(&self, size: u64, memory: u64) -> Option<usize> {
@@ -901,16 +913,16 @@ impl Engine {
             let body_started = tokio::time::Instant::now();
             let mut waited = Duration::ZERO;
             let mut next_check = Duration::from_secs(1);
+            let done_before = done;
             let attempt_offset = offset + done;
             let attempt_length = length - done;
             // How fast a comparison reads says nothing about the requests of the
             // copy, which may be uploads.
-            let following = match &output {
-                DownloadSink::Buffer(_) | DownloadSink::Nowhere => tuning::Attempt::default(),
-                DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
-                    slot.attempt(false, length, done)
-                }
-            };
+            let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
+            let flight = (copies && self.shares_ranges())
+                .then(|| slot.flight(attempt_length, length))
+                .flatten()
+                .map(Arc::new);
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
@@ -919,12 +931,13 @@ impl Engine {
             let mut unanswerable = false;
             // Whether a write to the file failed, which no resend can fix either.
             let mut unwritten = false;
+            // Whether no other request can bring any of the range.
+            let mut keeps_all = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
-                    if following.is_overdue() {
-                        return true;
-                    }
-                    if attempt != 0
+                    // One that others can help need not start over.
+                    if flight.is_some()
+                        || attempt != 0
                         || self.options.retries == 0
                         || done >= length
                         || waited < next_check
@@ -942,7 +955,7 @@ impl Engine {
                     recovery.is_some()
                 };
                 let body = if let Some(body) = initial.take() {
-                    body
+                    Some(body)
                 } else {
                     let end = offset + length.saturating_sub(1);
                     let send = self
@@ -956,49 +969,64 @@ impl Engine {
                         .config_override(crate::s3::client::without_sdk_retries())
                         .send();
                     let send = slot.run(send);
-                    let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
-                        .await?
-                        .map_err(|e| {
-                            if retryable(&e) {
-                                retry_delay = Some(crate::s3::retry::error_delay(attempt, &e));
-                                client::get_error(e)
-                            } else if client::archived(&e) {
-                                client::Archived.into()
-                            } else if crate::s3::retry::permanent(&e) {
-                                // Fail with the message a retried failure ends with.
-                                unanswerable = true;
-                                client::get_error(e)
-                            } else {
-                                client::get_error(e)
-                                    .context(Permanent("object request refused".into()))
+                    let send = read_body(send, &mut waited, |elapsed| recover(done, elapsed));
+                    let given_up = async {
+                        match &flight {
+                            Some(flight) => flight.given_up().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let response = tokio::select! {
+                        biased;
+                        response = send => Some(response?),
+                        () = given_up => None,
+                    };
+                    match response {
+                        Some(response) => {
+                            let response = response.map_err(|e| {
+                                if retryable(&e) {
+                                    let delay = crate::s3::retry::error_delay(attempt, &e);
+                                    retry_delay = Some(delay);
+                                    client::get_error(e)
+                                } else if client::archived(&e) {
+                                    client::Archived.into()
+                                } else if crate::s3::retry::permanent(&e) {
+                                    // Fail with the message a retried failure ends with.
+                                    unanswerable = true;
+                                    client::get_error(e)
+                                } else {
+                                    client::get_error(e)
+                                        .context(Permanent("object request refused".into()))
+                                }
+                            })?;
+                            answered = true;
+                            if let Some(siblings) = siblings {
+                                siblings.parts.answered();
                             }
-                        })?;
-                    client::check_version(
-                        self.options
-                            .source_version
-                            .as_deref()
-                            .or(object.version.as_deref()),
-                        response.version_id(),
-                    )
-                    .map_err(|error| Permanent(error.to_string()))?;
-                    answered = true;
-                    if let Some(siblings) = siblings {
-                        siblings.parts.answered();
+                            let version = self.options.source_version.as_deref();
+                            let range = attempt_offset..attempt_offset + attempt_length;
+                            shared_range::check(&response, object, version, &range)?;
+                            Some(response.body)
+                        }
+                        // Another request brings all of it.
+                        None => None,
                     }
-                    if response.content_length() != Some(attempt_length as i64)
-                        || response.e_tag() != Some(object.etag.as_str())
-                        || (length > 0
-                            && response.content_range()
-                                != Some(
-                                    format!("bytes {attempt_offset}-{end}/{}", object.size)
-                                        .as_str(),
-                                ))
-                    {
-                        return Err(
-                            Permanent("S3 response length, range, or ETag differs".into()).into(),
-                        );
+                };
+                // Once a small one is answered, it keeps all.
+                let body = match (&flight, body) {
+                    (Some(flight), body) if body.is_none() || flight.answered() => {
+                        let source = Source {
+                            client: self.client.clone(),
+                            bucket: self.options.bucket.clone(),
+                            object: object.clone(),
+                            version: self.options.source_version.clone(),
+                        };
+                        shared_range::shared(body, attempt_offset, flight.clone(), source.into())
                     }
-                    response.body
+                    (_, body) => {
+                        keeps_all = true;
+                        body.expect("nothing else brings it")
+                    }
                 };
                 let header_wait = waited;
                 let mut observe = |done: u64, waited: Duration| {
@@ -1011,13 +1039,10 @@ impl Engine {
                 if !output.direct() {
                     let mut body = body;
                     loop {
-                        let next = following.read(body.next());
-                        let bytes = read_body(next, &mut waited, |elapsed| recover(done, elapsed))
-                            .await?
-                            .ok_or(SlowRead)?;
-                        let Some(bytes) = bytes else { break };
+                        let next = body.next();
+                        let bytes = read_body(next, &mut waited, |elapsed| recover(done, elapsed));
+                        let Some(bytes) = bytes.await? else { break };
                         let mut bytes = bytes?;
-                        following.moved(bytes.len());
                         if bytes.len() as u64 > length - done {
                             return Err(Permanent("S3 body exceeded length".into()).into());
                         }
@@ -1030,9 +1055,9 @@ impl Engine {
                         while !bytes.is_empty() {
                             if batch_size == 0 && bytes.len() >= batch_limit {
                                 self.pace(batch_limit as u64).await?;
-                                let write =
-                                    output.write(bytes.split_to(batch_limit), offset + done);
-                                following.aside(write).await?;
+                                output
+                                    .write(bytes.split_to(batch_limit), offset + done)
+                                    .await?;
                                 done += batch_limit as u64;
                                 continue;
                             }
@@ -1055,11 +1080,12 @@ impl Engine {
                             {
                                 flush_fragments(&mut batch, &mut fragments);
                                 self.pace(batch_size as u64).await?;
-                                let write = output.write_batch(
-                                    std::mem::take(&mut batch),
-                                    offset + done - batch_size as u64,
-                                );
-                                following.aside(write).await?;
+                                output
+                                    .write_batch(
+                                        std::mem::take(&mut batch),
+                                        offset + done - batch_size as u64,
+                                    )
+                                    .await?;
                                 batch = Vec::new();
                                 batch_size = 0;
                             }
@@ -1093,7 +1119,6 @@ impl Engine {
                         &mut body,
                         &mut buffer.bytes_mut()[..want],
                         &mut waited,
-                        &following,
                         |elapsed| recover(done, elapsed),
                     )
                     .await?;
@@ -1116,8 +1141,7 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
-                    let write = blocks.write(buffer, offset + done, padded, left);
-                    let written = following.aside(write).await;
+                    let written = blocks.write(buffer, offset + done, padded, left).await;
                     buffer = written.inspect_err(|_| unwritten = true)?;
                     done += want as u64;
                     observe(done, waited);
@@ -1132,39 +1156,37 @@ impl Engine {
             .await;
             match result {
                 Ok(()) => {
-                    following.succeeded();
                     self.tuning.reads.completed(
                         attempt_length,
                         waited,
                         tokio::time::Instant::now(),
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
-                    slot.completed(length);
+                    // What others brought counts for theirs.
+                    if let Some(flight) = flight.as_ref().filter(|_| keeps_all) {
+                        flight.arrived(attempt_length as usize);
+                    }
+                    let brought = flight.as_ref().map(|flight| flight.brought());
+                    slot.completed(brought.map_or(length, |brought| done_before + brought));
                     if !matches!(output, DownloadSink::Buffer(_) | DownloadSink::Nowhere) {
                         self.progress.add_bytes(length);
                     }
                     self.outage.responded();
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
-                // The next attempt goes on from here. It is none of the retries.
-                Err(e) if e.is::<SlowRead>() && following.is_overdue() => {
-                    drop(following);
-                    output.flush().await?;
-                    self.check_cancelled()?;
-                    // The rest of a range says nothing about whole ones.
-                    sample = None;
-                    slot.go_again().await;
-                }
                 Err(e)
                     if attempt < self.options.retries
                         && !(unanswerable || unwritten || permanent(&e)) =>
                 {
-                    drop(following);
+                    // Only our own slow-read decision trusts the prefix, and that
+                    // another request failed for what comes behind it. Errors from
+                    // the response/transport restart the range.
+                    let goes_on = e.is::<SlowRead>()
+                        || flight.as_ref().is_some_and(|flight| flight.failed_behind());
+                    drop(flight);
                     output.flush().await?;
                     self.check_cancelled()?;
-                    if e.downcast_ref::<SlowRead>().is_none() {
-                        // Only our own slow-read decision trusts the prefix.
-                        // Errors from the response/transport restart the range.
+                    if !goes_on {
                         done = 0;
                         hash = hashing.map(RangeHasher::new);
                         if let Some(tree) = &mut tree {
@@ -1287,15 +1309,11 @@ async fn read_exact_body<R: tokio::io::AsyncRead + Unpin>(
     body: &mut R,
     mut dst: &mut [u8],
     waited: &mut Duration,
-    following: &tuning::Attempt,
     mut recover: impl FnMut(Duration) -> bool,
 ) -> Result<()> {
     while !dst.is_empty() {
-        let n = read_body(following.read(body.read(dst)), waited, &mut recover)
-            .await?
-            .ok_or(SlowRead)??;
+        let n = read_body(body.read(dst), waited, &mut recover).await??;
         anyhow::ensure!(n != 0, "S3 body truncated");
-        following.moved(n);
         dst = &mut dst[n..];
     }
     Ok(())

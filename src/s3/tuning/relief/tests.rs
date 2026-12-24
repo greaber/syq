@@ -1,0 +1,408 @@
+use super::*;
+use crate::s3::tuning::ControlSamples;
+use futures_util::FutureExt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+const MIB: u64 = 1 << 20;
+/// The service is 20 ms away, and takes as long to find an object.
+const ROUND: Duration = Duration::from_millis(20);
+const ANSWER: Duration = Duration::from_millis(40);
+
+/// A download that has `left` bytes to go, with up to `limit` requests in flight.
+struct Copy {
+    budget: Arc<Budget>,
+    left: Arc<AtomicU64>,
+    requests: Vec<Request>,
+}
+struct Request {
+    flight: Flight,
+    permit: Permit,
+    /// Bytes per second once it is answered, and how many have come.
+    speed: u64,
+    bytes: u64,
+    answered: Instant,
+    /// What it has given away.
+    given: Vec<Piece>,
+}
+impl Copy {
+    fn new(limit: usize, left: u64) -> Self {
+        Self::with(Budget::new(None, None), limit, left)
+    }
+    fn with(budget: Budget, limit: usize, left: u64) -> Self {
+        let budget = Arc::new(budget);
+        budget.configure(limit, 256, false);
+        let control = ControlSamples::default();
+        control.observe(ROUND);
+        let left = Arc::new(AtomicU64::new(left));
+        let count = left.clone();
+        budget.follow(Arc::new(control), move || (count.load(Relaxed), 1));
+        Self {
+            budget,
+            left,
+            requests: Vec::new(),
+        }
+    }
+    async fn ask(&mut self, size: u64, speed: u64) {
+        let permit = self.budget.acquire().await;
+        let flight = permit.flight(size, size).unwrap();
+        self.requests.push(Request::new(flight, permit, speed));
+    }
+    /// Let the requests move for `seconds`. Those that have brought all they are to bring wait.
+    async fn run(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 100.0) as usize {
+            for request in &mut self.requests {
+                request.moves(request.speed / 100);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    /// `others` requests of 8 MiB at 40 MiB/s end, and leave their connections to others.
+    async fn with_idle(&mut self, others: usize) {
+        for _ in 0..others {
+            self.ask(8 * MIB, 40 * MIB).await;
+        }
+        self.run(0.25).await;
+        for mut request in self.requests.split_off(self.requests.len() - others) {
+            assert_eq!(request.bytes, 8 * MIB);
+            request.permit.completed(8 * MIB);
+            self.left.fetch_sub(8 * MIB, Relaxed);
+        }
+    }
+    fn active(&self) -> usize {
+        self.budget.state.lock().unwrap().active
+    }
+}
+impl Request {
+    fn new(flight: Flight, permit: Permit, speed: u64) -> Self {
+        Self {
+            flight,
+            permit,
+            speed,
+            bytes: 0,
+            answered: Instant::now() + ANSWER,
+            given: Vec::new(),
+        }
+    }
+    fn moves(&mut self, bytes: u64) {
+        let bytes = if Instant::now() < self.answered {
+            0
+        } else {
+            bytes
+        };
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let (until, given) = self.flight.reads(&mut cx);
+        self.given.extend(given);
+        let bytes = bytes.min(until - self.bytes);
+        if bytes > 0 {
+            self.bytes += bytes;
+            self.flight.arrived(bytes as usize);
+            let (_, given) = self.flight.reads(&mut cx);
+            self.given.extend(given);
+        }
+    }
+}
+
+/// It goes on until the other one has begun, and that has a slot already.
+#[tokio::test(start_paused = true)]
+async fn a_free_slot_takes_over_from_a_request_that_crawls() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.ask(8 * MIB, MIB).await;
+    copy.with_idle(15).await;
+    copy.run(0.02).await;
+    let [slow] = &copy.requests[..] else {
+        unreachable!()
+    };
+    let [piece] = &slow.given[..] else {
+        panic!("{}", slow.given.len());
+    };
+    // It moves 1 MiB in a second, and an answer takes 40 ms.
+    assert_eq!(piece.range.end, 8 * MIB);
+    let keeps = piece.range.start - slow.bytes;
+    assert!((MIB / 50..MIB / 20).contains(&keeps), "{keeps}");
+    assert!(!piece.ahead);
+    assert_eq!(copy.active(), 2);
+}
+
+/// Then both are done at the same time, with half of the rest each. No more than 8 MiB
+/// wait in memory for what is before them.
+#[tokio::test(start_paused = true)]
+async fn a_request_of_the_usual_speed_shares_what_is_left() {
+    for (size, least, most) in [(24, 6, 8), (200, 8, 8)] {
+        let mut copy = Copy::new(16, (size + 15 * 8) * MIB);
+        copy.ask(size * MIB, 40 * MIB).await;
+        copy.with_idle(15).await;
+        copy.run(0.02).await;
+        let piece = &copy.requests[0].given[0];
+        let length = piece.range.end - piece.range.start;
+        assert!(piece.ahead);
+        assert!((least * MIB..=most * MIB).contains(&length), "{length}");
+    }
+}
+
+/// While the service refuses requests as well.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
+    for case in ["", "more to ask for", "no slot", "refused"] {
+        let mut copy = Copy::new(16, 16 * 8 * MIB);
+        copy.ask(8 * MIB, MIB).await;
+        copy.with_idle(15).await;
+        match case {
+            "more to ask for" => copy.left.store(9 * MIB, Relaxed),
+            "no slot" => copy.budget.state.lock().unwrap().limit = 1,
+            "refused" => {
+                let permit = copy.budget.acquire().await;
+                let refused = async { crate::s3::tuning::attempted(Some(503), Duration::ZERO) };
+                permit.run(refused).await;
+            }
+            _ => {}
+        }
+        copy.run(0.1).await;
+        assert_eq!(
+            copy.requests[0].given.is_empty(),
+            !case.is_empty(),
+            "{case}"
+        );
+    }
+}
+
+/// One that is nearly done is faster than an answer, and one that has brought all that it
+/// is to bring has nothing to give.
+#[tokio::test(start_paused = true)]
+async fn what_ends_soon_stays() {
+    for (size, stays) in [(1024, true), (1300, true), (3000, false)] {
+        let mut copy = Copy::new(16, 15 * 8 * MIB + (size << 10));
+        copy.ask(size << 10, 5 * MIB).await;
+        copy.with_idle(15).await;
+        copy.run(0.2).await;
+        assert_eq!(copy.requests[0].given.is_empty(), stays, "{size}");
+    }
+}
+
+/// The service may have lost the request, or the path what it answered.
+#[tokio::test(start_paused = true)]
+async fn a_request_without_an_answer_is_given_up() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.with_idle(15).await;
+    copy.ask(8 * MIB, 0).await;
+    copy.run(0.1).await;
+    let request = &copy.requests[0];
+    assert!(request.flight.given_up().now_or_never().is_none());
+    // Whoever waits for it is woken.
+    let given_up = tokio::time::timeout(Duration::from_millis(150), request.flight.given_up());
+    given_up.await.unwrap();
+    copy.run(0.01).await;
+    let [piece] = &copy.requests[0].given[..] else {
+        unreachable!()
+    };
+    assert_eq!(piece.range, 0..8 * MIB);
+}
+
+/// All of a small one is there soon once it is answered. Until then, it may be lost.
+#[tokio::test(start_paused = true)]
+async fn a_small_request_is_only_given_up_without_an_answer() {
+    for answered in [true, false] {
+        let mut copy = Copy::new(16, 15 * 8 * MIB + 1000);
+        copy.with_idle(15).await;
+        copy.ask(1000, 0).await;
+        tokio::time::sleep(ANSWER).await;
+        assert!(!answered || !copy.requests[0].flight.answered());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let given_up = copy.requests[0].flight.given_up().now_or_never();
+        assert_eq!(given_up.is_none(), answered);
+    }
+}
+
+/// A new connection doubles what it moves in each round trip until it is up to speed. It
+/// does not give away more than any other.
+#[tokio::test(start_paused = true)]
+async fn one_that_comes_up_to_speed_does_not_crawl() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.with_idle(15).await;
+    copy.ask(8 * MIB, 0).await;
+    tokio::time::sleep(ANSWER).await;
+    let mut piece = 32 << 10;
+    for _ in 0..6 {
+        copy.requests[0].moves(piece);
+        piece = (2 * piece).min(800 << 10);
+        tokio::time::sleep(ROUND).await;
+    }
+    assert!(!copy.requests[0].given.is_empty());
+    for piece in &copy.requests[0].given {
+        assert!(
+            piece.ahead && piece.range.start > 2 * MIB,
+            "{:?}",
+            piece.range
+        );
+    }
+}
+
+/// The connection is not to blame if the disk is slow.
+#[tokio::test(start_paused = true)]
+async fn time_spent_on_the_disk_does_not_count() {
+    for disk in [true, false] {
+        let mut copy = Copy::new(16, 15 * 8 * MIB + 3 * MIB);
+        copy.with_idle(15).await;
+        copy.ask(3 * MIB, 0).await;
+        let flight = &copy.requests[0].flight;
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let mut given = false;
+        // It moves a tenth of what the others did. One of both takes most of the time.
+        for _ in 0..6 {
+            if !disk {
+                given |= flight.reads(&mut cx).1.is_some();
+            }
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            given |= flight.reads(&mut cx).1.is_some();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            flight.arrived((40 * MIB / 100) as usize);
+        }
+        assert_eq!(given, !disk);
+    }
+}
+
+/// The one that took over may turn out to be slow as well.
+#[tokio::test(start_paused = true)]
+async fn a_piece_can_be_given_away_in_turn() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.ask(8 * MIB, MIB).await;
+    copy.with_idle(15).await;
+    copy.run(0.02).await;
+    let piece = copy.requests[0].given.pop().unwrap();
+    let size = piece.range.end - piece.range.start;
+    let flight = piece.slot.piece(size);
+    copy.requests
+        .push(Request::new(flight, piece.slot, MIB / 2));
+    copy.run(0.3).await;
+    assert_eq!(copy.requests[1].given[0].range.end, size);
+    // The first one has brought all of its part by now.
+    assert!(copy.requests[0].given.is_empty());
+}
+
+/// The range may fail before anybody asks for what it gave away.
+#[tokio::test(start_paused = true)]
+async fn the_slot_for_a_piece_that_nobody_asks_for_is_free_again() {
+    let mut copy = Copy::new(16, 16 * 8 * MIB);
+    copy.ask(8 * MIB, MIB).await;
+    copy.with_idle(15).await;
+    // Nobody reads from it any more.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(copy.active(), 2);
+    copy.requests.clear();
+    assert_eq!(copy.active(), 0);
+}
+
+/// It takes no more slots than there are, so this holds for counts that the user fixed.
+/// But a copy with a bandwidth limit is not followed.
+#[tokio::test(start_paused = true)]
+async fn what_is_followed() {
+    let mut copy = Copy::with(Budget::new(Some(16), None), 16, 16 * 8 * MIB);
+    copy.ask(8 * MIB, MIB).await;
+    copy.with_idle(15).await;
+    copy.run(0.02).await;
+    assert_eq!(copy.requests[0].given.len(), 1);
+    let budget = Arc::new(Budget::new(None, None));
+    assert!(budget.acquire().await.flight(8 * MIB, 8 * MIB).is_none());
+}
+
+/// Copy 256 parts of 8 MiB over a path of 1 GiB/s, 20 ms away, with 64 slots. One in eight
+/// connections gets 1 MiB/s, and the others share the rest, which is a tenth after
+/// `slower` seconds. Returns the seconds and the requests that took.
+async fn copy(follow: bool, slower: f64) -> (f64, usize) {
+    const PART: u64 = 8 * MIB;
+    struct Path {
+        sharing: AtomicUsize,
+        asked: AtomicUsize,
+        started: Instant,
+        slower: f64,
+    }
+    impl Path {
+        /// Bring `size` bytes for `slot`, and what others bring of them.
+        fn bring(
+            self: Arc<Self>,
+            slot: Permit,
+            size: u64,
+            range: u64,
+        ) -> futures_util::future::BoxFuture<'static, ()> {
+            async move {
+                let mut slot = slot;
+                let flight = match range {
+                    0 => Some(slot.piece(size)),
+                    range => slot.flight(size, range),
+                };
+                // As good as random, but the same each time.
+                let starved = (self.asked.fetch_add(1, Relaxed) * 2_654_435_761 >> 7) % 8 == 0;
+                tokio::time::sleep(ANSWER).await;
+                self.sharing.fetch_add(usize::from(!starved), Relaxed);
+                let (mut bytes, mut until, mut others) = (0, size, Vec::new());
+                while bytes < until {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let slower = self.started.elapsed().as_secs_f64() > self.slower;
+                    let path = if slower { 102 } else { 1024 } * MIB;
+                    let speed = match starved {
+                        true => MIB,
+                        false => path / self.sharing.load(Relaxed) as u64,
+                    };
+                    let moved = (speed / 200).min(until - bytes);
+                    bytes += moved;
+                    let Some(flight) = &flight else { continue };
+                    flight.arrived(moved as usize);
+                    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+                    let (end, given) = flight.reads(&mut cx);
+                    until = end;
+                    if let Some(piece) = given {
+                        let size = piece.range.end - piece.range.start;
+                        others.push(tokio::spawn(self.clone().bring(piece.slot, size, 0)));
+                    }
+                }
+                self.sharing.fetch_sub(usize::from(!starved), Relaxed);
+                slot.completed(bytes);
+                drop((slot, ()));
+                for other in others {
+                    other.await.unwrap();
+                }
+            }
+            .boxed()
+        }
+    }
+    let budget = Arc::new(Budget::new(Some(64), None));
+    let left = Arc::new(AtomicU64::new(256 * PART));
+    if follow {
+        let control = ControlSamples::default();
+        control.observe(ROUND);
+        let left = left.clone();
+        budget.follow(Arc::new(control), move || (left.load(Relaxed), 1));
+    }
+    let path = Arc::new(Path {
+        sharing: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
+        started: Instant::now(),
+        slower,
+    });
+    let parts = (0..256).map(|_| async {
+        let slot = budget.acquire().await;
+        path.clone().bring(slot, PART, PART).await;
+        left.fetch_sub(PART, Relaxed);
+    });
+    futures_util::future::join_all(parts).await;
+    let took = path.started.elapsed().as_secs_f64();
+    (took, path.asked.load(Relaxed))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_does_not_wait_for_starved_connections() {
+    // The path could carry it in 2 seconds.
+    let (alone, requests) = copy(false, f64::INFINITY).await;
+    assert!(alone > 8.0 && requests == 256, "{alone} {requests}");
+    let (shared, requests) = copy(true, f64::INFINITY).await;
+    assert!(shared < 2.6, "{shared} {requests}");
+    assert!(requests < 256 + 128, "{shared} {requests}");
+}
+
+/// Nobody can tell at once that it is the path, and not some connections.
+#[tokio::test(start_paused = true)]
+async fn a_copy_loses_nothing_if_the_path_slows_down_for_all() {
+    let (alone, _) = copy(false, 1.9).await;
+    let (shared, requests) = copy(true, 1.9).await;
+    assert!(shared <= alone, "{alone} {shared} {requests}");
+    assert!(requests < 256 + 192, "{alone} {shared} {requests}");
+}
