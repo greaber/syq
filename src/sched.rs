@@ -60,6 +60,18 @@ pub struct SourceFile {
     pub inode_metadata: Option<Box<crate::inode_metadata::InodeMetadata>>,
 }
 
+impl SourceFile {
+    pub(crate) fn fingerprint(&self) -> crate::proto::FileFingerprint {
+        crate::proto::FileFingerprint {
+            dev: self.dev,
+            ino: self.ino,
+            len: self.size,
+            ctime: self.ctime,
+            ctime_nsec: self.ctime_nsec,
+        }
+    }
+}
+
 impl From<Entry> for SourceFile {
     fn from(entry: Entry) -> Self {
         Self {
@@ -315,7 +327,7 @@ pub struct FileJobData {
     /// How many times a grouped patch of this file found its destination no
     /// longer met the patch's target condition, and the file was compared
     /// again.
-    pub recompared: u32,
+    pub recompared: u16,
     /// The file's source and destination paths (`FileJobData::src` and
     /// the other accessors).
     pub paths: JobPaths,
@@ -335,6 +347,9 @@ pub struct FileJobData {
     /// An earlier attempt wrote this file at its final name, but the
     /// source changed before the receiver could finish its metadata.
     pub wrote_in_place: bool,
+    /// The receiver could not clone this small file (`NotCloned::ThisFile`),
+    /// so the copy reads and sends it.
+    pub not_cloned: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
@@ -953,6 +968,43 @@ impl FileOrder {
     }
 }
 
+/// A file in the queue of its directory: the largest first, unless it is to
+/// be taken in planning order (`Sched::keep_small_files_in_order`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Queued {
+    /// With `IN_ORDER`, which no size reaches.
+    size: u64,
+    idx: usize,
+}
+
+impl Queued {
+    const IN_ORDER: u64 = 1 << 63;
+
+    fn size(&self) -> u64 {
+        self.size & !Self::IN_ORDER
+    }
+
+    fn item(&self) -> (u64, Reverse<FileOrder>) {
+        (self.size(), Reverse(FileOrder::new(self.idx)))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let priority = |it: &Self| match it.size & Self::IN_ORDER {
+            0 => (it.size, Reverse(it.idx.reverse_bits())),
+            _ => (0, Reverse(it.idx)),
+        };
+        priority(self).cmp(&priority(other))
+    }
+}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The place of a directory in the queue: workers take files from the one
 /// with the greatest rank, and among equals from the one with the largest
 /// file.
@@ -1082,8 +1134,12 @@ impl Spread {
 struct FileQueue {
     places: BTreeSet<(Place, usize)>,
     directories: HashMap<PathBytes, usize>,
-    groups: Vec<BinaryHeap<(u64, Reverse<FileOrder>)>>,
+    groups: Vec<BinaryHeap<Queued>>,
+    /// How many files each directory has had.
+    registered: Vec<u32>,
     group_of: Vec<usize>,
+    /// Files up to this size are taken in planning order within a directory.
+    in_order: Option<u64>,
     spread: Option<Spread>,
     count: usize,
     bytes: u64,
@@ -1098,17 +1154,31 @@ impl FileQueue {
             None => {
                 let group = self.groups.len();
                 self.groups.push(BinaryHeap::new());
+                self.registered.push(0);
                 self.directories.insert(parent.to_vec(), group);
                 group
             }
         };
         self.group_of.resize(self.group_of.len().max(idx + 1), 0);
         self.group_of[idx] = group;
+        self.change(group, |queue| queue.registered[group] += 1);
     }
 
     fn place(&self, group: usize) -> Option<Place> {
         let files = &self.groups[group];
-        let head = *files.peek()?;
+        let first = files.peek()?;
+        let head = if first.size & Queued::IN_ORDER == 0 {
+            first.item()
+        } else {
+            // The scattered indices of other files spread workers evenly over
+            // directories. For these, take equal parts of every directory.
+            let all = u64::from(self.registered[group]).max(1);
+            let taken = all.saturating_sub(files.len() as u64);
+            let part = (taken << 32) / all;
+            let scattered = (group as u32).reverse_bits();
+            let order = FileOrder((part << 32) as usize | scattered as usize);
+            (0, Reverse(order))
+        };
         // Without a `Spread` all are equal.
         let rank = self.spread.as_ref().map_or(0, |spread| {
             if head.0 > spread.batched {
@@ -1139,13 +1209,20 @@ impl FileQueue {
 
     fn push(&mut self, item: (u64, Reverse<FileOrder>)) {
         let group = self.group_of[item.1 .0.index()];
-        self.change(group, |queue| queue.groups[group].push(item));
+        let in_order = self.in_order.is_some_and(|limit| item.0 <= limit);
+        let queued = Queued {
+            size: item.0 | if in_order { Queued::IN_ORDER } else { 0 },
+            idx: item.1 .0.index(),
+        };
+        self.change(group, |queue| queue.groups[group].push(queued));
         self.bytes += item.0;
         self.count += 1;
     }
 
     fn pop_group(&mut self, group: usize) -> Option<(u64, Reverse<FileOrder>)> {
-        let item = self.change(group, |queue| queue.groups[group].pop())?;
+        let item = self
+            .change(group, |queue| queue.groups[group].pop())?
+            .item();
         self.bytes -= item.0;
         self.count -= 1;
         Some(item)
@@ -1458,6 +1535,8 @@ pub struct Sched {
     read_in_portions: AtomicBool,
     /// Whether `Inner::files` spreads workers over directories.
     spreads: AtomicBool,
+    /// Workers read a batch in the order of its files' inodes (`read_by_inode`).
+    by_inode: AtomicBool,
     /// And whether the source of those files is read in no time.
     reads_fast: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
@@ -1632,6 +1711,52 @@ impl Sched {
         self.spreads.store(true, Relaxed);
     }
 
+    /// Read each batch of small files in the order of their inode numbers,
+    /// which is mostly that of their data on disk: disks read ahead, and hard
+    /// drives need not go back and forth. A network mount gains nothing.
+    pub fn read_by_inode(&self) {
+        self.by_inode.store(true, Relaxed);
+    }
+
+    /// Put a batch in the order to read it in (`read_by_inode`). The files for
+    /// one directory stay together, as the receiver creates and publishes
+    /// those that follow each other at once.
+    pub fn order_reads(&self, batch: &mut [usize]) {
+        if !self.by_inode.load(Relaxed) {
+            return;
+        }
+        let directories: Vec<usize> = {
+            let g = self.inner.lock().unwrap();
+            batch.iter().map(|&idx| g.files.group_of[idx]).collect()
+        };
+        let mut files: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            let files = batch.iter().zip(directories);
+            files
+                .map(|(&idx, directory)| {
+                    let source = &jobs[idx].entry;
+                    (directory, (source.dev, source.ino), idx)
+                })
+                .collect()
+        };
+        files.sort_unstable();
+        let mut directories: Vec<_> = files.chunk_by(|a, b| a.0 == b.0).collect();
+        directories.sort_by_key(|files| files[0].1);
+        for (idx, file) in batch.iter_mut().zip(directories.into_iter().flatten()) {
+            *idx = file.2;
+        }
+    }
+
+    /// Take the files of a directory that are no larger than `limit` in the
+    /// order in which they are planned, and not by their size. Files created
+    /// one after another are often neighbors on disk as well, where reading
+    /// ahead then finds them.
+    pub fn keep_small_files_in_order(&self, limit: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(inner.files.is_empty());
+        inner.files.in_order = Some(limit);
+    }
+
     /// Whether requests wait for a slow destination alone, which writes and
     /// closes several files at once.
     pub fn fills_requests(&self) -> bool {
@@ -1790,7 +1915,10 @@ impl Sched {
         debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
         // Copies to a network filesystem keep their jobs (`limit_jobs`).
         debug_assert!(g.files.spread.is_none());
-        g.files = FileQueue::default();
+        g.files = FileQueue {
+            in_order: g.files.in_order,
+            ..FileQueue::default()
+        };
         g.failed.clear();
         g.unannounced_files = 0;
         drop(g);
@@ -1872,6 +2000,7 @@ impl Sched {
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
             spreads: AtomicBool::new(false),
+            by_inode: AtomicBool::new(false),
             reads_fast: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),
@@ -3359,7 +3488,7 @@ impl Sched {
             let Some(&head) = files.groups[selected].peek() else {
                 break;
             };
-            if head.0 > max_size || head.0 > max_bytes - bytes {
+            if head.size() > max_size || head.size() > max_bytes - bytes {
                 break;
             }
             // This lock excludes other queue users for the entire batch.
@@ -3367,14 +3496,14 @@ impl Sched {
             files.change(selected, |files| {
                 let heap = &mut files.groups[selected];
                 while out.len() < max_n {
-                    let Some(&(size, _)) = heap.peek() else {
+                    let Some(next) = heap.peek() else {
                         break;
                     };
+                    let (size, idx) = (next.size(), next.idx);
                     if size > max_size || size > max_bytes - bytes {
                         break;
                     }
-                    let (_, Reverse(order)) = heap.pop().unwrap();
-                    let idx = order.index();
+                    heap.pop();
                     bytes += size;
                     out.push(idx);
                     if size > small_limit {

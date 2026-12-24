@@ -585,7 +585,7 @@ impl Worker {
                     let names = jobs.destination_names(i);
                     let job = &mut jobs[i];
                     job.recompared = job.recompared.saturating_add(1);
-                    job.compared = job.recompared > names;
+                    job.compared = u32::from(job.recompared) > names || job.recompared == u16::MAX;
                     drop(jobs);
                     self.sched.requeue(i);
                 }

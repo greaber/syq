@@ -704,6 +704,8 @@ fn pipeline_worker(
         itemize: false,
         itemize_root_name: Vec::new(),
         source_removals: None,
+        clones_small_files: Default::default(),
+        unclonable_devices: Default::default(),
         moving: false,
         numbered_devices: Default::default(),
         cards: Default::default(),
@@ -3214,6 +3216,50 @@ fn a_small_source_read_failure_cannot_report_a_destination_policy_skip() {
     assert_eq!(worker.progress.errors.load(Relaxed), 1);
     assert_eq!(worker.progress.kept_existing.load(Relaxed), 0);
     assert!(dst.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn a_batch_reads_its_files_in_the_order_of_their_inodes() {
+    let sched = Arc::new(Sched::new(4096, 8192));
+    sched.read_by_inode();
+    let inodes = [(1, 5), (1, 3), (0, 9), (1, 1), (0, 2)];
+    for (dev, ino) in inodes {
+        let mut job = pipeline_job(format!("{dev}-{ino}").as_bytes(), 512);
+        (job.entry.dev, job.entry.ino) = (dev, ino);
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let Item::File(first) = sched.next() else {
+        panic!("a file is queued");
+    };
+    assert_eq!(sched.begin_fast_batch(1, inodes.len()), inodes.len());
+    let mut batch = vec![first];
+    batch.extend(sched.take_small_near(first, 512, inodes.len() - 1, u64::MAX));
+    sched.mark_fast(inodes.len() - 1);
+    let [src, dst] = [(); 2].map(|()| {
+        Arc::new(Mutex::new(PipelineState {
+            auto_small_size: Some(512),
+            ..Default::default()
+        }))
+    });
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    worker.fast_batch(&mut batch).unwrap();
+    let source = src.lock().unwrap();
+    let read = source.requests.iter().flat_map(|request| match request {
+        Request::ReadSmallBatch(reads) => reads.iter().map(|read| read.path.clone()),
+        other => panic!("unexpected request {other:?}"),
+    });
+    let names: Vec<_> = read
+        .map(|path| {
+            String::from_utf8(path)
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(names, ["0-2", "0-9", "1-1", "1-3", "1-5"]);
 }
 
 #[test]

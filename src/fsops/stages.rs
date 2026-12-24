@@ -28,6 +28,7 @@
 //! what it said it would write, on every receiver.
 
 use super::*;
+use crate::write_gate::HeldFile;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, MutexGuard};
@@ -122,30 +123,30 @@ impl For<'_> {
 /// then, before anything was written, its name (the stage's, or the target's
 /// for an in-place file), and whether this copy created it.
 pub(super) struct Held {
-    pub(super) file: File,
+    /// Each connection that caches a descriptor of the file shares its use
+    /// count: such a file is not let go to make room.
+    pub(super) file: HeldFile,
     pub(super) opened: Option<fs::Metadata>,
     pub(super) relative: RelativePath,
     pub(super) created: bool,
     /// The size declared for the file, which no write may go past.
     pub(super) declared: u64,
-    /// Shared with each connection that caches a descriptor of the file,
-    /// which is then not let go to make room.
-    in_use: crate::write_gate::InUse,
     used: u64,
 }
 
 impl Held {
     fn in_use(&self) -> bool {
-        Arc::strong_count(&self.in_use) > 1
+        self.file
+            .writes()
+            .is_some_and(|writes| Arc::strong_count(writes) > 1)
     }
 }
 
 /// A duplicate of a held file's descriptor, sharing its open file
 /// description, with its name.
 pub(super) struct Got {
-    pub(super) file: File,
+    pub(super) file: HeldFile,
     pub(super) relative: RelativePath,
-    pub(super) in_use: crate::write_gate::InUse,
     /// This copy created the file, as `Held::created`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) created: bool,
@@ -274,8 +275,8 @@ impl Drop for Streaming {
 
 /// Hold `file`, which this receiver just created (`created`) or opened at
 /// `relative`, as the file for `target`, `declared` bytes long, replacing
-/// what was held for it, and return the share of its use count for a
-/// connection that caches `file`. A request that its copy's end overtook
+/// what was held for it, and return `file` for a connection that caches it,
+/// with a share of its use count. A request that its copy's end overtook
 /// holds nothing, and fails: its file stays, as an interrupted copy leaves
 /// one.
 /// Descriptors let go are closed after the registry is unlocked: a close
@@ -283,23 +284,26 @@ impl Drop for Streaming {
 pub(super) fn hold(
     target: For<'_>,
     relative: &RelativePath,
-    file: &File,
+    file: HeldFile,
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
-) -> io::Result<crate::write_gate::InUse> {
+) -> io::Result<HeldFile> {
     let scope = target.scope;
     let held = hold_if(
         target.key(),
         relative,
-        file,
+        &file,
         opened,
         created,
         declared,
         false,
         |registry| registry.running(scope),
     )?;
-    held.ok_or_else(|| io::Error::other("the copy has ended"))
+    if !held {
+        return Err(io::Error::other("the copy has ended"));
+    }
+    Ok(file)
 }
 
 /// A stream that lost its connection can leave a private stage for
@@ -309,7 +313,7 @@ pub(super) fn hold(
 pub(super) fn hold_interrupted(
     streaming: &Streaming,
     relative: &RelativePath,
-    file: &File,
+    file: &HeldFile,
     opened: fs::Metadata,
     declared: u64,
 ) {
@@ -331,34 +335,33 @@ pub(super) fn hold_interrupted(
     );
 }
 
-/// `hold`, if `allowed` says so with the registry locked. A file held `again`
-/// keeps the length declared for it since.
+/// `hold`, if `allowed` says so with the registry locked, and say whether it
+/// did. A file held `again` keeps the length declared for it since.
 #[allow(clippy::too_many_arguments)]
 fn hold_if(
     key: Key,
     relative: &RelativePath,
-    file: &File,
+    file: &HeldFile,
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
     again: bool,
     allowed: impl FnOnce(&Registry) -> bool,
-) -> io::Result<Option<crate::write_gate::InUse>> {
+) -> io::Result<bool> {
     let file = file.try_clone()?;
-    let in_use = crate::write_gate::InUse::default();
-    if crate::write_gate::keeps_lengths() {
+    if let Some(writes) = file.writes().filter(|_| crate::write_gate::keeps_lengths()) {
         let length = crate::write_gate::length_of(&file, opened.as_ref())?;
         if again {
-            in_use.keep(length);
+            writes.keep(length);
         } else {
-            in_use.declare(length, declared);
+            writes.declare(length, declared);
         }
     }
     let mut released = Vec::new();
     {
         let mut registry = registry();
         if !allowed(&registry) {
-            return Ok(None);
+            return Ok(false);
         }
         registry.clock += 1;
         let held = Held {
@@ -367,7 +370,6 @@ fn hold_if(
             relative: relative.clone(),
             created,
             declared,
-            in_use: in_use.clone(),
             used: registry.clock,
         };
         registry.forget_published(&key);
@@ -386,7 +388,7 @@ fn hold_if(
         }
     }
     drop(released);
-    Ok(Some(in_use))
+    Ok(true)
 }
 
 /// The file held for `target`.
@@ -401,7 +403,6 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
     Ok(Some(Got {
         file: held.file.try_clone()?,
         relative: held.relative.clone(),
-        in_use: held.in_use.clone(),
         created: held.created,
         declared: held.declared,
     }))
@@ -410,12 +411,12 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
 /// Declare the file held for `target` `declared` bytes long, as a request
 /// that prepares it again does.
 pub(super) fn declare(target: For<'_>, declared: u64) {
-    let in_use = registry().held.get_mut(&target.key()).map(|held| {
+    let writes = registry().held.get_mut(&target.key()).and_then(|held| {
         held.declared = declared;
-        held.in_use.clone()
+        held.file.writes().cloned()
     });
-    if let Some(in_use) = in_use {
-        in_use.redeclare_length(declared);
+    if let Some(writes) = writes {
+        writes.redeclare_length(declared);
     }
 }
 
@@ -468,13 +469,14 @@ impl Finalizing {
     }
 
     /// The Finalize failed: hold the file again, as `hold` does, so that the
-    /// copy can finalize it again, unless the copy ended meanwhile. Nothing
+    /// copy can finalize it again, unless the copy ended meanwhile. What
+    /// closing its descriptors reported stays with it. Nothing
     /// would let the file go then, and a Finalize waiting for this one finds
     /// nothing held.
     pub(super) fn hold_again(
         &self,
         relative: &RelativePath,
-        file: &File,
+        file: &HeldFile,
         opened: Option<fs::Metadata>,
         created: bool,
         declared: u64,
@@ -610,6 +612,10 @@ mod tests {
             .collect()
     }
 
+    fn another(file: &File) -> HeldFile {
+        file.try_clone().unwrap().into()
+    }
+
     #[test]
     fn beyond_the_bound_the_least_recently_used_file_not_in_use_is_let_go() {
         let directory = crate::test_support::tempdir().unwrap();
@@ -625,15 +631,15 @@ mod tests {
             inplace: false,
         };
         for name in &names[..MAX_HELD] {
-            hold(held(name), name, &file, None, true, 0).unwrap();
+            hold(held(name), name, another(&file), None, true, 0).unwrap();
         }
         // The oldest was used since; the next is cached by a connection.
         get(held(&names[0])).unwrap().unwrap();
-        let cached = get(held(&names[1])).unwrap().unwrap().in_use;
+        let cached = get(held(&names[1])).unwrap().unwrap().file;
         hold(
             held(&names[MAX_HELD]),
             &names[MAX_HELD],
-            &file,
+            another(&file),
             None,
             true,
             0,
@@ -648,12 +654,12 @@ mod tests {
         let in_use: Vec<_> = names[3..MAX_HELD + 1]
             .iter()
             .chain(&names[..1])
-            .map(|name| get(held(name)).unwrap().unwrap().in_use)
+            .map(|name| get(held(name)).unwrap().unwrap().file)
             .collect();
         hold(
             held(&names[MAX_HELD + 1]),
             &names[MAX_HELD + 1],
-            &file,
+            another(&file),
             None,
             true,
             0,
@@ -680,7 +686,7 @@ mod tests {
                     copy_id: &copy_id,
                     inplace: false,
                 };
-                hold(held, &name, &file, None, true, u64::MAX).unwrap();
+                hold(held, &name, another(&file), None, true, u64::MAX).unwrap();
             }
         }
         release(ended);
@@ -714,11 +720,11 @@ mod tests {
         release(ended);
         // A request its copy's end overtook holds nothing, so nothing is
         // left held for a copy that will not let it go.
-        let error = hold(held(ended), &name, &file, None, true, 1).unwrap_err();
+        let error = hold(held(ended), &name, another(&file), None, true, 1).unwrap_err();
         assert_eq!(error.to_string(), "the copy has ended");
         assert!(get(held(ended)).unwrap().is_none());
         assert_eq!(count(ended), 0);
-        hold(held(running), &name, &file, None, true, 1).unwrap();
+        hold(held(running), &name, another(&file), None, true, 1).unwrap();
         assert_eq!(count(running), 1);
         release(running);
         assert_eq!(count(running), 0);
@@ -738,7 +744,7 @@ mod tests {
             copy_id: &copy_id,
             inplace: false,
         };
-        hold(held, &name, &file, None, true, u64::MAX).unwrap();
+        hold(held, &name, another(&file), None, true, u64::MAX).unwrap();
         let (first, finalizing) = taken(finalize(held));
         std::thread::scope(|threads| {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -763,7 +769,7 @@ mod tests {
         });
         // After one that failed and let the file go, a second finds
         // nothing held.
-        hold(held, &name, &file, None, true, u64::MAX).unwrap();
+        hold(held, &name, another(&file), None, true, u64::MAX).unwrap();
         drop(taken(finalize(held)));
         assert!(finalize(held).is_none());
         release(scope);
@@ -783,7 +789,7 @@ mod tests {
             copy_id: &copy_id,
             inplace: true,
         };
-        hold(held, &name, &file, None, true, u64::MAX).unwrap();
+        hold(held, &name, another(&file), None, true, u64::MAX).unwrap();
         let (first, finalizing) = taken(finalize(held));
         std::thread::scope(|threads| {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -842,7 +848,7 @@ mod tests {
             inplace: true,
         };
         let publish = |name, connection, identity| {
-            hold(held(name), name, &file, None, true, 1).unwrap();
+            hold(held(name), name, another(&file), None, true, 1).unwrap();
             let (_, finalizing) = taken(finalize(held(name)));
             finalizing.published(connection, identity);
         };
@@ -877,11 +883,11 @@ mod tests {
         assert_eq!(published(finalize(held(&names[2]))), Some((5, 6)));
         // A file held again is finalized as that one; the copy's end
         // forgets the rest.
-        hold(held(&names[2]), &names[2], &file, None, true, 1).unwrap();
+        hold(held(&names[2]), &names[2], another(&file), None, true, 1).unwrap();
         drop(taken(finalize(held(&names[2]))));
         assert!(finalize(held(&names[2])).is_none());
         // A Finalize that ends after its copy did leaves nothing behind.
-        hold(held(&names[0]), &names[0], &file, None, true, 1).unwrap();
+        hold(held(&names[0]), &names[0], another(&file), None, true, 1).unwrap();
         let (_, finalizing) = taken(finalize(held(&names[0])));
         release(scope);
         finalizing.published(dropped, Some((7, 8)));

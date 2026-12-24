@@ -194,6 +194,7 @@ impl FsOps {
             condition,
             replaces: found.is_some(),
             scanned,
+            clone_of: None,
             expected_hash: None,
         })
     }

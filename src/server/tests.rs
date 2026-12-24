@@ -438,6 +438,7 @@ fn small_put(path: &Path, data: &[u8]) -> Request {
         condition: TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
         expected_hash: None,
     }])
 }
@@ -2571,6 +2572,7 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: crate::proto::ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         }])
     };
