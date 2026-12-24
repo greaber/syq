@@ -16,17 +16,32 @@ use std::{
 
 pub(crate) struct Payload {
     channel: Arc<Channel>,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
     id: u64,
     started: AtomicBool,
     completed: AtomicBool,
 }
 impl Payload {
-    pub(super) fn new(channel: Arc<Channel>, id: u64) -> Self {
+    pub(super) fn new(
+        channel: Arc<Channel>,
+        id: u64,
+        slots: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Self {
         Self {
             channel,
+            slots,
             id,
             started: AtomicBool::new(false),
             completed: AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn pipelined(&self) -> bool {
+        self.slots.is_some()
+    }
+    pub(crate) async fn admit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match &self.slots {
+            Some(slots) => Ok(Some(slots.clone().acquire_owned().await?)),
+            None => Ok(None),
         }
     }
     pub(crate) fn open(
@@ -34,6 +49,7 @@ impl Payload {
         upload: bool,
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Descriptor, Descriptor)> {
+        anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
         // Each payload has one direction. Pipes also reuse the descriptor
         // engine's bounded capacity hint, reducing producer/consumer wakeups.
         let ((reader, writer), (commit, acknowledge)) =

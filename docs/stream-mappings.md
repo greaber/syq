@@ -23,6 +23,14 @@ mapping input descriptor.
 consumer, or both, with its own descriptors. Keep reading the control
 connection and results while they run.
 
+To let syq read ahead and send completed uploads together, reply to the
+handshake with `{"version":1,"pipeline":true}`. The Python SDK does this
+automatically. With this option the limit counts entries with live callbacks.
+Once a producer commits and closes both descriptors, another entry can start
+while its upload is still in flight. You still receive a separate
+`transferred` message and result for each started entry. With a limit of one,
+syq finishes each entry before starting the next.
+
 The manifest uses the [mapping format](commands/map.md#mapping-format), with
 a stream endpoint in place of either tagged path:
 
@@ -58,6 +66,7 @@ receiving a descriptor and marking it close-on-exec.
 Syq first sends `{"type":"hello","version":1}` without descriptors, and the
 client replies `{"version":1}` the same way. Reject an unsupported version
 before producing bytes. Syq changes the version for any incompatible change.
+Older versions ignore the optional `pipeline` field.
 Ignore unknown optional JSON fields, but reject unknown message types and
 unexpected descriptors. A failed handshake can end without an `end` message, so
 still check the process exit and results.

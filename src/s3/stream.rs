@@ -3,6 +3,7 @@
 mod authorization;
 mod window;
 use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
+use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
@@ -90,6 +91,34 @@ impl Session {
         self.window = other.window.clone();
         self.objects = other.objects.clone();
     }
+    /// A short callback need not tie up a producer while waiting for a PUT,
+    /// or a consumer while GET is in flight. Use the same descriptor check
+    /// and request controller as small files. Large streams still share the
+    /// original part memory window and the callback limit.
+    pub(crate) fn pipeline(&mut self, args: &crate::cli::Args, entries: usize) -> Result<usize> {
+        let capacity = super::tuning::small_object_capacity(SHORT as u64)?;
+        let objects = args
+            .transfer
+            .tuning_options
+            .and_then(|t| t.s3_object_workers)
+            .unwrap_or(capacity)
+            .min(
+                args.transfer
+                    .resource_limits
+                    .as_ref()
+                    .and_then(|l| l.s3_object_workers)
+                    .unwrap_or(usize::MAX),
+            )
+            .min(capacity)
+            .min(entries);
+        self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
+        let requests = &self.window.requests;
+        if objects > requests.capacity() {
+            let (initial, gradual) = super::tuning::small_object_requests(false);
+            requests.configure(initial.max(requests.limit()), objects, gradual);
+        }
+        Ok(objects)
+    }
     /// One of the streams `in_all` has ended once this is dropped.
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
@@ -148,7 +177,16 @@ impl Session {
             placement: Default::default(),
             source_meta: None,
         };
-        execute(&plan, None, None, None, cancelled, Some(&payload), prepared).await
+        Box::pin(execute(
+            &plan,
+            None,
+            None,
+            None,
+            cancelled,
+            Some(&payload),
+            prepared,
+        ))
+        .await
     }
     fn upload_request<'a>(
         &'a self,
@@ -292,7 +330,7 @@ pub(crate) fn run(
             .map(Descriptor::remaining_len)
             .transpose()?
             .flatten();
-        let prepared = session.prepare(&plan, size).await?;
+        let prepared = session.prepare(&plan, size, false).await?;
         if let Some(authorization) = authorization {
             if let Err(error) = authorization.finish().await {
                 if let Some(prepared) = &prepared {
@@ -390,6 +428,10 @@ async fn execute(
                 )
                 .await;
             }
+            let slot = match callback {
+                Some(callback) => callback.admit().await?,
+                None => None,
+            };
             let descriptor = match descriptor {
                 Some(descriptor) => descriptor,
                 None if callback.is_some() => {
@@ -414,9 +456,12 @@ async fn execute(
             upload(
                 client,
                 plan,
-                descriptor,
+                Input {
+                    descriptor,
+                    commit,
+                    slot,
+                },
                 &mut upload_id,
-                commit,
                 prepared,
                 &mut metadata_update,
             )
@@ -632,20 +677,29 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, 
         })
 }
 
+struct Input {
+    descriptor: Descriptor,
+    commit: Option<Descriptor>,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 async fn upload(
     client: &Client,
     plan: &Plan<'_>,
-    input: Descriptor,
+    input: Input,
     upload_id: &mut Option<String>,
-    commit: Option<Descriptor>,
     prepared: Option<Prepared>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
-    let metadata = match prepared {
-        Some(Prepared::Upload { metadata, .. }) => metadata,
-        _ => upload_metadata(plan),
+    let (metadata, unmeasured) = match prepared {
+        Some(Prepared::Upload {
+            metadata,
+            unmeasured,
+            ..
+        }) => (metadata, unmeasured),
+        _ => (upload_metadata(plan), false),
     };
 
     let size = usize::try_from(options.part_size)?;
@@ -657,9 +711,37 @@ async fn upload(
         Algorithm::None
     };
     let mut check = controls.expected.start();
+    let Input {
+        descriptor: input,
+        commit,
+        slot,
+    } = input;
     let share = plan.session.window.enter();
-    let (mut input, first) = plan.session.read(input, &share).await?;
+    // Avoid allocating a multipart buffer for each tiny object. A long
+    // stream continues from the same pipe, including the bytes read here.
+    let (mut input, first) = if slot.is_some()
+        && size > SHORT
+        && controls
+            .expected
+            .size
+            .is_none_or(|length| length <= SHORT as u64)
+    {
+        let (mut input, prefix) = input.read_chunk(SHORT + 1).await?;
+        if prefix.len() <= SHORT {
+            (input, prefix)
+        } else {
+            input.prepend(prefix);
+            plan.session.read(input, &share).await?
+        }
+    } else {
+        plan.session.read(input, &share).await?
+    };
     check.add(&first)?;
+    if unmeasured {
+        plan.session
+            .measured(plan, &metadata, first.len() == size, upload_id)
+            .await?;
+    }
     if first.len() < size {
         drop(share);
         let length = check.finish()?;
@@ -667,8 +749,10 @@ async fn upload(
             plan.session.abort(&plan.key, id).await?;
             *upload_id = None;
         }
-        plan.session.pace(length).await;
         crate::descriptor_copy::fd::await_commit(commit).await?;
+        drop(input);
+        drop(slot);
+        plan.session.pace(length).await;
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
         let mut request = plan.session.window.requests.acquire().await;
@@ -799,6 +883,7 @@ async fn upload(
     check.finish()?;
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
+    drop(slot);
     let publish = client
         .complete_multipart_upload()
         .bucket(&options.bucket)
@@ -1207,6 +1292,26 @@ async fn download(
         return Ok(());
     }
     controls.report.ready();
+    let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
+    // MinIO omits the header for the literal null version.
+    let version = plan.options.source_version.as_deref().or(head.version_id());
+    let part_size = window::download_part(&plan.options, size);
+    let count = size.div_ceil(part_size);
+    let mut check = controls.expected.start();
+    let mut ready = VecDeque::<Bytes>::new();
+    if callback.is_some_and(|payload| payload.pipelined()) && size <= SHORT as u64 && count == 1 {
+        let share = plan.session.window.enter();
+        let room = share.room(size).await?;
+        let part = read_part(client, plan, etag, version, size, 0..size, room).await?;
+        check.add(&part)?;
+        // Release part memory before waiting for a callback. All the
+        // callback slots might belong to uploads waiting for that memory.
+        ready.push_back(Bytes::copy_from_slice(&part));
+    }
+    let _slot = match callback {
+        Some(callback) => callback.admit().await?,
+        None => None,
+    };
     let (output, commit) = match callback {
         Some(callback) => {
             let (output, commit) = callback.open(false, cancelled)?;
@@ -1216,23 +1321,16 @@ async fn download(
         }
         None => (output.context("missing stream output")?, None),
     };
-    let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
-    // MinIO omits the header for the literal null version.
-    let version = plan.options.source_version.as_deref().or(head.version_id());
-    let part_size = window::download_part(&plan.options, size);
-    let count = size.div_ceil(part_size);
     let length = |index: u64| part_size.min(size - index * part_size);
-    let mut check = controls.expected.start();
     let mut share = plan.session.window.enter();
-    let mut next = 0;
+    let mut next = ready.len() as u64;
     let mut room = std::pin::pin!(Fuse::terminated());
     let mut reads = FuturesUnordered::new();
     // The finished parts: those that came before an earlier one, and in order
     // those that wait for the one that is being written. The requests go on
     // meanwhile, so that a slow reader does not make them look slow.
     let mut early = BTreeMap::new();
-    let mut ready = VecDeque::<Bytes>::new();
-    let mut expected = 0;
+    let mut expected = next;
     let mut output = Some(output);
     let mut write = std::pin::pin!(Fuse::terminated());
     let output = loop {

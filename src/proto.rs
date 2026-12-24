@@ -2563,6 +2563,7 @@ pub(crate) enum WireResponse<Data> {
         size: Option<u64>,
         metadata: Option<Meta>,
     },
+    DescriptorBatch(Vec<Result<crate::descriptor_copy::batch::Outcome, String>>),
     /// Cumulative bytes written by the current CopyLocal request. This is
     /// progress only; a terminal response still determines success.
     CopyLocalProgress(u64),
@@ -3343,6 +3344,7 @@ impl SizeHint for Response {
             Response::Block { .. }
             | Response::SparseBlock { .. }
             | Response::SmallBlocks(_)
+            | Response::DescriptorBatch(_)
             | Response::ScanContents(_)
             | Response::ExistingHashes(_)
             | Response::DifferingBlocks(_)

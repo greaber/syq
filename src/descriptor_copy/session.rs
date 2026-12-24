@@ -1,4 +1,5 @@
 //! Endpoint lifetime and transport resources shared by stream entries.
+mod batches;
 use super::{Settings, BUFFER_BYTES, GRANULE};
 use crate::{
     cli::{Args, Location},
@@ -88,6 +89,7 @@ pub(crate) struct Session {
     // Closed after those connections: some of them can be sessions on its SSH
     // login, which ends only after them.
     control: Mutex<Control>,
+    batches: Mutex<Option<std::sync::mpsc::Sender<batches::Submission>>>,
     // It holds the directory with that login's socket.
     pub endpoint: Endpoint,
     data_started: Mutex<bool>,
@@ -135,6 +137,7 @@ impl Session {
                 connection: control,
                 pending_aborts: 0,
             }),
+            batches: Mutex::new(None),
             abandoned: Mutex::new(Vec::new()),
             next_entry: AtomicU64::new(1),
             connections: Mutex::new(Vec::new()),

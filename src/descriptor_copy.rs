@@ -1,5 +1,6 @@
 //! Raw byte copies through caller-owned descriptors. The named counterpart is
 //! one regular file or one exact S3 key; no file-tree or recovery state is made.
+pub(crate) mod batch;
 pub(crate) mod check;
 pub(crate) mod controls;
 pub(crate) mod fd;
@@ -99,6 +100,7 @@ pub(crate) enum Operation {
     Abort {
         entry: u64,
     },
+    Batch(Vec<batch::Item>),
 }
 pub(crate) use file::{
     resolve_source, write_local_stream, FileWorker, Session, StagePlace, StreamWrite,

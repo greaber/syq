@@ -790,6 +790,10 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
+    /// Unknown-length producers in a pipelined mapping that have not yet
+    /// revealed whether they need multipart requests. The pathname phase
+    /// can finish its preparation before they start.
+    unmeasured: std::sync::atomic::AtomicUsize,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -825,6 +829,7 @@ impl Authorization {
             }),
             exchanged: Condvar::new(),
             started_elsewhere: false,
+            unmeasured: Default::default(),
             answered: Default::default(),
             unanswered: Default::default(),
         }
@@ -1049,7 +1054,24 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
+    pub(super) fn await_stream_length(&self) {
+        self.unmeasured
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) async fn stream_measured(self: &Arc<Self>) -> Result<()> {
+        if self
+            .unmeasured
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.finish().await?;
+        }
+        Ok(())
+    }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
+        if self.unmeasured.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return Ok(());
+        }
         let deadline = aws_smithy_types::DateTime::from_secs(self.configuration.expires_at as i64)
             .fmt(aws_smithy_types::date_time::Format::DateTime)?;
         let authorization = self.clone();

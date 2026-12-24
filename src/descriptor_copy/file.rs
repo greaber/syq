@@ -1,5 +1,8 @@
 //! Entry-scoped pinned files and private staging, owned by a control session.
-use super::{Operation, Settings, StreamPlacement};
+use super::{
+    batch::{self, Action, Outcome},
+    Operation, Settings, StreamPlacement,
+};
 use crate::{
     proto::{OperatorSymlinkPolicy, Response},
     rooted::{OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath, Root},
@@ -24,7 +27,26 @@ impl Session {
         descriptors: &crate::descriptor_broker::DescriptorSessionSlot,
         ops: &mut crate::fsops::FsOps,
     ) -> Result<Response> {
+        let check_cancelled = || {
+            let is_cancelled = crate::process::signals::operation_is_cancelled();
+            anyhow::ensure!(!is_cancelled, "stream cancelled");
+            Ok(())
+        };
         let entry = match operation {
+            Operation::Batch(items) => {
+                anyhow::ensure!(
+                    !items.is_empty() && items.len() <= batch::ITEMS,
+                    "invalid callback batch length"
+                );
+                let results = items
+                    .iter()
+                    .map(|item| {
+                        FileSession::short(item, ops, check_cancelled)
+                            .map_err(|error| format!("{error:#}"))
+                    })
+                    .collect();
+                return Ok(Response::DescriptorBatch(results));
+            }
             Operation::Open { entry, .. } => {
                 anyhow::ensure!(
                     !slot.entries.contains_key(entry),
@@ -35,12 +57,6 @@ impl Session {
             Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
         };
         let mut file = slot.entries.remove(&entry);
-        // For a copy within the process that handles its signals.
-        let check_cancelled = || {
-            let is_cancelled = crate::process::signals::operation_is_cancelled();
-            anyhow::ensure!(!is_cancelled, "stream cancelled");
-            Ok(())
-        };
         let result = FileSession::handle(
             &mut file,
             operation,
@@ -210,6 +226,63 @@ fn resolve_destination(
 }
 
 impl FileSession {
+    /// The same pinned open, private stage, source recheck, and conditional
+    /// publication as for range workers. No descriptor escapes this call.
+    fn short(
+        item: &batch::Item,
+        ops: &mut crate::fsops::FsOps,
+        check_cancelled: impl Fn() -> Result<()> + Copy,
+    ) -> Result<Outcome> {
+        check_cancelled()?;
+        if let Action::Put { data, hash } = &item.action {
+            anyhow::ensure!(
+                data.len() <= item.limit() && item.hash(data) == *hash,
+                "invalid data in stream write batch"
+            );
+        }
+        let mut slot = None;
+        if let Response::DescriptorInspected { skipped, .. } =
+            Self::handle(&mut slot, &item.open(), None, ops, check_cancelled)?
+        {
+            anyhow::ensure!(
+                !matches!(item.action, Action::Put { .. }),
+                "stream destination changed after producer admission"
+            );
+            return Ok(Outcome::Inspected { skipped });
+        }
+        let stream = slot.as_ref().context("missing batch stream")?;
+        let (size, outcome) = match &item.action {
+            Action::Inspect => bail!("unexpected open stream during inspection"),
+            Action::Read => {
+                let size = stream.original.len();
+                if size > item.limit() as u64 {
+                    return Ok(Outcome::Stream);
+                }
+                let mut data = vec![0; size as usize];
+                stream.file.read_exact_at(&mut data, 0)?;
+                (
+                    size,
+                    Outcome::Read {
+                        hash: item.hash(&data),
+                        data,
+                    },
+                )
+            }
+            Action::Put { data, .. } => {
+                stream.file.write_all_at(data, 0)?;
+                (data.len() as u64, Outcome::Published)
+            }
+        };
+        Self::handle(
+            &mut slot,
+            &Operation::Finish { entry: 0, size },
+            None,
+            ops,
+            check_cancelled,
+        )?;
+        Ok(outcome)
+    }
+
     fn open(
         selected: PinnedPath,
         write: bool,
@@ -318,6 +391,7 @@ impl FileSession {
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Response> {
         let result = (|| match operation {
+            Operation::Batch(_) => bail!("unexpected nested stream batch"),
             Operation::Open {
                 entry: _,
                 dry_run,

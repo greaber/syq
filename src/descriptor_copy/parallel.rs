@@ -850,6 +850,9 @@ pub(crate) async fn execute(
     let _cancel = fd::CancelOnDrop(cancelled.clone());
     let args = &session.args;
     let single = callback.is_none();
+    if !single {
+        Controls::record_ranges(args, &controls.progress, controls.settings.request_size);
+    }
     let prepared = if !session.endpoint.is_remote() {
         prepare(session.clone(), &plan, &controls, input_meta, single)?
     } else {
@@ -857,11 +860,15 @@ pub(crate) async fn execute(
         tokio::task::spawn_blocking(move || prepare(s, &p, &c, input_meta, single)).await??
     };
     let Some(mut prepared) = prepared else {
+        anyhow::ensure!(
+            callback.is_none() || input.is_none(),
+            "stream destination changed after producer admission"
+        );
         crate::process::signals::mark_operation_complete();
         return Ok(());
     };
     controls.report.ready();
-    if let Some(payload) = &callback {
+    if let Some(payload) = callback.as_ref().filter(|_| input.is_none()) {
         let upload = plan.source.is_some();
         let (descriptor, acknowledge) = payload.open(upload, cancelled.clone())?;
         if upload {

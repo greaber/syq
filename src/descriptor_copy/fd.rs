@@ -177,6 +177,8 @@ impl Retirement {
 
 pub(crate) struct Descriptor {
     file: File,
+    // The start of a callback that outgrew a small-file batch.
+    prefix: bytes::Bytes,
     retired: Arc<Retirement>,
     metadata: Option<std::fs::Metadata>,
     original: i32,
@@ -232,6 +234,7 @@ impl Descriptor {
             enlarge_pipe(&file);
         }
         let result = Self {
+            prefix: bytes::Bytes::new(),
             file,
             retired: Arc::default(),
             metadata: kind.is_file().then_some(metadata),
@@ -245,6 +248,10 @@ impl Descriptor {
                 .context("protect stream descriptor inheritance");
         }
         Ok(result)
+    }
+    pub(crate) fn prepend(&mut self, prefix: bytes::Bytes) {
+        debug_assert!(self.prefix.is_empty());
+        self.prefix = prefix;
     }
     pub(crate) fn remaining_len(&self) -> Result<Option<u64>> {
         let Some(metadata) = &self.metadata else {
@@ -345,6 +352,10 @@ impl Descriptor {
         bytes
             .try_reserve_exact(size)
             .context("allocate stream part")?;
+        if !self.prefix.is_empty() {
+            let take = size.min(self.prefix.len());
+            bytes.extend_from_slice(&self.prefix.split_to(take));
+        }
         while bytes.len() < size {
             self.check_cancelled()?;
             let how = if bytes.is_empty() {

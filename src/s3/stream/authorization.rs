@@ -11,6 +11,7 @@ pub(crate) enum Prepared {
         key: String,
         metadata: Option<HashMap<String, String>>,
         id: Option<String>,
+        unmeasured: bool,
         metadata_update: Option<Box<super::super::metadata_copy::Prepared>>,
     },
 }
@@ -46,6 +47,7 @@ impl Session {
         &self,
         plan: &Plan<'_>,
         size: Option<u64>,
+        pipeline: bool,
     ) -> Result<Option<Prepared>> {
         if self.authorization.is_none() {
             return Ok(None);
@@ -112,42 +114,12 @@ impl Session {
             count <= 10_000,
             "stream exceeds 10,000 multipart parts; choose a larger s3-part-size"
         );
-        let id = if size.is_none_or(|size| size >= self.options.part_size) {
-            let create = self
-                .client
-                .create_multipart_upload()
-                .bucket(&self.options.bucket)
-                .key(&plan.key)
-                .set_metadata(metadata.clone())
-                .send();
-            let created = (self.window.request(create).await)
-                .map_err(|e| e.into_service_error())
-                .context("prepare multipart stream upload")?;
-            let id = created
-                .upload_id()
-                .context("S3 omitted upload ID")?
-                .to_owned();
-            // Authorize cleanup before the potentially large part batch.
-            self.authorize(vec![
-                Unsigned::new("DELETE", &plan.key).query("uploadId", &id)
-            ])
-            .await?;
-            for number in 1..=count {
-                requests.push(
-                    Unsigned::new("PUT", &plan.key)
-                        .query("uploadId", &id)
-                        .query("partNumber", &number.to_string()),
-                );
-            }
-            let mut complete = Unsigned::new("POST", &plan.key).query("uploadId", &id);
-            if new {
-                complete = complete.header("if-none-match", "*");
-            }
-            requests.push(complete);
-            Some(id)
-        } else {
-            None
-        };
+        let unmeasured = size.is_none() && pipeline;
+        let mut id = None;
+        if !unmeasured && size.is_none_or(|size| size >= self.options.part_size) {
+            self.multipart(plan, &metadata, count, &mut id, &mut requests)
+                .await?;
+        }
         let metadata_update = if let Some((head, fields)) = metadata_update {
             let update = super::super::metadata_copy::Prepared::prepare(
                 &self.client,
@@ -182,12 +154,84 @@ impl Session {
             }
             return Err(error);
         }
+        if unmeasured {
+            self.authorization.as_ref().unwrap().await_stream_length();
+        }
         Ok(Some(Prepared::Upload {
+            unmeasured,
             key: plan.key.clone(),
             metadata,
             id,
             metadata_update,
         }))
+    }
+
+    async fn multipart(
+        &self,
+        plan: &Plan<'_>,
+        metadata: &Option<HashMap<String, String>>,
+        count: u64,
+        upload_id: &mut Option<String>,
+        requests: &mut Vec<Unsigned>,
+    ) -> Result<()> {
+        let new = plan.placement.existence == crate::cli::Existence::New
+            || plan.controls.report.only_new
+            || protects_existing(plan);
+        let create = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.options.bucket)
+            .key(&plan.key)
+            .set_metadata(metadata.clone())
+            .send();
+        let created = (self.window.request(create).await)
+            .map_err(|e| e.into_service_error())
+            .context("prepare multipart stream upload")?;
+        let id = created
+            .upload_id()
+            .context("S3 omitted upload ID")?
+            .to_owned();
+        *upload_id = Some(id.clone());
+        // Authorize cleanup before the potentially large part batch.
+        self.authorize(vec![
+            Unsigned::new("DELETE", &plan.key).query("uploadId", &id)
+        ])
+        .await?;
+        for number in 1..=count {
+            requests.push(
+                Unsigned::new("PUT", &plan.key)
+                    .query("uploadId", &id)
+                    .query("partNumber", &number.to_string()),
+            );
+        }
+        let mut complete = Unsigned::new("POST", &plan.key).query("uploadId", &id);
+        if new {
+            complete = complete.header("if-none-match", "*");
+        }
+        requests.push(complete);
+        Ok(())
+    }
+
+    /// Keep a ready-to-disconnect authorization for all remaining parts
+    /// only once a producer really has filled a whole part.
+    pub(super) async fn measured(
+        &self,
+        plan: &Plan<'_>,
+        metadata: &Option<HashMap<String, String>>,
+        multipart: bool,
+        upload_id: &mut Option<String>,
+    ) -> Result<()> {
+        if multipart {
+            let mut requests = Vec::new();
+            self.multipart(plan, metadata, 10_000, upload_id, &mut requests)
+                .await?;
+            self.authorize(requests).await?;
+        }
+        self.authorization
+            .as_ref()
+            .context("missing stream signer")?
+            .stream_measured()
+            .await
     }
 
     pub(crate) async fn abort_prepared(&self, prepared: &Prepared) {
@@ -211,6 +255,7 @@ impl Session {
         &self,
         key: String,
         upload: bool,
+        pipeline: bool,
         controls: &crate::descriptor_copy::controls::Controls,
     ) -> Result<Option<Prepared>> {
         let mut options = self.options.clone();
@@ -228,7 +273,7 @@ impl Session {
             placement: Default::default(),
             source_meta: None,
         };
-        self.prepare(&plan, controls.expected.size).await
+        self.prepare(&plan, controls.expected.size, pipeline).await
     }
 
     pub(crate) async fn abort(&self, key: &str, id: &str) -> Result<()> {

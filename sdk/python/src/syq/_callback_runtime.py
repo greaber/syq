@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import io
 import os
+import queue
 import signal
 import socket
 import subprocess
@@ -40,6 +41,8 @@ class Callbacks:
         self._states: dict[int, TransferState] = {}
         self._started: set[tuple[int, str]] = set()
         self._threads: list[threading.Thread] = []
+        self._work = queue.SimpleQueue()
+        self._active = 0
         self._async_tasks: set = set()
         self._process: subprocess.Popen | None = None
         self._error: BaseException | None = None
@@ -83,7 +86,9 @@ class Callbacks:
             finally:
                 for fd in fds:
                     os.close(fd)
-            send(self.channel, {"version": VERSION})
+            # Once a producer has committed, native code may publish in the
+            # background. Keep serial mappings strictly in entry order.
+            send(self.channel, {"version": VERSION, "pipeline": self.concurrency > 1})
             while True:
                 record, fds = receive(self.channel)
                 try:
@@ -99,7 +104,7 @@ class Callbacks:
                             raise SyqProtocolError("invalid stream transfer error")
                         if index not in self._states or self._states[index].done.is_set():
                             raise SyqProtocolError("unexpected stream completion")
-                        self._states[index].settle(error)
+                        self._states.pop(index).settle(error)
                         continue
                     if kind != "start" or len(fds) != 2:
                         raise SyqProtocolError("invalid stream mapping admission")
@@ -115,11 +120,16 @@ class Callbacks:
                     state = self._states.setdefault(index, TransferState())
                     if self._cancelled.is_set():
                         continue
-                    self._threads = [thread for thread in self._threads if thread.is_alive()]
-                    thread = threading.Thread(target=self._invoke, args=(endpoint, state, *fds), name=f"syq-stream-{index}-{direction}", daemon=True)
-                    self._threads.append(thread)
-                    thread.start()
-                    fds = []  # Ownership belongs to the callback thread now.
+                    # A producer and a consumer of the same stream must be
+                    # able to run together, even with one active entry.
+                    with self._lock:
+                        self._active += 1
+                        if len(self._threads) < min(self._active, 2 * self.concurrency):
+                            thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
+                            thread.start()
+                            self._threads.append(thread)
+                    self._work.put((endpoint, state, *fds))
+                    fds = []  # Ownership belongs to the callback workers now.
                 finally:
                     for fd in fds:
                         os.close(fd)
@@ -129,6 +139,25 @@ class Callbacks:
         finally:
             for state in self._states.values():
                 state.settle("stream mapping session ended before transfer completion")
+            for _ in self._threads:
+                self._work.put(None)
+
+    def _worker(self) -> None:
+        # A daemon pool scoped to this copy. An uncooperative application
+        # callback must not hold up interpreter shutdown after cancellation.
+        while (item := self._work.get()) is not None:
+            try:
+                if self._cancelled.is_set():
+                    os.close(item[2])
+                    os.close(item[3])
+                else:
+                    self._invoke(*item)
+            except BaseException as error:
+                self._fail(error)
+            finally:
+                del item
+                with self._lock:
+                    self._active -= 1
 
     def wait_async(self, coroutine):
         task = asyncio.run_coroutine_threadsafe(coroutine, self.loop)

@@ -23,9 +23,16 @@ pub(super) enum Message<'a> {
 #[derive(Deserialize)]
 struct Hello {
     version: u64,
+    #[serde(default)]
+    pipeline: bool,
 }
 
-pub(super) struct Channel(Mutex<UnixStream>);
+pub(super) struct Channel {
+    socket: Mutex<UnixStream>,
+    /// The client can accept a new callback before an earlier upload's
+    /// transferred message, once it has committed and closed both FDs.
+    pub pipeline: bool,
+}
 impl Channel {
     pub fn connect(fd: RawFd) -> Result<Self> {
         // Take ownership before any helper can inherit the stream control socket.
@@ -43,9 +50,12 @@ impl Channel {
         socket
             .peer_addr()
             .context("stream mapping control descriptor must be a connected Unix socket")?;
-        let channel = Self(Mutex::new(socket));
+        let mut channel = Self {
+            socket: Mutex::new(socket),
+            pipeline: false,
+        };
         channel.send(Message::Hello { version: VERSION }, &[])?;
-        let mut socket = channel.0.lock().unwrap();
+        let mut socket = channel.socket.lock().unwrap();
         let (marker, descriptors) = crate::descriptor_broker::receive_message(&socket, 1)?;
         ensure!(
             marker == b"S" && descriptors.is_empty(),
@@ -66,6 +76,7 @@ impl Channel {
             "unsupported stream mapping protocol version"
         );
         drop(socket);
+        channel.pipeline = hello.pipeline;
         Ok(channel)
     }
     pub fn send(&self, message: Message<'_>, descriptors: &[RawFd]) -> Result<()> {
@@ -74,7 +85,7 @@ impl Channel {
             payload.len() <= MAX_FRAME,
             "stream mapping control message is too large"
         );
-        let mut socket = self.0.lock().unwrap();
+        let mut socket = self.socket.lock().unwrap();
         // Restrict recvmsg to this marker so stream reads cannot split or
         // accidentally consume the descriptors attached to the next frame.
         crate::descriptor_broker::send_message(socket.as_raw_fd(), b"S", descriptors)?;

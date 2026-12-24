@@ -67,6 +67,61 @@ class MappingStreamCopies(unittest.TestCase):
         self.env["XDG_CACHE_HOME"] = str(fixture / "cache")
         self.client = syq.Client(executable=self.binary, env=self.env, timeout=10)
 
+    def test_batch_and_range_callbacks_share_a_bounded_pool_and_run_once(self):
+        import hashlib
+        import threading
+        sizes = [0, 16383, 16384, 16385, 1000003] + [4096] * 100
+        contents = [bytes([index]) * size for index, size in enumerate(sizes)]
+        calls, workers, received = [], set(), {}
+        def produce(index, stream):
+            calls.append(index)
+            workers.add(threading.current_thread())
+            stream.write(contents[index][:317])
+            stream.write(contents[index][317:])
+        uploads, downloads = [], []
+        for i, data in enumerate(contents):
+            name = f"subdir/{i}"
+            expected = syq.Hash("sha256", hashlib.sha256(data).hexdigest())
+            uploads.append(syq.MappingEntry(
+                syq.StreamSource(lambda out, i=i: produce(i, out), size=None if i < 5 or i % 2 else len(data)),
+                name, expected_hash=expected, metadata=syq.DestinationMetadata(mode=0o600)))
+            downloads.append(syq.MappingEntry(
+                name, syq.StreamDestination(lambda reader, i=i: received.update({i: reader.read()})),
+                expected_hash=expected))
+        uploaded = self.client.cp(mapping=uploads, into=self.root)
+        self.assertEqual(sorted(calls), list(range(len(contents))))
+        self.assertLessEqual(len(workers), 8)
+        self.assertEqual(uploaded.bytes_transferred, sum(sizes))
+        for i, data in enumerate(contents):
+            target = self.root / f"subdir/{i}"
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        downloaded = self.client.cp(mapping=downloads, cwd=self.root)
+        self.assertEqual(downloaded.bytes_transferred, sum(sizes))
+        self.assertEqual(received, dict(enumerate(contents)))
+
+    def test_batch_rechecks_policy_after_commit_and_keeps_independent_outcomes(self):
+        target = self.root / "racing"
+        def arrive(out):
+            out.write(b"never replace")
+            target.write_bytes(b"other writer")
+        fail = syq.Hash("sha256", "0" * 64)
+        old = self.root / "old"
+        old.write_bytes(b"old")
+        events = []
+        result = self.client.cp(mapping=[
+            syq.MappingEntry(syq.StreamSource(arrive), "racing"),
+            syq.MappingEntry(syq.StreamSource(lambda out: self.fail("skipped")), "old"),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"bad")), "bad", expected_hash=fail),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"good")), "good"),
+        ], into=self.root, if_exists="keep", check=False, on_event=events.append)
+        self.assertEqual((result.exit_code, result.errors), (23, 2))
+        self.assertEqual(target.read_bytes(), b"other writer")
+        self.assertEqual(old.read_bytes(), b"old")
+        self.assertFalse((self.root / "bad").exists())
+        self.assertEqual((self.root / "good").read_bytes(), b"good")
+        self.assertEqual(sorted(e.entry for e in events if isinstance(e, syq.MappingStreamResult)), list(range(4)))
+
     def test_upload_download_mixed_paths_metadata_and_outcomes(self):
         import hashlib
         import io
@@ -299,6 +354,69 @@ class MappingStreamCopies(unittest.TestCase):
         fixture = Path(__file__).resolve().parents[3] / "tests/object-storage/stream-faults.py"
         result = subprocess.run([sys.executable, fixture, self.binary, "mapping-callbacks"], capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
+
+    def test_s3_small_requests_outnumber_live_callbacks_in_both_directions(self):
+        import http.server
+        import threading
+        import urllib.parse
+        # Neither the first PUT nor the first GET can finish until more
+        # requests are in flight than there are callback slots.
+        together = threading.Barrier(6, timeout=8)
+        objects = {}
+        class Storage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def key(self):
+                return urllib.parse.urlsplit(self.path).path
+
+            def do_PUT(self):
+                objects[self.key()] = self.rfile.read(int(self.headers["Content-Length"]))
+                together.wait()
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(objects[self.key()])))
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+
+            def do_GET(self):
+                data = objects[self.key()]
+                together.wait()
+                self.send_response(206)
+                self.send_header("ETag", '"stored"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Range", f"bytes 0-{len(data)-1}/{len(data)}")
+                self.end_headers()
+                self.wfile.write(data)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+                env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                           AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                           AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+                client = syq.Client(executable=self.binary, env=env, timeout=15)
+                options = dict(s3_endpoint=f"http://127.0.0.1:{server.server_port}",
+                               s3_region="fixture", s3_retries=0)
+                contents = {str(i): bytes([i]) * 4096 for i in range(together.parties)}
+                client.cp(mapping=[syq.MappingEntry(syq.StreamSource(lambda out, data=data: out.write(data)), key)
+                                   for key, data in contents.items()], to="s3://bucket", into=".", **options)
+                self.assertEqual(objects, {f"/bucket/{k}": data for k, data in contents.items()})
+                received = {}
+                client.cp(mapping=[syq.MappingEntry(key, syq.StreamDestination(
+                    lambda reader, k=key: received.update({k: reader.read()}))) for key in contents],
+                    from_="s3://bucket", **options)
+                self.assertEqual(received, contents)
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
 
     def test_async_callbacks_and_cancellation(self):
         import asyncio

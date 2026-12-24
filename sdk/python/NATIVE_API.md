@@ -87,7 +87,7 @@ what they do.
 | `into`, `into_new`, `into_existing` | Destination directory |
 | `as_`, `as_new`, `as_existing` | Exact destination path |
 | `mapping` | `Mapping`, `MapStream`, manifest path, or iterable of `MappingEntry`, instead of selectors; conflicts with `as_*`, `prune`, and `prune_before`. Async clients also accept `AsyncMapping` and async iterables |
-| `stream_concurrency` | Most callback entries active at once; default `4`, range `1..256` |
+| `stream_concurrency` | Most entries running callbacks at once, from `1` to `256` (default `4`) |
 | `follow_dst` | Follow destination symlinks |
 | `prune`, `dry_run` | Mirror or preview the copy |
 | `compare` | `"metadata"` (size and modification time, the default), `"size"`, `"hash"` (BLAKE3), `"blake3"`, `"sha256"`, `"md5"`, or `"xxh3-128"` |
@@ -394,8 +394,11 @@ Use callbacks to produce or consume an entry's bytes in your own code.
 `dst` of a `MappingEntry` whose `kind` is `None` or `"file"`. Callbacks work
 only in a `cp(mapping=...)` call, not in a saved manifest.
 
-Entries with paths copy first; then up to `stream_concurrency` callback
-entries run at once. A failed entry does not undo the others.
+Entries with paths copy first. Syq then runs callbacks for up to
+`stream_concurrency` entries at once. It can read ahead and send small files
+together. After a producer returns, the next one can start while syq finishes
+publishing the previous upload. Use `stream_concurrency=1` if each entry
+must finish before the next starts. A failed entry does not undo the others.
 
 A producer gets a writable binary file object. Its entry is published only if
 it returns normally, and cancelled if it raises, even after closing the file
@@ -405,7 +408,7 @@ rest, and if it raises, the remaining work is cancelled. Syq cannot undo what a
 consumer did, so write extracted files to a staging directory and publish it
 after `cp` succeeds.
 
-`Client` runs callbacks on worker threads. `AsyncClient` also accepts
+`Client` reuses worker threads across entries. `AsyncClient` also accepts
 `async def` callbacks, which await `read`, `write`, and `close` on your event
 loop. Cancellation interrupts blocked reads and writes, but code that computes
 without I/O must check for cancellation itself.
