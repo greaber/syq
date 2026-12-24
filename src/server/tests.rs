@@ -1899,6 +1899,23 @@ fn a_refused_tcp_connection_ends_in_order() {
     assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
 }
 
+/// Such as the reason why the peer refused it.
+#[test]
+fn what_arrived_before_a_connection_ended_can_be_read_within_the_time_limit() {
+    let (ours, mut peer) = tcp_test_pair();
+    peer.write_all(b"why").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+    // Until both ends know that.
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    let (pending, until) = (Arc::new(AtomicBool::new(true)), Instant::now());
+    let until = until + Duration::from_secs(20);
+    let mut reader = HandshakeReader::new(ours, pending, until, "late").on_socket();
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    assert_eq!(all, b"why");
+}
+
 /// The server reads on after a refusal only for a client that authenticated on that
 /// connection. Another connection with the same id does not count.
 #[test]

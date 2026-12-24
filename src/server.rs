@@ -738,7 +738,13 @@ impl<R: Read + std::os::fd::AsRawFd> Read for HandshakeReader<R> {
                     .checked_duration_since(Instant::now())
                     .filter(|time| !time.is_zero())
                     .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, self.timed_out))?;
-                set_receive_timeout(self.inner.as_raw_fd(), remaining)?;
+                // macOS refuses that once the connection has ended. What has arrived is
+                // still there to read, and nothing waits any more.
+                if let Err(error) = set_receive_timeout(self.inner.as_raw_fd(), remaining) {
+                    if error.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(error);
+                    }
+                }
             }
         }
         let count = self.inner.read(buf)?;
