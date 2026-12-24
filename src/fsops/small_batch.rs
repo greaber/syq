@@ -5264,6 +5264,43 @@ mod tests {
             .collect()
     }
 
+    /// The lease holds the file open, and so its disk space once it is replaced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_leaves_its_group_is_let_go_of() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let contents = vec![5; 2 << 20];
+        let path = temporary.path().join("file");
+        fs::write(&path, &contents).unwrap();
+        if !crate::fsops::leases_trusted_on(&File::open(&path).unwrap()) {
+            eprintln!("note: the test filesystem's leases are not trusted");
+            return;
+        }
+        let mut compared = receiver(temporary.path());
+        let mut other = receiver(temporary.path());
+        let len = contents.len() as u64;
+        let read = ExistingRead {
+            path: b"file".to_vec(),
+            len,
+            condition: TargetCondition::Any,
+        };
+        let hashed = compared.hash_existing_batch(MIN_HASH_BLOCK_BYTES, &[read], 1);
+        assert!(hashed[0].is_ok());
+        let key = compared.compared_key(b"file");
+        assert!(compared.compared_files.holds(key.as_ref()));
+        // Whichever connection it is staged on.
+        let staged = other.handle(&Request::StageBasis {
+            path: b"file".to_vec(),
+            copy_id: [3; 16],
+            len,
+            block: MIN_HASH_BLOCK_BYTES,
+            allow_final: true,
+            attempt: 0,
+        });
+        assert!(matches!(staged, Response::BasisStaged { .. }), "{staged:?}");
+        assert!(!compared.compared_files.holds(key.as_ref()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_patch_streamed_on_another_connection_uses_its_comparisons_lease() {

@@ -13162,3 +13162,103 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
         });
     }
 }
+
+/// A staged file for `file`, and what is put into it.
+fn seeding(root: &Path, old: &[u8], size: u64) -> (FsOps, [u8; 16]) {
+    let id = [13; 16];
+    fs::write(root.join("file"), old).unwrap();
+    let mut ops = destination_ops(root);
+    let target = PartialTarget {
+        path: b"file",
+        id: &id,
+    };
+    ops.seed_basis(target, size, 65536, Some(&[]), 0).unwrap();
+    (ops, id)
+}
+
+#[test]
+fn moved_contents_are_put_into_the_staged_file() {
+    use crate::chunks::Piece;
+    const BLOCK: u64 = crate::chunks::BLOCK;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let old: Vec<u8> = (0..3 * BLOCK + 100).map(|i| (i / 1000) as u8).collect();
+    let size = 5 * BLOCK + 50;
+    let (mut ops, id) = seeding(temporary.path(), &old, size);
+    let path = temporary.path().join("file");
+    let staged = || fs::read(partial_path(&path, &id).unwrap()).unwrap();
+    let mut seed = |search, window, fill, pieces: &[Piece]| {
+        ops.seed_moved(b"file", &id, 0, (search, window, fill), pieces)
+    };
+    let piece = |to, from, len| Piece { to, from, len };
+    let window = (BLOCK, 5 * BLOCK);
+    seed(1, window, false, &[piece(2 * BLOCK, 77, BLOCK)]).unwrap();
+    let mut expected = vec![0; size as usize];
+    let block = BLOCK as usize;
+    expected[2 * block..3 * block].copy_from_slice(&old[77..77 + block]);
+    assert!(staged() == expected);
+    // Beside it, what the old file has in the same place, in whole blocks.
+    seed(1, window, true, &[piece(2 * BLOCK, 77, BLOCK)]).unwrap();
+    expected[block..2 * block].copy_from_slice(&old[block..2 * block]);
+    assert!(staged() == expected);
+    // Nothing outside the window, past the output, or past the old file.
+    assert!(seed(1, window, false, &[piece(0, 0, 10)]).is_err());
+    assert!(seed(1, window, false, &[piece(4 * BLOCK, 0, 2 * BLOCK)]).is_err());
+    assert!(seed(1, (0, 9 * BLOCK), false, &[piece(8 * BLOCK, 0, BLOCK)]).is_err());
+    assert!(seed(1, window, false, &[piece(BLOCK, 3 * BLOCK, BLOCK)]).is_err());
+    assert!(seed(1, window, false, &[piece(BLOCK, u64::MAX, BLOCK)]).is_err());
+    assert!(seed(1, (0, u64::MAX), false, &[piece(u64::MAX - 5, 0, BLOCK)]).is_err());
+    assert!(staged() == expected);
+}
+
+/// What was asked for on a connection that was lost can be carried out late.
+/// The comparison that another worker made must stay true.
+#[test]
+fn a_later_search_keeps_an_earlier_one_from_writing() {
+    use crate::chunks::Piece;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let (mut lost, id) = seeding(temporary.path(), &[7; 200_000], 200_000);
+    let path = temporary.path().join("file");
+    let staged = || fs::read(partial_path(&path, &id).unwrap()).unwrap();
+    let mut next = destination_ops(temporary.path());
+    let piece = Piece {
+        to: 0,
+        from: 0,
+        len: 65536,
+    };
+    let window = (0, 200_000);
+    next.seed_moved(b"file", &id, 0, (2, (0, 0), true), &[])
+        .unwrap();
+    let late = lost.seed_moved(b"file", &id, 0, (1, window, true), &[piece]);
+    assert!(late.unwrap_err().to_string().contains("later search"));
+    assert!(staged().iter().all(|&byte| byte == 0));
+    next.seed_moved(b"file", &id, 0, (2, window, false), &[piece])
+        .unwrap();
+    assert!(staged()[..65536].iter().all(|&byte| byte == 7));
+    // Also if the file was prepared again meanwhile.
+    let target = PartialTarget {
+        path: b"file",
+        id: &id,
+    };
+    next.seed_basis(target, 200_000, 65536, Some(&[]), 0)
+        .unwrap();
+    assert!(lost
+        .seed_moved(b"file", &id, 0, (1, window, true), &[piece])
+        .is_err());
+}
+
+#[test]
+fn a_restricted_receiver_neither_lists_nor_moves_contents() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let (mut ops, id) = seeding(temporary.path(), &[1; 100_000], 100_000);
+    ops.require_whole_unit_writes();
+    let sizes = crate::chunks::Sizes {
+        least: 1024,
+        average: 4096,
+    };
+    assert!(ops
+        .list_chunks(b"file", None, 0, true, (0, 100_000), sizes)
+        .is_err());
+    assert!(ops
+        .seed_moved(b"file", &id, 0, (1, (0, 0), false), &[])
+        .is_err());
+}

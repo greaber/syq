@@ -4199,3 +4199,54 @@ fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
     let _range = sched.ranges_ready(large, vec![(0, 1 << 20)]);
     assert!(sched.work_left_for(64, 0, 1));
 }
+
+#[test]
+fn a_search_gives_parts_away_and_waits_behind_them() {
+    let sched = Arc::new(Sched::new(1 << 16, 1 << 20));
+    let mib = 1 << 20;
+    sched.push_file(test_job(b"file", 100 * mib));
+    sched.scan_done();
+    let Item::File(idx) = sched.next() else {
+        panic!("a file");
+    };
+    let searched = Some(RangeSplit::SEARCHED);
+    let first = sched
+        .start_ranges_with(idx, vec![(0, 100 * mib)], None, searched)
+        .unwrap();
+    assert!(sched.try_next().is_none(), "nobody takes a part of it");
+    // From its end and from its start, for any worker.
+    sched.give_part(&first, (90 * mib, 100 * mib), Some(RangeSplit::SEEDED));
+    sched.give_part(&first, (0, 5 * mib), None);
+    assert_eq!(sched.queued_bytes_of(idx), 15 * mib);
+    sched.release_rest(&first);
+    assert!(!sched.range_done(&first));
+    let mut taken = Vec::new();
+    let mut take = |sched: &Sched| {
+        let Some(Item::Range(range)) = sched.try_next() else {
+            panic!("a range");
+        };
+        let r = range.lock().unwrap();
+        taken.push((r.pos / mib, r.end / mib, r.split));
+        drop(r);
+        range
+    };
+    let parts = [take(&sched), take(&sched)];
+    // The search goes on last, although it is the largest.
+    let search = take(&sched);
+    // A lost connection leaves it to the next worker as it is.
+    sched.retry_range(&search, 5 * mib);
+    let search = take(&sched);
+    assert_eq!(
+        taken,
+        [
+            (90, 100, Some(RangeSplit::SEEDED)),
+            (0, 5, None),
+            (5, 90, searched),
+            (5, 90, searched),
+        ]
+    );
+    for part in &parts {
+        assert!(!sched.range_done(part));
+    }
+    assert!(sched.range_done(&search));
+}
