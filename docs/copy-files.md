@@ -349,8 +349,8 @@ Ignored paths are kept.
 To free space first, use `--prune-before`. It removes extras after syq has
 listed the source but before copying. If the copy then fails, the extras stay
 deleted. `--max-delete` applies as with `--prune`. See
-[Pruning](commands/cp.md#pruning) for restrictions and files kept for
-recovery.
+[Pruning](commands/cp.md#pruning) for restrictions, what can still be deleted
+after an interruption, and files kept for recovery.
 
 ## Select files by metadata
 
