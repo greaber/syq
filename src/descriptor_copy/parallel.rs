@@ -1172,6 +1172,9 @@ pub(crate) async fn execute(
                     }
                 }
                 check.finish()?;
+                if output.metadata().is_none() {
+                    return Ok(());
+                }
                 tokio::task::spawn_blocking(move || output.check_writes()).await?
             };
             tokio::try_join!(feeder, writer)?;
