@@ -2155,11 +2155,11 @@ fn vanished_source_is_not_published(route: &str) {
                 command.arg("--no-tcp");
             }
             if route.starts_with("pull") || route == "relay" {
-                command.args(["--from", "source"]);
+                command.args(["--from", "source@127.0.0.1"]);
             }
             command.args(["--srcs-in", &t.s("src")]);
             if route.starts_with("push") || route == "relay" {
-                command.args(["--to", "destination"]);
+                command.args(["--to", "destination@127.0.0.1"]);
             }
             if route == "relay" {
                 command.args(["--coordinate-at", "local"]);

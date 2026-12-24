@@ -232,10 +232,12 @@ to apply metadata. Both checks apply even with `--compare size` and in previews.
 applies to every entry the copy writes.
 
 `keep`, `error`, `error-if-different` and `--as-new` also keep a file that
-another program creates at the same name during the copy. A file created just
-before syq moves its copy into place can still be replaced under `keep` on
-filesystems without an atomic no-replace rename, such as NFS, and under all of
-them on FAT and exFAT on macOS and on rclone mounts.
+another program creates at the same name during the copy, except that:
+
+- `keep` can replace it on filesystems without an atomic no-replace rename,
+  such as NFS, SSHFS and rclone mounts, and FAT and exFAT on macOS.
+- The others can replace one created just before syq moves its copy into
+  place on rclone mounts and on FAT and exFAT on macOS.
 
 See [Update policies](commands/cp.md#update-policies) for supported
 combinations.

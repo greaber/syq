@@ -278,17 +278,6 @@ impl SourceReader<'_> {
 }
 
 impl FsOps {
-    pub fn probe_partial(&mut self, path: &[u8], copy_id: &CopyId) -> Result<Response> {
-        let target = self.destination_mutation_target(path)?;
-        let (_, _, metadata) = with_rooted_partial(&target, copy_id, |relative, _| {
-            target.root.metadata_optional(relative)
-        })?;
-        let partial_size = metadata
-            .filter(|metadata| is_owned_rooted_partial(*metadata))
-            .map(|metadata| metadata.len);
-        Ok(Response::PartialSize(partial_size))
-    }
-
     /// Create a sidecar exclusively, read-write or for writing only.
     fn create_partial_rooted(
         &self,
@@ -4769,7 +4758,6 @@ impl FsOps {
                 #[cfg(not(target_os = "macos"))]
                 Ok(Response::Applied(self.apply(ops)))
             }
-            Request::ProbePartial { path, copy_id } => self.probe_partial(path, copy_id),
             Request::Prepare {
                 path,
                 size,

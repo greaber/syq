@@ -646,11 +646,14 @@ impl Root {
     /// other (`TypeFacts::one_tree`). Subvolumes have trees of their own but
     /// are counted in. With another filesystem mounted beneath, which can be
     /// slow, they are not made to wait for it.
-    #[cfg(target_os = "linux")]
-    fn one_tree(&self) -> bool {
-        *self.one_tree.get_or_init(|| {
-            self.type_facts().one_tree && !crate::fs_caps::has_mounts_beneath(&self.directory)
-        })
+    pub fn one_tree(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return *self.one_tree.get_or_init(|| {
+            use crate::fs_caps::{has_mounts_beneath, mounts_here};
+            self.type_facts().one_tree && !has_mounts_beneath(&self.directory, &mounts_here())
+        });
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Take a turn among those who change the same directory, or any directory
@@ -711,6 +714,17 @@ impl Root {
             return false;
         }
         crate::fs_caps::leases_show_writers(file)
+    }
+
+    /// `FileSystem::may_understate_sizes` for a file on device `dev` beneath
+    /// this root, where anything can be mounted.
+    pub fn may_understate_sizes_on(&self, dev: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        let may = self.type_facts().may_understate_sizes();
+        #[cfg(not(target_os = "linux"))]
+        let may = crate::fs_caps::file_system_of(&self.directory)
+            .map_or(true, |file_system| file_system.may_understate_sizes());
+        may || dev != self.identity.dev
     }
 
     #[cfg(target_os = "linux")]

@@ -52,8 +52,8 @@ Pass customer-provided encryption key headers
 need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
 sizes.
 
-Syq sends all requests over HTTP/1.1, so a service that accepts only HTTP/2
-doesn't work.
+Syq needs a service that accepts HTTP/1.1. Over HTTPS it can also
+[share HTTP/2 connections](tuning.md#s3-copies) for small objects.
 
 ## Other storage services
 
@@ -618,7 +618,11 @@ here.
 
 Two prefixes can name one bucket, when their endpoints reach the same service.
 Syq then refuses source and destination keys that overlap, as for buckets with
-one prefix.
+one prefix. The endpoints or bucket names may not show it, as when a
+service has a public and an internal address or a bucket has an alias. Then
+`syq mv`, `--prune` and `--prune-before` refuse to delete objects that both
+sides turn out to have in common. They can't tell with `--auth-from`, or if you
+may not list one of the two.
 
 ## Copy between a server and a bucket
 

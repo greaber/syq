@@ -97,6 +97,9 @@ mod peers;
 mod pressure;
 mod relief;
 
+/// The bytes that a new connection usually sends in its first round trip.
+pub(super) const FIRST_TRIP: u64 = 14_600;
+
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
 pub(super) const INITIAL_REQUESTS: usize = 32;
@@ -281,6 +284,7 @@ pub(super) struct Tuning {
 impl Tuning {
     /// `control` receives the client's HEAD and LIST response times.
     pub fn new(options: &Options, args: &crate::cli::Args, control: Arc<ControlSamples>) -> Self {
+        control.ahead.copying();
         Self::with_memory(options, args, control, initial_memory)
     }
 
@@ -404,6 +408,12 @@ impl Tuning {
     pub fn expect(&self, requests: usize) {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
+    }
+    /// Open connections for so many requests that may be sent when the first ones are
+    /// answered.
+    pub fn may_expect(&self, requests: usize) {
+        let requests = requests.min(self.request_capacity());
+        self.control.ahead.may_expect(requests);
     }
     /// Keep a slower start that the connections opened ahead already suggest.
     pub fn opens_fewer(&self, files: usize, size: u64) -> bool {

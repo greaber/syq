@@ -2964,13 +2964,47 @@ struct WorkerConnector {
     setups: Arc<crate::conn::WorkerSetups>,
 }
 
+/// The source that a worker opens after one that the server did not accept.
+#[derive(Default)]
+struct NextSource {
+    /// Why there is no use in opening one.
+    error: Option<anyhow::Error>,
+    /// Which of the server's addresses it goes to, if that matters.
+    turn: Option<usize>,
+}
+
 impl WorkerConnector {
-    fn source(&self, reuse_control: bool) -> Result<Box<dyn Conn>> {
-        self.src_ep.connect_with_sources(
+    /// `turn` is from `NextSource`.
+    fn source(&self, reuse_control: bool, turn: Option<usize>) -> Result<Box<dyn Conn>> {
+        self.src_ep.connect_source_worker(
             self.compress && !self.opts.same_host,
             self.sources.clone(),
             reuse_control,
-            Some(&self.setups),
+            turn,
+            &self.setups,
+        )
+    }
+
+    /// What to do after the server has not accepted a source that a worker had
+    /// begun to use, as if it had not connected. The next connection goes another
+    /// way, if there is one.
+    fn after_unopened(
+        &self,
+        (unopened, reason): (crate::conn::Unopened, Option<anyhow::Error>),
+        error: anyhow::Error,
+    ) -> NextSource {
+        let error = reason.unwrap_or(error);
+        // Nobody needs another one.
+        if self.setups.cancelled() {
+            return NextSource::default();
+        }
+        let next = self.src_ep.failed_to_open(unopened, error, &self.setups);
+        next.map_or_else(
+            |error| NextSource {
+                error: Some(error),
+                turn: None,
+            },
+            |turn| NextSource { error: None, turn },
         )
     }
 
@@ -3023,7 +3057,7 @@ impl WorkerConnector {
             spec.set_ssh_multiplexing(false);
         }
         let src = if source {
-            let mut src = self.source(false)?;
+            let mut src = self.source(false, None)?;
             self.configure_source(&mut *src)?;
             configure_hashing(&mut *src, self.opts.hash_policy)?;
             Some(src)
@@ -4511,6 +4545,7 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                let mut next_source = NextSource::default();
                 let mut allow_planned_sharing = true;
                 loop {
                     // Once every file is finished or the copy has failed, a
@@ -4523,10 +4558,13 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let src = if control.is_some_and(|lent| lent.source) {
+                    let src = if let Some(error) = next_source.error.take() {
+                        Err(error)
+                    } else if control.is_some_and(|lent| lent.source) {
                         Ok(None)
                     } else {
-                        connector.source(reuse_control).map(Some)
+                        let turn = next_source.turn.take();
+                        connector.source(reuse_control, turn).map(Some)
                     };
                     let conns = src.and_then(|src| {
                         if control.is_some_and(|lent| !lent.source) {
@@ -4655,7 +4693,16 @@ fn run_transfer(
                             .context("control connection already in use")
                     };
                     let src = if let Some(mut src) = src {
-                        connector.configure_source(&mut *src)?;
+                        if let Err(error) = connector.configure_source(&mut *src) {
+                            let unopened = src.unopened();
+                            let Some(unopened) = unopened else {
+                                return Err(error);
+                            };
+                            drop(dst);
+                            drop(src);
+                            next_source = connector.after_unopened(unopened, error);
+                            continue;
+                        }
                         src
                     } else {
                         take_control()?
@@ -4777,6 +4824,7 @@ fn run_transfer(
                         transport_stats.lock().unwrap().extend(stats);
                     }
                     let dropped = result.is_err() && !invalid_range && worker.transport_dead();
+                    let unopened = worker.src.unopened().filter(|_| dropped);
                     match result {
                         Ok(()) if worker.leaving_shared_login => {
                             // Use the ordinary login retry limit even if the
@@ -4807,6 +4855,13 @@ fn run_transfer(
                             drop(worker.dst);
                             drop(worker.src);
                             gate.mark_warming(id);
+                        }
+                        Err(error) if unopened.is_some() => {
+                            drop(worker.dst);
+                            drop(worker.src);
+                            gate.mark_warming(id);
+                            let unopened = unopened.expect("just seen");
+                            next_source = connector.after_unopened(unopened, error);
                         }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination

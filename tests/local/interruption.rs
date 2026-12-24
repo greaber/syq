@@ -166,7 +166,7 @@ fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
         command.arg("--no-tcp");
     }
     if route.starts_with("pull") {
-        command.args(["--from", "source"]);
+        command.args(["--from", "127.0.0.1"]);
     }
     if route == "push-shortcut" {
         // A few named files take the small-copy shortcut, staged by the
@@ -177,12 +177,12 @@ fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
             .collect();
         names.sort();
         command.args(names);
-        command.args(["--to", "destination", "--into", &t.s("dst/many")]);
+        command.args(["--to", "127.0.0.1", "--into", &t.s("dst/many")]);
         return command;
     }
     command.args(["--srcs-in", &t.s("src")]);
     if route.starts_with("push") {
-        command.args(["--to", "destination"]);
+        command.args(["--to", "127.0.0.1"]);
     }
     command.args(["--into", &t.s("dst")]);
     command
@@ -811,50 +811,46 @@ fn a_receiver_that_is_told_to_end_removes_nothing_more() {
     for i in 0..3_500 {
         write(&t.path(&format!("dst/extra/{i}")), b"");
     }
-    let (held, go_on) = (t.path("held"), t.path("go-on"));
-    let (sweeping, swept) = (t.path("sweeping"), t.path("swept"));
+    let (go_on, sweeping, swept) = (t.path("go-on"), t.path("sweeping"), t.path("swept"));
     let mut command = remote_copy(&t, "push-ssh", "workers=1");
-    // The shell that starts the receiver says which process it is.
+    // The shell that starts a receiver puts its own number into the name of the
+    // file that says that this receiver holds the removals.
     let shell = t.path("fake-rsh");
     let quiet = t.path("quiet-rsh");
     fs::rename(&shell, &quiet).unwrap();
     let tells = format!(
-        "#!/bin/sh\necho $$ >> '{}'\nexec '{}' \"$@\"\n",
-        t.s("pids"),
+        "#!/bin/sh\nexport SYQ_TEST_HOLD_REQUEST_READY_FILE='{}'/$$\nexec '{}' \"$@\"\n",
+        t.s("held"),
         quiet.display()
     );
     executable(&shell, tells.as_bytes());
     command
         .arg("--prune")
         .env("SYQ_TEST_HOLD_REQUEST", "apply")
-        .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
         .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
         .env("SYQ_TEST_SIDECAR_SWEEP_READY_FILE", &sweeping)
         .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", &swept)
         .env("SYQ_TEST_TERMINATION_CAP_MS", "60000");
-    let mut child = start_job(&mut command);
-    wait_for_confinement_marker(&mut child, &held, "the first removals");
-    // The receiver of the worker may have ended by now, and be gone. The one
-    // that holds the removals is there.
-    let mut told = 0;
-    let shells = fs::read_to_string(t.path("pids")).unwrap();
-    for shell in shells.lines().map(|pid| pid.parse().unwrap()) {
-        let mut receiver = shell;
-        while let Some(&child) = super::mv::children_of(receiver).first() {
-            receiver = child;
-        }
-        told += usize::from(unsafe { libc::kill(receiver as i32, libc::SIGTERM) } == 0);
+    fs::create_dir(t.path("held")).unwrap();
+    let child = start_job(&mut command);
+    let holder = || {
+        let held = fs::read_dir(t.path("held")).unwrap().next()?;
+        held.unwrap().file_name().to_str()?.parse::<u32>().ok()
+    };
+    wait_until("the first removals", || holder().is_some());
+    let mut receiver = holder().unwrap();
+    while let Some(&child) = super::mv::children_of(receiver).first() {
+        receiver = child;
     }
-    assert!(told > 0, "no receiver was there");
+    assert_eq!(unsafe { libc::kill(receiver as i32, libc::SIGTERM) }, 0);
     wait_until("the receiver's cleanup", || sweeping.exists());
     fs::write(&go_on, b"").unwrap();
-    let left = || fs::read_dir(t.path("dst/extra")).unwrap().count();
-    wait_until("the batch under way", || left() <= 2_500);
     // Time for a receiver that is wrong to show it. A right one needs none.
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(left(), 2_500);
+    // Let it end before anything can fail.
     fs::write(&swept, b"").unwrap();
     let (status, stderr, _) = finish(child, Duration::from_secs(30));
     assert!(!status.success(), "{stderr}");
-    assert_eq!(left(), 2_500, "{stderr}");
+    let left = fs::read_dir(t.path("dst/extra")).unwrap().count();
+    assert_eq!(left, 3_500, "{stderr}");
 }

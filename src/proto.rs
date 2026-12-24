@@ -1532,7 +1532,7 @@ pub(crate) enum WireRequest<Data> {
     /// that ends the copy's changes, the rest, and those of the next requests of
     /// this kind, are answered with `NotApplied`. If the connection is lost, or
     /// a signal ends the receiver or the service that it belongs to, it starts
-    /// no more of them.
+    /// no more of them, and on no further removal of the one under way.
     Applies(Vec<Vec<Op>>),
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers
@@ -1544,12 +1544,6 @@ pub(crate) enum WireRequest<Data> {
         others: Vec<PathBytes>,
         /// Fail on unreadable entries instead of treating them as absent.
         strict_metadata: bool,
-    },
-    /// Return the size of this invocation's partial, if it is a regular file.
-    /// The planner has already statted the final path.
-    ProbePartial {
-        path: PathBytes,
-        copy_id: CopyId,
     },
     /// Inspect and, when requested, create/adjust the write target for `path`.
     /// Returns Prepared with the private size observed before adjustment and
@@ -2512,7 +2506,6 @@ pub(crate) enum WireResponse<Data> {
     AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
     NotApplied,
     BasisKept(KeptFile),
-    PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {
         hashes: Vec<ContentDigest>,

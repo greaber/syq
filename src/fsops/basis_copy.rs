@@ -11,6 +11,9 @@ thread_local! {
     /// Refuses the clones this thread asks for, as a filesystem that
     /// cannot clone would.
     pub(super) static REFUSE_CLONES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The kernel says that it copied nothing, as some versions do for some
+    /// filesystems.
+    pub(super) static COPIES_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The bytes this thread's last seed copied or cloned.
     pub(super) static SEEDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -202,6 +205,8 @@ impl<'a> DonorCopy<'a> {
                 self.check_stop()?;
                 let mut src = pos as libc::loff_t;
                 let mut dst = src;
+                #[cfg(test)]
+                let limit = if COPIES_NOTHING.get() { 0 } else { limit };
                 // SAFETY: both descriptors and explicit offsets remain live; no
                 // userspace buffers are passed to the kernel.
                 let n = unsafe {
@@ -222,9 +227,11 @@ impl<'a> DonorCopy<'a> {
                     continue;
                 }
                 if n == 0 {
-                    // The donor is only a hint; a concurrent truncation must not
-                    // fail a copy whose source still has all the required bytes.
-                    return Ok(());
+                    // The donor ends here, or this kernel or filesystem copied
+                    // nothing without saying so. Reading tells which. A
+                    // concurrent truncation must not fail a copy whose source
+                    // still has all the required bytes.
+                    return self.buffered(pos, end);
                 }
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -318,6 +325,20 @@ mod tests {
             );
         }
         copy.finish().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_the_kernel_does_not_copy_is_read() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let input = File::create_new(tree.path().join("input")).unwrap();
+        let data: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        input.write_all_at(&data, 0).unwrap();
+        let output = File::create_new(tree.path().join("output")).unwrap();
+        COPIES_NOTHING.set(true);
+        // It still ends quietly where the donor does.
+        DonorCopy::new(&input, &output).extent(0, 400_000).unwrap();
+        assert!(std::fs::read(tree.path().join("output")).unwrap() == data);
     }
 
     #[cfg(target_os = "linux")]

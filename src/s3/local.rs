@@ -79,6 +79,10 @@ impl Source {
             .root
             .open_regular_read(&RelativePath::new(&self.path)?)?;
         self.check(&file)?;
+        if self.meta.len == 0 && self.root.may_understate_sizes_on(self.meta.dev) {
+            crate::fsops::refuse_understated_size(&file)
+                .with_context(|| String::from_utf8_lossy(&self.label).into_owned())?;
+        }
         Ok(file)
     }
     pub fn check(&self, file: &File) -> Result<()> {

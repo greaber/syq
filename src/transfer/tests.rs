@@ -1757,6 +1757,55 @@ fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     assert!(malformed.lock().unwrap().replies.is_empty());
 }
 
+/// SSHFS and other FUSE filesystems give each spelling of a name an inode number
+/// of its own, so that numbers do not tell that two names are one entry.
+#[test]
+fn prune_keeps_a_copied_entry_that_is_listed_in_another_spelling() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let template = crate::fsops::lstat_entry(Vec::new(), &file).unwrap();
+    let entry = |path: &str, ino, kind| {
+        let mut entry = template.clone();
+        entry.path = path.into();
+        (entry.ino, entry.kind) = (ino, kind);
+        entry
+    };
+    let claims = [
+        ("dst/Docs", Claim::Dir),
+        ("dst/Docs/Caf\u{e9}.TXT", Claim::Leaf),
+        ("dst/away", Claim::Leaf),
+    ];
+    let seen: std::collections::HashMap<_, _> = claims
+        .iter()
+        .map(|(path, claim)| (path.as_bytes().to_vec(), *claim))
+        .collect();
+    let mut walk = PruneWalk::new(&seen, b"dst", None);
+    for listed in [
+        entry("docs", 1, Kind::Dir),
+        entry("docs/cafe\u{301}.txt", 2, Kind::File),
+        entry("docs/cafe.txt", 3, Kind::File),
+        entry("extra", 4, Kind::File),
+        // Nothing is found under the claimed name, so this is another file.
+        entry("Away", 5, Kind::File),
+    ] {
+        walk.push(listed, b"dst", &[]);
+    }
+    walk.finish_scan(b"dst");
+    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let found = walk.unmatched.iter().map(|path| match path.as_slice() {
+        b"dst/away" => None,
+        b"dst/Docs" => Some(entry("", 11, Kind::Dir)),
+        _ => Some(entry("", 12, Kind::File)),
+    });
+    let reply = Response::Stats(found.collect());
+    state.lock().unwrap().replies.push_back(reply);
+    let aliases = lookup_prune_aliases(&mut PipelineConn(state), &walk).unwrap();
+    let dev = template.dev;
+    let expected = [((dev, 1), Claim::Dir), ((dev, 2), Claim::Leaf)];
+    assert_eq!(aliases, expected.into_iter().collect());
+}
+
 /// Attach a results stream to `worker`, returning the file it writes.
 fn capture_results(worker: &Worker) -> std::fs::File {
     let file = tempfile::tempfile().unwrap();
@@ -1908,61 +1957,43 @@ fn a_source_replaced_by_a_symlink_fails_instead_of_being_copied_again() {
     }
 }
 
-/// A staged file whose Finalize the receiver refuses because it no longer
-/// holds the file counts as copied once its sidecar is gone and both ends
-/// hold the same contents. A sidecar still there keeps the refusal.
+/// A Finalize that fails fails the file, whatever the destination holds: it
+/// can have had the same contents before, and lack the metadata. The receiver
+/// itself remembers what it published, should its reply get lost.
 #[test]
-fn a_refused_finalize_whose_sidecar_is_gone_is_verified_by_contents() {
-    for sidecar_left in [false, true] {
-        let sched = Arc::new(Sched::new(512, 8192));
-        sched.push_file(pipeline_job(b"a", 512));
-        sched.scan_done();
-        let src = Arc::new(Mutex::new(PipelineState::default()));
-        let dst = Arc::new(Mutex::new(PipelineState::default()));
-        let mut worker = pipeline_worker(&sched, &src, &dst, false);
-        let results = capture_results(&worker);
-        assert!(matches!(sched.next(), Item::File(0)));
-        let job = worker.job(0);
-        job.done().store(job.entry.size, Relaxed);
-        sched.ranges_ready(0, vec![]);
-        let hash = Response::FileHash {
-            size: 512,
-            hash: content_digest(&[7; 512]),
-        };
-        src.lock().unwrap().replies.extend([
-            Response::Stats(vec![Some(job.entry.to_entry())]),
-            hash.clone(),
-        ]);
-        dst.lock().unwrap().replies.extend([
-            Response::Err("a is not open in this receiver".into()),
-            Response::PartialSize(sidecar_left.then_some(512)),
-            hash,
-        ]);
-        worker
-            .publish(0, None)
-            .and_then(|()| worker.settle_publications(true))
-            .unwrap();
-        let destination = dst.lock().unwrap();
-        if sidecar_left {
-            assert!(sched.is_failed(0));
-            assert_eq!(worker.progress.errors.load(Relaxed), 1);
-            let results = captured_results(results);
-            assert!(results.contains("not open in this receiver"), "{results}");
-            assert_eq!(destination.requests.len(), 2);
-            assert_eq!(worker.progress.files_done.load(Relaxed), 0);
-        } else {
-            assert!(matches!(
-                destination.requests[..],
-                [
-                    Request::Finalize { .. },
-                    Request::ProbePartial { .. },
-                    Request::FileHash { .. }
-                ]
-            ));
-            assert!(destination.replies.is_empty());
-            assert_eq!(worker.progress.files_done.load(Relaxed), 1);
-        }
-    }
+fn a_finalize_that_fails_is_not_verified_by_contents() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"a", 512));
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let results = capture_results(&worker);
+    assert!(matches!(sched.next(), Item::File(0)));
+    let job = worker.job(0);
+    job.done().store(job.entry.size, Relaxed);
+    sched.ranges_ready(0, vec![]);
+    src.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
+    dst.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::Err("a is not open in this receiver".into()));
+    worker
+        .publish(0, None)
+        .and_then(|()| worker.settle_publications(true))
+        .unwrap();
+    assert!(sched.is_failed(0));
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+    let results = captured_results(results);
+    assert!(results.contains("not open in this receiver"), "{results}");
+    assert!(matches!(
+        dst.lock().unwrap().requests[..],
+        [Request::Finalize { .. }]
+    ));
 }
 
 type PublicationFixture = (

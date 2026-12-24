@@ -4,14 +4,34 @@
 //! given up (`Request::GaveUp`), and the receiver changes nothing more for them.
 
 use crate::proto::Request;
+use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The ones to one receiver, by the numbers it gave them.
 #[derive(Debug, Default)]
 pub(crate) struct GivenUp {
     numbers: Mutex<Vec<u64>>,
     count: AtomicUsize,
+    /// Held while the copy's control connection to that server is open.
+    control: Mutex<Weak<()>>,
+}
+
+impl GivenUp {
+    /// `input` of the control connection. Its reader drops it as that ends.
+    pub(super) fn control_input(&self, input: impl Read + Send + 'static) -> Box<dyn Read + Send> {
+        let open = Arc::new(());
+        *self.control.lock().unwrap() = Arc::downgrade(&open);
+        Box::new(ControlInput(input, open))
+    }
+}
+
+struct ControlInput<R>(R, #[allow(dead_code)] Arc<()>);
+
+impl<R: Read> Read for ControlInput<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(bytes)
+    }
 }
 
 /// A connection to a receiver whose work others can take over.
@@ -67,10 +87,24 @@ impl Membership {
         self.partner = partner;
     }
 
+    /// Whether the control connection to that server is open, and so the
+    /// helper there that it started.
+    pub(super) fn control_is_open(&self) -> bool {
+        self.given_up.control.lock().unwrap().strong_count() > 0
+    }
+
     /// This connection failed. Say so before anybody can take over its work.
     pub(super) fn failed(&self) {
         let both = self.itself.iter().chain(&self.partner);
         both.for_each(Replaced::give_up);
+    }
+
+    /// Whether this copy gave the connection up, so that the receiver ends it.
+    pub(super) fn is_given_up(&self) -> bool {
+        self.itself.as_ref().is_some_and(|itself| {
+            let numbers = itself.given_up.numbers.lock().unwrap();
+            numbers.contains(&itself.number)
+        })
     }
 
     /// What the receiver must hear over this connection before its next request.
@@ -82,5 +116,26 @@ impl Membership {
         let news = numbers[self.named..].to_vec();
         self.named = numbers.len();
         Some(Request::GaveUp(news))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_can_be_given_up_with_its_partner() {
+        let given_up = Arc::new(GivenUp::default());
+        let member = |number| {
+            let mut member = Membership::new(&given_up);
+            member.set_number(number);
+            member
+        };
+        let (mut source, receiver, other) = (member(None), member(Some(1)), member(Some(2)));
+        source.set_partner(receiver.itself());
+        assert!(!receiver.is_given_up());
+        source.failed();
+        assert!(receiver.is_given_up());
+        assert!(!source.is_given_up() && !other.is_given_up());
     }
 }
