@@ -111,6 +111,7 @@ const KIND_PING: u8 = 5;
 const KIND_RESET: u8 = 6;
 const KIND_PROBE: u8 = 7;
 const KIND_PROBE_REPLY: u8 = 8;
+const KIND_LET_IN: u8 = 9;
 /// Added to a kind of data packet: something seems to hold the sender back.
 const HELD_BACK: u8 = 0x80;
 
@@ -166,6 +167,11 @@ pub(super) enum Packet<'a> {
     },
     ProbeReply {
         sent: Time,
+    },
+    /// The client is going to send from this port too, and asks the server to
+    /// have its firewall let that in.
+    LetIn {
+        port: u16,
     },
 }
 
@@ -224,6 +230,16 @@ pub(super) fn probe(keys: &Keys, number: u64, sent: Time, reply: bool, length: u
     out.extend_from_slice(&sent.to_be_bytes());
     // Only packets of this length show that the path takes them.
     out.resize(out.len().max(length.saturating_sub(TAG)), 0);
+    keys.seal(&mut out, 0);
+    out
+}
+
+/// A sealed request to let in what comes from `port`.
+pub(super) fn let_in(keys: &Keys, number: u64, port: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_header(&mut out, NO_CONNECTION, number);
+    out.push(KIND_LET_IN);
+    out.extend_from_slice(&port.to_be_bytes());
     keys.seal(&mut out, 0);
     out
 }
@@ -306,6 +322,9 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
         },
         KIND_PROBE_REPLY => Packet::ProbeReply {
             sent: take_u64(&mut rest)?,
+        },
+        KIND_LET_IN => Packet::LetIn {
+            port: u16::from_be_bytes(take(&mut rest)?),
         },
         _ => return None,
     })
@@ -457,7 +476,7 @@ mod tests {
             let len = rng.below(80) as usize;
             let mut plain: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
-                *kind = rng.below(9) as u8;
+                *kind = rng.below(10) as u8;
             }
             if let Some(Packet::Ack(_, mut ranges)) = parse(&plain) {
                 let mut below = u64::MAX;

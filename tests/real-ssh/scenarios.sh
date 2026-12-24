@@ -6,6 +6,7 @@ config=$home/.ssh/config
 known_hosts=$home/.ssh/known_hosts
 private_key=$home/.ssh/id_ed25519
 blocked_tcp_port=${SYQ_REAL_SSH_BLOCKED_TCP_PORT:?missing blocked TCP port}
+guarded_ports=${SYQ_REAL_SSH_GUARDED_PORTS:?missing guarded ports}
 
 cleanup() {
     rc=$?
@@ -3005,6 +3006,27 @@ assert_same_tree \
     source /tmp/syq-real-ssh/firewall-source \
     destination /tmp/syq-real-ssh/firewall-destination \
     firewall
+
+printf 'case: data goes over UDP where a firewall lets in only SSH\n'
+guarded=/tmp/syq-real-ssh-guarded
+head -c 16777216 /dev/urandom >"$guarded"
+for direction in there back; do
+    if [ "$direction" = there ]; then
+        set -- "$guarded" --to destination --as /tmp/syq-real-ssh/guarded
+    else
+        set -- --from destination /tmp/syq-real-ssh/guarded --as "$guarded.back"
+    fi
+    # The hosts are too near for UDP unless it is asked for.
+    if ! SYQ_TEST_UDP=1 syq cp -vv --stats --no-progress --tcp-ports \
+            "$(printf '%s' "$guarded_ports" | tr : -)" "$@" >"$guarded.log" 2>&1 ||
+        ! grep -q 'past a firewall that lets in only answers' "$guarded.log" ||
+        ! grep -q 'udp packets sent again:' "$guarded.log" ||
+        grep -q 'over SSH' "$guarded.log"; then
+        cat "$guarded.log" >&2
+        exit 1
+    fi
+done
+cmp "$guarded" "$guarded.back"
 
 printf 'case: source coordinator with constrained agent and SSH data channels\n'
 continue_after_receiving

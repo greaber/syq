@@ -2034,9 +2034,15 @@ impl Sched {
     /// block boundary, leaving each part at least its policy's minimum. None
     /// when it is too short to split.
     fn split_point(&self, range: &RangeState) -> Option<u64> {
+        self.split_point_down_to(u64::MAX, range)
+    }
+
+    /// The same, for parts of `least` or more if that is less.
+    fn split_point_down_to(&self, least: u64, range: &RangeState) -> Option<u64> {
         let (block, minimum) = range
             .split
             .map_or((self.block, self.min_split), |s| (s.block, s.minimum));
+        let minimum = minimum.min(least);
         let rem = range.end.checked_sub(range.pos)?;
         if rem < minimum.saturating_mul(2) {
             return None;
@@ -3192,19 +3198,32 @@ impl Sched {
     /// once locked to split. An owner only moves forward, so a range that no
     /// longer splits never splits again, and the search ends.
     fn steal(&self, g: &mut Inner) -> Option<RangeHandle> {
+        self.steal_down_to(u64::MAX, g)
+    }
+
+    /// Steal for a worker that must not be idle, even what is too short to split
+    /// for others.
+    pub fn take_part(&self) -> Option<Item> {
+        let mut g = self.inner.lock().unwrap();
+        self.steal_down_to(self.block, &mut g).map(Item::Range)
+    }
+
+    fn steal_down_to(&self, least: u64, g: &mut Inner) -> Option<RangeHandle> {
         loop {
             let mut best: Option<(u64, usize)> = None;
             for (i, h) in g.inflight.iter().enumerate() {
                 let r = h.lock().unwrap();
                 let rem = r.end.saturating_sub(r.pos);
-                if best.is_none_or(|(b, _)| rem > b) && self.split_point(&r).is_some() {
+                if best.is_none_or(|(b, _)| rem > b)
+                    && self.split_point_down_to(least, &r).is_some()
+                {
                     best = Some((rem, i));
                 }
             }
             let (_, i) = best?;
             let victim = g.inflight[i].clone();
             let mut r = victim.lock().unwrap();
-            let Some(split) = self.split_point(&r) else {
+            let Some(split) = self.split_point_down_to(least, &r) else {
                 continue;
             };
             let (idx, old_end, policy) = (r.idx, r.end, r.split);

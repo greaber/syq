@@ -5,12 +5,18 @@
 //! then takes another one, which UDP does without. So an answer over UDP has
 //! until the first of those connections is up to arrive, and a copy whose
 //! probes are not answered loses no time.
+//!
+//! Many servers are behind a firewall that lets in little more than SSH. It
+//! lets in answers, though. So the request for the listener names the port that
+//! this end is going to ask from, and the server sends something there first
+//! (`syq_proto::udp::let_in`). Where that works and TCP does not get through, the
+//! copy's data goes over UDP for as long as it can, and else over SSH.
 
 use super::slow_udp::{SlowUdp, Way};
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::net::{IpAddr, UdpSocket};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use syq_proto::udp;
 
@@ -25,6 +31,7 @@ pub(super) struct RequestedUdp {
     secret: Vec<u8>,
     ports: (u16, u16),
     reply: PendingReply,
+    let_in: Vec<UdpSocket>,
     /// Which way the data of files goes. None for a stream.
     pub(super) way: Option<Way>,
 }
@@ -35,6 +42,11 @@ pub(super) struct UdpListener {
     /// Those it could have had.
     ports: (u16, u16),
     secret: Vec<u8>,
+    /// Sockets whose port the server was asked to have its firewall let in.
+    let_in: Vec<UdpSocket>,
+    /// The host that SSH connects to and its port, if this machine connects to
+    /// it itself.
+    pub(super) ssh: Option<(String, u16)>,
     /// A round trip over the control connection. One over the network alone
     /// takes no longer.
     round_trip: Duration,
@@ -43,7 +55,7 @@ pub(super) struct UdpListener {
     way: Option<Way>,
     /// Where this machine is, as the server sees it.
     client: Option<IpAddr>,
-    /// Whether TCP was faster than UDP lately.
+    /// Whether something else was faster than UDP lately.
     slow: SlowUdp,
     /// `-q`: do not say why data goes over TCP after all.
     quiet: bool,
@@ -54,7 +66,7 @@ pub(super) struct UdpListener {
 
 impl UdpListener {
     /// Ask at the server's `addresses` whether UDP gets through, unless they
-    /// are too near to use it, or TCP was faster lately.
+    /// are too near to use it, or something else was faster lately.
     pub(super) fn probe(
         &mut self,
         addresses: impl Iterator<Item = SocketAddr>,
@@ -70,12 +82,44 @@ impl UdpListener {
         if self.slow.is_remembered() {
             return Some(Choice::Slow);
         }
-        let probes = udp::Probes::start(addresses, &self.secret, wait).ok()?;
-        Some(Choice::Open(probes))
+        let let_in = std::mem::take(&mut self.let_in);
+        let probes = udp::Probes::start(addresses, &self.secret, wait, let_in).ok()?;
+        Some(Choice::Open(Arc::new(probes)))
+    }
+
+    /// How much longer an answer over UDP may take than one over TCP, which the
+    /// system gives. Here a program has to wake up for it.
+    pub(super) fn grace(&self) -> Duration {
+        (self.round_trip / 16).clamp(Duration::from_millis(2), Duration::from_millis(10))
+    }
+
+    /// How long an answer to probes over UDP takes, and to find out what firewall
+    /// is on the way.
+    fn answer_time(&self) -> Duration {
+        if self.answers_in_test() {
+            return HELLO_WAIT;
+        }
+        // One of the packets that this takes may be lost, and is sent again soon.
+        self.round_trip + self.grace() + Duration::from_millis(15)
+    }
+
+    /// Whether this is a test that needs the answer, however busy the machine is.
+    fn answers_in_test(&self) -> bool {
+        let answers = forced().is_some_and(|how| how != "impatient");
+        self.shortest.is_zero() && answers && !blocked()
+    }
+
+    /// The shortest round trip that UDP is for.
+    pub(super) fn shortest(&self) -> Duration {
+        self.shortest
+    }
+
+    fn is_long(&self, round_trip: Duration) -> bool {
+        round_trip >= self.shortest
     }
 
     /// The listener at `addresses`.
-    fn at(&self, addresses: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    pub(super) fn at(&self, addresses: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
         // Nobody listens at port 9.
         let port = if blocked() { 9 } else { self.port };
         let mut listening = Vec::new();
@@ -89,31 +133,98 @@ impl UdpListener {
     }
 }
 
+/// An answer over UDP that this copy no longer waits for.
+pub(crate) struct Awaited {
+    pub(super) probes: Arc<udp::Probes>,
+    pub(super) addresses: Vec<SocketAddr>,
+    /// When the probes began.
+    pub(super) since: Instant,
+    /// The shortest round trip to use UDP for.
+    pub(super) shortest: Duration,
+}
+
+impl Awaited {
+    /// Whether it has come, even if this copy could not use it.
+    pub(super) fn is_answered(&self) -> bool {
+        self.comes(self.since, Duration::ZERO)
+    }
+
+    /// Whether it comes within this `time` of when the probes began, and a copy
+    /// would use UDP then.
+    pub(super) fn comes_within(&self, time: Duration) -> bool {
+        self.comes(self.since + time, self.shortest)
+    }
+
+    fn comes(&self, by: Instant, shortest: Duration) -> bool {
+        let route = self.probes.first(&self.addresses, by);
+        route.is_some_and(|route| route.round_trip >= shortest)
+    }
+}
+
 /// The UDP path that a copy's data takes if a probe of it is answered in time.
 pub(crate) struct UdpRoute {
     listener: UdpListener,
-    /// Where the TCP connections go that take over if UDP fails, in the order
-    /// they are tried.
-    addresses: Vec<SocketAddr>,
+    instead: Instead,
     choice: Mutex<Choice>,
-    /// Whether TCP is faster, or UDP fails.
+    /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
-    /// Why data goes over TCP after all, until that was said.
+    /// How to try SSH where TCP does not get through. None once the copy is over.
+    login: OnceLock<Mutex<Option<Login>>>,
+    /// The connection of the worker that is to try it.
+    over_ssh: Mutex<Option<RemoteConn>>,
+    /// Why data goes the other way after all, until that was said.
     unsaid: Mutex<Option<Trouble>>,
     /// The congestion control of what the server sends over TCP, if known.
     pub(super) remote_congestion_control: Option<String>,
 }
 
+/// What it takes to open one more session on the copy's login, for a worker.
+struct Login {
+    spec: RemoteSpec,
+    compress: bool,
+    role: ConnectionRole,
+    setups: Arc<WorkerSetups>,
+}
+
+/// How data gets to the server without UDP.
+enum Instead {
+    /// Over TCP connections to these addresses, in the order they are tried.
+    Tcp(Vec<SocketAddr>),
+    /// Over SSH, since nothing else gets through. SSH connects here, if this
+    /// machine does so itself.
+    Ssh(Vec<SocketAddr>),
+}
+
+impl Instead {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Tcp(_) => "TCP",
+            Self::Ssh(_) => "SSH",
+        }
+    }
+}
+
 pub(super) enum Choice {
     /// No probe has been answered yet.
-    Open(udp::Probes),
-    /// The first connection makes the client.
-    Udp(udp::Route, Option<Arc<udp::Client>>),
+    Open(Arc<udp::Probes>),
+    /// The first connection makes the client. Until then, the probes keep the way
+    /// through a firewall open.
+    Udp(
+        udp::Route,
+        Option<Arc<udp::Probes>>,
+        Option<Arc<udp::Client>>,
+    ),
     /// It answers, but over a short path.
     Near(udp::Route),
-    /// TCP was faster lately.
+    /// Something else was faster lately.
     Slow,
     Tcp,
+}
+
+impl Choice {
+    fn udp(route: udp::Route, probes: &Arc<udp::Probes>) -> Self {
+        Self::Udp(route, Some(probes.clone()), None)
+    }
 }
 
 enum Trouble {
@@ -125,35 +236,59 @@ impl UdpRoute {
     /// A route to the first of `addresses` that answers the probes, if those are
     /// the `choice`. They all accept TCP connections.
     pub(super) fn new(listener: UdpListener, choice: Choice, addresses: Vec<SocketAddr>) -> Self {
-        // A program has to wake up to answer over UDP, so the answer takes a
-        // little longer than TCP's.
-        let wait = if listener.shortest.is_zero() && !blocked() {
+        let wait = if listener.answers_in_test() {
             HELLO_WAIT
         } else {
-            (listener.round_trip / 16).clamp(Duration::from_millis(2), Duration::from_millis(10))
+            listener.grace()
         };
-        let route = Self {
-            listener,
-            addresses,
-            choice: Mutex::new(choice),
-            comparison: Comparison::default(),
-            unsaid: Mutex::new(None),
-            remote_congestion_control: None,
-        };
+        let route = Self::with(listener, Instead::Tcp(addresses), choice);
         route.choose(Instant::now() + wait, false);
         route
+    }
+
+    /// The first of `addresses` that answers `probes`, which began at `since`, if
+    /// that is far enough away. None of them accepts a TCP connection. SSH
+    /// connects to `ssh`.
+    pub(super) fn without_tcp(
+        listener: UdpListener,
+        (probes, since): (&Arc<udp::Probes>, Instant),
+        addresses: &[SocketAddr],
+        ssh: Vec<SocketAddr>,
+    ) -> Option<Self> {
+        // A firewall that refuses TCP does so before there can be an answer.
+        let route = probes.first(addresses, since + listener.answer_time());
+        let route = route.filter(|route| listener.is_long(route.round_trip))?;
+        let choice = Choice::udp(route, probes);
+        Some(Self::with(listener, Instead::Ssh(ssh), choice))
+    }
+
+    fn with(listener: UdpListener, instead: Instead, choice: Choice) -> Self {
+        let comparison = match instead {
+            Instead::Tcp(_) => Comparison::default(),
+            Instead::Ssh(_) => Comparison::with_one_first(),
+        };
+        Self {
+            listener,
+            instead,
+            choice: Mutex::new(choice),
+            comparison,
+            login: OnceLock::new(),
+            over_ssh: Mutex::new(None),
+            unsaid: Mutex::new(None),
+            remote_congestion_control: None,
+        }
     }
 
     /// Settle the choice if a probe is answered by `deadline`, or in any case
     /// if this is the `last` chance.
     fn choose(&self, deadline: Instant, last: bool) {
         let mut choice = self.choice.lock().unwrap();
-        let Choice::Open(probes) = &*choice else {
+        let (Choice::Open(probes), Instead::Tcp(addresses)) = (&*choice, &self.instead) else {
             return;
         };
-        let listening = self.listener.at(self.addresses.iter().copied());
+        let listening = self.listener.at(addresses.iter().copied());
         *choice = match probes.first(&listening, deadline) {
-            Some(route) if self.is_long(route.round_trip) => Choice::Udp(route, None),
+            Some(route) if self.listener.is_long(route.round_trip) => Choice::udp(route, probes),
             // SSH takes longer, over a detour or because the server is busy.
             Some(route) => Choice::Near(route),
             None if last => {
@@ -164,31 +299,33 @@ impl UdpRoute {
         };
     }
 
-    fn is_long(&self, round_trip: Duration) -> bool {
-        round_trip >= self.listener.shortest
-    }
-
     /// What the probes found so far.
     pub(crate) fn describe(&self) -> String {
         self.choose(Instant::now(), false);
         let port = self.listener.port;
         let answered = |route: &udp::Route| {
             let milliseconds = route.round_trip.as_secs_f64() * 1000.0;
-            format!("UDP {}: answered in {milliseconds:.1} ms", route.address)
+            let guarded = if route.guarded {
+                ", past a firewall that lets in only answers"
+            } else {
+                ""
+            };
+            let address = route.address;
+            format!("UDP {address}: answered in {milliseconds:.1} ms{guarded}")
         };
         match &*self.choice.lock().unwrap() {
             Choice::Open(_) => format!("UDP port {port}: no answer yet"),
-            Choice::Udp(route, _) => answered(route),
+            Choice::Udp(route, ..) => answered(route),
             Choice::Near(route) => {
                 let shortest = self.listener.shortest.as_millis();
                 format!("{}; used from {shortest} ms on", answered(route))
             }
-            Choice::Slow => "UDP: not tried, since TCP was faster within the last day".into(),
+            Choice::Slow => "UDP: not tried, since it was slower within the last day".into(),
             Choice::Tcp => format!("UDP port {port}: no answer"),
         }
     }
 
-    /// Whether the path is known to work, and TCP is not known to be faster.
+    /// Whether the path is known to work, and the other way not to be faster.
     pub(super) fn works(&self) -> bool {
         self.choose(Instant::now(), false);
         let works = matches!(*self.choice.lock().unwrap(), Choice::Udp(..));
@@ -196,12 +333,12 @@ impl UdpRoute {
     }
 
     /// Something seems to hold back what goes over UDP since `opened`. See
-    /// whether TCP is faster, over a path with this `round_trip`.
+    /// whether the other way is faster, over a path with this `round_trip`.
     fn compare(&self, mut opened: Instant, round_trip: Duration) {
         let decided = decided_by_test();
         let times = Times::new(round_trip, decided.is_some());
         let (label, debug) = (&self.listener.label, crate::output::debug());
-        let tells = debug || !self.listener.quiet;
+        let (tells, other) = (debug || !self.listener.quiet, self.instead.name());
         let speeds = |found: &Outcome| {
             [found.over_udp, found.over_tcp].map(|speed| crate::progress::human(speed as u64))
         };
@@ -214,26 +351,101 @@ impl UdpRoute {
             };
             if tells {
                 crate::output::diagnostic!(
-                    "syq: {label}: UDP reached only {udp}/s, and TCP {tcp}/s; sending file data over TCP now{later}"
+                    "syq: {label}: UDP reached only {udp}/s, and {other} {tcp}/s; sending file data over {other} now{later}"
                 );
             }
         };
-        let found = self.comparison.run(&mut opened, &times, decided, tell);
-        let Some(found) = found.filter(|found| found.faster == Kind::Udp) else {
+        let open = |_: &mut Instant| match self.instead {
+            Instead::Tcp(_) => true,
+            Instead::Ssh(_) => self.open_over_ssh(),
+        };
+        let found = self
+            .comparison
+            .run(&mut opened, &times, decided, open, tell);
+        if let Some(found) = found.filter(|found| found.faster == Kind::Udp) {
+            let [udp, tcp] = speeds(&found);
+            if found.told {
+                self.listener.slow.forget();
+            }
+            if found.told && tells {
+                crate::output::diagnostic!(
+                    "syq: {label}: {other} is down to {tcp}/s; sending file data over UDP again"
+                );
+            } else if debug {
+                crate::output::diagnostic!(
+                    "syq: {label}: UDP reached {udp}/s, and {other} {tcp}/s; staying with UDP"
+                );
+            }
+        }
+        self.comparison.see_off(&mut opened, &times);
+    }
+
+    /// Note how to try SSH, for which the copy's login has to take another session.
+    fn can_try_ssh(
+        self: &Arc<Self>,
+        spec: &RemoteSpec,
+        compress: bool,
+        role: &ConnectionRole,
+        setups: Option<&Arc<WorkerSetups>>,
+    ) {
+        let Some(setups) = setups.filter(|_| spec.can_share_login()) else {
             return;
         };
-        let [udp, tcp] = speeds(&found);
-        if found.told {
-            self.listener.slow.forget();
-        }
-        if found.told && tells {
-            crate::output::diagnostic!(
-                "syq: {label}: TCP is down to {tcp}/s; sending file data over UDP again"
-            );
-        } else if debug {
-            crate::output::diagnostic!(
-                "syq: {label}: UDP reached {udp}/s, and TCP {tcp}/s; staying with UDP"
-            );
+        self.login.get_or_init(|| {
+            // This would hold the login beyond the end of the copy, which does with it
+            // what is to be done then.
+            let udp = Arc::downgrade(self);
+            setups.at_end(move || {
+                if let Some(udp) = udp.upgrade() {
+                    let login = udp.login.get();
+                    drop(login.map(|login| login.lock().unwrap().take()));
+                    drop(udp.over_ssh.lock().unwrap().take());
+                }
+            });
+            Mutex::new(Some(Login {
+                spec: RemoteSpec {
+                    // This leads back here.
+                    tcp: Default::default(),
+                    ..spec.clone()
+                },
+                compress,
+                role: role.clone(),
+                setups: setups.clone(),
+            }))
+        });
+    }
+
+    /// Open a connection for the worker that is to try SSH. The copy goes on over
+    /// UDP meanwhile, so it does not matter how long the server takes.
+    fn open_over_ssh(&self) -> bool {
+        let Some(login) = self.login.get() else {
+            return false;
+        };
+        let login = login.lock().unwrap();
+        let Some(login) = login.as_ref() else {
+            return false;
+        };
+        let opened = login.spec.connect_once(
+            login.compress,
+            SshConnection::Trial,
+            login.role.clone(),
+            false,
+            Some(&login.setups),
+        );
+        match opened {
+            Ok(mut conn) => {
+                // The copy may end before a worker takes it.
+                conn.detach();
+                *self.over_ssh.lock().unwrap() = Some(conn);
+                true
+            }
+            Err(error) => {
+                if crate::output::debug() {
+                    let label = &self.listener.label;
+                    crate::output::diagnostic!("syq: {label}: cannot try SSH: {error:#}");
+                }
+                false
+            }
         }
     }
 
@@ -244,7 +456,7 @@ impl UdpRoute {
     fn client(self: &Arc<Self>, last: bool) -> Option<(Arc<udp::Client>, udp::Route)> {
         self.choose(Instant::now(), last);
         let mut choice = self.choice.lock().unwrap();
-        let Choice::Udp(route, client) = &mut *choice else {
+        let Choice::Udp(route, probes, client) = &mut *choice else {
             return None;
         };
         if self.comparison.is_udp_ruled_out() {
@@ -258,17 +470,21 @@ impl UdpRoute {
                 route.address.set_port(9);
             }
             // When UDP goes quiet, TCP shows whether the network is down, which
-            // the copy waits out, or lets no more UDP through.
-            let addresses = self.addresses.clone();
+            // the copy waits out, or lets no more UDP through. If this machine
+            // does not know where SSH connects, only SSH can find out.
+            let (Instead::Tcp(addresses) | Instead::Ssh(addresses)) = &self.instead;
+            let addresses = addresses.clone();
             let tcp_works = move || {
                 let connects = |to| TcpStream::connect_timeout(to, HELLO_WAIT).is_ok();
-                addresses.iter().any(connects)
+                addresses.is_empty() || addresses.iter().any(connects)
             };
             let (copy, opened) = (Arc::downgrade(self), Instant::now());
             let round_trip = route.round_trip;
+            // A copy with no login that it can share stays with UDP.
+            let can_try = matches!(self.instead, Instead::Tcp(_)) || self.login.get().is_some();
             let held_back = move || {
                 let copy = Weak::upgrade(&copy);
-                if let Some(copy) = copy.filter(|copy| copy.comparison.begins()) {
+                if let Some(copy) = copy.filter(|copy| can_try && copy.comparison.begins()) {
                     let compare = std::thread::Builder::new().name("syq-udp-or-tcp".into());
                     let _ = compare.spawn(move || copy.compare(opened, round_trip));
                 }
@@ -285,9 +501,13 @@ impl UdpRoute {
                     }
                 });
             }
-            match udp::Client::new(*route, &self.listener.secret, tcp_works, held_back) {
-                Ok(new) => *client = Some(Arc::new(new)),
+            let doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
+            let secret = &self.listener.secret;
+            match udp::Client::new(*route, secret, doorbell, tcp_works, held_back) {
+                Ok(new) => (*client, *probes) = (Some(Arc::new(new)), None),
                 Err(error) => {
+                    // Nothing will come through the way that they keep open.
+                    *probes = None;
                     self.connection_failed(&error.into());
                     return None;
                 }
@@ -296,10 +516,23 @@ impl UdpRoute {
         Some((client.clone()?, *route))
     }
 
-    /// Use TCP from now on after `error` ended a connection.
+    /// Go the other way from now on after `error` ended a connection.
     fn connection_failed(&self, error: &anyhow::Error) {
         if self.comparison.rule_out_udp() {
             *self.unsaid.lock().unwrap() = Some(Trouble::Lost(format!("{error:#}")));
+        }
+    }
+
+    /// Say once why data goes over SSH from now on, if it is for trouble.
+    pub(super) fn explain_ssh(&self) {
+        let trouble = self.unsaid.lock().unwrap().take();
+        if let Some(Trouble::Lost(error)) = trouble {
+            if !self.listener.quiet || crate::output::debug() {
+                crate::output::diagnostic!(
+                    "syq: {}: sending file data over SSH from now on; a connection over UDP failed ({error})",
+                    self.listener.label
+                );
+            }
         }
     }
 
@@ -327,7 +560,7 @@ impl UdpRoute {
                 // SSH can be slow to answer from nearby as well.
                 let round_trip = tcp_socket_stats(stream).and_then(|stats| stats.rtt_us);
                 let round_trip = round_trip.map_or(self.listener.round_trip, Duration::from_micros);
-                if loss_slows(sender.as_deref()) && self.is_long(round_trip) {
+                if loss_slows(sender.as_deref()) && self.listener.is_long(round_trip) {
                     let (low, high) = self.listener.ports;
                     let option = self.listener.no_udp_option;
                     crate::output::diagnostic!(
@@ -341,8 +574,8 @@ impl UdpRoute {
     }
 }
 
-/// A data connection over UDP, or one over TCP that finds out whether that is
-/// faster. Its worker replaces it when the other kind is.
+/// A data connection over UDP, or one over TCP or SSH that finds out whether
+/// that is faster. Its worker replaces it when the other kind is.
 pub(crate) struct Replaceable {
     route: Arc<UdpRoute>,
     /// None for a stream, which cannot go on over another connection.
@@ -355,14 +588,39 @@ impl Replaceable {
             DataSocket::Udp(_) => Kind::Udp,
             DataSocket::Tcp(_) => Kind::Tcp,
         };
+        let (label, ended) = (route.listener.label.clone(), socket.clone());
+        let end = move || {
+            note_end(&label, format_args!("{kind:?}"));
+            ended.abort();
+        };
         let socket = socket.clone();
         let delivered = move || match &socket {
             DataSocket::Udp(stream) => Some(stream.report().counters.bytes_delivered),
             DataSocket::Tcp(stream) => tcp_socket_info(stream)?.bytes_delivered,
         };
         let connection = (!matches!(role, ConnectionRole::StreamWorker { .. }))
-            .then(|| route.comparison.add(kind, delivered));
+            .then(|| (route.comparison).add_for(this_worker(), kind, delivered, end));
         Self { route, connection }
+    }
+
+    /// One over the SSH session that `conn` has. Before that waits for its ssh, it has
+    /// to say that this cannot be ended any more.
+    fn over_ssh(route: Arc<UdpRoute>, conn: &RemoteConn) -> Self {
+        let carried = conn.observation.carried.clone();
+        let carried = move || Some(carried.load(Ordering::Relaxed));
+        let ssh = conn.child.as_ref().map(std::process::Child::id);
+        let label = route.listener.label.clone();
+        let end = move || {
+            note_end(&label, format_args!("SSH"));
+            if let Some(ssh) = ssh {
+                end_login(ssh as libc::pid_t, false);
+            }
+        };
+        let connection = (route.comparison).add_for(this_worker(), Kind::Tcp, carried, end);
+        Self {
+            route,
+            connection: Some(connection),
+        }
     }
 
     /// Whether its worker, which could replace it now, should do so.
@@ -376,6 +634,33 @@ impl Replaceable {
     pub(crate) fn is_outdated(&self) -> bool {
         let connection = self.connection.as_ref();
         connection.is_some_and(|connection| connection.is_outdated())
+    }
+
+    /// Whether its worker has to have something to do, for what this carries to
+    /// show how fast SSH is.
+    pub(crate) fn needs_work(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| self.route.comparison.tries_alone(connection))
+    }
+
+    /// Whether its worker leaves what it could do next to another.
+    pub(crate) fn leaves_work(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| self.route.comparison.leaves_work(connection))
+    }
+
+    /// From now on, what this carries can be sent again without anybody noticing, or
+    /// not any more. So it can be ended if its worker should replace it.
+    pub(crate) fn can_end(&self, can: bool) {
+        if let Some(connection) = &self.connection {
+            self.route.comparison.can_end(connection, can);
+        }
+    }
+
+    /// Whether that happened.
+    pub(crate) fn was_ended(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.was_ended())
     }
 
     /// Its worker begins to work, or has nothing to do for now.
@@ -393,7 +678,18 @@ impl Replaceable {
 
     /// `error` ended it, which goes over UDP.
     pub(super) fn connection_failed(&self, error: &anyhow::Error) {
-        self.route.connection_failed(error);
+        if !self.was_ended() {
+            self.route.connection_failed(error);
+        }
+    }
+}
+
+/// Say that a connection is ended for its worker to replace it.
+fn note_end(label: &str, kind: std::fmt::Arguments) {
+    if crate::output::debug() {
+        crate::output::diagnostic!(
+            "syq: {label}: ending a connection over {kind} that takes long to finish"
+        );
     }
 }
 
@@ -424,9 +720,10 @@ fn loss_slows(algorithm: Option<&str>) -> bool {
     !algorithm.is_some_and(|algorithm| algorithm.starts_with("bbr"))
 }
 
-/// Tests run over loopback, whose round trip is short.
-fn forced() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP").is_some()
+/// Tests run over loopback, whose round trip is short. Unless they are
+/// `impatient`, they count on UDP.
+fn forced() -> Option<std::ffi::OsString> {
+    std::env::var_os("SYQ_TEST_UDP").filter(|_| cfg!(debug_assertions))
 }
 
 /// Tests that need TCP. A machine can be so busy that it seems to be far from
@@ -446,6 +743,11 @@ fn decided_by_test() -> Option<Kind> {
             Kind::Udp
         }
     })
+}
+
+/// Tests of a server that lets no TCP connection in but those of SSH.
+pub(super) fn tcp_blocked() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_TCP_BLOCKED").is_some()
 }
 
 /// Tests of a network that lets no UDP through.
@@ -475,17 +777,22 @@ impl RemoteSpec {
             return Ok(None);
         }
         let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);
+        let (client_port, let_in) = udp::bind(0, 0, false)
+            .map(|(port, sockets)| (Some(port), sockets))
+            .unwrap_or_default();
         let reply = ctl.send_pending(Request::UdpListen {
             secret: secret.clone(),
             token: token.to_vec(),
             port_lo: ports.0,
             port_hi: ports.1,
             send_rate,
+            client_port,
         })?;
         Ok(Some(RequestedUdp {
             secret,
             ports,
             reply,
+            let_in,
             way: None,
         }))
     }
@@ -502,6 +809,7 @@ impl RemoteSpec {
             secret,
             ports,
             reply,
+            let_in,
             way,
         } = requested;
         match ctl.take_reply(reply)? {
@@ -515,8 +823,10 @@ impl RemoteSpec {
                     port,
                     ports,
                     secret,
+                    let_in,
+                    ssh: None,
                     round_trip,
-                    shortest: if forced() {
+                    shortest: if forced().is_some() {
                         Duration::ZERO
                     } else if refused() {
                         Duration::MAX
@@ -575,7 +885,8 @@ impl RemoteSpec {
         role: &ConnectionRole,
     ) -> Result<Option<RemoteConn>> {
         let udp = info.udp.as_ref();
-        if !udp.is_some_and(|udp| udp.comparison.tries_tcp(this_worker())) {
+        let tries = |udp: &Arc<UdpRoute>| udp.comparison.tries_tcp(this_worker());
+        if info.lacks_tcp() || !udp.is_some_and(tries) {
             return Ok(None);
         }
         let (udp, role) = (udp.cloned(), role.clone());
@@ -588,22 +899,75 @@ impl RemoteSpec {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),
             Err(error) => {
-                let (label, debug) = (self.label(), crate::output::debug());
-                let told = info.udp.as_ref().is_some_and(|udp| {
-                    udp.comparison.tcp_failed(|| {
-                        udp.listener.slow.forget();
-                        if debug || !udp.listener.quiet {
-                            crate::output::diagnostic!(
-                                "syq: {label}: sending file data over UDP again; a connection over TCP failed ({error:#})"
-                            );
-                        }
-                    })
-                });
-                if debug && !told {
-                    crate::output::diagnostic!("syq: {label}: cannot try TCP: {error:#}");
-                }
+                info.udp.iter().for_each(|udp| self.cannot_try(udp, &error));
                 Ok(None)
             }
+        }
+    }
+
+    /// The same over SSH, where TCP does not get through.
+    pub(super) fn try_ssh_instead_of_udp(
+        &self,
+        info: &TcpInfo,
+        compress: bool,
+        role: &ConnectionRole,
+        setups: Option<&Arc<WorkerSetups>>,
+    ) -> Result<Option<RemoteConn>> {
+        let Some(udp) = info.udp.as_ref().filter(|_| info.lacks_tcp()) else {
+            return Ok(None);
+        };
+        if !udp.comparison.tries_tcp(this_worker()) {
+            udp.can_try_ssh(self, compress, role, setups);
+            return Ok(None);
+        }
+        // One sees how fast SSH is, for which there is a connection. Once it has shown
+        // that this may be faster, the others log in as they would without UDP.
+        let opened = if udp.comparison.all_try_tcp() {
+            let login = self.ssh_connection(true, false);
+            connect_slot(setups)
+                .and_then(|_slot| self.connect_once(compress, login, role.clone(), false, setups))
+        } else {
+            let opened = udp.over_ssh.lock().unwrap().take();
+            let Some(opened) = opened else {
+                return Ok(None);
+            };
+            Ok(opened)
+        };
+        match opened {
+            Ok(mut conn) => {
+                conn.udp = Some(Replaceable::over_ssh(udp.clone(), &conn));
+                Ok(Some(conn))
+            }
+            Err(_) if setups.is_some_and(|setups| setups.cancelled()) => Err(SetupCancelled.into()),
+            Err(error) if fails_either_way(info, &error) => Err(error),
+            Err(error) => {
+                self.cannot_try(udp, &error);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the copy has a login that can take one session more.
+    pub(super) fn can_share_login(&self) -> bool {
+        self.ssh_multiplexer.as_ref().is_some_and(|multiplexer| {
+            !multiplexer.existing_only && !multiplexer.workers_rejected.load(Ordering::Relaxed)
+        })
+    }
+
+    /// A connection that was to find out whether the other way is faster could
+    /// not be opened.
+    fn cannot_try(&self, udp: &UdpRoute, error: &anyhow::Error) {
+        let (label, debug, other) = (self.label(), crate::output::debug(), udp.instead.name());
+        let told = udp.comparison.tcp_failed(|| {
+            udp.listener.slow.forget();
+            if debug || !udp.listener.quiet {
+                crate::output::diagnostic!(
+                    "syq: {label}: sending file data over UDP again; a connection over {other} failed ({error:#})"
+                );
+            }
+        });
+        if debug && !told {
+            crate::output::diagnostic!("syq: {label}: cannot try {other}: {error:#}");
         }
     }
 
@@ -658,29 +1022,36 @@ mod tests {
         secret: Vec<u8>,
         over: Arc<AtomicBool>,
         _tcp: Option<TcpListener>,
+        /// Until it answers.
+        sockets: Vec<UdpSocket>,
     }
 
     impl Server {
         fn start(tcp: bool) -> Self {
+            let mut server = Self::silent(tcp);
+            server.answer();
+            server
+        }
+
+        /// One that does not answer yet.
+        fn silent(tcp: bool) -> Self {
             let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);
-            let over = Arc::new(AtomicBool::new(false));
             let (_, sockets) = udp::bind(port, port, true).unwrap();
-            let done = over.clone();
-            udp::serve(
-                sockets,
-                &secret,
-                |_| true,
-                move || done.load(Ordering::Relaxed),
-            )
-            .unwrap();
             Self {
                 port,
-                secret,
-                over,
+                secret: crate::tcp_records::random_bytes(udp::SECRET_LEN),
+                over: Arc::new(AtomicBool::new(false)),
                 _tcp: tcp.then_some(listener),
+                sockets,
             }
+        }
+
+        /// Answer everything, including what came before.
+        fn answer(&mut self) {
+            let (sockets, over) = (std::mem::take(&mut self.sockets), self.over.clone());
+            let is_over = move || over.load(Ordering::Relaxed);
+            udp::serve(sockets, &self.secret, |_| true, is_over).unwrap();
         }
 
         fn listener(&self, round_trip: u64, shortest: u64) -> UdpListener {
@@ -688,6 +1059,8 @@ mod tests {
                 port: self.port,
                 ports: (self.port, self.port),
                 secret: self.secret.clone(),
+                let_in: Vec::new(),
+                ssh: None,
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
                 way: None,
@@ -700,6 +1073,15 @@ mod tests {
         }
 
         fn probed(&self, addresses: &[&str], listener: UdpListener) -> ProbedRoutes {
+            self.probed_for(Duration::from_millis(500), addresses, listener)
+        }
+
+        fn probed_for(
+            &self,
+            wait: Duration,
+            addresses: &[&str],
+            listener: UdpListener,
+        ) -> ProbedRoutes {
             let candidates = addresses
                 .iter()
                 .map(|address| TcpCandidate {
@@ -711,7 +1093,6 @@ mod tests {
                     same_as_ssh_target: false,
                 })
                 .collect();
-            let wait = Duration::from_millis(500);
             probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
         }
     }
@@ -722,12 +1103,133 @@ mod tests {
         }
     }
 
+    impl Replaceable {
+        pub(crate) fn new_for_test() -> Self {
+            let listener = Server::silent(false).listener(20, 0);
+            let route = UdpRoute::with(listener, Instead::Ssh(Vec::new()), Choice::Tcp);
+            let connection = route.comparison.add_for(0, Kind::Udp, || None, || ());
+            Self {
+                route: Arc::new(route),
+                connection: Some(connection),
+            }
+        }
+
+        /// As if its worker had taken too long to replace it. It can only be ended if
+        /// the worker said so.
+        pub(crate) fn end(&self) {
+            self.connection.as_ref().unwrap().end_if_it_can_be();
+        }
+    }
+
     #[test]
-    fn an_answer_over_udp_does_not_stand_in_for_tcp() {
+    fn data_goes_over_udp_where_tcp_does_not_get_through() {
         let server = Server::start(false);
-        let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+        let mut listener = server.listener(20, 0);
+        listener.ssh = Some(("127.0.0.1".into(), 2222));
+        let probed = server.probed(&["127.0.0.1"], listener);
         assert_eq!(probed.candidates[0].reachable, Some(false));
+        assert!(probed.tried_udp.is_some());
+        let route = probed.udp.unwrap();
+        assert!(route.works());
+        // SSH takes over, and shows whether the network works.
+        let ssh = SocketAddr::from((Ipv4Addr::LOCALHOST, 2222));
+        assert!(matches!(&route.instead, Instead::Ssh(at) if *at == [ssh]));
+        // Unless the server is near.
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
+        assert!(probed.udp.is_none() && probed.tried_udp.is_none());
+    }
+
+    #[test]
+    fn a_blocked_port_is_remembered_until_udp_answers() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+        let look_up = || {
+            let addresses = ["127.0.0.1"].into_iter();
+            blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+        };
+        // If data goes over SSH, whether the copy says that UDP did not work.
+        let finish = |probed: ProbedRoutes| {
+            let pending = PendingTcpSetup {
+                pacing: None,
+                reverse: None,
+                port: 1,
+                key: None,
+                token: Vec::new(),
+                congestion_control: None,
+                remote_congestion_control: None,
+                probe: std::thread::spawn(move || Ok(probed)),
+                blocked: look_up(),
+                usual_wait: TCP_PROBE_CEILING,
+                _lookup: None,
+            };
+            let error = spec.finish_tcp_setup(pending).err()?;
+            Some(error.downcast::<NoTcpRoute>().unwrap().tried_udp)
+        };
+        look_up().did_not_answer();
+        let mut server = Server::silent(false);
+        let short = Duration::from_millis(20);
+        let probed = server.probed_for(short, &["127.0.0.1"], server.listener(20, 0));
         assert!(probed.udp.is_none());
+        // As behind a firewall that does not refuse TCP connections either.
+        let probed = ProbedRoutes {
+            unanswered_after: Some(short),
+            ..probed
+        };
+        assert_eq!(finish(probed), Some(true));
+        assert!(look_up().is_remembered());
+        // This copy goes over SSH, but the next one waits for an answer.
+        server.answer();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while look_up().is_remembered() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        look_up().did_not_answer();
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+        assert_eq!(finish(probed), None);
+        assert!(!look_up().is_remembered());
+        // Nobody needs an answer from a server that is too near.
+        let probed = || server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
+        assert!(!probed().tried_udp.unwrap().comes_within(HELLO_WAIT));
+        assert_eq!(finish(probed()), Some(false));
+    }
+
+    /// macOS accepts connections for a program that takes none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_waits_for_tcp_only_until_udp_has_answered() {
+        // Nobody takes these connections, so that the system ignores more.
+        let full = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // SAFETY: the descriptor is open.
+        unsafe { libc::listen(full.as_raw_fd(), 0) };
+        let address = full.local_addr().unwrap();
+        let taken: Vec<_> = (0..4)
+            .map(|_| crate::conn::begin_to_connect(address))
+            .collect();
+        let server = Server::start(false);
+        let wait = Duration::from_secs(8);
+        let probe = |listener: UdpListener| {
+            let candidate = TcpCandidate {
+                address: "127.0.0.1".into(),
+                speed_mbps: 1000,
+                source: DataAddressSource::RemoteInterface,
+                reachable: None,
+                selected: false,
+                same_as_ssh_target: false,
+            };
+            let started = Instant::now();
+            let port = address.port();
+            let probed = probe_candidates(vec![candidate], port, wait, false, Some(listener));
+            (probed.unwrap(), started.elapsed())
+        };
+        let (probed, took) = probe(server.listener(20, 0));
+        assert!(probed.udp.is_some());
+        // Nothing has come of the TCP connection yet.
+        assert_eq!(probed.candidates[0].reachable, None);
+        assert_eq!(probed.unanswered_after, None);
+        assert!(took < wait / 2, "{took:?}");
+        drop(taken);
     }
 
     #[test]

@@ -1862,6 +1862,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 port_lo,
                 port_hi,
                 send_rate,
+                client_port,
             } => {
                 let refused = if !allow_tcp || !is_control || checker.is_some() {
                     Some("UDP data connections are not available on this connection")
@@ -1876,6 +1877,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         &secret,
                         token,
                         (port_lo, port_hi),
+                        client_port,
                         loopback_only,
                         debug,
                         send_rate,

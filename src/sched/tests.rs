@@ -1053,6 +1053,35 @@ fn tuning_split_threshold_controls_when_idle_workers_can_help() {
 }
 
 #[test]
+fn a_worker_that_must_not_be_idle_gets_a_part_that_is_too_short_for_others() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    sched.inner.lock().unwrap().probing = 1;
+    let first = sched.ranges_ready(0, vec![(0, 60 << 20)]).unwrap();
+    sched.scan_done();
+    assert!(sched.try_next().is_none());
+    let mut parts = Vec::new();
+    while let Some(Item::Range(part)) = sched.take_part() {
+        parts.push(part);
+    }
+    // Each has a whole block, and together they have everything.
+    let mut spans = [&first]
+        .into_iter()
+        .chain(&parts)
+        .map(|part| part.lock().map(|range| (range.pos, range.end)).unwrap())
+        .collect::<Vec<_>>();
+    spans.sort();
+    assert!(spans
+        .iter()
+        .all(|(from, to)| (4 << 20..8 << 20).contains(&(to - from))));
+    assert!(spans.windows(2).all(|pair| pair[0].1 == pair[1].0));
+    assert_eq!((spans[0].0, spans[spans.len() - 1].1), (0, 60 << 20));
+    assert_eq!(
+        sched.inner.lock().unwrap().outstanding[&0] as usize,
+        spans.len()
+    );
+}
+
+#[test]
 fn worker_exit_wakes_the_tuning_wait() {
     let sched = Arc::new(Sched::new(64, 128));
     {

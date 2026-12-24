@@ -394,7 +394,7 @@ pub struct Args {
     /// Syq extension: send all data over ssh instead of separate TCP or UDP data connections
     #[arg(long = "syq-no-tcp")]
     pub no_tcp: bool,
-    /// Syq extension: send data over TCP even on long routes where UDP gets through
+    /// Syq extension: send data over TCP or ssh even on long routes where UDP gets through
     #[arg(long = "syq-no-udp")]
     pub no_udp: bool,
     /// Syq extension: port range the remote listens on for TCP and UDP data connections
@@ -1868,7 +1868,7 @@ struct NativeRemoteArgs {
     /// Send file data through SSH rather than separate TCP or UDP data connections
     #[arg(long)]
     no_tcp: bool,
-    /// Send file data over TCP even on long routes where UDP gets through
+    /// Send file data over TCP or SSH even on long routes where UDP gets through
     #[arg(long)]
     no_udp: bool,
     /// Port range that remote machines listen on for TCP and UDP data connections

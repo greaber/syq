@@ -147,8 +147,8 @@ impl Exchanges {
             };
             let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
             let slot = match engines[end].receive(now, now, &mut datagram) {
-                Received::Ignored | Received::Probe(_) => continue,
-                Received::Known(slot) | Received::Opened(slot) => slot,
+                Received::Ignored | Received::Probe(_) | Received::LetIn(_) => continue,
+                Received::Known(slot, _) | Received::Opened(slot) => slot,
             };
             slots[end][id] = Some(slot);
             let connection = engines[end].connection(slot);

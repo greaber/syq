@@ -33,6 +33,7 @@ pub(super) struct RangeFlight {
     pub(super) handle: RangeHandle,
     pub(super) start: u64,
     pub(super) pending: usize,
+    /// How much of it from `start` on the receiver has written, without a gap.
     pub(super) credited: u64,
     split_block: Option<u64>,
 }
@@ -254,6 +255,7 @@ impl Worker {
 
     pub(super) fn run(&mut self, setup: Option<crate::progress::Measuring<'_>>) -> Result<()> {
         let r = (|| {
+            self.can_end(true);
             // Neither reply is waited for on a remote connection: the first
             // file's requests travel right behind, and a refusal fails the
             // first reply read from that connection.
@@ -304,6 +306,7 @@ impl Worker {
                 .observation
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Work));
+            self.can_end(false);
             self.run_inner()?;
             if self.cached_clone_staging {
                 match self.dst.call(Request::Apply { ops: Vec::new() })? {
@@ -431,6 +434,21 @@ impl Worker {
         self.replaceable().any(|conn| conn.is_outdated())
     }
 
+    /// Whether one of them was ended for that.
+    pub(super) fn was_ended(&self) -> bool {
+        self.replaceable().any(|conn| conn.was_ended())
+    }
+
+    /// Whether they can be ended from now on, since the worker can send all that it
+    /// has under way again. That is so while it sends or gets data that takes long
+    /// because of the connection. Before anything else is sent, such as to publish a
+    /// file or set its times, the connection sees to it that it cannot be ended any
+    /// more (`Request::can_be_repeated`).
+    pub(super) fn can_end(&self, can: bool) {
+        let can = can && self.publications.is_empty();
+        self.replaceable().for_each(|conn| conn.can_end(can));
+    }
+
     pub(super) fn collect_transport_stats(&mut self) -> Vec<TcpPairStats> {
         let mut stats = Vec::new();
         if let Some(value) = self.src.transport_stats() {
@@ -489,7 +507,15 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.take(false, upload_only).unwrap_or_else(|| {
+                let mut item = self.sched.take(false, upload_only);
+                if item.is_none() && self.replaceable().any(|conn| conn.needs_work()) {
+                    item = self.sched.take_part();
+                    if item.is_none() {
+                        self.pause();
+                        continue;
+                    }
+                }
+                item.unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
@@ -510,8 +536,21 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
+            if self.replaceable().any(|conn| conn.leaves_work()) {
+                self.sched.return_unstarted(item);
+                self.pause();
+                continue;
+            }
             self.work_on(item)?;
         }
+    }
+
+    /// Look for work again in a moment. Like a worker that waits for work, this one
+    /// holds nothing meanwhile that the scan needs to go on.
+    pub(super) fn pause(&mut self) {
+        self.src.release_read_buffer();
+        self.job_access = None;
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
     fn work_on(&mut self, item: Item) -> Result<()> {
@@ -3689,6 +3728,25 @@ impl Worker {
     }
 
     pub(super) fn transfer_range(&mut self, h: &RangeHandle, credited: &mut u64) -> Result<()> {
+        self.can_end(true);
+        let mut acknowledged = false;
+        let result = self.transfer_range_somehow(h, credited, &mut acknowledged);
+        self.can_end(false);
+        if result.is_err() && self.was_ended() && !acknowledged {
+            // Some of what it has counted may not have reached the receiver.
+            let idx = h.lock().unwrap().idx;
+            self.undo_progress(idx, std::mem::take(credited));
+        }
+        result
+    }
+
+    /// This says whether the receiver has `acknowledged` what it counts.
+    fn transfer_range_somehow(
+        &mut self,
+        h: &RangeHandle,
+        credited: &mut u64,
+        acknowledged: &mut bool,
+    ) -> Result<()> {
         let bytes = {
             let range = h.lock().unwrap();
             range.end - range.pos
@@ -3708,7 +3766,7 @@ impl Worker {
                 .tuning
                 .stream_range(self.opts.same_host, bytes, self.transfer_block())
         {
-            return self.transfer_streaming_range(h, credited);
+            return self.transfer_streaming_range(h, credited, acknowledged);
         }
         let idx = {
             let g = h.lock().unwrap();
@@ -3751,6 +3809,7 @@ impl Worker {
         } else {
             1
         };
+        *acknowledged = true;
         let result =
             self.transfer_range_pipeline(&job, h, credited, block, read_window, write_window);
         #[cfg(debug_assertions)]
@@ -3838,13 +3897,17 @@ impl Worker {
         job: &WorkerJob,
         flights: &mut [Option<RangeFlight>],
         slot: usize,
-        n: u64,
+        (off, n): (u64, u64),
     ) {
         let flight = flights[slot].as_mut().expect("pending range write");
         flight.pending -= 1;
-        flight.credited += n;
-        progress.add_bytes(n);
-        job.done().fetch_add(n, Relaxed);
+        if off == flight.start + flight.credited {
+            flight.credited += n;
+            progress.add_bytes(n);
+            job.done().fetch_add(n, Relaxed);
+        }
+        // Otherwise one before it has failed. Whoever sends that again does so with
+        // all that follows it.
         if slot != 0 && flight.pending == 0 && {
             let range = flight.handle.lock().unwrap();
             range.pos == range.end
@@ -3861,7 +3924,7 @@ impl Worker {
         &mut self,
         job: &WorkerJob,
         flights: &mut [Option<RangeFlight>],
-        (slot, n, started): (usize, u64, std::time::Instant),
+        (slot, (off, n), started): (usize, (u64, u64), std::time::Instant),
         budget: &mut WorkBudget,
         adaptive: bool,
         received: Option<Result<(Response, std::time::Instant)>>,
@@ -3881,7 +3944,8 @@ impl Worker {
             change_ok(self.dst.recv()?, "write")?;
             false
         };
-        Self::acknowledge_range_write(&self.sched, &self.progress, job, flights, slot, n);
+        let written = (off, n);
+        Self::acknowledge_range_write(&self.sched, &self.progress, job, flights, slot, written);
         Ok(slow)
     }
 
@@ -4129,10 +4193,10 @@ impl Worker {
                     break;
                 }
                 self.send_range_write(write)?;
-                pending_writes.push_back((slot, expected_len, started));
+                pending_writes.push_back((slot, (expected_off, expected_len), started));
                 while pending_writes.len() >= write_window || {
                     let most = upload.as_ref().map_or(u64::MAX, |upload| upload.window());
-                    let pending = pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>();
+                    let pending = pending_writes.iter().map(|(_, (_, n), _)| *n).sum::<u64>();
                     pending >= most.min(self.trial_limits().1)
                 } {
                     let write = pending_writes.pop_front().expect("pending write");
@@ -4162,14 +4226,14 @@ impl Worker {
                 &mut *self.dst,
                 pending_writes,
                 "write",
-                |(slot, n, _)| {
+                |(slot, written, _)| {
                     Self::acknowledge_range_write(
                         &self.sched,
                         &self.progress,
                         job,
                         &mut flights,
                         slot,
-                        n,
+                        written,
                     );
                 },
             );
@@ -4225,10 +4289,12 @@ impl Worker {
         result
     }
 
+    /// Like `transfer_range_somehow`.
     pub(super) fn transfer_streaming_range(
         &mut self,
         h: &RangeHandle,
         credited: &mut u64,
+        acknowledged: &mut bool,
     ) -> Result<()> {
         let (idx, start, end) = {
             let range = h.lock().unwrap();
@@ -4461,6 +4527,8 @@ impl Worker {
         // error. No following file can consume this one's data or late errors.
         let (source_end, destination_end, _destination_wait) =
             crate::streaming::finish_range(&mut *self.src, &mut *self.dst, sent);
+        // Then it has written every block, and they follow each other.
+        *acknowledged = destination_end.is_ok();
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
@@ -4475,6 +4543,10 @@ impl Worker {
     }
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
+        if self.was_ended() {
+            // The receiver has written what it acknowledged, and keeps it.
+            return self.sched.retry_range(handle, start + credited);
+        }
         // Remove uncertain credit before making work visible to another worker.
         let idx = handle.lock().unwrap().idx;
         self.undo_progress(idx, credited);

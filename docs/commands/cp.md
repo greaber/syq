@@ -115,7 +115,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
 | `--no-tcp-encryption` | Send TCP data without encryption or authentication; use only on trusted networks |
 | `--no-tcp` | Send file data through SSH rather than separate TCP or UDP data connections |
-| `--no-udp` | Send file data over TCP even on long routes where UDP gets through |
+| `--no-udp` | Send file data over TCP or SSH even on long routes where UDP gets through |
 | `--tcp-ports <LO-HI>` | Port range that remote machines listen on for TCP and UDP data connections<br><br>[default: 47600-47699] |
 | `--tcp-congestion <ALGO>` | Use this congestion-control algorithm for TCP data sockets (Linux only) |
 | `--detach` | Return as soon as the copy starts on the server that runs it |

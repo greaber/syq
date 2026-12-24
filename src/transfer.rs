@@ -3113,7 +3113,8 @@ fn first_tcp_fallback_notice(label: &str) -> bool {
 }
 
 /// Say plainly that file data goes over SSH because no data address accepted
-/// a TCP connection, and how to skip trying when TCP never works there.
+/// a TCP connection or answered over UDP, and how to skip trying when that
+/// never works there.
 fn no_tcp_route_notice(
     label: &str,
     route: &crate::conn::NoTcpRoute,
@@ -3125,13 +3126,18 @@ fn no_tcp_route_notice(
     } else {
         "sending file data over SSH instead"
     };
+    let (tried, failed, never) = if route.tried_udp {
+        ("TCP or UDP", "TCP and UDP", "neither ever works")
+    } else {
+        ("TCP", "TCP connections", "TCP never works")
+    };
     match route.unanswered_after {
         Some(wait) => format!(
-            "{label}: no answer over TCP within {:.2}s; {sending}, which can be slower. If TCP never works with this host, {no_tcp} skips the wait",
+            "{label}: no answer over {tried} within {:.2}s; {sending}, which can be slower. If {never} with this host, {no_tcp} skips the wait",
             wait.as_secs_f64()
         ),
         None => format!(
-            "{label}: TCP connections did not get through; {sending}, which can be slower. If TCP never works with this host, {no_tcp} skips trying it"
+            "{label}: {failed} did not get through; {sending}, which can be slower. If {never} with this host, {no_tcp} skips trying"
         ),
     }
 }
@@ -4787,6 +4793,13 @@ fn run_transfer(
                             worker.src.detach();
                             worker.dst.detach();
                             return Ok(());
+                        }
+                        Err(_) if dropped && worker.was_ended() => {
+                            // Another kind of connection is faster. As below, let
+                            // go of what the receiver has first.
+                            drop(worker.dst);
+                            drop(worker.src);
+                            gate.mark_warming(id);
                         }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination
