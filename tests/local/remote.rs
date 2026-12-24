@@ -2747,6 +2747,7 @@ esac
         connected.len() < all,
         "no worker connected again:\n{events}"
     );
+    assert!(!events.contains("leaving "), "a login failed:\n{events}");
 }
 
 /// A worker on the shared login whose own login fails ends its shared

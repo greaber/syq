@@ -5996,18 +5996,9 @@ fn a_foreground_switch_whose_login_gets_no_answer_ends_in_time() {
         .env("SYQ_TEST_SWITCH_TIMEOUT_MS", "6000");
     // The switch and its ssh inherit this. A busy machine may give that ssh no
     // time to say who it is before the switch ends it.
-    let (mut running, theirs) = std::io::pipe().unwrap();
-    let inherited = std::os::fd::AsRawFd::as_raw_fd(&theirs);
-    // SAFETY: dup2 is async-signal-safe, and nothing else uses descriptor 9 in
-    // the child.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
-            match libc::dup2(inherited, 9) {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
-            }
-        });
-    }
+    let (mut running, theirs) = process::with_inheritance_guard(std::io::pipe).unwrap();
+    let theirs = File::from(std::os::fd::OwnedFd::from(theirs));
+    super::input_fds::inherit::file(&mut command, &theirs);
     let shown = command.run().unwrap();
     drop((command, theirs));
     assert_output_ok(&shown);
