@@ -159,10 +159,14 @@ fn a_download_fails_with_the_reason_why_its_connection_was_refused() {
 /// The server's reason is about one connection, not about UDP.
 #[test]
 fn a_refused_connection_does_not_rule_out_udp() {
-    for _ in 0..8 {
+    for round in 0..12 {
         let t = Tmp::new();
         tree(&t);
-        let output = pull(&t, true, "refuses 3", &["--resource-limits", "workers=6"]);
+        let env = [
+            ("SYQ_TEST_DATA_HELLO", "refuses 3"),
+            ("SYQ_TEST_ROUND_TRIP_MS", ["1", "30"][round % 2]),
+        ];
+        let output = pull_with(&t, true, &["--resource-limits", "workers=6"], &env);
         let log = stderr_of(&output);
         assert!(!log.contains(NO_UDP), "{log}");
         assert!(
