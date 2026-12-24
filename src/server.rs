@@ -1325,15 +1325,20 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             bail!("restricted receiver rejected supplied source roots");
         }
         ConnectionRole::SourceWorker { roots, send_budget } => {
-            if let Some(ticket) = send_budget.as_ref().filter(|_| source_authority.is_none()) {
-                anyhow::ensure!(over_ssh, "SSH sender budget supplied over TCP");
-                anyhow::ensure!(ticket.is_bandwidth(), "not a bandwidth budget ticket");
-                let file = descriptor_session.acquire(ticket)?;
-                initial_sending_budget = Some(Arc::new(
-                    crate::bwlimit::transport::Budget::from_shared(&file)?,
-                ));
-            }
-            if let Err(error) = ops.initialize_sources(roots) {
+            // Each failure is told: a client that sees a worker end without a
+            // word takes the server for a busy one, and tries for a minute.
+            let mut initialize = || -> Result<()> {
+                if let Some(ticket) = send_budget.as_ref().filter(|_| source_authority.is_none()) {
+                    anyhow::ensure!(over_ssh, "SSH sender budget supplied over TCP");
+                    anyhow::ensure!(ticket.is_bandwidth(), "not a bandwidth budget ticket");
+                    let file = descriptor_session.acquire(ticket)?;
+                    initial_sending_budget = Some(Arc::new(
+                        crate::bwlimit::transport::Budget::from_shared(&file)?,
+                    ));
+                }
+                ops.initialize_sources(roots)
+            };
+            if let Err(error) = initialize() {
                 w.write_msg(&Response::Err(format!(
                     "initialize source worker: {error:#}"
                 )))?;

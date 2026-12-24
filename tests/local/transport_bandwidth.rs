@@ -456,3 +456,72 @@ fn capped_batches_provide_continuous_tuning_activity(mode: u8, pull: bool) {
         "{mode}"
     );
 }
+
+/// The source's helper keeps the copy's limit for the workers, and ends with
+/// the connection that the copy started with. A worker that finds it gone says
+/// so. When it ended without a word, the copy took the server for a busy one
+/// and went on trying, for longer than this waits.
+#[test]
+fn a_capped_download_ends_soon_after_its_first_connection_is_lost() {
+    let t = Tmp::new();
+    let contents = prng(6 << 20, 4171);
+    write(&t.path("src/file"), &contents);
+    let (helper, helpers) = (t.path("helper"), t.path("helpers"));
+    executable(
+        &helper,
+        format!(
+            "#!/bin/sh\necho $$ >>'{}'\nexec '{}' \"$@\"\n",
+            helpers.display(),
+            env!("CARGO_BIN_EXE_syq")
+        )
+        .as_bytes(),
+    );
+    let copy = |limits: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--no-tcp", "--rsh"])
+            .arg(fake_rsh(&t))
+            .arg("--syq-path")
+            .arg(&helper)
+            .args(["--resource-limits", limits, "--from", "127.0.0.1"])
+            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"));
+        command
+    };
+    let mut child = copy("bandwidth=500K,workers=2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let begun = || {
+        let partials = fs::read_dir(t.path("dst")).into_iter().flatten();
+        partials
+            .filter_map(|entry| entry.unwrap().metadata().ok())
+            .any(|partial| partial.blocks() > 0)
+    };
+    wait_for("the first data", Duration::from_secs(60), || {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        begun()
+    });
+    // The login ends, and everything on it.
+    let pids = fs::read_to_string(&helpers).unwrap();
+    assert!(pids.lines().count() > 1, "{pids}");
+    for pid in pids.lines() {
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(12));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("127.0.0.1: initialize source worker: the connection that this copy started with has ended"),
+        "{stderr}"
+    );
+    assert!(!t.path("dst/file").exists());
+
+    assert_output_ok(&copy("bandwidth=1G").run().unwrap());
+    assert!(read(&t.path("dst/file")) == contents);
+}

@@ -802,6 +802,27 @@ pub(crate) fn acquire_descriptor(ticket: &DescriptorTicket) -> Result<File> {
     Ok(acquire_descriptors(&[ticket])?.remove(0))
 }
 
+/// Connect to the process that owns `ticket`'s session. That is the one the
+/// copy's first connection to this machine started, and it ends with it.
+fn connect_to_owner(ticket: &DescriptorTicket) -> Result<UnixStream> {
+    let connected = ticket.broker.connect(BrokerBase::Account);
+    connected.map_err(|error| {
+        let gone = error.chain().any(|cause| {
+            let kind = cause.downcast_ref::<io::Error>().map(io::Error::kind);
+            matches!(
+                kind,
+                Some(io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+            )
+        });
+        let error = error.context("connect to descriptor broker");
+        if gone {
+            error.context("the connection that this copy started with has ended")
+        } else {
+            error
+        }
+    })
+}
+
 /// Claim several registered descriptors of one endpoint session over a
 /// single broker connection, in order. Each claim is a complete request with
 /// the session secret; the broker checks every one exactly as it checks a
@@ -814,10 +835,7 @@ pub(crate) fn acquire_descriptors(tickets: &[&DescriptorTicket]) -> Result<Vec<F
     if tickets.iter().any(|ticket| !ticket.same_session(first)) {
         bail!("descriptor tickets belong to different endpoint sessions");
     }
-    let mut stream = first
-        .broker
-        .connect(BrokerBase::Account)
-        .context("connect to descriptor broker")?;
+    let mut stream = connect_to_owner(first)?;
     stream.set_read_timeout(Some(BROKER_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(BROKER_IO_TIMEOUT))?;
     let mut descriptors = Vec::with_capacity(tickets.len());
@@ -960,10 +978,7 @@ fn hand_off(ticket: &DescriptorTicket, prefix: &[u8], descriptors: &[RawFd]) -> 
         prefix.len() <= MAX_HANDED_PREFIX,
         "connection prefix is too long to hand over"
     );
-    let mut stream = ticket
-        .broker
-        .connect(BrokerBase::Account)
-        .context("connect to descriptor broker")?;
+    let mut stream = connect_to_owner(ticket)?;
     stream.set_read_timeout(Some(BROKER_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(BROKER_IO_TIMEOUT))?;
     let mut request = [0u8; HANDOFF_REQUEST_LEN];
