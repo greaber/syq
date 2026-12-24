@@ -1298,6 +1298,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
         .then(|| given_up::Worker::new(&ops));
     let stop = ops.stop();
+    // The copy, or this process, is about to end.
+    let ending = {
+        let lost = lost.clone();
+        move || {
+            lost.load(std::sync::atomic::Ordering::Acquire)
+                || crate::process::termination::is_terminating()
+                || crate::process::signals::service_is_ending()
+        }
+    };
+    ops.stop_removals_when(ending.clone());
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -1492,14 +1502,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         let next_ops = applies.as_mut().and_then(|left| left.requests.pop_front());
         let one_of_applies = next_ops.is_some();
         let pending = match next_ops {
-            // The copy, or this process, is about to end.
-            Some(_)
-                if lost.load(std::sync::atomic::Ordering::Acquire)
-                    || crate::process::termination::is_terminating()
-                    || crate::process::signals::service_is_ending() =>
-            {
-                break
-            }
+            Some(_) if ending() => break,
             Some(_) if applies_failed => {
                 w.write_msg(&Response::NotApplied)?;
                 continue;
