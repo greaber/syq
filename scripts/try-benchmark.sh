@@ -591,7 +591,6 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    trap 'exit 141' PIPE
     set -m
     local_root=$(mktemp -d "$local_parent/syq-bench.XXXXXXXX")
     if ! command -v syq >/dev/null; then

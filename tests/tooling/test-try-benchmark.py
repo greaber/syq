@@ -716,15 +716,16 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_losing_the_reader_cleans(self):
         proc = subprocess.Popen(
-            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(self.scratch),
-             '--dest-dir', str(self.scratch), '--rounds', '1', '--workload', 'large', '--size', 'quick'],
+            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'push', '--host', 'test-host',
+             '--source-dir', str(self.scratch), '--dest-dir', str(self.scratch),
+             '--rounds', '1', '--workload', 'large', '--size', 'quick'],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        # It has something to clean up by then.
-        while proc.stdout.readline() and not list(self.scratch.glob('syq-bench.*')):
+        # Until it has its directories, the one on the server too.
+        while proc.stdout.readline() and len(list(self.scratch.glob('syq-bench.*'))) < 3:
             pass
         proc.stdout.close()
-        self.assertEqual(proc.wait(timeout=30), 141)
+        self.assertEqual(proc.wait(timeout=30), -signal.SIGPIPE)
         self.assert_clean()
 
     def check_interruption(self, mode, sig=signal.SIGTERM, status=143, reader=True):
