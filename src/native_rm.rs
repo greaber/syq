@@ -1236,7 +1236,11 @@ pub(crate) fn remove_listed(
     }
 
     let concurrency = crate::deletion::Concurrency::filesystem(workers).in_one_tree(|| {
-        syq_rooted::fs_caps::in_one_tree(resolved.iter().filter_map(ResolvedSelection::directory))
+        let directories = resolved.iter().filter_map(ResolvedSelection::directory);
+        // Those that name entries in the same directory share its handle.
+        let mut directories: Vec<_> = directories.collect();
+        directories.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        syq_rooted::fs_caps::in_one_tree(directories.into_iter())
     });
     let shared = Arc::new(Shared {
         listed,
