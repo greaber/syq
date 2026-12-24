@@ -442,8 +442,9 @@ impl FullPipe {
             .unwrap()
     }
 
-    /// What was written to it since it was full.
-    fn read(self) -> String {
+    /// What was written to it since it was full. `seen` gets that much of it
+    /// each time that more has come.
+    fn read(self, mut seen: impl FnMut(&str)) -> String {
         let Self {
             mut reader,
             writer,
@@ -451,8 +452,17 @@ impl FullPipe {
         } = self;
         drop(writer);
         let mut text = Vec::new();
-        reader.read_to_end(&mut text).unwrap();
-        String::from_utf8(text.split_off(filled)).unwrap()
+        let mut part = [0; 4096];
+        loop {
+            let count = reader.read(&mut part).unwrap();
+            if count == 0 {
+                return String::from_utf8(text.split_off(filled)).unwrap();
+            }
+            text.extend_from_slice(&part[..count]);
+            seen(&String::from_utf8_lossy(
+                text.get(filled..).unwrap_or_default(),
+            ));
+        }
     }
 }
 
@@ -469,15 +479,15 @@ fn status_within(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
 }
 
 /// The status of `command`, and what it writes to a full pipe that is read
-/// after a while.
-fn read_late(command: Command) -> (ExitStatus, String) {
+/// after a while, as `FullPipe::read` does.
+fn read_late(command: Command, seen: impl FnMut(&str)) -> (ExitStatus, String) {
     let pipe = FullPipe::new();
     let arguments = format!("{command:?}");
     let mut child = pipe.start(command);
     // Long enough to find no room. On a machine too busy for that, this shows
     // less, but does not fail.
     let early = status_within(&mut child, Duration::from_millis(500));
-    let text = pipe.read();
+    let text = pipe.read(seen);
     assert!(
         early.is_none(),
         "{arguments} did not wait: {early:?}\n{text}"
@@ -536,7 +546,7 @@ fn a_pipe_that_does_not_wait_loses_no_output() {
     ] {
         let mut listing = command(&root);
         listing.args(arguments);
-        let (status, text) = read_late(listing);
+        let (status, text) = read_late(listing, |_| ());
         assert!(status.success(), "{arguments:?}: {status}\n{text}");
         assert!(names_in(&text) == names, "{arguments:?}:\n{text}");
     }
@@ -552,7 +562,7 @@ fn results_on_a_pipe_that_does_not_wait_are_complete() {
         let copy = format!(
             r#"exec "$0" cp src --as {descriptor} --no-progress --results-fd {descriptor} 3>&1"#
         );
-        let (status, text) = read_late(shell(&root, &copy));
+        let (status, text) = read_late(shell(&root, &copy), |_| ());
         assert!(status.success(), "{descriptor}: {status}\n{text}");
         let records: Vec<serde_json::Value> = text
             .lines()
@@ -582,15 +592,23 @@ fn set_up_ssh(root: &Path, script: &str) {
     assert!(on.wait().unwrap().success());
 }
 
-/// Where that goes through syq, and in the same order.
+/// Where that goes through syq.
 #[test]
 fn a_pipe_that_does_not_wait_loses_nothing_that_ssh_says() {
     let directory = crate::test_support::short_tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
+    // It ends once the rejection has been read: syq gives it only a moment to
+    // come through after that, and then says that the login failed.
     set_up_ssh(
         &root,
-        "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+        r#"#!/bin/sh
+echo 'Permission denied (publickey).' >&2
+i=0
+until [ -e "$HOME/seen" ] || [ $i = 1000 ]; do i=$((i+1)); sleep 0.02; done
+exit 255
+"#,
     );
+    let seen = root.join("seen");
     for (line, then) in [
         (r#"exec "$0" ssh --auth-from ssh host"#, ""),
         (
@@ -598,13 +616,18 @@ fn a_pipe_that_does_not_wait_loses_nothing_that_ssh_says() {
             "syq persist: ",
         ),
     ] {
-        let (status, text) = read_late(shell(&root, line));
+        let (status, text) = read_late(shell(&root, line), |text| {
+            if text.contains("(publickey).\n") {
+                fs::write(&seen, []).unwrap();
+            }
+        });
         assert!(!status.success(), "{line}\n{text}");
         let rest = text.strip_prefix("Permission denied (publickey).\n");
         assert!(
             rest.is_some_and(|rest| rest.starts_with(then)),
             "{line}\n{text}"
         );
+        fs::remove_file(&seen).unwrap();
     }
 }
 
@@ -688,16 +711,23 @@ fn a_cancelled_operation_ends_although_nobody_reads_its_output() {
         let pipe = FullPipe::new();
         let mut child = pipe.start(shell(&root, line));
         let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready = false;
         let mut early = None;
-        while early.is_none() && !started() && Instant::now() < deadline {
+        while early.is_none() && !ready && Instant::now() < deadline {
+            ready = started();
             early = status_within(&mut child, Duration::from_millis(5));
         }
-        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        if early.is_some() || !ready {
+            let _ = child.kill();
+            child.wait().unwrap();
+            let text = pipe.read(|_| ());
+            panic!("{line}: ready {ready}, ended {early:?}\n{text}");
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         let status = status_within(&mut child, Duration::from_secs(20));
         let _ = child.kill();
         child.wait().unwrap();
-        let text = pipe.read();
-        assert_eq!(early, None, "{line} did not wait:\n{text}");
+        let text = pipe.read(|_| ());
         let status = status.unwrap_or_else(|| panic!("{line} still waits:\n{text}"));
         let signal = status.signal().or(status.code().map(|code| code - 128));
         assert_eq!(signal, Some(libc::SIGTERM), "{line}: {status}\n{text}");

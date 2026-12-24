@@ -28,7 +28,8 @@ pub(crate) struct Waiting<W, E = fn() -> bool> {
     ended: E,
 }
 
-/// For a process that handles the signals that would end it.
+/// For a process that handles the signals that would end it, and does not note
+/// them as `process::signals::operation_is_cancelled` does.
 static STOP_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// Wait for room no more. A signal handler can call this.
@@ -39,7 +40,9 @@ pub(crate) fn stop_waiting() {
 impl<W> Waiting<W> {
     /// `output` writes to `descriptor`.
     pub(crate) fn new(output: W, descriptor: RawFd) -> Self {
-        Self::until(output, descriptor, || STOP_WAITING.load(Relaxed))
+        Self::until(output, descriptor, || {
+            STOP_WAITING.load(Relaxed) || crate::process::signals::operation_is_cancelled()
+        })
     }
 }
 
@@ -523,6 +526,35 @@ mod tests {
         let input = b"passed through".as_slice();
         assert!(pass_through(input, &mut output).unwrap().is_none());
         assert_eq!(output, b"passed through");
+    }
+
+    /// Then nothing that another thread says comes between its parts.
+    #[test]
+    fn a_message_is_under_one_lock_while_it_waits_for_room() {
+        static LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        /// Takes a byte at a time, and has no room before each.
+        struct Slow {
+            room: bool,
+        }
+        impl Write for Slow {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.room = !self.room;
+                if self.room {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(1)
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = Stream(|| {
+            LOCKED.fetch_add(1, Relaxed);
+            Waiting::new(Slow { room: false }, libc::STDERR_FILENO)
+        });
+        stream.write_all(b"message").unwrap();
+        assert_eq!(LOCKED.load(Relaxed), 1);
     }
 
     #[test]
