@@ -70,7 +70,9 @@ for the same if they differ only in case, like `Report.txt` and `report.txt`, or
 in how an accented letter is stored. A copy of both files there leaves only one.
 `syq mv` notices that after the copy: it names the two, leaves every source where
 it was, and fails. Rename one and run the same command again. Directories with
-such names are merged unless what they hold clashes.
+such names are merged unless what they hold clashes. An rclone mount of a service
+that ignores case, such as OneDrive or Dropbox, hides this from syq: for a while
+it shows both files, though the service has only one. Don't move such names there.
 
 A source can't be its own destination: then syq leaves every source where it
 was, and the command fails. It notices that behind a server too, if that is this

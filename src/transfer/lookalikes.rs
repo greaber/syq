@@ -244,8 +244,8 @@ fn report_conflicts(
         };
         let more = match look.more {
             0 => String::new(),
-            1 => ", and likewise for one more such name".into(),
-            more => format!(", and likewise for {more} more such names"),
+            1 => " (one more name differs in the same way)".into(),
+            more => format!(" ({more} more names differ in the same way)"),
         };
         let message = match verdict {
             NameVerdict::Unsure(..) => format!(

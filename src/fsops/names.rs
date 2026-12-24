@@ -43,8 +43,7 @@ pub(crate) fn judge_names(
     }
     ensure!(paths.is_empty(), "names without a group");
     // If a directory does not take yet another spelling of a name for it, it takes none.
-    // If this cannot be found out, as where that is a directory of somebody else, it
-    // tells nothing.
+    // If this cannot be found out, it tells nothing.
     let others = unsure.iter().map(|(_, group, _)| other_spelling(group));
     let others: Vec<_> = others.collect();
     let known: Vec<_> = others.iter().flatten().cloned().collect();
@@ -154,8 +153,9 @@ fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// One more path that is there if two of `paths` are one entry: the first of them, with
-/// another spelling of the one part in which they differ.
+/// One more path that is there if two of `paths` are one entry: the first of them up to the
+/// one part in which they differ, in another spelling. What is beneath tells nothing, since
+/// a server can have that spelling for a directory of its own.
 fn other_spelling(paths: &[PathBytes]) -> Option<PathBytes> {
     let parts = paths.iter().map(|path| path.split(|byte| *byte == b'/'));
     let parts: Vec<Vec<&[u8]>> = parts.map(Iterator::collect).collect();
@@ -168,7 +168,7 @@ fn other_spelling(paths: &[PathBytes]) -> Option<PathBytes> {
     let mut others = Way::among(&names)?.spellings(first[part]).into_iter();
     let other = others.find(|other| !names.contains(&&other[..]))?;
     first[part] = &other;
-    Some(first.join(&b'/'))
+    Some(first[..=part].join(&b'/'))
 }
 
 /// Where some paths of a group lead, by the names that directories list.
@@ -479,32 +479,32 @@ mod tests {
         assert_eq!(listed(&root, &groups).unwrap(), [one, one, None, one, None]);
     }
 
-    /// A directory with another spelling that is closed to us is no reason to fail.
+    /// Samba takes a name for another only if it does not have that name itself. So the other
+    /// spelling can be another directory, without what is in these, or closed to us.
     #[test]
-    fn what_cannot_be_looked_up_tells_nothing() {
+    fn a_directory_with_another_spelling_tells_nothing() {
         use std::os::unix::fs::PermissionsExt as _;
-        if is_superuser() {
-            return;
-        }
         let there = ["Photos/sub/x", "photos/sub/x", "PhotoS/other"];
         let (directory, root) = root_with(&there);
         root.assume_profile_for_test(Profile {
             link_counts_trusted: false,
             ..Profile::LOCAL
         });
-        let closed = directory.path().join("PhotoS");
-        let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0);
-        let judged = judge_names(&root, &bytes(&["Photos/sub", "photos/sub"]), &[2], 2);
-        mode(0o700);
-        assert_eq!(judged.unwrap(), [NameVerdict::Alone]);
+        let other = directory.path().join("PhotoS");
+        let set = |mode| fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+        for mode in [0o700, 0] {
+            set(mode);
+            let judged = judge_names(&root, &bytes(&["Photos/sub", "photos/sub"]), &[2], 2);
+            set(0o700);
+            assert_eq!(judged.unwrap(), [NameVerdict::Alone], "{mode:o}");
+        }
     }
 
     #[test]
     fn another_spelling_is_that_of_the_part_that_differs() {
         for (paths, other) in [
             (&["d/File", "d/file"][..], Some("d/FilE")),
-            (&["Photos/sub/x", "photos/sub/x"], Some("PhotoS/sub/x")),
+            (&["d/Photos/sub", "d/photos/sub"], Some("d/PhotoS")),
             (&["A/B/x", "a/b/x"], None),
             (&["A/x", "a/x"], None),
             (&["d/x", "d/x"], None),
