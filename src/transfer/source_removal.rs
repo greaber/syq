@@ -363,7 +363,9 @@ fn tell_moved(
         let identity = (dev, ino, crate::sys::MODE_REGULAR);
         results.emit_source(|| source_key(path, b"", identity));
         let other = looks.and_then(|looks| source_lookalike_key(path, b"", identity, looks));
-        results.emit_sources(other.into_iter());
+        if let Some(other) = other {
+            results.emit_source(|| other);
+        }
     }
 }
 
