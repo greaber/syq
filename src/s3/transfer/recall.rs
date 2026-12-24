@@ -253,8 +253,8 @@ impl Engine {
         let limited = self.request_limits() != (None, None)
             || self.object_limit().is_some()
             || self.bandwidth.is_some();
-        let room = tuning::small_object_capacity(0).unwrap_or(0);
-        if !limited && room >= ROOM_TO_SPARE {
+        // The connections must not take descriptors that the files need.
+        if !limited && tuning::small_object_capacity(0).is_ok_and(|room| room >= ROOM_TO_SPARE) {
             self.tuning.may_expect(EARLY);
         }
     }

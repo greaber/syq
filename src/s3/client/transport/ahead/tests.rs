@@ -228,6 +228,42 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     assert_eq!(unused(&ahead), 0);
 }
 
+/// A service may refuse more than so many connections, or leave them waiting. Requests go over
+/// those that it has accepted.
+#[tokio::test]
+async fn a_request_takes_a_connection_that_is_ready() {
+    let (service, ahead) = (Service::start().await, ahead(ANY));
+    ahead.opens_with(|to, Turn(_, place)| {
+        Box::pin(async move {
+            match place {
+                0 => std::future::pending().await,
+                1 => Err("refused".into()),
+                _ => {
+                    let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
+                    Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
+                }
+            }
+        })
+    });
+    let client = http_client_for(ahead.clone(), None, false);
+    ahead.expect(5);
+    let first = get(&client, &service.url);
+    tokio::join!(first, service.answer(1, 3)).0.unwrap();
+    let ready = || {
+        let state = ahead.state.lock().unwrap();
+        let ready = state.unused.iter().filter(|(_, one)| one.stage() > 0);
+        ready.count()
+    };
+    while ready() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // One goes over the connection of the first request, and the others over these.
+    let others = futures_util::future::join_all((0..3).map(|_| get(&client, &service.url)));
+    let (others, ()) = tokio::join!(others, service.answer(3, 3));
+    assert!(others.into_iter().all(|other| other.is_ok()));
+    assert_eq!(unused(&ahead), 2);
+}
+
 /// Over HTTPS, a service may send session tickets before it gets a request.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_opened_ahead_have_finished_the_tls_handshake() {

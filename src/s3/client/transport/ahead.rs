@@ -221,6 +221,14 @@ impl Drop for Opening {
         self.0.abort();
     }
 }
+impl Opening {
+    /// How far it has got: not there yet, there, or ready to be used.
+    fn stage(&self) -> u8 {
+        let Turn(together, place) = &self.1;
+        let seen = together.seen.lock().unwrap();
+        u8::from(seen.there[*place].is_some()) + u8::from(seen.ready[*place].is_some())
+    }
+}
 impl Future for Opening {
     type Output = Option<Stream>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -329,14 +337,17 @@ impl Ahead {
             self.open(&mut state);
         }
     }
-    /// A request needs a connection to `to`. Returns one that was opened ahead, if
-    /// there is any.
+    /// A request needs a connection to `to`. Returns the one that has got furthest of
+    /// those that were opened ahead, if there is any. The service may have refused some,
+    /// and others may be stuck.
     pub(super) fn take(&self, to: &http::Uri) -> Option<Opening> {
         let mut state = self.state.lock().unwrap();
         if !state.leads(to) {
             return None;
         }
-        let Some((_, opening)) = state.unused.pop_front() else {
+        let stages = state.unused.iter().map(|(_, opening)| opening.stage());
+        let furthest = stages.enumerate().rev().max_by_key(|(_, stage)| *stage);
+        let Some((_, opening)) = furthest.and_then(|(place, _)| state.unused.remove(place)) else {
             state.opened += 1;
             return None;
         };
