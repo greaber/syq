@@ -15,6 +15,10 @@
 //! Requests that are not answered yet get no help. The service may take long to find the
 //! object, and then it would for another one as well.
 //!
+//! A new connection moves twice as much in each round trip until it is up to speed. Small
+//! objects are there before that. So what is usual among them says nothing about a larger one,
+//! which gets no help until its own speed shows that it needs any.
+//!
 //! Long before the end, that is only so for requests that hardly move. All slots are in use
 //! then, and more and more of them would be by such requests. So each is replaced in its own
 //! after a while. That is not done sooner, since a new connection also gets little of a path
@@ -66,6 +70,9 @@ const CHANCE: f64 = 3.0;
 /// more in the second half of the time above is still about to.
 const RAMP: f64 = 16.0;
 const GAINS: f64 = 1.5;
+/// While it is not up to speed, one that is so many times as large as others needs another
+/// round trip for the rest once they are done. Help would come too late for less.
+const LARGER: f64 = 2.0;
 /// The round trips that it takes to open one. It may have so many packets under way at first,
 /// and twice as many after each further round trip.
 const CONNECT: f64 = 6.0;
@@ -222,8 +229,10 @@ struct Stand {
     /// How long it took to be answered.
     wait: f64,
     pace: Pace,
-    /// Whether its speed is what it moved of late, and not only what is usual.
+    /// Whether its speed is what it moved of late, and not only what is usual. Whether that says
+    /// nothing about it.
     told: bool,
+    unsure: bool,
     /// Whether it may still catch up, as it has not taken much longer than usual yet.
     chance: bool,
     flying: Arc<Flying>,
@@ -291,13 +300,13 @@ impl Pace {
 }
 
 impl Flying {
-    /// How it stands, if that can be told. A connection comes up to the `usual` speed. The path
-    /// may be `full`.
+    /// How it stands, if that can be told. A connection comes up to the `usual` speed, which
+    /// others had that brought so many `bytes`. The path may be `full`.
     fn stands(
         self: &Arc<Self>,
         now: Instant,
         (round, span): (f64, f64),
-        usual: f64,
+        (usual, bytes): (f64, f64),
         full: bool,
     ) -> Option<Stand> {
         let mut progress = self.progress.lock().unwrap();
@@ -331,6 +340,7 @@ impl Flying {
             wait: wait.as_secs_f64(),
             pace,
             told: told.is_some(),
+            unsure: told.is_none() && self.size as f64 > LARGER * bytes,
             chance,
             flying: self.clone(),
         })
@@ -521,10 +531,12 @@ impl Relief {
         let slow = usual.map_or(0.0, |usual| LEAST as f64 / usual);
         let span = SPAN.max(ROUNDS * round).max(slow);
         let rest = self.measure(now, span);
-        let (known, full) = (
+        let bytes = self.speeds.iter().map(|(bytes, _)| (*bytes, *bytes));
+        let known = (
             usual.unwrap_or(f64::INFINITY),
-            self.speed >= FULL * self.most,
+            median(&bytes.collect()).unwrap_or(f64::INFINITY),
         );
+        let full = self.speed >= FULL * self.most;
         let stands = |flying: &Arc<Flying>| flying.stands(now, (round, span), known, full);
         let mut stands: Vec<_> = self.flights.values().filter_map(stands).collect();
         let unasked = self.unasked(left, free);
@@ -577,6 +589,9 @@ impl Relief {
         let (mut idle, mut room) = (self.idle, self.ahead.available_permits() as f64);
         let mut shares = Vec::new();
         for stand in stands {
+            if stand.unsure {
+                continue;
+            }
             let other = if idle > 0 { warm } else { new };
             if stand.alone <= other.soon {
                 break;
