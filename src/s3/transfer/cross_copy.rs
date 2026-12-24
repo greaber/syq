@@ -634,7 +634,12 @@ impl Engine {
     /// content headers, user metadata and the website redirect, and when
     /// selected, the storage class and tags. Headers the command adds
     /// replace them, as the client adds those to every request.
-    fn relay_headers(&self, head: &HeadObjectOutput, tags: Option<&str>) -> Vec<(String, String)> {
+    fn relay_headers(
+        &self,
+        head: &HeadObjectOutput,
+        tags: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        self.check_user_metadata(head)?;
         let mut headers = crate::s3::metadata_copy::object_headers(head);
         if self.args.storage.metadata.storage_class {
             headers.insert(
@@ -648,7 +653,7 @@ impl Engine {
         for crate::s3::Header(name, value) in self.options.headers_for("PUT", []) {
             headers.insert(name.clone(), value.clone());
         }
-        headers.into_iter().collect()
+        Ok(headers.into_iter().collect())
     }
 
     /// Copy an object of up to one part: one GET and one PUT. An error
@@ -714,7 +719,7 @@ impl Engine {
         })
         .await??;
         *kind = stored;
-        let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
+        let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref())?);
         let mut sent = Sent::default();
         let mut slot = self.tuning.requests.acquire().await;
         let md5 = async {
@@ -894,7 +899,7 @@ impl Engine {
         *kind = stored;
         Ok(Started {
             etag,
-            upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
+            upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())?),
             check,
             first,
             stored: HashMap::new(),
@@ -1033,7 +1038,7 @@ impl Engine {
             };
         *kind = stored;
         let algorithm = self.relay_checksums();
-        let headers = self.relay_headers(&head, relay.tags.as_deref());
+        let headers = self.relay_headers(&head, relay.tags.as_deref())?;
         // The same source object, cut into the same parts, sent with the
         // same checksums, to make the same destination object.
         if saved.source_etag != etag

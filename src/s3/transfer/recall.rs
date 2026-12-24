@@ -447,13 +447,14 @@ impl Engine {
     }
     /// Keep what listings show of both sides, for a copy that
     /// [recognizes](Self::recognizes_copies) copies or
-    /// [goes by what exists](Self::goes_by_existence). Where they found the
-    /// objects is remembered, and nothing about these.
+    /// [goes by what exists](Self::goes_by_existence) or
+    /// [its size](Self::goes_by_size). Where they found the objects is
+    /// remembered, and nothing about these.
     pub(super) fn compare_buckets(&self) -> Result<()> {
         let Some(source) = self.options.route.source_bucket() else {
             return Ok(());
         };
-        if !self.recognizes_copies() && !self.goes_by_existence() {
+        if !self.recognizes_copies() && !self.goes_by_existence() && !self.goes_by_size() {
             return Ok(());
         }
         let prefix = &self.destination_prefixes()?[0];
@@ -528,7 +529,7 @@ impl Engine {
     /// List the destination, for a copy that lists its source meanwhile and
     /// tells `planned` when it has. If neither was listed before, the source
     /// has to turn out large enough first, or for a copy that goes by what
-    /// exists, to have most of the first objects that are there.
+    /// exists or its size, to have most of the first objects that are there.
     async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
         // Several sources are not where their copies are, and the destination
@@ -581,7 +582,9 @@ impl Engine {
             let keys: Vec<_> = page.entries.iter().map(|entry| entry.key.clone()).collect();
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
             let expected = || one && seen.expect_copies(&prefix, sources, &keys);
-            let from = self.source_prefix()?.filter(|_| self.goes_by_existence());
+            // A copy that recognizes copies finds these anywhere.
+            let looks = self.goes_by_existence() || !self.recognizes_copies();
+            let from = self.source_prefix()?.filter(|_| looks);
             let enough = || match &from {
                 Some(from) => {
                     let planned = |key: &&String| {
@@ -747,6 +750,25 @@ impl Engine {
     /// Whether a listing has shown any object at `key`.
     fn listed_there(&self, key: &str) -> bool {
         self.seen.get().is_some_and(|seen| seen.shows(key))
+    }
+    /// Whether a copy between buckets leaves an object as it is if it is a file
+    /// of the same size as its source.
+    fn goes_by_size(&self) -> bool {
+        self.args.copy_policy.compare == CopyCompare::Size
+            && self.options.route.between_buckets()
+            && self.goes_by_metadata()
+            && !self.matches_metadata(None)
+            && !self.args.storage.metadata.active()
+            && !self.args.selection.expressions.active()
+            && self.args.mapping.input.is_none()
+    }
+    /// Whether such a copy leaves the object that is `listed` for `job`. A smaller
+    /// one could be a symlink, or its source.
+    pub(super) fn same_by_size(&self, job: &Download, listed: Listed) -> bool {
+        let directory = job.kind == ObjectKind::Dir;
+        listed == Listed::Present(job.size)
+            && (directory || job.size >= LONGEST_TARGET as u64)
+            && self.goes_by_size()
     }
     /// [`Listed::Copied`] instead of a present object, if that is so.
     pub(super) fn compare_listed(
@@ -937,7 +959,8 @@ impl Compared for Download {
     }
     fn shown(&self, engine: &Engine) -> bool {
         let key = Compared::key(self);
-        (engine.goes_by_existence() && engine.listed_there(&key)) || engine.listed_copy(self, &key)
+        let there = engine.goes_by_existence() || engine.goes_by_size();
+        (there && engine.listed_there(&key)) || engine.listed_copy(self, &key)
     }
 }
 

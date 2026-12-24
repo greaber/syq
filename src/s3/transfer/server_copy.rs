@@ -5,6 +5,7 @@ use super::super::{
 };
 use super::*;
 use crate::cli::CopyCompare;
+use crate::expression::Facts;
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
     types::{ChecksumType, Tag, Tagging},
@@ -474,7 +475,7 @@ impl Engine {
             Listed::Copied(_) => true,
             Listed::Absent => false,
             Listed::Present(size) if size != job.size => false,
-            _ => self.listed_copy(job, &key),
+            _ => self.same_by_size(job, listed) || self.listed_copy(job, &key),
         };
         if copied && job.copy_source.is_none() && job.mapping.is_none() {
             self.progress.bytes_unchanged.fetch_add(job.size, Relaxed);
@@ -506,12 +507,32 @@ impl Engine {
             }
             Listed::Unknown | Listed::Copied(_) => false,
         };
+        // For a new object, that holds for selected metadata, too, but not for
+        // tags. Where --where goes by what the listing shows, it need not be
+        // evaluated again. A preview has no GET, and asks which kind of object
+        // it is.
+        let selection = &self.args.selection.expressions;
+        let metadata = &self.args.storage.metadata;
+        let plain = !selection.active() && !metadata.active();
+        let settled = || -> Result<bool> {
+            let facts = Facts::S3Listing {
+                size: job.size,
+                directory_marker: client::is_directory_marker(&job.key, job.size),
+                last_modified: None,
+            };
+            Ok(listed == Listed::Absent
+                && !self.args.dry_run
+                && !metadata.tags
+                && selection.update.is_none()
+                // The job does not tell this.
+                && !selection.uses_source_s3_time()
+                && selection.selects_known(facts, job.expression_path.as_bytes())? == Some(true))
+        };
         if relay
             && decided
             && job.copy_source.is_none()
-            && !self.args.selection.expressions.active()
-            && !self.args.storage.metadata.active()
             && job.metadata().is_none_or(|metadata| metadata.flags() == 0)
+            && (plain || settled()?)
         {
             let absent = listed == Listed::Absent;
             if self.args.existing && absent {
@@ -828,13 +849,8 @@ impl Engine {
         }
         // Native COPY preserves even metadata omitted from HEAD. Only reject
         // an incomplete set when this request must reconstruct that metadata.
-        if self.args.storage.metadata.user_metadata
-            && (explicit.flags() != 0
-                || relay
-                || source.size > self.copy_request_limit(source.size))
-        {
-            anyhow::ensure!(source_head.missing_meta().unwrap_or(0) == 0,
-                "cannot copy user metadata: the service omitted source metadata (x-amz-missing-meta)");
+        if explicit.flags() != 0 || relay || source.size > self.copy_request_limit(source.size) {
+            self.check_user_metadata(&source_head)?;
         }
         let must_be_new = self.args.ignore_existing
             || self.args.native.target_existence == Existence::New
@@ -899,6 +915,16 @@ impl Engine {
             }
         }
         Ok(CopyPreparation::Ready(Box::new(copy)))
+    }
+
+    /// Refuse to copy selected user metadata of which the source's service has
+    /// left out some.
+    pub(super) fn check_user_metadata(&self, source: &HeadObjectOutput) -> Result<()> {
+        anyhow::ensure!(
+            !self.args.storage.metadata.user_metadata || source.missing_meta().unwrap_or(0) == 0,
+            "cannot copy user metadata: the service omitted source metadata (x-amz-missing-meta)"
+        );
+        Ok(())
     }
 
     /// The single CopyObject request, and the headers CreateMultipartUpload

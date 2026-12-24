@@ -95,30 +95,37 @@ fn objects() -> Vec<Object> {
     for i in 0..160 {
         let name = format!("{}/f{i:03}", DIRECTORIES[i % DIRECTORIES.len()]);
         let (from, to) = (format!("tree/{name}"), format!("copy/{name}"));
-        let body = format!("contents {i:03}").into_bytes();
+        // Some are too large for the target of a symlink.
+        let large = i % 3 == 0 && matches!(i % 7, 0..4);
+        let size = if large { 4096 + i } else { 12 };
+        let body = format!("contents {i:03}")
+            .repeat(size.div_ceil(12))
+            .into_bytes();
+        let body = &body[..size];
+        let other: Vec<_> = body.iter().map(|byte| byte ^ 1).collect();
         match i % 7 {
-            0 => put("data", from, &body, TEXT),
+            0 => put("data", from, body, TEXT),
             1 => {
-                put("data", from, &body, TEXT);
-                put("backup", to, &body, OTHER_TEXT);
+                put("data", from, body, TEXT);
+                put("backup", to, body, OTHER_TEXT);
             }
             2 => {
-                put("data", from, &body, TEXT);
-                put("backup", to, b"contents xyz", OTHER_TEXT);
+                put("data", from, body, TEXT);
+                put("backup", to, &other, OTHER_TEXT);
             }
             3 => {
-                put("data", from, &body, TEXT);
+                put("data", from, body, TEXT);
                 put("backup", to, b"of another size", TEXT);
             }
             4 => {
-                put("data", from, &body, LINK);
-                put("backup", to, &body, LINK);
+                put("data", from, body, LINK);
+                put("backup", to, body, LINK);
             }
             5 => {
-                put("data", from, &body, LINK);
+                put("data", from, body, LINK);
                 put("backup", to, b"no symlink", TEXT);
             }
-            _ => put("data", from, &body, LINK),
+            _ => put("data", from, body, LINK),
         }
         if i % 5 == 0 {
             put(
@@ -279,14 +286,17 @@ const PLANS: [Plan; 4] = [
     Plan::ListedFirst,
 ];
 
+/// How many symlinks the source holds.
+fn links() -> u64 {
+    let objects = objects().into_iter();
+    objects
+        .filter(|object| object.0 == "data" && object.3 == LINK)
+        .count() as u64
+}
+
 /// Copies with `policy` and more options end like one that asks about each
 /// object, however they are planned and whatever the listing leaves out.
 fn ends_the_same(route: Route, policy: &'static str) {
-    let links = objects();
-    let links = links
-        .iter()
-        .filter(|(bucket, _, _, headers)| bucket == "data" && *headers == LINK)
-        .count() as u64;
     for more in [
         &[][..],
         &["--dry-run"],
@@ -332,7 +342,7 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 assert!(!case.contains("listing stopped"), "{case}");
                 // A listing does not tell that an object is a symlink, which
                 // is no unchanged file.
-                let unchanged = asks.unchanged..=asks.unchanged + links;
+                let unchanged = asks.unchanged..=asks.unchanged + links();
                 assert!(unchanged.contains(&ended.unchanged), "{case}");
                 if fault == Fault::None && !options.contains(&"--where") {
                     ended.asks_about_nothing_settled(policy, &case);
@@ -751,6 +761,159 @@ fn a_copy_into_an_empty_directory_asks_about_nothing() {
                 }
             }
         }
+    }
+}
+
+/// Copies between services that go by listings, and by what the first request
+/// for the contents tells, end like those that ask about each object. This makes
+/// them do that.
+#[test]
+fn copies_between_services_are_the_same_without_asking_first() {
+    let asking = ["--copy-if", "dst.exists or not dst.exists"];
+    for options in [
+        &["--compare", "size"][..],
+        &["--compare", "size", "--only-existing"],
+        &["--where", "src.size > 100B"],
+        &["--where", "src.size < 1KiB and src.name != 'f003'"],
+        &["--where", "src.kind = 'file'"],
+        &["--where", "src.s3_last_modified is not null"],
+        &["--copy-metadata", "content-type"],
+        &["--copy-metadata", "storage-class,user-metadata"],
+        &["--copy-metadata", "tags"],
+        &[
+            "--copy-metadata",
+            "content-type",
+            "--where",
+            "src.size > 100B",
+        ],
+    ] {
+        for more in [&[][..], &["--dry-run"], &["--prune"]] {
+            let options = [options, more].concat();
+            let asks = copy(
+                Route::Relay,
+                Plan::Undocumented,
+                Fault::None,
+                &[&options[..], &asking].concat(),
+            );
+            assert_eq!(asks.code, Some(0), "{}", asks.text);
+            for plan in PLANS {
+                // That one plans as it lists only if it does not prune.
+                if plan == Plan::StreamedToUndocumented && options.contains(&"--prune") {
+                    continue;
+                }
+                let ended = copy(Route::Relay, plan, Fault::None, &options);
+                let case = format!("{plan:?} {options:?}\n{}", ended.text);
+                assert_eq!(ended.code, asks.code, "{case}");
+                if !options.contains(&"--prune") {
+                    assert_eq!(ended.said, asks.said, "{case}");
+                    // A preview that selects nothing takes a new symlink for a
+                    // file, whatever it compares, and counts it as one.
+                    let plain = options.contains(&"--dry-run") && options[0] == "--compare";
+                    let reported = |ended: &Ended| -> Vec<_> {
+                        let records = ended.reported.iter();
+                        let records = records.filter(|record| !plain || record.contains("trace"));
+                        records
+                            .map(|record| match plain {
+                                true => record
+                                    .replace("create_symlink", "transfer_file")
+                                    .replace("symlink", "file"),
+                                false => record.clone(),
+                            })
+                            .collect()
+                    };
+                    let (ended_with, asks_with) = (reported(&ended), reported(&asks));
+                    let more = |a: &[String], b: &[String]| -> Vec<_> {
+                        a.iter()
+                            .filter(|record| !b.contains(record))
+                            .cloned()
+                            .collect()
+                    };
+                    let differ = [more(&ended_with, &asks_with), more(&asks_with, &ended_with)];
+                    assert_eq!(differ, [Vec::<String>::new(), Vec::new()], "{case}");
+                    // As above, symlinks that are skipped count as files.
+                    let more = match options.contains(&"--only-existing") {
+                        true => links(),
+                        false => 0,
+                    };
+                    let unchanged = asks.unchanged..=asks.unchanged + more;
+                    assert!(unchanged.contains(&ended.unchanged), "{case}");
+                }
+                // --copy-if protects what only the destination has.
+                let copied = |ended: &Ended| {
+                    let mut objects = ended.objects.clone();
+                    objects.retain(|key, _| !key.ends_with("-extra"));
+                    objects
+                };
+                assert_eq!(copied(&ended), copied(&asks), "{case}");
+                // Files are asked about if the listing does not tell enough, and
+                // only then.
+                let compares = options[0] == "--compare";
+                // For a few selected files, a listing in no documented order is
+                // not worth it.
+                let lists = compares || matches!(plan, Plan::Streamed | Plan::ListedFirst);
+                let tells = lists
+                    && !options.contains(&"--dry-run")
+                    && !options.iter().any(|option| {
+                        ["tags", "src.kind", "s3_last"]
+                            .iter()
+                            .any(|word| option.contains(word))
+                    });
+                let expected = |i: usize| match i % 7 {
+                    // Not there.
+                    0 | 6 => false,
+                    // Of another size.
+                    3 | 5 => !compares || options.contains(&"--only-existing"),
+                    // Of the same size, and not surely a file.
+                    _ => !(compares && i.is_multiple_of(3) && i % 7 < 4),
+                };
+                for key in ended.asked_source.iter().filter(|_| tells) {
+                    if let Some((_, i)) = key.rsplit_once("/f") {
+                        assert!(expected(i.parse().unwrap()), "{key} {case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The first request for the contents also shows that a service left out some of
+/// the metadata to copy.
+#[test]
+fn metadata_that_the_source_leaves_out_stops_the_copy_of_its_object() {
+    let missing: &[(&str, &str)] = &[("x-amz-missing-meta", "1")];
+    let large = vec![7; 6 << 20];
+    let source: &[Seed<'_>] = &[
+        ("data", "tree/large", &large, missing),
+        ("data", "tree/small", b"small", missing),
+        ("data", "tree/whole", b"whole", TEXT),
+    ];
+    let source = Store::start("source-key", source);
+    for (selected, copied) in [("user-metadata", 1), ("content-type", 3)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let destination = Store::start("destination-key", &[]);
+        let mut command = syq(temp.path());
+        configure(&mut command, &source, &destination);
+        source.clear_log();
+        let output = command
+            .args(["cp", "--no-progress", "--from", "src://data/tree"])
+            .args(["--to", "dst://backup/tree", "--copy-metadata", selected])
+            .args(["--performance-tuning", "s3-part-size=5M"])
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), copied == 3, "{text}");
+        assert_eq!(
+            text.contains("omitted source metadata"),
+            copied == 1,
+            "{text}"
+        );
+        assert_eq!(destination.keys("backup").len(), copied, "{text}");
+        assert!(destination.state.lock().unwrap().uploads.is_empty());
+        let log = source.log();
+        let asked =
+            |request: &&Request| request.method == "HEAD" && request.key.starts_with("tree/");
+        let asked = log.iter().filter(asked).count();
+        assert_eq!(asked, 0, "{log:?}");
     }
 }
 

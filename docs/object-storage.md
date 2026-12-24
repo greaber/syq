@@ -600,7 +600,9 @@ A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the
 provider's whole-object checksums; ETags don't count, since services need not
 compute them alike. An explicit `--compare` mode works as for copies within
-one service. Mappings with expected hashes and `--auth-from` are unsupported
+one service. With `--compare size`, the listings tell which files of 4 KiB or
+more are unchanged, even if you may no longer read them; syq asks about smaller
+ones, which could be symlinks. Mappings with expected hashes and `--auth-from` are unsupported
 here.
 
 Two prefixes can name one bucket, when their endpoints reach the same service.
