@@ -1744,7 +1744,8 @@ impl FsOps {
             let spent = began.elapsed();
             let slow =
                 spent.saturating_mul(reads.len() as u32) > hashing.most.saturating_mul(done as u32);
-            if spent > hashing.most || spent > hashing.most / 4 && slow {
+            // Even the first reading can equal the budget when both are zero.
+            if spent >= hashing.most || spent > hashing.most / 4 && slow {
                 break;
             }
             if let Ok(hashed) = self.hash_existing(hashing.block, read, &mut buffer, false) {
