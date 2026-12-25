@@ -110,9 +110,10 @@ fn answer(mut socket: TcpStream, state: &State) {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    // A rerun test can make thousands of requests. A fresh TCP connection
-    // for each can exhaust the local ports of other tests running beside it.
-    socket.set_nodelay(true).unwrap();
+    // Send split replies promptly. On macOS this can fail if the client left.
+    let _ = socket.set_nodelay(true);
+    // Thousands of connections per rerun can leave other tests without
+    // local ports. Let a client use each connection for multiple requests.
     loop {
         let head = read_head(&mut socket);
         if !head.ends_with(b"\r\n\r\n") {
