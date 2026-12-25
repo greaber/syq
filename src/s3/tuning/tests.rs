@@ -151,23 +151,40 @@ async fn shared_headers(mut read: Permit, complete: bool) {
     }
 }
 
+async fn shared_window(budget: &Arc<Budget>, successful: usize, expected: usize) {
+    let mut reads = Vec::new();
+    for _ in 0..budget.limit() {
+        reads.push(budget.acquire().await);
+    }
+    tokio::time::advance(Duration::from_millis(160)).await;
+    for (i, read) in reads.into_iter().enumerate() {
+        shared_headers(read, i < successful).await;
+    }
+    assert_eq!(budget.limit(), expected);
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_bodies_do_not_pay_for_a_jump_in_shared_reads() {
-    let budget = small_download_budget();
-    // The limit doubles, but the number of completed bodies stays the
-    // same. A second such window confirms it's time to back off.
-    for (limit, expected) in [(256, 512), (512, 512), (512, 256)] {
-        assert_eq!(budget.limit(), limit);
-        let mut reads = Vec::new();
-        for _ in 0..limit {
-            reads.push(budget.acquire().await);
-        }
-        tokio::time::advance(Duration::from_millis(160)).await;
-        for (i, read) in reads.into_iter().enumerate() {
-            shared_headers(read, i < 256).await;
-        }
-        assert_eq!(budget.limit(), expected);
+    // At most as many bodies arrive as before doubling. Even if none
+    // arrive, a second such window confirms it's time to back off.
+    for successful in [0, 256] {
+        let budget = small_download_budget();
+        shared_window(&budget, 256, 512).await;
+        shared_window(&budget, successful, 512).await;
+        shared_window(&budget, successful, 256).await;
+        shared_window(&budget, 0, 256).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_bodies_do_not_pay_for_the_next_gradual_step_either() {
+    let budget = small_download_budget();
+    shared_window(&budget, 256, 512).await;
+    // Half again as many successes paid for the doubling. The smaller
+    // step which follows it only added failures.
+    shared_window(&budget, 384, 576).await;
+    shared_window(&budget, 384, 576).await;
+    shared_window(&budget, 384, 512).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -194,7 +211,7 @@ async fn shared_reads_still_outstanding_count_toward_the_average() {
 #[test]
 fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
     let mut policy = Policy {
-        growth: Growth::SmallDownloads,
+        growth: Growth::IfShared,
         ..Policy::default()
     };
     let read = |policy: &mut Policy, limit, time| {

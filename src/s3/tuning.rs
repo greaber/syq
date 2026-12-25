@@ -580,9 +580,10 @@ pub(super) struct Sample {
     /// The average number of requests in flight.
     pub in_flight: f64,
     /// Seconds in flight per unit of work: the finished requests' response
-    /// times over their bytes plus `REQUEST_CREDIT` each.
+    /// times over their bytes plus `REQUEST_CREDIT` each. Zero when
+    /// no request earned any credit.
     pub time: f64,
-    /// Work finished per second as counted, for diagnostics.
+    /// Work finished per second as counted.
     pub rate: f64,
 }
 
@@ -619,8 +620,8 @@ enum Growth {
     #[default]
     Double,
     /// Add an eighth unless small reads show they can share the path.
-    SmallDownloads,
-    /// Always add an eighth, including after backing off.
+    IfShared,
+    /// After backing off, only try an eighth at a time.
     Gradual,
 }
 
@@ -644,7 +645,7 @@ pub(super) struct Policy {
 impl Policy {
     fn start(&mut self, gradual: bool) {
         self.growth = if gradual {
-            Growth::Gradual
+            Growth::IfShared
         } else {
             Growth::Double
         };
@@ -653,14 +654,22 @@ impl Policy {
     pub fn observe(&mut self, limit: usize, max: usize, sample: Sample) -> usize {
         self.decide(limit, max, sample, false)
     }
-    /// Is this window judging a larger step earned by shared reads?
-    fn shared_jump(&self, limit: usize) -> bool {
-        self.growth == Growth::SmallDownloads
-            && self
-                .reference
-                .is_some_and(|before| limit.saturating_sub(before.limit) > before.limit / 8)
-    }
     fn decide(&mut self, limit: usize, max: usize, sample: Sample, sharing: bool) -> usize {
+        // A whole window of failed reads is evidence against an increase.
+        // Give it the same second chance, then undo it. There is no rate
+        // to judge the next step against.
+        if sample.rate == 0.0 {
+            if let Some(before) = self.reference.filter(|p| p.limit < limit) {
+                if self.doubted {
+                    self.growth = Growth::Gradual;
+                    self.doubted = false;
+                    self.reference = None;
+                    return before.limit.min(max);
+                }
+                self.doubted = true;
+            }
+            return limit;
+        }
         if sample.time <= 0.0 || sample.in_flight <= 0.0 {
             return limit;
         }
@@ -673,12 +682,13 @@ impl Policy {
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
             // Judge a jump on shared reads like any other doubling.
             // After backing off we may be restoring a step down instead.
-            let paying =
-                if self.growth == Growth::Double || self.throttled || self.shared_jump(limit) {
-                    PAYING
-                } else {
-                    GRADUAL_PAYING
-                };
+            let jump = self.growth == Growth::IfShared
+                && limit.saturating_sub(before.limit) > (before.limit / 8).max(1);
+            let paying = if self.growth == Growth::Double || self.throttled || jump {
+                PAYING
+            } else {
+                GRADUAL_PAYING
+            };
             match here.elasticity(&before) {
                 Some(paid) if limit > before.limit && paid < paying => {
                     if !self.doubted {
@@ -714,7 +724,7 @@ impl Policy {
             }
             let grown = match self.growth {
                 Growth::Double => (limit * 2).min(double_to),
-                Growth::SmallDownloads if sharing => (limit * 2).min(double_to),
+                Growth::IfShared if sharing => (limit * 2).min(double_to),
                 _ => limit + step,
             };
             grown.min(max).max(limit)
@@ -817,7 +827,7 @@ impl Window {
     /// The window's sample, once it has run long enough to describe the limit.
     fn sample(&self, now: Instant) -> Option<(Sample, Duration)> {
         let elapsed = now.saturating_duration_since(self.start?);
-        if elapsed < SAMPLE || self.work == 0 {
+        if elapsed < SAMPLE {
             return None;
         }
         let seconds = elapsed.as_secs_f64();
@@ -840,7 +850,11 @@ impl Window {
         let spent = if covered { self.responses } else { self.area };
         let sample = Sample {
             in_flight,
-            time: spent / self.work as f64,
+            time: if self.work == 0 {
+                0.0
+            } else {
+                spent / self.work as f64
+            },
             rate: self.work as f64 / seconds,
         };
         Some((
@@ -851,6 +865,9 @@ impl Window {
 }
 
 struct Control {
+    /// Count only completed GETs throughout this batch, including
+    /// after a step back or a refusal ends the larger increases.
+    small_downloads: bool,
     /// The batch's ceiling, within the user's.
     max: usize,
     /// The ceiling the user set, if any.
@@ -863,6 +880,7 @@ struct Control {
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
         Self {
+            small_downloads: false,
             max,
             ceiling,
             policy: Policy::default(),
@@ -993,12 +1011,9 @@ impl State {
         window.completed += 1;
         window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
         window.responses += now.saturating_duration_since(started).as_secs_f64();
-        // A burst of fast failures must not make a jump look profitable.
-        // Count their time, but credit a GET only when its body completed.
-        if permit.bytes.is_some()
-            || place.kind != apart::Kind::Get
-            || !control.policy.shared_jump(limit)
-        {
+        // Score both sides of each change alike. A failed body still
+        // counts towards the time spent.
+        if !control.small_downloads || place.kind != apart::Kind::Get || permit.bytes.is_some() {
             window.work = window
                 .work
                 .saturating_add(permit.bytes.unwrap_or(0).saturating_add(REQUEST_CREDIT));
@@ -1018,7 +1033,8 @@ impl State {
         // Most small reads used a stream beside other streams, yet they
         // still finished in about one round trip. More streams can fill
         // the path without opening a connection for each request.
-        let sharing = control.policy.growth == Growth::SmallDownloads
+        let sharing = control.small_downloads
+            && control.policy.growth == Growth::IfShared
             && limit >= FAR_SMALL_REQUESTS
             && window.shared_reads >= window.completed - window.completed / 8
             && budget.job.get().is_some_and(|job| {
@@ -1609,9 +1625,7 @@ impl Budget {
             return;
         }
         if let Some(control) = &mut self.state.lock().unwrap().control {
-            if control.policy.growth == Growth::Gradual && !control.policy.throttled {
-                control.policy.growth = Growth::SmallDownloads;
-            }
+            control.small_downloads = control.policy.growth == Growth::IfShared;
         }
     }
     /// Short callbacks and requests waiting for signatures can queue

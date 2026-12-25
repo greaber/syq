@@ -583,6 +583,18 @@ async fn an_early_rejection_releases_the_only_stream_without_a_peer_reset() {
     .expect("the rejected upload must free the stream for the next request");
 }
 
+#[test]
+fn comparison_heads_do_not_probe_for_http2() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let head = Request::head("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    OBJECT_SIZE.sync_scope(4, || {
+        assert!(eligible(&head));
+        assert!(pools.choose(&head).is_none());
+    });
+}
+
 #[tokio::test]
 async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
     let (config, trust) = certified();
