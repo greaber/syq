@@ -34,6 +34,7 @@ class Expect:
         self.prune = set()  # what goes once the copy has succeeded
         self.maybe = set()  # what may stay or go
         self.origin = {}  # path -> source path of everything the copy selects
+        self.claims = {}  # path -> all sources of that name, of which `origin` has one
         self.written = set()  # whose contents the copy writes
         self.blocked = set()  # what is in the way of a part of the copy
         self.either = {}  # path -> further sources that are one with the first there
@@ -73,12 +74,13 @@ def tree_ignored(op, rel, is_dir):
 
 def select(op, src):
     """What the command names: {destination path: source path}, the directories pruning looks at,
-    names claimed twice, {destination path: kind} of what is left out, and names of which the
-    destination cannot tell several apart."""
-    wanted, scopes, clashes, left_out, either = {}, [], [], {}, {}
+    names claimed twice, {destination path: kind} of what is left out, names of which the
+    destination cannot tell several apart, and all sources of each name."""
+    wanted, scopes, clashes, left_out, either, claims = {}, [], [], {}, {}, {}
 
     def add(to, path):
         to = op.canon(to)
+        claims.setdefault(to, set()).add(path)
         if to in wanted:
             kinds = {src[path].kind == "dir", src[wanted[to]].kind == "dir"}
             if kinds == {True}:
@@ -95,7 +97,7 @@ def select(op, src):
         for path, to in op.mapping:
             add(join(op.place, to), path)
         scopes.append((op.canon(op.place), b""))
-        return wanted, scopes, clashes, left_out, either
+        return wanted, scopes, clashes, left_out, either, claims
     for form, path in op.sources:
         if form == "in":
             base, target = path, op.place
@@ -121,7 +123,7 @@ def select(op, src):
                 left_out[op.canon(to)] = src[sub].kind
                 continue
             add(to, sub)
-    return wanted, scopes, clashes, left_out, either
+    return wanted, scopes, clashes, left_out, either, claims
 
 
 def same_time(op, a, b):
@@ -147,7 +149,7 @@ def linkable(op, to, new):
 def expect(op, src, dst):
     out = Expect()
     dst = dst or {}
-    wanted, scopes, clashes, left_out, out.either = select(op, src)
+    wanted, scopes, clashes, left_out, out.either, out.claims = select(op, src)
     for path, seen in dst.items():
         out.final[path] = {identity(seen)}
     if clashes and not all(a == b for _, a, b in clashes):

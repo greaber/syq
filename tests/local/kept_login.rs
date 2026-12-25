@@ -34,8 +34,10 @@ if '-G' in words:
     print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
     print('controlpath', control or 'none')
     print('controlmaster', {'yes': 'true', 'no': 'false'}.get(options.get('ControlMaster'), 'auto'))
-    # As with `Match command`.
-    if 'syq-helper-target' in arguments[-1] and os.path.exists(root + '/setup-config'):
+    # Match both the platform probe and the helper upload. Either can
+    # be the first setup command that needs a fresh login.
+    setup = 'syq-helper-target' in arguments[-1] or 'install_umask=' in arguments[-1]
+    if setup and os.path.exists(root + '/setup-config'):
         print(open(root + '/setup-config').read())
     print(open(root + '/config').read())
     for at, word in enumerate(words):
