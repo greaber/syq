@@ -24,11 +24,11 @@ class TestNetwork(unittest.TestCase):
     def test_only_loopback_even_in_a_child(self):
         # No packet needs to leave the machine to test the boundary.
         probe = """
-import os, socket, sys
-from pathlib import Path
+import json, os, socket, subprocess, sys
 assert os.stat('/proc/self/ns/net').st_ino != int(sys.argv[1])
-assert [name for _, name in socket.if_nameindex()
-        if int((Path("/sys/class/net") / name / "flags").read_text(), 16) & 1] == ['lo']
+# The inherited sysfs mount can still describe the host's network.
+links = json.loads(subprocess.check_output(["ip", "-j", "link", "show", "up"]))
+assert [link["ifname"] for link in links] == ["lo"]
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen()
