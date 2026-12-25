@@ -256,14 +256,18 @@ impl Deleter<'_> {
     }
 
     async fn delete_one(&self, target: &Target) -> Outcome {
-        let result = self
+        let send = self
             .client
             .delete_object()
             .bucket(self.bucket)
             .key(&target.key)
             .set_version_id(target.version.clone())
-            .send()
-            .await;
+            .send();
+        let result = if self.individual {
+            super::authorization::deleting(send).await
+        } else {
+            send.await
+        };
         match result {
             Ok(output) => {
                 if target.version.as_deref().is_some_and(|version| {

@@ -29,6 +29,8 @@
         "dry-run",
         "auth-from",
         "coordinate-at",
+        "data-via",
+        "link",
         "rsh",
         "pscope",
         "syq-path",

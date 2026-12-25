@@ -786,11 +786,12 @@ impl Engine {
             if same_metadata(&desired_head, old_head) {
                 // Upload approvals allow changing the current object, not
                 // metadata on an arbitrary historical version.
-                let version = if self.authorization.is_some() {
-                    None
-                } else {
-                    old_head.version_id().map(str::to_owned)
-                };
+                let version =
+                    if self.authorization.is_some() || self.args.storage.authorization.is_some() {
+                        None
+                    } else {
+                        old_head.version_id().map(str::to_owned)
+                    };
                 let mut request = Unsigned::new("PUT", &key).query("tagging", "");
                 if let Some(version) = &version {
                     request = request.query("versionId", version);

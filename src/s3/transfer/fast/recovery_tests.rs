@@ -161,11 +161,16 @@ async fn copy(fault: &'static str, retries: u32, peers: bool, paced: bool) {
 async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool, paced: bool) {
     let dir = crate::test_support::tempdir().unwrap();
     let mut extra = vec!["--integrity-checking=transfer=blake3"];
-    if paced {
+    if paced && fault == "stalled-header-peers" {
+        extra.extend(["--resource-limits", "bandwidth=1GiB"]);
+    } else if paced {
         extra.extend(["--resource-limits", "bandwidth=16KiB"]);
     }
     let mut engine = super::buffer_tests::planning_engine(&extra);
     engine.options.retries = retries;
+    if fault == "paced-link" {
+        engine.options.provider_rate = 16 << 10;
+    }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let connector = Responses {
         size,
@@ -225,7 +230,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
     let root = Arc::new(Root::open(dir.path()).unwrap());
     let path = RelativePath::new(b"destination").unwrap();
     let dropped = Arc::new(Mutex::new(None));
-    let initial = if paced {
+    let initial = if paced && fault != "stalled-header-peers" {
         Some(ByteStream::from(bytes.clone()))
     } else if matches!(fault, "stalled-header" | "stalled-header-peers") {
         None
@@ -284,7 +289,11 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
         2
     } else if fault == "long-pause" {
         usize::from(retries > 0)
-    } else if retries == 0 || !peers || paced || matches!(fault, "uniform" | "slow-trickle") {
+    } else if retries == 0
+        || !peers
+        || paced
+        || matches!(fault, "uniform" | "slow-trickle" | "paced-link")
+    {
         0
     } else if matches!(fault, "truncated" | "throttled") {
         2
@@ -681,6 +690,11 @@ async fn download_throttling_honors_server_delay_before_restarting() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_deliberately_paced_get_is_not_restarted_when_peers_finish() {
+    copy("paced-link", 1, true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn uniformly_slow_or_retry_disabled_reads_are_not_restarted() {
     copy("uniform", 1, true, false).await;
     copy("ok", 0, true, false).await;
@@ -706,6 +720,7 @@ async fn slow_download_making_steady_progress_can_take_hours() {
 #[tokio::test(start_paused = true)]
 async fn stalled_download_headers_recover_from_peers_and_timeout() {
     copy("stalled-header-peers", 1, true, false).await;
+    copy("stalled-header-peers", 1, true, true).await;
     copy("stalled-header", 1, false, false).await;
 }
 

@@ -2308,10 +2308,12 @@ mod storage_signing {
                     &signer,
                     headers,
                     vec![],
+                    4096,
                 );
             }
             let opening = crate::destination::storage::Opening {
                 configuration: signer.configuration.clone(),
+                provider_rate: 4096,
                 headers,
                 write_headers: vec![],
             };
@@ -2327,7 +2329,8 @@ mod storage_signing {
                 &opening,
             )
         });
-        let (authorization, headers, write_headers) = started::open(bucket, local).unwrap();
+        let (authorization, headers, write_headers, rate) = started::open(bucket, local).unwrap();
+        assert_eq!(rate, 4096);
         assert_eq!(headers.len(), 1);
         assert_eq!(
             (headers[0].0.as_str(), headers[0].1.as_str()),

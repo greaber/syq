@@ -867,6 +867,52 @@ fn prepared(authorization: &Authorization) -> usize {
     authorization.state.lock().unwrap().requests.len()
 }
 
+#[tokio::test]
+async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends() {
+    let mut request = approval();
+    request.create_only = false;
+    request.delete = true;
+    request.max_delete = Some(1);
+    let (mut authorization, server) = session_for(request, None);
+    authorization.pair = Some((authorization.relay().unwrap(), false));
+    let authorization = Arc::new(authorization);
+    let delete = || {
+        transport::sign(
+            authorization.clone(),
+            Unsigned::new("DELETE", "allowed/old"),
+        )
+    };
+    deleting(async {
+        let first = delete().await.unwrap();
+        assert!(first == delete().await.unwrap());
+    })
+    .await;
+    // The signer allows just one deletion. Even the second call must work.
+    assert_eq!(prepared(&authorization), 0);
+    // Another operation, even on the same key, still needs approval.
+    assert!(deleting(delete()).await.is_err());
+    drop(authorization);
+    let _ = server.join().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_relay_requests_get_their_own_signatures_without_caching() {
+    let (mut authorization, server) = session(None);
+    authorization.pair = Some((authorization.relay().unwrap(), false));
+    let authorization = Arc::new(authorization);
+    let work = (0..256).map(|i| transport::sign(authorization.clone(), upload(i % 32)));
+    let urls = futures_util::future::try_join_all(work).await.unwrap();
+    for (i, url) in urls.iter().enumerate() {
+        assert!(url::Url::parse(url)
+            .unwrap()
+            .path()
+            .ends_with(&format!("/allowed/{}", i % 32)));
+    }
+    assert_eq!(prepared(&authorization), 0);
+    authorization.finish().await.unwrap();
+    server.join().unwrap().unwrap();
+}
+
 #[test]
 fn exchanges_carry_at_most_the_request_limit() {
     let sizes = |count: usize| -> Vec<usize> {

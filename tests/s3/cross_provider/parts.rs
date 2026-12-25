@@ -151,6 +151,57 @@ fn a_part_accepted_while_it_is_read_fails_the_copy() {
     assert_eq!(state.aborted, ["big.bin"]);
 }
 
+#[test]
+fn an_early_provider_success_at_a_helper_fails_before_pruning() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = source_store(&big());
+    let destination = Store::start("destination-key", &[("backup", "keep", b"stale", &[])]);
+    destination.faults.lock().unwrap().accept_part_early = Some(2);
+    let shell = temp.path().join("remote-shell");
+    executable::write_executable(
+        &shell,
+        br#"#!/bin/sh
+for last do :; done
+exec /bin/sh -c "$last"
+"#,
+        0o755,
+    );
+    // Let the engine read a full part into the tunnel while the last
+    // machine is still sending it to the provider.
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .args([
+            "cp",
+            "--no-progress",
+            "--from",
+            "src://data",
+            "--srcs-in",
+            "logs",
+            "--to",
+            "dst://backup",
+            "--into",
+            ".",
+        ])
+        .args(["--performance-tuning", "s3-part-size=5M", "--prune"])
+        .args(["--data-via", ".", "--data-via", "nearby", "--no-tcp"])
+        .args(["--link", "nearby->dst,bwlimit=4M", "--rsh"])
+        .arg(shell)
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(23), "{text}");
+    assert!(text.contains("before all of it was sent"), "{text}");
+    let state = destination.state.lock().unwrap();
+    assert!(state.completions.is_empty());
+    assert_eq!(state.aborted, ["big.bin"]);
+    assert!(state
+        .log
+        .iter()
+        .all(|r| r.method != "DELETE" || r.query.contains_key("uploadId")));
+}
+
 /// The answer that names an upload can arrive after the copy has failed or was
 /// interrupted. The upload is not lost: it is kept for a rerun, or aborted.
 #[test]

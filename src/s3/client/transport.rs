@@ -53,6 +53,34 @@ use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::whole_object;
 
+/// Keep this distinct through the helper, where only a private error
+/// code crosses the data path. Repeating the PUT can turn a premature
+/// success into a misleading conflict.
+#[derive(Debug)]
+pub(super) struct AcceptedEarly(crate::s3::retry::Permanent);
+
+impl AcceptedEarly {
+    pub(super) fn error() -> ConnectorError {
+        ConnectorError::other(
+            Box::new(Self(crate::s3::retry::Permanent::new(
+                "storage accepted an upload before all of it was sent over HTTP/2",
+            ))),
+            None,
+        )
+    }
+}
+
+impl std::fmt::Display for AcceptedEarly {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, out)
+    }
+}
+impl std::error::Error for AcceptedEarly {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
     http_client_for(Default::default(), None, false)
@@ -70,6 +98,14 @@ pub(in crate::s3) fn http_client_for(
     tls: Option<rustls::ClientConfig>,
     short_of_memory: bool,
 ) -> SharedHttpClient {
+    SharedHttpClient::new(transport(ahead, tls, short_of_memory))
+}
+
+pub(super) fn transport(
+    ahead: Arc<Ahead>,
+    tls: Option<rustls::ClientConfig>,
+    short_of_memory: bool,
+) -> Transport {
     let connect = Connect::new(ahead.clone(), tls, short_of_memory);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     let small = Arc::new(multiplex::Pools::new(connect.clone()));
@@ -88,13 +124,13 @@ pub(in crate::s3) fn http_client_for(
             .pool_max_idle_per_host(idle)
             .build(connect.clone())
     };
-    SharedHttpClient::new(Transport {
+    Transport {
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
         small,
         ahead,
-    })
+    }
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is
@@ -133,10 +169,35 @@ pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Out
     APART.scope((), request)
 }
 
+/// Preserve the copy's connection choice when the pool lives on a
+/// different machine. The provider-side connector still checks whether
+/// an individual request is eligible for multiplexing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pool {
+    Usual,
+    Small,
+    Apart,
+    Fresh,
+}
+
+impl Pool {
+    pub(super) fn current() -> Self {
+        if super::super::tuning::is_second_try() {
+            Self::Fresh
+        } else if APART.try_with(|()| ()).is_ok() {
+            Self::Apart
+        } else if multiplex::small_object() {
+            Self::Small
+        } else {
+            Self::Usual
+        }
+    }
+}
+
 /// The connections that are open, those for requests made [`apart`] by
 /// themselves.
 #[derive(Clone, Debug)]
-struct Transport {
+pub(super) struct Transport {
     usual: legacy::Client<Connect, SdkBody>,
     apart: legacy::Client<Connect, SdkBody>,
     /// Opens a new one for each request.
@@ -155,6 +216,11 @@ impl HttpClient for Transport {
 }
 impl HttpConnector for Transport {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        self.send(request, Pool::current())
+    }
+}
+impl Transport {
+    pub(super) fn send(&self, request: HttpRequest, pool: Pool) -> HttpConnectorFuture {
         let request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(error) => {
@@ -169,10 +235,10 @@ impl HttpConnector for Transport {
                 http::Method::GET | http::Method::HEAD | http::Method::PUT
             )
         });
-        if super::super::tuning::is_second_try() {
+        if pool == Pool::Fresh {
             return http1(&self.fresh, request, None);
         }
-        if APART.try_with(|()| ()).is_ok() {
+        if pool == Pool::Apart {
             return http1(&self.apart, request, None);
         }
         if let Some(turn) = self.small.choose(&request) {

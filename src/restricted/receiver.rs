@@ -35,7 +35,7 @@ const UNVERIFIED_SESSIONS: usize = crate::conn::MAX_CONCURRENT_CONNECTS;
 /// its first refusal halves how many it starts at once, to this share.
 const UNVERIFIED_SESSIONS_PER_SOURCE: usize = UNVERIFIED_SESSIONS / 2;
 /// How long a session has to send its first frame.
-const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest worker ticket (`ssh::ticket_parts`) and results token
 /// (`destination_results::relay::valid_token`) a frame may carry.
 pub(super) const MAX_TICKET_BYTES: usize = 128;
@@ -52,7 +52,7 @@ pub(super) const MAX_FRAME_BUILD_BYTES: usize = 255;
 /// The largest first frame a session may send: a coordinating source's two
 /// signed directives, the destination's entry key, its token and width, and
 /// the frame's magic, build, kind and field lengths.
-pub(super) const MAX_ADMISSION_BYTES: usize = FRAME_MAGIC.len()
+pub(crate) const MAX_ADMISSION_BYTES: usize = FRAME_MAGIC.len()
     + 1
     + MAX_FRAME_BUILD_BYTES
     + 1

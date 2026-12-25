@@ -1033,7 +1033,10 @@ fn select_copy(
     if let Some(selection) = send::select(args)? {
         return Ok(Some(selection));
     }
-    if args.route.coordinate_at == crate::cli::CoordinateAt::Local {
+    if args.route.coordinate_at == crate::cli::CoordinateAt::Local
+        || !args.route.file_paths.is_empty()
+        || args.route.relay
+    {
         return Ok(None);
     }
     // A helper handoff carries the already selected, identity-checked receiver.

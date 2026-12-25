@@ -304,6 +304,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 "auth_from" | "rsh" | "syq_path" | "no_bootstrap" | "no_tcp" | "no_udp"
                 | "no_tcp_encryption" | "tcp_ports" | "tcp_congestion" | "pscope" | "compress"
                 | "no_compress" => "SSH and transport",
+                "data_via" | "link" => "Data path",
                 "coordinate_at"
                 | "detach"
                 | "peer_auth"
@@ -441,6 +442,8 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "tcp_congestion"
         | "pscope"
         | "no_compress"
+        | "data_via"
+        | "link"
         | "coordinate_at"
         | "detach"
         | "peer_auth"
