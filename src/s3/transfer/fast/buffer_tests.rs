@@ -556,8 +556,62 @@ fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
     }
 }
 
+#[test]
+fn streamed_downloads_leave_room_for_files_as_requests_grow() {
+    if !in_own_process("streamed_downloads_leave_room_for_files_as_requests_grow") {
+        return;
+    }
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    limits.rlim_cur = limits.rlim_cur.min(112);
+    crate::fsops::set_nofile_limits(&limits).unwrap();
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(100));
+    let requests = &engine.tuning.requests;
+    let room = tuning::DownloadRoom::current();
+    let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur).unwrap();
+    let limit = ((limits.rlim_cur as usize).saturating_sub(open) / 3).max(1);
+    for size in [1 << 20, 4 << 20] {
+        let workers = engine
+            .object_workers(std::iter::repeat_n(size, 72))
+            .unwrap();
+        assert_eq!(workers.objects, limit);
+        assert_eq!(requests.capacity(), limit);
+
+        // The same objects are discovered a page at a time. Even with
+        // more files open now, the original allowance still applies.
+        let _held = [(); 3].map(|_| std::fs::File::open(".").unwrap());
+        let mut mix = Mix::default();
+        engine.count(&mut mix, 4096);
+        engine.go_on_with(&mix, room, false);
+        assert_eq!(requests.capacity(), room.capacity(4096, &engine.args));
+        engine.count(&mut mix, size);
+        engine.go_on_with(&mix, room, false);
+        assert_eq!(requests.capacity(), limit);
+        assert_eq!(requests.objects(), Some(limit));
+    }
+
+    // Neither a comparison nor a preview opens destination files.
+    let sizes = || std::iter::repeat_n(1 << 20, 72);
+    let comparison = engine.comparison_workers(sizes()).unwrap();
+    assert_eq!(comparison.objects, 256);
+    let preview = planning_engine(&["--dry-run"]);
+    assert_eq!(preview.object_workers(sizes()).unwrap().objects, 256);
+
+    for (setting, objects, slots) in [("s3-requests=48", 256, 48), ("s3-objects=48", 48, 256)] {
+        let fixed = planning_engine(&["--performance-tuning", setting]);
+        let workers = fixed.object_workers(sizes()).unwrap();
+        assert_eq!(workers.objects, objects);
+        assert_eq!(fixed.tuning.request_capacity(), slots);
+        let mut mix = Mix::default();
+        fixed.count(&mut mix, 1 << 20);
+        fixed.go_on_with(&mix, room, false);
+        assert_eq!(fixed.tuning.requests.objects(), Some(objects));
+        assert_eq!(fixed.tuning.request_capacity(), slots);
+    }
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
-/// sockets and opens, only small uploads fail; other copies keep the usual
+/// sockets and opens, only small uploads fail. Small downloads keep the usual
 /// ceiling.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {
@@ -1308,6 +1362,8 @@ async fn tiny_downloads_keep_requests_busy_while_the_files_are_written() {
 
 #[tokio::test]
 async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
+    // As at startup, leave enough descriptors to reach the payload ceiling.
+    crate::raise_nofile();
     let engine = planning_engine(&[]);
     engine.tuning.observe_control(Duration::from_millis(100));
     let concurrency = engine
