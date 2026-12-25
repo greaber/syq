@@ -463,7 +463,7 @@ fn bandwidth_limited_copies_send_only_the_small_files_that_differ() {
 }
 
 /// The byte counts `--stats` printed for `label`.
-fn stats_bytes(out: &Output, label: &str) -> u64 {
+pub(super) fn stats_bytes(out: &Output, label: &str) -> u64 {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
         .lines()

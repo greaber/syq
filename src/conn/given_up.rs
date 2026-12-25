@@ -5,10 +5,16 @@
 
 use crate::proto::Request;
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The ones to one receiver, by the numbers it gave them.
+/// The number of the next connection that can be given up.
+pub(super) fn next_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The ones to one receiver, by their numbers.
 #[derive(Debug, Default)]
 pub(crate) struct GivenUp {
     numbers: Mutex<Vec<u64>>,
@@ -77,6 +83,10 @@ impl Membership {
             given_up: given_up.clone(),
             number,
         });
+    }
+
+    pub(super) fn number(&self) -> Option<u64> {
+        self.itself.as_ref().map(|itself| itself.number)
     }
 
     pub(super) fn itself(&self) -> Option<Replaced> {

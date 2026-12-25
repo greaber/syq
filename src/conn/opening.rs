@@ -1,7 +1,7 @@
 //! Data connections that are used before the server has said that they are open.
 //!
-//! The answer to a connection's Hello takes a round trip. A worker that downloads
-//! does not wait for it: what it asks for follows the Hello at once. By then the
+//! The answer to a connection's Hello takes a round trip. A copy's worker does not
+//! wait for it: what it asks for, or sends, follows the Hello at once. By then the
 //! path is known to work, from the probes. So that the server does not accept the
 //! connection is rare, but it can happen, and then
 //!
@@ -12,7 +12,9 @@
 //! - the next connection goes another way, or the copy fails, as if the worker had
 //!   waited (`Endpoint::failed_to_open`).
 //!
-//! All that such a worker asks of the server is to read, which can be repeated.
+//! What such a worker asked for can still be on its way to the server then. Reading
+//! can be repeated. Of what a receiver would change, it does nothing any more once
+//! others have named the connection to it (`given_up`).
 
 use super::*;
 use std::sync::Arc;
@@ -56,7 +58,7 @@ pub(super) fn begin(
     role: ConnectionRole,
     unopened: Unopened,
 ) -> Result<RemoteConn> {
-    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    conn.send_hello(compress, token, role)?;
     conn.deferred.pending.push_back(Deferred::Hello);
     conn.deferred.hello = Some(unopened);
     Ok(conn)
@@ -147,21 +149,17 @@ impl RemoteSpec {
 }
 
 impl Endpoint {
-    /// [`Self::connect_with_sources`] for a worker that goes on if the connection
-    /// turns out not to work (`Conn::unopened`).
+    /// A connection for a worker that goes on if it turns out not to work
+    /// (`Conn::unopened`).
     /// `turn` is as [`Self::failed_to_open`] said, if that was asked before.
-    pub(crate) fn connect_source_worker(
+    pub(crate) fn connect_worker(
         &self,
         compress: bool,
-        roots: Vec<RegisteredSourceRoot>,
+        role: ConnectionRole,
         first_worker: bool,
         turn: Option<usize>,
         setups: &Arc<WorkerSetups>,
     ) -> Result<Box<dyn Conn>> {
-        let role = ConnectionRole::SourceWorker {
-            roots,
-            send_budget: None,
-        };
         let wanted = Wanted {
             compress,
             role,
@@ -279,6 +277,47 @@ mod tests {
         ));
     }
 
+    /// What it carried may still arrive there.
+    #[test]
+    fn a_receivers_connection_that_does_not_open_is_given_up_by_its_number() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let info = found(listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read_exact(&mut [0; 4]).unwrap();
+            let mut reader = FrameReader::new(RecordReader::new(socket, None));
+            reader.read_msg::<Request>().unwrap()
+        });
+        let spec = RemoteSpec::local_receiver(false);
+        let role = ConnectionRole::DestinationWorker {
+            destination: None,
+            copy_sources: Vec::new(),
+        };
+        let wanted = Wanted {
+            compress: false,
+            role,
+            unanswered: true,
+            turn: None,
+        };
+        let mut conn = spec.connect_data(&info, wanted).unwrap().unwrap();
+        let Request::Hello {
+            number: Some(number),
+            ..
+        } = server.join().unwrap()
+        else {
+            panic!("it has no number");
+        };
+        let mut other = given_up::Membership::new(&spec.given_up);
+        assert!(other.news().is_none());
+        assert!(conn.recv().is_err());
+        assert!(conn.unopened().is_some());
+        let news = other.news();
+        assert!(
+            matches!(&news, Some(Request::GaveUp(numbers)) if *numbers == [number]),
+            "{news:?}"
+        );
+    }
+
     #[test]
     fn nothing_is_asked_for_in_plain_text_before_that() {
         let (port, _, server) = server(vec![Serves::NotAtAll]);
@@ -286,6 +325,57 @@ mod tests {
         assert!(!may_be_unanswered(&info));
         info.key = Some(vec![0; crate::tcp_records::KEY_LEN]);
         assert!(may_be_unanswered(&info));
+        server.join().unwrap();
+    }
+
+    /// A server that has stopped reads nothing, so there is an end to what can be on
+    /// its way there.
+    #[test]
+    fn requests_that_wait_for_room_end_when_there_is_no_answer_in_time() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let started = std::time::Instant::now();
+        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
+        let (stopped, _) = listener.accept().unwrap();
+        // What it still sends does not give it more time.
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(udp::HELLO_WAIT * 3 / 4);
+            let output = RecordWriter::new(&stopped, None);
+            let _ = FrameWriter::new(output, false).write_preamble();
+            stopped
+        });
+        let request = || Request::StatMany {
+            paths: vec![vec![b'x'; 1000]; 1000],
+            sources: None,
+            follow: false,
+        };
+        let in_time = || started.elapsed() < udp::HELLO_WAIT * 7 / 4;
+        let error = loop {
+            if let Err(error) = conn.send(request()) {
+                break error;
+            }
+            assert!(in_time());
+        };
+        assert!(in_time(), "{:?}", started.elapsed());
+        let reason = format!("{error:#}");
+        assert!(reason.contains("too long to answer"), "{reason}");
+        assert!(conn.unopened().is_some());
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_is_open_has_no_time_limit() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
+        let (mut idle, _) = listener.accept().unwrap();
+        let server = std::thread::spawn(move || {
+            idle.read_exact(&mut [0; 4]).unwrap();
+            let mut output = FrameWriter::new(RecordWriter::new(&idle, None), false);
+            output.write_msg(&super::super::tests::hello_ok()).unwrap();
+            std::thread::sleep(udp::HELLO_WAIT * 5 / 4);
+            output.write_msg(&Response::Ok).unwrap();
+        });
+        let answer = conn.call(Request::ConfigureHashing(Default::default()));
+        assert!(matches!(answer, Ok(Response::Ok)), "{answer:?}");
         server.join().unwrap();
     }
 

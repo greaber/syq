@@ -303,6 +303,7 @@ impl StageScope {
 impl Drop for StageScope {
     fn drop(&mut self) {
         release_stages(self.0);
+        crate::server::forget_connections(self.0);
     }
 }
 
@@ -1257,11 +1258,6 @@ impl FsOps {
         // lock of this one.
         let ended = !self.whole_unit_writes || file.metadata()?.len() == end;
         Ok(ended.then_some(found))
-    }
-
-    /// This connection's number, which no other in this process has.
-    pub(crate) fn stage_connection(&self) -> u64 {
-        self.stage_connection
     }
 
     /// Set this to end what this connection is doing.

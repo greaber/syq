@@ -157,7 +157,6 @@ pub(super) mod tests {
                         platform: String::new(),
                         supports_confined_socket_nodes: false,
                         ssh_worker_ticket: None,
-                        number: None,
                     };
                     writer.write_msg(&answer).unwrap();
                 }

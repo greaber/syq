@@ -125,6 +125,7 @@ fn source_block_must_match_the_requested_range() {
 
 #[derive(Default)]
 struct PipelineState {
+    waited_until_open: bool,
     requests: Vec<Request>,
     sent_at: Vec<std::time::Instant>,
     replies: std::collections::VecDeque<Response>,
@@ -292,6 +293,10 @@ impl PipelineConn {
 }
 
 impl Conn for PipelineConn {
+    fn wait_until_open(&mut self) -> Result<()> {
+        self.0.lock().unwrap().waited_until_open = true;
+        Ok(())
+    }
     fn replaceable(&self) -> Option<&crate::conn::Replaceable> {
         self.0.lock().unwrap().replaceable
     }
@@ -695,6 +700,7 @@ fn pipeline_worker(
         expressions: Default::default(),
         update: false,
         ignore_existing: false,
+        publishes_conditionally: false,
         preserve_existing_directory_metadata: false,
         existing: false,
         operator_symlink_policy: OperatorSymlinkPolicy::Refuse,
@@ -2447,6 +2453,38 @@ fn cancelled_range_drains_without_reporting_or_publishing_an_innocent_file() {
         .iter()
         .all(|r| matches!(r, Request::WriteRange { .. })));
     assert_eq!(worker.progress.errors.load(Relaxed), 0);
+}
+
+/// What it does first may not be possible twice, or be of no use without the rest.
+#[test]
+fn a_worker_waits_until_its_connections_are_open_only_if_it_matters() {
+    // In place, update in place, and on a condition: whether it waits for either.
+    for (what, waits) in [
+        ([false, false, false], (false, false)),
+        ([true, false, false], (true, true)),
+        ([false, true, false], (true, true)),
+        ([false, false, true], (false, true)),
+    ] {
+        let state = || {
+            Arc::new(Mutex::new(PipelineState {
+                replies: [Response::Ok].into(),
+                ..Default::default()
+            }))
+        };
+        let (src, dst) = (state(), state());
+        let sched = Arc::new(Sched::new(512, 8192));
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &src, &dst, false);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        [
+            opts.inplace,
+            opts.inplace_update,
+            opts.publishes_conditionally,
+        ] = what;
+        worker.run(None).unwrap();
+        let waited = |state: &Mutex<PipelineState>| state.lock().unwrap().waited_until_open;
+        assert_eq!((waited(&src), waited(&dst)), waits, "{what:?}");
+    }
 }
 
 #[test]

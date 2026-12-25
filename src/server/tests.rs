@@ -308,6 +308,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
                 destination: None,
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -611,6 +612,20 @@ struct TestWorker {
 
 impl TestWorker {
     fn new(authority: &Arc<crate::restricted::RestrictedAuthority>, gate: &Arc<Gate>) -> Self {
+        static NUMBERS: AtomicU32 = AtomicU32::new(1);
+        let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
+        let mut worker = Self::unanswered(authority, gate, number.into());
+        let answer = worker.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(answer, Response::HelloOk { .. }), "{answer:?}");
+        worker
+    }
+
+    /// One whose client has not seen the answer to its Hello yet.
+    fn unanswered(
+        authority: &Arc<crate::restricted::RestrictedAuthority>,
+        gate: &Arc<Gate>,
+        its_number: u64,
+    ) -> Self {
         let (socket, served) = tcp_test_pair();
         let (authority, gate) = (authority.clone(), gate.clone());
         let server = std::thread::spawn(move || {
@@ -624,17 +639,17 @@ impl TestWorker {
                 },
             )
         });
-        let mut reader = FrameReader::new(socket.try_clone().unwrap());
+        let reader = FrameReader::new(socket.try_clone().unwrap());
         let mut writer = FrameWriter::new(socket, true);
-        writer.write_msg(&tcp_test_hello(b"")).unwrap();
-        let hello = reader.read_msg::<Response>().unwrap();
-        let Response::HelloOk { number, .. } = hello else {
-            panic!("{hello:?}");
-        };
+        let mut hello = tcp_test_hello(b"");
+        if let Request::Hello { number, .. } = &mut hello {
+            *number = Some(its_number);
+        }
+        writer.write_msg(&hello).unwrap();
         Self {
             reader,
             writer,
-            number: number.unwrap(),
+            number: its_number,
             server,
         }
     }
@@ -723,6 +738,33 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     }
     slow.server.join().unwrap().unwrap();
     assert!(std::fs::read(&partial).unwrap() == [new, [0; BLOCK]].concat());
+}
+
+/// A client can begin to use a connection before that is answered, and give it up. All
+/// of it can still arrive after others have done its work.
+#[test]
+fn a_connection_that_arrives_after_it_was_given_up_changes_nothing() {
+    let root = crate::test_support::tempdir().unwrap();
+    let authority = crate::restricted::tests::time_preserving_test_authority(root.path());
+    let authority = Arc::new(authority);
+    let target = root.path().join("target");
+    let put = |data: &[u8]| small_put(&target, data);
+    let mut other = TestWorker::new(&authority, &Arc::default());
+    let late = u64::MAX;
+    let gave_up = Request::GaveUp(vec![late]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&put(b"new")).unwrap();
+    let written = other.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(written, Response::Applied(_)), "{written:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+    let mut worker = TestWorker::unanswered(&authority, &Arc::default(), late);
+    // The server may have ended it already.
+    let _ = worker.writer.write_msg(&put(b"old"));
+    assert!(worker.reader.read_msg::<Response>().is_err());
+    let error = worker.server.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("gave this connection up"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
 }
 
 /// A client that still listens would blame the file for it.
@@ -846,6 +888,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
                     destination: None,
                     copy_sources: Vec::new(),
                 },
+                number: None,
             })
             .unwrap();
         (socket, reader, writer)
@@ -1243,6 +1286,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1383,6 +1427,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1626,6 +1671,7 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
                 }),
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1702,6 +1748,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1722,6 +1769,7 @@ fn tcp_test_hello(token: &[u8]) -> Request {
             destination: None,
             copy_sources: Vec::new(),
         },
+        number: None,
     }
 }
 
@@ -1818,6 +1866,7 @@ fn a_refused_tcp_connection_ends_in_order() {
         debug: false,
         token: b"refused".to_vec(),
         role: ConnectionRole::Control,
+        number: None,
     };
     requests.write_msg(&hello).unwrap();
     let serving = {
@@ -1848,6 +1897,23 @@ fn a_refused_tcp_connection_ends_in_order() {
     let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
     let reply: Response = FrameReader::new(records).read_msg().unwrap();
     assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
+}
+
+/// Such as the reason why the peer refused it.
+#[test]
+fn what_arrived_before_a_connection_ended_can_be_read_within_the_time_limit() {
+    let (ours, mut peer) = tcp_test_pair();
+    peer.write_all(b"why").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    ours.shutdown(std::net::Shutdown::Write).unwrap();
+    // Until both ends know that.
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    let (pending, until) = (Arc::new(AtomicBool::new(true)), Instant::now());
+    let until = until + Duration::from_secs(20);
+    let mut reader = HandshakeReader::new(ours, pending, until, "late").on_socket();
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    assert_eq!(all, b"why");
 }
 
 /// The server reads on after a refusal only for a client that authenticated on that
@@ -2091,6 +2157,7 @@ fn authenticated_worker(port: u16, token: &[u8]) -> std::result::Result<TcpStrea
             destination: None,
             copy_sources: Vec::new(),
         },
+        number: None,
     })?;
     match reader.read_msg::<Response>()? {
         Response::HelloOk { .. } => Ok(socket),
@@ -2236,6 +2303,7 @@ fn stream_worker_rebinds_only_live_files_from_its_original_session() {
                 ticket: read.clone(),
                 settings: Settings::default(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2429,6 +2497,7 @@ fn a_receiver_ends_after_the_workers_handed_to_it_report_their_end() {
                 }),
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2517,6 +2586,7 @@ fn a_scan_without_a_registered_source_or_destination_root_is_refused() {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2645,6 +2715,7 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
+        number: None,
     });
     assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
     let selected = ask(Request::CheckOperatorDirectory {
@@ -2801,6 +2872,7 @@ impl TestControl {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         });
         assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
         control
@@ -3049,6 +3121,7 @@ fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         })
         .unwrap();
     let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();
