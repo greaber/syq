@@ -44,7 +44,7 @@ if '-G' in words:
     sys.exit()
 
 def log(*line):
-    print(*line, file=open(root + '/ssh.log', 'a'), flush=True)
+    print(*line, file=open(root + '/' + os.environ['FAKE_SSH_LOG'], 'a'), flush=True)
 
 def fetch_connection():
     if 'ProxyCommand' not in options:
@@ -191,6 +191,7 @@ stricthostkeychecking accept-new",
             .env("TMPDIR", self.t.runtime())
             .env("XDG_RUNTIME_DIR", self.t.path("missing"))
             .env("FAKE_ROOT", self.t.path(""))
+            .env("FAKE_SSH_LOG", "ssh.log")
             .env("SYQ_NO_UPDATE_CHECK", "1")
             .env("SYQ_TEST_SSH_SCRIPT", "1")
             .env("SYQ_TEST_KEPT_LOGIN_SECONDS", "60")
@@ -241,7 +242,11 @@ stricthostkeychecking accept-new",
     }
 
     fn logged(&self) -> Vec<String> {
-        let log = self.t.path("ssh.log");
+        self.logged_in("ssh.log")
+    }
+
+    fn logged_in(&self, name: &str) -> Vec<String> {
+        let log = self.t.path(name);
         let lines = fs::read_to_string(&log).unwrap_or_default();
         let _ = fs::remove_file(log);
         lines.lines().map(|line| line.trim().to_owned()).collect()
@@ -378,7 +383,14 @@ fn an_interrupted_copy_from_a_pipe_ends_its_login() {
         let mut log = server.logged();
         log.retain(|line| line != "another login");
         assert_eq!(log, ["joins", "joins", "is told to end"], "{output:?}");
-        assert_eq!(server.copy(|_| ()), [KEPT]);
+        // A worker already starting its own login can log it even after
+        // the interrupted command exits. Give the next command its own
+        // log so it still has to make exactly one fresh, kept login.
+        let late = server.copy(|command| {
+            command.env("FAKE_SSH_LOG", "next.log");
+        });
+        assert!(late.iter().all(|line| line == "another login"), "{late:?}");
+        assert_eq!(server.logged_in("next.log"), [KEPT]);
     }
 }
 
