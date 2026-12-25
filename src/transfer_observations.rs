@@ -347,6 +347,8 @@ pub(crate) struct RemoteSample {
     pub final_tcp: Mutex<Option<crate::proto::TcpSocketStats>>,
     /// How many bytes went through the connection's ssh, if it has one.
     pub carried: Arc<std::sync::atomic::AtomicU64>,
+    /// When the first and the last answer came.
+    answered: Mutex<Option<(Instant, Instant)>>,
 }
 impl RemoteSample {
     pub(crate) fn of(carried: Arc<std::sync::atomic::AtomicU64>) -> Self {
@@ -354,6 +356,18 @@ impl RemoteSample {
             carried,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn answered(&self, at: Instant) {
+        let mut answered = self.answered.lock().unwrap();
+        answered.get_or_insert((at, at)).1 = at;
+    }
+
+    /// From the first answer to the last. How long the connection has been open
+    /// says less: one that is silent is found dead only after a long time.
+    pub(crate) fn worked_for(&self) -> std::time::Duration {
+        let answered = *self.answered.lock().unwrap();
+        answered.map_or_else(Default::default, |(first, last)| last - first)
     }
 
     pub(crate) fn update(&self, snapshot: ServerSnapshot) {

@@ -573,3 +573,136 @@ fn a_worker_that_reaches_another_machine_logs_in_again() {
         assert_eq!(helpers.lines().count(), 3, "{pull} {limits}: {helpers}");
     }
 }
+
+/// Whenever `marker` is gone, the copy's connection is lost as the server has
+/// carried out its next request of this kind. A lost patch goes on as ranges,
+/// so the file is written in those from the start, and each is small enough to
+/// be answered soon.
+#[cfg(debug_assertions)]
+fn losing_connections(t: &Tmp, pull: bool, request: &str) -> Command {
+    let mut command = copy_with_helpers(t, "", pull, "bandwidth=3M,workers=1");
+    let ranges = request == "write";
+    command
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
+        .env("SYQ_TEST_DROP_MARKER", t.path("marker"))
+        .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
+        .args(ranges.then_some("--performance-tuning=copy-path=ranges,request-size=64K"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Wait until the copy's worker has connected for the `nth` time.
+#[cfg(debug_assertions)]
+fn wait_for_connection(t: &Tmp, child: &mut std::process::Child, nth: usize) {
+    wait_for("a connection", Duration::from_secs(60), || {
+        assert!(child.try_wait().unwrap().is_none(), "the copy has ended");
+        let events = fs::read_to_string(t.path("events")).unwrap_or_default();
+        events.matches("connected 0 ").count() >= nth
+    });
+}
+
+/// Lose the connection four times, each time after it has worked for a while.
+#[cfg(debug_assertions)]
+fn outlasts_losses(pull: bool, request: &str, files: usize) {
+    const LOSSES: usize = 4;
+    let t = Tmp::new();
+    let size = (6 << 20) / files;
+    for i in 0..files {
+        write(&t.path(&format!("src/f{i}")), &prng(size, i as u64));
+    }
+    write(&t.path("marker"), b"");
+    let mut child = losing_connections(&t, pull, request)
+        .env("SYQ_TEST_STEADY_CONNECTION_MS", "20")
+        .start()
+        .unwrap();
+    for nth in 1..=LOSSES {
+        wait_for_connection(&t, &mut child, nth);
+        std::thread::sleep(Duration::from_millis(300));
+        fs::remove_file(t.path("marker")).unwrap();
+        wait_for("the loss", Duration::from_secs(60), || {
+            t.path("marker").exists()
+        });
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(60));
+    assert_output_ok(&out);
+    let stderr = stderr_of(&out);
+    let reopened = stderr
+        .matches("connection dropped; reopening in 1s")
+        .count();
+    assert_eq!(reopened, LOSSES, "{stderr}");
+    for i in 0..files {
+        let copied = read(&t.path(&format!("dst/f{i}")));
+        assert!(copied == prng(size, i as u64), "f{i}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_upload_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(false, "write", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_download_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(true, "read", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_upload_of_small_files_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(false, "put-small-batch", 2000);
+}
+
+/// A connection that never works for long is lost three times at most.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_ends_when_its_connection_is_lost_soon_again_and_again() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(8 << 20, 4173));
+    let child = losing_connections(&t, false, "write").start().unwrap();
+    for loss in 1..=3 {
+        wait_for("the loss", Duration::from_secs(60), || {
+            t.path("marker").exists()
+        });
+        if loss < 3 {
+            fs::remove_file(t.path("marker")).unwrap();
+        }
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = stderr_of(&out);
+    let reopened = stderr.matches("connection dropped; reopening").count();
+    assert_eq!(reopened, 2, "{stderr}");
+}
+
+/// Nor does it work while it is silent, however long it stays open.
+#[cfg(debug_assertions)]
+#[test]
+fn a_connection_that_went_silent_has_not_worked_until_it_was_lost() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(8 << 20, 4174));
+    write(&t.path("marker"), b"");
+    let mut child = losing_connections(&t, true, "read")
+        .env("SYQ_TEST_STEADY_CONNECTION_MS", "2000")
+        .start()
+        .unwrap();
+    for nth in 1..=3 {
+        wait_for_connection(&t, &mut child, nth);
+        let helpers = fs::read_to_string(t.path("helpers")).unwrap();
+        // The first one serves the control connection.
+        assert_eq!(helpers.lines().count(), nth + 1, "{helpers}");
+        let helper = helpers.lines().last().unwrap().parse().unwrap();
+        if nth == 3 {
+            // It answers at first.
+            std::thread::sleep(Duration::from_millis(300));
+            unsafe { libc::kill(helper, libc::SIGSTOP) };
+            std::thread::sleep(Duration::from_millis(2500));
+            assert!(child.try_wait().unwrap().is_none(), "the copy has ended");
+        }
+        unsafe { libc::kill(helper, libc::SIGKILL) };
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
