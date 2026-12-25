@@ -4215,7 +4215,7 @@ impl Engine {
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            self.source_head(&job.key, ask_checksums)
+            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
                 .await?
                 .map(|(object, _)| object)
                 .inspect(|object| self.learn(object, clock))

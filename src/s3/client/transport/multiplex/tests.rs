@@ -584,6 +584,78 @@ async fn an_early_rejection_releases_the_only_stream_without_a_peer_reset() {
 }
 
 #[tokio::test]
+async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
+    let (config, trust) = certified();
+    let client = for_copy(trust);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let server = async {
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let stream = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut connection = h2::server::handshake(stream).await.unwrap();
+        let (request, mut list) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), Method::GET);
+        list.send_response(http::Response::new(()), true).unwrap();
+        for status in [200, 404, 200] {
+            let (request, mut reply) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::HEAD);
+            assert_eq!(
+                request.uri().path_and_query().unwrap(),
+                "/bucket/file?versionId=x"
+            );
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-length", "4096")
+                .header("x-amz-version-id", "x")
+                .body(())
+                .unwrap();
+            reply.send_response(response, true).unwrap();
+        }
+        connection.accept().await
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        for status in [200, 404, 200] {
+            let head = Request::head(format!("{base}/file?versionId=x"))
+                .body(SdkBody::empty())
+                .unwrap();
+            assert!(!eligible(&head));
+            assert!(!OBJECT_SIZE.sync_scope(SMALL + 1, || eligible(&head)));
+            let response = whole_object(4096, async {
+                connector.call(HttpRequest::try_from(head).unwrap()).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers().get("content-length"), Some("4096"));
+            assert_eq!(response.headers().get("x-amz-version-id"), Some("x"));
+            assert_eq!(response.body().content_length(), Some(0));
+            assert!(ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap()
+                .into_bytes()
+                .is_empty());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = server => panic!("connection closed before the checks finished"),
+            _ = requests => (),
+        }
+    })
+    .await
+    .expect("comparison HEADs must reuse the one accepted connection");
+}
+
+#[tokio::test]
 async fn first_listing_hands_an_http1_connection_back_for_reuse() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     for alpn in [vec![b"http/1.1".to_vec()], vec![]] {
