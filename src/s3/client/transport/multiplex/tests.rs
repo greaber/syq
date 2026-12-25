@@ -363,7 +363,7 @@ async fn the_first_uploads_can_spread_over_already_open_connections() {
     let spare = socket(1);
     origin.spread_uploads(|| Some((spare.clone(), Duration::from_millis(120))));
     assert_eq!(spare.busy.load(Relaxed), 0);
-    assert!(Arc::ptr_eq(&origin.best().unwrap(), &spare));
+    assert!(matches!(origin.best(true), Choice::Ready(socket) if Arc::ptr_eq(&socket, &spare)));
     assert!(spare
         .available
         .get()
@@ -410,6 +410,104 @@ async fn a_full_connection_waits_for_the_others_to_receive_settings() {
     let turn = choose();
     assert!(turn.wait.is_some());
     assert!(turn.opening.is_none());
+}
+
+/// The listing got its SETTINGS first. Most of the other sockets can
+/// already send one PUT each but cannot yet take a second.
+#[tokio::test(start_paused = true)]
+async fn uploads_wait_for_settings_before_queueing_on_the_listing_connection() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let choose = |method| {
+        let request = Request::builder()
+            .method(method)
+            .uri("https://example.test/a")
+            .header("content-length", "4")
+            .body(SdkBody::empty())
+            .unwrap();
+        OBJECT_SIZE.sync_scope(4, || pools.choose(&request).unwrap())
+    };
+    let origin = choose(Method::GET).origin.clone();
+    let mut connections = Vec::new();
+    for i in 0..8 {
+        let (wire, peer) = tokio::io::duplex(8192);
+        let (sender, driver) = h2::client::Builder::new()
+            .initial_max_send_streams(if i == 0 { 33 } else { 1 })
+            .handshake(wire)
+            .await
+            .unwrap();
+        connections.push((peer, driver));
+        let busy = if i == 0 { 32 } else { 1 };
+        let mut state = origin.lock().unwrap();
+        state.setup = Duration::from_millis(100);
+        state.active += busy;
+        state.ready.push(Arc::new(Socket {
+            available: OnceLock::new(),
+            sender,
+            responded: AtomicBool::new(i == 0),
+            busy: AtomicUsize::new(busy),
+            retired: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+        }));
+    }
+    let ready = origin.lock().unwrap().ready.clone();
+    for method in [Method::GET, Method::HEAD] {
+        let turn = choose(method);
+        assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &ready[0]));
+    }
+    let mut turn = choose(Method::PUT);
+    assert!(turn.opening.is_none() && turn.socket.is_none());
+    let (wake, wait) = turn.wait.take().unwrap();
+    let start = Instant::now();
+    turn.socket = turn.spare(wake, wait, true).await;
+    assert!(Instant::now() - start >= wait);
+    assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &ready[0]));
+    drop(turn);
+
+    // A socket that frees its first slot can take the upload immediately.
+    let mut turn = choose(Method::PUT);
+    let (wake, wait) = turn.wait.take().unwrap();
+    let start = Instant::now();
+    turn.socket = {
+        let spare = turn.spare(wake.clone(), wait, true);
+        tokio::pin!(spare);
+        assert!(futures_util::poll!(&mut spare).is_pending());
+        ready[1].busy.store(0, Relaxed);
+        wake.wake();
+        spare.await
+    };
+    assert!(Instant::now() - start < wait);
+    assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &ready[1]));
+    drop(turn);
+    ready[1].busy.store(1, Relaxed);
+
+    // Both requests queue behind the last stream. The PUT declines
+    // that stream when it frees, but the HEAD must still wake up.
+    let last = choose(Method::GET);
+    let mut put = choose(Method::PUT);
+    let mut head = choose(Method::HEAD);
+    let (wake_put, wait_put) = put.wait.take().unwrap();
+    let (wake_head, wait_head) = head.wait.take().unwrap();
+    head.socket = {
+        let upload = put.spare(wake_put, wait_put, true);
+        let read = head.spare(wake_head, wait_head, false);
+        tokio::pin!(upload, read);
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        assert!(futures_util::poll!(&mut read).is_pending());
+        drop(last);
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        read.await
+    };
+    assert!(Instant::now() - start < wait_head);
+    assert!(Arc::ptr_eq(head.socket.as_ref().unwrap(), &ready[0]));
+    drop(head);
+    drop(put);
+
+    // A reply confirms the limit of one. No need to wait any longer.
+    for socket in &ready[1..] {
+        socket.responded.store(true, Relaxed);
+    }
+    let turn = choose(Method::PUT);
+    assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &ready[0]));
 }
 
 #[test]
