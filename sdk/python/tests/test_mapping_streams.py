@@ -431,6 +431,38 @@ for i in range(12):
         self.assertEqual(len(errors), 1, records)
         self.assertEqual((result.exit_code, result.errors), (1, 1))
 
+    def test_unavailable_helper_settles_file_and_storage_copies(self):
+        import io
+        import json
+        path = self.root / "source"
+        path.write_bytes(b"source")
+        for destination in ("store", "s3://bucket"):
+            with self.subTest(destination=destination):
+                saved = io.BytesIO()
+                result = self.client.cp(path, to=destination, data_via="offline", rsh="/bin/false",
+                                        into="copies", results=saved, check=False)
+                records = [json.loads(line) for line in saved.getvalue().splitlines()]
+                errors = [record for record in records if record["type"] == "error"]
+                self.assertEqual(len(errors), 1, records)
+                self.assertIn("offline", str(errors[0]))
+                self.assertEqual((result.exit_code, result.errors), (1, 1))
+
+    def test_unavailable_helper_reports_a_copy_error_before_starting_callbacks(self):
+        import io
+        import json
+        invoked = []
+        saved = io.BytesIO()
+        result = self.client.cp(mapping=[
+            syq.MappingEntry(syq.StreamSource(lambda out: invoked.append(True)), "entry"),
+        ], to="store", data_via="offline", rsh="/bin/false", into=self.root,
+            results=saved, check=False)
+        records = [json.loads(line) for line in saved.getvalue().splitlines()]
+        errors = [record for record in records if record["type"] == "error"]
+        self.assertEqual(len(errors), 1, records)
+        self.assertIn("offline", str(errors[0]))
+        self.assertEqual((result.exit_code, result.errors), (1, 1))
+        self.assertEqual(invoked, [])
+
     def test_consumer_eof_validates_transfer_and_normal_early_return_drains(self):
         target = self.root / "source"
         target.write_bytes(b"x" * 1024 * 1024)

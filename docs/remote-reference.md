@@ -175,6 +175,44 @@ from hostA with its own credentials:
 syq cp --coordinate-at dst --peer-auth own-credentials --from hostA data --to hostB --into /archive
 ```
 
+## Data path connections
+
+[Choose a data path](copy-files.md#choose-where-the-data-travels) for
+`syq cp` by naming the intermediate machines. Each must run the same syq
+build. Name each machine once. The endpoint labels `src` and `dst` are
+reserved for `--link`. A link must join two neighbors in source-to-destination
+order. You can set each option once on each link.
+
+The default between syq machines is `transport=auto`. Syq tries encrypted TCP,
+then tries the reverse direction if needed. On a connection from this
+machine to its neighbor, syq can use its existing SSH login if neither
+direction works. A reverse connection can open a temporary TCP listener
+on this machine's network interfaces. Syq authenticates the connection
+before transferring data. To require SSH, use `transport=ssh` on that link or
+`--no-tcp` throughout. An SSH link between other machines requires one to
+reach the other with its own noninteractive SSH access to the same account
+that runs syq there.
+Syq doesn't forward your agent for this. A data path doesn't use UDP.
+
+With the default restricted copy between two SSH servers, your machine
+logs in to both and to the named helpers. The source still needs the
+restricted destination's approval for each copy. With
+`--peer-auth own-credentials` or `--rsh` on a copy run by the source, the
+source needs its own access to the helpers and the destination.
+`--data-via .` uses the invoking machine's logins on the two sides.
+It can't enforce `--receiver-max-entries` or `--receiver-max-bytes`, so
+syq refuses that combination. Between storage and a server, an SSH link
+from `.` starts a separate noninteractive login. These SSH links work
+without TCP forwarding.
+
+Use an attached copy. Explicit paths aren't available with `--detach`,
+`--peer-auth broker`, `--peer-auth full-agent`, an unencrypted TCP
+connection, a URL download, or a copy performed inside one storage service.
+A path involving a filesystem on a server needs SSH access.
+A receiving machine named as a filesystem endpoint or approving a
+filesystem login can't authorize an additional helper. Storage signing
+with `--auth-from @NAME` is separate.
+
 ## Detached copies
 
 `--detach` keeps the copy running after your command exits, and cannot use

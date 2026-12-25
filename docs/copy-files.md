@@ -155,6 +155,62 @@ Other routes use the same options:
 Copies to and from servers compress data in transit. Use `--no-compress` to
 compare its effect on CPU use and copy speed.
 
+## Choose where the data travels
+
+Use `--data-via HOST` on `syq cp` to send the data through a machine
+you can reach with SSH. For example, put a machine close to an S3-compatible
+storage service to handle many small objects there. These commands copy the
+contents of `dataset` in either direction, keeping each file a separate object.
+
+```sh
+syq cp --from s3://bucket/dataset --data-via nearby --into dataset
+syq cp --srcs-in dataset --data-via nearby --to s3://bucket/dataset
+```
+
+Syq streams the data through the helper. It needs memory for work in progress
+and may need space to [install syq](install.md#automatic-installation-on-ssh-servers).
+It needs no disk space for a copy of the dataset. Choose a helper you trust
+with the contents, names and [storage requests](security.md#data-paths).
+Check the cost of moving data between the machines and the storage service.
+
+Repeat `--data-via` in order from source to destination. For a copy between
+two remote endpoints, use `.` for the machine where you start syq.
+
+```sh
+syq cp --from hostA --srcs-in data --data-via . --to hostB --into /archive
+syq cp --from hostA --srcs-in data --data-via west --data-via east \
+  --to hostB --into /archive
+```
+
+You can leave the connections to syq. To choose a transport or limit
+the bandwidth on one link, name its two ends with `--link`. Use `src` for the
+source, `dst` for the destination and the name from `--data-via` for a helper.
+Quote the argument so the shell doesn't treat `>` as redirection.
+
+```sh
+syq cp --from hostA --srcs-in data --data-via west --data-via east \
+  --to hostB --into /archive \
+  --link 'west->east,transport=tcp' --link 'east->dst,bwlimit=100M'
+```
+
+- `transport=tcp` requires encrypted TCP between those two syq machines.
+  `transport=ssh` uses SSH. Syq can make the connection in either direction.
+  See [Connection requirements](remote-reference.md#data-path-connections).
+- `bwlimit` takes the same units as [`--bwlimit`](commands/cp.md#connections-and-remote-execution).
+  You can put both settings on a link, separated by a comma.
+  Storage links use the service's HTTP or HTTPS endpoint and accept only
+  a bandwidth limit. On a syq link the limit includes framing. Each storage
+  limit applies to that service's request and response bodies together,
+  so headers and network buffering can affect the rate you observe. A
+  slow link can reduce simultaneous storage requests, even when you set
+  a higher count, to keep requests from timing out in the queue.
+- You can also set `--link 'src->dst,transport=ssh'` without a helper.
+  If syq cannot use a link, the copy fails. It never skips a helper.
+
+The route says where file data travels. The machine you type the command
+on can still set up connections, authorize work and collect results.
+Use `--data-via` and `--link` with the default `--coordinate-at auto`.
+
 <a id="output-and-diagnostics"></a>
 <a id="performance-and-time-limits"></a>
 

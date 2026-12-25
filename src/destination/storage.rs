@@ -1,12 +1,17 @@
-//! Storage signing sessions end once every request is signed: before an upload
-//! moves data, and while a download already copies. Closing receiving after
-//! preparation cannot revoke already issued provider bearer capabilities.
+//! A storage signing session ends once every request is signed. A relay
+//! between services signs as it copies. Closing receiving after preparation
+//! cannot revoke already issued provider bearer capabilities.
 use super::*;
 use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
+
+mod relay;
+pub(crate) use relay::Relay;
 
 #[derive(Serialize, Deserialize)]
 enum SigningRequest {
     Sign(Vec<Unsigned>),
+    /// Only on a private session for a relay between services.
+    SignSource(Vec<Unsigned>),
     Finish,
 }
 #[derive(Serialize, Deserialize)]
@@ -61,6 +66,8 @@ fn connect_registered(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Opening {
     pub configuration: Configuration,
+    /// Applied by the process making the provider connection.
+    pub provider_rate: u64,
     /// The command's `--s3-header` and `--s3-write-header` values, which the
     /// server sends with its own requests. They can hold secrets such as an
     /// encryption key, so they travel here rather than on the server's
@@ -78,16 +85,50 @@ pub(crate) fn serve_started_copy(
     signer: &Signer,
     headers: Vec<(String, String)>,
     write_headers: Vec<(String, String)>,
+    provider_rate: u64,
 ) -> Result<Option<String>> {
     write_message(
         stream,
         &Opening {
             configuration: signer.configuration.clone(),
+            provider_rate,
             headers,
             write_headers,
         },
     )?;
     serve_signing(stream, signer, || false)
+}
+
+/// Two independent authorities. Even when both bucket names are the same,
+/// a read request on the source can never authorize a destination write.
+pub(crate) fn serve_relay(
+    stream: &mut (impl Read + Write),
+    destination: &Signer,
+    source: &Signer,
+    headers: Vec<(String, String)>,
+    write_headers: Vec<(String, String)>,
+    source_headers: Vec<(String, String)>,
+    rates: (u64, u64),
+) -> Result<Option<String>> {
+    write_message(
+        stream,
+        &Opening {
+            configuration: destination.configuration.clone(),
+            provider_rate: rates.0,
+            headers,
+            write_headers,
+        },
+    )?;
+    write_message(
+        stream,
+        &Opening {
+            configuration: source.configuration.clone(),
+            provider_rate: rates.1,
+            headers: source_headers,
+            write_headers: Vec::new(),
+        },
+    )?;
+    serve(stream, destination, Some(source), || false)
 }
 
 /// How long a receiving machine may send nothing while it owes answers to
@@ -126,6 +167,7 @@ pub(crate) fn relay_started_copy(
                     let request: SigningRequest = read_message(&mut requests)?;
                     let (answers, last) = match &request {
                         SigningRequest::Sign(requests) => (requests.len() as u64, false),
+                        SigningRequest::SignSource(_) => bail!("unexpected second storage service"),
                         SigningRequest::Finish => (1, true),
                     };
                     owed.fetch_add(answers, Ordering::AcqRel);
@@ -387,6 +429,15 @@ pub(crate) fn serve_signing(
     signer: &Signer,
     receiving_stopped: impl Fn() -> bool,
 ) -> Result<Option<String>> {
+    serve(stream, signer, None, receiving_stopped)
+}
+
+fn serve(
+    stream: &mut (impl Read + Write),
+    destination: &Signer,
+    source: Option<&Signer>,
+    receiving_stopped: impl Fn() -> bool,
+) -> Result<Option<String>> {
     loop {
         // Once approved, queued bytes are valid pipelined requests. The
         // approval-phase probe treats those bytes as cancellation; rely on
@@ -395,30 +446,35 @@ pub(crate) fn serve_signing(
             !receiving_stopped(),
             "storage authorization cancelled during preparation"
         );
-        match read_message(stream)? {
-            SigningRequest::Sign(requests) => match (|| -> Result<Vec<String>> {
-                anyhow::ensure!(requests.len() <= 128, "oversized storage signing batch");
-                requests
-                    .iter()
-                    .map(|request| signer.sign(request))
-                    .collect()
-            })() {
-                Ok(urls) => {
-                    for range in batches(&urls, |batch| {
-                        serde_json::to_vec(&SigningReply::Signed(batch.to_vec()))
-                    })? {
-                        write_message(stream, &SigningReply::Signed(urls[range].to_vec()))?;
-                    }
-                }
-                Err(error) => {
-                    let refusal = error.to_string();
-                    write_message(stream, &SigningReply::Error(refusal.clone()))?;
-                    return Ok(Some(refusal));
-                }
-            },
+        let (signer, requests) = match read_message(stream)? {
+            SigningRequest::Sign(requests) => (destination, requests),
+            SigningRequest::SignSource(requests) => (
+                source.context("unexpected second storage service")?,
+                requests,
+            ),
             SigningRequest::Finish => {
                 write_message(stream, &SigningReply::Finished)?;
                 return Ok(None);
+            }
+        };
+        match (|| -> Result<Vec<String>> {
+            anyhow::ensure!(requests.len() <= 128, "oversized storage signing batch");
+            requests
+                .iter()
+                .map(|request| signer.sign(request))
+                .collect()
+        })() {
+            Ok(urls) => {
+                for range in batches(&urls, |batch| {
+                    serde_json::to_vec(&SigningReply::Signed(batch.to_vec()))
+                })? {
+                    write_message(stream, &SigningReply::Signed(urls[range].to_vec()))?;
+                }
+            }
+            Err(error) => {
+                let refusal = error.to_string();
+                write_message(stream, &SigningReply::Error(refusal.clone()))?;
+                return Ok(Some(refusal));
             }
         }
     }
@@ -635,6 +691,7 @@ mod pipeline_tests {
                 "laptop",
                 &Opening {
                     configuration: Signer::fixture(approval()).configuration,
+                    provider_rate: 0,
                     headers: vec![("x-amz-storage-class".into(), "STANDARD_IA".into())],
                     write_headers: vec![],
                 },
@@ -770,6 +827,7 @@ mod pipeline_tests {
                 "laptop",
                 &Opening {
                     configuration: Signer::fixture(approval()).configuration,
+                    provider_rate: 0,
                     headers: vec![],
                     write_headers: vec![],
                 },

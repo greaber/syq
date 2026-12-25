@@ -1133,8 +1133,12 @@ pub(crate) fn prepare_receiver_ssh(
         .transpose()?;
     if let Some(key) = &entry_key {
         crate::restricted::parse_entry_key(key)?;
-        // The copy's directive follows the key; this coordinator presents
-        // it to the receiver as the first frame of its control connection.
+    }
+    if entry_key.is_some()
+        || args.route.delegated && args.route.path.is_none() && !args.route.file_paths.is_empty()
+    {
+        // A routed receiver already has its own authenticated login. It
+        // needs exactly the same directive, without the SSH private key.
         let length = args
             .receiver
             .directive_stdin
@@ -1851,7 +1855,22 @@ pub(crate) fn coordinator_arguments(
         // helper, SSH or TCP options. This machine's endpoint, region,
         // profile and headers stay here: its signer applies them, and the
         // headers reach the coordinator on the signing session.
-        remote.push(format!("--s3-retries={}", storage.retries));
+        if let Some(source) = storage.for_source() {
+            for (name, enabled) in args.storage.metadata.options() {
+                if enabled {
+                    remote.push(format!("--copy-metadata={name}"));
+                }
+            }
+            remote.push(format!(
+                "--s3-retries={}={}",
+                storage.prefix, storage.retries
+            ));
+            remote.push(format!("--s3-retries={}={}", source.prefix, source.retries));
+            remote.push("--from".into());
+            remote.push(srcs[0].host.clone().context("missing source service")?);
+        } else {
+            remote.push(format!("--s3-retries={}", storage.retries));
+        }
         if let Some(version) = &storage.source_version {
             remote.push(format!("--s3-version-id={version}"));
         }
@@ -1979,6 +1998,13 @@ pub(crate) fn run_storage(
         .split_last()
         .context("storage copy has no destination")?;
     let server_is_destination = dst.is_ssh_server();
+    if crate::data_path::storage_engine(args).is_some() {
+        anyhow::ensure!(
+            args.mapping.input.is_none() && args.mapping.parsed.is_none(),
+            "cannot delegate a streaming storage mapping to a remote helper"
+        );
+        return run_remote(args, srcs, dst, false, results);
+    }
     anyhow::ensure!(
         args.storage.options.is_some()
             && args.native.interface == Interface::NativeCp
@@ -2027,7 +2053,11 @@ fn run_remote(
             CommandSources::Listed(srcs.len(), Some(option)),
         )?;
     }
-    let coordinator = if coordinator_at_dst { dst } else { &srcs[0] };
+    let remote_helper = crate::data_path::storage_engine(args);
+    let coordinator =
+        remote_helper
+            .as_ref()
+            .unwrap_or(if coordinator_at_dst { dst } else { &srcs[0] });
     let peer = if coordinator_at_dst { &srcs[0] } else { dst };
     let rsh = parse_rsh(&args.rsh)?;
     let coordinator_host = coordinator.host.clone().unwrap();
@@ -2040,16 +2070,20 @@ fn run_remote(
     // the SSH session starts: this machine, or the receiving machine the
     // command names with --auth-from, once it has approved the request.
     let signer = storage
-        .map(|_| {
-            let request = crate::s3::authorization::started::request(args)?;
+        .map(|options| {
+            let (request, source) =
+                crate::s3::authorization::started::Authority::for_copy(args, options)?;
             let name =
                 crate::s3::authorization::started::receiving_machine(args).map(str::to_owned);
-            let credentials = storage.and_then(|options| options.credentials.clone());
+            anyhow::ensure!(
+                source.is_none() || name.is_none(),
+                "a copy between services uses the credentials for each service"
+            );
             let signer = std::sync::Arc::new(StorageSigner::default());
             let prepared = signer.clone();
             std::thread::Builder::new()
                 .name("storage-signer".into())
-                .spawn(move || prepared.prepare(request, name, credentials))
+                .spawn(move || prepared.prepare(request, name, source))
                 .context("start the storage signer")?;
             anyhow::Ok(signer)
         })
@@ -2065,6 +2099,7 @@ fn run_remote(
     let mut restricted_grant = None;
     // The enrollment the restricted destination's copy was signed for.
     let mut signed_enrollment = None;
+    let mut path_receiver = None;
     // The restricted destination's results: who signs them and which copy.
     let mut destination_results = None;
     let default_ssh_agent_policy = if args.rsh.is_some() {
@@ -2154,6 +2189,7 @@ fn run_remote(
             restricted_destination_path = Some(prepared.destination);
             restricted_grant = Some(prepared.directive);
             signed_enrollment = Some(prepared.enrollment_id);
+            path_receiver = Some((prepared.enrollment_id.to_string(), prepared.generation));
             // A detached copy has no one to relay the destination's results
             // to: its log on the coordinator is its record.
             destination_results = (!args.route.detach)
@@ -2225,6 +2261,7 @@ fn run_remote(
             "--receiver-max-entries and --receiver-max-bytes limit a restricted copy, but this copy logs in to the destination normally rather than through its restricted receiver"
         );
     }
+    let path = crate::data_path::RemotePath::new(args, coordinator, peer, path_receiver)?;
     let coordinator_target = endpoint_display(coordinator);
     let rsh = coordinator_rsh(&rsh, entry_key.is_some());
     let spec = if matches!(
@@ -2242,6 +2279,7 @@ fn run_remote(
         spec
     } else {
         crate::conn::RemoteSpec {
+            file_path: None,
             snapshots: Default::default(),
             local_process: false,
             user: coordinator.user.clone(),
@@ -2333,10 +2371,14 @@ fn run_remote(
                 .to_string(),
         ));
     }
-    let (receiver_environment, directive) = receiver_inputs(
+    let (mut receiver_environment, directive) = receiver_inputs(
         restricted_grant.as_deref(),
         entry_key.as_deref().map(Vec::as_slice),
     )?;
+    if path.is_some() {
+        receiver_environment.retain(|(name, _)| *name != ENTRY_KEY_STDIN);
+        receiver_known_hosts = None;
+    }
     internal_environment.extend(receiver_environment);
     // A coordinator of this build, which also signed the copy, is refused
     // for its build only when the receiver runs another: this machine's
@@ -2389,11 +2431,11 @@ fn run_remote(
         "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
         coordinator_target.clone(),
     ));
-    if args.copy_policy.moving {
-        // A move's copy runs as this machine's syq planned it: options a
-        // server's environment adds, such as --dry-run or --where, would
-        // change it unseen before `syq mv` removes the sources. Empty values
-        // leave the command line unchanged in every release.
+    if args.copy_policy.moving || args.route.path.is_some() {
+        // A move or a routed copy runs as this machine's syq planned it.
+        // A server's defaults such as --dry-run or --where could change
+        // what gets copied, even before a move removes the sources.
+        // Empty values leave the command line unchanged in every release.
         for (_, variable) in crate::cli::EnvironmentOptions::VARIABLES {
             internal_environment.push((variable, String::new()));
         }
@@ -2419,6 +2461,13 @@ fn run_remote(
             (coordinator_at_dst, same_host),
             command,
         )?;
+        if path.is_some() {
+            remote.insert(0, crate::data_path::ENGINE.to_owned());
+        } else if storage.is_none() {
+            if let Some(path) = &args.route.path {
+                path.append(&mut remote);
+            }
+        }
         if args.route.detach {
             // Detached: keep a text log without a live progress display.
             remote.retain(|a| {
@@ -2575,8 +2624,9 @@ fn run_remote(
     if !args.quiet {
         if storage.is_some() {
             crate::output::diagnostic!(
-                "syq: running on {coordinator_host}, which exchanges file data with {} directly; {} signs its storage requests",
+                "syq: running on {coordinator_host}, which exchanges file data with {}{}; {} signs its storage requests",
                 peer.host.as_deref().unwrap_or("storage"),
+                if path.is_some() { " over the selected data path" } else { " directly" },
                 match crate::s3::authorization::started::receiving_machine(args) {
                     Some(name) => format!("@{name}"),
                     None => "this machine".into(),
@@ -2615,12 +2665,34 @@ fn run_remote(
                     requests,
                     crate::s3::authorization::started::header_pairs(&options.headers),
                     crate::s3::authorization::started::header_pairs(&options.write_headers),
+                    options.source_service.as_ref().map(|source| {
+                        crate::s3::authorization::started::header_pairs(&source.headers)
+                    }),
+                    (options.provider_rate, options.source_rate),
                 ))
+            })
+            .transpose()?;
+        let endpoint = signer
+            .as_ref()
+            .filter(|_| path.is_some())
+            .map(|signer| {
+                let authority = signer
+                    .wait(&ended)
+                    .context("storage signing ended before the copy started")?
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                Ok::<_, anyhow::Error>(match authority {
+                    StorageAuthority::Here(signer, _) => signer.configuration.endpoint.as_str(),
+                    StorageAuthority::Named { configuration, .. } => {
+                        configuration.endpoint.as_str()
+                    }
+                })
             })
             .transpose()?;
         let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
             cmd.stdin(
                 if follow_requester
+                    || path.is_some()
                     || args.mapping.contents.is_some()
                     || entry_key.is_some()
                     || sources_input.is_some()
@@ -2635,13 +2707,29 @@ fn run_remote(
                 cmd.stdout(Stdio::piped());
             }
         })?;
+        let _path = if let Some(path) = &path {
+            let identified = match crate::data_path::identify_helper(&mut child) {
+                Ok(Some(status)) => return Ok((status, relay)),
+                other => other,
+            };
+            match identified.and_then(|_| path.start(args, &mut child, endpoint)) {
+                Ok(lifetime) => Some(lifetime),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error).context("establish the selected data path");
+                }
+            }
+        } else {
+            None
+        };
         // Read stdout while sending the manifest, including for large manifests
         // and setup errors. Reuse the same bytes if helper bootstrap retries.
         // When the coordinator follows this process, keep its input open
         // after the marker until the coordinator has exited.
         let input = child.stdin.take().map(|mut stdin| {
             let mapping = args.mapping.contents.clone();
-            let entry_key = entry_key.clone();
+            let entry_key = entry_key.clone().filter(|_| path.is_none());
             let directive = directive.clone();
             let sources = sources_input.clone();
             let quiet = args.quiet;
@@ -2653,8 +2741,10 @@ fn run_remote(
                 if let Some(sources) = sources {
                     stdin.write_all(&sources)?;
                 }
-                if let (Some(key), Some(directive)) = (entry_key, directive) {
+                if let Some(key) = entry_key {
                     stdin.write_all(&key)?;
+                }
+                if let Some(directive) = directive {
                     stdin.write_all(&directive)?;
                 }
                 if let Some(mapping) = mapping {
@@ -2666,7 +2756,7 @@ fn run_remote(
                 // Without the marker the coordinator only stops following;
                 // failing to write it must not fail the copy.
                 let _ = stdin.write_all(&[REQUESTER_MARKER]);
-                let Some((signer, ended, requests, headers, write_headers)) = signing else {
+                let Some((signer, ended, requests, headers, write_headers, source_headers, rates)) = signing else {
                     return Ok::<_, std::io::Error>(Some(stdin));
                 };
                 // An SSH command that has already ended needs no signer:
@@ -2681,7 +2771,7 @@ fn run_remote(
                     replies: stdin,
                 };
                 let served = match signer {
-                    StorageAuthority::Here(signer) => {
+                    StorageAuthority::Here(signer, source) => {
                         if !quiet {
                             if let Some(notice) =
                                 crate::s3::authorization::started::early_expiry_notice(
@@ -2691,12 +2781,16 @@ fn run_remote(
                                 crate::output::diagnostic!("syq: {notice}");
                             }
                         }
-                        crate::destination::storage::serve_started_copy(
-                            &mut session,
-                            signer,
-                            headers,
-                            write_headers,
-                        )
+                        if let Some(source) = source {
+                            crate::destination::storage::serve_relay(
+                                &mut session, signer, source, headers, write_headers,
+                                source_headers.expect("a relay has two services"), rates
+                            )
+                        } else {
+                            crate::destination::storage::serve_started_copy(
+                                &mut session, signer, headers, write_headers, rates.0,
+                            )
+                        }
                         .map(|refusal| {
                             refusal.map(|refusal| format!("refused to sign a storage request from the server: {refusal}"))
                         })
@@ -2715,6 +2809,7 @@ fn run_remote(
                             name,
                             &crate::destination::storage::Opening {
                                 configuration: configuration.clone(),
+                                provider_rate: rates.0,
                                 headers,
                                 write_headers,
                             },
@@ -3298,7 +3393,10 @@ fn wait_for_requester_loss(
 enum StorageAuthority {
     /// This machine, with its own credentials. The command typed here is
     /// the approval.
-    Here(Box<crate::s3::authorization::Signer>),
+    Here(
+        Box<crate::s3::authorization::Signer>,
+        Option<Box<crate::s3::authorization::Signer>>,
+    ),
     /// The receiving machine `name`, which approved the request over
     /// `connection` and holds the credentials. This machine passes the
     /// server's signing messages to it.
@@ -3324,15 +3422,17 @@ impl StorageSigner {
     /// sign, and wake whoever waits for it.
     fn prepare(
         &self,
-        request: crate::s3::authorization::Request,
+        request: crate::s3::authorization::started::Authority,
         name: Option<String>,
-        credentials: Option<crate::s3::prefix::Credentials>,
+        source: Option<crate::s3::authorization::started::Authority>,
     ) {
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match name {
-                None => crate::s3::authorization::started::signer(request, credentials)
-                    .map(|signer| StorageAuthority::Here(Box::new(signer))),
-                Some(name) => crate::destination::storage::connect(&name, request).map(
+                None => request.sign().and_then(|signer| {
+                    let source = source.map(|source| source.sign()).transpose()?;
+                    Ok(StorageAuthority::Here(signer, source))
+                }),
+                Some(name) => crate::destination::storage::connect(&name, request.request).map(
                     |(connection, configuration)| StorageAuthority::Named {
                         name,
                         connection,

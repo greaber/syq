@@ -28,10 +28,14 @@ REMOTE = '/tmp/syq-server-storage'
 PAYLOAD = b'server-storage!!' * (1024 * 1024)
 
 
+def storage_options(endpoint=None):
+    return ['--s3-profile', 'server-storage-test', '--s3-endpoint', endpoint or ENDPOINT,
+            '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0']
+
+
 def syq(arguments, *, ok=True, endpoint=None, timeout=120):
     """Run `syq cp` on the runner, which signs with the fixture's profile."""
-    command = ['syq', 'cp', '--s3-profile', 'server-storage-test', '--s3-endpoint', endpoint or ENDPOINT,
-               '--s3-region', 'us-east-1', '--no-progress', '--s3-retries=0', *arguments]
+    command = ['syq', 'cp', *storage_options(endpoint), *arguments]
     result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, env=profile_only())
     assert (result.returncode == 0) == ok, (command, result)
     assert 'X-Amz-Signature' not in result.stdout + result.stderr, 'a signed URL reached the output'
@@ -58,6 +62,122 @@ def server_copies():
     """The processes of storage copies on the source server: the copy and
     the shell that started it."""
     return lab.remote('source', "pgrep -u syq -f -- 'cp --delegated-operands-b6[4]' || true").split()
+
+
+def data_paths(root, prefix):
+    """Keep signing on the runner. Both SSH servers lack storage keys."""
+    for host in ('source', 'destination'):
+        lab.remote(host, 'test ! -e ~/.aws/credentials && test -z "${AWS_ACCESS_KEY_ID:-}"')
+    print('case: many small objects, empty and multipart files through two helpers', flush=True)
+    tree = root / 'small'
+    tree.mkdir()
+    (tree / 'nested').mkdir()
+    for index in range(257):
+        (tree / 'nested' / str(index)).write_bytes(os.urandom(4096))
+    (tree / 'empty').write_bytes(b'')
+    (tree / 'large').write_bytes(PAYLOAD + b'end')
+    keys = prefix + '/through'
+    via = ['--data-via', 'source', '--data-via', 'destination', '--link',
+           'source->destination,transport=tcp']
+    upload = ['--srcs-in', str(tree), *via, '--to', 's3://' + BUCKET, '--into', keys]
+    syq([*upload, '--dry-run'])
+    assert not checks.listing(keys)
+    syq(upload)
+    assert checks.request('GET', keys + '/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
+    restored = root / 'restored'
+    syq(['--from', 's3://' + BUCKET, '--srcs-in', keys, *via, '--link', 'destination->dst,transport=ssh',
+         '--into', str(restored)])
+    for item in tree.rglob('*'):
+        if item.is_file():
+            assert (restored / item.relative_to(tree)).read_bytes() == item.read_bytes(), item
+
+    print('case: storage pipes and stream mappings through two helpers', flush=True)
+    key = prefix + '/pipe'
+    payload = (tree / 'nested/17').read_bytes()
+    common = ['syq', 'cp', *storage_options(), *via, '--quiet']
+    subprocess.run([*common, '--src-fd', '0', '--to', 's3://' + BUCKET, '--as', key,
+                    '--link', 'destination->dst,bwlimit=8M'],
+                   env=profile_only(), input=payload, check=True, timeout=60)
+    result = subprocess.run([*common, '--from', 's3://' + BUCKET, key, '--as-fd', '1',
+                             '--link', 'src->source,bwlimit=8M'],
+                            env=profile_only(), stdout=subprocess.PIPE, check=True, timeout=60)
+    assert result.stdout == payload
+    spec = importlib.util.spec_from_file_location('stream_checks', '/usr/local/libexec/syq-test-stream-mappings.py')
+    streams = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(streams)
+    stream_keys = prefix + '/mapping'
+    payloads = [b'', os.urandom(16385), PAYLOAD] + [os.urandom(4096) for _ in range(32)]
+    upload = [*storage_options(), *via, '--to', 's3://' + BUCKET, '--into', stream_keys]
+    download = [*storage_options(), *via, '--from', 's3://' + BUCKET + '/' + stream_keys]
+    streams.run(root, True, upload, payloads, pipeline=True, env=profile_only())
+    streams.run(root, True, [*upload, '--if-exists=keep'], payloads, skipped=True, pipeline=True, env=profile_only())
+    streams.run(root, True, upload, [b'partial', b'bad'], abort=True, pipeline=True, env=profile_only())
+    streams.run(root, False, download, payloads, pipeline=True, env=profile_only())
+
+    print('case: an SSH endpoint uses a separate storage helper in both directions', flush=True)
+    syq(['--from', 'source', '--srcs-in', REMOTE + '/dataset', '--data-via', 'destination',
+         '--to', 's3://' + BUCKET, '--into', prefix + '/routed'])
+    syq(['--from', 's3://' + BUCKET, '--srcs-in', prefix + '/routed', '--data-via', 'destination',
+         '--to', 'source', '--into', REMOTE + '/routed'])
+    assert lab.remote('source', f'cat {REMOTE}/routed/sub/small') == 'small\n'
+    assert lab.remote('source', f'sha256sum {REMOTE}/routed/large').split()[0] == hashlib.sha256(PAYLOAD).hexdigest()
+
+    print('case: an SSH-only link through the invoking machine', flush=True)
+    syq(['--from', 'source', REMOTE + '/dataset/sub/small', '--data-via', '.', '--no-tcp',
+         '--to', 's3://' + BUCKET, '--as', prefix + '/through-ssh'])
+    assert checks.request('GET', prefix + '/through-ssh')[1] == b'small\n'
+    syq(['--from', 's3://' + BUCKET, prefix + '/through-ssh', '--data-via', '.', '--no-tcp',
+         '--to', 'source', '--as', REMOTE + '/through-ssh'])
+    assert lab.remote('source', f'cat {REMOTE}/through-ssh') == 'small\n'
+
+    print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
+    command = ['syq', 'cp', '--from', 'left://' + BUCKET, *via, '--no-progress']
+    for service in ('left', 'right'):
+        command.extend(['--s3-profile', service + '=server-storage-test', '--s3-region', service + '=us-east-1',
+                        '--s3-endpoint', service + '=' + ENDPOINT, '--s3-retries', service + '=0'])
+    def between(selection, destination, *arguments, success=True):
+        result = subprocess.run([*command, *selection, '--to', 'right://' + BUCKET,
+                                 '--into', destination, *arguments], env=profile_only(), text=True,
+                                capture_output=True, timeout=120)
+        assert 'X-Amz-Signature' not in result.stdout + result.stderr
+        assert (result.returncode == 0) == success, result.stderr
+
+    between(['--srcs-in', keys], prefix + '/other')
+    assert checks.request('GET', prefix + '/other/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
+    assert checks.request('GET', prefix + '/other/large')[1] == PAYLOAD + b'end'
+
+    print('case: a storage mapping must not turn into a whole-prefix copy', flush=True)
+    selected, target = prefix + '/selection', prefix + '/mapped'
+    checks.request('PUT', selected + '/one', b'one')
+    checks.request('PUT', selected + '/two', b'two')
+    manifest = root / 'selected.ndjson'
+    def path(name):
+        return {'encoding': 'utf-8', 'value': name}
+
+    mapping = ['-C', selected, '--mapping', str(manifest)]
+    between(mapping, target, success=False)
+    manifest.write_text(json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n')
+    between(mapping, target, success=False)
+    assert not checks.listing(target)
+    between(mapping, target, '--data-via', '.')
+    assert checks.request('GET', target + '/chosen')[1] == b'one'
+    assert len(checks.listing(target)) == 1
+
+    print('case: metadata, tags and scoped deletion between services', flush=True)
+    checks.request('PUT', selected + '/one', b'one', headers={
+        'content-type': 'application/x-routed', 'x-amz-meta-kind': 'example', 'x-amz-tagging': 'color=blue',
+    })
+    for mode in ('--prune', '--prune-before'):
+        stale = target + '/stale'
+        checks.request('PUT', stale, b'stale')
+        between(['--srcs-in', selected], target, '--copy-metadata=tags,user-metadata,content-type', mode)
+        absent(stale)
+        headers = checks.request('HEAD', target + '/one')[0]
+        headers = {k.lower(): v for k, v in headers.items()}
+        assert headers.get('x-amz-meta-kind') == 'example'
+        assert headers.get('content-type') == 'application/x-routed'
+        tags = checks.request('GET', target + '/one', query={'tagging': ''})[1]
+        assert b'<Key>color</Key>' in tags and b'<Value>blue</Value>' in tags
 
 
 with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
@@ -123,6 +243,8 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
             assert lab.remote('source', f'sha256sum {REMOTE}/restored/large').split()[0] == expected
             assert lab.remote('source', f'cat {REMOTE}/restored/sub/small') == 'small\n'
             assert not Path(REMOTE).exists(), 'the runner received file data'
+
+            data_paths(root, prefix)
 
             print('case: a server asking for another prefix gets nothing signed', flush=True)
             # A server whose syq copies into "other" in place of the last
@@ -217,11 +339,11 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 lab.run('syq', 'persist', 'connect', 'source')
                 lab.run('syq', 'persist', 'receive', 'wait', 'source', '--timeout', '30')
 
-                def typed_on_source(into, approve):
+                def typed_on_source(into, approve, via=()):
                     command = ['syq', 'cp', '--from', 'destination', there + '/tree', '--to', 's3://' + BUCKET,
                                '--into', into, '--auth-from', '@laptop', '--s3-profile', 'server-storage-test',
                                '--s3-endpoint', ENDPOINT, '--s3-region', 'us-east-1', '--no-progress',
-                               '--s3-retries=0']
+                               '--s3-retries=0', *via]
                     process = subprocess.Popen(['ssh', '-A', 'source', 'exec ' + shlex.join(command)],
                                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -233,6 +355,8 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                         # The prompt shows the command, the one path its named
                         # source produces, and today's lifetime.
                         assert pending[0]['command'][2:5] == ['--from', 'destination', there + '/tree'], shown
+                        if via:
+                            assert pending[0]['command'][-len(via):] == list(via), shown
                         assert f'"{into}/tree" and descendants' in pending[0]['description'], shown
                         assert '604800 seconds' in pending[0]['description'], shown
                         lab.run('syq', 'persist', 'receive', 'approve' if approve else 'deny', pending[0]['id'])
@@ -251,6 +375,10 @@ with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:
                 assert checks.request('GET', prefix + '/relayed/tree/a')[1] == b'first\n'
                 assert checks.request('GET', prefix + '/relayed/tree/sub/b')[1] == b'second\n'
                 lab.remote('source', 'test ! -e ' + shlex.quote(there))
+
+                print('case: the signer approves a storage path through the requesting machine', flush=True)
+                typed_on_source(prefix + '/via-client', True, ('--data-via', '.'))
+                assert checks.request('GET', prefix + '/via-client/tree/sub/b')[1] == b'second\n'
 
                 print('case: a receiving machine that denies the request leaves the bucket alone', flush=True)
                 typed_on_source(prefix + '/denied', False)

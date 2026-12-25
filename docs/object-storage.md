@@ -486,6 +486,12 @@ a file or from an open descriptor (`--mapping-fd 0` for stdin). The memory
 it uses does not grow with the mapping's length. Syq sends no listing request
 to the source bucket.
 
+The machine where you start a copy between services reads the mapping.
+If you name helpers, include `--data-via .` where this machine appears
+in the path. For example, `--data-via west --data-via . --data-via east`
+reads through `west` and writes through `east`. A path entirely on other
+machines can't take a mapping between services.
+
 Give each entry its object's `size` and no `kind`, and syq plans the copy
 from the mapping alone; any other entry costs an extra HEAD request. `--where`
 and `--copy-if` can rule an entry out by its `size` and `s3_last_modified`
@@ -624,6 +630,46 @@ service has a public and an internal address or a bucket has an alias. Then
 sides turn out to have in common. They can't tell with `--auth-from`, or if you
 may not list one of the two.
 
+## Use an SSH helper close to storage
+
+Use [`--data-via`](copy-files.md#choose-where-the-data-travels) to make
+storage requests from a server that can reach the service with low latency.
+This can help with many small files over a long-distance connection. The
+helper shares one connection to syq across many requests and can open
+multiple connections to storage. Each key still has its own request and
+each object retains its own name and contents.
+The extra login and forwarding work can make a short copy slower.
+Without a path, syq keeps its usual direct connections.
+
+```sh
+syq cp --from s3://bucket/photos --data-via nearby --into photos
+syq cp --srcs-in photos --data-via nearby --to s3://bucket/photos
+```
+
+The helper must be able to resolve and reach the service endpoint and
+verify its HTTPS certificate. Keep your credentials where you run syq, or
+use [`--auth-from @NAME`](#authorize-from-your-laptop) for the storage
+operations it supports. The machine next to the service sees the signed
+requests, including any extra headers, and the object contents. Use a
+trusted machine. Customer-provided encryption key headers aren't supported.
+
+For a copy between [two services](#copy-between-services), you can
+name a machine near each one. The following example uses two configured
+prefixes, `weststore` and `eaststore`.
+
+```sh
+syq cp --from weststore://bucket/photos --data-via west --data-via east \
+  --to eaststore://backup/photos
+```
+
+With this path, `west` runs the transfer and `east` handles requests to
+the destination. The machine where you start syq signs for each service
+separately. The helper sends batches for signing while earlier replies
+are still on the way. Keep the signing machine connected during the copy.
+Include `--data-via .` at
+the appropriate point if you want data to travel through it too.
+A server-side copy within one storage service has no data path to configure.
+
 ## Copy between a server and a bucket
 
 Name an SSH server as the other end to copy between its files and a bucket
@@ -680,10 +726,10 @@ to copy with such a key.
 
 These copies do not support `--detach`, `--mapping`,
 [stream mappings](stream-mappings.md), or the options for copies between two
-servers (`--coordinate-at`, `--peer-auth`, and the TCP options). `syq rm`,
-copies between two buckets, buckets named with a prefix other than `s3://`,
-and copies that also name a second server or a receiving machine (`@NAME`)
-cannot run through a server this way.
+servers (`--coordinate-at` and `--peer-auth`). To set up TCP or use a
+custom storage prefix here, name an [explicit data path](#use-an-ssh-helper-close-to-storage).
+`syq rm` and copies that also name a second server or a receiving machine
+(`@NAME`) as a filesystem endpoint cannot run through a server this way.
 
 ## Authorize from your laptop
 
@@ -698,7 +744,8 @@ syq cp results --to s3://my-bucket --into runs \
 
 Approve on your laptop, then wait for **storage authorization ready** before
 disconnecting, even if a download is already copying. The prompt lists the
-paths the command covers; data travels directly between the server and storage.
+paths the command covers, including any storage helper. Without a helper,
+data travels directly between the server and storage.
 Authorization lasts up to seven days, subject to credentials and provider
 policies; restarting requires fresh approval. Both machines need the same syq
 build. See [Storage authorization](security.md#storage-authorization) for the

@@ -64,6 +64,10 @@ pub(crate) fn command() -> clap::Command {
     for id in REFUSED {
         command = command.mut_arg(*id, |arg| arg.hide(true));
     }
+    // A move also lists and removes sources over a separate connection.
+    for id in ["data_via", "link"] {
+        command = command.mut_arg(id, |arg| arg.hide(true));
+    }
     command = command.mut_arg("s3_version_id", |arg| arg.hide(true));
     command = command.mut_arg("from", |arg| {
         arg.help("Source endpoint ([USER@]HOST[:PORT], or s3://BUCKET or another configured PREFIX://BUCKET); omitted means local")
@@ -146,6 +150,9 @@ pub(crate) fn parse(argv: &[OsString]) -> Result<Request> {
     let matches = diagnostics::parse(&mut command, argv)?;
     validate_native_copy_argument_order(&matches)?;
     let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    if given("data_via") || given("link") {
+        bail!("--data-via and --link are available with syq cp only");
+    }
     let spelling = |id: &str| {
         command
             .get_arguments()
@@ -426,6 +433,14 @@ mod tests {
 
     fn request(arguments: &[&str]) -> Result<Request> {
         parse(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_move_cannot_omit_the_data_path_on_its_removal_connection() {
+        for flag in ["--data-via=near", "--link=src->dst,transport=ssh"] {
+            let result = request(&["file", flag, "--to", "host", "--into", "out"]);
+            assert!(result.err().unwrap().to_string().contains("syq cp only"));
+        }
     }
 
     fn removal(arguments: &[&str]) -> Vec<String> {

@@ -19,17 +19,24 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    /// CLI spellings shared with the engine running a delegated copy.
+    pub(crate) fn options(&self) -> [(&'static str, bool); 10] {
+        [
+            ("content-type", self.content_type),
+            ("content-encoding", self.content_encoding),
+            ("content-language", self.content_language),
+            ("content-disposition", self.content_disposition),
+            ("cache-control", self.cache_control),
+            ("expires", self.expires),
+            ("website-redirect", self.website_redirect),
+            ("user-metadata", self.user_metadata),
+            ("tags", self.tags),
+            ("storage-class", self.storage_class),
+        ]
+    }
+
     pub(crate) fn active(&self) -> bool {
-        self.content_type
-            || self.content_encoding
-            || self.content_language
-            || self.content_disposition
-            || self.cache_control
-            || self.expires
-            || self.website_redirect
-            || self.user_metadata
-            || self.tags
-            || self.storage_class
+        self.options().into_iter().any(|(_, enabled)| enabled)
     }
 
     pub(super) fn apply(

@@ -709,6 +709,24 @@ A command a server runs with
 your local user's full permissions. It is not sandboxed or confined to a copy
 destination.
 
+### Data paths
+
+An [explicit data path](copy-files.md#choose-where-the-data-travels)
+lets you name SSH hosts that carry file data. Your usual SSH host checks
+apply on login. Syq sets up encrypted links before using the path and
+encrypts the data again between the two ends of a chain with intermediate
+forwarders. A host that only forwards bytes can observe traffic timing and
+volume, interrupt a copy, and cause you to incur transfer charges.
+
+Use machines you trust at both ends of each chain. A helper making storage
+requests can read or change the data and see object names, metadata and
+signed requests. A signed request can be reused within its scope until it
+expires. Treat any additional headers as visible on that helper. Syq doesn't
+copy your long-term storage secret to it. A machine running the transfer
+between two services can see requests for both. With `--auth-from @NAME`
+the storage approval includes the chosen helpers. Use HTTPS for the
+connection from the helper to the storage service.
+
 ### Storage authorization
 
 [Storage authorization](object-storage.md#authorize-from-your-laptop) gives the

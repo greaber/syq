@@ -2065,6 +2065,8 @@ impl NativeCopyFields {
 #[command(group(clap::ArgGroup::new("pruning").args(["prune", "prune_before"]).multiple(true)))]
 struct NativeCopyCommand {
     #[command(flatten)]
+    data_path: crate::data_path::PathFlags,
+    #[command(flatten)]
     s3: crate::s3::Flags,
     #[command(flatten)]
     s3_write: crate::s3::WriteFlags,
@@ -2532,6 +2534,8 @@ fn parse_descriptor_copy(
         if !matches!(
             id.as_str(),
             "src_fd"
+                | "data_via"
+                | "link"
                 | "if_exists"
                 | "copy_metadata"
                 | "dry_run"
@@ -2784,6 +2788,7 @@ fn parse_descriptor_copy(
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
     crate::descriptor_copy::validate_controls(&mut args)?;
     apply_native_remote(&mut args, parsed.remote)?;
+    parsed.data_path.apply(&mut args)?;
     if args.storage.options.is_none()
         && !args
             .streams
@@ -3028,6 +3033,10 @@ fn parse_native_copy_with_env(
     let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
     let implicit_storage_prefix = apply_copy_storage_paths(&mut parsed.copy)?;
     if let Some(url) = http_source_url(&parsed.copy)? {
+        anyhow::ensure!(
+            !parsed.data_path.present(),
+            "HTTP sources do not support --data-via or --link"
+        );
         return parse_http_copy(parsed, &matches, url);
     }
     if parsed.copy.delegated_operands_b64 {
@@ -3065,6 +3074,7 @@ fn parse_native_copy_with_env(
         return parse_descriptor_copy(parsed, &matches, stream);
     }
     let NativeCopyCommand {
+        data_path,
         s3,
         // Options::parse reads the object-writing headers from the matches.
         s3_write: _,
@@ -3366,6 +3376,7 @@ fn parse_native_copy_with_env(
             }
         }
     }
+    data_path.apply(&mut args)?;
     Ok(args)
 }
 
