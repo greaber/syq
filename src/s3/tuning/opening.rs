@@ -97,6 +97,7 @@ pub(super) struct Opening {
     /// Only known new uploads can exceed the usual task ceiling. Count
     /// the PUTs that shared a connection and succeeded in this sample.
     pub(super) shared_ceiling: usize,
+    pub(super) sample: Instant,
     finished: usize,
     shared: usize,
     began: Instant,
@@ -236,6 +237,7 @@ impl Opening {
         let now = Instant::now();
         Self {
             shared_ceiling: 0,
+            sample: now,
             finished: 0,
             shared: 0,
             began: now,
@@ -407,6 +409,17 @@ impl Opening {
         let ((usual, Some(_)), (took, Some(pace))) = (first, last) else {
             return before;
         };
+        // The small timing group can have answers before the larger
+        // sample of shared PUTs. Give the rest of that flight time to
+        // finish, unless replies are already slowing down.
+        if self.shared_ceiling > before
+            && before == most
+            && self.finished < before / 2
+            && took <= (1.0 + VARIES) * usual
+            && (now - self.sample).as_secs_f64() < 2.0 * self.round.min(usual)
+        {
+            return before;
+        }
         self.look_anew();
         if took <= (1.0 + VARIES) * usual {
             self.longer = 0;
@@ -427,6 +440,7 @@ impl Opening {
     }
     /// Only requests that are sent from now on show what happens with as many in flight.
     fn look_anew(&mut self) {
+        self.sample = Instant::now();
         (self.finished, self.shared) = (0, 0);
         for kind in [&mut self.checks, &mut self.uploads] {
             kind.last = Group::new(ENOUGH, kind.last.number + 1);

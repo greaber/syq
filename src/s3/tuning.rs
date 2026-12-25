@@ -1005,7 +1005,7 @@ impl State {
             return;
         };
         if let Some(opening) = &mut control.opening {
-            if opening.shared_ceiling > limit && started >= self.changed && !permit.unused {
+            if opening.shared_ceiling > limit && started >= opening.sample && !permit.unused {
                 opening.completed(
                     place.kind == apart::Kind::Put && place.multiplexed && permit.bytes.is_some(),
                 );
@@ -1143,8 +1143,12 @@ impl State {
             }
             let (limit, in_flight) = (self.limit, self.active + 1);
             let soon = self.persistent;
-            self.pressure
-                .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
+            // After a lower ceiling, the current generation can have
+            // more requests to judge than we would now send at once.
+            let pending = self.active - self.old + usize::from(place.generation == self.generation);
+            self.pressure.get_or_insert_with(|| {
+                Pressure::new(limit, in_flight, soon, now).draining(pending)
+            });
         }
         let Some(pressure) = &mut self.pressure else {
             return;
@@ -1212,7 +1216,9 @@ impl State {
     }
     /// Give free slots to refused requests that wait for one.
     fn hand_out(&mut self, now: Instant) {
-        loop {
+        // A due retry can bypass the service's current limit. It must
+        // still wait for requests above a lowered batch ceiling to drain.
+        while self.active < self.most() {
             let turn = match self.next(now) {
                 Next::Nobody => self.apart.next_anyway(self.active, now),
                 Next::Due => self.due.pop_front().or_else(|| {

@@ -321,9 +321,8 @@ impl Engine {
         (capacity >= PARTS_IN_PROGRESS + PARTS_IN_PROGRESS / 8).then_some(capacity)
     }
 
-    /// Only grow an upload when the rest of the batch can also share
-    /// connections. A later check of an existing object, a mapped file
-    /// that grew, or an empty PUT could need a connection of its own.
+    /// Require new small objects. A later check of an existing object or
+    /// a mapped file that grew could need a connection of its own.
     fn shared_upload_room(
         &self,
         mix: &Mix,
@@ -653,7 +652,14 @@ impl Engine {
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         let opens =
             tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
-        let shared = if opens && copying && empty == 0 && capacity == tuning::SMALL_OBJECTS {
+        // Empty files and directory markers need a connection of their
+        // own. Even if they all come last, they should need no more than
+        // the usual pool. Only the nonempty PUTs can demonstrate sharing.
+        let shared = if opens
+            && copying
+            && empty <= tuning::SMALL_OBJECTS as u64
+            && capacity == tuning::SMALL_OBJECTS
+        {
             self.shared_upload_room(&mix, listed, || tuning::upload_room(reserve))
         } else {
             0

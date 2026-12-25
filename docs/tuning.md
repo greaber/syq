@@ -114,8 +114,9 @@ steps.
 
 On Linux, syq can make more than 4,096 requests at once when uploading
 many small files to a distant service. Before the upload, syq must know
-that every key in the batch is new and every object is between 1 and
-14,600 bytes. It increases the count while most uploads share HTTP/2
+that every key in the batch is new and no object exceeds 14,600 bytes.
+At most 4,096 objects can be empty, including directory markers.
+It increases the count while most uploads share HTTP/2
 connections and replies keep up. It checks available memory, the upload
 buffer budget and how many files it can open. If the service asks for
 fewer requests, syq stops using the extra capacity for that batch. More

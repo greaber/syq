@@ -610,18 +610,129 @@ async fn recovery_does_not_inherit_extra_upload_slots() {
     assert_eq!(budget.capacity(), full);
     assert!(budget.limit() <= full);
     assert!(budget.state.lock().unwrap().pressure.is_some());
+    // Its backoff expires before any of the other requests finish.
+    // The usual exception for due retries cannot restore the extra slots.
+    let mut retry = Box::pin(refused.back_off(Duration::ZERO));
+    tokio::select! {
+        biased;
+        () = &mut retry => panic!("a due retry exceeded the restored ceiling"),
+        () = tokio::time::sleep(STEP) => {}
+    }
+    assert_eq!(budget.in_flight(), raised - 1);
     // Let the requests over the new limit drain. A single refusal
     // among thousands of successes need not lower it further.
     for permit in held {
         answer(&permit, 200);
         drop(permit);
     }
-    refused.back_off(Duration::ZERO).await;
+    retry.await;
     answer(&refused, 200);
     drop(refused);
     assert!(budget.state.lock().unwrap().pressure.is_none());
     assert_eq!((budget.limit(), budget.capacity()), (full, full));
     assert!(budget.open_more(began, None).is_none());
+}
+
+/// The service starts refusing requests with twice as many in flight
+/// as the new ceiling. All their answers belong to the first round.
+#[tokio::test(start_paused = true)]
+async fn recovery_counts_the_whole_flight_above_the_new_ceiling() {
+    let full = SMALL_OBJECTS;
+    let raised = full * 2;
+    let round = Duration::from_millis(150);
+    for accepts in [0, 500, full + 1] {
+        let budget = new_budget(None, None);
+        let mut opening = Opening::new(120_000, SIZE, round);
+        opening.shared_ceiling = raised;
+        budget.start(raised, raised, |c| c.opening = Some(opening));
+        let mut held = Vec::new();
+        for _ in 0..raised {
+            held.push(budget.acquire().await);
+        }
+        // The first refusal is fast. The rest arrive over more than
+        // a round trip, with the successes near the start.
+        let first = held.pop().unwrap();
+        answer(&first, 503);
+        tokio::time::advance(round).await;
+        let mut waiting = vec![first];
+        for (i, permit) in held.into_iter().enumerate() {
+            if i < accepts {
+                answer(&permit, 200);
+            } else {
+                answer(&permit, 503);
+                waiting.push(permit);
+            }
+            assert!(budget.limit() <= full);
+        }
+        assert_eq!(budget.limit(), accepts.clamp(1, full));
+        assert_eq!(budget.capacity(), full);
+    }
+}
+
+/// A new timing group starts without a change of limit. All the previous
+/// requests share, but none sent during this measurement do.
+#[tokio::test(start_paused = true)]
+async fn a_new_sample_excludes_shared_puts_already_in_flight() {
+    use super::super::{multiplexed, sends};
+    let budget = new_budget(None, None);
+    let full = SMALL_OBJECTS;
+    let round = Duration::from_millis(150);
+    let began = Instant::now();
+    let mut opening = Opening::new(120_000, SIZE, round);
+    opening.costs = Some((COST, COST));
+    opening.shared_ceiling = full * 2;
+    opening.shown = full as f64;
+    took(&mut opening.uploads.first, began, &[0.15]);
+    budget.start(full, full, |c| c.opening = Some(opening));
+    let mut held = Vec::new();
+    for _ in 0..full {
+        let permit = budget.acquire().await;
+        permit
+            .run(async {
+                sends("PUT");
+                multiplexed();
+            })
+            .await;
+        held.push(permit);
+    }
+    tokio::time::advance(STEP).await;
+    let reset = Instant::now();
+    budget
+        .state
+        .lock()
+        .unwrap()
+        .control
+        .as_mut()
+        .unwrap()
+        .opening
+        .as_mut()
+        .unwrap()
+        .look_anew();
+    let mut current = Vec::new();
+    for mut permit in held {
+        answer(&permit, 200);
+        permit.completed(SIZE);
+        drop(permit);
+        current.push(budget.acquire().await);
+    }
+    tokio::time::advance(round).await;
+    for mut permit in current.drain(..ENOUGH) {
+        permit
+            .run(async {
+                sends("PUT");
+            })
+            .await;
+        answer(&permit, 200);
+        permit.completed(SIZE);
+    }
+    {
+        let mut state = budget.state.lock().unwrap();
+        let open = state.control.as_mut().unwrap().opening.as_mut().unwrap();
+        paced(&mut open.uploads.last, reset, &[0.15], 27_000.);
+    }
+    budget.open_more(began, None);
+    assert_eq!(budget.capacity(), full);
+    assert_eq!(budget.limit(), full);
 }
 
 /// A slow first connection does not make later PUTs seem unusually fast.

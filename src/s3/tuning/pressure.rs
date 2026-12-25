@@ -166,6 +166,9 @@ pub(super) struct Pressure {
 #[derive(Clone, Copy, Debug, Default)]
 struct Round {
     size: usize,
+    /// Requests already in flight above a newly lowered ceiling. Count
+    /// their answers too, and charge refusals to these slots first.
+    excess: usize,
     /// Whether the service had accepted any request before.
     accepts: bool,
     sent: usize,
@@ -219,6 +222,11 @@ impl Pressure {
     }
     pub fn limit(&self) -> usize {
         self.limit
+    }
+    /// Judge the whole first flight even if the limit just went down.
+    pub fn draining(mut self, pending: usize) -> Self {
+        self.round.excess = pending.saturating_sub(self.round.size);
+        self
     }
     pub fn goal(&self) -> usize {
         self.goal
@@ -370,7 +378,7 @@ impl Pressure {
             self.slowest = took.min(DOWN).max(self.slowest / 2);
             // More are in flight than there are slots only once some went for
             // which there was none. The others keep theirs.
-            if current && in_flight < self.limit {
+            if current && self.round.refused >= self.round.excess && in_flight < self.limit {
                 self.limit = (self.limit - 1).max(1);
             }
             if in_flight == 0 && self.limit == 1 {
@@ -420,7 +428,8 @@ impl Pressure {
         };
         // Once nothing is in flight, no more answers will come.
         let whole = in_flight == 0
-            || (self.round.answered >= self.round.size && now >= self.began + self.slowest);
+            || (self.round.answered >= self.round.size + self.round.excess
+                && now >= self.began + self.slowest);
         if !whole || self.round.answered < least {
             return Change::None;
         }
