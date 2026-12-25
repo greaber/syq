@@ -25,7 +25,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -142,8 +142,9 @@ struct Seen {
     /// ready to be used.
     went_on: Vec<usize>,
     ready: Vec<Option<Instant>>,
-    /// Time spent opening connections that negotiated HTTP/2.
-    shared: Vec<Option<Duration>>,
+    /// An unused opening owns its socket until claimed or expired.
+    /// Let the pool claim it synchronously without extending its life.
+    shared: Vec<Option<(Weak<Socket>, Duration)>>,
 }
 impl Together {
     fn new(connections: usize, go_on: GoOn, round: Duration) -> Arc<Self> {
@@ -202,12 +203,12 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
-    /// Offer HTTP/2 on the last quarter. At the usual start of 256, that
-    /// fits the pool for up to 4,096 simultaneous requests. Keep the
-    /// others, including the first few on a slow path, for HTTP/1.1.
+    /// Offer HTTP/2 on the last half so that the first uploads can
+    /// share several connections while TCP is starting up. Keep the
+    /// first half and at least the first few for HTTP/1.1.
     pub(super) fn shares(&self) -> bool {
         let n = self.0.go.len();
-        self.0.go_on.share && self.1 >= FEW.max(n - n / 4)
+        self.0.go_on.share && self.1 >= FEW.max(n - n / 2)
     }
 
     /// Only offer HTTP/2 when the whole group is going on to TLS. On a
@@ -424,12 +425,12 @@ impl Ahead {
     }
     /// Only take a connection that has already negotiated HTTP/2. Keep the
     /// handshake time for deciding how long to wait for other connections.
-    pub(super) fn shared(&self, to: &http::Uri) -> Option<(Opening, Duration)> {
+    pub(super) fn shared(&self, to: &http::Uri) -> Option<(Arc<Socket>, Duration)> {
         let mut state = self.state.lock().unwrap();
         if !state.leads(to) {
             return None;
         }
-        let (position, cost) =
+        let (position, socket, cost) =
             state
                 .unused
                 .iter()
@@ -441,12 +442,11 @@ impl Ahead {
                     }
                     let Turn(together, place) = &opening.1;
                     let seen = together.seen.lock().unwrap();
-                    seen.shared[*place].map(|cost| (i, cost))
+                    let (socket, cost) = seen.shared[*place].as_ref()?;
+                    Some((i, socket.upgrade()?, *cost))
                 })?;
-        state
-            .unused
-            .remove(position)
-            .map(|(_, opening)| (opening, cost))
+        state.unused.remove(position);
+        Some((socket, cost))
     }
     /// A request needs a connection to `to`. Returns the one that has got furthest of
     /// those that were opened ahead, if any has got to the `least` stage. The service may
@@ -505,8 +505,8 @@ impl Ahead {
                 let now = Instant::now();
                 let mut seen = together.seen.lock().unwrap();
                 seen.ready[place] = Some(now);
-                if matches!(ready, Ready::Shared(_)) {
-                    seen.shared[place] = Some(now.duration_since(since));
+                if let Ready::Shared(socket) = &ready {
+                    seen.shared[place] = Some((Arc::downgrade(socket), now.duration_since(since)));
                 }
                 Ok(ready)
             });

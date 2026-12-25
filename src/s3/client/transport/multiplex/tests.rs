@@ -27,6 +27,7 @@ fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
 /// holds every body open until the test lets it finish.
 struct Peer {
     client: SharedHttpClient,
+    ahead: Arc<Ahead>,
     url: String,
     bodies: Arc<Semaphore>,
     listener: tokio::task::JoinHandle<()>,
@@ -103,8 +104,11 @@ impl Peer {
                 });
             }
         });
+        let ahead = Arc::<Ahead>::default();
+        ahead.copying();
         Self {
-            client: for_copy(trust),
+            client: http_client_for(ahead.clone(), Some(trust), false),
+            ahead,
             url,
             bodies,
             listener,
@@ -183,6 +187,8 @@ async fn shares_several_connections_and_observes_the_peer_limit() {
         }
         assert!(used.values().all(|&count| count <= limit), "{used:?}");
         assert_eq!(used.len(), if limit == 2 { 18 } else { 6 }, "{used:?}");
+        // All 36 bodies are still open and should be evenly spread.
+        assert_eq!(used.values().min(), used.values().max(), "{used:?}");
         // A body timeout drops the response without reading the rest.
         // Its retry needs another connection. Its siblings still finish.
         let cancelled = responses.pop().unwrap();
@@ -199,6 +205,41 @@ async fn shares_several_connections_and_observes_the_peer_limit() {
                 .unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn a_put_uses_the_spare_connection_before_growing_the_pool() {
+    let peer = Peer::start(100).await;
+    peer.ahead
+        .prepare_shared(&peer.url.parse().unwrap(), 5)
+        .await;
+    let mut held = vec![peer.start_sharing().await];
+    for _ in 1..12 {
+        held.push(peer.get().await);
+    }
+    // At twelve requests, ordinary growth has claimed four connections.
+    // It would normally wait for the seventeenth to add another.
+    let used: std::collections::BTreeSet<_> = held
+        .iter()
+        .map(|r| r.headers().get("socket").unwrap())
+        .collect();
+    assert_eq!(used.len(), 4);
+    let request = Request::put(&peer.url)
+        .header("content-length", 4)
+        .body(SdkBody::from("body"))
+        .unwrap();
+    let reply = whole_object(4, async {
+        peer.connector()
+            .call(HttpRequest::try_from(request).unwrap())
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(!used.contains(reply.headers().get("socket").unwrap()));
+    assert!(peer.ahead.shared(&peer.url.parse().unwrap()).is_none());
+    peer.bodies.add_permits(13);
+    let bytes = ByteStream::new(reply.into_body()).collect().await.unwrap();
+    assert_eq!(bytes.to_vec(), b"body");
 }
 
 #[tokio::test]
@@ -292,6 +333,48 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
     // A real limit of one is binding after the peer has responded.
     socket.responded.store(true, Relaxed);
     assert!(choose().opening.is_some());
+}
+
+#[tokio::test]
+async fn the_first_uploads_can_spread_over_already_open_connections() {
+    let (wire, _peer) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::Builder::new()
+        .initial_max_send_streams(20)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = |busy| {
+        Arc::new(Socket {
+            available: OnceLock::new(),
+            sender: sender.clone(),
+            responded: AtomicBool::new(false),
+            busy: AtomicUsize::new(busy),
+            retired: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+        })
+    };
+    let mut origin = Origin::default();
+    origin.spread_uploads(|| unreachable!("wait for the first connection"));
+    origin.ready = (0..4).map(|_| socket(3)).collect();
+    origin.active = 12;
+    origin.opening = 1;
+    origin.spread_uploads(|| unreachable!("one is already opening"));
+    origin.opening = 0;
+    let spare = socket(1);
+    origin.spread_uploads(|| Some((spare.clone(), Duration::from_millis(120))));
+    assert_eq!(spare.busy.load(Relaxed), 0);
+    assert!(Arc::ptr_eq(&origin.best().unwrap(), &spare));
+    assert!(spare
+        .available
+        .get()
+        .is_some_and(|n| Arc::ptr_eq(n, &origin.available)));
+    origin.active = 15;
+    origin.spread_uploads(|| None);
+    origin.spread_uploads(|| unreachable!("no more open connections"));
+    assert_eq!(origin.ready.len(), 5);
+    origin.active = 30;
+    origin.spread_uploads(|| Some((socket(1), Duration::from_secs(1))));
+    assert_eq!(origin.ready.len(), 6, "a late handshake can still help");
 }
 
 /// The listing connection is full and the two opened ahead have sent
