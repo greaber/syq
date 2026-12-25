@@ -123,14 +123,13 @@ impl Session {
             .min(capacity)
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
-        // A rate limit can make the greeting slow without leaving room
-        // for more requests. Keep the usual start on those paths.
         let delay = self
             .options
             .gateway
             .as_ref()
-            .filter(|path| !path.paced && self.options.provider_rate == 0)
-            .map_or(Duration::ZERO, |path| path.round_trip);
+            .map_or(Duration::ZERO, |path| {
+                path.callback_delay(self.options.provider_rate)
+            });
         self.window.requests.configure_callbacks(objects, delay);
         objects
     }
@@ -800,6 +799,9 @@ async fn upload(
         Session::read(input, &share, first_room).await?
     };
     check.add(&first)?;
+    if first.len() > SHORT {
+        plan.session.window.requests.large_callback();
+    }
     if unmeasured.is_some() && first.len() == size {
         plan.session
             .prepare_remaining_parts(plan, &metadata, upload_id)
@@ -1358,6 +1360,9 @@ async fn download(
         head.content_length()
             .context("S3 HEAD omitted Content-Length")?,
     )?;
+    if size > SHORT as u64 {
+        plan.session.window.requests.large_callback();
+    }
     controls.set_size(size);
     if controls.report.only_new {
         controls.report.skip();

@@ -430,7 +430,7 @@ impl DataPath {
                 target: None,
             },
         )?;
-        Ok(Some(crate::s3::Gateway::new(pipe)))
+        Ok(Some(crate::s3::Gateway::new(pipe)?))
     }
 }
 
@@ -473,7 +473,7 @@ pub(crate) fn attach(args: &mut Args, pipe: Pipe) -> Result<()> {
             args.storage.signing.is_some(),
             "missing signing channel on routed storage copy"
         );
-        storage.gateway = Some(crate::s3::Gateway::new(pipe));
+        storage.gateway = Some(crate::s3::Gateway::new(pipe)?);
     } else {
         ensure!(
             args.receiver.directive_stdin.is_some(),

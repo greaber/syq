@@ -146,8 +146,8 @@ pub(super) const NEAR_FAR_LATENCY: Duration = Duration::from_millis(32);
 /// many and hold far less memory in flight.
 pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
-/// Requests in flight when a batch of small objects other than files to
-/// upload starts on a far endpoint.
+/// Starting count for lookups, small downloads and short callbacks
+/// through a distant helper. File uploads have their own start.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
 /// The largest request buffered at a storage helper before it opens a
 /// provider connection. A full window of 4,096 fits in 64 MiB.
@@ -822,6 +822,8 @@ struct Control {
     window: Window,
     /// Sets the limit for a batch of tiny files, until a request is refused.
     opening: Option<Opening>,
+    /// Restore the usual start if a callback outgrows its short buffer.
+    before_short: Option<usize>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -831,6 +833,7 @@ impl Control {
             policy: Policy::default(),
             window: Window::new(now),
             opening: None,
+            before_short: None,
         }
     }
 }
@@ -1529,17 +1532,19 @@ impl Budget {
     /// far ahead of the service. Start by doubling the request count,
     /// then grow in eighths so a burst of replies need not open another
     /// thousand connections all at once.
-    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize) {
+    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize, short: usize) {
         let (initial, gradual) = small_object_requests(false);
-        self.start(initial.max(minimum), ceiling, |control| {
+        let usual = initial.max(minimum);
+        self.start(usual.max(short), ceiling, |control| {
             control.policy.settled = gradual;
             control.policy.double_to = Some(1024 / services);
+            control.before_short = (short.min(control.max) > usual).then_some(usual);
         });
     }
     /// The two services have independent request limits, but both can
     /// release a batch of signed work on the same helper at once.
     pub fn configure_signed_relay(&self, ceiling: usize) {
-        self.configure_pipeline(1, ceiling, 2);
+        self.configure_pipeline(1, ceiling, 2, 0);
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
@@ -1549,12 +1554,27 @@ impl Budget {
             // A distant helper shares one connection across these requests
             // and budgets its own provider connections. Save two rounds of
             // doubling without opening the whole window for unknown sizes.
-            let initial = if helper_round_trip >= HIGH_LATENCY {
-                current.max(FAR_SMALL_REQUESTS.min(objects))
+            let short = if helper_round_trip >= HIGH_LATENCY {
+                FAR_SMALL_REQUESTS.min(objects)
             } else {
-                current
+                0
             };
-            self.configure_pipeline(initial, objects.max(self.capacity()), 1);
+            self.configure_pipeline(current, objects.max(self.capacity()), 1, short);
+        }
+    }
+    /// The first larger body ends the short-object start for the whole
+    /// batch. Keep requests already in flight and any provider backoff.
+    /// Subsequent large objects must not undo growth the copy has earned.
+    pub fn large_callback(&self) {
+        let mut state = self.state.lock().unwrap();
+        let Some(usual) = state.control.as_mut().and_then(|c| c.before_short.take()) else {
+            return;
+        };
+        let before = state.limit;
+        if before > usual && state.pressure.is_none() {
+            let now = Instant::now();
+            state.changed(usual, now);
+            self.publish(&mut state, before, now);
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {

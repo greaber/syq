@@ -2288,6 +2288,37 @@ fn distant_helpers_can_start_more_callback_requests_within_the_same_limits() {
     large.configure(300, 2048, false);
     large.configure_callbacks(900, distant);
     assert_eq!((large.limit(), large.capacity()), (300, 2048));
+    large.large_callback();
+    assert_eq!(large.limit(), 300);
+    fixed.large_callback();
+    assert_eq!(fixed.limit(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_large_callback_ends_the_faster_start_once_and_keeps_backoff() {
+    let budget = new_budget(None, None);
+    budget.configure_callbacks(4096, HIGH_LATENCY);
+    let mut active = Vec::new();
+    for _ in 0..100 {
+        active.push(budget.acquire().await);
+    }
+    budget.large_callback();
+    assert_eq!((budget.limit(), budget.in_flight()), (OBJECT_PARTS, 100));
+    assert!(budget.acquire().now_or_never().is_none());
+    drop(active);
+    let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
+    assert_eq!(run.at(11.9), 4096);
+    budget.large_callback();
+    assert_eq!(budget.limit(), 4096);
+
+    let budget = new_budget(None, None);
+    budget.configure_callbacks(4096, HIGH_LATENCY);
+    let request = budget.acquire().await;
+    answer(&request, 503);
+    let reduced = budget.limit();
+    assert!(reduced < FAR_SMALL_REQUESTS);
+    budget.large_callback();
+    assert_eq!(budget.limit(), reduced);
 }
 
 #[tokio::test(start_paused = true)]
