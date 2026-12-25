@@ -1097,10 +1097,6 @@ impl State {
         }
         if place.generation != self.generation {
             self.old = self.old.saturating_sub(1);
-        } else if !place.after_refusal {
-            if let Some(pressure) = &mut self.pressure {
-                pressure.left();
-            }
         }
     }
     /// The request at `place` was refused or not, or did not get an answer. That
@@ -1155,10 +1151,9 @@ impl State {
             let soon = self.persistent;
             // After a lower ceiling, the current generation can have
             // more requests to judge than we would now send at once.
-            let pending = self.active - self.old;
+            let pending = self.active - self.old + usize::from(place.generation == self.generation);
             self.pressure.get_or_insert_with(|| {
-                Pressure::new(limit, in_flight, soon, now)
-                    .draining(pending, place.generation == self.generation)
+                Pressure::new(limit, in_flight, soon, now).draining(pending)
             });
         }
         let Some(pressure) = &mut self.pressure else {
@@ -1283,7 +1278,6 @@ impl State {
         place.status = Status::Sent;
         place.accepted = false;
         place.generation = self.generation;
-        place.after_refusal = self.pressure.is_some();
         place.since = now;
     }
 }
@@ -1334,8 +1328,6 @@ struct Place {
     /// of its own.
     accepted: bool,
     sharing: Sharing,
-    /// Sent while judging how many requests the service will accept.
-    after_refusal: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1881,7 +1873,6 @@ impl Budget {
             since: now,
             accepted: false,
             sharing: Sharing::Alone,
-            after_refusal: false,
             refusals: 0,
             apart: None,
             kind: Default::default(),

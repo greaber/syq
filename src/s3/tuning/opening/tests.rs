@@ -579,6 +579,29 @@ async fn only_fast_shared_uploads_get_more_room() {
     }
 }
 
+/// Only shared replies show whether the connections have room for more.
+#[test]
+fn growth_needs_a_longer_batch_above_a_quarter_crowded() {
+    let full = SMALL_OBJECTS;
+    let round = Duration::from_millis(150);
+    let mut opening = Opening::new(30_000, SIZE, round);
+    opening.shared_ceiling = full * 2;
+    let start = opening.began;
+    took(&mut opening.uploads.first, start, &[0.15]);
+    paced(&mut opening.uploads.last, start, &[0.15], 26_000.);
+    for i in 0..full / 2 {
+        opening.completed(if i % 4 == 0 {
+            Sharing::Crowded
+        } else {
+            Sharing::Room
+        });
+    }
+    opening.completed(Sharing::Alone);
+    assert!(opening.extend(full, full, start + round));
+    opening.completed(Sharing::Crowded);
+    assert!(!opening.extend(full, full, start + round));
+}
+
 /// With one marker in twenty, more replies are needed
 /// after half the slots have answered to see that many shared PUTs.
 #[tokio::test(start_paused = true)]
@@ -711,9 +734,11 @@ async fn recovery_counts_the_whole_flight_above_the_new_ceiling() {
     }
 }
 
-/// The service answers new PUTs before some refusals from the first burst.
+/// A lost packet can delay a few original replies for seconds. If the
+/// service keeps refusing some other requests, the quiet timer cannot
+/// end the round. A flight's worth of answers must still be enough.
 #[tokio::test(start_paused = true)]
-async fn later_successes_cannot_hide_queued_refusals() {
+async fn a_stalled_upload_cannot_keep_the_first_refusal_round_open() {
     let full = SMALL_OBJECTS;
     let raised = full + full / 4;
     let round = Duration::from_millis(150);
@@ -727,25 +752,18 @@ async fn later_successes_cannot_hide_queued_refusals() {
     }
     tokio::time::advance(round).await;
     let first = held.pop().unwrap();
+    let stalled = held.pop().unwrap();
     answer(&first, 503);
-    for permit in held.drain(..2500) {
+    for permit in held {
         answer(&permit, 200);
     }
-    let mut faster = Vec::new();
-    for _ in 0..2 {
-        for _ in 0..1400 {
-            faster.push(budget.acquire().await);
-        }
-        tokio::time::advance(round).await;
-        for permit in faster.drain(..) {
-            answer(&permit, 200);
-        }
-    }
+    let replacement = budget.acquire().await;
+    tokio::time::advance(round).await;
     assert!(budget.state.lock().unwrap().pressure.is_some());
-    for permit in &held {
-        answer(permit, 503);
-    }
-    assert_eq!(budget.limit(), 2500);
+    answer(&replacement, 503);
+    assert!(budget.state.lock().unwrap().pressure.is_none());
+    assert_eq!(budget.limit(), full);
+    answer(&stalled, 200);
 }
 
 /// A new timing group starts without a change of limit. All the previous
