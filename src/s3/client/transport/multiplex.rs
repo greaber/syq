@@ -391,6 +391,7 @@ impl Turn {
             let socket = match ready {
                 Ready::Shared(socket) => socket,
                 Ready::Single(stream) => {
+                    pools.connect.ahead.http1(request.uri());
                     {
                         let mut state = self.origin.lock().unwrap();
                         state.http1 = true;

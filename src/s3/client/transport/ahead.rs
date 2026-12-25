@@ -92,6 +92,8 @@ struct State {
     /// there took for the first connection.
     to: Option<http::Uri>,
     moved: bool,
+    /// The small-object pool has chosen HTTP/1.1 for this destination.
+    http1: bool,
     round: Option<Duration>,
     /// Hyper pools connections by scheme and authority. The source and
     /// destination buckets can have different hostnames on the same service.
@@ -268,13 +270,17 @@ pub(super) const THERE: u8 = 1;
 const SHARED: u8 = 3;
 impl Opening {
     /// How far it has got: not there yet, `THERE`, ready for HTTP/1.1, or `SHARED`.
-    fn stage(&self) -> u8 {
+    fn stage(&self, http1: bool) -> u8 {
         let Turn(together, place) = &self.1;
         let seen = together.seen.lock().unwrap();
-        // Until the group has decided, this one may still negotiate
-        // HTTP/2. Once a slow path is known it is safe for HTTP/1.1.
+        // Keep possible HTTP/2 connections for the small-object pool
+        // while it can still use them. If it has chosen HTTP/1.1, an
+        // ordinary request can wait for TLS and take only a Single.
         if seen.shared[*place].is_some()
-            || (self.1.shares() && seen.fast != Some(false) && seen.ready[*place].is_none())
+            || (!http1
+                && self.1.shares()
+                && seen.fast != Some(false)
+                && seen.ready[*place].is_none())
         {
             return SHARED;
         }
@@ -410,6 +416,12 @@ impl Ahead {
             self.open(&mut state);
         }
     }
+    pub(super) fn http1(&self, to: &http::Uri) {
+        let mut state = self.state.lock().unwrap();
+        if state.leads(to) {
+            state.http1 = true;
+        }
+    }
     /// Only take a connection that has already negotiated HTTP/2. Keep the
     /// handshake time for deciding how long to wait for other connections.
     pub(super) fn shared(&self, to: &http::Uri) -> Option<(Opening, Duration)> {
@@ -444,7 +456,10 @@ impl Ahead {
         if !state.leads(to) {
             return None;
         }
-        let stages = state.unused.iter().map(|(_, opening)| opening.stage());
+        let stages = state
+            .unused
+            .iter()
+            .map(|(_, opening)| opening.stage(state.http1));
         let furthest = stages
             .enumerate()
             .rev()
@@ -473,7 +488,7 @@ impl Ahead {
         };
         state.opened += missing;
         let mut go_on = state.go_on;
-        go_on.share &= to.scheme() == Some(&Scheme::HTTPS);
+        go_on.share &= !state.http1 && to.scheme() == Some(&Scheme::HTTPS);
         let together = Together::new(missing, go_on, round);
         state.together = Some(together.clone());
         for place in 0..missing {

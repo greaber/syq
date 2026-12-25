@@ -251,7 +251,10 @@ async fn a_request_takes_a_connection_that_is_ready() {
     tokio::join!(first, service.answer(1, 3)).0.unwrap();
     let ready = || {
         let state = ahead.state.lock().unwrap();
-        let ready = state.unused.iter().filter(|(_, one)| one.stage() > 0);
+        let ready = state
+            .unused
+            .iter()
+            .filter(|(_, one)| one.stage(state.http1) > 0);
         ready.count()
     };
     while ready() < 2 {
@@ -483,6 +486,29 @@ fn counted(ahead: &Ahead) -> Arc<()> {
 /// How many there are.
 fn count(connections: &Arc<()>) -> usize {
     Arc::strong_count(connections) - 2
+}
+
+/// A listing may choose HTTP/1.1 just before the other TLS handshakes
+/// finish. Ordinary requests can then claim even the last quarter.
+#[tokio::test(start_paused = true)]
+async fn http1_can_use_pending_handshakes_after_negotiation() {
+    let to = http::Uri::from_static("https://storage.example/");
+    let other = http::Uri::from_static("https://storage.example:8443/");
+    let ahead = ahead(ANY);
+    let _open = counted(&ahead);
+    ahead.expect_tiny(FEW + 4);
+    ahead.asked(&to);
+    ahead.connected(&to, FAR);
+    for _ in 0..FEW {
+        assert!(ahead.take(&to, 0).is_some());
+    }
+    ahead.http1(&other);
+    assert!(ahead.take(&to, 0).is_none());
+    ahead.http1(&to);
+    for _ in 0..4 {
+        assert!(ahead.take(&to, 0).is_some());
+    }
+    assert_eq!(unused(&ahead), 0);
 }
 
 /// Later connections may have waited for others that were opened at the same time.
