@@ -72,13 +72,15 @@ pub(in crate::s3) fn http_client_for(
 ) -> SharedHttpClient {
     let connect = Connect::new(ahead.clone(), tls, short_of_memory);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
+    let small = Arc::new(multiplex::Pools::new(connect.clone()));
+    let http2 = small.tls.clone();
     ahead.opens_with(move |to, turn| {
-        let turn = Some(turn);
+        let offer = turn.shares().then(|| http2.clone());
         let tcp = Tcp {
-            turn,
+            turn: Some(turn),
             ..tcp.clone()
         };
-        within_time(connect_to(to, tcp, https.clone()))
+        within_time(connect_to(to, tcp, https.clone(), offer))
     });
     let pool = |idle: usize| {
         legacy::Client::builder(TokioExecutor::new())
@@ -90,7 +92,7 @@ pub(in crate::s3) fn http_client_for(
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
-        small: Arc::new(multiplex::Pools::new(connect)),
+        small,
         ahead,
     })
 }
@@ -265,6 +267,7 @@ impl std::fmt::Display for ConnectTimedOut {
 impl Error for ConnectTimedOut {}
 
 type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
 type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
 /// Connects within `CONNECT_TIMEOUT`, TLS included, unless there is a connection
@@ -272,7 +275,7 @@ type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 #[derive(Clone, Debug)]
 struct Connect {
     tcp: Tcp,
-    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+    https: Config,
     ahead: Arc<Ahead>,
 }
 impl Connect {
@@ -292,13 +295,37 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(tls)
 }
+/// Let the usual HTTPS connector finish a TCP connection after the group
+/// has decided whether to go on to TLS without a waiting request.
+struct Connected(Option<TokioIo<TcpStream>>);
+impl Service<http::Uri> for Connected {
+    type Response = TokioIo<TcpStream>;
+    type Error = BoxError;
+    type Future = std::future::Ready<Result<Self::Response, BoxError>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: http::Uri) -> Self::Future {
+        std::future::ready(
+            self.0
+                .take()
+                .ok_or_else(|| "connection already taken".into()),
+        )
+    }
+}
+fn uses_http2(stream: &Stream) -> bool {
+    matches!(stream, Stream::Https(tls) if tls.inner().get_ref().1.alpn_protocol() == Some(b"h2"))
+}
 /// Plain HTTP connects over TCP without loading the system's TLS root
 /// certificates; HTTPS uses pre-warmed TLS when supplied or initializes it
 /// once on a blocking thread on first use.
 async fn connect_to(
     uri: http::Uri,
     mut tcp: Tcp,
-    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+    https: Config,
+    http2: Option<Config>,
 ) -> Result<Stream, BoxError> {
     match uri.scheme() {
         Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
@@ -312,6 +339,29 @@ async fn connect_to(
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
     let tls = certificates(&https).await?;
+    let negotiated = |http2: &Config| {
+        http2
+            .get_or_init(|| {
+                let mut config = (*tls).clone();
+                config.alpn_protocols.insert(0, b"h2".to_vec());
+                Arc::new(config)
+            })
+            .clone()
+    };
+    if let Some(http2) = http2 {
+        if let Some(turn) = tcp.turn.clone() {
+            let connected = Connected(Some(tcp.call(uri.clone()).await?));
+            let tls = if turn.offers_http2() {
+                negotiated(&http2)
+            } else {
+                tls
+            };
+            return HttpsConnector::from((connected, tls)).call(uri).await;
+        }
+        return HttpsConnector::from((tcp, negotiated(&http2)))
+            .call(uri)
+            .await;
+    }
     HttpsConnector::from((tcp, tls)).call(uri).await
 }
 
@@ -351,9 +401,9 @@ impl Service<http::Uri> for Connect {
             // another that it has accepted is better than a new one.
             let any = async {
                 while let Some(one) = opening {
-                    if let Some(mut stream) = one.await {
+                    if let Some(ahead::Ready::Single(mut stream)) = one.await {
                         if is_open(&mut stream) {
-                            return Some(stream);
+                            return Some(*stream);
                         }
                     }
                     opening = ahead.take(&uri, ahead::THERE);
@@ -364,7 +414,7 @@ impl Service<http::Uri> for Connect {
             if let Ok(Some(stream)) = tokio::time::timeout(ahead.kept, any).await {
                 return Ok(stream);
             }
-            connect_to(uri, tcp, https).await
+            connect_to(uri, tcp, https, None).await
         };
         within_time(pool::open(connect, started))
     }

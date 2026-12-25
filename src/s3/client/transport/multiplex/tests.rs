@@ -255,6 +255,7 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
         .await
         .unwrap();
     let socket = Arc::new(Socket {
+        available: OnceLock::new(),
         sender,
         responded: AtomicBool::new(false),
         busy: AtomicUsize::new(1),
@@ -269,6 +270,41 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
     // A real limit of one is binding after the peer has responded.
     socket.responded.store(true, Relaxed);
     assert!(choose().opening.is_some());
+}
+
+/// The listing connection is full and the two opened ahead have sent
+/// their first requests. Their stream limits are still on the way.
+#[tokio::test]
+async fn a_full_connection_waits_for_the_others_to_receive_settings() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let request = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    let choose = || OBJECT_SIZE.sync_scope(4, || pools.choose(&request).unwrap());
+    let origin = choose().origin.clone();
+    let mut connections = Vec::new();
+    for streams in [4, 1, 1] {
+        let (wire, peer) = tokio::io::duplex(8192);
+        let (sender, driver) = h2::client::Builder::new()
+            .initial_max_send_streams(streams)
+            .handshake(wire)
+            .await
+            .unwrap();
+        connections.push((peer, driver));
+        let mut state = origin.lock().unwrap();
+        state.active += streams;
+        state.ready.push(Arc::new(Socket {
+            available: OnceLock::new(),
+            sender,
+            responded: AtomicBool::new(streams > 1),
+            busy: AtomicUsize::new(streams),
+            retired: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+        }));
+    }
+    let turn = choose();
+    assert!(turn.wait.is_some());
+    assert!(turn.opening.is_none());
 }
 
 #[test]

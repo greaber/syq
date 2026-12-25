@@ -244,8 +244,20 @@ impl Engine {
                     || self.same_upload(source, false)
             })
         };
-        let sent = first.iter().filter(sent).take(most).count();
-        self.tuning.expect(sent.min(limit.unwrap_or(sent)));
+        let mut tiny = 0;
+        let sent = first
+            .iter()
+            .filter(sent)
+            .take(most.min(limit.unwrap_or(most)))
+            .inspect(|source| {
+                tiny += usize::from((1..=tuning::FIRST_TRIP).contains(&source.object_size()))
+            })
+            .count();
+        // A directory marker or an empty file needn't prevent the other
+        // uploads from sharing connections. Keep them all for HTTP/1.1
+        // when a policy can call for a check of every destination.
+        self.tuning
+            .expect(sent, self.remembers() && tiny >= sent - sent / 4);
     }
     /// Have a few connections opened for the objects that a listing is about to show, none of
     /// which are here yet.
