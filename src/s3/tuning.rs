@@ -147,8 +147,8 @@ pub(super) const NEAR_FAR_LATENCY: Duration = Duration::from_millis(32);
 /// many and hold far less memory in flight.
 pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
-/// Starting count for lookups, small downloads and short callbacks
-/// through a distant helper. File uploads have their own start.
+/// Requests in flight when a batch of small objects other than files to
+/// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
 /// The largest request buffered at a storage helper before it opens a
 /// provider connection. A full window of 4,096 fits in 64 MiB.
@@ -876,8 +876,6 @@ struct Control {
     window: Window,
     /// Sets the limit for a batch of tiny files, until a request is refused.
     opening: Option<Opening>,
-    /// Restore the usual start if a callback outgrows its short buffer.
-    before_short: Option<usize>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -888,7 +886,6 @@ impl Control {
             policy: Policy::default(),
             window: Window::new(now),
             opening: None,
-            before_short: None,
         }
     }
 }
@@ -949,9 +946,6 @@ impl State {
         self.old = self.active;
         if let Some(control) = &mut self.control {
             control.window.start = None;
-            // Once the controller has picked another limit, even the
-            // first large object must leave that decision alone.
-            control.before_short = None;
         }
         self.limit = after;
     }
@@ -1638,19 +1632,17 @@ impl Budget {
     /// far ahead of the service. Start by doubling the request count,
     /// then grow in eighths so a burst of replies need not open another
     /// thousand connections all at once.
-    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize, short: usize) {
+    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize) {
         let (initial, gradual) = small_object_requests(false);
-        let usual = initial.max(minimum);
-        self.start(usual.max(short), ceiling, |control| {
+        self.start(initial.max(minimum), ceiling, |control| {
             control.policy.start(gradual);
             control.policy.double_to = Some(1024 / services);
-            control.before_short = (short.min(control.max) > usual).then_some(usual);
         });
     }
     /// The two services have independent request limits, but both can
     /// release a batch of signed work on the same helper at once.
     pub fn configure_signed_relay(&self, ceiling: usize) {
-        self.configure_pipeline(1, ceiling, 2, 0);
+        self.configure_pipeline(1, ceiling, 2);
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
@@ -1660,26 +1652,12 @@ impl Budget {
             // A distant helper shares one connection across these requests
             // and budgets its own provider connections. Save two rounds of
             // doubling without opening the whole window for unknown sizes.
-            let short = if helper_round_trip >= HIGH_LATENCY {
-                FAR_SMALL_REQUESTS.min(objects)
+            let initial = if helper_round_trip >= HIGH_LATENCY {
+                current.max(FAR_SMALL_REQUESTS.min(objects))
             } else {
-                0
+                current
             };
-            self.configure_pipeline(current, objects.max(self.capacity()), 1, short);
-        }
-    }
-    /// A larger body during startup ends the short-object start. Keep
-    /// requests already in flight and any provider backoff.
-    pub fn large_callback(&self) {
-        let mut state = self.state.lock().unwrap();
-        let Some(usual) = state.control.as_mut().and_then(|c| c.before_short.take()) else {
-            return;
-        };
-        let before = state.limit;
-        if before > usual && state.pressure.is_none() {
-            let now = Instant::now();
-            state.changed(usual, now);
-            self.publish(&mut state, before, now);
+            self.configure_pipeline(initial, objects.max(self.capacity()), 1);
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
@@ -1690,15 +1668,14 @@ impl Budget {
         };
         let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
         let now = Instant::now();
-        let mut control = Control::new(max, control.ceiling, now);
-        with(&mut control);
+        *control = Control::new(max, control.ceiling, now);
+        with(control);
         state.pressure = None;
         state.apart.restart(max, now);
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
         state.changed(initial.clamp(1, max), now);
-        state.control = Some(control);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
     }

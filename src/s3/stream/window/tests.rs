@@ -40,6 +40,45 @@ fn read(share: &Share) -> usize {
     count(share, |asked| share.may_read(asked))
 }
 
+#[tokio::test(start_paused = true)]
+async fn helper_connections_limit_streamed_bodies_before_admission() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    // Keep an ordinary batch, even when only one connection is available.
+    // Hold that ceiling as the request controller grows.
+    assert_eq!(Window::request_ceiling(None, None), None);
+    assert_eq!(Window::request_ceiling(Some(7), Some(1)), Some(7));
+    let ceiling = Window::request_ceiling(None, Some(1));
+    let mut window = with_requests(&options(false), 4, None, ceiling);
+    window
+        .requests
+        .configure_callbacks(4096, Duration::from_millis(150));
+    assert_eq!(
+        (window.requests.limit(), window.requests.capacity()),
+        (64, 64)
+    );
+    window.helper = Some(Semaphore::new(1));
+    let held = window.data_request(PATH_BUFFER + 1).await;
+    let wait = window.data_request(MIB);
+    tokio::pin!(wait);
+    assert!(timeout(Duration::from_secs(128), &mut wait).await.is_err());
+    // The long wait should not tie up a request. All the remaining
+    // permits can serve short bodies.
+    let mut short = Vec::new();
+    for _ in 1..64 {
+        short.push(
+            timeout(Duration::from_secs(1), window.data_request(PATH_BUFFER))
+                .await
+                .unwrap(),
+        );
+    }
+    drop(held);
+    let next = timeout(Duration::from_secs(1), wait).await.unwrap();
+    drop(next);
+    assert_eq!(window.helper.as_ref().unwrap().available_permits(), 1);
+}
+
 #[test]
 fn streams_share_the_limit_and_the_memory() {
     assert_eq!(part_size(&options(false)), 4 * MIB);

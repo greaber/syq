@@ -34,13 +34,12 @@ use std::{
     task::{ready, Context as TaskContext, Poll},
     time::Duration,
 };
-use tokio::sync::Semaphore;
 
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
     pub(crate) paced: bool,
     round_trip: Duration,
-    sockets: Sockets,
+    pub(in crate::s3) capacity: usize,
     client: tokio::sync::OnceCell<SharedHttpClient>,
 }
 impl std::fmt::Debug for Gateway {
@@ -61,7 +60,7 @@ impl Gateway {
         Ok(Arc::new(Self {
             paced: pipe.path_rate != 0,
             round_trip: pipe.round_trip,
-            sockets: Sockets::new(capacity),
+            capacity,
             pipe: Mutex::new(Some(pipe)),
             client: Default::default(),
         }))
@@ -77,12 +76,8 @@ impl Gateway {
         }
     }
 
-    pub(super) async fn client(
-        &self,
-        cancellation: Arc<crate::s3::cancel::Cancellation>,
-    ) -> Result<SharedHttpClient> {
-        let transport = self
-            .client
+    pub(super) async fn client(&self) -> Result<SharedHttpClient> {
+        self.client
             .get_or_try_init(|| async {
                 let pipe = self
                     .pipe
@@ -90,70 +85,18 @@ impl Gateway {
                     .unwrap()
                     .take()
                     .context("storage data path already closed")?;
-                let connector = Connector {
-                    send: mux::client(pipe).await?,
-                };
+                let send = mux::client(pipe).await?;
                 Ok::<_, anyhow::Error>(http_client_fn(move |_, _| {
-                    SharedHttpConnector::new(connector.clone())
+                    SharedHttpConnector::new(Connector(send.clone()))
                 }))
             })
-            .await?;
-        Ok(crate::s3::cancel::with_sockets(
-            transport.clone(),
-            cancellation,
-            Some(self.sockets.clone()),
-        ))
+            .await
+            .cloned()
     }
 }
 
 #[derive(Clone, Debug)]
-struct Connector {
-    send: SendRequest<Bytes>,
-}
-
-/// Bound streamed bodies at the caller, before the header deadline
-/// and before a queued upload can fill the HTTP/2 receive window.
-/// Short requests can still share the entire path to the helper.
-#[derive(Clone, Debug)]
-pub(in crate::s3) struct Sockets {
-    uploads: Arc<Semaphore>,
-    downloads: Arc<Semaphore>,
-}
-
-impl Sockets {
-    fn new(capacity: usize) -> Self {
-        Self {
-            uploads: Arc::new(Semaphore::new(capacity)),
-            downloads: Arc::new(Semaphore::new(capacity)),
-        }
-    }
-
-    pub(in crate::s3) fn queue(&self, request: &HttpRequest) -> Option<Arc<Semaphore>> {
-        if !request.body().is_end_stream() {
-            let length = request
-                .headers()
-                .get("content-length")
-                .and_then(|n| n.parse().ok());
-            return (!buffered(length)).then(|| self.uploads.clone());
-        }
-        if request.method() != "GET" {
-            return None;
-        }
-        // A callback first asks for a small prefix even when the size
-        // is unknown. A planned whole-object GET already knows its size.
-        let short = match request.headers().get("range") {
-            Some(range) => buffered(range_size(range)),
-            None => Pool::current() == Pool::Small,
-        };
-        (!short).then(|| self.downloads.clone())
-    }
-}
-
-fn range_size(range: &str) -> Option<u64> {
-    let (start, end) = range.strip_prefix("bytes=")?.split_once('-')?;
-    let bytes = end.parse::<u64>().ok()?.checked_sub(start.parse().ok()?)?;
-    bytes.checked_add(1)
-}
+struct Connector(SendRequest<Bytes>);
 
 // Private to the exact-build link. Append our value last and remove just
 // that value before contacting storage, preserving any signed namesake.
@@ -186,7 +129,7 @@ fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let channel = self.send.clone();
+        let channel = self.0.clone();
         let pool = Pool::current();
         HttpConnectorFuture::new(async move {
             let request = request
@@ -559,10 +502,6 @@ fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
     SdkBody::from_body_1_x(http_body_util::StreamBody::new(frames.fuse()))
 }
 
-fn buffered(length: Option<u64>) -> bool {
-    length.is_some_and(|n| n <= tuning::PATH_BUFFER)
-}
-
 pub(crate) fn serve(mut pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<()> {
     let target = target.map(Target::origin).transpose()?;
     let limit = (bwlimit != 0).then(|| Arc::new(BandwidthLimit::new(bwlimit)));
@@ -606,11 +545,11 @@ pub(crate) fn serve(mut pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Res
                         let mut body = incoming(stream);
                         // Queued streams must never tie up the HTTP/2
                         // connection's entire receive window. Read a short
-                        // body before it waits. The sender already reserved
-                        // space for a streamed upload.
+                        // body before it waits. Larger bodies stream under
+                        // the copy's own part and object admission limits.
                         let permit = if body.is_end_stream() {
                             Some(room.acquire().await)
-                        } else if buffered(length) {
+                        } else if length.is_some_and(|n| n <= tuning::PATH_BUFFER) {
                             let data =
                                 http_body_util::Limited::new(body, tuning::PATH_BUFFER as usize)
                                     .collect()
@@ -737,140 +676,6 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::s3::cancel::{self, Cancellation};
-    use aws_smithy_runtime_api::client::{
-        http::HttpConnectorSettings, runtime_components::RuntimeComponentsBuilder,
-    };
-
-    fn constrained(
-        send: SendRequest<Bytes>,
-        sockets: &Sockets,
-        cancelled: Arc<Cancellation>,
-    ) -> SharedHttpConnector {
-        let transport =
-            http_client_fn(move |_, _| SharedHttpConnector::new(Connector { send: send.clone() }));
-        let client = cancel::with_sockets(transport, cancelled, Some(sockets.clone()));
-        let settings = HttpConnectorSettings::builder()
-            .read_timeout(super::super::HEADER_TIMEOUT)
-            .build();
-        client.http_connector(
-            &settings,
-            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
-        )
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_paced_download_uses_a_socket_until_eof_before_the_next_header_wait_starts() {
-        let (client, helper) = tokio::io::duplex(128 << 10);
-        let (send, connection) = h2::client::handshake(client).await.unwrap();
-        let driver = tokio::spawn(connection);
-        let mut server = h2::server::handshake(helper).await.unwrap();
-        let peer = tokio::spawn(async move {
-            while let Some(request) = server.accept().await {
-                let (request, mut response) = request.unwrap();
-                match request.uri().path() {
-                    "/slow" => {
-                        let mut stream = response
-                            .send_response(http::Response::new(()), false)
-                            .unwrap();
-                        tokio::spawn(async move {
-                            let piece = Bytes::from(vec![1; 64 << 10]);
-                            for second in 1..=128 {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                stream.send_data(piece.clone(), second == 128).unwrap();
-                            }
-                        });
-                    }
-                    "/stalled" => {
-                        let _held = response;
-                        std::future::pending::<()>().await;
-                    }
-                    _ => {
-                        response
-                            .send_response(http::Response::new(()), true)
-                            .unwrap();
-                    }
-                }
-            }
-        });
-        let sockets = Sockets::new(1);
-        let cancelled = Arc::new(Cancellation::default());
-        let connector = constrained(send, &sockets, cancelled.clone());
-        let get = |name, range| {
-            let request = http::Request::get(format!("https://fixture/{name}"))
-                .header("range", range)
-                .body(SdkBody::empty())
-                .unwrap();
-            connector.call(HttpRequest::try_from(request).unwrap())
-        };
-        let large = "bytes=0-8388607";
-        let mut slow = get("slow", large).await.unwrap();
-        let mut waiting = get("next", large);
-        let start = tokio::time::Instant::now();
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        get("prefix", "bytes=0-16383").await.unwrap();
-        assert_eq!(sockets.downloads.available_permits(), 0);
-        let read = async {
-            let data = slow.body_mut().collect().await.unwrap();
-            assert_eq!(data.to_bytes().len(), 8 << 20);
-        };
-        let ((), response) = tokio::join!(read, async {
-            let response = waiting.await.unwrap();
-            assert!(start.elapsed() >= Duration::from_secs(128));
-            response
-        });
-        assert_eq!(response.status().as_u16(), 200);
-        assert_eq!(sockets.downloads.available_permits(), 1);
-        let start = tokio::time::Instant::now();
-        let error = get("stalled", large).await.unwrap_err();
-        assert!(error.is_timeout());
-        assert_eq!(start.elapsed(), super::super::HEADER_TIMEOUT);
-        let _held = sockets.downloads.acquire().await.unwrap();
-        let mut cancelled_get = get("cancelled", large);
-        assert!(futures_util::poll!(&mut cancelled_get).is_pending());
-        cancelled.cancel();
-        assert!(cancelled_get.now_or_never().unwrap().is_err());
-        driver.abort();
-        peer.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn waiting_for_an_upload_socket_does_not_block_short_bodies() {
-        let (client, helper) = tokio::io::duplex(128 << 10);
-        let (send, connection) = h2::client::handshake(client).await.unwrap();
-        let driver = tokio::spawn(connection);
-        let mut server = h2::server::handshake(helper).await.unwrap();
-        let sockets = Sockets::new(1);
-        let connector = constrained(send, &sockets, Arc::default());
-        let put = |name, size: usize| {
-            let request = http::Request::put(format!("https://fixture/{name}"))
-                .header("content-length", size)
-                .body(SdkBody::from(vec![0; size]))
-                .unwrap();
-            connector.call(HttpRequest::try_from(request).unwrap())
-        };
-        let short = tuning::PATH_BUFFER as usize;
-        let mut first = put("first", short + 1);
-        assert!(futures_util::poll!(&mut first).is_pending());
-        assert_eq!(sockets.uploads.available_permits(), 0);
-        let mut waiting = put("waiting", short + 1);
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        let mut tiny = put("tiny", short);
-        assert!(futures_util::poll!(&mut tiny).is_pending());
-        let (request, _first) = server.accept().await.unwrap().unwrap();
-        assert_eq!(request.uri().path(), "/first");
-        let (request, _tiny) = server.accept().await.unwrap().unwrap();
-        assert_eq!(request.uri().path(), "/tiny");
-        // Cancelling a large upload releases the slot even before its
-        // provider replies, so the queued request can open its stream.
-        drop(first);
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        let (request, _waiting) = server.accept().await.unwrap().unwrap();
-        assert_eq!(request.uri().path(), "/waiting");
-        drop(waiting);
-        assert_eq!(sockets.uploads.available_permits(), 1);
-        driver.abort();
-    }
 
     #[test]
     fn a_premature_success_has_a_specific_reset_without_provider_details() {

@@ -10,7 +10,9 @@
 //! when a producer fills parts more slowly than they are sent, nor when parts
 //! wait for a slow reader, as a stream then stops asking for more.
 use crate::s3::{
-    tuning::{initial_memory, Budget, DOWNLOAD_PART, MIN_DOWNLOAD_PART},
+    tuning::{
+        initial_memory, Budget, Permit, DOWNLOAD_PART, MIN_DOWNLOAD_PART, OBJECT_PARTS, PATH_BUFFER,
+    },
     Options, Route,
 };
 use anyhow::{Context, Result};
@@ -22,7 +24,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 /// The most bytes in parts that a session holds for each stream it can run at
 /// once, up to `STREAMS` of them. It holds more only for larger parts that the
@@ -117,6 +119,9 @@ fn most_parts_in(options: &Options, available: u64) -> usize {
 
 pub(super) struct Window {
     pub requests: Arc<Budget>,
+    /// One provider connection per streamed body. Short requests can
+    /// queue together at the helper without holding a connection each.
+    helper: Option<Semaphore>,
     /// What all streams share, besides the room for one part that each has for
     /// itself where that leaves enough. Streams whose readers have stopped could
     /// otherwise take all of it, while a reader waits for another stream.
@@ -146,6 +151,16 @@ struct Division {
     shared: u64,
 }
 impl Window {
+    /// Allow a helper to queue one ordinary batch of short requests per
+    /// provider connection. A single socket should not have to serve
+    /// thousands of them before their header deadlines.
+    fn request_ceiling(ceiling: Option<usize>, sockets: Option<usize>) -> Option<usize> {
+        let Some(count) = sockets else {
+            return ceiling;
+        };
+        Some(ceiling.unwrap_or(usize::MAX).min(count * OBJECT_PARTS))
+    }
+
     /// `streams` can run at once, of so many `in_all`. `fixed` is a number of requests the user set,
     /// `ceiling` one the user capped.
     pub fn new(
@@ -165,7 +180,9 @@ impl Window {
         ceiling: Option<usize>,
         available: u64,
     ) -> Self {
+        let sockets = options.gateway.as_ref().map(|helper| helper.capacity);
         let fixed = fixed.map(|fixed| fixed.min(ceiling.unwrap_or(usize::MAX)));
+        let ceiling = Self::request_ceiling(ceiling, sockets);
         let requests = Budget::new(fixed, ceiling).retries(options.retries);
         let run = streams.min(in_all);
         let memory = memory(options, streams, run, available);
@@ -188,6 +205,7 @@ impl Window {
         };
         Self {
             requests: Arc::new(requests),
+            helper: sockets.map(Semaphore::new),
             memory: Arc::new(Semaphore::new(shared.div_ceil(UNIT) as usize)),
             own: Arc::new(Semaphore::new(rooms)),
             division: Mutex::new(Division {
@@ -203,6 +221,18 @@ impl Window {
             parts: options.concurrency,
             buffers: Mutex::default(),
         }
+    }
+
+    /// Wait before signing, starting any timers or opening a stream.
+    /// The caller holds both slots until the body finishes.
+    pub(super) async fn data_request(&self, bytes: u64) -> (Permit, Option<SemaphorePermit<'_>>) {
+        let socket = match &self.helper {
+            Some(helper) if bytes > PATH_BUFFER => {
+                Some(helper.acquire().await.expect("helper admission stays open"))
+            }
+            _ => None,
+        };
+        (self.requests.acquire().await, socket)
     }
     /// A stream has ended. When fewer are left than have rooms for themselves, the
     /// others' rooms are for all of them.
