@@ -2432,30 +2432,61 @@ async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
 }
 
-#[test]
-fn distant_helpers_can_start_more_callback_requests_within_the_same_limits() {
+async fn callback_wave(budget: &Arc<Budget>, elapsed: Duration) {
+    let mut reads = Vec::new();
+    for _ in 0..budget.limit() {
+        reads.push(budget.acquire().await);
+    }
+    tokio::time::advance(elapsed).await;
+    for mut read in reads {
+        answer(&read, 200);
+        read.completed(4096);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distant_helpers_accelerate_only_after_prompt_replies_within_the_same_limits() {
     let distant = Duration::from_millis(150);
-    for (delay, connections, entries, expected) in [
-        (Duration::from_millis(10), 64, 4096, OBJECT_PARTS),
-        (HIGH_LATENCY, 64, 4096, FAR_SMALL_REQUESTS),
-        (distant, 64, 100, 100),
-        (distant, 64, 4096, FAR_SMALL_REQUESTS),
-        (distant, 1, 4096, OBJECT_PARTS),
-        (distant, 4, 4096, OBJECT_PARTS),
-        (distant, 8, 4096, 128),
-        (distant, 16, 4096, FAR_SMALL_REQUESTS),
+    for (delay, elapsed, connections, entries, expected) in [
+        (Duration::ZERO, distant, 4096, 4096, 128),
+        (Duration::from_millis(10), distant, 4096, 4096, 128),
+        // The usual doubling into the multipart window still applies.
+        (distant, distant, 4096, 100, 128),
+        (distant, distant, 4096, 180, 180),
+        (distant, distant, 4096, 4096, FAR_SMALL_REQUESTS),
+        (distant, 2 * distant, 4096, 4096, FAR_SMALL_REQUESTS),
+        (distant, 3 * distant, 4096, 4096, 128),
+        (distant, distant, 4, 4096, 128),
+        (distant, distant, 193, 4096, 193),
     ] {
         let budget = new_budget(None, None);
         budget.configure_callbacks(entries, Some((delay, connections)));
+        assert_eq!(budget.limit(), OBJECT_PARTS);
+        callback_wave(&budget, elapsed).await;
         assert_eq!(budget.limit(), expected);
     }
-    let helper = Some((distant, 64));
-    let capped = new_budget(None, Some(93));
+    let helper = Some((distant, 4096));
+    let capped = new_budget(None, Some(193));
     capped.configure_callbacks(4096, helper);
-    assert_eq!((capped.limit(), capped.capacity()), (93, 93));
+    callback_wave(&capped, distant).await;
+    assert_eq!((capped.limit(), capped.capacity()), (193, 193));
     let fixed = new_budget(Some(3), None);
     fixed.configure_callbacks(4096, helper);
+    callback_wave(&fixed, distant).await;
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
+    let refused = new_budget(None, None);
+    refused.configure_callbacks(4096, helper);
+    refused
+        .state
+        .lock()
+        .unwrap()
+        .control
+        .as_mut()
+        .unwrap()
+        .policy
+        .refused();
+    callback_wave(&refused, distant).await;
+    assert_eq!(refused.limit(), 64 + 64 / 8);
     let large = new_budget(None, None);
     large.configure(300, 2048, false);
     large.configure_callbacks(900, helper);
@@ -2466,22 +2497,23 @@ fn distant_helpers_can_start_more_callback_requests_within_the_same_limits() {
 async fn slow_helper_queues_hold_growth_only_until_responses_speed_up() {
     let fast = Duration::from_millis(150);
     let slow = Duration::from_secs(8);
-    for (helper, after_slow) in [(Some((fast, 4)), 64), (None, 128)] {
+    // The helper initially admits at most 64 provider requests even
+    // with hundreds of free sockets. Start with the same ordinary batch
+    // everywhere. Slow replies can still fill spare connections.
+    for (helper, after_slow) in [
+        (Some((fast, 4)), 64),
+        (Some((fast, 17)), 64),
+        (Some((fast, 93)), 93),
+        (Some((fast, 237)), 128),
+        (None, 128),
+    ] {
         let budget = new_budget(None, None);
         budget.configure_callbacks(4096, helper);
         assert_eq!((budget.limit(), budget.capacity()), (64, 4096));
-        for (elapsed, expected) in [(slow, after_slow), (fast, after_slow * 2)] {
-            let mut reads = Vec::new();
-            for _ in 0..budget.limit() {
-                reads.push(budget.acquire().await);
-            }
-            tokio::time::advance(elapsed).await;
-            for mut read in reads {
-                answer(&read, 200);
-                read.completed(4096);
-            }
-            assert_eq!(budget.limit(), expected, "{helper:?} after {elapsed:?}");
-        }
+        callback_wave(&budget, slow).await;
+        assert_eq!(budget.limit(), after_slow, "{helper:?}");
+        callback_wave(&budget, fast).await;
+        assert_eq!(budget.limit(), after_slow * 2, "{helper:?}");
     }
 }
 

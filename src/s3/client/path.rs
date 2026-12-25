@@ -67,7 +67,7 @@ impl Gateway {
     }
 
     /// A rate limit can make a greeting slow without leaving room
-    /// for more requests. Keep the usual start on those paths.
+    /// for more requests. Keep the usual growth on those paths.
     pub(crate) fn callback_delay(&self, provider_rate: u64) -> Duration {
         if self.paced || provider_rate != 0 {
             Duration::ZERO
@@ -502,7 +502,40 @@ fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
     SdkBody::from_body_1_x(http_body_util::StreamBody::new(frames.fuse()))
 }
 
-pub(crate) fn serve(mut pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<()> {
+/// A helper can have a long queue of requests with header deadlines
+/// already running. A newly arrived request must not keep beating an
+/// older waiter to a free connection. Serialize only admission, never
+/// the actual requests, when even the ordinary batch has to queue.
+struct ProviderRequests {
+    room: Arc<tuning::Budget>,
+    order: Option<tokio::sync::Mutex<()>>,
+}
+impl ProviderRequests {
+    fn new(capacity: usize, callback_batch: bool) -> Self {
+        let room = Arc::new(tuning::Budget::new(None, Some(capacity)));
+        let (initial, gradual) = tuning::small_object_requests(false);
+        room.configure(initial, capacity, gradual);
+        Self {
+            room,
+            order: (callback_batch && capacity < initial).then(|| tokio::sync::Mutex::new(())),
+        }
+    }
+
+    async fn acquire(&self) -> tuning::Permit {
+        let _turn = match &self.order {
+            Some(order) => Some(order.lock().await),
+            None => None,
+        };
+        self.room.acquire().await
+    }
+}
+
+pub(crate) fn serve(
+    mut pipe: Pipe,
+    target: Option<Target>,
+    bwlimit: u64,
+    callback_batch: bool,
+) -> Result<()> {
     let target = target.map(Target::origin).transpose()?;
     let limit = (bwlimit != 0).then(|| Arc::new(BandwidthLimit::new(bwlimit)));
     crate::s3::runtime()?.block_on(async {
@@ -516,9 +549,7 @@ pub(crate) fn serve(mut pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Res
         // A WAN's worth of requests queued over one link need far fewer
         // connections close to the provider. Use the same adaptive budget
         // as a copy made at this end and count only time at the provider.
-        let room = Arc::new(tuning::Budget::new(None, Some(capacity)));
-        let (initial, gradual) = tuning::small_object_requests(false);
-        room.configure(initial, capacity, gradual);
+        let room = Arc::new(ProviderRequests::new(capacity, callback_batch));
         let transport = transport::transport(Default::default(), None, false);
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request?;
@@ -676,6 +707,31 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_constrained_helper_admits_waiting_requests_in_order() {
+        assert!(ProviderRequests::new(2, false).order.is_none());
+        assert!(ProviderRequests::new(256, true).order.is_none());
+        let room = ProviderRequests::new(2, true);
+        // Both provider requests can run together.
+        let first = room.acquire().now_or_never().unwrap();
+        let second = room.acquire().now_or_never().unwrap();
+        let mut waiting = Box::pin(room.acquire());
+        let mut cancelled = Box::pin(room.acquire());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        assert!(cancelled.as_mut().now_or_never().is_none());
+
+        // A new task polls before the waiter that the release just woke.
+        drop(first);
+        let mut late = Box::pin(room.acquire());
+        assert!(late.as_mut().now_or_never().is_none());
+        let admitted = waiting.now_or_never().unwrap();
+        drop(second);
+        // Cancelling the next waiter must pass the free slot along.
+        drop(cancelled);
+        let last = late.now_or_never().unwrap();
+        drop((admitted, last));
+    }
 
     #[test]
     fn a_premature_success_has_a_specific_reset_without_provider_details() {

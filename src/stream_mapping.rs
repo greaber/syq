@@ -89,7 +89,14 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             .enable_all()
             .build()?;
         let mut shared = args.clone();
-        crate::data_path::prepare(&mut shared)?;
+        // Only callbacks with a storage endpoint share this request
+        // window. Use the same count for helper and local admission.
+        let storage_streams = manifest
+            .callbacks
+            .iter()
+            .filter(|entry| callback_location(args, entry).is_some_and(stored))
+            .count();
+        crate::data_path::prepare_with_callbacks(&mut shared, storage_streams)?;
         if let Some(options) = &shared.storage.options {
             shared.storage.authorization =
                 runtime.block_on(crate::s3::authorization::connect(&shared, options))?;
@@ -145,6 +152,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             runtime.block_on(sessions.prepare(
                 args,
                 &manifest,
+                storage_streams,
                 resources.clone(),
                 slots.is_some() && channel.pipeline,
             ))?;
@@ -566,16 +574,12 @@ impl Sessions {
         &mut self,
         args: &Args,
         manifest: &manifest::Manifest,
+        streams: usize,
         resources: Arc<copy::session::Resources>,
         pipeline: bool,
     ) -> Result<()> {
         let source = &args.native.locations[0];
         let destination = args.native.locations.last().unwrap();
-        // What goes between two callbacks, or to files, takes nothing of what
-        // the streams with storage share.
-        let streams = (manifest.callbacks.iter())
-            .filter(|entry| callback_location(args, entry).is_some_and(stored))
-            .count();
         for location in [source, destination] {
             let needed = if std::ptr::eq(location, source) {
                 manifest.callbacks.iter().any(|e| e.src.path().is_some())

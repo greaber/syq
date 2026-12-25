@@ -99,6 +99,7 @@ pub(crate) enum Service {
     },
     Storage {
         bwlimit: u64,
+        callback_batch: bool,
         target: Option<crate::s3::StorageTarget>,
     },
 }
@@ -434,9 +435,11 @@ pub(crate) fn serve() -> Result<()> {
                     enrollment,
                     generation,
                 } => super::files::serve(pipe, Some((enrollment, generation))),
-                Service::Storage { bwlimit, target } => {
-                    crate::s3::serve_path(pipe, target, bwlimit)
-                }
+                Service::Storage {
+                    bwlimit,
+                    callback_batch,
+                    target,
+                } => crate::s3::serve_path(pipe, target, bwlimit, callback_batch),
             }
         }
     }
