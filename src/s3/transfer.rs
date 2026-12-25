@@ -2160,6 +2160,9 @@ impl Engine {
         }
     }
 
+    // Keep the futures for checking an existing object and starting a
+    // multipart upload out of every pending upload. Thousands of new
+    // small files can be in flight without needing either.
     async fn prepare_upload(
         self: &Arc<Self>,
         source: Source,
@@ -2216,8 +2219,7 @@ impl Engine {
                     && discovery::trusts_absence(&self.args)
             });
             clock = self.tuning.service_clock();
-            self.upload_head(&source.key, ask_checksums, unresolved)
-                .await?
+            Box::pin(self.upload_head(&source.key, ask_checksums, unresolved)).await?
         };
         let existing = head
             .as_ref()
@@ -2313,14 +2315,13 @@ impl Engine {
             } else {
                 source.bytes()?;
             }
-            return self
-                .prepare_accepted_upload(
-                    source,
-                    (existing.as_ref().unwrap(), head.as_ref()),
-                    false,
-                    basis,
-                )
-                .await;
+            return Box::pin(self.prepare_accepted_upload(
+                source,
+                (existing.as_ref().unwrap(), head.as_ref()),
+                false,
+                basis,
+            ))
+            .await;
         }
         let comparable = existing
             .as_ref()
@@ -2530,7 +2531,7 @@ impl Engine {
                 let seen = || self.seen.get()?.current(&source.key, true);
                 if same_contents && head.is_none() && seen().is_none() {
                     clock = self.tuning.service_clock();
-                    let head = self.upload_head(&source.key, false, None).await?;
+                    let head = Box::pin(self.upload_head(&source.key, false, None)).await?;
                     let object = head
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
@@ -2566,14 +2567,13 @@ impl Engine {
                 let reported = asked.as_ref().or(reported);
                 self.found_same(&source.key, reported, &source.meta);
             }
-            return self
-                .prepare_accepted_upload(
-                    source,
-                    (existing.as_ref().unwrap(), head.as_ref()),
-                    true,
-                    basis,
-                )
-                .await;
+            return Box::pin(self.prepare_accepted_upload(
+                source,
+                (existing.as_ref().unwrap(), head.as_ref()),
+                true,
+                basis,
+            ))
+            .await;
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
@@ -2584,7 +2584,7 @@ impl Engine {
             || (self.args.protects_existing_contents() && existing.is_none());
         let multipart = if size > part_size && source.kind() == ObjectKind::File {
             Some(
-                self.prepare_multipart(&source, digest, part_size, &metadata, algorithm)
+                Box::pin(self.prepare_multipart(&source, digest, part_size, &metadata, algorithm))
                     .await?,
             )
         } else {
