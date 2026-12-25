@@ -501,8 +501,8 @@ impl Engine {
                 1 << 20
             };
             small_capacity(largest.min(buffer_size))?
-        } else if *route == Route::Download {
-            tuning::DownloadRoom::current().capacity(largest)
+        } else if *route == Route::Download && copying && !self.args.dry_run {
+            tuning::DownloadRoom::current().capacity(largest, &self.args)
         } else if largest < 1024 * 1024 {
             small_capacity(largest)?
         } else {
@@ -708,7 +708,7 @@ impl Engine {
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
         let capacity = match neighbors {
             Some(room) => room,
-            None if single => room.capacity(mix.largest),
+            None if single => room.capacity(mix.largest, &self.args),
             _ => 256,
         };
         let objects = if single || neighbors.is_some() {

@@ -2031,10 +2031,16 @@ impl DownloadRoom {
         }
     }
 
-    pub fn capacity(self, largest: u64) -> usize {
+    pub fn capacity(self, largest: u64, args: &crate::cli::Args) -> usize {
         if largest < 1 << 20 {
             self.small
                 .map_or(DEFAULT_CEILING, |room| room.min(small_object_room(largest)))
+        } else if args.transfer.tuning_options.is_some_and(|options| {
+            options.s3_requests.is_some() || options.s3_object_workers.is_some()
+        }) {
+            // Either fixed count can deliberately make use of descriptors
+            // we would reserve when both counts are automatic.
+            DEFAULT_CEILING
         } else {
             self.streamed
         }
