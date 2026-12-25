@@ -69,6 +69,10 @@ def container(directory, *, mounts=(), options=(), network="none"):
         if Path(path).exists():
             volumes.append((Path(path).resolve(), path))
     for source, target in [*volumes, *mounts]:
+        # A checkout or build directory under /tmp needs a mount point in
+        # scratch. If Docker creates its parents, they can be owned by root.
+        if Path(target).is_relative_to("/tmp"):
+            (scratch / Path(target).relative_to("/tmp")).mkdir(parents=True, exist_ok=True)
         command.extend(["--mount", f"type=bind,src={source},dst={target},readonly"])
     return [*command, *options, BASE, "/bin/sh", "-ec",
             'mkdir -p "$HOME"; exec "$@"', "test-network"]

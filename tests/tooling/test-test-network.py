@@ -53,7 +53,8 @@ with socket.socket() as listener:
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work) / "fixtures"
             directory.mkdir()
-            command = container(directory)
+            command = container(directory, mounts=[(directory, "/tmp/build/target")])
+            self.assertTrue((Path(work) / "scratch/build/target").is_dir())
         self.assertEqual(command[command.index("--network") + 1], "none")
         self.assertNotIn("--privileged", command)
         self.assertFalse(any("docker.sock" in arg for arg in command))
