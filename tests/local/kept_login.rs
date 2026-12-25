@@ -82,22 +82,19 @@ if joined or options.get('ProxyCommand') == 'false':
         while os.path.exists(root + '/lingers') and time.monotonic() < until:
             time.sleep(0.02)
     sys.exit(status)
-elif master == 'yes':
+elif master == 'yes' and options['ControlPersist'] != 'no':
     fetch_connection()
     persist = options['ControlPersist']
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(control)
     listener.listen()
-    line = 'logs in', persist, os.getcwd() if persist != 'no' else ''
     waits, ready = os.pipe()
-    if persist == 'no':
-        log(*line)
-    elif os.fork():
+    if os.fork():
         os.close(ready)
         os.read(waits, 1)
     else:
         os.setsid()
-        log(*line)
+        log('logs in', persist, os.getcwd())
         os.close(ready)
         null = os.open('/dev/null', os.O_RDWR)
         for descriptor in range(3):
@@ -143,7 +140,9 @@ elif master == 'yes':
                 connection.close()
 else:
     fetch_connection()
-    log('another login')
+    # This ssh replaces itself with the command. Do not leave a control
+    # socket for setup to probe when no process will accept a session.
+    log('logs in no' if master == 'yes' else 'another login')
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 "#;
 
