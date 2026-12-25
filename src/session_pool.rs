@@ -982,6 +982,7 @@ fn greet_spare(child: &mut Child) -> Result<(File, File, File)> {
         false,
         Vec::new(),
         ConnectionRole::Control,
+        None,
     ))?;
     drop(writer);
     Ok((stdin, stdout, stderr))

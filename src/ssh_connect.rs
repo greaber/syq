@@ -893,11 +893,15 @@ impl Route {
                 return None;
             }
         }
+        self.resolve(|host, only_ipv4| look_up(host, only_ipv4, deadline, cancelled))
+    }
+
+    fn resolve(&mut self, lookup: impl FnOnce(&str, bool) -> Option<Vec<IpAddr>>) -> Option<()> {
         self.addresses = match self.host.parse() {
             Ok(address) => vec![address],
             // The system may leave out an address family that it has only on
             // its loopback interface, or answer with the other one's address.
-            Err(_) => look_up(&self.host, !self.ipv6, deadline, cancelled)
+            Err(_) => lookup(&self.host, !self.ipv6)
                 .filter(|addresses| !addresses.iter().any(IpAddr::is_loopback))?,
         };
         let (ipv4, ipv6) = (self.ipv4, self.ipv6);
@@ -1212,9 +1216,14 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
     fn a_name_syq_may_not_know_as_ssh_does_is_left_to_ssh() {
         let find = |line: &str, host: &str| {
             let mut route = Route::direct(&with(line)).unwrap();
-            route.key_name = None;
             route.host = host.into();
-            route.look_up(&|| false).map(|()| route.addresses)
+            route
+                .resolve(|name, _| match name {
+                    "no-such-host.invalid" => None,
+                    "localhost" => Some(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+                    _ => panic!("unexpected lookup for {name}"),
+                })
+                .map(|()| route.addresses)
         };
         assert_eq!(find("addressfamily any", "no-such-host.invalid"), None);
         assert_eq!(find("addressfamily any", "localhost"), None);

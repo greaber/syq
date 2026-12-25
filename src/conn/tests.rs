@@ -74,13 +74,12 @@ use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-fn hello_ok() -> Response {
+pub(crate) fn hello_ok() -> Response {
     Response::HelloOk {
         descriptors: None,
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: None,
-        number: None,
     }
 }
 
@@ -547,20 +546,22 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
     let mut spec = RemoteSpec::local_receiver(true);
     spec.local_process = false;
     spec.host = "remote.invalid".into();
-    let probed = spec
-        .probe_tcp_addresses(
-            vec![
-                ("127.0.0.1".into(), 0),
-                ("::ffff:127.0.0.1".into(), 0),
-                ("localhost".into(), 0),
-            ],
-            port,
-            TCP_PROBE_FLOOR,
-        )
+    let (mut candidates, _) = spec
+        .route_candidates(vec![
+            ("127.0.0.1".into(), 0),
+            ("::ffff:127.0.0.1".into(), 0),
+            ("localhost".into(), 0),
+        ])
         .unwrap();
+    // Only the SSH name can require resolution. Model a failed lookup
+    // without consulting the machine's resolver.
+    probe_reachable_with(&mut candidates, port, TCP_PROBE_FLOOR, |name, _| {
+        assert_eq!(name, "remote.invalid");
+        Vec::new()
+    })
+    .unwrap();
     assert_eq!(
-        probed
-            .candidates
+        candidates
             .iter()
             .map(|candidate| (candidate.address.as_str(), candidate.source))
             .collect::<Vec<_>>(),
@@ -597,12 +598,11 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
         );
         spec.rsh = vec![ssh.display().to_string()];
         spec.host = "relay-alias".into();
-        let probed = spec
-            .probe_tcp_addresses(vec![("127.0.0.1".into(), 0)], port, TCP_PROBE_FLOOR)
+        let (candidates, _) = spec
+            .route_candidates(vec![("127.0.0.1".into(), 0)])
             .unwrap();
         assert_eq!(
-            probed
-                .candidates
+            candidates
                 .iter()
                 .any(|candidate| candidate.source == DataAddressSource::RemoteInterface),
             local,
@@ -1458,7 +1458,6 @@ fn hello_carries_destination_initialization_before_readiness() {
                 platform: crate::identity::platform(),
                 supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
                 ssh_worker_ticket: None,
-                number: None,
             })
             .unwrap();
     });

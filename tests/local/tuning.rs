@@ -401,7 +401,7 @@ fn assert_legacy_saved_counts_ignored(label: &str, limit: Option<usize>, expecte
     }
     write(
         &t.path("tuning.json"),
-        br#"{"paths":{"local>host|tcp":80}}"#,
+        br#"{"paths":{"local>127.0.0.1|tcp":80}}"#,
     );
     let events = t.path(&format!("events-{label}"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -410,7 +410,7 @@ fn assert_legacy_saved_counts_ignored(label: &str, limit: Option<usize>, expecte
         "--srcs-in",
         &t.s("source"),
         "--to",
-        "host",
+        "127.0.0.1",
         "--into",
         &t.s(label),
         "--rsh",
@@ -446,7 +446,7 @@ fn assert_legacy_saved_counts_ignored(label: &str, limit: Option<usize>, expecte
     assert_output_ok(&output);
     assert_eq!(
         read(&t.path("tuning.json")),
-        br#"{"paths":{"local>host|tcp":80}}"#
+        br#"{"paths":{"local>127.0.0.1|tcp":80}}"#
     );
     let history = rusqlite::Connection::open(t.path(&format!("history-{label}.sqlite"))).unwrap();
     let initial: u32 = history
@@ -2882,7 +2882,7 @@ fn assert_resource_pressure_case(
     command
         .args([
             "--to",
-            "host",
+            "127.0.0.1",
             "--into",
             &t.s("destination"),
             "--rsh",
@@ -3000,11 +3000,11 @@ fn resource_pressure_copies_mixed_files_with_source_and_receiver_caches() {
         nofile::inherit_only_standard_descriptors(&mut command);
         command.arg("cp");
         if remote == Some("--from") {
-            command.args(["--from", "host"]);
+            command.args(["--from", "127.0.0.1"]);
         }
         command.args(["--srcs-in", &t.s("source")]);
         if remote == Some("--to") {
-            command.args(["--to", "host"]);
+            command.args(["--to", "127.0.0.1"]);
         }
         if remote.is_some() {
             command.args([

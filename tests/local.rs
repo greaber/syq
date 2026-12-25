@@ -55,6 +55,14 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 // The isolated real-SSH Compose suite still exercises the production default.
 const EPHEMERAL_TCP_PORTS: &str = "0-0";
 
+// The listener and its advertised address are real. Only the result of
+// the TCP probe is injected. Disable UDP so that it cannot win the race.
+#[cfg(debug_assertions)]
+const UNANSWERED_TCP: [(&str, &str); 2] = [
+    ("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22"),
+    ("SYQ_TEST_TCP_UNANSWERED", "1"),
+];
+
 use test_support::temp_dir;
 
 /// Whether the temporary filesystem accepts file names that are not valid
@@ -552,17 +560,8 @@ fn live_group_members(group: i32) -> Option<String> {
 fn earlier_partials_removable(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-        // SAFETY: statfs writes only into the local structure.
-        assert_eq!(
-            unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
-            0
-        );
-        let kind = unsafe { stats.assume_init() }.f_type as u32;
         matches!(
-            kind,
+            file_system_magic(dir),
             0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x2fc1_2fc1
         )
     }
@@ -570,6 +569,53 @@ fn earlier_partials_removable(dir: &Path) -> bool {
     {
         let _ = dir;
         false
+    }
+}
+
+/// What `statfs` calls the filesystem of `dir`.
+#[cfg(target_os = "linux")]
+fn file_system_magic(dir: &Path) -> u32 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: statfs writes only into the local structure.
+    assert_eq!(
+        unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
+        0
+    );
+    unsafe { stats.assume_init() }.f_type as u32
+}
+
+#[cfg(target_os = "linux")]
+const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
+
+/// Whether syq relies on what the filesystem of `dir` says about the holes of a file there
+/// (`reliable_extent_map`): not on tmpfs and overlayfs, nor on ext filesystems that keep
+/// files without extents.
+fn holes_are_relied_on(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        match file_system_magic(dir) {
+            0xef53 => {
+                let probe = dir.join("probe-extents");
+                let file = File::create(&probe).unwrap();
+                fs::remove_file(probe).unwrap();
+                let mut flags: libc::c_int = 0;
+                // SAFETY: the request takes an int, whatever its number says.
+                let result =
+                    unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+                result == 0 && flags & FS_EXTENT_FL != 0
+            }
+            magic => {
+                ![libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32].contains(&magic)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
     }
 }
 
@@ -618,12 +664,15 @@ impl Launch for Command {
 
 /// A remote shell that executes the supplied command locally with an isolated
 /// HOME.  This exercises syq's real remote launcher/server protocol without
-/// touching ssh or a real remote machine.
+/// touching ssh. The client can still dial the host argument directly, so
+/// use a loopback literal whenever data connections are enabled.
 fn fake_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("fake-rsh");
     executable(
         &path,
         br#"#!/bin/sh
+# Give relays distinct SSH logins on the same loopback address.
+if [ "$1" = -l ]; then shift 2; fi
 shift
 HOME="$FAKE_REMOTE_HOME"
 if [ -n "${FAKE_REMOTE_PATH:-}" ]; then
@@ -632,6 +681,7 @@ else
     PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
 fi
 export HOME PATH
+export SYQ_TEST_TCP_LOOPBACK_ONLY=1 SYQ_TEST_NO_INTERFACE_ADDRESSES=1
 if [ -n "${FAKE_REMOTE_PLATFORM:-}" ]; then
     SYQ_TEST_PLATFORM="$FAKE_REMOTE_PLATFORM"
     export SYQ_TEST_PLATFORM
@@ -677,6 +727,12 @@ if [ "$1" = -V ]; then
     printf 'OpenSSH_%s, fake\n' "${FAKE_SSH_VERSION:-9.9p1}" >&2
     exit 0
 fi
+# The data connection uses the effective SSH host. Even a made-up name
+# can resolve to another machine on the developer's network.
+if [ "$1" = -G ]; then
+    echo 'hostname 127.0.0.1'
+    exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_RSH_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -694,6 +750,7 @@ shift
 HOME="$FAKE_REMOTE_HOME"
 PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
 export HOME PATH
+export SYQ_TEST_TCP_LOOPBACK_ONLY=1 SYQ_TEST_NO_INTERFACE_ADDRESSES=1
 if [ -n "${FAKE_SSH_CONNECTION:-}" ]; then
     SSH_CONNECTION="$FAKE_SSH_CONNECTION"
     export SSH_CONNECTION
@@ -1924,6 +1981,8 @@ mod ssh_persistence;
 mod tuning;
 #[path = "local/udp.rs"]
 mod udp;
+#[path = "local/unanswered.rs"]
+mod unanswered;
 
 #[path = "local/mv.rs"]
 mod mv;

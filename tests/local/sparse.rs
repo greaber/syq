@@ -461,6 +461,7 @@ fn sparse_wire_transport_avoids_shipping_holes_and_preserves_integrity() {
         &[(0, &ext0), ((16 << 20) + 4096, &ext1), (31 << 20, &ext2)],
     );
     let rsh = counting_rsh(&t);
+    let scanned = holes_are_relied_on(&t.0);
 
     // Uncompressed SSH push & pull for both streaming and pipelined ranges
     // must ship only the 192 KiB of allocated data plus compact framing.
@@ -524,7 +525,7 @@ fn sparse_wire_transport_avoids_shipping_holes_and_preserves_integrity() {
         assert_sparse_copy(&dst, &expected);
         let wire = total_wire_bytes(&count_dir);
         assert!(
-            wire < (512 << 10),
+            wire < (512 << 10) || !scanned,
             "{label}: sent {wire} uncompressed wire bytes for {total_len}-byte sparse file (expected < 512 KiB)"
         );
     }
@@ -775,5 +776,328 @@ fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
                 "old non-zero bytes remained for sparse={sparse_flag} strategy={strategy}"
             );
         }
+    }
+}
+
+/// Whether a copy on one machine relies on this filesystem for the holes of a file: ext4
+/// with extents, XFS and btrfs.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn tells_holes(dir: &Path) -> bool {
+    [0xef53, 0x5846_5342, 0x9123_683e].contains(&file_system_magic(dir)) && holes_are_relied_on(dir)
+}
+
+/// Whether syq reserves room there. On compressed btrfs that would end compression, so
+/// a copy without `--sparse` reads and writes everything, or the kernel clones it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn reserves_room(dir: &Path) -> bool {
+    let probe = dir.join("probe-compression");
+    let file = File::create(&probe).unwrap();
+    fs::remove_file(probe).unwrap();
+    !syq_rooted::fs_traits::uses_btrfs_compression(&file)
+}
+
+/// How many bytes of holes a copy went past (`SYQ_TEST_COPY_LOCAL_HOLES`).
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn holes_passed(events: &Path) -> u64 {
+    let events = fs::read_to_string(events).unwrap_or_default();
+    let holes = events.lines().map(|line| {
+        let (at, end) = line.split_once(' ').unwrap();
+        end.parse::<u64>().unwrap() - at.parse::<u64>().unwrap()
+    });
+    holes.sum()
+}
+
+/// A copy on one machine reads and writes only the data of a file with holes. What
+/// it leaves is the same as if it had read all of it: without `--sparse`, a file with
+/// room for its holes.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn local_copies_skip_the_holes_of_their_source() {
+    const MIB: u64 = 1 << 20;
+    let t = Tmp::new();
+    // Holes at the start, in the middle, across the 64 MiB that are looked at
+    // together, and at the end, which is not at the end of a block.
+    let total = 150 * MIB + 77;
+    let extents: [(u64, Vec<u8>); 4] = [
+        (3 * MIB + 5, prng(70_000, 1)),
+        (
+            9 * MIB,
+            [prng(4096, 2), vec![0; 1 << 20], prng(9000, 3)].concat(),
+        ),
+        (63 * MIB, prng(2 << 20, 4)),
+        (140 * MIB + 4095, prng(2, 5)),
+    ];
+    let slices: Vec<_> = extents.iter().map(|(at, data)| (*at, &data[..])).collect();
+    let expected = write_sparse_extents(&t.path("src"), total, &slices);
+    let zfs = file_system_magic(&t.0) == 0x2fc1_2fc1;
+    let reserves = reserves_room(&t.0);
+    let mut runs = 0;
+    for sparse in [false, true] {
+        for refuse_kernel_copy in [false, true] {
+            for old in [None, Some(MIB as usize + 100), Some(total as usize + 5000)] {
+                runs += 1;
+                let name = format!("{sparse} {refuse_kernel_copy} {old:?}");
+                let (destination, events) = (t.path("dst"), t.path(&format!("events{runs}")));
+                let _ = fs::remove_file(&destination);
+                if let Some(old) = old {
+                    write(&destination, &prng(old, 6));
+                }
+                let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+                copy.args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+                    // A clone has the holes anyway.
+                    .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                    .env("SYQ_TEST_COPY_LOCAL_HOLES", &events);
+                if old.is_some() {
+                    copy.arg("--in-place=update");
+                }
+                if sparse {
+                    copy.arg("--sparse");
+                }
+                if refuse_kernel_copy {
+                    copy.env("SYQ_TEST_COPY_LOCAL_EXDEV", "1");
+                }
+                let out = copy.run().unwrap();
+                assert_output_ok(&out);
+                assert!(read(&destination) == expected, "{name}");
+                fs::File::open(&destination).unwrap().sync_all().unwrap();
+                let allocated = fs::metadata(&destination).unwrap().blocks() * 512;
+                if !zfs && (sparse || reserves) {
+                    let sparse_now = allocated < total / 4;
+                    assert_eq!(sparse_now, sparse, "{name}: {allocated} bytes");
+                    // XFS clones what the kernel copies at the start, a hole here.
+                    let room = sparse || allocated >= total - MIB;
+                    assert!(room, "{name}: {allocated} bytes");
+                }
+                // Without `--sparse`, files that the kernel does not copy go in ranges.
+                if tells_holes(&t.0) && (sparse || reserves && !refuse_kernel_copy) {
+                    let passed = holes_passed(&events);
+                    assert!(passed > 140 * MIB, "{name}: {passed} bytes");
+                }
+            }
+        }
+    }
+}
+
+/// Copies in place left cloning to the kernel, which a hole in the source must not end.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_sparse_source_is_cloned_in_place_too() {
+    let t = Tmp::new();
+    let total = 40 << 20;
+    let data = prng(300_000, 7);
+    let expected = write_sparse_extents(&t.path("src"), total, &[(5 << 20, &data)]);
+    let clones = data_safety::clones_file_range(&t.0, 4096, 0);
+    for option in ["--in-place=new", "--in-place=update"] {
+        for sparse in [false, true] {
+            let (destination, events) = (t.path("dst"), t.path("events"));
+            for path in [&destination, &events] {
+                let _ = fs::remove_file(path);
+            }
+            if option.ends_with("update") {
+                write(&destination, &prng(9 << 20, 8));
+            }
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+                .arg(option)
+                .args(sparse.then_some("--sparse"))
+                .env("SYQ_TEST_COPY_LOCAL_CLONES", &events)
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            assert!(read(&destination) == expected, "{option} {sparse}");
+            if clones && tells_holes(&t.0) {
+                assert!(events.exists(), "{option} {sparse}: {out:?}");
+                assert_sparse_copy(&destination, &expected);
+            }
+        }
+    }
+}
+
+/// What a copy on one machine found out about the holes of its source can be out of date
+/// when it gets there. A copy in place that fails then leaves a file that takes up no more
+/// than it is long.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
+    use std::os::unix::fs::FileExt;
+    const MIB: u64 = 1 << 20;
+    for (sparse, shrink, in_place) in [
+        (false, false, ""),
+        (false, true, ""),
+        (true, false, ""),
+        (true, true, ""),
+        (false, false, "--in-place=new"),
+        (false, true, "--in-place=new"),
+        (false, true, "--in-place=update"),
+    ] {
+        let t = Tmp::new();
+        if in_place == "--in-place=update" {
+            write(&t.path("dst"), b"");
+        }
+        let mut expected = write_sparse_extents(
+            &t.path("src"),
+            48 * MIB,
+            &[(0, &prng(2 << 20, 11)), (40 * MIB, &prng(5000, 12))],
+        );
+        let (ready, resume, events) = (t.path("ready"), t.path("continue"), t.path("holes"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+            .args(sparse.then_some("--sparse"))
+            .args(Some(in_place).filter(|option| !option.is_empty()))
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            // At the first hole, after 64 MiB of the source were looked at.
+            .env("SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE", &ready)
+            .env("SYQ_TEST_COPY_LOCAL_HOLE_CONTINUE_FILE", &resume)
+            .env("SYQ_TEST_COPY_LOCAL_HOLES", &events)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists()
+            && child.try_wait().unwrap().is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let paused = ready.exists();
+        if paused {
+            let file = OpenOptions::new().write(true).open(t.path("src")).unwrap();
+            if shrink {
+                file.set_len(30 * MIB).unwrap();
+            } else {
+                let late = prng(70_000, 13);
+                file.write_all_at(&late, 20 * MIB + 3).unwrap();
+                expected[(20 << 20) + 3..][..late.len()].copy_from_slice(&late);
+            }
+        }
+        write(&resume, b"continue");
+        let out = child.wait_with_output().unwrap();
+        let name = format!("sparse {sparse}, shrink {shrink}, {in_place}: {out:?}");
+        let reserves = sparse || reserves_room(&t.0);
+        let looks = tells_holes(&t.0) && (reserves || !in_place.is_empty());
+        assert_eq!(paused, looks, "{name}");
+        if paused && reserves {
+            // It went past the hole as it had seen it.
+            assert!(holes_passed(&events) >= 38 * MIB, "{name}");
+        }
+        if paused && shrink {
+            assert_eq!(out.status.code(), Some(23), "{name}");
+            let error = "source shortened while copying";
+            assert!(stderr_of(&out).contains(error), "{name}");
+            if in_place.is_empty() {
+                assert!(!t.path("dst").exists(), "{name}");
+            } else {
+                let left = fs::metadata(t.path("dst")).unwrap();
+                let (taken, len) = (left.blocks() * 512, left.len());
+                assert!(taken < len + MIB, "{name}: {taken} for {len} bytes");
+            }
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst")) == expected, "{name}");
+        }
+    }
+}
+
+/// Without `--sparse` a copy that has no room for the holes of its source fails. One
+/// that cannot reserve room writes zeros.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_local_copy_without_room_for_holes_is_not_published() {
+    let t = Tmp::new();
+    let total = 40 << 20;
+    let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 21))]);
+    for (errno, sparse) in [
+        (libc::ENOSPC, false),
+        (libc::ENOSPC, true),
+        (libc::EOPNOTSUPP, false),
+    ] {
+        let _ = fs::remove_file(t.path("dst"));
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+            .args(sparse.then_some("--sparse"))
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
+            .run()
+            .unwrap();
+        if errno == libc::ENOSPC && !sparse && tells_holes(&t.0) && reserves_room(&t.0) {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(!t.path("dst").exists());
+            assert!(stderr_of(&out).contains("No space left on device"));
+            continue;
+        }
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst")) == expected);
+    }
+}
+
+/// An update in place writes zeros if there is no room to clear a hole of its source, but
+/// a failed write, which the attempt may be the first to report, ends the copy.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_write_error_at_a_hole_ends_an_update_in_place() {
+    let t = Tmp::new();
+    let total = 40 << 20;
+    let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 22))]);
+    for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
+        write(&t.path("dst"), &prng(30 << 20, 23));
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            // A clone has the holes anyway.
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
+            .run()
+            .unwrap();
+        if errno == libc::EIO && tells_holes(&t.0) && reserves_room(&t.0) {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst")) == expected, "{errno}");
+        }
+    }
+}
+
+/// Without extents, as in a file that is left from ext3, `SEEK_DATA` can miss data that is
+/// not written out yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn new_data_in_a_file_without_extents_is_copied() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    let t = Tmp::new();
+    if file_system_magic(&t.0) != 0xef53 {
+        return;
+    }
+    for (run, option) in [
+        "--sparse",
+        "--performance-tuning=copy-path=ranges",
+        "--in-place=new",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let source = t.path(&format!("src{run}"));
+        let file = File::create(&source).unwrap();
+        let mut flags: libc::c_int = 0;
+        // SAFETY: both requests take an int, whatever their numbers say.
+        let changed = unsafe {
+            let fd = file.as_raw_fd();
+            libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags) == 0 && {
+                flags &= !FS_EXTENT_FL;
+                libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags) == 0
+            }
+        };
+        if !changed {
+            // A filesystem with bigalloc cannot do without.
+            return;
+        }
+        file.set_len(20 << 20).unwrap();
+        file.write_all_at(&prng(9000, 5), 3 << 20).unwrap();
+        let destination = t.path(&format!("dst{run}"));
+        let (from, to) = (source.to_str().unwrap(), destination.to_str().unwrap());
+        run_native_ok(&["cp", option, from, "--as", to]);
+        assert!(read(&source) == read(&destination), "{option}");
     }
 }

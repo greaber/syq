@@ -266,7 +266,7 @@ impl UdpRoute {
         let Instead::Tcp(addresses) = &self.instead else {
             return;
         };
-        // Other workers go on meanwhile.
+        // Do not hold the lock while waiting.
         let probes = match &*self.choice.lock().unwrap() {
             Choice::Open(probes) => probes.clone(),
             _ => return,
@@ -552,7 +552,7 @@ impl UdpRoute {
     }
 
     /// Go the other way from now on after `error` ended a connection.
-    fn connection_failed(&self, error: &anyhow::Error) {
+    pub(super) fn connection_failed(&self, error: &anyhow::Error) {
         if self.comparison.rule_out_udp() {
             *self.unsaid.lock().unwrap() = Some(Trouble::Lost(format!("{error:#}")));
         }
@@ -728,43 +728,6 @@ fn note_end(label: &str, kind: std::fmt::Arguments) {
     }
 }
 
-/// Ends a connection that is opening, unless this is dropped before its time.
-pub(super) struct Opening {
-    /// Whether it has been ended, or is not going to be.
-    settled: Arc<AtomicBool>,
-    _kept: std::sync::mpsc::Sender<()>,
-}
-
-impl Opening {
-    /// It has opened. This fails if that is too late.
-    pub(super) fn has_opened(self) -> Result<()> {
-        let is_over = self.settled.swap(true, Ordering::Relaxed);
-        anyhow::ensure!(!is_over, "the server took too long to answer");
-        Ok(())
-    }
-}
-
-/// End `stream` after this `time` unless the result is dropped before.
-pub(super) fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<Opening> {
-    use std::sync::mpsc::{channel, RecvTimeoutError};
-    let (kept, dropped) = channel();
-    let stream = stream.try_clone()?;
-    let settled = Arc::new(AtomicBool::new(false));
-    let is_settled = settled.clone();
-    let watch = std::thread::Builder::new().name("syq-tcp-trial".into());
-    watch.spawn(move || {
-        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout)
-            && !is_settled.swap(true, Ordering::Relaxed)
-        {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    })?;
-    Ok(Opening {
-        settled,
-        _kept: kept,
-    })
-}
-
 /// Whether `error`, of a new connection of one kind, would meet one of the
 /// other kind too, or the copy was stopped.
 pub(super) fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
@@ -915,8 +878,7 @@ impl RemoteSpec {
         &self,
         info: &TcpInfo,
         last: bool,
-        compress: bool,
-        role: &ConnectionRole,
+        wanted: &Wanted,
     ) -> Result<Option<RemoteConn>> {
         let Some(udp) = &info.udp else {
             return Ok(None);
@@ -924,7 +886,7 @@ impl RemoteSpec {
         let Some((client, route)) = udp.client(last) else {
             return Ok(None);
         };
-        match self.connect_udp(info, udp, &client, route.address, compress, role.clone()) {
+        match self.connect_udp(info, udp, &client, route.address, wanted.clone()) {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),
             Err(error) => {
@@ -939,22 +901,21 @@ impl RemoteSpec {
     pub(super) fn try_tcp_instead_of_udp(
         &self,
         info: &TcpInfo,
-        compress: bool,
-        role: &ConnectionRole,
+        wanted: &Wanted,
     ) -> Result<Option<RemoteConn>> {
         let udp = info.udp.as_ref();
         let tries = |udp: &Arc<UdpRoute>| udp.comparison.tries_tcp(this_worker());
         if info.lacks_tcp() || !udp.is_some_and(tries) {
             return Ok(None);
         }
-        let (udp, role) = (udp.cloned(), role.clone());
-        let opened = info.connect_socket().and_then(|stream| {
-            // Something on the way may let it open and no more.
-            let opening = end_unless_dropped(&stream, HELLO_WAIT)?;
-            let conn = self.open_tcp(info, stream, udp, compress, role)?;
-            opening.has_opened()?;
-            Ok(conn)
-        });
+        let udp = udp.cloned();
+        let wanted = Wanted {
+            unanswered: false,
+            turn: None,
+            ..wanted.clone()
+        };
+        let opened = info.connect_socket_at(info.turn(), false);
+        let opened = opened.and_then(|opened| self.open_tcp(info, opened, udp, wanted));
         match opened {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),
@@ -1039,8 +1000,7 @@ impl RemoteSpec {
         udp: &Arc<UdpRoute>,
         client: &udp::Client,
         address: SocketAddr,
-        compress: bool,
-        role: ConnectionRole,
+        wanted: Wanted,
     ) -> Result<RemoteConn> {
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some_and(|how| how != "unanswered") {
@@ -1052,10 +1012,18 @@ impl RemoteSpec {
         }
         stream.set_read_deadline(Some(Instant::now() + HELLO_WAIT));
         let (reader, writer) = stream.clone().split();
+        let tested = info.tested.clone();
         let transport = Transport {
             data_socket: Some(DataSocket::Udp(stream.clone())),
             udp: Some(udp.clone()),
             token: info.token.clone(),
+            unanswered: wanted.unanswered.then_some(Unopened::Udp),
+            opened: Box::new(move || {
+                stream.set_read_deadline(None);
+                // Nothing goes over TCP now.
+                tested.clear();
+                Ok(())
+            }),
             ..Transport::new(
                 reader,
                 writer,
@@ -1063,10 +1031,7 @@ impl RemoteSpec {
                 info.pacing.clone(),
             )
         };
-        self.open(transport, compress, role, |conn| {
-            stream.set_read_deadline(None);
-            conn
-        })
+        self.open(transport, wanted.compress, wanted.role, |conn| conn)
     }
 }
 
@@ -1233,7 +1198,58 @@ mod tests {
         assert!(probed.tested.take("127.0.0.1").is_some());
     }
 
-    /// Its worker waits with a TCP connection at hand. The others do not.
+    /// A server that has stopped reads nothing, so there is an end to what can be
+    /// on its way there.
+    #[test]
+    fn requests_that_wait_for_room_end_with_a_connection_that_does_not_open() {
+        let server = Server::start(true);
+        let mut route = server.answered(None).udp.unwrap();
+        route.listener.quiet = true;
+        let info = TcpInfo {
+            pacing: None,
+            reverse: None,
+            addrs: vec!["127.0.0.1".into()],
+            port: server.port,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            failed: false,
+            failure: None,
+            next: Default::default(),
+            tested: Default::default(),
+            udp: Some(Arc::new(route)),
+        };
+        let wanted = Wanted {
+            compress: false,
+            role: ConnectionRole::SourceWorker {
+                roots: Vec::new(),
+                send_budget: None,
+            },
+            unanswered: true,
+            turn: None,
+        };
+        let spec = RemoteSpec::local_receiver(false);
+        let mut conn = spec.connect_data(&info, wanted).unwrap().unwrap();
+        let started = Instant::now();
+        let names = || vec![vec![b'x'; 1000]; 4000];
+        let error = loop {
+            let request = Request::StatMany {
+                paths: names(),
+                sources: None,
+                follow: false,
+            };
+            if let Err(error) = conn.send(request) {
+                break error;
+            }
+            assert!(started.elapsed() < 4 * HELLO_WAIT);
+        };
+        assert!(started.elapsed() < 4 * HELLO_WAIT, "{error:#}");
+        assert_eq!(conn.unopened().unwrap().0, Unopened::Udp);
+        assert!(!info.udp.unwrap().works());
+    }
+
+    /// A worker with a TCP connection at hand waits. That does not hold up others that ask
+    /// whether UDP works.
     #[test]
     fn one_worker_waits_for_an_answer_over_udp() {
         let mut server = Server::silent(true);
@@ -1368,34 +1384,6 @@ mod tests {
         assert!(route.works());
         let answered = format!("UDP {}:{}: answered", Ipv4Addr::LOCALHOST, server.port);
         assert!(route.describe().starts_with(&answered));
-    }
-
-    #[test]
-    fn a_connection_that_is_not_answered_in_time_ends() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let connect = |patience| {
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            // macOS refuses to set this once the connection has ended.
-            stream.set_read_timeout(Some(patience)).unwrap();
-            stream
-        };
-        let ended = |mut stream: TcpStream| stream.read(&mut [0]).is_ok_and(|count| count == 0);
-        let time = Duration::from_millis(50);
-        let stream = connect(4 * time);
-        let started = Instant::now();
-        drop(end_unless_dropped(&stream, time).unwrap());
-        // A busy machine can be too slow to drop it before.
-        let in_time = started.elapsed() < time;
-        assert!(!in_time || !ended(stream));
-        let stream = connect(Duration::from_secs(20));
-        let kept = end_unless_dropped(&stream, time).unwrap();
-        assert!(ended(stream));
-        // An answer that came meanwhile is too late.
-        assert!(kept.has_opened().is_err());
-        let stream = connect(4 * time);
-        let kept = end_unless_dropped(&stream, Duration::from_secs(20)).unwrap();
-        kept.has_opened().unwrap();
-        assert!(!ended(stream));
     }
 
     #[test]

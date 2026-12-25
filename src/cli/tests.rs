@@ -1785,6 +1785,29 @@ fn only_ordinary_keep_copies_rename_unchecked() {
     assert!(!restricted.keeps_unchecked());
 }
 
+#[test]
+fn copies_with_conditions_for_their_files_are_known() {
+    let conditional = |options: &[&str]| {
+        let argv = [&["source"], options].concat();
+        let argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
+        let args = parse_native_copy(&argv).unwrap();
+        args.publishes_conditionally()
+    };
+    assert!(!conditional(&["--into", "there"]));
+    // Its files go into a directory that the copy has made.
+    assert!(!conditional(&["--into-new", "there"]));
+    assert!(!conditional(&["--as", "there"]));
+    assert!(!conditional(&["--into", "there", "--if-exists=update"]));
+    assert!(conditional(&["--as-new", "there"]));
+    assert!(conditional(&["--into", "there", "--only-existing"]));
+    for policy in ["keep", "error", "error-if-different"] {
+        assert!(conditional(&["--into", "there", "--if-exists", policy]));
+    }
+    assert!(args(&["--ignore-existing"]).publishes_conditionally());
+    assert!(args(&["--existing"]).publishes_conditionally());
+    assert!(!args(&[]).publishes_conditionally());
+}
+
 /// A leading `@NAME` is a receiving name wherever it appears, never an SSH
 /// login with an empty user name: only a native copy's destination may use
 /// one, and every other position is refused while parsing.
