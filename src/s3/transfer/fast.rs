@@ -559,9 +559,6 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
-        // Below 1 MiB only increase the ceiling. Keep the usual start
-        // for small uploads, including a slower measured opening.
-        let gradual_pool = neighbors.is_some() && (!small_upload || largest >= SMALL_UPLOAD);
         let (initial, gradual) = if self.options.gateway.is_some()
             && self.tuning.far()
             && largest <= tuning::PATH_BUFFER
@@ -572,7 +569,11 @@ impl Engine {
             // TLS startup for each new request. As with tiny uploads, fill
             // the bounded window on the first trip.
             (capacity, false)
-        } else if gradual_pool {
+        } else if neighbors.is_some() && small_upload {
+            // Without a measurement, grow from the old size-based limit.
+            // The extra room needn't turn into a burst of connections.
+            (tuning::small_object_room(largest), true)
+        } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
             // at a time to avoid opening several times as many as pay.
@@ -600,18 +601,25 @@ impl Engine {
         // much as they do themselves.
         let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
-        let opens = tiny_uploads && !gradual_pool && fixed_workers.is_none() && self.tuning.far();
-        self.tuning.ahead().wait_for_pool(gradual_pool);
+        let opens = tiny_uploads
+            && (neighbors.is_none() || largest < SMALL_UPLOAD)
+            && fixed_workers.is_none()
+            && self.tuning.far();
+        let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
             && largest <= tuning::PATH_BUFFER
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
-        } else if !opens || !self.tuning.open(count as usize, average, capacity) {
+        } else if opens && self.tuning.open(count as usize, average, capacity) {
+            // Opening already accounts for the cost of new connections.
+            wait_for_pool = false;
+        } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }
+        self.tuning.ahead().wait_for_pool(wait_for_pool);
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.

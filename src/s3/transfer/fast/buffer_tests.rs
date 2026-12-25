@@ -1418,8 +1418,27 @@ async fn a_few_larger_entries_do_not_set_the_size_of_every_small_upload() {
     let workers = engine.object_workers(sizes()).unwrap();
     assert_eq!(workers.objects, expected);
     assert_eq!(engine.tuning.request_capacity(), expected);
-    // At this distance even the ordinary limit can exceed 256.
-    assert_eq!(engine.tuning.request_limit(), expected);
+    // Without a measurement, grow from the ordinary size-based limit.
+    assert_eq!(engine.tuning.request_limit(), usual.min(slots));
+    if expected > usual {
+        assert!(engine.tuning.requests.gradual());
+    }
+
+    // A slow opening still sets the start below that limit.
+    let (slow, _temp) = route_engine("upload", &[]);
+    let slow_round = Duration::from_millis(100);
+    slow.tuning.observe_control(slow_round);
+    slow.tuning
+        .ahead()
+        .opened(256, slow_round, Duration::from_millis(4));
+    slow.object_workers(sizes()).unwrap();
+    assert_eq!(slow.tuning.request_limit(), 32.min(slots));
+    assert_eq!(slow.tuning.request_capacity(), expected);
+
+    let (short, _temp) = route_engine("upload", &[]);
+    short.tuning.observe_control(round);
+    let few = std::iter::repeat_n(4096, 6 * usual - 1).chain([LARGE]);
+    assert_eq!(short.object_workers(few).unwrap().objects, usual.min(slots));
 
     // The benefit disappears when all active files could be large.
     let (many, _temp) = route_engine("upload", &[]);
