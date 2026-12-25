@@ -665,24 +665,26 @@ fn acl_restoration_failure_cannot_be_accepted_as_a_content_match() {
             data,
             "must reach publication before failure"
         );
-        if persistent {
-            assert!(
-                !output.status.success(),
-                "ACL restoration failure reported success: {output:?}"
-            );
-            assert!(
-                stderr_of(&output).contains("injected macOS ACL restoration failure"),
-                "{output:?}"
-            );
-            assert_output_ok(
-                &Command::new(env!("CARGO_BIN_EXE_syq"))
-                    .args(args)
-                    .run()
-                    .unwrap(),
-            );
-        } else {
-            assert_output_ok(&output);
+        // A failed Finalize is definitive even when the failure happens
+        // only once. Identical contents cannot establish that the ACL
+        // was restored. Leave the file private until the next copy.
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert!(
+            stderr_of(&output).contains("injected macOS ACL restoration failure"),
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::metadata(t.path("destination")).unwrap().mode() & 0o777,
+            0
+        );
+        assert!(acl(&t.path("destination")).is_empty());
+        let mut retry = Command::new(env!("CARGO_BIN_EXE_syq"));
+        if !persistent {
+            assert!(t.path("failed-once").is_file());
+            retry.env("SYQ_TEST_FAIL_MACOS_ACL_RESTORE", t.s("failed-once"));
         }
+        assert_output_ok(&retry.args(args).run().unwrap());
+        assert_eq!(read(&t.path("destination")), data);
         assert_eq!(acl(&t.path("source")), acl(&t.path("destination")));
         assert_eq!(
             fs::metadata(t.path("destination")).unwrap().mode() & 0o777,

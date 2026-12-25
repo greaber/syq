@@ -9,7 +9,7 @@ use aws_smithy_runtime_api::client::{
 };
 use std::{
     future::Future,
-    sync::{atomic::Ordering::Relaxed, Mutex},
+    sync::{atomic::Ordering::Relaxed, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::time::Sleep;
@@ -18,8 +18,12 @@ const PART: u64 = 1 << 20;
 const PARTS: u64 = 12;
 
 fn data() -> Bytes {
-    let number = |i: u32| i.wrapping_mul(2_654_435_761).to_le_bytes();
-    (0..(PART * PARTS) as u32 / 4).flat_map(number).collect()
+    // Every seed reads the same immutable object. Only the replies vary.
+    static DATA: LazyLock<Bytes> = LazyLock::new(|| {
+        let number = |i: u32| i.wrapping_mul(2_654_435_761).to_le_bytes();
+        (0..(PART * PARTS) as u32 / 4).flat_map(number).collect()
+    });
+    DATA.clone()
 }
 
 /// As good as random, but the same for each `seed`.
@@ -243,19 +247,26 @@ fn copy(
         "--as",
         "copy",
     ]);
-    engine.client = Client::from_conf(
-        aws_sdk_s3::config::Builder::new()
-            .behavior_version_latest()
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                "test", "test", None, None, "fixture",
-            ))
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-            .http_client(http_client_fn(move |_, _| {
-                SharedHttpConnector::new(store.clone())
-            }))
-            .build(),
-    );
+    engine.client =
+        Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                // Match the copy client. The SDK's minimum-throughput check
+                // measures wall time even while this clock is paused. The
+                // copy has its own idle timer, driven by the virtual clock.
+                .stalled_stream_protection(
+                    aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
+                )
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(store.clone())
+                }))
+                .build(),
+        );
     let progress = engine.progress.clone();
     progress.bytes_total.store(data.len() as u64, Relaxed);
     engine.tuning.observe_control(Duration::from_millis(20));
@@ -329,12 +340,10 @@ async fn download_by(
     Ok((asked, took))
 }
 
-#[tokio::test(start_paused = true)]
-async fn whatever_connections_do_all_bytes_arrive_in_order() {
-    let faults = ["", "silent", "breaks", "refuses", "sums"];
-    // An object may also have only so many requests at once.
-    let cases = faults.map(|fault| [(fault, false), (fault, true)]).concat();
-    for (fault, limited) in cases {
+// Run each fault as a separate test. The 400 downloads together can
+// exceed the test deadline on macOS, even with a virtual clock.
+async fn check_order(fault: &'static str) {
+    for limited in [false, true] {
         let mut taken_over = 0;
         for seed in 0..40 {
             let mut copy = copy(seed, "20", random(fault));
@@ -350,6 +359,27 @@ async fn whatever_connections_do_all_bytes_arrive_in_order() {
         }
         assert!(taken_over > 40, "{fault}: {taken_over}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_in_order_with_slow_connections() {
+    check_order("").await;
+}
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_in_order_with_silent_connections() {
+    check_order("silent").await;
+}
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_in_order_with_broken_connections() {
+    check_order("breaks").await;
+}
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_in_order_with_refused_requests() {
+    check_order("refuses").await;
+}
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_in_order_with_checksums() {
+    check_order("sums").await;
 }
 
 /// The first request for the first part crawls. Others take the end of that over. Those are
