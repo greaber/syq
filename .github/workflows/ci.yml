@@ -209,10 +209,13 @@ jobs:
         id: lint
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      # Tests bind-mount directories in a user namespace of their own, which
-      # Ubuntu's AppArmor policy otherwise denies.
-      - name: Allow mounts in user namespaces
-        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
+      # Native filesystem tests and offline tooling checks create private
+      # namespaces. Ubuntu's AppArmor policy otherwise denies the mounts.
+      - name: Allow user namespaces for native and tooling tests
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') &&
+          (steps.rust-components.outcome == 'success' ||
+           (needs.scope.outputs.tooling == 'true' && steps.tools.outcome == 'success'))
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test native targets
         id: native-tests
@@ -492,6 +495,9 @@ jobs:
             echo "Python SDK $python_version pins syq $pinned_version; versions must match" >&2
             exit 1
           }
+      - name: Allow user namespaces for offline SDK tests
+        if: needs.scope.outputs.python_sdk == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test and package Python SDK
         if: needs.scope.outputs.python_sdk == 'true'
         env:
