@@ -100,7 +100,7 @@ impl Ahead {
         count: usize,
     ) {
         assert!(count <= FEW);
-        self.expect_tiny(FEW + count);
+        self.expect_tiny(FEW + count, TinyUploads::Most);
         self.asked(to);
         self.connected(to, Duration::from_secs(1));
         let group = {
@@ -389,13 +389,30 @@ fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
         let together = Together::new(
             count,
             GoOn {
-                share: true,
+                share: Some(TinyUploads::Most),
                 ..SURE
             },
             Duration::from_millis(100),
         );
         for i in 0..count {
             assert_eq!(Turn(together.clone(), i).shares(), i >= first);
+        }
+    }
+}
+
+#[test]
+fn all_tiny_uploads_can_share_every_connection_after_the_first_few() {
+    for count in [FEW - 1, FEW, FEW + 1, 255, 256] {
+        let together = Together::new(
+            count,
+            GoOn {
+                share: Some(TinyUploads::All),
+                ..SURE
+            },
+            Duration::from_millis(100),
+        );
+        for i in 0..count {
+            assert_eq!(Turn(together.clone(), i).shares(), i >= FEW);
         }
     }
 }
@@ -417,7 +434,7 @@ async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
             .unwrap();
         let ahead = ahead(ANY);
         let _client = http_client_for(ahead.clone(), Some(trust.clone()), false);
-        ahead.expect_tiny(COUNT);
+        ahead.expect_tiny(COUNT, TinyUploads::All);
         ahead.asked(&to);
         ahead.connected(&to, Duration::from_secs(1));
         let group = ahead.state.lock().unwrap().together.clone().unwrap();
@@ -542,7 +559,7 @@ async fn http1_can_use_pending_handshakes_after_negotiation() {
     let other = http::Uri::from_static("https://storage.example:8443/");
     let ahead = ahead(ANY);
     let _open = counted(&ahead);
-    ahead.expect_tiny(FEW + 4);
+    ahead.expect_tiny(FEW + 4, TinyUploads::Most);
     ahead.asked(&to);
     ahead.connected(&to, FAR);
     for _ in 0..FEW {

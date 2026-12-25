@@ -18,6 +18,7 @@ use super::{
     super::super::diagnostics, multiplex::Socket, pool, uses_http2, Connecting, Stream,
     CONNECT_TIMEOUT,
 };
+use crate::s3::tuning::TinyUploads;
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use std::{
@@ -39,19 +40,19 @@ const FAR: Duration = Duration::from_millis(5);
 struct GoOn {
     few: usize,
     rounds: u32,
-    share: bool,
+    share: Option<TinyUploads>,
 }
 const FEW: usize = 32;
 /// If requests are sure to need them, and if not.
 const SURE: GoOn = GoOn {
     few: FEW,
     rounds: 2,
-    share: false,
+    share: None,
 };
 const UNSURE: GoOn = GoOn {
     few: 0,
     rounds: 1,
-    share: false,
+    share: None,
 };
 /// About how much more a TLS handshake sends than it takes to connect.
 const HANDSHAKE: u32 = 60;
@@ -203,12 +204,17 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
-    /// Offer HTTP/2 on the last half so that the first uploads can
-    /// share several connections while TCP is starting up. Keep the
-    /// first half and at least the first few for HTTP/1.1.
+    /// Each HTTP/2 connection has its own send window. When all the
+    /// uploads can share, use as many windows as we have ready. Keep
+    /// the first few for checks over HTTP/1.1, and half the connections
+    /// when larger files or directory markers may also need them.
     pub(super) fn shares(&self) -> bool {
-        let n = self.0.go.len();
-        self.0.go_on.share && self.1 >= FEW.max(n - n / 2)
+        let first = match self.0.go_on.share {
+            None => return false,
+            Some(TinyUploads::Most) => self.0.go.len().div_ceil(2).max(FEW),
+            Some(TinyUploads::All) => FEW,
+        };
+        self.1 >= first
     }
 
     /// Only offer HTTP/2 when the whole group is going on to TLS. On a
@@ -311,11 +317,11 @@ impl Ahead {
         self.prepare(requests, SURE);
     }
     /// Many of the requests will upload a file small enough for HTTP/2.
-    pub fn expect_tiny(&self, requests: usize) {
+    pub fn expect_tiny(&self, requests: usize, tiny: TinyUploads) {
         self.prepare(
             requests,
             GoOn {
-                share: true,
+                share: Some(tiny),
                 ..SURE
             },
         );
@@ -488,7 +494,9 @@ impl Ahead {
         };
         state.opened += missing;
         let mut go_on = state.go_on;
-        go_on.share &= !state.http1 && to.scheme() == Some(&Scheme::HTTPS);
+        if state.http1 || to.scheme() != Some(&Scheme::HTTPS) {
+            go_on.share = None;
+        }
         let together = Together::new(missing, go_on, round);
         state.together = Some(together.clone());
         for place in 0..missing {

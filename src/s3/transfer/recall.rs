@@ -83,6 +83,24 @@ const LONGEST_TARGET: usize = 4096;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
+/// A batch can start with nothing but tiny files and switch entirely
+/// to larger ones. Keep connections for those, even when they come
+/// after the sample used to decide how many connections to open.
+fn tiny_uploads(
+    sent: usize,
+    tiny: usize,
+    mut sizes: impl Iterator<Item = u64>,
+) -> Option<tuning::TinyUploads> {
+    if sent == 0 || tiny < sent - sent / 4 {
+        return None;
+    }
+    if tiny == sent && sizes.all(|size| (1..=tuning::FIRST_TRIP).contains(&size)) {
+        Some(tuning::TinyUploads::All)
+    } else {
+        Some(tuning::TinyUploads::Most)
+    }
+}
+
 impl Engine {
     /// Whether this copy can tell from what an earlier one learned, and the
     /// listing, that an object needs nothing. Only where that takes the
@@ -256,8 +274,12 @@ impl Engine {
         // A directory marker or an empty file needn't prevent the other
         // uploads from sharing connections. Keep them all for HTTP/1.1
         // when a policy can call for a check of every destination.
-        self.tuning
-            .expect(sent, self.remembers() && tiny >= sent - sent / 4);
+        let share = if self.remembers() {
+            tiny_uploads(sent, tiny, plan.iter().map(Source::object_size))
+        } else {
+            None
+        };
+        self.tuning.expect(sent, share);
     }
     /// Have a few connections opened for the objects that a listing is about to show, none of
     /// which are here yet.
