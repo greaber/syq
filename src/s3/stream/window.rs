@@ -71,6 +71,17 @@ pub(super) fn download_part(options: &Options, size: u64) -> u64 {
     }
 }
 
+/// Keep a few reusable buffer sizes for short streams. A known length
+/// slightly above the inline limit need not claim an entire multipart
+/// buffer. This changes neither the requested range nor the part size.
+pub(super) fn buffer_size(part: u64, needed: u64) -> u64 {
+    if needed >= part {
+        part
+    } else {
+        needed.max(UNIT).next_power_of_two().min(part)
+    }
+}
+
 /// The room that `streams` have for themselves, for one part each.
 fn own(options: &Options, streams: usize) -> u64 {
     let part = part_size(options).max(download_part(options, 0));

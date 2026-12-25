@@ -243,11 +243,11 @@ impl Session {
             }
         }
     }
-    async fn read(&self, input: Descriptor, share: &Share) -> Result<(Descriptor, Bytes)> {
+    async fn read(input: Descriptor, share: &Share, size: u64) -> Result<(Descriptor, Bytes)> {
         // Reserve before reading, so concurrent producers cannot each retain a
         // separate full multipart window. The permit travels with the bytes.
-        let room = share.room(self.options.part_size).await?;
-        let size = usize::try_from(self.options.part_size)?;
+        let room = share.room(size).await?;
+        let size = usize::try_from(size)?;
         let (input, bytes) = input.read_chunk_reusing(size, room.buffer()?).await?;
         Ok((input, room.fill(bytes)))
     }
@@ -459,13 +459,20 @@ async fn execute(
                 None => None,
             };
             let mut share = plan.session.window.enter();
-            if callback.is_some_and(|payload| payload.pipelined())
-                && controls
-                    .expected
-                    .size
-                    .is_none_or(|length| length > SHORT as u64)
+            let part = plan.options.part_size;
+            // Read past a promised length to detect a producer that
+            // keeps writing. Only a full part can require a second read.
+            let first_room = controls.expected.size.map_or(part, |size| {
+                window::buffer_size(part, size.saturating_add(1))
+            });
+            if callback.is_some()
+                && (slot.is_none()
+                    || controls
+                        .expected
+                        .size
+                        .is_none_or(|size| size > SHORT as u64))
             {
-                share.reserve(plan.options.part_size).await?;
+                share.reserve(first_room).await?;
             }
             let descriptor = match descriptor {
                 Some(descriptor) => descriptor,
@@ -496,6 +503,7 @@ async fn execute(
                     commit,
                     slot,
                     share,
+                    first_room,
                 },
                 &mut upload_id,
                 prepared,
@@ -727,6 +735,7 @@ struct Input {
     commit: Option<Descriptor>,
     slot: Option<crate::stream_mapping::Slot>,
     share: Share,
+    first_room: u64,
 }
 
 async fn upload(
@@ -759,6 +768,7 @@ async fn upload(
         commit,
         slot,
         share,
+        first_room,
     } = input;
     // Avoid allocating a multipart buffer for each tiny object. A long
     // stream continues from the same pipe, including the bytes read here.
@@ -776,10 +786,10 @@ async fn upload(
             (input, prefix)
         } else {
             input.prepend(prefix);
-            plan.session.read(input, &share).await?
+            Session::read(input, &share, first_room).await?
         }
     } else {
-        plan.session.read(input, &share).await?
+        Session::read(input, &share, first_room).await?
     };
     check.add(&first)?;
     if unmeasured.is_some() && first.len() == size {
@@ -911,7 +921,7 @@ async fn upload(
             completed.push(pending.try_next().await?.unwrap());
         }
         // Poll network futures while reading a possibly slow producer.
-        let read = plan.session.read(input, &share);
+        let read = Session::read(input, &share, options.part_size);
         tokio::pin!(read);
         let next = loop {
             tokio::select! {
@@ -1398,8 +1408,9 @@ async fn download(
         None => None,
     };
     let mut share = plan.session.window.enter();
-    if pipeline && offset < size {
-        share.reserve(part_size).await?;
+    let room_size = window::buffer_size(part_size, size - offset);
+    if callback.is_some() && offset < size {
+        share.reserve(room_size).await?;
     }
     let (output, commit) = match callback {
         Some(callback) => {
@@ -1434,8 +1445,7 @@ async fn download(
         let waiting = ready.len() + usize::from(output.is_none());
         let more = next < count && room.is_terminated();
         if more && share.may_ask(reads.len(), early.len(), waiting) {
-            // All of one size, however short, so that buffers fit the next part.
-            room.set(share.room(part_size).fuse());
+            room.set(share.room(room_size).fuse());
         }
         if next == count && reads.is_empty() && waiting == 0 && room.is_terminated() {
             break output.unwrap();

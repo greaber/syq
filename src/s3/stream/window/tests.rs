@@ -206,6 +206,30 @@ async fn streams_that_stand_still_leave_others_room_for_a_part() {
     }
 }
 
+#[tokio::test]
+async fn known_short_streams_do_not_each_need_a_full_part() {
+    let options = options(true);
+    let part = part_size(&options);
+    assert_eq!(buffer_size(part, 17 * 1024), UNIT);
+    assert_eq!(buffer_size(part, 3 * MIB + 1), 4 * MIB);
+    assert_eq!(buffer_size(part, part - 1), part);
+    assert_eq!(buffer_size(part, u64::MAX), part);
+    // An explicit limit on both streams and objects can exceed the
+    // number of full parts. These streams still all fit at once.
+    let window = window(&options, 96);
+    let before = window.free();
+    assert!(before < 96 * part);
+    let mut active = Vec::new();
+    for _ in 0..96 {
+        let mut share = window.enter();
+        share.reserve(buffer_size(part, 3 * MIB + 1)).await.unwrap();
+        active.push(share);
+    }
+    assert_eq!(window.free(), before - 96 * 4 * MIB);
+    drop(active);
+    assert_eq!(window.free(), before);
+}
+
 /// Automatic admission has grown past the original four streams. Seven
 /// parts fit. The next callback must wait outside the application until
 /// it too can progress, even if it takes the application lock first.

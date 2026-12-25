@@ -405,13 +405,16 @@ two workers. A paced copy or one following links keeps the initial limit.
 If the mapping includes file callbacks, a ceiling on file transfer workers
 can also lower the automatic starting count and caps any increase. This
 leaves room for an active callback to start transferring large files.
-Before starting a storage callback that might need a multipart buffer,
-syq reserves space for one part. This can limit the number of callbacks
-running at once, especially with large part sizes. It keeps a callback
-that holds an application lock from waiting for buffers held by other
-callbacks waiting for the same lock.
-An explicit `stream_concurrency` sets the entry limit independently. Avoid
-waiting on another callback while holding a lock or other resource.
+
+Before starting a storage callback that might need a part buffer, syq
+reserves enough space for that callback to make progress. This also applies
+with an explicit `stream_concurrency`. When the size is known, short
+streams can use smaller buffers. For unknown lengths syq allows for a full
+part. This can limit how many producers run at once, especially with large
+part sizes. It keeps a producer that holds an application lock from waiting
+for space held by other producers waiting for that lock.
+
+Avoid waiting on another callback while holding a lock or other resource.
 Let each callback finish independently. The number of available slots
 depends on the machine, and an entry can be skipped entirely.
 

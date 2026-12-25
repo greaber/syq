@@ -406,6 +406,17 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                 raise AssertionError('pipelined callback failure disappeared')
             assert STATE['aborts'] == before + 1
             assert not STATE['completed'] and STATE['published'] is None
+
+            # A bounded first read must include at least one byte past
+            # the promised length, including at the size of its buffer.
+            for size in (16384, 65536):
+                def too_much(out):
+                    out.write(b'x' * (size + 1))
+                entries = [syq.MappingEntry(syq.StreamSource(too_much, size=size), key)
+                           for key in ('one', 'two')]
+                result = sdk.cp(mapping=entries, to='s3://bucket', into='.', check=False, **options)
+                assert (result.exit_code, result.errors) == (23, 2), result
+                assert not STATE['completed'] and STATE['published'] is None
             CASE = 'truncated'
             values = []
             result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(lambda inp: values.append(inp.read())))],
