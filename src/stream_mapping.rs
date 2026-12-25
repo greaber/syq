@@ -1,7 +1,10 @@
 //! Whole-manifest programmatic streams over shared native stream sessions.
+mod admission;
 mod channel;
 mod manifest;
 mod payload;
+pub(crate) use admission::Slot;
+use admission::Slots;
 pub(crate) use payload::Payload;
 
 use crate::{
@@ -92,13 +95,64 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 runtime.block_on(crate::s3::authorization::connect(&shared, options))?;
         }
         let args = &shared;
-        let resources = copy::session::Resources::new(args);
         let mut sessions = Sessions::default();
+        // max_callbacks identifies a client that can adapt. Even a small
+        // Python pool passes its size as --stream-concurrency as well, so
+        // older binaries can't open more callbacks than it can serve.
+        // Cap the initial count too, including for paced or followed paths.
+        let maximum = channel.maximum.map(|offered| {
+            let available = admission::capacity(offered, manifest.callbacks.len());
+            // Any file callback could need a range worker while holding
+            // an application lock, even after a long run of tiny files.
+            if manifest
+                .callbacks
+                .iter()
+                .any(|entry| callback_location(args, entry).is_some_and(|loc| !stored(loc)))
+            {
+                available.min(copy::session::Resources::worker_limit(args))
+            } else {
+                available
+            }
+        });
+        let fixed = args
+            .streams
+            .concurrency()
+            .min(maximum.unwrap_or(usize::MAX));
+        // A paced stream budgets each range before requesting data. A
+        // followed path stays pinned from admission through publication.
+        // Both must use the original end-to-end entry bound.
+        let slots = (channel.batch
+            && !args.dry_run
+            && args.transfer.bwlimit_bytes == 0
+            && !args.follows_native_destination_paths()
+            && !args.follows_native_source_paths()
+            && args.streams.concurrency() > 1
+            && manifest.callbacks.len() > 1)
+            .then(|| {
+                Slots::new(
+                    fixed,
+                    maximum.filter(|_| args.streams.concurrency.is_none()),
+                )
+            });
+        let live = slots
+            .as_ref()
+            .map_or(fixed, |slots| slots.maximum)
+            .min(manifest.callbacks.len());
+        let resources = copy::session::Resources::for_entries(args, live);
         let result = (|| {
             // Containers are checked before either phase. Per-entry placement then
             // addresses its final path, without repeating a container's -new test.
-            runtime.block_on(sessions.prepare(args, &manifest, resources.clone()))?;
-            runtime.block_on(sessions.prepare_storage(args, &manifest.callbacks))?;
+            runtime.block_on(sessions.prepare(
+                args,
+                &manifest,
+                resources.clone(),
+                slots.is_some() && channel.pipeline,
+            ))?;
+            runtime.block_on(sessions.prepare_storage(
+                args,
+                &manifest.callbacks,
+                slots.is_some() && channel.pipeline,
+            ))?;
             if manifest.paths.entries.is_empty() {
                 if let Some(authorization) = &args.storage.authorization {
                     runtime.block_on(authorization.finish())?;
@@ -111,6 +165,8 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 sessions: &sessions,
                 resources: &resources,
                 writer: &writer,
+                slots,
+                live,
             };
             run_callback_phase(args, &runtime, manifest.callbacks, callbacks, totals)
         })();
@@ -183,6 +239,26 @@ struct Callbacks<'a> {
     sessions: &'a Sessions,
     resources: &'a Arc<copy::session::Resources>,
     writer: &'a Arc<ResultsWriter>,
+    slots: Option<Arc<Slots>>,
+    live: usize,
+}
+
+impl Callbacks<'_> {
+    fn window(&self) -> usize {
+        let Some(slots) = self.slots.as_ref().filter(|_| self.channel.pipeline) else {
+            return self.live.max(1);
+        };
+        let queued = if self.sessions.files.is_empty() {
+            // Both storage endpoints share one request budget. Callback
+            // pairs alone have no independent network work to queue.
+            self.sessions.objects.values().next().map_or(0, |session| {
+                session.queued().min(self.sessions.object_window)
+            })
+        } else {
+            copy::batch::WINDOW
+        };
+        slots.entries(queued)
+    }
 }
 
 /// Run the callback entries concurrently over the shared sessions, adding
@@ -228,10 +304,8 @@ fn run_callback_phase(
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
-        let entries = stream::iter(entries)
-            .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
-            .buffer_unordered(args.streams.concurrency);
-        tokio::pin!(entries);
+        let mut pending = entries.into_iter();
+        let mut entries = stream::FuturesUnordered::new();
         let signal = async {
             tokio::select! {
                 _ = sigint.recv() => {},
@@ -240,10 +314,23 @@ fn run_callback_phase(
         };
         tokio::pin!(signal);
         loop {
+            let room = shared.window().saturating_sub(entries.len());
+            for entry in pending.by_ref().take(room) {
+                entries.push(run_callback(
+                    args,
+                    entry,
+                    &shared,
+                    &progress,
+                    cancelled.clone(),
+                ));
+            }
             let next = tokio::select! {
                 next = entries.next() => next,
                 _ = &mut signal, if !*cancel.borrow() => {
                     cancel.send_replace(true);
+                    for session in shared.sessions.objects.values() {
+                        session.interrupt();
+                    }
                     continue;
                 }
             };
@@ -296,7 +383,12 @@ async fn run_callback(
     controls.parent_progress = Some(progress.clone());
     controls.share_bandwidth(shared.resources.bandwidth());
     let controls = Arc::new(controls);
-    let payload = Arc::new(Payload::new(shared.channel.clone(), entry.id));
+    let payload = Arc::new(Payload::new(
+        shared.channel.clone(),
+        entry.id,
+        shared.slots.clone(),
+        controls.progress.clone(),
+    ));
     let local_cancel = Arc::new(AtomicBool::new(false));
     let result = if *cancelled.borrow() {
         Err(anyhow::anyhow!(
@@ -441,12 +533,28 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
 
 #[derive(Default)]
 struct Sessions {
+    object_window: usize,
     prepared: std::sync::Mutex<
         std::collections::HashMap<u64, Result<crate::s3::stream::Prepared, String>>,
     >,
     files: std::collections::HashMap<String, Arc<copy::session::Session>>,
     objects: std::collections::HashMap<String, Arc<crate::s3::stream::Session>>,
 }
+fn stored(location: &Location) -> bool {
+    location
+        .host
+        .as_deref()
+        .is_some_and(crate::s3::prefix::is_storage)
+}
+
+fn callback_location<'a>(args: &'a Args, entry: &Entry) -> Option<&'a Location> {
+    match (entry.src.path(), entry.dst.path()) {
+        (Some(_), _) => args.native.locations.first(),
+        (None, Some(_)) => args.native.locations.last(),
+        (None, None) => None,
+    }
+}
+
 fn identity(location: &Location) -> String {
     format!(
         "{:?}:{:?}:{:?}",
@@ -459,21 +567,14 @@ impl Sessions {
         args: &Args,
         manifest: &manifest::Manifest,
         resources: Arc<copy::session::Resources>,
+        pipeline: bool,
     ) -> Result<()> {
         let source = &args.native.locations[0];
         let destination = args.native.locations.last().unwrap();
         // What goes between two callbacks, or to files, takes nothing of what
         // the streams with storage share.
-        let stored = |location: &Location| {
-            let host = location.host.as_deref();
-            host.is_some_and(crate::s3::prefix::is_storage)
-        };
         let streams = (manifest.callbacks.iter())
-            .filter(|e| match (e.src.path(), e.dst.path()) {
-                (Some(_), _) => stored(source),
-                (None, Some(_)) => stored(destination),
-                (None, None) => false,
-            })
+            .filter(|entry| callback_location(args, entry).is_some_and(stored))
             .count();
         for location in [source, destination] {
             let needed = if std::ptr::eq(location, source) {
@@ -505,13 +606,15 @@ impl Sessions {
                 let mut session = crate::s3::stream::Session::connect(
                     options,
                     &controls,
-                    args.streams.concurrency,
+                    args.streams.concurrency(),
                     streams,
                     args.storage.authorization.clone(),
                 )
                 .await?;
                 if let Some(other) = self.objects.values().next() {
                     session.share_admission(other);
+                } else if pipeline {
+                    self.object_window = session.pipeline(args, streams);
                 }
                 self.objects.insert(id, Arc::new(session));
             } else if let std::collections::hash_map::Entry::Vacant(slot) = self.files.entry(id) {
@@ -562,44 +665,65 @@ impl Sessions {
         }
         Ok(())
     }
-    async fn prepare_storage(&self, args: &Args, entries: &[Entry]) -> Result<()> {
+    async fn prepare_storage(&self, args: &Args, entries: &[Entry], pipeline: bool) -> Result<()> {
         if args.storage.authorization.is_none() {
             return Ok(());
         }
-        for entry in entries {
-            if entry.src.callback() && entry.dst.callback() {
-                continue;
-            }
-            let upload = entry.src.callback();
-            let location = if upload {
-                args.native.locations.last().unwrap()
-            } else {
-                &args.native.locations[0]
-            };
-            let Some(session) = self.objects.get(&identity(location)) else {
-                continue;
-            };
-            let path = if upload {
-                entry.dst.path().unwrap()
-            } else {
-                entry.src.path().unwrap()
-            };
-            let base = if upload {
-                Some(location.path.as_slice())
-            } else {
-                args.native
-                    .source_root
-                    .as_deref()
-                    .or(args.native.source_cwd.as_deref())
-            };
-            let key = crate::s3::stream::source_key(path, base)?;
-            let controls = entry_controls(args, entry, None);
-            let prepared = session
-                .prepare_callback(key, upload, &controls)
-                .await
-                .and_then(|p| p.context("missing stream authorization preparation"))
-                .map_err(|e| format!("{e:#}"));
-            self.prepared.lock().unwrap().insert(entry.id, prepared);
+        // A single unknown-length upload retains its early disconnect,
+        // even in a mapping with other producers and consumers.
+        let pipeline = pipeline
+            && entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry.src, Endpoint::Callback { size: None })
+                        && entry.dst.path().is_some()
+                })
+                .nth(1)
+                .is_some();
+        // The signer combines queued requests into exchanges. Bound the
+        // number of blocked signers as well as storage requests, and let
+        // each preparation record its own failure for stream_result.
+        let prepare = stream::iter(entries)
+            .map(|entry| async move {
+                if entry.src.callback() && entry.dst.callback() {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                let upload = entry.src.callback();
+                let location = if upload {
+                    args.native.locations.last().unwrap()
+                } else {
+                    &args.native.locations[0]
+                };
+                let Some(session) = self.objects.get(&identity(location)) else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+                let path = if upload {
+                    entry.dst.path().unwrap()
+                } else {
+                    entry.src.path().unwrap()
+                };
+                let base = if upload {
+                    Some(location.path.as_slice())
+                } else {
+                    args.native
+                        .source_root
+                        .as_deref()
+                        .or(args.native.source_cwd.as_deref())
+                };
+                let key = crate::s3::stream::source_key(path, base)?;
+                let controls = entry_controls(args, entry, None);
+                let prepared = session
+                    .prepare_callback(key, upload, pipeline, &controls)
+                    .await
+                    .and_then(|p| p.context("missing stream authorization preparation"))
+                    .map_err(|e| format!("{e:#}"));
+                self.prepared.lock().unwrap().insert(entry.id, prepared);
+                Ok(())
+            })
+            .buffer_unordered(self.object_window.clamp(1, 32));
+        tokio::pin!(prepare);
+        while let Some(done) = prepare.next().await {
+            done?;
         }
         Ok(())
     }
@@ -636,18 +760,22 @@ impl Sessions {
             if args.dry_run {
                 return Ok(());
             }
+            let _slot = payload.admit().await;
             let (input, producer) = payload.open(true, cancelled.clone())?;
             let (output, consumer) = payload.open(false, cancelled)?;
-            copy::parallel::direct(input, output, Some(producer), controls, Some(budget)).await?;
+            Box::pin(copy::parallel::direct(
+                input,
+                output,
+                Some(producer),
+                controls,
+                Some(budget),
+            ))
+            .await?;
             payload.transferred(None)?;
             return copy::fd::await_commit(Some(consumer)).await;
         }
         let upload = entry.src.callback();
-        let location = if upload {
-            args.native.locations.last().unwrap()
-        } else {
-            &args.native.locations[0]
-        };
+        let location = callback_location(args, &entry).unwrap();
         let path = if upload {
             entry.dst.path().unwrap()
         } else {
@@ -677,8 +805,21 @@ impl Sessions {
                 .remove(&entry.id)
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
-            return session
-                .callback(key, upload, controls, payload, cancelled, prepared)
+            // Signing requests and parsing replies for all the ready
+            // entries on this one task can leave the other runtime
+            // workers idle. The caller still awaits each task, including
+            // cleanup after cancellation.
+            if payload.pipelined() {
+                let session = session.clone();
+                return tokio::spawn(async move {
+                    session
+                        .callback(key, upload, controls, payload, cancelled, prepared)
+                        .await
+                })
+                .await?;
+            }
+
+            return Box::pin(session.callback(key, upload, controls, payload, cancelled, prepared))
                 .await;
         }
         let session = self.files[&identity(&location)].clone();
@@ -696,7 +837,13 @@ impl Sessions {
             root: (!upload).then(|| args.native.source_root.clone()).flatten(),
             placement: Default::default(),
         };
-        copy::parallel::execute(
+        if payload.batched() {
+            return Box::pin(copy::batch::execute(
+                session, plan, controls, cancelled, payload,
+            ))
+            .await;
+        }
+        Box::pin(copy::parallel::execute(
             session,
             plan,
             controls,
@@ -706,7 +853,7 @@ impl Sessions {
             None,
             None,
             Some(payload),
-        )
+        ))
         .await
     }
 }

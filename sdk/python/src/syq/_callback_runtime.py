@@ -5,6 +5,8 @@ import asyncio
 import inspect
 import io
 import os
+import queue
+import resource
 import signal
 import socket
 import subprocess
@@ -17,17 +19,46 @@ from ._stream_endpoints import StreamSource, StreamDestination
 from .errors import SyqInvocationError, SyqProtocolError
 from .models import MappingEntry
 
+_MAX_CONCURRENCY = 256
+
 
 def _async(function) -> bool:
     return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(getattr(function, "__call__", None))
 
 
+def _capacity(entries: dict[int, MappingEntry]) -> int:
+    # Each endpoint holds a payload and a completion descriptor. Leave
+    # space for the subprocess, stream channel and transient opens. Limit
+    # the pool itself even if the process has millions of descriptors.
+    endpoints = 2 if any(isinstance(e.src, StreamSource) and isinstance(e.dst, StreamDestination)
+                         for e in entries.values()) else 1
+    workers = _MAX_CONCURRENCY
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if limit != resource.RLIM_INFINITY:
+        try:
+            used = len(os.listdir("/dev/fd"))
+        except OSError:
+            used = 3
+        # Reserve three quarters for files, sockets and other descriptors
+        # opened by the application while its callbacks run.
+        workers = min(workers, (limit - used - 16) // 8)
+    return max(1, min(len(entries), workers // endpoints))
+
+
 class Callbacks:
-    def __init__(self, entries: dict[int, MappingEntry], concurrency: int, *, loop=None) -> None:
-        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 256:
+    def __init__(self, entries: dict[int, MappingEntry], concurrency: int | None, *, loop=None) -> None:
+        if concurrency is not None and (
+            isinstance(concurrency, bool) or not isinstance(concurrency, int)
+            or not 1 <= concurrency <= _MAX_CONCURRENCY
+        ):
             raise SyqInvocationError("stream_concurrency must be an integer from 1 to 256")
         self.entries = entries
-        self.concurrency = concurrency
+        self._maximum = _capacity(entries) if concurrency is None else concurrency
+        # Older binaries ignore max_callbacks and start four entries. Even
+        # those must respect a smaller pool (especially for paired streams).
+        self.argument = concurrency if concurrency is not None or self._maximum >= 4 else self._maximum
+        self._automatic = concurrency is None
+        self._workers = min(_MAX_CONCURRENCY, 2 * self._maximum) if self._automatic else 2 * self._maximum
         self.loop = loop
         if loop is None:
             for entry in entries.values():
@@ -40,6 +71,8 @@ class Callbacks:
         self._states: dict[int, TransferState] = {}
         self._started: set[tuple[int, str]] = set()
         self._threads: list[threading.Thread] = []
+        self._work = queue.SimpleQueue()
+        self._active = 0
         self._async_tasks: set = set()
         self._process: subprocess.Popen | None = None
         self._error: BaseException | None = None
@@ -83,7 +116,11 @@ class Callbacks:
             finally:
                 for fd in fds:
                     os.close(fd)
-            send(self.channel, {"version": VERSION})
+            # Explicit limits cover whole entries, including publication.
+            reply = {"version": VERSION, "pipeline": self._automatic}
+            if self._automatic:
+                reply["max_callbacks"] = self._maximum
+            send(self.channel, reply)
             while True:
                 record, fds = receive(self.channel)
                 try:
@@ -99,7 +136,7 @@ class Callbacks:
                             raise SyqProtocolError("invalid stream transfer error")
                         if index not in self._states or self._states[index].done.is_set():
                             raise SyqProtocolError("unexpected stream completion")
-                        self._states[index].settle(error)
+                        self._states.pop(index).settle(error)
                         continue
                     if kind != "start" or len(fds) != 2:
                         raise SyqProtocolError("invalid stream mapping admission")
@@ -115,11 +152,16 @@ class Callbacks:
                     state = self._states.setdefault(index, TransferState())
                     if self._cancelled.is_set():
                         continue
-                    self._threads = [thread for thread in self._threads if thread.is_alive()]
-                    thread = threading.Thread(target=self._invoke, args=(endpoint, state, *fds), name=f"syq-stream-{index}-{direction}", daemon=True)
-                    self._threads.append(thread)
-                    thread.start()
-                    fds = []  # Ownership belongs to the callback thread now.
+                    # A producer and a consumer of the same stream must be
+                    # able to run together, even with one active entry.
+                    with self._lock:
+                        self._active += 1
+                        if len(self._threads) < min(self._active, self._workers):
+                            thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
+                            thread.start()
+                            self._threads.append(thread)
+                    self._work.put((endpoint, state, *fds))
+                    fds = []  # Ownership belongs to the callback workers now.
                 finally:
                     for fd in fds:
                         os.close(fd)
@@ -129,14 +171,47 @@ class Callbacks:
         finally:
             for state in self._states.values():
                 state.settle("stream mapping session ended before transfer completion")
+            for _ in self._threads:
+                self._work.put(None)
 
-    def wait_async(self, coroutine):
+    def _worker(self) -> None:
+        # A daemon pool scoped to this copy. An uncooperative application
+        # callback must not hold up interpreter shutdown after cancellation.
+        while (item := self._work.get()) is not None:
+            try:
+                if self._cancelled.is_set():
+                    os.close(item[2])
+                    os.close(item[3])
+                else:
+                    self._invoke(*item)
+            except BaseException as error:
+                self._fail(error)
+            finally:
+                del item
+                with self._lock:
+                    self._active -= 1
+
+    def wait_async(self, coroutine, payload: AsyncPayload | None = None):
         task = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         with self._lock:
             self._async_tasks.add(task)
         try:
             if self._cancelled.is_set():
                 task.cancel()
+            if payload is not None:
+                def done(task):
+                    payload.finish()
+                    # The callback may have failed while its worker was
+                    # blocked on a pipe. Interrupt that I/O immediately.
+                    try:
+                        task.result()
+                    except _TransferError:
+                        pass
+                    except BaseException as error:
+                        if not self._cancelled.is_set():
+                            self._fail(error)
+                task.add_done_callback(done)
+                payload.serve()
             return task.result()
         finally:
             with self._lock:
@@ -150,9 +225,10 @@ class Callbacks:
             stream = Writer(payload, state) if writer else Reader(payload, state)
             function = endpoint.produce if writer else endpoint.consume
             if _async(function):
+                view = AsyncPayload(stream)
                 async def invoke():
-                    return await function(AsyncPayload(stream))
-                self.wait_async(invoke())
+                    return await function(view)
+                self.wait_async(invoke(), view)
             else:
                 result = function(stream)
                 if inspect.isawaitable(result):

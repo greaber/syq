@@ -1525,13 +1525,24 @@ impl Budget {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.settled = gradual);
     }
-    /// Waiting for an authorization can keep many more requests in
-    /// flight than the provider needs. Grow in smaller steps after
-    /// the first thousand, as a batch of replies can wake them all.
-    pub fn configure_pipeline(&self, initial: usize, ceiling: usize) {
-        self.start(initial, ceiling, |control| {
+    /// Short callbacks and requests waiting for signatures can queue
+    /// far ahead of the service. Start by doubling the request count,
+    /// then grow in eighths so a burst of replies need not open another
+    /// thousand connections all at once.
+    pub fn configure_pipeline(&self, minimum: usize, ceiling: usize) {
+        let (initial, gradual) = small_object_requests(false);
+        self.start(initial.max(minimum), ceiling, |control| {
+            control.policy.settled = gradual;
             control.policy.double_to = Some(1024);
         });
+    }
+    /// Small callbacks share admission with large streams. Leave the
+    /// multipart ceiling in place if that allows more requests.
+    pub fn configure_callbacks(&self, objects: usize) {
+        let current = self.limit();
+        if objects > current {
+            self.configure_pipeline(current, objects.max(self.capacity()));
+        }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);

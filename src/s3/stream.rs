@@ -3,11 +3,13 @@
 mod authorization;
 mod window;
 use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
+use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
 pub(crate) use authorization::Prepared;
 use aws_sdk_s3::{
+    operation::head_object::HeadObjectOutput,
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart},
     Client,
@@ -35,6 +37,9 @@ pub(crate) struct Session {
     client: Client,
     options: Options,
     authorization: Option<Arc<super::authorization::Authorization>>,
+    // Interrupt all entries without waking thousands of timers. Keep
+    // the HTTP client alive for each entry's multipart cleanup.
+    interrupt: tokio::sync::watch::Sender<bool>,
     cancellation: Arc<super::cancel::Cancellation>,
     window: Arc<Window>,
     objects: Arc<tokio::sync::Semaphore>,
@@ -81,6 +86,7 @@ impl Session {
             )),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
+            interrupt: tokio::sync::watch::Sender::new(false),
             cancellation,
             bandwidth: controls.bandwidth(),
             content_md5: content_md5.into(),
@@ -90,6 +96,48 @@ impl Session {
         self.window = other.window.clone();
         self.objects = other.objects.clone();
     }
+    /// A short callback need not tie up a producer while waiting for a PUT,
+    /// or a consumer while GET is in flight. Use the same descriptor check
+    /// and request controller as small files. Large streams still share the
+    /// original part memory window and the callback limit.
+    pub(crate) fn pipeline(&mut self, args: &crate::cli::Args, entries: usize) -> usize {
+        // Optional read-ahead must not require more descriptors than an
+        // ordinary callback session can use.
+        let capacity = super::tuning::small_object_capacity(SHORT as u64).unwrap_or_else(|_| {
+            args.streams
+                .concurrency()
+                .min(self.objects.available_permits())
+        });
+        let objects = args
+            .transfer
+            .tuning_options
+            .and_then(|t| t.s3_object_workers)
+            .unwrap_or(capacity)
+            .min(
+                args.transfer
+                    .resource_limits
+                    .as_ref()
+                    .and_then(|l| l.s3_object_workers)
+                    .unwrap_or(usize::MAX),
+            )
+            .min(capacity)
+            .min(entries);
+        self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
+        self.window.requests.configure_callbacks(objects);
+        objects
+    }
+
+    /// One group in flight and one preparing uploads or delivering
+    /// completed downloads. Follow the request controller as it grows
+    /// and backs off instead of opening the whole object window at once.
+    pub(crate) fn queued(&self) -> usize {
+        self.window.requests.room().saturating_mul(2)
+    }
+
+    pub(crate) fn interrupt(&self) {
+        self.interrupt.send_replace(true);
+    }
+
     /// One of the streams `in_all` has ended once this is dropped.
     pub(crate) fn ends(&self) -> impl Drop + use<> {
         window::Ends(self.window.clone())
@@ -148,7 +196,16 @@ impl Session {
             placement: Default::default(),
             source_meta: None,
         };
-        execute(&plan, None, None, None, cancelled, Some(&payload), prepared).await
+        Box::pin(execute(
+            &plan,
+            None,
+            None,
+            None,
+            cancelled,
+            Some(&payload),
+            prepared,
+        ))
+        .await
     }
     fn upload_request<'a>(
         &'a self,
@@ -186,11 +243,11 @@ impl Session {
             }
         }
     }
-    async fn read(&self, input: Descriptor, share: &Share) -> Result<(Descriptor, Bytes)> {
+    async fn read(input: Descriptor, share: &Share, size: u64) -> Result<(Descriptor, Bytes)> {
         // Reserve before reading, so concurrent producers cannot each retain a
         // separate full multipart window. The permit travels with the bytes.
-        let room = share.room(self.options.part_size).await?;
-        let size = usize::try_from(self.options.part_size)?;
+        let room = share.room(size).await?;
+        let size = usize::try_from(size)?;
         let (input, bytes) = input.read_chunk_reusing(size, room.buffer()?).await?;
         Ok((input, room.fill(bytes)))
     }
@@ -292,7 +349,7 @@ pub(crate) fn run(
             .map(Descriptor::remaining_len)
             .transpose()?
             .flatten();
-        let prepared = session.prepare(&plan, size).await?;
+        let prepared = session.prepare(&plan, size, false).await?;
         if let Some(authorization) = authorization {
             if let Err(error) = authorization.finish().await {
                 if let Some(prepared) = &prepared {
@@ -316,6 +373,7 @@ pub(crate) fn run(
             result = &mut interrupt => {
                 result?;
                 cancelled.store(true, Relaxed);
+                session.interrupt();
                 operation.await
             }
         }
@@ -345,6 +403,12 @@ async fn execute(
     let _cancel = crate::descriptor_copy::fd::CancelOnDrop(cancelled.clone());
     let client = &plan.session.client;
     let controls = plan.controls;
+    let mut unmeasured = match &prepared {
+        Some(Prepared::Upload {
+            unmeasured: true, ..
+        }) => plan.session.authorization.as_ref(),
+        _ => None,
+    };
     let mut upload_id = match &prepared {
         Some(Prepared::Upload { id, .. }) => id.clone(),
         _ => None,
@@ -390,6 +454,26 @@ async fn execute(
                 )
                 .await;
             }
+            let slot = match callback {
+                Some(callback) => callback.admit().await,
+                None => None,
+            };
+            let mut share = plan.session.window.enter();
+            let part = plan.options.part_size;
+            // Read past a promised length to detect a producer that
+            // keeps writing. Only a full part can require a second read.
+            let first_room = controls.expected.size.map_or(part, |size| {
+                window::buffer_size(part, size.saturating_add(1))
+            });
+            if callback.is_some()
+                && (slot.is_none()
+                    || controls
+                        .expected
+                        .size
+                        .is_none_or(|size| size > SHORT as u64))
+            {
+                share.reserve(first_room).await?;
+            }
             let descriptor = match descriptor {
                 Some(descriptor) => descriptor,
                 None if callback.is_some() => {
@@ -414,17 +498,25 @@ async fn execute(
             upload(
                 client,
                 plan,
-                descriptor,
+                Input {
+                    descriptor,
+                    commit,
+                    slot,
+                    share,
+                    first_room,
+                },
                 &mut upload_id,
-                commit,
                 prepared,
                 &mut metadata_update,
+                &mut unmeasured,
             )
             .await
         };
+        let mut interrupt = plan.session.interrupt.subscribe();
         tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|stop| *stop) => Err(anyhow::anyhow!("stream cancelled")),
             result = operation => result,
-            _ = async { while !cancelled.load(Relaxed) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(anyhow::anyhow!("stream cancelled")),
         }
     };
     if result.is_err() {
@@ -452,6 +544,12 @@ async fn execute(
     }
     if let Some(update) = metadata_update {
         update.abort(client, &plan.options.bucket).await;
+    }
+    // A terminal rejection (even before the first part arrived) does not
+    // keep the signer attached for the remaining entries. Cleanup that can
+    // still require a signature must come first.
+    if let Some(signer) = unmeasured.take() {
+        signer.stream_measured().await;
     }
     for retired in retirements {
         retired.wait().await;
@@ -632,14 +730,22 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, 
         })
 }
 
+struct Input {
+    descriptor: Descriptor,
+    commit: Option<Descriptor>,
+    slot: Option<crate::stream_mapping::Slot>,
+    share: Share,
+    first_room: u64,
+}
+
 async fn upload(
     client: &Client,
     plan: &Plan<'_>,
-    input: Descriptor,
+    input: Input,
     upload_id: &mut Option<String>,
-    commit: Option<Descriptor>,
     prepared: Option<Prepared>,
     metadata_update: &mut Option<Box<super::metadata_copy::Prepared>>,
+    unmeasured: &mut Option<&Arc<super::authorization::Authorization>>,
 ) -> Result<()> {
     let controls = plan.controls;
     let options = &plan.options;
@@ -657,9 +763,43 @@ async fn upload(
         Algorithm::None
     };
     let mut check = controls.expected.start();
-    let share = plan.session.window.enter();
-    let (mut input, first) = plan.session.read(input, &share).await?;
+    let Input {
+        descriptor: input,
+        commit,
+        slot,
+        share,
+        first_room,
+    } = input;
+    // Avoid allocating a multipart buffer for each tiny object. A long
+    // stream continues from the same pipe, including the bytes read here.
+    let (mut input, first) = if slot.is_some()
+        && size > SHORT
+        && controls
+            .expected
+            .size
+            .is_none_or(|length| length <= SHORT as u64)
+    {
+        let (mut input, prefix) = input.read_chunk(SHORT + 1).await?;
+        // A declared short input that overflows must fail the size
+        // check below without waiting for unreserved multipart memory.
+        if prefix.len() <= SHORT || controls.expected.size.is_some() {
+            (input, prefix)
+        } else {
+            input.prepend(prefix);
+            Session::read(input, &share, first_room).await?
+        }
+    } else {
+        Session::read(input, &share, first_room).await?
+    };
     check.add(&first)?;
+    if unmeasured.is_some() && first.len() == size {
+        plan.session
+            .prepare_remaining_parts(plan, &metadata, upload_id)
+            .await?;
+    }
+    if let Some(signer) = unmeasured.take() {
+        signer.stream_measured().await;
+    }
     if first.len() < size {
         drop(share);
         let length = check.finish()?;
@@ -667,8 +807,10 @@ async fn upload(
             plan.session.abort(&plan.key, id).await?;
             *upload_id = None;
         }
-        plan.session.pace(length).await;
         crate::descriptor_copy::fd::await_commit(commit).await?;
+        drop(input);
+        drop(slot);
+        plan.session.pace(length).await;
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
         let mut request = plan.session.window.requests.acquire().await;
@@ -717,13 +859,16 @@ async fn upload(
                     .raw_response()
                     .is_some_and(|r| r.status().as_u16() == 412)
             {
-                accept_existing(
+                // Only a conditional conflict needs the comparison and
+                // possible metadata rewrite. Keep that state out of the
+                // future for every pending request.
+                Box::pin(accept_existing(
                     client,
                     plan,
                     &[(comparison, length)],
                     metadata.as_ref(),
                     metadata_update,
-                )
+                ))
                 .await?;
             } else {
                 return Err(error.into_service_error()).context("upload object");
@@ -776,7 +921,7 @@ async fn upload(
             completed.push(pending.try_next().await?.unwrap());
         }
         // Poll network futures while reading a possibly slow producer.
-        let read = plan.session.read(input, &share);
+        let read = Session::read(input, &share, options.part_size);
         tokio::pin!(read);
         let next = loop {
             tokio::select! {
@@ -799,6 +944,7 @@ async fn upload(
     check.finish()?;
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
+    drop(slot);
     let publish = client
         .complete_multipart_upload()
         .bucket(&options.bucket)
@@ -830,7 +976,14 @@ async fn upload(
                 .iter()
                 .map(|(_, hash, length)| (hash.clone(), *length))
                 .collect::<Vec<_>>();
-            accept_existing(client, plan, &hashes, metadata.as_ref(), metadata_update).await?;
+            Box::pin(accept_existing(
+                client,
+                plan,
+                &hashes,
+                metadata.as_ref(),
+                metadata_update,
+            ))
+            .await?;
             plan.session.abort(&plan.key, &id).await?;
         } else {
             return Err(error.into_service_error()).context("complete multipart upload (destination may have completed if the response was lost)");
@@ -1149,9 +1302,35 @@ async fn download(
     callback: Option<&Arc<crate::stream_mapping::Payload>>,
     cancelled: Arc<AtomicBool>,
     retirements: &mut Vec<Arc<crate::descriptor_copy::fd::Retirement>>,
-    prepared: Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>,
+    mut prepared: Option<HeadObjectOutput>,
 ) -> Result<()> {
     let controls = plan.controls;
+    let pipeline = callback.is_some_and(|payload| payload.pipelined());
+    // A small object normally needs just one request. A larger one can
+    // continue at the next byte with the version and ETag from this GET.
+    // Preauthorized ranges must stay exactly as they were signed.
+    let mut prefix = Bytes::new();
+    if pipeline
+        && prepared.is_none()
+        && plan.session.authorization.is_none()
+        && !controls.report.only_new
+        && !controls.report.dry_run
+        && controls.metadata.preserve == 0
+    {
+        let share = plan.session.window.enter();
+        let room = share.room(SHORT as u64).await?;
+        let part = read_part(
+            client,
+            plan,
+            Object::First(&mut prepared),
+            0..SHORT as u64,
+            room,
+        )
+        .await?;
+        // Release part memory before waiting for a callback. All the
+        // callback slots might belong to uploads waiting for that memory.
+        prefix = Bytes::copy_from_slice(&part);
+    }
     // Read raw objects, including objects carrying another tool's metadata.
     let head = if let Some(head) = prepared {
         head
@@ -1207,6 +1386,32 @@ async fn download(
         return Ok(());
     }
     controls.report.ready();
+    head.e_tag().context("S3 omitted ETag")?;
+    let part_size = window::download_part(&plan.options, size);
+    let mut check = controls.expected.start();
+    let mut ready = VecDeque::<Bytes>::new();
+    if pipeline && prefix.is_empty() && size > 0 && size <= (SHORT as u64).min(part_size) {
+        let share = plan.session.window.enter();
+        // One reusable buffer size for small objects of every length.
+        let room = share.room(SHORT as u64).await?;
+        let part = read_part(client, plan, Object::Known(&head), 0..size, room).await?;
+        prefix = Bytes::copy_from_slice(&part);
+    }
+    let offset = prefix.len() as u64;
+    let count = size.div_ceil(part_size);
+    if offset != 0 {
+        check.add(&prefix)?;
+        ready.push_back(prefix);
+    }
+    let _slot = match callback {
+        Some(callback) => callback.admit().await,
+        None => None,
+    };
+    let mut share = plan.session.window.enter();
+    let room_size = window::buffer_size(part_size, size - offset);
+    if callback.is_some() && offset < size {
+        share.reserve(room_size).await?;
+    }
     let (output, commit) = match callback {
         Some(callback) => {
             let (output, commit) = callback.open(false, cancelled)?;
@@ -1216,23 +1421,18 @@ async fn download(
         }
         None => (output.context("missing stream output")?, None),
     };
-    let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
-    // MinIO omits the header for the literal null version.
-    let version = plan.options.source_version.as_deref().or(head.version_id());
-    let part_size = window::download_part(&plan.options, size);
-    let count = size.div_ceil(part_size);
-    let length = |index: u64| part_size.min(size - index * part_size);
-    let mut check = controls.expected.start();
-    let mut share = plan.session.window.enter();
-    let mut next = 0;
+    let mut next = if offset == size {
+        count
+    } else {
+        offset / part_size
+    };
     let mut room = std::pin::pin!(Fuse::terminated());
     let mut reads = FuturesUnordered::new();
     // The finished parts: those that came before an earlier one, and in order
     // those that wait for the one that is being written. The requests go on
     // meanwhile, so that a slow reader does not make them look slow.
     let mut early = BTreeMap::new();
-    let mut ready = VecDeque::<Bytes>::new();
-    let mut expected = 0;
+    let mut expected = next;
     let mut output = Some(output);
     let mut write = std::pin::pin!(Fuse::terminated());
     let output = loop {
@@ -1245,18 +1445,19 @@ async fn download(
         let waiting = ready.len() + usize::from(output.is_none());
         let more = next < count && room.is_terminated();
         if more && share.may_ask(reads.len(), early.len(), waiting) {
-            // All of one size, however short, so that buffers fit the next part.
-            room.set(share.room(part_size).fuse());
+            room.set(share.room(room_size).fuse());
         }
         if next == count && reads.is_empty() && waiting == 0 && room.is_terminated() {
             break output.unwrap();
         }
         tokio::select! {
             room = &mut room, if !room.is_terminated() => {
+                // Continue the partial first range. All subsequent parts
+                // keep the same alignment as a download planned with HEAD.
                 let start = next * part_size;
-                let range = start..start + length(next);
+                let range = start.max(offset)..start + part_size.min(size - start);
                 let (index, room) = (next, room?);
-                let part = read_part(client, plan, etag, version, size, range, room);
+                let part = read_part(client, plan, Object::Known(&head), range, room);
                 reads.push(share.ask(part.map_ok(move |part| (index, part))));
                 next += 1;
             }
@@ -1293,22 +1494,38 @@ async fn write_part(output: Descriptor, part: Bytes) -> Result<(Descriptor, u64)
     Ok((output.write_chunk(part).await?, length))
 }
 
+enum Object<'a> {
+    Known(&'a HeadObjectOutput),
+    First(&'a mut Option<HeadObjectOutput>),
+}
+
+impl Object<'_> {
+    fn head(&self) -> Option<&HeadObjectOutput> {
+        match self {
+            Self::Known(head) => Some(head),
+            Self::First(head) => head.as_ref(),
+        }
+    }
+}
+
 async fn read_part(
     client: &Client,
     plan: &Plan<'_>,
-    etag: &str,
-    version: Option<&str>,
-    size: u64,
-    part: std::ops::Range<u64>,
+    mut source: Object<'_>,
+    mut part: std::ops::Range<u64>,
     room: Room,
 ) -> Result<Bytes> {
-    let length = part.end - part.start;
     let mut buffer = room.buffer()?;
-    plan.session.pace(length).await;
+    plan.session.pace(part.end - part.start).await;
     let mut request = plan.session.window.requests.acquire().await;
-    let range = format!("bytes={}-{}", part.start, part.end - 1);
-    let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
     for attempt in 0..=plan.options.retries {
+        // MinIO omits the header for the literal null version.
+        let version = plan
+            .options
+            .source_version
+            .as_deref()
+            .or_else(|| source.head()?.version_id());
+        let range = format!("bytes={}-{}", part.start, part.end - 1);
         let get = plan.session.source_version.request(version, |version| {
             client
                 .get_object()
@@ -1322,6 +1539,16 @@ async fn read_part(
         });
         let mut response = match request.run(get).await {
             Ok(response) => response,
+            // An empty object has no satisfiable byte range. Confirm its
+            // existence and size with HEAD before starting its consumer.
+            Err(error)
+                if source.head().is_none()
+                    && error
+                        .raw_response()
+                        .is_some_and(|r| r.status().as_u16() == 416) =>
+            {
+                return Ok(Bytes::new());
+            }
             Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
                 request
                     .back_off(super::retry::error_delay(attempt, &e))
@@ -1341,10 +1568,40 @@ async fn read_part(
                 return Err(error).context("download stream part");
             }
         };
+        // Some services ignore Range on empty objects. As for 416,
+        // confirm with HEAD rather than trusting a zero-length response.
+        if source.head().is_none() && response.content_length() == Some(0) {
+            return Ok(Bytes::new());
+        }
+        // A range that no longer confirms the version learned from HEAD
+        // (or a previous part) is a source change, just like a new ETag.
+        client::check_version(version, response.version_id())
+            .context("S3 object changed or returned an unexpected range")?;
+        if let Object::First(head) = &mut source {
+            if head.is_none() {
+                let size = response
+                    .content_range()
+                    .and_then(|value| value.rsplit_once('/'))
+                    .and_then(|(_, size)| size.parse::<u64>().ok())
+                    .filter(|&size| size > 0)
+                    .context("S3 did not return the source object size")?;
+                part.end = part.end.min(size);
+                **head = Some(
+                    HeadObjectOutput::builder()
+                        .content_length(i64::try_from(size)?)
+                        .e_tag(response.e_tag().context("S3 omitted ETag")?)
+                        .set_version_id(response.version_id().map(String::from))
+                        .build(),
+                );
+            }
+        }
+        let head = source.head().context("missing S3 range identity")?;
+        let size = head.content_length().context("S3 omitted object size")?;
+        let length = part.end - part.start;
+        let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
         if response.content_length() != Some(length as i64)
             || response.content_range() != Some(expected.as_str())
-            || response.e_tag() != Some(etag)
-            || client::check_version(version, response.version_id()).is_err()
+            || response.e_tag() != head.e_tag()
         {
             bail!("S3 object changed or returned an unexpected range");
         }

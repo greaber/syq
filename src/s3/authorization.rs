@@ -806,6 +806,10 @@ pub(crate) struct Authorization {
     started_elsewhere: bool,
     /// One ordered session for both grants. The flag selects the source.
     pair: Option<(crate::destination::storage::Relay, bool)>,
+    /// Unknown-length producers in a pipelined mapping that have not yet
+    /// revealed whether they need multipart requests. The pathname phase
+    /// can finish its preparation before they start.
+    unmeasured: std::sync::atomic::AtomicUsize,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -842,6 +846,7 @@ impl Authorization {
             exchanged: Condvar::new(),
             started_elsewhere: false,
             pair: None,
+            unmeasured: Default::default(),
             answered: Default::default(),
             unanswered: Default::default(),
         }
@@ -1076,7 +1081,29 @@ impl Authorization {
             .context("missing storage signing session")?;
         crate::destination::storage::Relay::new(socket)
     }
+    pub(super) fn await_stream_length(&self) {
+        self.unmeasured
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) async fn stream_measured(self: &Arc<Self>) {
+        if self
+            .unmeasured
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            if let Err(error) = self.finish().await {
+                // This stream has all its signatures. A signer that hung
+                // up before Finish cannot invalidate an independent PUT.
+                crate::output::diagnostic!(
+                    "syq: could not confirm the end of storage authorization: {error:#}"
+                );
+            }
+        }
+    }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
+        if self.unmeasured.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return Ok(());
+        }
         if let Some((relay, _)) = &self.pair {
             return relay.finish().await;
         }

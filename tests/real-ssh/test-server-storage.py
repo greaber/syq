@@ -109,10 +109,10 @@ def data_paths(root, prefix):
     payloads = [b'', os.urandom(16385), PAYLOAD] + [os.urandom(4096) for _ in range(32)]
     upload = [*storage_options(), *via, '--to', 's3://' + BUCKET, '--into', stream_keys]
     download = [*storage_options(), *via, '--from', 's3://' + BUCKET + '/' + stream_keys]
-    streams.run(root, True, upload, payloads, env=profile_only())
-    streams.run(root, True, [*upload, '--if-exists=keep'], payloads, skipped=True, env=profile_only())
-    streams.run(root, True, upload, [b'partial', b'bad'], abort=True, env=profile_only())
-    streams.run(root, False, download, payloads, env=profile_only())
+    streams.run(root, True, upload, payloads, pipeline=True, env=profile_only())
+    streams.run(root, True, [*upload, '--if-exists=keep'], payloads, skipped=True, pipeline=True, env=profile_only())
+    streams.run(root, True, upload, [b'partial', b'bad'], abort=True, pipeline=True, env=profile_only())
+    streams.run(root, False, download, payloads, pipeline=True, env=profile_only())
 
     print('case: an SSH endpoint uses a separate storage helper in both directions', flush=True)
     syq(['--from', 'source', '--srcs-in', REMOTE + '/dataset', '--data-via', 'destination',

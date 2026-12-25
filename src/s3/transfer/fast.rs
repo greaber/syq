@@ -598,9 +598,8 @@ impl Engine {
             && single_request
             && largest <= tuning::PATH_BUFFER
         {
-            let (initial, _) = tuning::small_object_requests(false);
-            self.tuning.requests.configure_pipeline(initial, capacity);
-            self.source_requests().configure_pipeline(initial, capacity);
+            self.tuning.requests.configure_pipeline(1, capacity);
+            self.source_requests().configure_pipeline(1, capacity);
         } else if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);

@@ -56,6 +56,22 @@ pub(crate) struct Controls {
     quiet: bool,
 }
 impl Controls {
+    // A recorder opens a database on a background thread. Only start
+    // one for a mapping entry if it really needs range workers.
+    pub(super) fn record_ranges(args: &Args, progress: &Progress, request_size: usize) {
+        if args.storage.options.is_none() && !args.dry_run {
+            if let Some(history) = crate::tune::history::start_recorder(
+                progress.start,
+                serde_json::json!({
+                    "policy_version":crate::tune::POLICY_VERSION,"driver":"descriptor","automatic":args.transfer.connections_default,
+                    "configured_workers":(!args.transfer.connections_default).then_some(args.transfer.connections),"worker_limit":(args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
+                    "bandwidth_limit":args.transfer.bwlimit_bytes,"request_size":request_size
+                }),
+            ) {
+                let _ = progress.tuning_history.set(history);
+            }
+        }
+    }
     pub fn new(args: &Args, report: super::report::Report) -> Self {
         let tuning = args.transfer.tuning_options.unwrap_or_default();
         let limit = (args.transfer.bwlimit_bytes != 0).then(|| {
@@ -75,17 +91,8 @@ impl Controls {
             progress.set_results(writer.clone());
         }
         progress.files_total.store(1, Relaxed);
-        if args.storage.options.is_none() && !args.dry_run {
-            if let Some(history) = crate::tune::history::start_recorder(
-                progress.start,
-                serde_json::json!({
-                    "policy_version":crate::tune::POLICY_VERSION,"driver":"descriptor","automatic":args.transfer.connections_default,
-                    "configured_workers":(!args.transfer.connections_default).then_some(args.transfer.connections),"worker_limit":(args.automatic_worker_limit() != usize::MAX).then(|| args.automatic_worker_limit()),
-                    "bandwidth_limit":args.transfer.bwlimit_bytes,"request_size":settings.request_size
-                }),
-            ) {
-                let _ = progress.tuning_history.set(history);
-            }
+        if !report.is_entry() {
+            Self::record_ranges(args, &progress, settings.request_size);
         }
         let s3_request_limit = (args.transfer.resource_limits.as_ref()).and_then(|l| l.s3_requests);
         if args.verbose > 0 && !args.quiet {
