@@ -832,13 +832,15 @@ async fn connect_with(
         }
     };
     let transport = match &options.gateway {
-        Some(gateway) => gateway.client().await?,
-        None => path::limited(
-            http_client_for(control.ahead.clone(), tls, options.short_of_memory),
-            options.provider_rate,
+        Some(gateway) => gateway.client(uploads).await?,
+        None => super::cancel::client(
+            path::limited(
+                http_client_for(control.ahead.clone(), tls, options.short_of_memory),
+                options.provider_rate,
+            ),
+            uploads,
         ),
     };
-    let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,

@@ -894,6 +894,9 @@ impl State {
         self.old = self.active;
         if let Some(control) = &mut self.control {
             control.window.start = None;
+            // Once the controller has picked another limit, even the
+            // first large object must leave that decision alone.
+            control.before_short = None;
         }
         self.limit = after;
     }
@@ -1562,9 +1565,8 @@ impl Budget {
             self.configure_pipeline(current, objects.max(self.capacity()), 1, short);
         }
     }
-    /// The first larger body ends the short-object start for the whole
-    /// batch. Keep requests already in flight and any provider backoff.
-    /// Subsequent large objects must not undo growth the copy has earned.
+    /// A larger body during startup ends the short-object start. Keep
+    /// requests already in flight and any provider backoff.
     pub fn large_callback(&self) {
         let mut state = self.state.lock().unwrap();
         let Some(usual) = state.control.as_mut().and_then(|c| c.before_short.take()) else {
@@ -1585,14 +1587,15 @@ impl Budget {
         };
         let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
         let now = Instant::now();
-        *control = Control::new(max, control.ceiling, now);
-        with(control);
+        let mut control = Control::new(max, control.ceiling, now);
+        with(&mut control);
         state.pressure = None;
         state.apart.restart(max, now);
         state.early.restart();
         state.overdue.restart();
         state.relief.restart();
         state.changed(initial.clamp(1, max), now);
+        state.control = Some(control);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
     }

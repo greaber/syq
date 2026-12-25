@@ -19,7 +19,9 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+use super::client::path::Sockets;
 
 #[derive(Debug, Default)]
 struct State {
@@ -138,12 +140,24 @@ impl Cancellation {
         request: HttpRequest,
         header_timeout: Option<Duration>,
         body_idle_timeout: Option<Duration>,
+        queue: Option<Arc<Semaphore>>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
         HttpConnectorFuture::new(async move {
+            // No stream is open while we wait for a helper socket. Even
+            // a healthy transfer ahead of us may take hours to finish.
+            let socket = if let Some(queue) = queue {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return Err(ConnectorError::other(interrupted().into(), None)),
+                    slot = queue.acquire_owned() => Some(slot.expect("helper admission stays open")),
+                }
+            } else {
+                None
+            };
             let header_wait = async {
                 match header_timeout {
                     Some(limit) => {
@@ -159,8 +173,10 @@ impl Cancellation {
                 result = request => {
                     let mut response = result?;
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
+                    let socket = socket.filter(|_| !http_body::Body::is_end_stream(&body));
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
+                        socket,
                         stop: Some(stop),
                         idle_timeout: body_idle_timeout,
                         deadline: None,
@@ -183,6 +199,14 @@ pub(super) fn client(
     transport: SharedHttpClient,
     cancellation: Arc<Cancellation>,
 ) -> SharedHttpClient {
+    with_sockets(transport, cancellation, None)
+}
+
+pub(super) fn with_sockets(
+    transport: SharedHttpClient,
+    cancellation: Arc<Cancellation>,
+    sockets: Option<Sockets>,
+) -> SharedHttpClient {
     http_client_fn(move |settings, components| {
         let header_timeout = settings.read_timeout();
         let body_idle_timeout = Some(header_timeout.unwrap_or(super::client::BODY_IDLE_TIMEOUT));
@@ -192,6 +216,7 @@ pub(super) fn client(
         SharedHttpConnector::new(Connector {
             inner: transport.http_connector(&inner_settings.build(), components),
             cancellation: cancellation.clone(),
+            sockets: sockets.clone(),
             header_timeout,
             body_idle_timeout,
         })
@@ -202,15 +227,18 @@ pub(super) fn client(
 struct Connector {
     inner: SharedHttpConnector,
     cancellation: Arc<Cancellation>,
+    sockets: Option<Sockets>,
     header_timeout: Option<Duration>,
     body_idle_timeout: Option<Duration>,
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let queue = self.sockets.as_ref().and_then(|s| s.queue(&request));
         self.cancellation.wrap(
             request,
             self.header_timeout,
             self.body_idle_timeout,
+            queue,
             |request| self.inner.call(request),
         )
     }
@@ -251,6 +279,7 @@ impl aws_sdk_s3::config::AsyncSleep for Sleep {
 // polls never count as a network stall.
 struct ResponseBody {
     body: aws_smithy_types::body::SdkBody,
+    socket: Option<OwnedSemaphorePermit>,
     /// `None` once the request had to stop.
     stop: Option<Stop>,
     idle_timeout: Option<Duration>,
@@ -271,17 +300,22 @@ impl http_body::Body for ResponseBody {
             .is_none_or(|stop| stop.as_mut().poll(cx).is_ready())
         {
             self.stop = None;
+            self.socket = None;
             self.armed = false;
             return Poll::Ready(Some(Err(interrupted().into())));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
+                if self.socket.is_some() && self.body.is_end_stream() {
+                    self.socket = None;
+                }
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) {
                     self.armed = false;
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(other) => {
+                self.socket = None;
                 self.armed = false;
                 Poll::Ready(other)
             }
@@ -302,6 +336,7 @@ impl http_body::Body for ResponseBody {
                         }
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
+                        this.socket = None;
                         this.armed = false;
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }

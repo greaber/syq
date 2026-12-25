@@ -2322,6 +2322,17 @@ async fn the_first_large_callback_ends_the_faster_start_once_and_keeps_backoff()
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_first_large_callback_after_growth_keeps_the_measured_limit() {
+    let budget = new_budget(None, None);
+    budget.configure_callbacks(4096, HIGH_LATENCY);
+    let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
+    assert_eq!(run.at(0.0), FAR_SMALL_REQUESTS);
+    assert_eq!(budget.limit(), 4096);
+    budget.large_callback();
+    assert_eq!(budget.limit(), 4096);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_gradual_start_grows_by_eighths_and_still_reaches_the_ceiling() {
     let budget = new_budget(None, None);
     budget.configure(256, 4096, true);
