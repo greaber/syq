@@ -1,8 +1,11 @@
-//! Storage signing sessions end once every request is signed: before an upload
-//! moves data, and while a download already copies. Closing receiving after
-//! preparation cannot revoke already issued provider bearer capabilities.
+//! A storage signing session ends once every request is signed. A relay
+//! between services signs as it copies. Closing receiving after preparation
+//! cannot revoke already issued provider bearer capabilities.
 use super::*;
 use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
+
+mod relay;
+pub(crate) use relay::Relay;
 
 #[derive(Serialize, Deserialize)]
 enum SigningRequest {
@@ -273,35 +276,24 @@ pub(crate) fn open_started_copy(stream: &mut impl Read) -> Result<Opening> {
 }
 
 /// `signer` names the machine that signs, for messages.
-#[cfg(test)]
-fn sign(stream: &mut UnixStream, requests: &[Unsigned], signer: &str) -> Result<Vec<String>> {
-    sign_for(stream, requests, signer, false)
-}
-
-pub(crate) fn sign_for(
+pub(crate) fn sign(
     stream: &mut UnixStream,
     requests: &[Unsigned],
     signer: &str,
-    source: bool,
 ) -> Result<Vec<String>> {
     // Keep the bounded wire messages, but send them continuously while reading
     // replies. Waiting after each message makes preparation cost one network
     // round trip per 128 requests. Writing all messages before reading instead
     // can deadlock when both socket buffers fill.
-    let message = if source {
-        SigningRequest::SignSource
-    } else {
-        SigningRequest::Sign
-    };
     let ranges = batches(requests, |batch| {
-        serde_json::to_vec(&message(batch.to_vec()))
+        serde_json::to_vec(&SigningRequest::Sign(batch.to_vec()))
     })?;
     let mut writer = stream.try_clone()?;
     std::thread::scope(|scope| {
         let sending = scope.spawn(move || {
             let result = (|| -> Result<()> {
                 for range in ranges {
-                    write_message(&mut writer, &message(requests[range].to_vec()))?;
+                    write_message(&mut writer, &SigningRequest::Sign(requests[range].to_vec()))?;
                 }
                 Ok(())
             })();

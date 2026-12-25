@@ -594,7 +594,14 @@ impl Engine {
         let opens =
             tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        if !opens || !self.tuning.open(count as usize, average, capacity) {
+        if self.args.storage.source_authorization.is_some()
+            && single_request
+            && largest <= tuning::PATH_BUFFER
+        {
+            let (initial, _) = tuning::small_object_requests(false);
+            self.tuning.requests.configure_pipeline(initial, capacity);
+            self.source_requests().configure_pipeline(initial, capacity);
+        } else if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }

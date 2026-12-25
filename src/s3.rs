@@ -761,10 +761,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let result = (|| {
         args.read_copy_inputs()?;
         crate::data_path::prepare(&mut args)?;
-        // A copy another machine started here takes its storage signatures
-        // from that machine.
-        authorization::started::attach(&mut args)?;
         runtime()?.block_on(async {
+            // A copy another machine started here takes its storage signatures
+            // from that machine.
+            authorization::started::attach(&mut args)?;
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
             engine.run().await?;
             // A relay signs as it streams, including metadata discovered

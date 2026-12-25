@@ -40,10 +40,18 @@ pub(super) async fn sign(
         }
     }
     let remember = deletion.then(|| request.clone());
-    let url = tokio::task::spawn_blocking(move || authorization.signed(request))
-        .await
-        .map_err(|_| failure("storage authorization task failed"))?
-        .map_err(Permanent::connector)?;
+    let url = if let Some((relay, source)) = &authorization.pair {
+        authorization.check_expiry().map_err(Permanent::connector)?;
+        relay
+            .sign(*source, request)
+            .await
+            .map_err(Permanent::connector)?
+    } else {
+        tokio::task::spawn_blocking(move || authorization.signed(request))
+            .await
+            .map_err(|_| failure("storage authorization task failed"))?
+            .map_err(Permanent::connector)?
+    };
     if let Some(request) = remember {
         let _ = DELETION.try_with(|saved| {
             saved.get_or_init(|| (request, url.clone()));

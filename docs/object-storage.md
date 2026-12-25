@@ -664,7 +664,9 @@ syq cp --from weststore://bucket/photos --data-via west --data-via east \
 
 With this path, `west` runs the transfer and `east` handles requests to
 the destination. The machine where you start syq signs for each service
-separately. Keep it connected during the copy. Include `--data-via .` at
+separately. The helper sends batches for signing while earlier replies
+are still on the way. Keep the signing machine connected during the copy.
+Include `--data-via .` at
 the appropriate point if you want data to travel through it too.
 A server-side copy within one storage service has no data path to configure.
 

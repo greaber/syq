@@ -1521,6 +1521,14 @@ impl Budget {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.settled = gradual);
     }
+    /// Waiting for an authorization can keep many more requests in
+    /// flight than the provider needs. Grow in smaller steps after
+    /// the first thousand, as a batch of replies can wake them all.
+    pub fn configure_pipeline(&self, initial: usize, ceiling: usize) {
+        self.start(initial, ceiling, |control| {
+            control.policy.double_to = Some(1024);
+        });
+    }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();

@@ -746,9 +746,6 @@ struct State {
     /// while an exchange uses it, and gone once preparation finishes or fails.
     connection: Option<std::os::unix::net::UnixStream>,
     requests: BTreeMap<Unsigned, String>,
-    /// Simultaneous relay requests can share a signature. A relay signs
-    /// on demand, so the last caller can release it immediately.
-    relay_users: BTreeMap<Unsigned, usize>,
     /// Why signing failed. A failed exchange ends the signing session, so
     /// every later request it has not prepared fails for the same reason.
     failure: Option<String>,
@@ -807,9 +804,8 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
-    /// Two services share one ordered signing session. Keep each pipelined
-    /// exchange intact, including all of its replies.
-    pair: Option<(Arc<Mutex<()>>, bool)>,
+    /// One ordered session for both grants. The flag selects the source.
+    pair: Option<(crate::destination::storage::Relay, bool)>,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -834,7 +830,6 @@ impl Authorization {
             state: Mutex::new(State {
                 connection: Some(connection),
                 requests: BTreeMap::new(),
-                relay_users: BTreeMap::new(),
                 failure: None,
                 queued: VecDeque::new(),
                 last_queued: 0,
@@ -976,21 +971,14 @@ impl Authorization {
             state.in_flight = exchange.len();
             drop(state);
             let mut exchanging = Exchanging(Some(self));
-            let _turn = self.pair.as_ref().map(|(lock, _)| lock.lock().unwrap());
-            let source = self.pair.as_ref().is_some_and(|(_, source)| *source);
-            let signed = crate::destination::storage::sign_for(
-                &mut stream,
-                &exchange,
-                self.signer(),
-                source,
-            )
-            .and_then(|signed| {
-                anyhow::ensure!(
-                    signed.len() == exchange.len(),
-                    "incomplete storage authorization response"
-                );
-                Ok(signed)
-            });
+            let signed = crate::destination::storage::sign(&mut stream, &exchange, self.signer())
+                .and_then(|signed| {
+                    anyhow::ensure!(
+                        signed.len() == exchange.len(),
+                        "incomplete storage authorization response"
+                    );
+                    Ok(signed)
+                });
             exchanging.0 = None;
             state = self.state.lock().unwrap();
             state.in_flight = 0;
@@ -1067,24 +1055,6 @@ impl Authorization {
     }
     pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
         self.check_expiry()?;
-        if self.pair.is_some() {
-            {
-                let mut state = self.state.lock().unwrap();
-                *state.relay_users.entry(request.clone()).or_default() += 1;
-            }
-            let result = self.authorize(vec![request.clone()]);
-            let mut state = self.state.lock().unwrap();
-            let users = state.relay_users.get_mut(&request).unwrap();
-            *users -= 1;
-            let url = if *users == 0 {
-                state.relay_users.remove(&request);
-                state.requests.remove(&request)
-            } else {
-                state.requests.get(&request).cloned()
-            };
-            result?;
-            return url.context("the storage relay received no signature");
-        }
         if request.method == "PUT" {
             let mut streaming = request.clone();
             streaming.headers.remove("content-md5");
@@ -1096,7 +1066,20 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
+    fn relay(&mut self) -> Result<crate::destination::storage::Relay> {
+        let socket = self
+            .state
+            .get_mut()
+            .unwrap()
+            .connection
+            .take()
+            .context("missing storage signing session")?;
+        crate::destination::storage::Relay::new(socket)
+    }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
+        if let Some((relay, _)) = &self.pair {
+            return relay.finish().await;
+        }
         let deadline = aws_smithy_types::DateTime::from_secs(self.configuration.expires_at as i64)
             .fmt(aws_smithy_types::date_time::Format::DateTime)?;
         let authorization = self.clone();

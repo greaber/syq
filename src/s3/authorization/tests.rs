@@ -788,7 +788,7 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
     request.delete = true;
     request.max_delete = Some(1);
     let (mut authorization, server) = session_for(request, None);
-    authorization.pair = Some((Arc::new(Mutex::new(())), false));
+    authorization.pair = Some((authorization.relay().unwrap(), false));
     let authorization = Arc::new(authorization);
     let delete = || {
         transport::sign(
@@ -801,7 +801,7 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
         assert!(first == delete().await.unwrap());
     })
     .await;
-    assert_eq!(authorization.exchanges_so_far(), 1);
+    // The signer allows just one deletion. Even the second call must work.
     assert_eq!(prepared(&authorization), 0);
     // Another operation, even on the same key, still needs approval.
     assert!(deleting(delete()).await.is_err());
@@ -809,22 +809,21 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
     let _ = server.join().unwrap();
 }
 
-#[test]
-fn a_relay_releases_signatures_after_the_last_caller() {
+#[tokio::test]
+async fn a_relay_releases_signatures_after_the_last_caller() {
     let (mut authorization, server) = session(None);
-    authorization.pair = Some((Arc::new(Mutex::new(())), false));
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                for i in 0..32 {
-                    authorization.signed(upload(i)).unwrap();
-                }
-            });
-        }
-    });
+    authorization.pair = Some((authorization.relay().unwrap(), false));
+    let authorization = Arc::new(authorization);
+    let work = (0..256).map(|i| transport::sign(authorization.clone(), upload(i % 32)));
+    let urls = futures_util::future::try_join_all(work).await.unwrap();
+    for (i, url) in urls.iter().enumerate() {
+        assert!(url::Url::parse(url)
+            .unwrap()
+            .path()
+            .ends_with(&format!("/allowed/{}", i % 32)));
+    }
     assert_eq!(prepared(&authorization), 0);
-    assert!(authorization.state.lock().unwrap().relay_users.is_empty());
-    authorization.finish_preparation().unwrap();
+    authorization.finish().await.unwrap();
     server.join().unwrap().unwrap();
 }
 

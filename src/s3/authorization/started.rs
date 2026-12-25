@@ -238,12 +238,12 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
         let (mut reader, headers, _, rate) = open(bucket.to_owned(), source)?;
         options.source_rate = rate;
         service.headers = headers;
-        // The helper sees only the scoped configurations, never a signing
-        // key. Distinct authorization caches prevent reusing a signed URL
-        // for the other service, even with identical bucket and key names.
-        let lock = Arc::new(Mutex::new(()));
-        authorization.pair = Some((lock.clone(), false));
-        reader.pair = Some((lock, true));
+        // Both openings arrived on the same connection. Keep a single
+        // reader for all subsequent replies and select the grant per batch.
+        drop(reader.state.get_mut().unwrap().connection.take());
+        let relay = authorization.relay()?;
+        authorization.pair = Some((relay.clone(), false));
+        reader.pair = Some((relay, true));
         args.storage.source_authorization = Some(Arc::new(reader));
     }
     args.storage.authorization = Some(Arc::new(authorization));
