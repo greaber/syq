@@ -28,10 +28,11 @@
 //! many TCP connections as syq would otherwise open would, if they used Cubic.
 //!
 //! BBR does not give way to that, and would soon have nearly all of the path.
-//! So beside others a copy does as one BBR connection would, however much of the
-//! path it has. It goes on asking for more for as long as more gets through, since
-//! what is lost there is mostly not its doing. But unlike BBR it sends less once
-//! a lot is lost, or many copies at once would all send ever more.
+//! So where others show and the queue is not longer than BBR would make it, a copy
+//! does as one BBR connection would, however much of the path it has. It goes on
+//! asking for more for as long as more gets through, since what is lost there is
+//! mostly not its doing. But unlike BBR it sends less once a lot is lost, or many
+//! copies at once would all send ever more.
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};

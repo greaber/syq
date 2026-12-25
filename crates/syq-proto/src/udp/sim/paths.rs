@@ -989,16 +989,20 @@ fn check_shared_path(crowd: Crowd, least: f64, least_tcp: f64) {
 }
 
 /// More than two copies look for more at the same time more often, so a little more is
-/// dropped, and chance decides more.
+/// dropped. Chance decides more, so what counts is the mean of similar paths, but none
+/// of them may be flooded, nor may a copy starve.
 fn check_path_shared_by(copies: u64, megabits: f64, times: (u64, u64)) {
     let shares = on_similar_paths(megabits, |megabits| crowd(megabits, times, copies, 0, 0));
-    let dropped = mean(shares.iter().map(|shares| shares.dropped));
-    let offered = mean(shares.iter().map(|shares| shares.offered)) / megabits;
-    let total = mean(shares.iter().map(|shares| shares.copies.iter().sum())) / megabits;
-    let slowest = mean(shares.iter().map(slowest)) / (megabits / copies as f64);
+    let mean_of = |value: &dyn Fn(&Shares) -> f64| mean(shares.iter().map(value));
+    let even = megabits / copies as f64;
+    let dropped = mean_of(&|shares| shares.dropped);
+    let offered = mean_of(&|shares| shares.offered) / megabits;
+    let total = mean_of(&|shares| shares.copies.iter().sum()) / megabits;
+    let least = mean_of(&slowest) / even;
+    let is_bearable = |shares: &Shares| shares.dropped <= 0.17 && slowest(shares) >= 0.35 * even;
     assert!(
-        dropped <= 0.12 && offered <= 1.14 && total >= 0.85 && slowest >= 0.6,
-        "{megabits} Mbit/s, {copies} copies: {dropped:.3} dropped, {offered:.2} of the path offered, {total:.2} arrived, the slowest gets {slowest:.2} of its part"
+        dropped <= 0.12 && offered <= 1.14 && total >= 0.85 && least >= 0.6 && shares.iter().all(is_bearable),
+        "{megabits} Mbit/s, {copies} copies: {dropped:.3} dropped, {offered:.2} of the path offered, {total:.2} arrived, the slowest gets {least:.2} of its part: {shares:?}"
     );
 }
 
