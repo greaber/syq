@@ -458,6 +458,15 @@ async fn execute(
                 Some(callback) => callback.admit().await,
                 None => None,
             };
+            let mut share = plan.session.window.enter();
+            if callback.is_some_and(|payload| payload.pipelined())
+                && controls
+                    .expected
+                    .size
+                    .is_none_or(|length| length > SHORT as u64)
+            {
+                share.reserve(plan.options.part_size).await?;
+            }
             let descriptor = match descriptor {
                 Some(descriptor) => descriptor,
                 None if callback.is_some() => {
@@ -486,6 +495,7 @@ async fn execute(
                     descriptor,
                     commit,
                     slot,
+                    share,
                 },
                 &mut upload_id,
                 prepared,
@@ -716,6 +726,7 @@ struct Input {
     descriptor: Descriptor,
     commit: Option<Descriptor>,
     slot: Option<crate::stream_mapping::Slot>,
+    share: Share,
 }
 
 async fn upload(
@@ -747,8 +758,8 @@ async fn upload(
         descriptor: input,
         commit,
         slot,
+        share,
     } = input;
-    let share = plan.session.window.enter();
     // Avoid allocating a multipart buffer for each tiny object. A long
     // stream continues from the same pipe, including the bytes read here.
     let (mut input, first) = if slot.is_some()
@@ -759,7 +770,9 @@ async fn upload(
             .is_none_or(|length| length <= SHORT as u64)
     {
         let (mut input, prefix) = input.read_chunk(SHORT + 1).await?;
-        if prefix.len() <= SHORT {
+        // A declared short input that overflows must fail the size
+        // check below without waiting for unreserved multipart memory.
+        if prefix.len() <= SHORT || controls.expected.size.is_some() {
             (input, prefix)
         } else {
             input.prepend(prefix);
@@ -1384,6 +1397,10 @@ async fn download(
         Some(callback) => callback.admit().await,
         None => None,
     };
+    let mut share = plan.session.window.enter();
+    if pipeline && offset < size {
+        share.reserve(part_size).await?;
+    }
     let (output, commit) = match callback {
         Some(callback) => {
             let (output, commit) = callback.open(false, cancelled)?;
@@ -1393,7 +1410,6 @@ async fn download(
         }
         None => (output.context("missing stream output")?, None),
     };
-    let mut share = plan.session.window.enter();
     let mut next = if offset == size {
         count
     } else {

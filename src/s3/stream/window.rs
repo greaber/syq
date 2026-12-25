@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::{watch, AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 /// The most bytes in parts that a session holds for each stream it can run at
 /// once, up to `STREAMS` of them. It holds more only for larger parts that the
@@ -219,6 +219,7 @@ impl Window {
         Share {
             limit: self.requests.subscribe(),
             own: Arc::new(Semaphore::new(1)),
+            reserved: None,
             window: self.clone(),
         }
     }
@@ -253,6 +254,13 @@ pub(super) struct Share {
     limit: watch::Receiver<usize>,
     /// Lets the stream take one of the window's rooms for single parts.
     own: Arc<Semaphore>,
+    /// One part that this callback can always use. It can come from the
+    /// shared memory when more callbacks are running than at the start.
+    reserved: Option<Arc<Reservation>>,
+}
+struct Reservation {
+    size: u64,
+    _memory: OwnedSemaphorePermit,
 }
 impl Drop for Share {
     fn drop(&mut self) {
@@ -260,6 +268,23 @@ impl Drop for Share {
     }
 }
 impl Share {
+    /// Reserve before starting application code. It may take a lock and
+    /// keep it until all its bytes have crossed the pipe. Other callbacks
+    /// waiting for the lock must not be able to take the last part from it.
+    pub async fn reserve(&mut self, bytes: u64) -> Result<()> {
+        let units = u32::try_from(bytes.div_ceil(UNIT).max(1))?;
+        let memory = tokio::select! {
+            biased;
+            one = self.window.own.clone().acquire_owned() => one?,
+            shared = self.window.memory.clone().acquire_many_owned(units) => shared?,
+        };
+        self.reserved = Some(Arc::new(Reservation {
+            size: bytes,
+            _memory: memory,
+        }));
+        Ok(())
+    }
+
     /// The requests for a stream that has already `asked` for some: an equal
     /// share, and what the other streams do not use of theirs.
     fn requests(&self, asked: usize) -> usize {
@@ -307,35 +332,62 @@ impl Share {
     /// that no part waits for room that later ones hold.
     pub fn room(&self, bytes: u64) -> impl Future<Output = Result<Room>> + use<> {
         let (window, own) = (self.window.clone(), self.own.clone());
+        let reserved = self.reserved.clone();
         async move {
             let units = u32::try_from(bytes.div_ceil(UNIT).max(1))?;
-            // There is one for each stream, unless something still uses the last
-            // part of a stream that failed.
+            // Use this stream's room again when the last part that used
+            // it is gone. Other parts can still borrow shared memory.
             let own = async {
                 let one = own.acquire_owned().await?;
-                let room = window.own.clone().acquire_owned().await?;
-                Ok::<_, AcquireError>((room, Some(one)))
+                if let Some(reserved) = reserved {
+                    anyhow::ensure!(bytes <= reserved.size, "part exceeds its reservation");
+                    Ok::<_, anyhow::Error>(Credit::Reserved {
+                        _one: one,
+                        _room: reserved,
+                    })
+                } else {
+                    let room = window.own.clone().acquire_owned().await?;
+                    Ok(Credit::Single {
+                        _one: one,
+                        _room: room,
+                    })
+                }
             };
-            let _permits = tokio::select! {
+            let _credit = tokio::select! {
                 biased;
                 own = own => own?,
-                shared = window.memory.clone().acquire_many_owned(units) => (shared?, None),
+                shared = window.memory.clone().acquire_many_owned(units) => Credit::Shared { _units: shared? },
             };
             let size = usize::try_from(bytes)?;
             Ok(Room {
                 window,
                 size,
-                _permits,
+                _credit,
             })
         }
     }
+}
+
+/// Memory stays charged even if a part outlives its stream.
+enum Credit {
+    Shared {
+        _units: OwnedSemaphorePermit,
+    },
+    Single {
+        _one: OwnedSemaphorePermit,
+        _room: OwnedSemaphorePermit,
+    },
+    Reserved {
+        _one: OwnedSemaphorePermit,
+        _room: Arc<Reservation>,
+    },
 }
 
 /// Room in memory for one part.
 pub(super) struct Room {
     window: Arc<Window>,
     size: usize,
-    _permits: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+    _credit: Credit,
 }
 impl Room {
     /// An empty buffer with space for the part, if possible one that another part

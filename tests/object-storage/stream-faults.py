@@ -382,6 +382,30 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
             else:
                 raise AssertionError('callback failure disappeared')
             assert STATE['published'] == DATA
+
+            # More than one entry selects the automatic pipeline. Cancel
+            # it after a part has reached storage, before either producer
+            # commits, and check cleanup when the SDK returns.
+            PART_UPLOADED.clear()
+            before = STATE['aborts']
+            STATE.update(completed=False, published=None)
+            def cancel_after_part(out):
+                assert PART_UPLOADED.wait(8), 'first part never reached storage'
+                raise ValueError('cancel after part')
+            def upload_first_part(out):
+                out.write(DATA)
+                cancel_after_part(out)
+            try:
+                sdk.cp(mapping=[
+                    syq.MappingEntry(syq.StreamSource(upload_first_part), 'started'),
+                    syq.MappingEntry(syq.StreamSource(cancel_after_part), 'waiting'),
+                ], to='s3://bucket', into='.', **options)
+            except ValueError as error:
+                assert str(error) == 'cancel after part'
+            else:
+                raise AssertionError('pipelined callback failure disappeared')
+            assert STATE['aborts'] == before + 1
+            assert not STATE['completed'] and STATE['published'] is None
             CASE = 'truncated'
             values = []
             result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(lambda inp: values.append(inp.read())))],

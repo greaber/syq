@@ -43,7 +43,9 @@ the initial number of slots available. The maximum is
 an entry count from 1 to 256. It also caps a larger explicit limit. Allow
 room for both endpoints of a pair to run at once. For mappings with file
 callbacks, a file worker limit also caps the automatic starting count
-and any increase.
+and any increase. Before starting a storage callback that may need a part
+buffer, syq reserves space for one part. The other active callbacks can
+keep their buffers without blocking this one.
 The Python SDK requests this behavior by default. A paced copy or one
 following links retains the original entry limit.
 
