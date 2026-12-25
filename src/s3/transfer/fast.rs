@@ -281,17 +281,23 @@ impl Engine {
         // A short copy ends before the new connections can pay for their
         // setup. Server copies can have a check and a copy per object, and
         // often start with just the first page of a listing.
-        let rounds = match self.options.route {
-            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => 3,
-            Route::Upload | Route::Download if mix.largest >= SMALL_UPLOAD => 6,
+        let (rounds, usual) = match self.options.route {
+            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => (3, PARTS_IN_PROGRESS),
+            // Even a directory's local length can approach a MiB. Charge
+            // the extra bytes once, not once per simultaneous upload.
+            Route::Upload if mix.largest > SMALL_PAYLOAD => (
+                6,
+                tuning::small_object_room(mix.largest).max(PARTS_IN_PROGRESS),
+            ),
+            Route::Download if mix.largest >= SMALL_UPLOAD => (6, PARTS_IN_PROGRESS),
             _ => return None,
         };
-        if mix.count <= rounds * PARTS_IN_PROGRESS as u64
+        if mix.count <= rounds * usual as u64
             || !self.tuning.far()
             || self.bandwidth.is_some()
             || self.authorization.is_some()
             || self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
-            || mix.payload_room() <= PARTS_IN_PROGRESS
+            || mix.payload_room() <= usual
             // A mapping can name small objects that have since grown.
             || self.args.mapping.input.is_some()
             || self.args.transfer.tuning_options.is_some_and(|options| {
@@ -314,7 +320,7 @@ impl Engine {
             .min(self.object_limit().unwrap_or(usize::MAX))
             .min(self.request_limits().1.unwrap_or(usize::MAX));
         // There must be room for at least one full step.
-        (capacity >= PARTS_IN_PROGRESS + PARTS_IN_PROGRESS / 8).then_some(capacity)
+        (capacity >= usual + usual / 8).then_some(capacity)
     }
 
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
@@ -326,23 +332,6 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
     ) -> Result<Concurrency> {
         self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
-    }
-
-    /// Budget the objects being sent. A directory can be the largest
-    /// entry on disk even though its marker has no payload.
-    pub(super) fn upload_workers(
-        &self,
-        plan: &[local::Source],
-        unchanged: &[local::Source],
-    ) -> Result<Concurrency> {
-        // Even with nothing left to copy, refuse an impossible worker
-        // count before anything is pruned.
-        if plan.is_empty() {
-            return self.batch_workers(unchanged.iter().map(local::Source::object_size), |_| None);
-        }
-        self.batch_workers(plan.iter().map(local::Source::object_size), |i| {
-            self.known(i, &plan[i].key)
-        })
     }
 
     pub(super) fn batch_workers(
@@ -570,6 +559,9 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
+        // Below 1 MiB only increase the ceiling. Keep the usual start
+        // for small uploads, including a slower measured opening.
+        let gradual_pool = neighbors.is_some() && (!small_upload || largest >= SMALL_UPLOAD);
         let (initial, gradual) = if self.options.gateway.is_some()
             && self.tuning.far()
             && largest <= tuning::PATH_BUFFER
@@ -580,7 +572,7 @@ impl Engine {
             // TLS startup for each new request. As with tiny uploads, fill
             // the bounded window on the first trip.
             (capacity, false)
-        } else if neighbors.is_some() {
+        } else if gradual_pool {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
             // at a time to avoid opening several times as many as pay.
@@ -608,9 +600,8 @@ impl Engine {
         // much as they do themselves.
         let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
-        let opens =
-            tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
-        self.tuning.ahead().wait_for_pool(neighbors.is_some());
+        let opens = tiny_uploads && !gradual_pool && fixed_workers.is_none() && self.tuning.far();
+        self.tuning.ahead().wait_for_pool(gradual_pool);
         if self.args.storage.source_authorization.is_some()
             && single_request
             && largest <= tuning::PATH_BUFFER

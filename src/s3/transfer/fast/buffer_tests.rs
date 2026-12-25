@@ -1399,6 +1399,39 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_few_larger_entries_do_not_set_the_size_of_every_small_upload() {
+    crate::raise_nofile();
+    const LARGE: u64 = 960 << 10;
+    let sizes = || std::iter::repeat_n(4096, 70_000).chain([LARGE]);
+    let (engine, _temp) = route_engine("upload", &[]);
+    let round = Duration::from_millis(150);
+    engine.tuning.observe_control(round);
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let usual = tuning::small_object_room(LARGE);
+    let room = Mix::default().room(tuning::initial_memory(), slots);
+    let expected = if room >= usual + usual / 8 {
+        room
+    } else {
+        usual.min(slots)
+    };
+    let workers = engine.object_workers(sizes()).unwrap();
+    assert_eq!(workers.objects, expected);
+    assert_eq!(engine.tuning.request_capacity(), expected);
+    // At this distance even the ordinary limit can exceed 256.
+    assert_eq!(engine.tuning.request_limit(), expected);
+
+    // The benefit disappears when all active files could be large.
+    let (many, _temp) = route_engine("upload", &[]);
+    many.tuning.observe_control(round);
+    let workers = many.object_workers(sizes().chain([LARGE; 300])).unwrap();
+    assert_eq!(workers.objects, usual.min(slots));
+
+    let (fixed, _temp) = route_engine("upload", &["--performance-tuning=s3-objects=8"]);
+    fixed.tuning.observe_control(round);
+    assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
+}
+
 #[test]
 fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
     let mut mix = Mix::default();
@@ -1673,40 +1706,6 @@ async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     let fixed = planning_engine(&["--performance-tuning", "s3-requests=6"]);
     refuse_one(&fixed).await;
     assert_eq!(fixed.tuning.request_limit(), 6);
-}
-
-#[test]
-fn a_large_directory_on_disk_needs_only_an_empty_marker_for_upload() {
-    crate::raise_nofile();
-    let temp = crate::test_support::tempdir().unwrap();
-    std::fs::write(temp.path().join("file"), [1; 4096]).unwrap();
-    std::fs::create_dir(temp.path().join("folder")).unwrap();
-    let engine = super::super::tests::engine(&[
-        "cp",
-        "--srcs-in",
-        temp.path().to_str().unwrap(),
-        "--to",
-        "s3://bucket",
-        "--into",
-        "backup",
-        "--resource-limits=s3-objects=512",
-    ]);
-    let mut plan = local::upload_plan(&engine.args).unwrap().sources;
-    let dir = plan
-        .iter_mut()
-        .find(|s| s.kind() == ObjectKind::Dir)
-        .unwrap();
-    // Independent of how the test filesystem stores directory entries.
-    dir.meta.len = 1 << 20;
-    let expected = engine.object_workers([4096, 0].into_iter()).unwrap();
-    assert!(expected.objects <= 512);
-    for workers in [
-        engine.upload_workers(&plan, &[]).unwrap(),
-        engine.upload_workers(&[], &plan).unwrap(),
-    ] {
-        assert_eq!(workers.objects, expected.objects);
-        assert_eq!(workers.ready, expected.ready);
-    }
 }
 
 /// Connections that deletions leave open must not make a count fail that
