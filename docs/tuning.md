@@ -103,12 +103,12 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 Large transfers, ranged reads, empty uploads and uploads streamed from disk
 use HTTP/1.1.
 
-When syq knows the whole download consists of small objects and has
-many left to copy, it can double the number of requests in flight to
-a distant service. It does this when most objects share connections
-and still arrive in about one round trip. If the extra requests do
-little for throughput or the service asks for fewer, syq goes back
-to smaller steps.
+If syq finishes listing before it starts a download and all objects
+are small, it can double the number of requests in flight to a distant
+service. It does this when many objects remain and most share connections
+and still arrive in about one round trip. If the extra requests do little
+for throughput or the service asks for fewer, syq goes back to smaller
+steps.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small

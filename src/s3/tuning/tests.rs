@@ -93,9 +93,8 @@ async fn shared_reads_grow_faster_only_while_they_pay() {
     ] {
         let budget = new_budget(None, Some(ceiling));
         budget.configure(start, 4096, true);
-        if all_small {
-            budget.small_downloads();
-        }
+        let last = FIRST_TRIP + u64::from(!all_small);
+        budget.planned_downloads(files != u64::MAX, [4096, last].into_iter());
         let control = Arc::new(ControlSamples::default());
         control.observe(Duration::from_millis(150));
         budget.follow(control, move || (u64::MAX, files));
@@ -128,6 +127,68 @@ async fn shared_reads_grow_faster_only_while_they_pay() {
             "{elapsed} ms, {shared} shared, {files} left, {all_small}, {last_body:?}"
         );
     }
+}
+
+fn small_download_budget() -> Arc<Budget> {
+    let budget = new_budget(None, None);
+    budget.configure(FAR_SMALL_REQUESTS, 4096, true);
+    budget.planned_downloads(true, [FIRST_TRIP].into_iter());
+    let control = Arc::new(ControlSamples::default());
+    control.observe(Duration::from_millis(150));
+    budget.follow(control, || (u64::MAX, 30_000));
+    budget
+}
+
+async fn shared_headers(mut read: Permit, complete: bool) {
+    read.run(async {
+        sends("GET");
+        shared_read();
+        attempted(Some(200), Duration::ZERO);
+    })
+    .await;
+    if complete {
+        read.completed(0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_bodies_do_not_pay_for_a_jump_in_shared_reads() {
+    let budget = small_download_budget();
+    // The limit doubles, but the number of completed bodies stays the
+    // same. A second such window confirms it's time to back off.
+    for (limit, expected) in [(256, 512), (512, 512), (512, 256)] {
+        assert_eq!(budget.limit(), limit);
+        let mut reads = Vec::new();
+        for _ in 0..limit {
+            reads.push(budget.acquire().await);
+        }
+        tokio::time::advance(Duration::from_millis(160)).await;
+        for (i, read) in reads.into_iter().enumerate() {
+            shared_headers(read, i < 256).await;
+        }
+        assert_eq!(budget.limit(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_reads_still_outstanding_count_toward_the_average() {
+    let budget = small_download_budget();
+    let mut reads = Vec::new();
+    for _ in 0..256 {
+        reads.push(budget.acquire().await);
+    }
+    // Three quarters answer every 160 ms. The others have taken at
+    // least twice as long when the second set of answers comes in.
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_millis(160)).await;
+        for read in reads.drain(64..) {
+            shared_headers(read, true).await;
+        }
+        for _ in 0..192 {
+            reads.push(budget.acquire().await);
+        }
+    }
+    assert_eq!(budget.limit(), 288);
 }
 
 #[test]
