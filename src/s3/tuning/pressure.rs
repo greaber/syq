@@ -438,7 +438,7 @@ impl Pressure {
     }
     /// The slots that refusals took in this round stay gone. It had `added` more
     /// than the last one, and was `quiet` or not. Returns how many are left.
-    fn lose(&mut self, added: usize, quiet: bool) -> usize {
+    fn lose(&mut self, added: usize, quiet: bool, now: Instant) -> usize {
         let (round, most) = (self.round, self.round.share() > MOST_REFUSED);
         // Nor would those that nobody used have helped.
         let used = round.used.saturating_sub(round.refused);
@@ -465,7 +465,16 @@ impl Pressure {
         // In an outage, everything is refused, and nothing in flight counts as
         // accepted. Or few are in flight, which it may have accepted before.
         let everything = self.limit == 1 && !quiet;
-        let few = self.soon && round.accepts && 4 * left < round.size;
+        // Replies to requests accepted before the outage can still
+        // arrive alongside the first refusals. Count them only if
+        // refusals continued alone for most of a round trip.
+        let stopped = !quiet
+            && self.refused
+            && !self.slowest.is_zero()
+            && self.accepted.is_some_and(|at| {
+                now.saturating_duration_since(at) >= self.slowest - self.slowest / 4
+            });
+        let few = self.soon && (round.accepts || stopped) && 4 * left < round.size;
         if most && (everything || few) {
             self.outage = Outage::Now;
             let size = if everything { round.size } else { 0 };
@@ -491,7 +500,7 @@ impl Pressure {
         // many, unless it does so anyway.
         let failed = quiet && tried && self.usual == 0.0 && round.refused >= added;
         if failed || share > FEW_REFUSED + 1.25 * self.usual {
-            let left = self.lose(added, quiet);
+            let left = self.lose(added, quiet, now);
             return self.begin(left, now);
         }
         self.good = self.good.max(round.size);
@@ -611,6 +620,54 @@ mod tests {
         let tries = |rounds: &[usize]| rounds.iter().filter(|size| **size == 36).count();
         assert!((4..=7).contains(&tries(&rounds)), "{rounds:?}");
         assert!(tries(&rounds[32..]) <= 1, "{rounds:?}");
+    }
+
+    /// A few earlier successes can reach us after the first refusal.
+    /// If they keep arriving it may just be a low rate limit.
+    #[test]
+    fn a_few_early_replies_do_not_hide_the_first_outage() {
+        for (soon, last, next) in [
+            (true, ROUND_TRIP / 8, 64),
+            (true, ROUND_TRIP / 4, 64),
+            (true, ROUND_TRIP / 4 + Duration::from_millis(1), 36),
+            (true, ROUND_TRIP, 36),
+            (false, ROUND_TRIP / 8, 36),
+        ] {
+            let mut client = Client::new(256, 256);
+            client.pressure.soon = soon;
+            client.answer(true, 255);
+            client.now += last;
+            for left in (223..255).rev() {
+                client.answer(false, left);
+            }
+            client.now += ROUND_TRIP - last;
+            for left in (0..223).rev() {
+                client.answer(true, left);
+            }
+            assert_eq!(client.round(32), 32);
+            assert_eq!(client.round(32), next);
+            // A service with a hard limit of 32 can give the same
+            // early answers. One failed try ends the fast recovery.
+            let later = client.rounds(32, 16);
+            assert!(later.iter().all(|n| *n <= 36), "{later:?}");
+        }
+    }
+
+    /// Replay a burst where 31 requests succeeded alongside the first
+    /// refusals, then only 10 on the next round as the service recovered.
+    #[test]
+    fn a_short_outage_after_a_burst_recovers_at_the_usual_speed() {
+        let mut client = Client::new(4096, 4092);
+        client.answer(true, 4091);
+        for left in (4060..4091).rev() {
+            client.answer(false, left);
+        }
+        client.now += ROUND_TRIP;
+        for left in (0..4060).rev() {
+            client.answer(true, left);
+        }
+        assert_eq!(client.round(10), 31);
+        assert_eq!(client.rounds(4096, 5), [10, 20, 40, 80, 160]);
     }
 
     #[test]
