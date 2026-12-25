@@ -200,12 +200,14 @@ struct Window {
 enum Awaited {
     Hashes(Instant),
     /// A block written or reused. `data` when the request carried the block
-    /// over the link.
+    /// over the link. The stage already has the `held` bytes that follow it.
     Write {
+        off: u64,
         len: u64,
         reused: bool,
         sent: Instant,
         data: bool,
+        held: u64,
     },
 }
 
@@ -240,6 +242,8 @@ struct Flow {
     reading: u64,
     claimed_all: bool,
     matched: u64,
+    /// Up to where the stage has all of the range.
+    written: u64,
     /// Where the last block the source answered for ended, if it differed:
     /// a differing block there continues its run.
     differing_end: Option<u64>,
@@ -248,6 +252,40 @@ struct Flow {
     /// A window has been asked about: waits for hashes after that mean the
     /// look-ahead is too short.
     started: bool,
+}
+
+impl Flow {
+    /// The stage has the next `len` bytes of the file, sent or `reused`.
+    fn staged(&mut self, progress: &Progress, job: &WorkerJob, len: u64, reused: bool) {
+        self.written += len;
+        job.done().fetch_add(len, Relaxed);
+        if reused {
+            self.matched += len;
+            progress.bytes_unchanged.fetch_add(len, Relaxed);
+            progress.bytes_total.fetch_sub(len, Relaxed);
+        } else {
+            progress.add_bytes(len);
+        }
+    }
+
+    /// The destination has done this. After a write that failed, none counts.
+    fn acknowledge(&mut self, progress: &Progress, job: &WorkerJob, awaited: &Awaited) {
+        match *awaited {
+            Awaited::Write {
+                off,
+                len,
+                reused,
+                held,
+                ..
+            } if off == self.written => {
+                self.staged(progress, job, len, reused);
+                if held > 0 {
+                    self.staged(progress, job, held, true);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether waiting for the destination's next reply, which has not arrived,
@@ -351,17 +389,24 @@ impl Worker {
         job: &WorkerJob,
         handle: &RangeHandle,
         credited: &mut u64,
+        written: &mut u64,
     ) -> Result<()> {
         // Scheduler methods acquire its lock before inspecting range handles.
-        let idx = handle.lock().unwrap().idx;
+        let (idx, start) = {
+            let range = handle.lock().unwrap();
+            (range.idx, range.pos)
+        };
         let mut sizes = self.comparison_sizes();
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event(
             "SYQ_TEST_COMPARISON_REQUESTS",
             format_args!("{} {}", self.id, sizes.destination_requests),
         )?;
-        let mut flow = Flow::default();
-        let result = self.compare_flow(job, handle, idx, &mut sizes, &mut flow, credited);
+        let mut flow = Flow {
+            written: start,
+            ..Flow::default()
+        };
+        let result = self.compare_flow(job, handle, idx, &mut sizes, &mut flow);
         if result.as_ref().is_err_and(|e| e.is::<RangeReplyMismatch>()) {
             return result;
         }
@@ -369,32 +414,14 @@ impl Worker {
         // failures must not leave a hash reply mistaken for a write acknowledgment.
         let source_end =
             crate::conn::drain_range_replies(&mut *self.src, flow.reads.len(), "compare");
-        let matched = &mut flow.matched;
-        let destination_end = crate::conn::drain_range_replies_with(
-            &mut *self.dst,
-            flow.awaited,
-            "write",
-            |awaited| {
-                if let Awaited::Write { len, reused, .. } = awaited {
-                    Self::acknowledge_comparison(
-                        &self.progress,
-                        job,
-                        len,
-                        reused,
-                        credited,
-                        matched,
-                    );
-                }
-            },
-        );
+        let awaited = std::mem::take(&mut flow.awaited);
+        let destination_end =
+            crate::conn::drain_range_replies_with(&mut *self.dst, awaited, "write", |awaited| {
+                flow.acknowledge(&self.progress, job, &awaited)
+            });
         let result = result.and(source_end).and(destination_end);
-        if result.is_err() && self.transport_dead() {
-            job.done().fetch_sub(flow.matched, Relaxed);
-            self.progress
-                .bytes_unchanged
-                .fetch_sub(flow.matched, Relaxed);
-            self.progress.bytes_total.fetch_add(flow.matched, Relaxed);
-        }
+        *written = flow.written - start;
+        *credited = *written - flow.matched;
         #[cfg(debug_assertions)]
         if result.is_ok() {
             crate::fsops::record_test_event(
@@ -415,7 +442,6 @@ impl Worker {
         idx: usize,
         sizes: &mut Sizes,
         flow: &mut Flow,
-        credited: &mut u64,
     ) -> Result<()> {
         loop {
             // Nothing further is written for a copy that ended or a file that
@@ -446,7 +472,7 @@ impl Worker {
                 }
             };
             if from_source {
-                self.receive_compared_block(job, sizes, flow, credited)?;
+                self.receive_compared_block(job, sizes, flow)?;
                 continue;
             }
             let reply = match self.dst.try_recv_with_arrival() {
@@ -459,7 +485,7 @@ impl Worker {
                     self.dst.recv_with_arrival()?
                 }
             };
-            self.receive_compared_destination(job, sizes, flow, credited, reply)?;
+            self.receive_compared_destination(job, sizes, flow, reply)?;
         }
     }
 
@@ -564,7 +590,6 @@ impl Worker {
         job: &WorkerJob,
         sizes: &Sizes,
         flow: &mut Flow,
-        credited: &mut u64,
     ) -> Result<()> {
         let read = flow.reads.pop_front().expect("pending read");
         flow.reading -= read.len;
@@ -589,20 +614,20 @@ impl Worker {
                         len,
                     })?;
                     flow.awaited.push_back(Awaited::Write {
+                        off,
                         len: read.len,
                         reused: true,
                         sent: Instant::now(),
                         data: false,
+                        held: 0,
                     });
                 } else {
-                    Self::acknowledge_comparison(
-                        &self.progress,
-                        job,
-                        read.len,
-                        true,
-                        credited,
-                        &mut flow.matched,
-                    );
+                    let mut awaited = flow.awaited.iter_mut().rev();
+                    match awaited.find(|awaited| matches!(awaited, Awaited::Write { .. })) {
+                        // It counts once what comes before it is written.
+                        Some(Awaited::Write { held, .. }) => *held += read.len,
+                        _ => flow.staged(&self.progress, job, read.len, true),
+                    }
                 }
                 false
             }
@@ -627,10 +652,12 @@ impl Worker {
                     data,
                 })?;
                 flow.awaited.push_back(Awaited::Write {
+                    off,
                     len: read.len,
                     reused: false,
                     sent: Instant::now(),
                     data: sizes.adaptive && self.opts.dst_remote,
+                    held: 0,
                 });
                 true
             }
@@ -658,10 +685,12 @@ impl Worker {
                     extents,
                 })?;
                 flow.awaited.push_back(Awaited::Write {
+                    off,
                     len: read.len,
                     reused: false,
                     sent: Instant::now(),
                     data: sizes.adaptive && self.opts.dst_remote,
+                    held: 0,
                 });
                 true
             }
@@ -693,7 +722,6 @@ impl Worker {
         job: &WorkerJob,
         sizes: &Sizes,
         flow: &mut Flow,
-        credited: &mut u64,
         (response, arrived): (Response, Instant),
     ) -> Result<()> {
         let awaited = flow.awaited.pop_front().expect("awaited reply");
@@ -733,14 +761,7 @@ impl Worker {
                     self.comparison
                         .sent(len, arrived.saturating_duration_since(since));
                 }
-                Self::acknowledge_comparison(
-                    &self.progress,
-                    job,
-                    len,
-                    reused,
-                    credited,
-                    &mut flow.matched,
-                );
+                flow.acknowledge(&self.progress, job, &awaited);
             }
         }
         Ok(())
@@ -835,6 +856,8 @@ mod tests {
         assert!(!hashes_ran_out(&sizes(true), &first), "the first window");
         let mut acknowledging = waiting();
         acknowledging.awaited = VecDeque::from([Awaited::Write {
+            off: 0,
+            held: 0,
             len: 512,
             reused: true,
             sent: Instant::now(),

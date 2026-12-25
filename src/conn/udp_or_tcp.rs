@@ -796,6 +796,10 @@ mod tests {
     const ENDLESS: f64 = 1e15;
 
     impl Connection {
+        pub(in crate::conn) fn outdate(&self) {
+            self.outdated.store(true, Ordering::Relaxed);
+        }
+
         pub(in crate::conn) fn end_if_it_can_be(&self) {
             let can_end = self.can_end.load(Ordering::Relaxed);
             self.ended.fetch_or(can_end, Ordering::Relaxed);

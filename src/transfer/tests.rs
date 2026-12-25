@@ -187,6 +187,9 @@ struct PipelineState {
     /// The addresses of the actors telemetry was set up with, in order.
     observed_by: Vec<usize>,
     replaceable: Option<&'static crate::conn::Replaceable>,
+    /// It is only so after this many replies.
+    replaceable_after: usize,
+    streamed_writes: u64,
 }
 
 struct PipelineConn(Arc<Mutex<PipelineState>>);
@@ -298,7 +301,8 @@ impl Conn for PipelineConn {
         Ok(())
     }
     fn replaceable(&self) -> Option<&crate::conn::Replaceable> {
-        self.0.lock().unwrap().replaceable
+        let state = self.0.lock().unwrap();
+        (state.replaceable).filter(|_| state.received >= state.replaceable_after)
     }
 
     fn uses_ssh(&self) -> bool {
@@ -417,12 +421,19 @@ impl Conn for PipelineConn {
         Ok(())
     }
     fn finish_streaming_writes(&mut self, sent: u64, fence: Result<()>) -> Result<()> {
+        self.0.lock().unwrap().streamed_writes = 0;
         fence?;
         for _ in 0..sent {
             let reply = crate::conn::ok(self.recv()?, "write")?;
             assert!(matches!(reply, Response::Ok));
+            self.0.lock().unwrap().streamed_writes += 1;
         }
         Ok(())
+    }
+    fn streamed_writes(&self) -> u64 {
+        let state = self.0.lock().unwrap();
+        // Like `LocalConn`, one that answers at once does not tell.
+        [state.streamed_writes, 0][usize::from(state.synchronous)]
     }
     fn send(&mut self, request: Request) -> Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -4830,9 +4841,12 @@ fn scattered_ranges_pipeline_and_recover_with_bounded_ownership() {
                 assert!(sched.range_done(&h));
                 assert!(sched.finished());
             } else if worker.transport_dead() {
-                worker.retry_credited_range(&h, 0, credited);
+                sched.retry_range(&h, credited);
+                let all = [(0, 512), (1024, 1536), (2048, 2560), (3072, 3584)];
+                // What the source had sent before it was lost is written.
+                let written = usize::from(failure == "source-drop");
                 let mut spans = Vec::new();
-                for i in 0..4 {
+                for i in written..4 {
                     let Item::Range(range) = sched.next() else {
                         panic!("lost retry range");
                     };
@@ -4842,11 +4856,9 @@ fn scattered_ranges_pipeline_and_recover_with_bounded_ownership() {
                     assert_eq!(sched.range_done(&range), i == 3);
                 }
                 spans.sort_unstable();
-                assert_eq!(
-                    spans,
-                    vec![(0, 512), (1024, 1536), (2048, 2560), (3072, 3584)]
-                );
-                assert_eq!(sched.jobs.lock().unwrap().done(0).load(Relaxed), 0);
+                assert_eq!(spans, all[written..]);
+                let done = sched.jobs.lock().unwrap().done(0).load(Relaxed);
+                assert_eq!(done, 512 * written as u64);
                 assert!(sched.finished());
             } else {
                 if failure == "mismatch" {
@@ -4867,7 +4879,7 @@ fn scattered_ranges_pipeline_and_recover_with_bounded_ownership() {
 /// Another connection goes on after what the receiver has written. If a write
 /// failed, that is before the failed one, whatever was written after it.
 #[test]
-fn what_an_ended_connection_did_not_write_is_sent_again() {
+fn what_a_lost_connection_did_not_write_is_sent_again() {
     let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
     connection.can_end(true);
     connection.end();
@@ -4880,7 +4892,10 @@ fn what_an_ended_connection_did_not_write_is_sent_again() {
         // How many replies come before it is ended, and which report a failure.
         let cases =
             (0..4).flat_map(|replies| (0..1u32 << replies).map(move |fail| (replies, fail)));
-        for (replies, fail) in cases {
+        let cases = cases.flat_map(|(replies, fail)| {
+            [None, Some(connection)].map(|ended| (replies, fail, ended))
+        });
+        for (replies, fail, ended) in cases {
             let failed = |block: usize| fail >> block & 1 == 1;
             let (sched, h, job) = pipeline_ranges(&spans);
             let (src, dst) = <(Arc<Mutex<PipelineState>>, Arc<Mutex<PipelineState>>)>::default();
@@ -4899,12 +4914,12 @@ fn what_an_ended_connection_did_not_write_is_sent_again() {
                 dst.lock().unwrap().replies.push_back(reply);
             }
             dst.lock().unwrap().fail_receive = Some(replies + 1);
-            dst.lock().unwrap().replaceable = Some(connection);
+            dst.lock().unwrap().replaceable = ended;
             let mut worker = pipeline_worker(&sched, &src, &dst, false);
             let mut credited = 0;
             assert!(worker.transfer_range(&h, &mut credited).is_err());
-            assert!(worker.transport_dead() && worker.was_ended());
-            worker.retry_credited_range(&h, 0, credited);
+            assert!(worker.transport_dead() && worker.was_ended() == ended.is_some());
+            sched.retry_range(&h, credited);
             let mut again = Vec::new();
             loop {
                 let Item::Range(range) = sched.next() else {
@@ -4934,11 +4949,12 @@ fn what_an_ended_connection_did_not_write_is_sent_again() {
 /// A download goes on after what this machine has written, unless one of the writes
 /// failed.
 #[test]
-fn a_download_keeps_what_an_ended_connection_has_brought() {
+fn a_download_keeps_what_a_lost_connection_has_brought() {
     let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
     connection.can_end(true);
     connection.end();
-    for fails in [None, Some(512)] {
+    let cases = [None, Some(512)].map(|fails| [(fails, None), (fails, Some(connection))]);
+    for (fails, ended) in cases.into_iter().flatten() {
         let (sched, h, job) = pipeline_ranges(&[(0, 8192)]);
         let state = |fail_receive, replaceable| {
             Arc::new(Mutex::new(PipelineState {
@@ -4950,23 +4966,185 @@ fn a_download_keeps_what_an_ended_connection_has_brought() {
             }))
         };
         // The reply to the request, and four blocks.
-        let (src, dst) = (state(Some(6), Some(connection)), state(None, None));
+        let (src, dst) = (state(Some(6), ended), state(None, None));
+        dst.lock().unwrap().synchronous = true;
         let mut worker = pipeline_worker(&sched, &src, &dst, true);
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         (opts.src_remote, opts.dst_remote) = (true, false);
         let mut credited = 0;
         assert!(worker.transfer_range(&h, &mut credited).is_err());
-        assert!(worker.transport_dead() && worker.was_ended());
+        assert!(worker.transport_dead() && worker.was_ended() == ended.is_some());
         assert_eq!(dst.lock().unwrap().requests.len(), 4);
         let kept = if fails.is_none() { 2048 } else { 0 };
         assert_eq!(credited, kept, "{fails:?}");
-        worker.retry_credited_range(&h, 0, credited);
+        sched.retry_range(&h, credited);
         assert_eq!(job.done().load(Relaxed), kept);
         let Item::Range(rest) = sched.next() else {
             panic!("lost retry range");
         };
         let rest = rest.lock().unwrap();
         assert_eq!((rest.pos, rest.end), (kept, 8192));
+    }
+}
+
+/// However a range is copied, a loss at any moment costs what was not acknowledged,
+/// and nothing is left out, also if a write has failed before it.
+#[test]
+fn after_a_loss_a_range_goes_on_where_it_is_certain() {
+    use crate::transfer_tuning::CopyPath;
+    const SIZE: u64 = 8 << 10;
+    let matches = |off: u64| !off.is_multiple_of(1536);
+    let written = |request: &Request| match request {
+        Request::WriteRange { off, data, .. } => *off..*off + data.len() as u64,
+        Request::ReuseComparedRange { off, len, .. } => *off..*off + u64::from(*len),
+        _ => 0..0,
+    };
+    let mut losses = 0;
+    for way in ["windowed", "streamed", "download", "compared", "staged"] {
+        let fails = [None, Some(0), Some(1536), Some(4608)];
+        // The destination of a download is on this machine.
+        let sources = [true, false]
+            .into_iter()
+            .take(if way == "download" { 1 } else { 2 });
+        let cases = sources.flat_map(|source| fails.map(|fails| (fails, source)));
+        for (fails, loses_source) in cases {
+            for reply in 1.. {
+                let (mut worker, h, job, src, dst) = adaptive_comparison(
+                    SIZE,
+                    way == "compared",
+                    true,
+                    std::time::Duration::ZERO,
+                    matches,
+                    super::comparing::ComparisonSizing::starting(512, 4 << 10),
+                );
+                let sched = worker.sched.clone();
+                let opts = Arc::get_mut(&mut worker.opts).unwrap();
+                opts.dst_remote = way != "download";
+                if !matches!(way, "compared" | "staged") {
+                    sched.jobs.lock().unwrap()[0].comparison = RangeComparison::Off;
+                    if way != "windowed" {
+                        opts.tuning.copy_path = Some(CopyPath::Streaming);
+                    }
+                }
+                dst.lock().unwrap().auto_fail_write = fails;
+                dst.lock().unwrap().synchronous = way == "download";
+                let lost = if loses_source { &src } else { &dst };
+                lost.lock().unwrap().fail_receive = Some(reply);
+                let mut credited = 0;
+                let result = worker.transfer_range(&h, &mut credited);
+                let case = format!("{way}, {fails:?}, source {loses_source}, reply {reply}");
+                if !worker.transport_dead() {
+                    // It was over before this reply.
+                    assert_eq!(result.is_ok(), fails.is_none(), "{case}: {result:?}");
+                    break;
+                }
+                losses += 1;
+                sched.retry_range(&h, credited);
+                assert_eq!(job.done().load(Relaxed), credited, "{case}");
+                // The receiver may have carried out nothing but what it answered.
+                let mut ranges: Vec<_> = {
+                    let dst = dst.lock().unwrap();
+                    let answered = dst.received - usize::from(dst.dead);
+                    let ranges = dst.requests[..answered].iter().map(written);
+                    ranges.filter(|range| Some(range.start) != fails).collect()
+                };
+                let certain = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+                assert!(fails.is_some() || credited >= certain, "{case}: {credited}");
+                match sched.next() {
+                    Item::Range(rest) => {
+                        assert_eq!(rest.lock().unwrap().pos, credited, "{case}");
+                        let healthy = || {
+                            Arc::new(Mutex::new(PipelineState {
+                                auto_ranges: true,
+                                auto_matching: src.lock().unwrap().auto_matching.clone(),
+                                reply_queue: Some(crate::transfer_tuning::COMPARE_REQUESTS),
+                                ..Default::default()
+                            }))
+                        };
+                        let dst = healthy();
+                        worker.src = Box::new(PipelineConn(healthy()));
+                        worker.dst = Box::new(PipelineConn(dst.clone()));
+                        worker.transfer_range(&rest, &mut 0).unwrap();
+                        assert!(sched.range_done(&rest));
+                        ranges.extend(dst.lock().unwrap().requests.iter().map(written));
+                    }
+                    Item::Finish { .. } => assert_eq!(credited, SIZE, "{case}"),
+                    _ => panic!("{case}: the range is lost"),
+                }
+                for off in (0..SIZE).step_by(512) {
+                    let had = way == "staged" && matches(off);
+                    let has = had || ranges.iter().any(|range| range.contains(&off));
+                    assert!(has, "{case}: {off} is missing");
+                }
+                assert_eq!(job.done().load(Relaxed), SIZE, "{case}");
+                // Six blocks differ, and ten match.
+                let compared = matches!(way, "compared" | "staged");
+                let unchanged = if compared { 10 * 512 } else { 0 };
+                let progress = &worker.progress;
+                assert_eq!(
+                    progress.bytes_done.load(Relaxed),
+                    SIZE - unchanged,
+                    "{case}"
+                );
+                assert_eq!(progress.bytes_unchanged.load(Relaxed), unchanged, "{case}");
+            }
+        }
+    }
+    assert!(losses > 300, "{losses}");
+}
+
+/// The same where the worker leaves its source for a faster one, and the destination is
+/// lost with some of the writes unanswered. The source can be lost as well, after it.
+#[test]
+fn a_loss_while_the_source_is_left_costs_only_what_was_not_acknowledged() {
+    let outdated = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    outdated.outdate();
+    let cases = (0..8).flat_map(|answered| {
+        [None, Some(1024)].map(|fails| [(answered, fails, false), (answered, fails, true)])
+    });
+    for (answered, fails, loses_source) in cases.flatten() {
+        let (sched, h, job) = pipeline_ranges(&[(0, 8192)]);
+        let state = |fail_receive| PipelineState {
+            auto_ranges: true,
+            auto_fail_write: fails,
+            fail_receive,
+            ..Default::default()
+        };
+        // The reply to the request, and half of the blocks.
+        let src = Arc::new(Mutex::new(PipelineState {
+            replaceable: Some(outdated),
+            replaceable_after: 9,
+            ..state(loses_source.then_some(10))
+        }));
+        let dst = Arc::new(Mutex::new(state(Some(answered + 1))));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let mut credited = 0;
+        assert!(worker.transfer_range(&h, &mut credited).is_err());
+        let case = format!("{answered} answered, {fails:?}, source {loses_source}");
+        assert_eq!(dst.lock().unwrap().requests.len(), 8, "{case}");
+        let answered = answered as u64 * 512;
+        if !worker.transport_dead() {
+            assert!(fails.is_some_and(|fails| fails < answered), "{case}");
+            continue;
+        }
+        assert_eq!(credited, fails.unwrap_or(answered).min(answered), "{case}");
+        assert_eq!(job.done().load(Relaxed), credited, "{case}");
+        sched.retry_range(&h, credited);
+        let mut left = Vec::new();
+        loop {
+            let Item::Range(range) = sched.next() else {
+                panic!("{case}: lost retry range");
+            };
+            {
+                let range = range.lock().unwrap();
+                left.push((range.pos, range.end));
+            }
+            if sched.range_done(&range) {
+                break;
+            }
+        }
+        left.sort_unstable();
+        assert_eq!(left, [(credited, 4096), (4096, 8192)], "{case}");
     }
 }
 
@@ -5004,15 +5182,14 @@ fn multiblock_ranges_refill_windows_and_retry_only_unfinished_shares() {
             let mut credited = 0;
             let result = worker.transfer_range(&h, &mut credited);
             assert_eq!(result.is_ok(), failure.is_none(), "{result:?}");
-            if failure.is_some() {
-                assert_eq!(
-                    job.done().load(Relaxed),
-                    (completed_extras as u64 + 1) * 1536,
-                    "partially acknowledged extras must be rolled back before retry"
-                );
-                worker.retry_credited_range(&h, 0, credited);
+            if let Some(reply) = failure {
+                // The source answered all reads before this, and each answer was written.
+                let written = (reply as u64 - 1) * 512;
+                assert_eq!(job.done().load(Relaxed), written);
+                sched.retry_range(&h, credited);
                 let mut retried = Vec::new();
-                for i in 0..12 - completed_extras {
+                let left = 12 - completed_extras - 1;
+                for i in 0..left {
                     let Item::Range(range) = sched.next() else {
                         panic!("missing retry work")
                     };
@@ -5023,10 +5200,11 @@ fn multiblock_ranges_refill_windows_and_retry_only_unfinished_shares() {
                     worker.progress.add_bytes(n);
                     job.done().fetch_add(n, Relaxed);
                     assert!(job.done().load(Relaxed) <= 12 * 1536);
-                    assert_eq!(sched.range_done(&range), i == 11 - completed_extras);
+                    assert_eq!(sched.range_done(&range), i == left - 1);
                 }
                 let mut expected = spans;
-                expected.drain(1..1 + completed_extras);
+                expected.drain(..1 + completed_extras);
+                expected[0].0 += written % 1536;
                 retried.sort_unstable();
                 assert_eq!(retried, expected);
             } else {
@@ -8336,7 +8514,7 @@ fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
     opts.dst_remote = false;
     worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
     worker
-        .transfer_streaming_range(&range, &mut 0, &mut false)
+        .transfer_streaming_range(&range, &mut 0, &mut 0)
         .unwrap();
     assert!(sched.is_aborted());
     assert!(dst.lock().unwrap().requests.is_empty());

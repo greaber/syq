@@ -175,8 +175,9 @@ pub(crate) struct FileWrites {
     /// The held file's length, which stays the one others find by its inode
     /// for as long as any connection caches the file.
     length: OnceLock<Arc<Length>>,
-    /// The first error that closing one of the file's descriptors reported.
-    close_error: Mutex<Option<i32>>,
+    /// The first error that a write to the file or closing one of its descriptors
+    /// reported.
+    error: Mutex<Option<i32>>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
@@ -187,7 +188,7 @@ impl FileWrites {
     /// that none finds nothing to report while another is still being told.
     pub(crate) fn close(&self, file: File) -> io::Result<()> {
         let mut first = self
-            .close_error
+            .error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(error) = close(file) {
@@ -208,10 +209,22 @@ impl FileWrites {
         let _ = self.length.set(length);
     }
 
-    /// The first error that closing one of the file's descriptors ever reported.
+    /// A write to the file failed. NFS and others can mean an earlier one by that,
+    /// and tell it only once. The answer can be lost with its connection, and only
+    /// this write be sent again.
+    pub(crate) fn failed(&self, error: &io::Error) {
+        let mut first = self
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        first.get_or_insert(error.raw_os_error().unwrap_or(libc::EIO));
+    }
+
+    /// The first error that a write to the file or closing one of its descriptors ever
+    /// reported.
     pub(crate) fn closed(&self) -> io::Result<()> {
         let first = self
-            .close_error
+            .error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         first.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
@@ -260,6 +273,20 @@ pub(crate) fn close(file: File) -> io::Result<()> {
     #[cfg(debug_assertions)]
     if let Some(error) = test_error {
         return Err(error);
+    }
+    Ok(())
+}
+
+/// As NFS, which tells the failure of one write to a later one, and only once: the
+/// first write at `SYQ_TEST_FAIL_ONE_WRITE_AT` fails.
+#[cfg(debug_assertions)]
+pub(crate) fn write_error_for_test(offset: u64) -> io::Result<()> {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let at = std::env::var("SYQ_TEST_FAIL_ONE_WRITE_AT").ok();
+    if at.is_some_and(|at| at == offset.to_string())
+        && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     Ok(())
 }

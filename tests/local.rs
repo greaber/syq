@@ -1937,6 +1937,9 @@ mod kept_login;
 mod late_writes;
 #[path = "local/local_copy_selection.rs"]
 mod local_copy_selection;
+#[cfg(debug_assertions)]
+#[path = "local/lost_connections.rs"]
+mod lost_connections;
 #[path = "local/map.rs"]
 mod map;
 #[path = "local/metadata.rs"]

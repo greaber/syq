@@ -4,7 +4,7 @@
 
 use crate::proto::{Response, WireError};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -256,6 +256,8 @@ impl Completions {
 pub(crate) struct WriteReplyState {
     collecting: AtomicBool,
     active: Mutex<Option<Completions>>,
+    /// How many succeeded before any failed. It stays known after they have ended.
+    written: AtomicU64,
 }
 
 impl WriteReplyState {
@@ -263,8 +265,13 @@ impl WriteReplyState {
         let mut active = self.active.lock().unwrap();
         anyhow::ensure!(active.is_none(), "streaming writes already active");
         *active = Some(Completions::default());
+        self.written.store(0, Ordering::Relaxed);
         self.collecting.store(true, Ordering::Release);
         Ok(WriteReplies(self.clone()))
+    }
+
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     /// Consume write acknowledgments directly on the connection reader.
@@ -282,6 +289,9 @@ impl WriteReplyState {
             Err(error) => state.error = Some(Failure::Transport(error.to_string())),
             Ok(response) => {
                 state.record(response);
+                if state.error.is_none() {
+                    self.written.store(state.count, Ordering::Relaxed);
+                }
                 return true;
             }
         }

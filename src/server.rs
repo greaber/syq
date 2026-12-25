@@ -1844,6 +1844,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         Ok(_) => ops.handle_in_place(&mut request),
                         Err(error) => Response::Err(format!("{error:#}")),
                     };
+                    if drop_after_handling_for_test(&request) {
+                        return Ok(());
+                    }
                     match &response {
                         Response::Block { data, .. } => {
                             stream.off += data.len() as u64;

@@ -932,7 +932,7 @@ impl Worker {
                 let res = self.transfer_range(&h, &mut credited);
                 if let Err(e) = res {
                     if self.transport_dead() {
-                        self.retry_credited_range(&h, start, credited);
+                        self.sched.retry_range(&h, start + credited);
                         return Err(e);
                     }
                     // Keep this range outstanding until failure is visible:
@@ -2811,7 +2811,7 @@ impl Worker {
                 let res = self.transfer_range(&h, &mut credited);
                 if let Err(e) = res {
                     if self.transport_dead() {
-                        self.retry_credited_range(&h, start, credited);
+                        self.sched.retry_range(&h, start + credited);
                         return Err(e);
                     }
                     self.file_error(idx, e)?;
@@ -3823,25 +3823,28 @@ impl Worker {
         ranges
     }
 
+    /// Without its connection, it is to go on after what was `credited`.
     pub(super) fn transfer_range(&mut self, h: &RangeHandle, credited: &mut u64) -> Result<()> {
         self.can_end(true);
-        let mut acknowledged = false;
-        let result = self.transfer_range_somehow(h, credited, &mut acknowledged);
+        let mut written = 0;
+        let result = self.transfer_range_somehow(h, credited, &mut written);
         self.can_end(false);
-        if result.is_err() && self.was_ended() && !acknowledged {
-            // Some of what it has counted may not have reached the receiver.
+        if result.is_err() && self.transport_dead() {
+            // The rest of what it has counted may not have reached the receiver.
             let idx = h.lock().unwrap().idx;
-            self.undo_progress(idx, std::mem::take(credited));
+            self.undo_progress(idx, credited.saturating_sub(written));
+            *credited = written;
         }
         result
     }
 
-    /// This says whether the receiver has `acknowledged` what it counts.
+    /// This says how much of the range the receiver has `written`, from its start on
+    /// without a gap.
     fn transfer_range_somehow(
         &mut self,
         h: &RangeHandle,
         credited: &mut u64,
-        acknowledged: &mut bool,
+        written: &mut u64,
     ) -> Result<()> {
         let bytes = {
             let range = h.lock().unwrap();
@@ -3850,7 +3853,7 @@ impl Worker {
         let idx = h.lock().unwrap().idx;
         let job = self.job(idx);
         if job.comparison != RangeComparison::Off {
-            return self.transfer_comparing_range(&job, h, credited);
+            return self.transfer_comparing_range(&job, h, credited, written);
         }
         // An open stream can fill the kernel's socket queues even with
         // just one worker. Ordinary uploads need write acknowledgments
@@ -3862,7 +3865,7 @@ impl Worker {
                 .tuning
                 .stream_range(self.opts.same_host, bytes, self.transfer_block())
         {
-            return self.transfer_streaming_range(h, credited, acknowledged);
+            return self.transfer_streaming_range(h, credited, written);
         }
         let idx = {
             let g = h.lock().unwrap();
@@ -3905,9 +3908,10 @@ impl Worker {
         } else {
             1
         };
-        *acknowledged = true;
         let result =
             self.transfer_range_pipeline(&job, h, credited, block, read_window, write_window);
+        // It counts nothing else.
+        *written = *credited;
         #[cfg(debug_assertions)]
         if result.is_ok() {
             crate::fsops::record_test_event(
@@ -3965,25 +3969,6 @@ impl Worker {
                 Err(anyhow::Error::new(RangeReplyMismatch)
                     .context("invalid comparison hash window"))
             }
-        }
-    }
-
-    pub(super) fn acknowledge_comparison(
-        progress: &Progress,
-        job: &WorkerJob,
-        len: u64,
-        reused: bool,
-        credited: &mut u64,
-        matched: &mut u64,
-    ) {
-        job.done().fetch_add(len, Relaxed);
-        if reused {
-            *matched += len;
-            progress.bytes_unchanged.fetch_add(len, Relaxed);
-            progress.bytes_total.fetch_sub(len, Relaxed);
-        } else {
-            *credited += len;
-            progress.add_bytes(len);
         }
     }
 
@@ -4345,9 +4330,8 @@ impl Worker {
         *credited += flights[0].as_ref().expect("primary share").credited;
         for flight in flights.into_iter().skip(1).flatten() {
             if result.is_err() && self.transport_dead() {
-                // Roll back before publishing retry work: another worker may
-                // immediately transfer and credit these bytes again.
-                self.retry_credited_range(&flight.handle, flight.start, flight.credited);
+                let written = flight.start + flight.credited;
+                self.sched.retry_range(&flight.handle, written);
             } else {
                 let done = self.sched.range_done(&flight.handle);
                 debug_assert!(!done);
@@ -4390,7 +4374,7 @@ impl Worker {
         &mut self,
         h: &RangeHandle,
         credited: &mut u64,
-        acknowledged: &mut bool,
+        written: &mut u64,
     ) -> Result<()> {
         let (idx, start, end) = {
             let range = h.lock().unwrap();
@@ -4608,8 +4592,9 @@ impl Worker {
         };
         if leaves_source {
             let fence = self.dst.fence_streaming_writes();
-            let written = self.dst.finish_streaming_writes(sent, fence);
-            if written.is_ok() {
+            let finished = self.dst.finish_streaming_writes(sent, fence);
+            *written = self.written_blocks(&finished, block, *credited);
+            if finished.is_ok() {
                 // The source has sent more, which another worker reads over a
                 // faster connection. Do not wait for it over this one.
                 self.src.end_early();
@@ -4617,14 +4602,13 @@ impl Worker {
             }
             let discarded = self.src.stop_read_stream()?;
             self.benchmark.stream_discarded_bytes += discarded;
-            return written;
+            return finished;
         }
         // Always restore both protocol boundaries, even after a local write
         // error. No following file can consume this one's data or late errors.
         let (source_end, destination_end, _destination_wait) =
             crate::streaming::finish_range(&mut *self.src, &mut *self.dst, sent);
-        // Then it has written every block, and they follow each other.
-        *acknowledged = destination_end.is_ok();
+        *written = self.written_blocks(&destination_end, block, *credited);
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
@@ -4638,15 +4622,13 @@ impl Worker {
         .and(destination_end)
     }
 
-    pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
-        if self.was_ended() {
-            // The receiver has written what it acknowledged, and keeps it.
-            return self.sched.retry_range(handle, start + credited);
+    /// How much of a stream of `sent` bytes the destination has written, without a gap.
+    /// Its blocks follow each other, and only the last can be shorter.
+    fn written_blocks(&self, finished: &Result<()>, block: u64, sent: u64) -> u64 {
+        match finished {
+            Ok(()) => sent,
+            Err(_) => (self.dst.streamed_writes() * block).min(sent),
         }
-        // Remove uncertain credit before making work visible to another worker.
-        let idx = handle.lock().unwrap().idx;
-        self.undo_progress(idx, credited);
-        self.sched.retry_range(handle, start);
     }
 
     pub(super) fn undo_progress(&self, idx: usize, credited: u64) {

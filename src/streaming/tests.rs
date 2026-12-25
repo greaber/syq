@@ -289,6 +289,28 @@ fn streaming_replies_preserve_errors_through_the_fence() {
     );
 }
 
+/// After a loss, only the writes before the first that failed are certain.
+#[test]
+fn only_writes_before_a_failed_one_count_as_written() {
+    let reader = Arc::new(WriteReplyState::default());
+    let failed = Response::Err("no space".into());
+    let lost = io::Error::from(io::ErrorKind::ConnectionReset);
+    for (replies, written) in [
+        (&[][..], 0),
+        (&[Response::Ok, Response::Ok], 2),
+        (&[Response::Ok, failed.clone(), Response::Ok], 1),
+        (&[failed, Response::Ok], 0),
+    ] {
+        let stream = reader.begin().unwrap();
+        for reply in replies {
+            assert!(reader.collect(Ok(reply)));
+        }
+        assert!(!reader.collect(Err(&lost)));
+        drop(stream);
+        assert_eq!(reader.written(), written, "{replies:?}");
+    }
+}
+
 #[test]
 fn streaming_replies_forward_transport_failure_and_allow_teardown_without_a_fence() {
     let reader = Arc::new(WriteReplyState::default());
