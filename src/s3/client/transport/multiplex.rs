@@ -146,6 +146,21 @@ pub(super) struct Pools {
     origins: Mutex<HashMap<Authority, Arc<Mutex<Origin>>>>,
 }
 
+/// A PUT may leave a free stream for a read while waiting for a less
+/// busy connection. It mustn't consume the read's only wakeup.
+#[derive(Default, Debug)]
+struct Available {
+    reads: Notify,
+    uploads: Notify,
+}
+
+impl Available {
+    fn wake(&self) {
+        self.reads.notify_one();
+        self.uploads.notify_one();
+    }
+}
+
 #[derive(Default, Debug)]
 struct Origin {
     active: usize,
@@ -154,7 +169,7 @@ struct Origin {
     look_again: usize,
     http1: bool,
     sweeping: bool,
-    available: Arc<Notify>,
+    available: Arc<Available>,
     setup: Duration,
     ready: Vec<Arc<Socket>>,
 }
@@ -234,7 +249,7 @@ impl Origin {
         self.setup = setup;
         let _ = socket.available.set(self.available.clone());
         self.ready.push(socket);
-        self.available.notify_one();
+        self.available.wake();
     }
 
     fn add(origin: &Arc<Mutex<Self>>, socket: Arc<Socket>, setup: Duration) {
@@ -269,7 +284,7 @@ impl Origin {
 #[derive(Debug)]
 pub(super) struct Socket {
     /// Only wake the pool once a request has claimed this connection.
-    available: OnceLock<Arc<Notify>>,
+    available: OnceLock<Arc<Available>>,
     sender: h2::client::SendRequest<UploadData>,
     responded: AtomicBool,
     busy: AtomicUsize,
@@ -281,7 +296,7 @@ pub(super) struct Turn {
     origin: Arc<Mutex<Origin>>,
     socket: Option<Arc<Socket>>,
     opening: Option<Arc<Pools>>,
-    wait: Option<(Arc<Notify>, Duration)>,
+    wait: Option<(Arc<Available>, Duration)>,
     /// Once the request has been submitted, abandoning it can mean the
     /// connection has stalled. A retry must get a different one.
     pending: bool,
@@ -427,7 +442,7 @@ impl Drop for Turn {
             }
             socket.busy.fetch_sub(1, Relaxed);
             socket.idle.store(false, Relaxed);
-            state.available.notify_one();
+            state.available.wake();
         }
     }
 }
@@ -435,13 +450,18 @@ impl Drop for Turn {
 impl Turn {
     async fn spare(
         &self,
-        available: Arc<Notify>,
+        available: Arc<Available>,
         wait: Duration,
         upload: bool,
     ) -> Option<Arc<Socket>> {
         let deadline = Instant::now() + wait;
+        let queue = if upload {
+            &available.uploads
+        } else {
+            &available.reads
+        };
         loop {
-            let changed = available.notified();
+            let changed = queue.notified();
             {
                 let mut state = self.origin.lock().unwrap();
                 if state.http1 {
@@ -453,7 +473,7 @@ impl Turn {
                 if let Choice::Ready(socket) = state.best(upload && !expired) {
                     socket.busy.fetch_add(1, Relaxed);
                     // Pass the wakeup on while more requests might fit.
-                    available.notify_one();
+                    queue.notify_one();
                     return Some(socket);
                 }
                 if expired {
@@ -488,7 +508,8 @@ impl Turn {
                         let mut state = self.origin.lock().unwrap();
                         state.http1 = true;
                         state.ready.clear();
-                        state.available.notify_waiters();
+                        state.available.reads.notify_waiters();
+                        state.available.uploads.notify_waiters();
                     }
                     let handoff = (
                         request.uri().authority().unwrap().clone(),
@@ -699,7 +720,7 @@ impl Socket {
                     let now = socket.sender.current_max_send_streams();
                     if now > limit {
                         if let Some(available) = socket.available.get() {
-                            available.notify_one();
+                            available.wake();
                         }
                     }
                     limit = now;

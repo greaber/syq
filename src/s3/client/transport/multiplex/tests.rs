@@ -431,7 +431,7 @@ async fn uploads_wait_for_settings_before_queueing_on_the_listing_connection() {
     for i in 0..8 {
         let (wire, peer) = tokio::io::duplex(8192);
         let (sender, driver) = h2::client::Builder::new()
-            .initial_max_send_streams(if i == 0 { 1000 } else { 1 })
+            .initial_max_send_streams(if i == 0 { 33 } else { 1 })
             .handshake(wire)
             .await
             .unwrap();
@@ -466,17 +466,41 @@ async fn uploads_wait_for_settings_before_queueing_on_the_listing_connection() {
     // A socket that frees its first slot can take the upload immediately.
     let mut turn = choose(Method::PUT);
     let (wake, wait) = turn.wait.take().unwrap();
+    let start = Instant::now();
     turn.socket = {
         let spare = turn.spare(wake.clone(), wait, true);
         tokio::pin!(spare);
         assert!(futures_util::poll!(&mut spare).is_pending());
         ready[1].busy.store(0, Relaxed);
-        wake.notify_one();
+        wake.wake();
         spare.await
     };
+    assert!(Instant::now() - start < wait);
     assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &ready[1]));
     drop(turn);
     ready[1].busy.store(1, Relaxed);
+
+    // Both requests queue behind the last stream. The PUT declines
+    // that stream when it frees, but the HEAD must still wake up.
+    let last = choose(Method::GET);
+    let mut put = choose(Method::PUT);
+    let mut head = choose(Method::HEAD);
+    let (wake_put, wait_put) = put.wait.take().unwrap();
+    let (wake_head, wait_head) = head.wait.take().unwrap();
+    head.socket = {
+        let upload = put.spare(wake_put, wait_put, true);
+        let read = head.spare(wake_head, wait_head, false);
+        tokio::pin!(upload, read);
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        assert!(futures_util::poll!(&mut read).is_pending());
+        drop(last);
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        read.await
+    };
+    assert!(Instant::now() - start < wait_head);
+    assert!(Arc::ptr_eq(head.socket.as_ref().unwrap(), &ready[0]));
+    drop(head);
+    drop(put);
 
     // A reply confirms the limit of one. No need to wait any longer.
     for socket in &ready[1..] {
