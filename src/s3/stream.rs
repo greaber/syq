@@ -123,7 +123,15 @@ impl Session {
             .min(capacity)
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
-        self.window.requests.configure_callbacks(objects);
+        // A rate limit can make the greeting slow without leaving room
+        // for more requests. Keep the usual start on those paths.
+        let delay = self
+            .options
+            .gateway
+            .as_ref()
+            .filter(|path| !path.paced && self.options.provider_rate == 0)
+            .map_or(Duration::ZERO, |path| path.round_trip);
+        self.window.requests.configure_callbacks(objects, delay);
         objects
     }
 

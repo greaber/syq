@@ -31,11 +31,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     task::{ready, Context as TaskContext, Poll},
+    time::Duration,
 };
 
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
     pub(crate) paced: bool,
+    pub(crate) round_trip: Duration,
     client: tokio::sync::OnceCell<SharedHttpClient>,
 }
 impl std::fmt::Debug for Gateway {
@@ -47,6 +49,7 @@ impl Gateway {
     pub(crate) fn new(pipe: Pipe) -> Arc<Self> {
         Arc::new(Self {
             paced: pipe.path_rate != 0,
+            round_trip: pipe.round_trip,
             pipe: Mutex::new(Some(pipe)),
             client: Default::default(),
         })

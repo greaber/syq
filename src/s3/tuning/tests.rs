@@ -98,7 +98,7 @@ fn a_batch_of_signatures_can_start_requests_on_both_services_at_once() {
     let mut relay = policy();
     assert_eq!(relay.observe(256, 4096, sample(256.0, 0.1)), 512);
     assert_eq!(relay.observe(512, 4096, sample(512.0, 0.1)), 576);
-    budget.configure_callbacks(4096);
+    budget.configure_callbacks(4096, Duration::ZERO);
     let mut callbacks = policy();
     assert_eq!(callbacks.observe(512, 4096, sample(512.0, 0.1)), 1024);
     assert_eq!(callbacks.observe(1024, 4096, sample(1024.0, 0.1)), 1152);
@@ -2249,7 +2249,7 @@ async fn far_small_objects_ramp_up_smoothly_from_a_small_start() {
 #[tokio::test(start_paused = true)]
 async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     let budget = new_budget(None, None);
-    budget.configure_callbacks(4096);
+    budget.configure_callbacks(4096, Duration::ZERO);
     let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
     assert_eq!(run.at(0.0), OBJECT_PARTS);
     assert!(run.limits.windows(2).any(|p| p == [512, 1024]));
@@ -2258,11 +2258,36 @@ async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     }
     assert_eq!(run.at(11.9), 4096);
     let capped = new_budget(None, Some(40));
-    capped.configure_callbacks(4096);
+    capped.configure_callbacks(4096, Duration::ZERO);
     assert_eq!((capped.limit(), capped.capacity()), (40, 40));
     let fixed = new_budget(Some(3), None);
-    fixed.configure_callbacks(4096);
+    fixed.configure_callbacks(4096, Duration::ZERO);
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
+}
+
+#[test]
+fn distant_helpers_can_start_more_callback_requests_within_the_same_limits() {
+    let distant = Duration::from_millis(150);
+    for (delay, entries, expected) in [
+        (Duration::from_millis(10), 4096, OBJECT_PARTS),
+        (HIGH_LATENCY, 4096, FAR_SMALL_REQUESTS),
+        (distant, 100, 100),
+        (distant, 4096, FAR_SMALL_REQUESTS),
+    ] {
+        let budget = new_budget(None, None);
+        budget.configure_callbacks(entries, delay);
+        assert_eq!(budget.limit(), expected);
+    }
+    let capped = new_budget(None, Some(93));
+    capped.configure_callbacks(4096, distant);
+    assert_eq!((capped.limit(), capped.capacity()), (93, 93));
+    let fixed = new_budget(Some(3), None);
+    fixed.configure_callbacks(4096, distant);
+    assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
+    let large = new_budget(None, None);
+    large.configure(300, 2048, false);
+    large.configure_callbacks(900, distant);
+    assert_eq!((large.limit(), large.capacity()), (300, 2048));
 }
 
 #[tokio::test(start_paused = true)]

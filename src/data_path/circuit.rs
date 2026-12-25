@@ -405,8 +405,10 @@ pub(crate) fn receive() -> Result<Pipe> {
 
 fn confirm(pipe: &mut Pipe) -> Result<()> {
     pipe.timeout(Some(CONTROL_TIMEOUT))?;
+    let start = Instant::now();
     pipe.hello()?;
     pipe.check().context("confirm data path")?;
+    pipe.round_trip = start.elapsed();
     pipe.timeout(None)
 }
 

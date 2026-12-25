@@ -1543,10 +1543,18 @@ impl Budget {
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
-    pub fn configure_callbacks(&self, objects: usize) {
+    pub fn configure_callbacks(&self, objects: usize, helper_round_trip: Duration) {
         let current = self.limit();
         if objects > current {
-            self.configure_pipeline(current, objects.max(self.capacity()), 1);
+            // A distant helper shares one connection across these requests
+            // and budgets its own provider connections. Save two rounds of
+            // doubling without opening the whole window for unknown sizes.
+            let initial = if helper_round_trip >= HIGH_LATENCY {
+                current.max(FAR_SMALL_REQUESTS.min(objects))
+            } else {
+                current
+            };
+            self.configure_pipeline(initial, objects.max(self.capacity()), 1);
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
