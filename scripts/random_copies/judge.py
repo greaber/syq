@@ -165,16 +165,18 @@ class Judge:
                 if code == 0 and rested and op.verb != "mv" and self.missing(model, src, after_dst, path):
                     wrong.append(f"{path} is missing, source {src[origin]}")
                 continue
-            if now.kind != "file" or src[origin].kind != "file" or origin in fault.touched or op.in_place:
+            # Two sources of one name do not collide if one goes before syq looks.
+            claims = {claim for claim in model.claims[path] if src[claim].kind == "file"}
+            if now.kind != "file" or not claims or fault.touched & claims or op.in_place:
                 continue
-            if op.hardlinks and src[origin].nlink > 1:
+            if op.hardlinks and any(src[claim].nlink > 1 for claim in claims):
                 continue
-            versions = {src[origin].sum, *fault.versions.get(origin, [])}
-            versions |= {contents for _, contents in linkable(op, path, src[origin])}
-            if path in dst:
-                versions.add(dst[path].sum)
+            versions = {dst[path].sum} if path in dst else set()
+            for claim in claims:
+                versions |= {src[claim].sum, *fault.versions.get(claim, [])}
+                versions |= {contents for _, contents in linkable(op, path, src[claim])}
             if now.sum not in versions:
-                wrong.append(f"{path} is no version of {origin}: {now}")
+                wrong.append(f"{path} is no version of {' or '.join(map(str, sorted(claims)))}: {now}")
         if op.verb == "mv":
             wrong += self.lost_versions(model, fault, after_src, after_dst)
             return "moved" if code == 0 else "failure", wrong
@@ -213,8 +215,9 @@ class Judge:
     def lost_versions(self, model, fault, after_src, after_dst):
         """Files that are gone from the source without their last version having arrived."""
         src, places, wrong = self.before[0], collections.defaultdict(list), []
-        for path, origin in model.origin.items():
-            places[origin].append(path)
+        for path, claims in model.claims.items():
+            for claim in claims:
+                places[claim].append(path)
         for path in src.keys() | set(fault.landed):
             if path in after_src or path in fault.touched | fault.removed:
                 continue
