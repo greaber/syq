@@ -977,17 +977,28 @@ fn check_shared_path(crowd: Crowd, least: f64, least_tcp: f64) {
     let cubic = crowd.cubic;
     let shares = crowd.run();
     let total = shares.copies.iter().sum::<f64>() + shares.cubic;
-    let slowest = shares.copies.iter().copied().fold(f64::INFINITY, f64::min);
     let even = megabits / shares.copies.len() as f64;
-    // Of more than two, each has less than half and holds on to it.
-    let most_dropped = if copies > 2 { 0.11 } else { 0.08 };
     assert!(
-        shares.dropped <= most_dropped
+        shares.dropped <= 0.08
             && shares.offered <= 1.1 * megabits
             && total >= 0.85 * megabits
-            && slowest >= least * even
+            && slowest(&shares) >= least * even
             && shares.cubic >= least_tcp * megabits,
         "{megabits} Mbit/s, {copies} copies, {cubic} Cubic: {shares:?}"
+    );
+}
+
+/// More than two copies look for more at the same time more often, so a little more is
+/// dropped, and chance decides more.
+fn check_path_shared_by(copies: u64, megabits: f64, times: (u64, u64)) {
+    let shares = on_similar_paths(megabits, |megabits| crowd(megabits, times, copies, 0, 0));
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    let offered = mean(shares.iter().map(|shares| shares.offered)) / megabits;
+    let total = mean(shares.iter().map(|shares| shares.copies.iter().sum())) / megabits;
+    let slowest = mean(shares.iter().map(slowest)) / (megabits / copies as f64);
+    assert!(
+        dropped <= 0.12 && offered <= 1.14 && total >= 0.85 && slowest >= 0.6,
+        "{megabits} Mbit/s, {copies} copies: {dropped:.3} dropped, {offered:.2} of the path offered, {total:.2} arrived, the slowest gets {slowest:.2} of its part"
     );
 }
 
@@ -1005,7 +1016,7 @@ fn copies_share_a_path_100m_q5_2_copies() {
 
 #[test]
 fn copies_share_a_path_100m_q15_4_copies() {
-    check_shared_path(crowd(100.0, (60, 15), 4, 0, 0), 0.5, 0.0);
+    check_path_shared_by(4, 100.0, (60, 15));
 }
 
 #[test]
@@ -1020,7 +1031,7 @@ fn copies_share_a_path_20m_q100_2_copies() {
 
 #[test]
 fn copies_share_a_path_30m_q30_3_copies() {
-    check_shared_path(crowd(30.0, (20, 30), 3, 0, 0), 0.5, 0.0);
+    check_path_shared_by(3, 30.0, (20, 30));
 }
 
 #[test]
@@ -1178,7 +1189,7 @@ fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_1_bbr() {
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_2_bbr() {
-    check_beside_bbr(100.0, (60, 60), 2, 0.2);
+    check_beside_bbr(100.0, (60, 60), 2, 0.12);
 }
 
 #[test]

@@ -28,12 +28,10 @@
 //! many TCP connections as syq would otherwise open would, if they used Cubic.
 //!
 //! BBR does not give way to that, and would soon have nearly all of the path.
-//! So who has less than half of a crowded path does as one BBR connection
-//! would. It goes on asking for more for as long as more gets through, since
+//! So beside others a copy does as one BBR connection would, however much of the
+//! path it has. It goes on asking for more for as long as more gets through, since
 //! what is lost there is mostly not its doing. But unlike BBR it sends less once
-//! a lot is lost, or many copies at once would all send ever more. And beyond
-//! half, loss slows it down as anywhere else, so that two copies share a path
-//! without flooding it.
+//! a lot is lost, or many copies at once would all send ever more.
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
@@ -89,8 +87,6 @@ const CHECK_GAIN: f64 = 0.75;
 /// The round of a cycle of competing that checks the loss as `Phase::Check`
 /// does.
 const CHECK_ROUND: u64 = 7;
-/// Who has less than this part of a crowded path holds on to it as BBR does.
-const FAIR: f64 = 0.5;
 /// A path is crowded if packets queue for more than this part of the time.
 const CROWDED: f64 = 0.5;
 /// But others with BBR do not make a round trip this many times as long.
@@ -444,15 +440,11 @@ impl Controller {
         self.round < self.queueing.others_until && self.queueing.usual > CROWDED
     }
 
-    /// Whether others have more than half of a crowded path. A full queue has no
-    /// room for the bursts that show how much it carries, so that may not be
-    /// known.
+    /// Whether to hold on to a crowded path as BBR does.
     fn holds_on(&self) -> bool {
-        let link = self.bursts.mean();
-        let has_less = link.is_none_or(|link| self.arrived_lately() < FAIR * link);
         // BBR does not fill a queue that is much longer than the path.
         let is_long = self.round_trip > LONG_QUEUE * self.min_round_trip;
-        self.is_crowded() && has_less && !is_long
+        self.is_crowded() && !is_long
     }
 
     /// What the path loses anyway. In a crowd that cannot be told from what is
@@ -1451,7 +1443,6 @@ struct Bursts {
     /// seconds.
     recent: VecDeque<(f64, f64)>,
     rate: Option<f64>,
-    mean: Option<f64>,
 }
 
 impl Bursts {
@@ -1466,9 +1457,6 @@ impl Bursts {
             let mut rates: Vec<f64> = rates.collect();
             rates.sort_by(f64::total_cmp);
             self.rate = Some(rates[rates.len() / 3]);
-            let bytes: f64 = self.recent.iter().map(|(bytes, _)| bytes).sum();
-            let time: f64 = self.recent.iter().map(|(_, time)| time).sum();
-            self.mean = Some(bytes / time);
         }
     }
 
@@ -1476,13 +1464,6 @@ impl Bursts {
     /// were held up and then released together make some look too fast.
     fn rate(&self) -> Option<f64> {
         self.rate
-    }
-
-    /// What they show together. Where packets are passed on in batches, as in
-    /// wireless networks, nearly all look too fast, but the few that end up in two
-    /// batches look as much too slow.
-    fn mean(&self) -> Option<f64> {
-        self.mean
     }
 }
 
@@ -1570,11 +1551,10 @@ mod tests {
     }
 
     #[test]
-    fn who_has_less_than_half_of_a_crowded_path_holds_on_to_it() {
-        // The path carries ten thousand packets a second, if that is known.
-        let known = [1; 31];
-        for bursts in [&known[..], &[]] {
-            let mut path = crowded(1000.0, bursts);
+    fn a_copy_holds_on_to_a_crowded_path() {
+        // The path carries ten thousand packets a second.
+        for rate in [1000.0, 4500.0, 9500.0] {
+            let mut path = crowded(rate, &[1; 31]);
             assert!(path.holds_on());
             // There is room in flight for others' packets, too.
             let cap = path.cap();
@@ -1583,16 +1563,13 @@ mod tests {
             // A path that has become much longer looks as if they queued.
             path.round_trip = 500 * MILLISECOND;
             assert!(!path.holds_on());
-            path = crowded(1000.0, bursts);
+            path = crowded(rate, &[1; 31]);
             path.queueing.usual = 0.4;
             assert!(!path.holds_on());
-            // Without others, it is a mistake that a copy has less.
-            path = crowded(1000.0, bursts);
+            path = crowded(rate, &[1; 31]);
             path.queueing.others_until = 0;
             assert!(!path.holds_on());
         }
-        assert!(crowded(4500.0, &known).holds_on());
-        assert!(!crowded(5500.0, &known).holds_on());
     }
 
     #[test]
@@ -1613,20 +1590,6 @@ mod tests {
         path.judge_tallies(3);
         assert_eq!(path.tallies.len(), 1);
         assert_eq!(path.measured_rate(), 900.0 * PACKET as f64);
-    }
-
-    #[test]
-    fn batches_do_not_make_a_large_part_of_a_path_look_small() {
-        let mut path = crowded(5500.0, &[]);
-        // The path carries ten thousand packets a second, in batches of a hundred.
-        // So only one burst in ten arrives in two of them, ten milliseconds apart.
-        for number in 0..31 {
-            let spread = [MILLISECOND / 100, 10 * MILLISECOND];
-            let is_split = number % 10 == 5;
-            path.bursts.add(10 * PACKET, spread[usize::from(is_split)]);
-        }
-        assert!(path.bursts.rate().unwrap() > 1e5 * PACKET as f64);
-        assert!(!path.holds_on());
     }
 
     #[test]
