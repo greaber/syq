@@ -1787,15 +1787,19 @@ impl FsOps {
             // Before anything is hashed, too.
             keep_reusable(&output, unit_start(reusable), true)?;
         }
-        // What is a hole in an old file with holes stays one. On macOS that would take
-        // requests that not every filesystem knows.
+        // Keep the holes of a sparse donor when copying its matching blocks.
         let holes = match &input {
-            Some(donor) if !self.fills_holes && cfg!(target_os = "linux") => {
+            Some(donor) if !self.fills_holes => {
                 let donor = donor.metadata()?;
                 donor.blocks().saturating_mul(512) < donor.len()
             }
             _ => false,
         };
+        // Sparse writes on macOS need F_PUNCHHOLE even for a fresh file.
+        // APFS supports it. HFS+ can report few blocks for a compressed
+        // file but refuses that request, so keep ordinary writes there.
+        #[cfg(target_os = "macos")]
+        let holes = holes && crate::rooted::filesystem_is(&output, b"apfs").unwrap_or(false);
         if basis_size.unwrap_or(0) == 0 && !cloned {
             if holes {
                 crate::sparse::set_len(&output, len)?;
