@@ -95,7 +95,7 @@ const PATIENT: usize = 2;
 #[derive(Debug)]
 pub(super) struct Opening {
     /// Only known new uploads can exceed the usual task ceiling. Count
-    /// the PUTs that shared a connection and succeeded at this limit.
+    /// the PUTs that shared a connection and succeeded in this sample.
     pub(super) shared_ceiling: usize,
     finished: usize,
     shared: usize,
@@ -273,9 +273,15 @@ impl Opening {
         {
             return false;
         }
+        // The first TCP connection can be unusually slow, for instance
+        // after a lost SYN. A PUT can already have made the round trip in
+        // less time. Use that shorter time for both checks.
+        let (first, Some(_)) = self.uploads.first.half(now) else {
+            return false;
+        };
+        let round = self.round.min(first);
         let (took, pace) = self.uploads.last.half(now);
-        took <= MORE * self.round
-            && pace.is_some_and(|p| p * self.round >= before as f64 * (1.0 - VARIES))
+        took <= MORE * round && pace.is_some_and(|p| p * round >= before as f64 * (1.0 - VARIES))
     }
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
@@ -421,6 +427,7 @@ impl Opening {
     }
     /// Only requests that are sent from now on show what happens with as many in flight.
     fn look_anew(&mut self) {
+        (self.finished, self.shared) = (0, 0);
         for kind in [&mut self.checks, &mut self.uploads] {
             kind.last = Group::new(ENOUGH, kind.last.number + 1);
         }
@@ -502,10 +509,14 @@ impl Budget {
         }
         let after = opening.next(now, (before, changed, control.max), cost);
         if after != before {
-            (opening.finished, opening.shared) = (0, 0);
             // Above the usual ceiling, only prepare another file when
             // its request can use the extra slot.
             if opening.shared_ceiling > 0 && before.max(after) > SMALL_OBJECTS {
+                if after < before {
+                    // A step back must earn its way up again, even if the
+                    // usual tuner would return to the previous limit.
+                    control.max = after.max(SMALL_OBJECTS);
+                }
                 self.objects.store(after.max(SMALL_OBJECTS), Relaxed);
             }
             let sent = (opening.checks.sent, opening.uploads.sent);

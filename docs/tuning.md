@@ -113,11 +113,14 @@ for throughput or the service asks for fewer, syq goes back to smaller
 steps.
 
 On Linux, syq can make more than 4,096 requests at once when uploading
-many small files to new keys on a distant service. It increases the
-count while most uploads share HTTP/2 connections and replies keep up.
-It checks the available memory, the upload buffer budget and how many
-files it can open. More requests can use more memory on both sides.
-To limit the count, use `--resource-limits s3-requests=4096`.
+many small files to a distant service. Before the upload, syq must know
+that every key in the batch is new and every object is between 1 and
+14,600 bytes. It increases the count while most uploads share HTTP/2
+connections and replies keep up. It checks available memory, the upload
+buffer budget and how many files it can open. If the service asks for
+fewer requests, syq stops using the extra capacity for that batch. More
+requests can use more memory on both sides. To limit the count, use
+`--resource-limits s3-requests=4096`.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small

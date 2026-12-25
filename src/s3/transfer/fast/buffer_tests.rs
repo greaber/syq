@@ -1399,6 +1399,56 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+/// A batch can end with many empty directory markers. Their on-disk
+/// lengths must not let earlier shared uploads raise their limit.
+#[tokio::test(start_paused = true)]
+async fn upload_growth_excludes_directory_markers() {
+    crate::raise_nofile();
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), [1; 4096]).unwrap();
+    std::fs::create_dir(temp.path().join("folder")).unwrap();
+    let mut upload = super::super::tests::engine(&[
+        "cp",
+        "--srcs-in",
+        temp.path().to_str().unwrap(),
+        "--to",
+        "s3://bucket",
+        "--into",
+        "tree",
+    ]);
+    upload.tuning =
+        tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), || 16 << 30);
+    let sources = local::upload_plan(&upload.args).unwrap().sources;
+    let file = sources
+        .iter()
+        .find(|s| s.kind() == ObjectKind::File)
+        .unwrap();
+    let mut dir = sources
+        .iter()
+        .find(|s| s.kind() == ObjectKind::Dir)
+        .unwrap()
+        .clone();
+    dir.meta.len = file.meta.len;
+    assert_eq!(dir.object_size(), 0);
+    upload.empty_destination.set(String::new()).unwrap();
+    let round = Duration::from_millis(150);
+    upload.tuning.observe_control(round);
+    upload
+        .tuning
+        .ahead()
+        .opened(256, round, Duration::from_micros(80));
+    let mut plan = vec![file.clone(); 30_000];
+    upload.upload_workers(&plan, &[]).unwrap();
+    let requests = &upload.tuning.requests;
+    // On smaller hosts the first plan also stays within the usual pool.
+    if tuning::upload_room(0).is_some_and(|(memory, slots)| memory >= 12 << 30 && slots >= 10_000) {
+        assert!(requests.shared_upload_ceiling() > tuning::SMALL_OBJECTS);
+    }
+    *plan.last_mut().unwrap() = dir;
+    upload.upload_workers(&plan, &[]).unwrap();
+    assert_eq!(requests.shared_upload_ceiling(), 0);
+}
+
 /// New tiny uploads can use more slots only when all their sizes are
 /// known and the payload, request, memory and open-file budgets allow it.
 #[test]

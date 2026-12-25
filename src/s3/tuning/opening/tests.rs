@@ -562,6 +562,9 @@ async fn only_fast_shared_uploads_get_more_room() {
             answer(&permit, 503);
             drop(permit);
             assert!(budget.open_more(began, None).is_none());
+            assert_eq!(budget.capacity(), full);
+            assert_eq!(budget.objects(), None);
+            assert!(budget.limit() <= full);
         }
         // A later batch does not inherit the permission to prepare extra files.
         drop(still_busy);
@@ -570,6 +573,140 @@ async fn only_fast_shared_uploads_get_more_room() {
         assert!(budget.open_more(began, None).is_none());
     }
 }
+
+/// The request tuner opens the next quarter gradually. The service
+/// refuses a PUT after only the first step, then accepts the rest.
+#[tokio::test(start_paused = true)]
+async fn recovery_does_not_inherit_extra_upload_slots() {
+    let full = SMALL_OBJECTS;
+    let budget = new_budget(None, None);
+    let began = Instant::now();
+    let round = Duration::from_millis(150);
+    let mut opening = Opening::new(120_000, SIZE, round);
+    opening.costs = Some((COST, COST));
+    opening.shared_ceiling = full * 2;
+    opening.shown = full as f64;
+    took(&mut opening.uploads.first, began, &[0.15]);
+    paced(&mut opening.uploads.last, began, &[0.15], 27_000.);
+    for _ in 0..full {
+        opening.completed(true);
+    }
+    budget.start(full, full, |c| c.opening = Some(opening));
+    let mut held = Vec::new();
+    for _ in 0..full {
+        held.push(budget.acquire().await);
+    }
+    budget.open_more(began, None);
+    let raised = budget.limit();
+    assert!(full < raised && raised < budget.capacity());
+    assert_eq!(budget.objects(), Some(raised));
+    for _ in full..raised {
+        held.push(budget.acquire().await);
+    }
+    tokio::time::advance(round).await;
+    let refused = held.pop().unwrap();
+    answer(&refused, 429);
+    assert_eq!(budget.objects(), None);
+    assert_eq!(budget.capacity(), full);
+    assert!(budget.limit() <= full);
+    assert!(budget.state.lock().unwrap().pressure.is_some());
+    // Let the requests over the new limit drain. A single refusal
+    // among thousands of successes need not lower it further.
+    for permit in held {
+        answer(&permit, 200);
+        drop(permit);
+    }
+    refused.back_off(Duration::ZERO).await;
+    answer(&refused, 200);
+    drop(refused);
+    assert!(budget.state.lock().unwrap().pressure.is_none());
+    assert_eq!((budget.limit(), budget.capacity()), (full, full));
+    assert!(budget.open_more(began, None).is_none());
+}
+
+/// A slow first connection does not make later PUTs seem unusually fast.
+/// A change of peer limits must also be visible without a change of ours.
+#[test]
+fn growth_needs_recent_sharing_and_timely_uploads() {
+    let full = SMALL_OBJECTS;
+    let now = Instant::now();
+    let mut opening = Opening::new(120_000, SIZE, Duration::from_millis(1150));
+    opening.shared_ceiling = full * 2;
+    took(&mut opening.uploads.first, now, &[0.15]);
+    for _ in 0..full {
+        opening.completed(true);
+    }
+    let fast = 27_000.;
+    paced(&mut opening.uploads.last, now, &[0.15], fast);
+    assert!(opening.extend(full, full, now));
+    // Too few replies, or too late, despite the initial 1.15 s estimate.
+    paced(&mut opening.uploads.last, now, &[0.15], fast / 2.);
+    assert!(!opening.extend(full, full, now));
+    paced(&mut opening.uploads.last, now, &[0.3], fast);
+    assert!(!opening.extend(full, full, now));
+    // The connection stops sharing, but answers are quick again.
+    opening.look_anew();
+    for _ in 0..ENOUGH {
+        opening.completed(false);
+    }
+    paced(&mut opening.uploads.last, now, &[0.15], fast);
+    assert!(!opening.extend(full, full, now));
+}
+
+/// The service gets no faster above 4,096. A drop in replies per
+/// connection or a shorter queue then rules out going back up.
+#[tokio::test(start_paused = true)]
+async fn a_step_back_must_qualify_again_before_growing() {
+    let full = SMALL_OBJECTS;
+    let raised = full + full / 4;
+    let budget = new_budget(None, None);
+    let began = Instant::now();
+    let round = Duration::from_millis(150);
+    let mut opening = Opening::new(50_000, SIZE, round);
+    opening.costs = Some((COST, COST));
+    opening.shared_ceiling = 2 * full;
+    opening.shown = raised as f64;
+    took(&mut opening.uploads.first, began, &[0.15]);
+    budget.start(raised, raised, |c| c.opening = Some(opening));
+    let mut held = Vec::new();
+    for _ in 0..raised {
+        held.push(budget.acquire().await);
+    }
+    let step = |time| {
+        let mut state = budget.state.lock().unwrap();
+        let open = state.control.as_mut().unwrap().opening.as_mut().unwrap();
+        paced(&mut open.uploads.last, began, &[time], 25_600.);
+        drop(state);
+        budget.open_more(began, None);
+    };
+    tokio::time::advance(2 * round).await;
+    for _ in 0..PATIENT {
+        step(0.20);
+    }
+    assert_eq!(budget.limit(), full);
+    assert_eq!(budget.capacity(), full);
+    assert_eq!(budget.objects(), Some(full));
+    held.truncate(full);
+    tokio::time::advance(2 * round).await;
+    step(0.16);
+    // There has been no new evidence of sharing. Fast replies by
+    // themselves would have put the usual tuner back at the higher limit.
+    tokio::time::advance(2 * round).await;
+    step(0.16);
+    step(0.16);
+    assert_eq!(budget.limit(), full);
+    {
+        let mut state = budget.state.lock().unwrap();
+        let open = state.control.as_mut().unwrap().opening.as_mut().unwrap();
+        for _ in 0..full {
+            open.completed(true);
+        }
+    }
+    step(0.16);
+    assert_eq!(budget.capacity(), raised);
+    assert!(budget.limit() > full);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     let start = |fixed, ceiling| {

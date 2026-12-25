@@ -1806,6 +1806,15 @@ impl Budget {
     pub fn capacity(&self) -> usize {
         self.state.lock().unwrap().most()
     }
+    #[cfg(test)]
+    pub fn shared_upload_ceiling(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state
+            .control
+            .as_ref()
+            .and_then(|c| c.opening.as_ref())
+            .map_or(0, |o| o.shared_ceiling)
+    }
     /// Follow `room` as it changes.
     pub fn subscribe(&self) -> watch::Receiver<usize> {
         self.room.subscribe()
@@ -1869,10 +1878,20 @@ impl Budget {
         turn.resume();
         let mut state = self.state.lock().unwrap();
         // A count the user fixed stays, and its requests keep their slots.
-        if state.control.is_none() {
-            return;
-        }
         let (now, before) = (Instant::now(), state.limit);
+        let Some(control) = &mut state.control else {
+            return;
+        };
+        if let Some(opening) = &mut control.opening {
+            if opening.shared_ceiling > 0 {
+                // Recovery has no evidence about sharing. Let the extra
+                // requests drain and recover only to the usual ceiling.
+                opening.shared_ceiling = 0;
+                control.max = control.max.min(SMALL_OBJECTS);
+                state.limit = before.min(SMALL_OBJECTS);
+                self.objects.store(0, Relaxed);
+            }
+        }
         let mut place = turn.place.lock().unwrap();
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;

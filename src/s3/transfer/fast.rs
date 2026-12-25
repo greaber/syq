@@ -373,6 +373,21 @@ impl Engine {
         self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
     }
 
+    pub(super) fn upload_workers(
+        &self,
+        plan: &[local::Source],
+        unchanged: &[local::Source],
+    ) -> Result<Concurrency> {
+        if plan.is_empty() {
+            return self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None);
+        }
+        // A directory can have a nonzero length on disk. Its marker is
+        // an empty PUT and needs a connection of its own.
+        self.batch_workers(plan.iter().map(local::Source::object_size), |i| {
+            self.known(i, &plan[i].key)
+        })
+    }
+
     pub(super) fn batch_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
