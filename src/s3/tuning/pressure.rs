@@ -176,6 +176,10 @@ struct Round {
     /// Whether the service had accepted any request before.
     accepts: bool,
     sent: usize,
+    /// When the first batch of a possible recovery round had all gone out.
+    filled: Option<Instant>,
+    /// How many answers came from requests sent after that.
+    later: usize,
     answered: usize,
     refused: usize,
     /// The most slots in use, with those that refusals have taken since.
@@ -342,6 +346,9 @@ impl Pressure {
         }
         self.round.used = self.round.used.max(used);
         self.round.sent += 1;
+        if self.outage == Outage::Possible && self.round.sent == self.round.size {
+            self.round.filled = Some(now);
+        }
     }
     /// What is in flight has been so without a refusal only from `now` on.
     pub fn quiet_from(&mut self, now: Instant) {
@@ -421,6 +428,13 @@ impl Pressure {
         }
         self.round.used = self.round.used.max(in_flight + 1 + self.round.refused);
         self.round.answered += 1;
+        if self
+            .round
+            .filled
+            .is_some_and(|at| now.saturating_duration_since(at) > took)
+        {
+            self.round.later += 1;
+        }
         self.round.refused += usize::from(refused);
         let least = if self.round.refused > 0 {
             LEAST_ANSWERS
@@ -430,8 +444,17 @@ impl Pressure {
             1
         };
         // Once nothing is in flight, no more answers will come.
+        // A service taking only half the requests can still answer a
+        // whole round quickly if we keep refilling the same half. Wait
+        // for seven eighths of the first batch. Keep the usual rule
+        // after a second, even if some of those requests have stalled.
+        let enough = self.round.answered - self.round.later
+            >= self.round.size - self.round.size / 8
+            || now >= self.began + QUIET;
         let whole = in_flight == 0
-            || (self.round.answered >= self.round.size && now >= self.began + self.slowest);
+            || (self.round.answered >= self.round.size
+                && enough
+                && now >= self.began + self.slowest);
         if !whole || self.round.answered < least {
             return Change::None;
         }
@@ -781,6 +804,78 @@ mod tests {
             }
             assert_eq!(client.pressure.limit(), 16);
         }
+    }
+
+    /// Two waves of successes in the same half of the slots do not
+    /// tell us whether the other half succeeded.
+    #[test]
+    fn quick_replacements_do_not_hide_delayed_refusals() {
+        for trip in [Duration::from_millis(75), Duration::from_millis(150)] {
+            let mut client = trying_more_after_a_burst(trip);
+            let start = client.now;
+            for busy in 0..32 {
+                client.pressure.sent(busy, start);
+            }
+            client.took = trip + trip * 2 / 15;
+            for _ in 0..2 {
+                client.now += client.took;
+                for _ in 0..16 {
+                    client.answer(false, 31);
+                    client.pressure.sent(31, client.now);
+                }
+            }
+            assert_eq!(client.pressure.limit(), 32);
+            client.took = trip * 3;
+            client.now = start + client.took;
+            for left in (16..32).rev() {
+                client.answer(true, left);
+            }
+            assert_eq!(client.pressure.limit(), 16);
+        }
+    }
+
+    /// Stragglers should not make a healthy service look slow, or
+    /// keep the copy at the same limit indefinitely.
+    #[test]
+    fn a_few_outstanding_requests_do_not_hold_up_recovery() {
+        let trip = Duration::from_millis(150);
+        for late in [4, 5] {
+            let mut client = trying_more_after_a_burst(trip);
+            let start = client.now;
+            for busy in 0..32 {
+                client.pressure.sent(busy, start);
+            }
+            for replies in [32 - late, late] {
+                client.now += trip;
+                for _ in 0..replies {
+                    client.answer(false, 31);
+                    client.pressure.sent(31, client.now);
+                }
+            }
+            if late == 4 {
+                assert_eq!(client.pressure.limit(), 64);
+            } else {
+                assert_eq!(client.pressure.limit(), 32);
+                client.now = start + QUIET;
+                client.took = QUIET - trip;
+                client.answer(false, 31);
+                assert_eq!(client.pressure.limit(), 36);
+            }
+        }
+    }
+
+    #[test]
+    fn even_a_full_set_of_late_successes_cannot_trigger_doubling() {
+        let mut client = trying_more_after_a_burst(Duration::from_millis(50));
+        for busy in 0..32 {
+            client.pressure.sent(busy, client.now);
+        }
+        client.took = Duration::from_millis(600);
+        client.now += client.took;
+        for left in (0..32).rev() {
+            client.answer(false, left);
+        }
+        assert_eq!(client.pressure.limit(), 36);
     }
 
     /// Half the slots are still occupied when the limit rises to 32.
