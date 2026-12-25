@@ -277,8 +277,8 @@ pub(crate) fn close(file: File) -> io::Result<()> {
     Ok(())
 }
 
-/// As NFS, which tells the failure of one write to the next: the first one at
-/// `SYQ_TEST_FAIL_ONE_WRITE_AT` fails, and changes nothing.
+/// As NFS, which tells the failure of one write to a later one, and only once: the
+/// first write at `SYQ_TEST_FAIL_ONE_WRITE_AT` fails.
 #[cfg(debug_assertions)]
 pub(crate) fn write_error_for_test(offset: u64) -> io::Result<()> {
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -6074,11 +6074,11 @@ pub(super) fn timespec(sec: i64, nsec: u32) -> libc::timespec {
 }
 
 /// `check_destination_writes` for a file this receiver wrote beneath `root`,
-/// with what a write to it or closing any of its descriptors reported before,
-/// wherever a close may report a write error. On a local Linux filesystem whose close
-/// reports none, the check would cost each file two system calls that take
-/// the lock on the process's descriptor table, which the threads of a
-/// receiver writing small files contend for. `dev` is the device `file` is
+/// with what a write to it or closing any of its descriptors reported before.
+/// On a local Linux filesystem whose close reports no write error, that is
+/// all: the check would cost each file two system calls that take the lock
+/// on the process's descriptor table, which the threads of a receiver
+/// writing small files contend for. `dev` is the device `file` is
 /// on when the caller already knows it, so that the decision needs no
 /// system call; without it the check is made.
 pub(super) fn check_written_file(
