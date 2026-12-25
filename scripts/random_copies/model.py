@@ -175,6 +175,8 @@ def expect(op, src, dst):
                 if any(path.startswith(b + b"/") for b in blocked) or path in blocked:
                     break
                 if path in wanted:
+                    if path in dst and dst[path].kind != "dir":
+                        break  # it is in the way, see below
                     continue
                 if path not in dst:
                     out.final[path] = {("dir", "")}
