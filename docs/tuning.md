@@ -100,8 +100,17 @@ services that offer HTTP/2, syq can spread small whole-object downloads and
 nonempty buffered uploads (up to about 14 KB each) over several connections.
 As more requests run at once, syq can use both more connections and more
 streams on each one. A copy can negotiate HTTP/2 on its first listing.
+When downloading small objects, syq can use those connections to
+check the metadata of objects whose files already exist.
 Large transfers, ranged reads, empty uploads and uploads streamed from disk
 use HTTP/1.1.
+
+If syq finishes listing before it starts a download and all objects
+are small, it can double the number of requests in flight to a distant
+service. It does this when many objects remain and most share connections
+and still arrive in about one round trip. If the extra requests do little
+for throughput or the service asks for fewer, syq goes back to smaller
+steps.
 
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small
