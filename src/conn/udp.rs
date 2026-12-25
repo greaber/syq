@@ -1154,6 +1154,11 @@ mod tests {
             }
         }
 
+        /// As if its worker had been told to replace it.
+        pub(crate) fn outdate(&self) {
+            self.connection.as_ref().unwrap().outdate();
+        }
+
         /// As if its worker had taken too long to replace it. It can only be ended if
         /// the worker said so.
         pub(crate) fn end(&self) {

@@ -1,11 +1,12 @@
 //! Connections that are lost in the middle of a file.
 
 use super::*;
-use std::time::Duration;
 
 const SIZE: usize = 8 << 20;
 const BLOCK: usize = 64 << 10;
-const TUNING: &str = "request-size=64K,comparison-block-size=64K";
+const SIZES: &str = "request-size=64K,comparison-block-size=64K";
+/// How many requests can be under way, but for a stream.
+const DEPTH: usize = 8;
 
 /// Copy in each way at the same time. All but "relay" send to a server.
 fn for_each_way(test: impl Fn(&str) + Sync) {
@@ -20,6 +21,10 @@ fn for_each_way(test: impl Fn(&str) + Sync) {
     });
 }
 
+fn is_stream(way: &str) -> bool {
+    matches!(way, "streamed" | "in place" | "relay")
+}
+
 fn contents() -> Vec<u8> {
     prng(SIZE, 1509)
 }
@@ -28,9 +33,10 @@ fn contents() -> Vec<u8> {
 /// carried out its `nth` write.
 fn losing_copy(t: &Tmp, way: &str, nth: usize) -> Command {
     let rsh = fake_rsh(t);
-    let path = match way {
-        "streamed" | "in place" | "relay" => "streaming",
-        _ => "ranges",
+    let path = if is_stream(way) {
+        "streaming".into()
+    } else {
+        format!("ranges,pipeline-depth={DEPTH}")
     };
     let relay = way == "relay";
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -39,7 +45,7 @@ fn losing_copy(t: &Tmp, way: &str, nth: usize) -> Command {
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
         .arg(format!(
-            "--performance-tuning=workers=1,copy-path={path},{TUNING}"
+            "--performance-tuning=workers=1,copy-path={path},{SIZES}"
         ))
         .args(["--coordinate-at", "local"].iter().filter(|_| relay))
         .args(["--from", "source@127.0.0.1"].iter().filter(|_| relay))
@@ -111,8 +117,12 @@ fn a_loss_costs_only_what_was_not_acknowledged() {
         lost(&t, &out);
         assert!(read(&t.path("dst/file")) == contents(), "{way}");
         let again = written(&t) - blocks * BLOCK;
-        // Answers that were on their way are lost with the connection.
-        assert!(again <= 16 * BLOCK, "{way}: {again}");
+        // Answers that were on their way are lost with the connection. A stream has
+        // any number of them (`after_a_loss_a_range_goes_on_where_it_is_certain`).
+        assert!(
+            is_stream(way) || again <= (DEPTH + 1) * BLOCK,
+            "{way}: {again}"
+        );
     });
 }
 
@@ -121,42 +131,28 @@ fn a_loss_costs_only_what_was_not_acknowledged() {
 fn a_download_does_not_ask_again_for_what_it_has_written() {
     let download = |path: &str| {
         let t = Tmp::new();
-        let helper = t.path("helper");
-        let syq = env!("CARGO_BIN_EXE_syq");
-        let noted = t.s("helpers");
-        executable(
-            &helper,
-            format!("#!/bin/sh\necho $$ >>'{noted}'\nexec '{syq}' \"$@\"\n").as_bytes(),
-        );
         write(&t.path("src/file"), &contents());
-        let mut child = Command::new(syq)
-            .args(["cp", "--no-progress", "--no-tcp", "--rsh"])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--rsh"])
             .arg(fake_rsh(&t))
-            .arg("--syq-path")
-            .arg(&helper)
-            .arg(format!("--performance-tuning=workers=1,copy-path={path}"))
-            .args(["--resource-limits=bandwidth=20M", "--from", "127.0.0.1"])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .arg(format!(
+                "--performance-tuning=workers=1,copy-path={path},{SIZES}"
+            ))
+            .args(["--from", "127.0.0.1"])
             .args([&t.s("src/file"), "--as", &t.s("copy")])
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("SYQ_TEST_DESTINATION_WRITES", t.path("writes"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .start()
-            .unwrap();
-        wait_for("half of the file", Duration::from_secs(60), || {
-            assert!(child.try_wait().unwrap().is_none(), "the copy has ended");
-            written(&t) >= SIZE / 2
-        });
-        // The first one serves the control connection.
-        let helpers = fs::read_to_string(t.path("helpers")).unwrap();
-        let worker = helpers.lines().nth(1).unwrap().parse().unwrap();
-        unsafe { libc::kill(worker, libc::SIGKILL) };
-        let out = wait_for_child_output(child, Duration::from_secs(60));
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "64")
+            .env("SYQ_TEST_DROP_MARKER", t.path("dropped"));
+        let out = command.run().unwrap();
         assert_output_ok(&out);
-        let stderr = stderr_of(&out);
-        assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
+        lost(&t, &out);
         assert!(read(&t.path("copy")) == contents(), "{path}");
         assert_eq!(written(&t), SIZE, "{path}");
     };

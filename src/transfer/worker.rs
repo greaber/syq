@@ -4593,6 +4593,7 @@ impl Worker {
         if leaves_source {
             let fence = self.dst.fence_streaming_writes();
             let finished = self.dst.finish_streaming_writes(sent, fence);
+            *written = self.written_blocks(&finished, block, *credited);
             if finished.is_ok() {
                 // The source has sent more, which another worker reads over a
                 // faster connection. Do not wait for it over this one.
@@ -4607,11 +4608,7 @@ impl Worker {
         // error. No following file can consume this one's data or late errors.
         let (source_end, destination_end, _destination_wait) =
             crate::streaming::finish_range(&mut *self.src, &mut *self.dst, sent);
-        // The blocks follow each other. Only the last can be shorter.
-        *written = match destination_end {
-            Ok(()) => *credited,
-            Err(_) => (self.dst.streamed_writes() * block).min(*credited),
-        };
+        *written = self.written_blocks(&destination_end, block, *credited);
         let source_end = source_end.map(|discarded| {
             self.benchmark.stream_discarded_bytes += discarded;
         });
@@ -4623,6 +4620,15 @@ impl Worker {
         )
         .and(source_end)
         .and(destination_end)
+    }
+
+    /// How much of a stream of `sent` bytes the destination has written, without a gap.
+    /// Its blocks follow each other, and only the last can be shorter.
+    fn written_blocks(&self, finished: &Result<()>, block: u64, sent: u64) -> u64 {
+        match finished {
+            Ok(()) => sent,
+            Err(_) => (self.dst.streamed_writes() * block).min(sent),
+        }
     }
 
     pub(super) fn undo_progress(&self, idx: usize, credited: u64) {
