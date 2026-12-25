@@ -29,6 +29,9 @@ use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
+// A warm connection can take a full HTTP/2 DATA frame, a little
+// more than fits in the first TCP window on a new connection.
+const WARM_PUT: u64 = 16 * 1024;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 
@@ -104,7 +107,21 @@ fn put_size(request: &Request<SdkBody>) -> Option<usize> {
         .ok()?
         .parse::<usize>()
         .ok()
-        .filter(|&size| (1..=SMALL as usize).contains(&size))
+        .filter(|&size| (1..=WARM_PUT as usize).contains(&size))
+}
+
+fn buffered_upload(request: &Request<SdkBody>) -> bool {
+    let Some(length) = put_size(request) else {
+        return false;
+    };
+    // A data helper only knows that a small object fits in the first
+    // window. For a larger one require the exact whole-object size.
+    if length <= SMALL as usize {
+        return small_object();
+    }
+    OBJECT_SIZE
+        .try_with(|&n| n == length as u64)
+        .unwrap_or(false)
 }
 
 fn eligible(request: &Request<SdkBody>) -> bool {
@@ -115,13 +132,12 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     let small = match *request.method() {
         Method::GET | Method::HEAD => !headers.contains_key(http::header::RANGE) && small_object(),
         Method::PUT => {
-            small_object() && {
-                put_size(request).is_some()
-                    && !headers.contains_key("x-amz-copy-source")
-                    && !request.uri().query().is_some_and(|query| {
-                        query.split('&').any(|pair| pair.starts_with("uploadId="))
-                    })
-            }
+            buffered_upload(request)
+                && !headers.contains_key("x-amz-copy-source")
+                && !request
+                    .uri()
+                    .query()
+                    .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("uploadId=")))
         }
         _ => false,
     };
@@ -287,10 +303,17 @@ impl Pools {
         if state.http1 || (list && state.active != 0) {
             return None;
         }
-        if request.method() == Method::PUT {
+        let reuse_only = request.method() == Method::PUT && !small_object();
+        if request.method() == Method::PUT && !reuse_only {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best();
+        // A listing alone can leave a single HTTP/2 connection. For
+        // larger bodies only reuse a connection that has received
+        // a response, and only if there are several to share.
+        if reuse_only && (state.ready.len() < 2 || !best.as_ref()?.responded.load(Relaxed)) {
+            return None;
+        }
         // A copy may switch from fetching missing files to checking many
         // existing ones. Use the same pool without making a metadata
         // request probe a new destination for protocol support.
@@ -341,7 +364,7 @@ impl Pools {
         } else {
             false
         };
-        if grow {
+        if grow && !reuse_only {
             state.opening += 1;
             turn.opening = Some(self.clone());
         } else if let Some(socket) = best {
@@ -574,7 +597,7 @@ async fn put(
     let failure = |error: h2::Error| ConnectorError::io(error.into());
     let sent = Arc::new(AtomicUsize::new(0));
     let send = async {
-        // These bodies are already buffered and at most SMALL bytes.
+        // These bodies are already buffered and at most WARM_PUT bytes.
         // Leave flow control and splitting frames to h2.
         loop {
             let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;

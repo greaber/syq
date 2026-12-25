@@ -243,6 +243,63 @@ async fn a_put_uses_the_spare_connection_before_growing_the_pool() {
 }
 
 #[tokio::test]
+async fn a_full_frame_put_reuses_an_established_pool() {
+    let peer = Peer::start(100).await;
+    // A fifth small request would open a third connection.
+    let held = [
+        peer.start_sharing().await,
+        peer.get().await,
+        peer.get().await,
+        peer.get().await,
+    ];
+    let bytes = vec![b'x'; WARM_PUT as usize];
+    let request = Request::put(&peer.url)
+        .header("content-length", bytes.len())
+        .body(SdkBody::from(bytes.clone()))
+        .unwrap();
+    let reply = whole_object(WARM_PUT, async {
+        peer.connector()
+            .call(HttpRequest::try_from(request).unwrap())
+            .await
+            .unwrap()
+    })
+    .await;
+    let id = reply.headers().get("socket").unwrap();
+    assert!(held
+        .iter()
+        .any(|old| old.headers().get("socket") == Some(id)));
+    peer.bodies.add_permits(held.len() + 1);
+    let received = ByteStream::new(reply.into_body()).collect().await.unwrap();
+    assert_eq!(received.to_vec(), bytes);
+}
+
+#[test]
+fn a_full_frame_put_does_not_start_a_pool() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let url = "https://example.test/a";
+    let put = |n| {
+        Request::put(url)
+            .header("content-length", n)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    for size in [SMALL + 1, WARM_PUT] {
+        OBJECT_SIZE.sync_scope(size, || {
+            assert!(eligible(&put(size)));
+            assert!(pools.choose(&put(size)).is_none());
+            assert!(!eligible(
+                &Request::get(url).body(SdkBody::empty()).unwrap()
+            ));
+        });
+    }
+    assert!(!OBJECT_SIZE.sync_scope(WARM_PUT + 1, || eligible(&put(WARM_PUT + 1))));
+    OBJECT_SIZE.sync_scope(0, || {
+        assert!(eligible(&put(SMALL)));
+        assert!(!eligible(&put(WARM_PUT)));
+    });
+}
+
+#[tokio::test]
 async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
     let peer = Peer::start(100).await;
     let first = peer.start_sharing().await;
