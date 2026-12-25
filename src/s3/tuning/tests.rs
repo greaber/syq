@@ -73,6 +73,80 @@ async fn unused_slots_do_not_count_as_requests_or_delay_the_first_increase() {
     assert_eq!(budget.limit(), 64);
 }
 
+/// Even a full window of successful downloads normally adds an eighth.
+/// Only a long queue of shared, round-trip-limited reads justifies more.
+#[tokio::test(start_paused = true)]
+async fn shared_reads_grow_faster_only_while_they_pay() {
+    let start = FAR_SMALL_REQUESTS;
+    let gradual = start + start / 8;
+    for (round, elapsed, shared, files, ceiling, expected) in [
+        (150, 160, start, 30_000, 4096, start * 2),
+        (150, 160, 224, 2_048, 4096, start * 2),
+        (150, 160, 223, 2_048, 4096, gradual),
+        (150, 160, start, 2_047, 4096, gradual),
+        (150, 160, start, 30_000, 400, 400),
+        (150, 160, start, 1_000, 4096, gradual),
+        (150, 160, start, u64::MAX, 4096, gradual),
+        (150, 160, start / 2, 30_000, 4096, gradual),
+        (150, 240, start, 30_000, 4096, gradual),
+        (150, 160, 0, 30_000, 4096, gradual),
+    ] {
+        let budget = new_budget(None, Some(ceiling));
+        budget.configure(start, 4096, true);
+        let control = Arc::new(ControlSamples::default());
+        control.observe(Duration::from_millis(round));
+        budget.follow(control, move || (u64::MAX, files));
+        let mut reads = Vec::new();
+        for _ in 0..start {
+            reads.push(budget.acquire().await);
+        }
+        tokio::time::advance(Duration::from_millis(elapsed)).await;
+        for (i, mut read) in reads.into_iter().enumerate() {
+            read.run(async {
+                sends("GET");
+                shared_read();
+                if i >= shared {
+                    // This read took another attempt on a separate connection.
+                    sends("GET");
+                }
+                attempted(Some(200), Duration::ZERO);
+            })
+            .await;
+            read.completed(4096);
+        }
+        assert_eq!(
+            budget.limit(),
+            expected,
+            "{elapsed} ms, {shared} shared, {files} left"
+        );
+    }
+}
+
+#[test]
+fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
+    let mut policy = Policy {
+        growth: Growth::Gradual,
+        ..Policy::default()
+    };
+    let read = |policy: &mut Policy, limit, time| {
+        policy.decide(limit, 4096, sample(limit as f64, time), true)
+    };
+    let mut refused = policy;
+    refused.refused();
+    assert_eq!(read(&mut refused, 256, 1.), 288);
+    let mut raised = policy;
+    raised.double_to = Some(256);
+    assert_eq!(read(&mut raised, 256, 1.), 288);
+    assert_eq!(read(&mut policy, 256, 1.), 512);
+    // At 25% more throughput this step would pay for gradual growth
+    // but falls short of what doubling needs.
+    assert_eq!(read(&mut policy, 512, 1.6), 512);
+    assert_eq!(read(&mut policy, 512, 1.6), 320);
+    assert_eq!(read(&mut policy, 320, 1.), 280);
+    assert_eq!(read(&mut policy, 280, 1.), 320);
+    assert_eq!(read(&mut policy, 320, 1.), 360);
+}
+
 #[test]
 fn growth_doubles_while_requests_fill_the_limit_and_keep_paying() {
     let mut policy = Policy::default();

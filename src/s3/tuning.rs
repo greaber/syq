@@ -11,9 +11,10 @@
 //! in N showed in X: 1 while nothing queues, falling towards 0 as requests
 //! queue on the link, at the service or in this process.
 //!
-//! - While N fills the limit, the limit doubles, and once a change has been
-//!   undone, above a newly raised 256-request ceiling, or from the start of a batch
-//!   that planning asks to grow gradually, grows by an eighth.
+//! - While N fills the limit, the limit doubles. A batch that starts gradually
+//!   adds an eighth instead, unless many small reads share connections and
+//!   still take about one round trip. After undoing a step, or above a newly
+//!   raised 256-request ceiling, growth stays gradual.
 //! - A step up that gains too little rate in two windows is undone to what
 //!   the new rate needs at the old rate per request. Steps down by an eighth
 //!   follow until one costs enough rate to undo in turn, or the limit hits
@@ -398,8 +399,8 @@ impl Tuning {
         self.requests.follow(self.control.clone(), left);
     }
     /// Start a batch at `initial` requests, whose memory and descriptors
-    /// allow `ceiling` in flight at once, growing by an eighth at a time
-    /// rather than doubling when `gradual`.
+    /// allow `ceiling` in flight at once. With `gradual`, start with steps
+    /// of an eighth.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
@@ -610,11 +611,20 @@ impl Point {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Growth {
+    #[default]
+    Double,
+    /// Add an eighth unless small reads show they can share the path.
+    Gradual,
+    /// After backing off, or at a ceiling on doubling, always add an eighth.
+    Settled,
+}
+
 /// The decisions, apart from the accounting that measures each window.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Policy {
-    /// Growth is gradual, either by plan or after backoff.
-    settled: bool,
+    growth: Growth,
     /// If later pages lift the ceiling, double only up to the old one.
     double_to: Option<usize>,
     /// The service asked for fewer requests during this batch.
@@ -629,7 +639,18 @@ pub(super) struct Policy {
     doubted: bool,
 }
 impl Policy {
+    fn start(&mut self, gradual: bool) {
+        self.growth = if gradual {
+            Growth::Gradual
+        } else {
+            Growth::Double
+        };
+    }
+
     pub fn observe(&mut self, limit: usize, max: usize, sample: Sample) -> usize {
+        self.decide(limit, max, sample, false)
+    }
+    fn decide(&mut self, limit: usize, max: usize, sample: Sample, sharing: bool) -> usize {
         if sample.time <= 0.0 || sample.in_flight <= 0.0 {
             return limit;
         }
@@ -640,10 +661,13 @@ impl Policy {
         };
         let step = (limit / 8).max(1);
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
-            let paying = if self.settled && !self.throttled {
-                GRADUAL_PAYING
-            } else {
-                PAYING
+            // Judge a jump on shared reads like any other doubling. Once
+            // settled we may be restoring a step down instead.
+            let paying = match self.growth {
+                Growth::Double => PAYING,
+                Growth::Gradual if limit.saturating_sub(before.limit) > step => PAYING,
+                _ if self.throttled => PAYING,
+                _ => GRADUAL_PAYING,
             };
             match here.elasticity(&before) {
                 Some(paid) if limit > before.limit && paid < paying => {
@@ -654,7 +678,7 @@ impl Policy {
                     // Little's law: the requests that carry the new rate at
                     // the old rate per request.
                     let needed = (before.in_flight * here.rate / before.rate).round() as usize;
-                    self.settled = true;
+                    self.growth = Growth::Settled;
                     self.down = true;
                     return self.change(here, needed.clamp(before.limit, limit - 1));
                 }
@@ -675,11 +699,13 @@ impl Policy {
             limit.saturating_sub(step).max(1)
         } else if here.in_flight >= (limit - step) as f64 {
             let double_to = self.double_to.unwrap_or(usize::MAX);
-            self.settled |= limit >= double_to;
-            let grown = if self.settled {
-                limit + step
-            } else {
-                (limit * 2).min(double_to)
+            if limit >= double_to {
+                self.growth = Growth::Settled;
+            }
+            let grown = match self.growth {
+                Growth::Double => (limit * 2).min(double_to),
+                Growth::Gradual if sharing && self.double_to.is_none() => limit * 2,
+                _ => limit + step,
             };
             grown.min(max).max(limit)
         } else {
@@ -699,7 +725,7 @@ impl Policy {
     /// about the limit it leaves.
     pub fn refused(&mut self) {
         *self = Self {
-            settled: true,
+            growth: Growth::Settled,
             throttled: true,
             ..Self::default()
         };
@@ -715,6 +741,8 @@ struct Window {
     area: f64,
     work: u64,
     completed: usize,
+    /// Small reads that shared a connection with another request.
+    shared_reads: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
     /// The share of `area` accounted for by released slots, in seconds.
@@ -733,6 +761,7 @@ impl Window {
             area: 0.0,
             work: 0,
             completed: 0,
+            shared_reads: 0,
             responses: 0.0,
             covered: 0.0,
             response: Duration::ZERO,
@@ -744,6 +773,7 @@ impl Window {
         self.area = 0.0;
         self.work = 0;
         self.completed = 0;
+        self.shared_reads = 0;
         self.responses = 0.0;
         self.covered = 0.0;
     }
@@ -891,11 +921,12 @@ impl State {
         }
         self.limit = after;
     }
-    /// Whether the limit would double at the end of the window, if that shows that it pays.
+    /// Whether the limit could double even without a complete window.
     fn doubles(&self) -> bool {
         let control = self.control.as_ref();
         let doubles = |Control { policy, max, .. }: &Control| {
-            !policy.settled && self.limit < policy.double_to.map_or(*max, |most| most.min(*max))
+            policy.growth == Growth::Double
+                && self.limit < policy.double_to.map_or(*max, |most| most.min(*max))
         };
         let control = control.filter(|control| control.opening.is_none());
         self.pressure.is_none() && control.is_some_and(doubles)
@@ -928,9 +959,10 @@ impl State {
             window.responses += now.saturating_duration_since(started).as_secs_f64();
         }
     }
-    /// Account for the slot of a request sent at `started`, which `permit`
+    /// Account for the slot of a request at `place`, which `permit`
     /// releases, and decide once the window allows.
-    fn finished(&mut self, now: Instant, started: Instant, permit: &Permit) {
+    fn finished(&mut self, now: Instant, place: &Place, permit: &Permit) {
+        let started = place.since;
         if self.pressure.is_some() {
             return;
         }
@@ -949,6 +981,7 @@ impl State {
             return;
         }
         window.completed += 1;
+        window.shared_reads += usize::from(place.shared_read && place.accepted);
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
@@ -965,7 +998,20 @@ impl State {
         } else {
             control.max
         };
-        let after = control.policy.observe(limit, max, sample);
+        // Most small reads used a stream beside other streams, yet they
+        // still finished in about one round trip. More streams can fill
+        // the path without opening a connection for each request.
+        let sharing = limit >= FAR_SMALL_REQUESTS
+            && window.shared_reads >= window.completed - window.completed / 8
+            && budget.job.get().is_some_and(|job| {
+                let round = job.exact_round();
+                let files = (job.left)().1;
+                round >= HIGH_LATENCY
+                    && response <= round + round / 4
+                    && files != u64::MAX
+                    && files >= 8 * limit as u64
+            });
+        let after = control.policy.decide(limit, max, sample, sharing);
         super::diagnostics::request_window(
             limit,
             after,
@@ -1203,6 +1249,7 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
+    shared_read: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1244,8 +1291,15 @@ tokio::task_local! {
 /// The request being made is sent with this HTTP method.
 pub(super) fn sends(method: &str) {
     let _ = CURRENT.try_with(|turn| {
-        turn.place.lock().unwrap().kind = apart::Kind::of(method);
+        let mut place = turn.place.lock().unwrap();
+        place.kind = apart::Kind::of(method);
+        place.shared_read = false;
     });
+}
+
+/// This attempt got its answer while another request shared the connection.
+pub(super) fn shared_read() {
+    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().shared_read = true);
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1319,6 +1373,10 @@ impl Permit {
     #[cfg(test)]
     pub fn kind(&self) -> String {
         format!("{:?}", self.turn.place.lock().unwrap().kind)
+    }
+    #[cfg(test)]
+    pub fn shared_read(&self) -> bool {
+        self.turn.place.lock().unwrap().shared_read
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1515,12 +1573,12 @@ impl Budget {
         ))
     }
     /// Start a batch at `initial` requests in flight, with `ceiling` as its
-    /// most, growing by an eighth at a time rather than doubling when
-    /// `gradual`. Nothing carries over from the last batch, whose requests
+    /// most. With `gradual`, start with steps of an eighth.
+    /// Nothing carries over from the last batch, whose requests
     /// say little about this one's, nor do earlier refusals, which the
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
-        self.start(initial, ceiling, |control| control.policy.settled = gradual);
+        self.start(initial, ceiling, |control| control.policy.start(gradual));
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests. Once
@@ -1535,7 +1593,7 @@ impl Budget {
                 initial.max(current),
                 objects.max(self.capacity()),
                 |control| {
-                    control.policy.settled = gradual;
+                    control.policy.start(gradual);
                     control.policy.double_to = Some(1024);
                 },
             );
@@ -1652,11 +1710,14 @@ impl Budget {
         state.changed(after, now);
         self.publish(&mut state, before, now);
     }
-    /// Whether growth is by an eighth at a time rather than doubling.
+    /// Whether growth defaults to an eighth at a time.
     #[cfg(test)]
     pub fn gradual(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.control.as_ref().is_some_and(|c| c.policy.settled)
+        state
+            .control
+            .as_ref()
+            .is_some_and(|c| c.policy.growth != Growth::Double)
     }
     pub fn capacity(&self) -> usize {
         self.state.lock().unwrap().most()
@@ -1692,6 +1753,7 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
+            shared_read: false,
             refusals: 0,
             apart: None,
             kind: Default::default(),
@@ -1805,7 +1867,7 @@ impl Budget {
             if place.accepted {
                 state.answered(false, &place, now);
             }
-            state.finished(now, place.since, permit);
+            state.finished(now, &place, permit);
             if permit.unused && state.progress == place.since {
                 // It has not used its turn.
                 state.progress = place.progress;

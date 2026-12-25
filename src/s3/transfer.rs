@@ -4925,8 +4925,11 @@ impl Engine {
             keep(&*record.lock().await);
         };
         let published = {
-            tokio::pin!(publishing, keep_later);
-            match select(publishing, keep_later).await {
+            // Only multipart downloads need this future. Pinning it inline
+            // across both awaits reserves its space (about 10 KiB) even for
+            // every small object waiting for its first request.
+            tokio::pin!(keep_later);
+            match select(Box::pin(publishing), keep_later).await {
                 Either::Left((published, _)) => published,
                 Either::Right(((), publishing)) => publishing.await,
             }

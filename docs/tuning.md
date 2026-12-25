@@ -103,6 +103,11 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 Large transfers, ranged reads, empty uploads and uploads streamed from disk
 use HTTP/1.1.
 
+On a long download from a distant service, syq can double the number of
+requests in flight when most small objects share connections and still
+arrive in about one round trip. If the extra requests do little for
+throughput or the service asks for fewer, syq goes back to smaller steps.
+
 Idle connections don't count. An upload to a distant service can open
 connections while it looks at what is there already, up to 256 for small
 files. A download of one source from a distant service to a new directory

@@ -147,6 +147,28 @@ impl Peer {
 }
 
 #[tokio::test]
+async fn only_a_read_beside_another_stream_counts_as_shared() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
+    for (streams, shared) in [(1, false), (100, true)] {
+        let peer = Peer::start(streams).await;
+        let first = budget.acquire().await;
+        let one = first.run(peer.start_sharing()).await;
+        assert!(!first.shared_read());
+        let two = peer.get().await;
+        let next = budget.acquire().await;
+        let three = next.run(peer.get()).await;
+        assert_eq!(next.shared_read(), shared);
+        peer.bodies.add_permits(3);
+        for response in [one, two, three] {
+            ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn shares_several_connections_and_observes_the_peer_limit() {
     for limit in [100, 2] {
         let peer = Peer::start(limit).await;

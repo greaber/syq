@@ -459,6 +459,13 @@ impl Turn {
             response.await.map_err(failure)?
         };
         let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
+        if upload.is_none()
+            && response.status().is_success()
+            && socket.busy.load(Relaxed) > 1
+            && OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+        {
+            crate::s3::tuning::shared_read();
+        }
         socket.responded.store(true, Relaxed);
         let remaining = response
             .headers()
