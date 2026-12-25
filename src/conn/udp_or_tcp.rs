@@ -46,7 +46,8 @@ const FAILURES: u32 = 3;
 const LOOK: Duration = Duration::from_millis(20);
 /// A worker without work in this many looks in a row is idle.
 const IDLE: u32 = 10;
-/// A copy in which no worker has had a connection for this long is over.
+/// A copy in which no worker has had a connection for this long is over, or one in
+/// which only those are left that were to try TCP and do not get to work.
 const OVER: Duration = Duration::from_secs(20);
 /// How long a worker may take to settle what it sent before it changes to TCP.
 const SETTLING: Duration = Duration::from_secs(1);
@@ -589,13 +590,15 @@ impl Comparison {
         while clock.now() < end && !self.any(|one| one.kind == Kind::Tcp && one.is_working()) {
             let now = clock.now();
             let leaves = self.any(|one| one.is_outdated());
+            // Those that can still change to TCP.
+            let others = self.any(|one| one.kind == Kind::Udp);
             let patience = if self.one_first {
                 PATIENCE
             } else {
                 times.speeding_up
             };
             let asks = self.trial(|trial| {
-                if trial.changing > 0 || leaves {
+                if trial.changing > 0 && others || leaves {
                     asked = now;
                 }
                 trial.has_precedence = trial.changing == 0 && now < asked + SETTLING;
@@ -603,14 +606,14 @@ impl Comparison {
             })?;
             if asks {
                 // Those that were to try it may have been parked, or have nothing
-                // left to do.
-                if self.one_first && !open(clock) {
+                // left to do, or wait for an answer that does not come.
+                if self.one_first && !(others && open(clock)) {
                     self.settle(Kind::Udp);
                     return None;
                 }
                 self.trial(|trial| trial.changing = first)?;
             }
-            if self.any(|_| true) {
+            if others || self.all_try_tcp() && self.any(|_| true) {
                 there = now;
             } else if now >= there + OVER {
                 self.settle(Kind::Udp);
@@ -845,6 +848,8 @@ mod tests {
         tcp_tried: usize,
         tcp_takes: Duration,
         tcp_dies: Option<Duration>,
+        /// Those that try TCP wait for an answer before they get to work.
+        tcp_sticks: bool,
         /// There is a connection for the only one that tries TCP.
         ready: bool,
         /// What the tuner does, and when. The last comes first.
@@ -876,6 +881,7 @@ mod tests {
                 tcp_tried: 0,
                 tcp_takes: Duration::ZERO,
                 tcp_dies: None,
+                tcp_sticks: false,
                 ready: false,
                 tuning: Vec::new(),
                 done: None,
@@ -948,6 +954,9 @@ mod tests {
                 let tried_tcp = worker.tried_tcp;
                 self.waiting.extend(part);
                 self.workers[number] = self.open(number, tried_tcp);
+                return;
+            }
+            if worker.kind == Kind::Tcp && self.tcp_sticks {
                 return;
             }
             let begins = worker.part.is_none();
@@ -1127,8 +1136,10 @@ mod tests {
                 }
                 let idle = self.waiting.is_empty() && self.copying().next().is_none();
                 if idle && self.done.is_none() {
-                    self.done = Some(self.now);
-                    self.workers.clear();
+                    // The copy waits for one that is stuck.
+                    let sticks = |one: &Worker| one.kind == Kind::Tcp && self.tcp_sticks;
+                    self.workers.retain(sticks);
+                    self.done = self.workers.is_empty().then_some(self.now);
                 }
             }
         }
@@ -1685,6 +1696,36 @@ mod tests {
                 copy.copying().filter(|one| one.kind == Kind::Tcp).count(),
                 0
             );
+        }
+    }
+
+    /// Once the others have finished, nobody can try another one.
+    #[test]
+    fn a_copy_does_not_wait_at_its_end_for_one_that_never_gets_to_work() {
+        for (one_first, workers) in [(true, 8), (true, 2), (true, 1), (false, 8), (false, 1)] {
+            for tenths in 40..120 {
+                let comparison = Comparison {
+                    one_first,
+                    ..Comparison::default()
+                };
+                let limits = Limits::new(10.0, NONE, 50.0, NONE);
+                // The others may finish just after another one was asked to try it.
+                let takes = f64::from(tenths) / 10.0;
+                let parts = vec![10e6 * takes / 8.0; 8];
+                let mut copy = Copy::new(&comparison, limits, workers, &parts);
+                (copy.tcp_sticks, copy.block) = (true, Duration::from_millis(100));
+                copy.wait(Duration::from_secs(1));
+                compare(&comparison, &mut copy);
+                let times = Times::new(copy.round_trip, false);
+                comparison.see_off(&mut copy, &times);
+                while copy.done.is_none() && copy.now() < Duration::from_secs(1000) {
+                    copy.wait(TICK);
+                }
+                let late = copy.now().as_secs_f64() - takes;
+                let most = if one_first { 10.0 } else { 24.0 };
+                let name = format!("{one_first} {workers} workers, {takes} s");
+                assert!(late < most, "{name}: {late:.1} s late");
+            }
         }
     }
 
