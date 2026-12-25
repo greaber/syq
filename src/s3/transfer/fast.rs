@@ -611,20 +611,6 @@ impl Engine {
         // and are read again to send anyway.
         let ready = if *route == Route::Upload && self.authorization.is_none() {
             (tuning::UPLOAD_BUFFER_BYTES.saturating_mul(count) / kept.max(1)) as usize
-        } else if *route == Route::Download
-            && gradual
-            && largest <= FIRST_TRIP
-            && self
-                .args
-                .transfer
-                .tuning_options
-                .is_none_or(|t| t.s3_requests.is_none())
-        {
-            // Far, tiny downloads spend most of their time on the request.
-            // Keep the usual head start, but as the requests grow, don't
-            // keep another task waiting for every one in flight. Admission
-            // always allows enough objects to fill the current limit.
-            2 * initial
         } else {
             usize::MAX
         };

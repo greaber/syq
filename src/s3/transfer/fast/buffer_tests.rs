@@ -1292,27 +1292,18 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
 }
 
 #[tokio::test]
-async fn tiny_downloads_prepare_ahead_at_first_and_then_fill_the_request_limit() {
-    let plan = |extra: &[&str], size| {
-        let engine = planning_engine(extra);
-        engine.tuning.observe_control(Duration::from_millis(100));
-        engine
-            .object_workers(std::iter::repeat_n(size, 8192))
-            .unwrap()
-    };
-    let tiny = plan(&[], FIRST_TRIP);
-    let requests = tiny.requests.as_ref().unwrap();
-    assert_eq!(tiny.limit(), tiny.objects.min(512));
-    requests.set_limit(400);
-    assert_eq!(tiny.limit(), tiny.objects.min(512));
-    requests.set_limit(1024);
-    assert_eq!(tiny.limit(), tiny.objects.min(1024));
-
-    let fixed = plan(&["--performance-tuning", "s3-requests=400"], FIRST_TRIP);
-    assert_eq!(fixed.limit(), fixed.objects.min(800));
-    let larger = plan(&[], FIRST_TRIP + 1);
-    larger.requests.as_ref().unwrap().set_limit(400);
-    assert_eq!(larger.limit(), larger.objects.min(800));
+async fn tiny_downloads_keep_requests_busy_while_the_files_are_written() {
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(100));
+    let workers = engine
+        .object_workers(std::iter::repeat_n(FIRST_TRIP, 8192))
+        .unwrap();
+    // A task still writing a file has already released its request slot.
+    // Keep room for the next task to use it even after several doublings.
+    for limit in [256, 512, 1024, 2048] {
+        workers.requests.as_ref().unwrap().set_limit(limit);
+        assert_eq!(workers.limit(), workers.objects.min(2 * limit));
+    }
 }
 
 #[tokio::test]

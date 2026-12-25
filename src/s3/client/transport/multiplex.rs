@@ -439,9 +439,9 @@ impl Turn {
         // A closed connection can be replaced only before submission.
         // Once send_request succeeds the S3 retry policy owns any error.
         let mut sender = socket.sender.clone();
-        if poll_fn(|cx| sender.poll_ready(cx)).await.is_err()
-            || sender.current_max_send_streams() == 0
-        {
+        let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
+        let streams = sender.current_max_send_streams();
+        if ready.is_err() || streams == 0 {
             socket.retired.store(true, Relaxed);
             return http1(&usual, request, reuse).await;
         }
@@ -460,10 +460,13 @@ impl Turn {
             response.await.map_err(failure)?
         };
         let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
+        // Even doubling should add at most about one connection per
+        // eight requests. A very small stream limit buys little sharing.
         if upload.is_none()
             && response.status().is_success()
+            && streams >= 8
             && socket.busy.load(Relaxed) > 1
-            && OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+            && small_object()
         {
             crate::s3::tuning::shared_read();
         }

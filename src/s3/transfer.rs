@@ -1104,6 +1104,11 @@ impl Engine {
                 ..
             } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
+            // A run of tiny files must not leave the next, larger ones
+            // opening a connection per request at the higher limit.
+            if whole && plan.iter().all(|job| job.size <= super::tuning::FIRST_TRIP) {
+                self.tuning.requests.small_downloads();
+            }
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total

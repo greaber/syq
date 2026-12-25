@@ -79,22 +79,25 @@ async fn unused_slots_do_not_count_as_requests_or_delay_the_first_increase() {
 async fn shared_reads_grow_faster_only_while_they_pay() {
     let start = FAR_SMALL_REQUESTS;
     let gradual = start + start / 8;
-    for (round, elapsed, shared, files, ceiling, expected) in [
-        (150, 160, start, 30_000, 4096, start * 2),
-        (150, 160, 224, 2_048, 4096, start * 2),
-        (150, 160, 223, 2_048, 4096, gradual),
-        (150, 160, start, 2_047, 4096, gradual),
-        (150, 160, start, 30_000, 400, 400),
-        (150, 160, start, 1_000, 4096, gradual),
-        (150, 160, start, u64::MAX, 4096, gradual),
-        (150, 160, start / 2, 30_000, 4096, gradual),
-        (150, 240, start, 30_000, 4096, gradual),
-        (150, 160, 0, 30_000, 4096, gradual),
+    for (elapsed, shared, files, ceiling, all_small, last_body, expected) in [
+        (160, start, 30_000, 4096, true, Some(4096), start * 2),
+        (160, start, 30_000, 4096, false, Some(4096), gradual),
+        (160, 224, 2_048, 4096, true, Some(0), start * 2),
+        (160, 224, 2_048, 4096, true, None, gradual),
+        (160, 223, 2_048, 4096, true, Some(4096), gradual),
+        (160, start, 2_047, 4096, true, Some(4096), gradual),
+        (160, start, 30_000, 400, true, Some(4096), 400),
+        (160, start, u64::MAX, 4096, true, Some(4096), gradual),
+        (240, start, 30_000, 4096, true, Some(4096), gradual),
+        (160, 0, 30_000, 4096, true, Some(4096), gradual),
     ] {
         let budget = new_budget(None, Some(ceiling));
         budget.configure(start, 4096, true);
+        if all_small {
+            budget.small_downloads();
+        }
         let control = Arc::new(ControlSamples::default());
-        control.observe(Duration::from_millis(round));
+        control.observe(Duration::from_millis(150));
         budget.follow(control, move || (u64::MAX, files));
         let mut reads = Vec::new();
         for _ in 0..start {
@@ -112,12 +115,17 @@ async fn shared_reads_grow_faster_only_while_they_pay() {
                 attempted(Some(200), Duration::ZERO);
             })
             .await;
-            read.completed(4096);
+            // A successful status can still be followed by a failed body.
+            if i + 1 != shared {
+                read.completed(4096);
+            } else if let Some(bytes) = last_body {
+                read.completed(bytes);
+            }
         }
         assert_eq!(
             budget.limit(),
             expected,
-            "{elapsed} ms, {shared} shared, {files} left"
+            "{elapsed} ms, {shared} shared, {files} left, {all_small}, {last_body:?}"
         );
     }
 }
@@ -125,7 +133,7 @@ async fn shared_reads_grow_faster_only_while_they_pay() {
 #[test]
 fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
     let mut policy = Policy {
-        growth: Growth::Gradual,
+        growth: Growth::SmallDownloads,
         ..Policy::default()
     };
     let read = |policy: &mut Policy, limit, time| {
@@ -137,6 +145,13 @@ fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
     let mut raised = policy;
     raised.double_to = Some(256);
     assert_eq!(read(&mut raised, 256, 1.), 288);
+    // Even a clipped jump that's just over an eighth has to pay as a
+    // larger step. A 4% gain is too small for 13% more requests.
+    let mut clipped = policy;
+    assert_eq!(clipped.decide(256, 290, sample(256., 1.), true), 290);
+    let time = 290. / (256. * 1.04);
+    assert_eq!(read(&mut clipped, 290, time), 290);
+    assert!(read(&mut clipped, 290, time) < 290);
     assert_eq!(read(&mut policy, 256, 1.), 512);
     // At 25% more throughput this step would pay for gradual growth
     // but falls short of what doubling needs.

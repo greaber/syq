@@ -619,9 +619,9 @@ enum Growth {
     #[default]
     Double,
     /// Add an eighth unless small reads show they can share the path.
+    SmallDownloads,
+    /// Always add an eighth, including after backing off.
     Gradual,
-    /// After backing off, or at a ceiling on doubling, always add an eighth.
-    Settled,
 }
 
 /// The decisions, apart from the accounting that measures each window.
@@ -664,11 +664,13 @@ impl Policy {
         };
         let step = (limit / 8).max(1);
         if let Some(before) = self.reference.filter(|before| before.limit != limit) {
-            // Judge a jump on shared reads like any other doubling. Once
-            // settled we may be restoring a step down instead.
+            // Judge a jump on shared reads like any other doubling.
+            // After backing off we may be restoring a step down instead.
             let paying = match self.growth {
                 Growth::Double => PAYING,
-                Growth::Gradual if limit.saturating_sub(before.limit) > step => PAYING,
+                Growth::SmallDownloads if limit.saturating_sub(before.limit) > before.limit / 8 => {
+                    PAYING
+                }
                 _ if self.throttled => PAYING,
                 _ => GRADUAL_PAYING,
             };
@@ -681,7 +683,7 @@ impl Policy {
                     // Little's law: the requests that carry the new rate at
                     // the old rate per request.
                     let needed = (before.in_flight * here.rate / before.rate).round() as usize;
-                    self.growth = Growth::Settled;
+                    self.growth = Growth::Gradual;
                     self.down = true;
                     return self.change(here, needed.clamp(before.limit, limit - 1));
                 }
@@ -703,11 +705,11 @@ impl Policy {
         } else if here.in_flight >= (limit - step) as f64 {
             let double_to = self.double_to.unwrap_or(usize::MAX);
             if limit >= double_to {
-                self.growth = Growth::Settled;
+                self.growth = Growth::Gradual;
             }
             let grown = match self.growth {
                 Growth::Double => (limit * 2).min(double_to),
-                Growth::Gradual if sharing && self.double_to.is_none() => limit * 2,
+                Growth::SmallDownloads if sharing => (limit * 2).min(double_to),
                 _ => limit + step,
             };
             grown.min(max).max(limit)
@@ -728,7 +730,7 @@ impl Policy {
     /// about the limit it leaves.
     pub fn refused(&mut self) {
         *self = Self {
-            growth: Growth::Settled,
+            growth: Growth::Gradual,
             throttled: true,
             ..Self::default()
         };
@@ -984,11 +986,11 @@ impl State {
             return;
         }
         window.completed += 1;
-        window.shared_reads += usize::from(place.shared_read && place.accepted);
+        window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         window.work = window
             .work
-            .saturating_add(permit.bytes.saturating_add(REQUEST_CREDIT));
+            .saturating_add(permit.bytes.unwrap_or(0).saturating_add(REQUEST_CREDIT));
         let Some((sample, response)) = window.sample(now) else {
             return;
         };
@@ -1004,13 +1006,16 @@ impl State {
         // Most small reads used a stream beside other streams, yet they
         // still finished in about one round trip. More streams can fill
         // the path without opening a connection for each request.
-        let sharing = limit >= FAR_SMALL_REQUESTS
+        let sharing = control.policy.growth == Growth::SmallDownloads
+            && limit >= FAR_SMALL_REQUESTS
             && window.shared_reads >= window.completed - window.completed / 8
             && budget.job.get().is_some_and(|job| {
                 let round = job.exact_round();
                 let files = (job.left)().1;
+                // Include time occupied by outstanding requests, too.
+                let per_read = window.area / window.completed as f64;
                 round >= HIGH_LATENCY
-                    && response <= round + round / 4
+                    && response.as_secs_f64().max(per_read) <= 1.25 * round.as_secs_f64()
                     && files != u64::MAX
                     && files >= 8 * limit as u64
             });
@@ -1365,7 +1370,8 @@ impl Slot for Permit {
 pub(super) struct Permit {
     turn: Arc<Turn>,
     unused: bool,
-    bytes: u64,
+    /// A successful empty body counts. Successful headers alone do not.
+    bytes: Option<u64>,
 }
 impl Permit {
     /// Release a slot without counting a request we no longer need to send.
@@ -1383,7 +1389,7 @@ impl Permit {
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
-        self.bytes = self.bytes.saturating_add(bytes);
+        self.bytes = Some(self.bytes.unwrap_or(0).saturating_add(bytes));
         self.turn.place.lock().unwrap().accepted = true;
     }
     /// Make `call`, an SDK call for this request. A refusal lowers the limit,
@@ -1582,6 +1588,15 @@ impl Budget {
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.start(gradual));
+    }
+    /// Only a whole plan of small downloads can try larger steps after
+    /// starting gradually. Fixed limits have no controller.
+    pub fn small_downloads(&self) {
+        if let Some(control) = &mut self.state.lock().unwrap().control {
+            if control.policy.growth == Growth::Gradual && !control.policy.throttled {
+                control.policy.growth = Growth::SmallDownloads;
+            }
+        }
     }
     /// Short callbacks and requests waiting for signatures can queue
     /// far ahead of the service. Start by doubling the request count,
@@ -1783,7 +1798,7 @@ impl Budget {
                 granted: Notify::new(),
             }),
             unused: false,
-            bytes: 0,
+            bytes: None,
         }
     }
     /// The service refused `turn`'s request, and asked it to `wait` that long,

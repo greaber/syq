@@ -149,7 +149,7 @@ impl Peer {
 #[tokio::test]
 async fn only_a_read_beside_another_stream_counts_as_shared() {
     let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
-    for (streams, shared) in [(1, false), (100, true)] {
+    for (streams, shared) in [(1, false), (2, false), (7, false), (8, true), (100, true)] {
         let peer = Peer::start(streams).await;
         let first = budget.acquire().await;
         let one = first.run(peer.start_sharing()).await;
