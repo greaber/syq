@@ -27,6 +27,7 @@ fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
 /// holds every body open until the test lets it finish.
 struct Peer {
     client: SharedHttpClient,
+    ahead: Arc<Ahead>,
     url: String,
     bodies: Arc<Semaphore>,
     listener: tokio::task::JoinHandle<()>,
@@ -103,8 +104,11 @@ impl Peer {
                 });
             }
         });
+        let ahead = Arc::<Ahead>::default();
+        ahead.copying();
         Self {
-            client: for_copy(trust),
+            client: http_client_for(ahead.clone(), Some(trust), false),
+            ahead,
             url,
             bodies,
             listener,
@@ -153,11 +157,11 @@ async fn only_a_read_beside_another_stream_counts_as_shared() {
         let peer = Peer::start(streams).await;
         let first = budget.acquire().await;
         let one = first.run(peer.start_sharing()).await;
-        assert!(!first.multiplexed());
+        assert!(!first.shared_read());
         let two = peer.get().await;
         let next = budget.acquire().await;
         let three = next.run(peer.get()).await;
-        assert_eq!(next.multiplexed(), shared);
+        assert_eq!(next.shared_read(), shared);
         peer.bodies.add_permits(3);
         for response in [one, two, three] {
             ByteStream::new(response.into_body())
@@ -204,6 +208,41 @@ async fn shares_several_connections_and_observes_the_peer_limit() {
 }
 
 #[tokio::test]
+async fn a_put_uses_the_spare_connection_before_growing_the_pool() {
+    let peer = Peer::start(100).await;
+    peer.ahead
+        .prepare_shared(&peer.url.parse().unwrap(), 5)
+        .await;
+    let mut held = vec![peer.start_sharing().await];
+    for _ in 1..12 {
+        held.push(peer.get().await);
+    }
+    // At twelve requests, ordinary growth has claimed four connections.
+    // It would normally wait for the seventeenth to add another.
+    let used: std::collections::BTreeSet<_> = held
+        .iter()
+        .map(|r| r.headers().get("socket").unwrap())
+        .collect();
+    assert_eq!(used.len(), 4);
+    let request = Request::put(&peer.url)
+        .header("content-length", 4)
+        .body(SdkBody::from("body"))
+        .unwrap();
+    let reply = whole_object(4, async {
+        peer.connector()
+            .call(HttpRequest::try_from(request).unwrap())
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(!used.contains(reply.headers().get("socket").unwrap()));
+    assert!(peer.ahead.shared(&peer.url.parse().unwrap()).is_none());
+    peer.bodies.add_permits(13);
+    let bytes = ByteStream::new(reply.into_body()).collect().await.unwrap();
+    assert_eq!(bytes.to_vec(), b"body");
+}
+
+#[tokio::test]
 async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
     let peer = Peer::start(100).await;
     let first = peer.start_sharing().await;
@@ -225,20 +264,8 @@ async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
         });
         (capture, future)
     };
-    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
-    let upload = budget.acquire().await;
-    let (capture, response) = upload
-        .run(whole_object(4, async {
-            let (capture, response) = send();
-            (capture, response.await.unwrap())
-        }))
-        .await;
-    assert!(upload.multiplexed());
-    upload.run(async { crate::s3::tuning::sends("PUT") }).await;
-    assert!(
-        !upload.multiplexed(),
-        "a retry has yet to share a connection"
-    );
+    let (capture, response) = send();
+    let response = response.await.unwrap();
     let failed = response.headers().get("socket").unwrap().to_owned();
     assert!(failed == "0" || failed == "1");
     capture.get().unwrap().poison();
@@ -345,6 +372,9 @@ async fn the_first_uploads_can_spread_over_already_open_connections() {
     origin.spread_uploads(|| None);
     origin.spread_uploads(|| unreachable!("no more open connections"));
     assert_eq!(origin.ready.len(), 5);
+    origin.active = 30;
+    origin.spread_uploads(|| Some((socket(1), Duration::from_secs(1))));
+    assert_eq!(origin.ready.len(), 6, "a late handshake can still help");
 }
 
 /// The listing connection is full and the two opened ahead have sent

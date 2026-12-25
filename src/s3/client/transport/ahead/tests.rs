@@ -92,6 +92,35 @@ fn unused(ahead: &Ahead) -> usize {
 }
 const ANY: Duration = Duration::ZERO;
 
+impl Ahead {
+    /// Ready a group for the HTTP/2-only peer in the multiplexing tests.
+    pub(in crate::s3::client::transport) async fn prepare_shared(
+        self: &Arc<Self>,
+        to: &http::Uri,
+        count: usize,
+    ) {
+        assert!(count <= FEW);
+        self.expect_tiny(FEW + count);
+        self.asked(to);
+        self.connected(to, Duration::from_secs(1));
+        let group = {
+            let mut state = self.state.lock().unwrap();
+            // Cancel the HTTP/1.1 connections before the first poll.
+            state.unused.drain(..FEW);
+            state.together.clone().unwrap()
+        };
+        group.seen.lock().unwrap().fast = Some(true);
+        group.go.iter().for_each(Notify::notify_one);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while group.seen.lock().unwrap().shared.iter().flatten().count() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
 /// When the first connection is free before the second has opened, the
 /// third request can wait for it too. Both still get their answers.
 #[tokio::test]
@@ -506,7 +535,7 @@ fn count(connections: &Arc<()>) -> usize {
 }
 
 /// A listing may choose HTTP/1.1 just before the other TLS handshakes
-/// finish. Ordinary requests can then claim even the last quarter.
+/// finish. Ordinary requests can then claim even the connections that offered HTTP/2.
 #[tokio::test(start_paused = true)]
 async fn http1_can_use_pending_handshakes_after_negotiation() {
     let to = http::Uri::from_static("https://storage.example/");

@@ -150,8 +150,8 @@ pub(super) struct Pools {
 struct Origin {
     active: usize,
     opening: usize,
-    /// Stop checking the startup pool once it has no ready sockets.
-    drained: bool,
+    /// Check again for ready sockets at this many active requests.
+    look_again: usize,
     http1: bool,
     sweeping: bool,
     available: Arc<Notify>,
@@ -184,7 +184,7 @@ impl Origin {
     /// queueing more on each connection, use one that is already
     /// open. The first regular connection starts the idle sweep.
     fn spread_uploads(&mut self, ready: impl FnOnce() -> Option<(Arc<Socket>, Duration)>) {
-        if self.drained
+        if self.active < self.look_again
             || self.ready.is_empty()
             || self.active < (self.ready.len() + self.opening).saturating_mul(3)
         {
@@ -196,7 +196,9 @@ impl Origin {
             socket.busy.store(0, Relaxed);
             self.attach(socket, setup);
         } else {
-            self.drained = true;
+            // Other handshakes may still finish. Check again as the
+            // burst grows without scanning the pool for every request.
+            self.look_again = self.active.saturating_mul(2);
         }
     }
     fn attach(&mut self, socket: Arc<Socket>, setup: Duration) {
@@ -511,13 +513,14 @@ impl Turn {
         let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
         // Even doubling should add at most about one connection per
         // eight requests. A very small stream limit buys little sharing.
-        if !metadata
+        if upload.is_none()
+            && !metadata
             && response.status().is_success()
             && streams >= 8
             && socket.busy.load(Relaxed) > 1
             && small_object()
         {
-            crate::s3::tuning::multiplexed();
+            crate::s3::tuning::shared_read();
         }
         socket.responded.store(true, Relaxed);
         // For HEAD, Content-Length describes the object to compare.

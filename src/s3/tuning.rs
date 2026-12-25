@@ -998,14 +998,7 @@ impl State {
         let Some(control) = &mut self.control else {
             return;
         };
-        if let Some(opening) = &mut control.opening {
-            if place.kind == apart::Kind::Put
-                && place.multiplexed
-                && permit.bytes.is_some()
-                && !permit.unused
-            {
-                opening.shared_upload(now.saturating_duration_since(started));
-            }
+        if control.opening.is_some() {
             return;
         }
         let window = &mut control.window;
@@ -1016,9 +1009,7 @@ impl State {
             return;
         }
         window.completed += 1;
-        window.shared_reads += usize::from(
-            place.multiplexed && place.kind == apart::Kind::Get && permit.bytes.is_some(),
-        );
+        window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         // Score both sides of each change alike. A failed body still
         // counts towards the time spent.
@@ -1294,7 +1285,7 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
-    multiplexed: bool,
+    shared_read: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1338,13 +1329,13 @@ pub(super) fn sends(method: &str) {
     let _ = CURRENT.try_with(|turn| {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
-        place.multiplexed = false;
+        place.shared_read = false;
     });
 }
 
 /// This attempt got its answer while another request shared the connection.
-pub(super) fn multiplexed() {
-    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().multiplexed = true);
+pub(super) fn shared_read() {
+    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().shared_read = true);
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1421,8 +1412,8 @@ impl Permit {
         format!("{:?}", self.turn.place.lock().unwrap().kind)
     }
     #[cfg(test)]
-    pub fn multiplexed(&self) -> bool {
-        self.turn.place.lock().unwrap().multiplexed
+    pub fn shared_read(&self) -> bool {
+        self.turn.place.lock().unwrap().shared_read
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1815,7 +1806,7 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
-            multiplexed: false,
+            shared_read: false,
             refusals: 0,
             apart: None,
             kind: Default::default(),
