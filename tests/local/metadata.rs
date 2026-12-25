@@ -3003,6 +3003,102 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
     }
 }
 
+/// While it is written in place, a file is writable by its owner, whatever mode it
+/// gets in the end.
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_gives_a_file_its_mode_when_the_written_bytes_match() {
+    let new = &["cp", "--in-place=new"][..];
+    let update = &["cp", "--in-place=update"][..];
+    let rsync = &["rsync", "-rt", "--inplace"][..];
+    let set_id = &["cp", "--in-place=new", "--copy-metadata=permissions"][..];
+    let moved = &["mv", "--in-place=new"][..];
+    let hashed = &[
+        "cp",
+        "--in-place=new",
+        "--compare=hash",
+        "--transfer-strategy=whole-file",
+    ][..];
+    for (command, source, existing, wanted) in [
+        (new, 0o444, None, 0o444),
+        (update, 0o555, None, 0o555),
+        (rsync, 0o400, None, 0o400),
+        (hashed, 0o444, None, 0o444),
+        (set_id, 0o4555, None, 0o4555),
+        (moved, 0o444, None, 0o444),
+        // One that was there keeps its mode.
+        (update, 0o444, Some(0o640), 0o640),
+        (rsync, 0o444, Some(0o640), 0o640),
+    ] {
+        for way in ["up", "down", "local"] {
+            if command[0] == "mv" && way != "up" {
+                // It is renamed here, and --rsh moves nothing from a server.
+                continue;
+            }
+            let case = format!("{command:?} {source:o} {existing:?} {way}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let bytes = prng(5 << 20, 31);
+            write(&src, &bytes);
+            fs::set_permissions(&src, fs::Permissions::from_mode(source)).unwrap();
+            if let Some(mode) = existing {
+                write(&dst, b"old");
+                fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let (ready, go_on) = (t.path("written"), t.path("publish"));
+            let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+            copy.args(command).arg("--no-progress");
+            let (from, to) = (t.s("src/"), t.s("dst/"));
+            if command[0] == "rsync" {
+                copy.arg("-e")
+                    .arg(fake_rsh(&t))
+                    .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
+                let remote = |path: &str, is: bool| match is {
+                    true => format!("127.0.0.1:{path}"),
+                    false => path.to_string(),
+                };
+                copy.args([remote(&from, way == "down"), remote(&to, way == "up")]);
+            } else {
+                copy.arg("--rsh")
+                    .arg(fake_rsh(&t))
+                    .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+                if way == "down" {
+                    copy.args(["--from", "127.0.0.1"]);
+                }
+                copy.args(["--srcs-in", &from]);
+                if way == "up" {
+                    copy.args(["--to", "127.0.0.1"]);
+                }
+                copy.args(["--into", &to]);
+            }
+            let mut child = copy
+                .env("FAKE_REMOTE_HOME", t.path("home"))
+                .env("FAKE_RSH_LOG", t.path("ssh.log"))
+                .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+                .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "source recheck before publication");
+            // The retry finds the bytes in place before Finalize has set the mode.
+            set_mtime(&src, 1_600_000_000);
+            release_confinement_barrier(&go_on);
+            let out = child.wait_with_output().unwrap();
+            assert_output_ok(&out);
+            let log = stderr_of(&out);
+            assert!(
+                log.contains("changed during transfer, retrying"),
+                "{case}: {log}"
+            );
+            let after = fs::metadata(&dst).unwrap();
+            assert_eq!(after.mode() & 0o7777, wanted, "{case}");
+            assert_eq!(after.mtime(), 1_600_000_000, "{case}");
+            assert!(read(&dst) == bytes, "{case}");
+        }
+    }
+}
+
 #[test]
 fn size_match_repairs_mtime_without_replacing_contents() {
     let t = Tmp::new();
