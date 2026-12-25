@@ -51,7 +51,9 @@ following links retains the original entry limit.
 
 With `"pipeline":false`, syq can batch work within the entry limit. The
 Python SDK uses this when you set `stream_concurrency` explicitly. Omit
-`pipeline` to keep the original admission and transfer behavior.
+`pipeline` to keep the whole-entry limit and transfer entries individually.
+In all three cases syq can wait for storage buffer space before sending
+`start`.
 
 The manifest uses the [mapping format](commands/map.md#mapping-format), with
 a stream endpoint in place of either tagged path:

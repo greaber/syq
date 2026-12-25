@@ -702,6 +702,58 @@ fn session(service: &Service, part: usize) -> Session {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fixed_callbacks_wait_for_part_space_before_sending_start() {
+    use crate::descriptor_broker::receive_message;
+    for upload in [true, false] {
+        let (store, session) = service(2, 128 * 1024, Duration::from_secs(3), false);
+        let args = arguments(upload);
+        let controls = Controls::new(&args, Report::start(&args).unwrap());
+        let (payload, peer) =
+            crate::stream_mapping::Payload::fixed_for_test(controls.progress.clone());
+        peer.set_nonblocking(true).unwrap();
+        let prepared = (!upload).then(|| {
+            Prepared::Download(Box::new(
+                HeadObjectOutput::builder()
+                    .content_length(store.object.len() as i64)
+                    .e_tag("\"fixture\"")
+                    .build(),
+            ))
+        });
+        // Other callbacks own all the memory. Starting a new one now
+        // would let it take a lock they need before it can move data.
+        let held = session
+            .window
+            .enter()
+            .room(session.window.free())
+            .await
+            .unwrap();
+        let transfer = session.callback(
+            "object".into(),
+            upload,
+            controls.into(),
+            payload.into(),
+            Arc::default(),
+            prepared,
+        );
+        tokio::pin!(transfer);
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        assert_eq!(
+            receive_message(&peer, 1).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        let (marker, pipes) = receive_message(&peer, 1).unwrap();
+        assert_eq!(marker, b"S");
+        assert_eq!(pipes.len(), 2);
+        session.interrupt();
+        drop(pipes);
+        drop(peer);
+        assert!(transfer.await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn pending_streams_follow_request_capacity_and_stop_together() {
     let (_, session) = service(5, 4096, Duration::from_secs(3), false);
     for requests in [32, 512, 16] {

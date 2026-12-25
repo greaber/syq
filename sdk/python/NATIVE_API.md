@@ -410,9 +410,9 @@ Before starting a storage callback that might need a part buffer, syq
 reserves enough space for that callback to make progress. This also applies
 with an explicit `stream_concurrency`. When the size is known, short
 streams can use smaller buffers. For unknown lengths syq allows for a full
-part. This can limit how many producers run at once, especially with large
-part sizes. It keeps a producer that holds an application lock from waiting
-for space held by other producers waiting for that lock.
+part. This can limit how many callbacks run at once, especially with large
+part sizes. It keeps a callback that holds an application lock from waiting
+for space held by other callbacks waiting for that lock.
 
 Avoid waiting on another callback while holding a lock or other resource.
 Let each callback finish independently. The number of available slots

@@ -39,6 +39,32 @@ pub(super) struct Channel {
     /// necessarily run additional producer/consumer pairs concurrently.
     pub maximum: Option<usize>,
 }
+
+#[cfg(test)]
+impl super::Payload {
+    /// The control socket after the Python SDK requested a fixed count.
+    pub(crate) fn fixed_for_test(
+        progress: std::sync::Arc<crate::progress::Progress>,
+    ) -> (Self, UnixStream) {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let channel = Channel {
+            socket: Mutex::new(socket),
+            pipeline: false,
+            batch: true,
+            maximum: None,
+        };
+        (
+            Self::new(
+                channel.into(),
+                0,
+                Some(super::Slots::new(4, None)),
+                progress,
+            ),
+            peer,
+        )
+    }
+}
+
 impl Channel {
     pub fn connect(fd: RawFd) -> Result<Self> {
         // Take ownership before any helper can inherit the stream control socket.
