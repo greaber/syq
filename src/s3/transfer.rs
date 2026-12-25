@@ -1104,6 +1104,9 @@ impl Engine {
                 ..
             } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
+            self.tuning
+                .requests
+                .planned_downloads(whole, plan.iter().map(|job| job.size));
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -4212,7 +4215,7 @@ impl Engine {
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            self.source_head(&job.key, ask_checksums)
+            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
                 .await?
                 .map(|(object, _)| object)
                 .inspect(|object| self.learn(object, clock))
@@ -4945,8 +4948,11 @@ impl Engine {
             keep(&*record.lock().await);
         };
         let published = {
-            tokio::pin!(publishing, keep_later);
-            match select(publishing, keep_later).await {
+            // Only multipart downloads need this future. Pinning it inline
+            // across both awaits reserves its space (about 10 KiB) even for
+            // every small object waiting for its first request.
+            tokio::pin!(keep_later);
+            match select(Box::pin(publishing), keep_later).await {
                 Either::Left((published, _)) => published,
                 Either::Right(((), publishing)) => publishing.await,
             }

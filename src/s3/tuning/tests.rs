@@ -73,6 +73,173 @@ async fn unused_slots_do_not_count_as_requests_or_delay_the_first_increase() {
     assert_eq!(budget.limit(), 64);
 }
 
+/// Even a full window of successful downloads normally adds an eighth.
+/// Only a long queue of shared, round-trip-limited reads justifies more.
+#[tokio::test(start_paused = true)]
+async fn shared_reads_grow_faster_only_while_they_pay() {
+    let start = FAR_SMALL_REQUESTS;
+    let gradual = start + start / 8;
+    for (elapsed, shared, files, ceiling, all_small, last_body, expected) in [
+        (160, start, 30_000, 4096, true, Some(4096), start * 2),
+        (160, start, 30_000, 4096, false, Some(4096), gradual),
+        (160, 224, 2_048, 4096, true, Some(0), start * 2),
+        (160, 224, 2_048, 4096, true, None, gradual),
+        (160, 223, 2_048, 4096, true, Some(4096), gradual),
+        (160, start, 2_047, 4096, true, Some(4096), gradual),
+        (160, start, 30_000, 400, true, Some(4096), 400),
+        (160, start, u64::MAX, 4096, true, Some(4096), gradual),
+        (240, start, 30_000, 4096, true, Some(4096), gradual),
+        (160, 0, 30_000, 4096, true, Some(4096), gradual),
+    ] {
+        let budget = new_budget(None, Some(ceiling));
+        budget.configure(start, 4096, true);
+        let last = FIRST_TRIP + u64::from(!all_small);
+        budget.planned_downloads(files != u64::MAX, [4096, last].into_iter());
+        let control = Arc::new(ControlSamples::default());
+        control.observe(Duration::from_millis(150));
+        budget.follow(control, move || (u64::MAX, files));
+        let mut reads = Vec::new();
+        for _ in 0..start {
+            reads.push(budget.acquire().await);
+        }
+        tokio::time::advance(Duration::from_millis(elapsed)).await;
+        for (i, mut read) in reads.into_iter().enumerate() {
+            read.run(async {
+                sends("GET");
+                shared_read();
+                if i >= shared {
+                    // This read took another attempt on a separate connection.
+                    sends("GET");
+                }
+                attempted(Some(200), Duration::ZERO);
+            })
+            .await;
+            // A successful status can still be followed by a failed body.
+            if i + 1 != shared {
+                read.completed(4096);
+            } else if let Some(bytes) = last_body {
+                read.completed(bytes);
+            }
+        }
+        assert_eq!(
+            budget.limit(),
+            expected,
+            "{elapsed} ms, {shared} shared, {files} left, {all_small}, {last_body:?}"
+        );
+    }
+}
+
+fn small_download_budget() -> Arc<Budget> {
+    let budget = new_budget(None, None);
+    budget.configure(FAR_SMALL_REQUESTS, 4096, true);
+    budget.planned_downloads(true, [FIRST_TRIP].into_iter());
+    let control = Arc::new(ControlSamples::default());
+    control.observe(Duration::from_millis(150));
+    budget.follow(control, || (u64::MAX, 30_000));
+    budget
+}
+
+async fn shared_headers(mut read: Permit, complete: bool) {
+    read.run(async {
+        sends("GET");
+        shared_read();
+        attempted(Some(200), Duration::ZERO);
+    })
+    .await;
+    if complete {
+        read.completed(0);
+    }
+}
+
+async fn shared_window(budget: &Arc<Budget>, successful: usize, expected: usize) {
+    let mut reads = Vec::new();
+    for _ in 0..budget.limit() {
+        reads.push(budget.acquire().await);
+    }
+    tokio::time::advance(Duration::from_millis(160)).await;
+    for (i, read) in reads.into_iter().enumerate() {
+        shared_headers(read, i < successful).await;
+    }
+    assert_eq!(budget.limit(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_bodies_do_not_pay_for_a_jump_in_shared_reads() {
+    // At most as many bodies arrive as before doubling. Even if none
+    // arrive, a second such window confirms it's time to back off.
+    for successful in [0, 256] {
+        let budget = small_download_budget();
+        shared_window(&budget, 256, 512).await;
+        shared_window(&budget, successful, 512).await;
+        shared_window(&budget, successful, 256).await;
+        shared_window(&budget, 0, 256).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_bodies_do_not_pay_for_the_next_gradual_step_either() {
+    let budget = small_download_budget();
+    shared_window(&budget, 256, 512).await;
+    // Half again as many successes paid for the doubling. The smaller
+    // step which follows it only added failures.
+    shared_window(&budget, 384, 576).await;
+    shared_window(&budget, 384, 576).await;
+    shared_window(&budget, 384, 512).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_reads_still_outstanding_count_toward_the_average() {
+    let budget = small_download_budget();
+    let mut reads = Vec::new();
+    for _ in 0..256 {
+        reads.push(budget.acquire().await);
+    }
+    // Three quarters answer every 160 ms. The others have taken at
+    // least twice as long when the second set of answers comes in.
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_millis(160)).await;
+        for read in reads.drain(64..) {
+            shared_headers(read, true).await;
+        }
+        for _ in 0..192 {
+            reads.push(budget.acquire().await);
+        }
+    }
+    assert_eq!(budget.limit(), 288);
+}
+
+#[test]
+fn shared_reads_keep_gradual_growth_after_backoff_or_refusal() {
+    let mut policy = Policy {
+        growth: Growth::IfShared,
+        ..Policy::default()
+    };
+    let read = |policy: &mut Policy, limit, time| {
+        policy.decide(limit, 4096, sample(limit as f64, time), true)
+    };
+    let mut refused = policy;
+    refused.refused();
+    assert_eq!(read(&mut refused, 256, 1.), 288);
+    let mut raised = policy;
+    raised.double_to = Some(256);
+    assert_eq!(read(&mut raised, 256, 1.), 288);
+    // Even a clipped jump that's just over an eighth has to pay as a
+    // larger step. A 4% gain is too small for 13% more requests.
+    let mut clipped = policy;
+    assert_eq!(clipped.decide(256, 290, sample(256., 1.), true), 290);
+    let time = 290. / (256. * 1.04);
+    assert_eq!(read(&mut clipped, 290, time), 290);
+    assert!(read(&mut clipped, 290, time) < 290);
+    assert_eq!(read(&mut policy, 256, 1.), 512);
+    // At 25% more throughput this step would pay for gradual growth
+    // but falls short of what doubling needs.
+    assert_eq!(read(&mut policy, 512, 1.6), 512);
+    assert_eq!(read(&mut policy, 512, 1.6), 320);
+    assert_eq!(read(&mut policy, 320, 1.), 280);
+    assert_eq!(read(&mut policy, 280, 1.), 320);
+    assert_eq!(read(&mut policy, 320, 1.), 360);
+}
+
 #[test]
 fn growth_doubles_while_requests_fill_the_limit_and_keep_paying() {
     let mut policy = Policy::default();
