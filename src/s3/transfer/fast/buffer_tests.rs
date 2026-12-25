@@ -1675,6 +1675,40 @@ async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     assert_eq!(fixed.tuning.request_limit(), 6);
 }
 
+#[test]
+fn a_large_directory_on_disk_needs_only_an_empty_marker_for_upload() {
+    crate::raise_nofile();
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::write(temp.path().join("file"), [1; 4096]).unwrap();
+    std::fs::create_dir(temp.path().join("folder")).unwrap();
+    let engine = super::super::tests::engine(&[
+        "cp",
+        "--srcs-in",
+        temp.path().to_str().unwrap(),
+        "--to",
+        "s3://bucket",
+        "--into",
+        "backup",
+        "--resource-limits=s3-objects=512",
+    ]);
+    let mut plan = local::upload_plan(&engine.args).unwrap().sources;
+    let dir = plan
+        .iter_mut()
+        .find(|s| s.kind() == ObjectKind::Dir)
+        .unwrap();
+    // Independent of how the test filesystem stores directory entries.
+    dir.meta.len = 1 << 20;
+    let expected = engine.object_workers([4096, 0].into_iter()).unwrap();
+    assert!(expected.objects <= 512);
+    for workers in [
+        engine.upload_workers(&plan, &[]).unwrap(),
+        engine.upload_workers(&[], &plan).unwrap(),
+    ] {
+        assert_eq!(workers.objects, expected.objects);
+        assert_eq!(workers.ready, expected.ready);
+    }
+}
+
 /// Connections that deletions leave open must not make a count fail that
 /// was fine before them.
 #[test]

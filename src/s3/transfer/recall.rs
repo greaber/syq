@@ -234,7 +234,7 @@ impl Engine {
         }
         // The start of a long plan has enough of the files.
         let first = &plan[..plan.len().min(FIRST)];
-        let bytes: u64 = first.iter().map(|source| source.meta.len).sum();
+        let bytes: u64 = first.iter().map(Source::object_size).sum();
         let average = bytes / first.len().max(1) as u64;
         let most = fast::uploads_at_once(average, self.tuning.tigris());
         let seen = self.seen.get().filter(|seen| !seen.is_empty());

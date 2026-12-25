@@ -909,15 +909,7 @@ impl Engine {
             if self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
-            // With nothing left to copy, a worker count that the files would
-            // not allow is still refused, before anything is pruned.
-            let workers = if plan.is_empty() {
-                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
-            } else {
-                self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                    self.known(i, &plan[i].key)
-                })?
-            };
+            let workers = self.upload_workers(&plan, &unchanged)?;
             self.progress
                 .files_total
                 .store((plan.len() + unchanged.len()) as u64, Relaxed);
@@ -931,7 +923,7 @@ impl Engine {
                 .map(|source| source.meta.len)
                 .sum();
             for source in &plan {
-                largest = largest.max(source.meta.len);
+                largest = largest.max(source.object_size());
                 if source.kind() == ObjectKind::File {
                     let size = source.meta.len;
                     bytes += size;

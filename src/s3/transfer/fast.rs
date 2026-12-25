@@ -328,6 +328,23 @@ impl Engine {
         self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
     }
 
+    /// Budget the objects being sent. A directory can be the largest
+    /// entry on disk even though its marker has no payload.
+    pub(super) fn upload_workers(
+        &self,
+        plan: &[local::Source],
+        unchanged: &[local::Source],
+    ) -> Result<Concurrency> {
+        // Even with nothing left to copy, refuse an impossible worker
+        // count before anything is pruned.
+        if plan.is_empty() {
+            return self.batch_workers(unchanged.iter().map(local::Source::object_size), |_| None);
+        }
+        self.batch_workers(plan.iter().map(local::Source::object_size), |i| {
+            self.known(i, &plan[i].key)
+        })
+    }
+
     pub(super) fn batch_workers(
         &self,
         sizes: impl Iterator<Item = u64>,
