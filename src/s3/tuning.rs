@@ -1529,19 +1529,24 @@ impl Budget {
     /// far ahead of the service. Start by doubling the request count,
     /// then grow in eighths so a burst of replies need not open another
     /// thousand connections all at once.
-    pub fn configure_pipeline(&self, minimum: usize, ceiling: usize) {
+    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize) {
         let (initial, gradual) = small_object_requests(false);
         self.start(initial.max(minimum), ceiling, |control| {
             control.policy.settled = gradual;
-            control.policy.double_to = Some(1024);
+            control.policy.double_to = Some(1024 / services);
         });
+    }
+    /// The two services have independent request limits, but both can
+    /// release a batch of signed work on the same helper at once.
+    pub fn configure_signed_relay(&self, ceiling: usize) {
+        self.configure_pipeline(1, ceiling, 2);
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
     pub fn configure_callbacks(&self, objects: usize) {
         let current = self.limit();
         if objects > current {
-            self.configure_pipeline(current, objects.max(self.capacity()));
+            self.configure_pipeline(current, objects.max(self.capacity()), 1);
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {

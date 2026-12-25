@@ -88,6 +88,30 @@ fn growth_doubles_while_requests_fill_the_limit_and_keep_paying() {
 }
 
 #[test]
+fn a_batch_of_signatures_can_start_requests_on_both_services_at_once() {
+    let budget = Budget::new(None, Some(4096));
+    let policy = || {
+        let state = budget.state.lock().unwrap();
+        state.control.as_ref().unwrap().policy
+    };
+    budget.configure_signed_relay(4096);
+    let mut relay = policy();
+    assert_eq!(relay.observe(256, 4096, sample(256.0, 0.1)), 512);
+    assert_eq!(relay.observe(512, 4096, sample(512.0, 0.1)), 576);
+    budget.configure_callbacks(4096);
+    let mut callbacks = policy();
+    assert_eq!(callbacks.observe(512, 4096, sample(512.0, 0.1)), 1024);
+    assert_eq!(callbacks.observe(1024, 4096, sample(1024.0, 0.1)), 1152);
+
+    let limited = Budget::new(None, Some(7));
+    limited.configure_signed_relay(4096);
+    assert_eq!((limited.limit(), limited.capacity()), (7, 7));
+    let fixed = Budget::new(Some(11), None);
+    fixed.configure_signed_relay(4096);
+    assert_eq!((fixed.limit(), fixed.capacity()), (11, 11));
+}
+
+#[test]
 fn a_step_up_that_does_not_pay_is_undone_to_what_the_rate_needs() {
     let mut policy = Policy::default();
     assert_eq!(policy.observe(32, 4096, sample(32.0, 0.1)), 64);

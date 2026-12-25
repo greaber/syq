@@ -598,8 +598,8 @@ impl Engine {
             && single_request
             && largest <= tuning::PATH_BUFFER
         {
-            self.tuning.requests.configure_pipeline(1, capacity);
-            self.source_requests().configure_pipeline(1, capacity);
+            self.tuning.requests.configure_signed_relay(capacity);
+            self.source_requests().configure_signed_relay(capacity);
         } else if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
