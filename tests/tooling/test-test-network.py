@@ -25,8 +25,10 @@ class TestNetwork(unittest.TestCase):
         # No packet needs to leave the machine to test the boundary.
         probe = """
 import os, socket, sys
+from pathlib import Path
 assert os.stat('/proc/self/ns/net').st_ino != int(sys.argv[1])
-assert [name for _, name in socket.if_nameindex()] == ['lo']
+assert [name for _, name in socket.if_nameindex()
+        if int((Path("/sys/class/net") / name / "flags").read_text(), 16) & 1] == ['lo']
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen()
@@ -49,7 +51,9 @@ with socket.socket() as listener:
 
     def test_container_has_no_host_network_or_control_socket(self):
         with tempfile.TemporaryDirectory() as work:
-            command = container(Path(work))
+            directory = Path(work) / "fixtures"
+            directory.mkdir()
+            command = container(directory)
         self.assertEqual(command[command.index("--network") + 1], "none")
         self.assertNotIn("--privileged", command)
         self.assertFalse(any("docker.sock" in arg for arg in command))
@@ -69,11 +73,15 @@ with socket.socket() as listener:
                 if "nextest" in cmd:
                     self.assertIn("binaries-only", cmd)
                     return 0, bins
+                self.assertIn("metadata", cmd)
+                self.assertNotIn("--no-deps", cmd)
                 return 0, "{}"
             self.assertIn(cmd[0], ("docker", "unshare"))
             if cmd[0] == "docker":
                 self.assertIn("type=bind,src=/separate/build,dst=/separate/build,readonly", cmd)
                 self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+                for name in ("SYQ_DST_SEED", "SYQ_DST_ITERS", "SYQ_DIFF_SEED", "SYQ_DIFF_SEEDS"):
+                    self.assertEqual(cmd[cmd.index(name) - 1], "-e")
             if "list" in cmd:
                 return 0, listing
             return fail if cmd[0] == "docker" else 0, None
@@ -94,6 +102,15 @@ with socket.socket() as listener:
             self.assertIn("full", cmd)
             self.assertIn("--test-threads", cmd)
             self.assertIn("(test(example) | test(another))", cmd[cmd.index("-E") + 1])
+
+    def test_dependency_filter_and_clone_capable_filesystem(self):
+        expression = "deps(=syq) & package(=syq-expr)"
+        result, calls = self.run_rust({"name": "matches"}, "-E", expression)
+        self.assertEqual(result, 0)
+        for command in calls[2:]:
+            self.assertIn(expression, command[command.index("-E") + 1])
+        _, calls = self.run_rust({"sparse::a_sparse_source_is_cloned_in_place_too": "matches"})
+        self.assertEqual(calls[-1][0], "unshare")
 
     def test_exact_name_and_unmatched_filters(self):
         result, calls = self.run_rust({"mv::example": "matches", "remote::another": "mismatch"},

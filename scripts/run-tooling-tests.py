@@ -605,6 +605,12 @@ def main():
         return 0
     if sys.platform == "linux":
         selected = {test.name for test in tests}
+        # Starting rustup inside the namespace cannot install a missing
+        # toolchain. Resolve the checkout's pin before the temporary crates.
+        if selected & {"test-rust-test-timeouts.py", "test-release-readiness.py"}:
+            status = subprocess.call(["cargo", "--version"], cwd=ROOT)
+            if status:
+                return status
         manifests = []
         if "test-release-tools.py" in selected and not os.getenv("SYQ_RELEASE_TOOLS_SYQ"):
             manifests.append("Cargo.toml")

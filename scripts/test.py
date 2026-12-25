@@ -13,10 +13,11 @@ from test_network import ROOT, container, isolated
 from tooling import ForwardSignals, ToolError, report_errors
 
 # Docker blocks nested bind mounts and limits deep pathnames on some kernels.
-# The large sparse file test needs a real filesystem. A private network
-# namespace works for these tests, but mapping a single uid/gid there would
+# Keep sparse file and sandbox checks native too, so Docker's policies
+# cannot mask kernel behavior. Mapping a single uid/gid in a user namespace would
 # invalidate the ownership and ACL tests in the rest of the suite.
-NATIVE = (r"^data_safety::|^mv::|^rm::a_remote_removal_reports_each_entry_of_a_tree_nested_beyond_any_path$"
+NATIVE = (r"^data_safety::|^mv::|^sparse::|^sandbox::tests::live_linux::"
+          r"|^rm::a_remote_removal_reports_each_entry_of_a_tree_nested_beyond_any_path$"
           r"|^rm::removing_a_deep_tree_takes_no_more_stack_than_a_flat_one$"
           r"|^fsops::tests::a_connection_that_was_given_up_ends_its_long_requests$")
 
@@ -81,13 +82,17 @@ def main():
     # Only compile outside isolation. Test discovery executes the test binaries.
     bins = checked("cargo", "nextest", "list", "--locked", "--list-type", "binaries-only",
                    "--message-format", "json", *build)
-    meta = checked("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps")
+    # Dependency filters (deps and rdeps) need the resolved Cargo graph.
+    meta = checked("cargo", "metadata", "--locked", "--format-version", "1", "--all-features")
     with tempfile.TemporaryDirectory(prefix="syq-tests-") as work:
-        directory = Path(work)
-        directory.chmod(0o755)
+        directory = Path(work) / "fixtures"
+        directory.mkdir()
         (directory / "bins.json").write_text(bins)
         (directory / "meta.json").write_text(meta)
         mounts = [(nextest, "/nextest")]
+        jq = shutil.which("jq")
+        if jq:
+            mounts.append((Path(jq).resolve(), "/tools/jq"))
         paths = json.loads(bins)["rust-build-meta"]
         for key in ("target-directory", "build-directory"):
             path = Path(paths[key])
@@ -95,6 +100,8 @@ def main():
                 mounts.append((path, path))
         docker = container(directory, mounts=mounts, options=[
             "-e", "NEXTEST_DOUBLE_SPAWN=0", "-e", "NEXTEST_TEST_THREADS", "-e", "NEXTEST_PROFILE",
+            "-e", "RUST_BACKTRACE", "-e", "SIM",
+            "-e", "SYQ_DST_SEED", "-e", "SYQ_DST_ITERS", "-e", "SYQ_DIFF_SEED", "-e", "SYQ_DIFF_SEEDS",
         ])
 
         def command(verb, base, *flags):

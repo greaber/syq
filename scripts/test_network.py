@@ -15,7 +15,7 @@ def isolated(command):
         "unshare", "--map-current-user", "--keep-caps", "--net", "--mount",
         "--propagation", "private", "sh", "-ec", r"""
             ip link set lo up
-            test "$(ip -o link show | wc -l)" = 1
+            test "$(ip -o link show up | wc -l)" = 1
             mount -t tmpfs -o nosuid,nodev,size=1M tmpfs /run
             printf '127.0.0.1 localhost\n::1 localhost\n' >/run/hosts
             printf 'hosts: files dns\npasswd: files\ngroup: files\n' >/run/nsswitch
@@ -44,18 +44,27 @@ def container(directory, *, mounts=(), options=(), network="none"):
         "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
     (directory / "group").write_text(
         f"root:x:0:\nusers:x:{extra}:user\nuser:x:{gid}:user\nnogroup:x:65534:\n")
+    # Match the host's temporary filesystem for clone, sparse file and
+    # allocation tests. The enclosing TemporaryDirectory is private.
+    scratch = directory.parent / "scratch"
+    scratch.mkdir()
+    scratch.chmod(0o1777)
     command = [
         "docker", "run", "--rm", "--init", "--network", network,
         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--user", f"{uid}:{gid}", "--group-add", str(extra), "--ulimit", "nofile=65536:65536",
-        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=10g",
+        "--mount", f"type=bind,src={scratch},dst=/tmp",
         "--tmpfs", "/var/tmp:rw,exec,nosuid,nodev,size=128m",
         "-w", str(ROOT), "-e", "HOME=/tmp/user", "-e", "USER=user", "-e", "LANG=C.UTF-8",
-        "-e", "SHELL=/bin/sh", "-e", "PATH=/usr/bin:/usr/sbin:/bin", "-e", "GITHUB_ACTIONS",
+        "-e", "SHELL=/bin/sh", "-e", "PATH=/tools:/python/bin:/usr/bin:/usr/sbin:/bin", "-e", "GITHUB_ACTIONS",
     ]
     volumes = [(ROOT, ROOT), (directory, "/fixtures"),
                (directory / "passwd", "/etc/passwd"), (directory / "group", "/etc/group")]
-    for path in ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/share",
+    # Preserve setup.sh's interpreter, including its standard library.
+    python = Path(sys.executable).resolve()
+    if not python.is_relative_to("/usr/bin"):
+        volumes.append((python.parent.parent, "/python"))
+    for path in ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/alternatives",
                  "/bin", "/lib", "/lib64"):
         if Path(path).exists():
             volumes.append((Path(path).resolve(), path))

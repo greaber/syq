@@ -73,19 +73,16 @@ def linux_checks(binary, server, children):
     # Join the server's loopback-only network. Neither process has a route to
     # the host or the Internet. No Docker socket or host ports are needed.
     with tempfile.TemporaryDirectory(prefix="syq-s3-") as work:
-        directory = Path(work)
-        directory.chmod(0o755)
+        directory = Path(work) / "fixtures"
+        directory.mkdir()
         source = Path(binary).resolve(strict=True)
-        python = Path(sys.executable).resolve()
         mounts = [(source, "/candidate")]
-        if not python.is_relative_to("/usr/bin"):
-            mounts.append((python.parent.parent, python.parent.parent))
         options = ["-e", "AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000"]
         for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION",
                      "AWS_EC2_METADATA_DISABLED", "SYQ_TEST_BUCKET", "SYQ_S3_TEST_TIMEOUT"):
             options.extend(["-e", name])
         command = container(directory, mounts=mounts, network=f"container:{server}", options=options)
-        status, _ = children.run(*command, str(python), "-B", __file__, "--inside", "/candidate")
+        status, _ = children.run(*command, "python3", "-B", str(ROOT / "scripts/test-s3.py"), "--inside", "/candidate")
         return status
 
 
@@ -99,7 +96,8 @@ def main():
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
-        if [name for _, name in socket.if_nameindex()] != ["lo"]:
+        if any(int((Path("/sys/class/net") / name / "flags").read_text(), 16) & 1
+               for _, name in socket.if_nameindex() if name != "lo"):
             raise SystemExit("S3 checks require an isolated loopback interface")
         children = ForwardSignals()
         create_bucket(args.binary, children)

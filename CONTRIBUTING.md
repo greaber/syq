@@ -191,6 +191,10 @@ user namespaces enabled. Docker runs the binaries with the host's system
 libraries and tools. Tests for bind mounts, deep paths and sparse files
 use a separate network namespace on the host. A setup failure stops the
 run. The first run may download a pinned base image and build dependencies.
+If `unshare` reports `Operation not permitted`, check whether the host permits
+unprivileged user namespaces and mounts. Ubuntu's AppArmor policy can restrict
+these even when Docker works. Use a Linux VM that permits them for testing
+if your host does not. The test scripts do not change host policy.
 
 ```sh
 scripts/test.py
@@ -238,8 +242,9 @@ plus `tests/rsync-compat/harness_test.py`. Use `--quick` for the inexpensive gro
 that needs no builds or external services, or `--group NAME...` for the groups
 that CI selects by changed path. The runner keeps each test's output
 visible and reports all failures. Use `--list` (optionally with `--quick` or
-`--group`) to see what it will run, or run an individual file for a focused check. On Linux the runner
-isolates each test's network. Cargo dependency downloads and registry package
+`--group`) to see what it will run. To isolate a single file, use
+`scripts/test_network.py python3 tests/tooling/test-test-network.py`.
+On Linux the runner isolates each test's network. Cargo dependency downloads and registry package
 assembly run outside isolation. Run the full suite from a clean checkout.
 
 Add ordinary tooling tests to that directory and to a group in `GROUPS` in
