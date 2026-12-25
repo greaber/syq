@@ -237,10 +237,27 @@ impl Connection {
         self.works.load(Ordering::Relaxed)
     }
 
-    fn end_now(&self) {
-        self.outdated.store(true, Ordering::Relaxed);
-        self.ended.store(true, Ordering::Relaxed);
-        (self.end)();
+    /// Returns whether this ended it. The state has to be locked, or its worker could
+    /// begin with something meanwhile for which it must not be ended.
+    fn end_if_possible(&self) -> bool {
+        let ends = self.can_end.load(Ordering::Relaxed) && !self.was_ended();
+        if ends {
+            self.outdated.store(true, Ordering::Relaxed);
+            self.ended.store(true, Ordering::Relaxed);
+            (self.end)();
+        }
+        ends
+    }
+}
+
+/// Whether the worker of `connection` should have left it, since the other kind is
+/// faster.
+fn is_left_over(stage: &Stage, connection: &Connection) -> bool {
+    match (stage, connection.kind) {
+        (Stage::Settled(Kind::Tcp), Kind::Udp) => connection.is_working(),
+        // Its worker may not even have got to work.
+        (Stage::Settled(Kind::Udp), Kind::Tcp) => true,
+        _ => false,
     }
 }
 
@@ -359,11 +376,10 @@ impl Comparison {
     pub(super) fn can_end(&self, connection: &Connection, can: bool) {
         let state = self.state.lock().unwrap();
         connection.can_end.store(can, Ordering::Relaxed);
-        // A worker can take long to set up its connections. Nobody else ends one that
-        // turns out to be of the wrong kind so late, and it may be stuck.
-        let is_late = matches!(state.stage, Stage::Settled(faster) if faster != connection.kind);
-        if can && is_late && state.seen_off && !connection.was_ended() {
-            connection.end_now();
+        // A worker can take long to set up its connections, and nobody else looks after
+        // them by then.
+        if state.seen_off && is_left_over(&state.stage, connection) {
+            connection.end_if_possible();
         }
     }
 
@@ -670,10 +686,17 @@ impl Comparison {
     }
 
     /// Once they have settled for one kind, give workers the time to leave the last
-    /// connections of the other one.
+    /// connections of the other one. Then end those that are left, now or as soon as
+    /// they can be ended.
     pub(super) fn see_off(&self, clock: &mut impl Clock, times: &Times) {
         self.watch(clock, times, 2 * SETTLING);
-        self.state.lock().unwrap().seen_off = true;
+        let mut state = self.state.lock().unwrap();
+        state.seen_off = matches!(state.stage, Stage::Settled(_));
+        for connection in state.connections.iter().filter_map(Weak::upgrade) {
+            if is_left_over(&state.stage, &connection) {
+                connection.end_if_possible();
+            }
+        }
     }
 
     /// End the connections whose workers take too long to leave them, for the time
@@ -689,10 +712,7 @@ impl Comparison {
                 (Stage::Trying(trial), Kind::Udp) => {
                     works && (told || trial.all || trial.changing > 0)
                 }
-                (Stage::Settled(Kind::Tcp), Kind::Udp) => works,
-                // Its worker may not even have got to work.
-                (Stage::Settled(Kind::Udp), Kind::Tcp) => true,
-                _ => false,
+                _ => is_left_over(stage, &connection),
             };
             if !is_due {
                 connection.overdue.store(0, Ordering::Relaxed);
@@ -700,8 +720,7 @@ impl Comparison {
             }
             let passed = passed.as_millis() as u64;
             let since = connection.overdue.fetch_add(passed, Ordering::Relaxed) + passed;
-            let can_end = connection.can_end.load(Ordering::Relaxed) && !connection.was_ended();
-            if since < SETTLING.as_millis() as u64 || !can_end {
+            if since < SETTLING.as_millis() as u64 || !connection.end_if_possible() {
                 continue;
             }
             if let Stage::Trying(trial) = stage {
@@ -710,7 +729,6 @@ impl Comparison {
                     trial.workers.push(connection.worker);
                 }
             }
-            connection.end_now();
         }
     }
 
@@ -866,6 +884,8 @@ mod tests {
         tcp_tried: usize,
         tcp_takes: Duration,
         tcp_dies: Option<Duration>,
+        /// The second one to try it takes so much longer to connect.
+        second_takes: Duration,
         /// Those that try TCP wait for an answer before they get to work.
         tcp_sticks: bool,
         /// From when to when no worker has a connection over UDP.
@@ -903,6 +923,7 @@ mod tests {
                 tcp_tried: 0,
                 tcp_takes: Duration::ZERO,
                 tcp_dies: None,
+                second_takes: Duration::ZERO,
                 tcp_sticks: false,
                 udp_reopens: Duration::ZERO..Duration::ZERO,
                 ends_from: Duration::ZERO,
@@ -941,7 +962,10 @@ mod tests {
                 turn = false;
             }
             let tcp = turn || self.comparison.is_udp_ruled_out();
-            let takes = 4 * self.round_trip + self.tcp_takes * u32::from(turn);
+            let mut takes = 4 * self.round_trip + self.tcp_takes * u32::from(turn);
+            if turn && self.tcp_tried == 2 {
+                takes += self.second_takes;
+            }
             Worker {
                 kind: if tcp { Kind::Tcp } else { Kind::Udp },
                 delivered: Arc::default(),
@@ -1770,6 +1794,31 @@ mod tests {
             }
         }
         assert!(untaken > 0);
+    }
+
+    /// The comparison may be over by then, or about to be.
+    #[test]
+    fn a_connection_that_opens_late_and_is_stuck_is_ended_as_well() {
+        for twentieths in 0..800 {
+            let comparison = Comparison::default();
+            let limits = Limits::new(10.0, NONE, 50.0, NONE);
+            let mut copy = Copy::new(&comparison, limits, 2, &[20e6; 2]);
+            (copy.tcp_sticks, copy.block) = (true, Duration::from_millis(100));
+            copy.second_takes = Duration::from_millis(50 * twentieths);
+            copy.wait(Duration::from_secs(1));
+            compare(&comparison, &mut copy);
+            let times = Times::new(copy.round_trip, false);
+            comparison.see_off(&mut copy, &times);
+            let opens = copy.workers.iter().map(|worker| worker.opens).max();
+            let settled = copy.now();
+            while copy.done.is_none() && copy.now() < Duration::from_secs(1000) {
+                copy.wait(TICK);
+            }
+            // Over UDP, all of it takes four seconds.
+            let most = settled.max(opens.unwrap_or_default()) + Duration::from_secs(5);
+            let name = format!("{:?} longer", copy.second_takes);
+            assert!(copy.now() < most, "{name}: {:?}", copy.now());
+        }
     }
 
     /// It takes a moment before it gets to work.
