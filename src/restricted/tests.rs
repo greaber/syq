@@ -10228,7 +10228,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         open_noatime: true,
     };
     let configuration = |selection, sparse| Request::ConfigurePreservation {
-        narrow_new_directories: false,
+        follows_rsync: false,
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
@@ -10292,7 +10292,7 @@ fn signed_grants_authorize_only_their_inode_metadata() {
         .is_err());
     // The receiver's own creation rules are not the sender's to choose.
     let mut rsync_directories = Request::ConfigurePreservation {
-        narrow_new_directories: true,
+        follows_rsync: true,
         own_links: false,
         skips_unmet_conditions: false,
         unchecked_keep: false,
@@ -16286,7 +16286,7 @@ fn restricted_receivers_refuse_unchecked_keeps() {
         selection: Default::default(),
         sparse: false,
         destination: true,
-        narrow_new_directories: false,
+        follows_rsync: false,
         own_links: false,
         skips_unmet_conditions: true,
         unchecked_keep: true,
@@ -17308,7 +17308,7 @@ fn a_write_sent_again_takes_nothing_back() {
                     selection: Default::default(),
                     sparse,
                     destination: true,
-                    narrow_new_directories: false,
+                    follows_rsync: false,
                     own_links: false,
                     skips_unmet_conditions: false,
                     unchecked_keep: false,

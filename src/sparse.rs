@@ -36,7 +36,8 @@ pub(crate) enum ExtentScan {
 pub(crate) fn extent_unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS)
+        // HFS+ answers `F_PUNCHHOLE` with the last.
+        Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::ENOTTY)
     )
 }
 
@@ -297,6 +298,11 @@ fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Resul
 #[derive(Clone, Copy)]
 pub(crate) enum HoleWrite {
     Punch,
+    /// A hole if the filesystem has them and it is not shorter than `least`, or else
+    /// zeros. At the end of a file, neither sets the length.
+    Keep {
+        least: u64,
+    },
     #[cfg(target_os = "linux")]
     AllocateZeros {
         xfs: bool,
@@ -326,7 +332,24 @@ fn xfs_write_zeros(len: u64, remainder: &mut u64) -> bool {
     }
 }
 
+/// How long a hole has to be to be made. NFS writes out the whole file before that and
+/// waits for the server's disk, so zeros take less time than a short one. A higher limit
+/// would fill much of the long holes too, which arrive in pieces.
+pub(crate) fn least_hole(_file: &File) -> u64 {
+    #[cfg(target_os = "linux")]
+    if crate::fsops::on_nfs(_file) {
+        return 256 << 10;
+    }
+    0
+}
+
 impl HoleWrite {
+    pub(crate) fn keep(file: &File) -> Self {
+        Self::Keep {
+            least: least_hole(file),
+        }
+    }
+
     pub(crate) fn dense(_file: &File) -> Self {
         #[cfg(target_os = "linux")]
         if let Some(kind) = crate::fsops::zero_range_file_system(_file) {
@@ -341,6 +364,7 @@ impl HoleWrite {
         RangeWriter {
             file,
             mode: self,
+            limit: None,
             #[cfg(target_os = "linux")]
             remainder: XFS_TRANSITION / 2,
             #[cfg(target_os = "macos")]
@@ -373,6 +397,8 @@ fn before_request() {
 pub(crate) struct RangeWriter<'a> {
     file: &'a File,
     mode: HoleWrite,
+    /// `punch_limit`, once that is known.
+    limit: Option<u64>,
     #[cfg(target_os = "linux")]
     remainder: u64,
     #[cfg(target_os = "macos")]
@@ -465,6 +491,20 @@ impl RangeWriter<'_> {
                     result => result.map(|()| 0),
                 };
             }
+            HoleWrite::Keep { least } => {
+                if len >= least {
+                    // The limit can only grow meanwhile, by what this request itself writes.
+                    let limit = match self.limit {
+                        Some(limit) => limit,
+                        None => *self.limit.insert(punch_limit(file)?),
+                    };
+                    if make_hole(file, offset, end, limit)? {
+                        return Ok(0);
+                    }
+                }
+                self.finish_write(write_zeros_at(file, offset, len))?;
+                return Ok(len);
+            }
             HoleWrite::Punch => {}
         }
         let block = block_size(file)?;
@@ -487,6 +527,15 @@ impl RangeWriter<'_> {
             self.finish_write(write_zeros_at(file, aligned_end, end - aligned_end))?;
         }
         Ok(len - (aligned_end - aligned_start))
+    }
+
+    /// See that the file reaches to `end`, which a hole there leaves open. Unlike setting the
+    /// length, this cannot cut off what another worker writes further on.
+    pub(crate) fn reach(&mut self, end: u64) -> io::Result<()> {
+        if end > self.file.metadata()?.len() {
+            self.file.write_all_at(&[0], end - 1)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn write_plan(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
@@ -665,7 +714,7 @@ fn block_size(file: &File) -> io::Result<u64> {
 /// The first offset where a punch is unnecessary. The caller establishes
 /// the final length separately, including for a trailing hole.
 #[cfg(target_os = "linux")]
-fn punch_limit(file: &File) -> io::Result<u64> {
+pub(crate) fn punch_limit(file: &File) -> io::Result<u64> {
     // XFS speculatively allocates blocks beyond EOF on growth. A punch
     // there frees those unwritten extents without changing the length.
     let (_, traits) = crate::fsops::opened_file_system(file)?;
@@ -679,13 +728,63 @@ fn punch_limit(file: &File) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn punch_limit(_: &File) -> io::Result<u64> {
+pub(crate) fn punch_limit(_: &File) -> io::Result<u64> {
     // APFS accepts punches across and beyond EOF. Punch even fresh
     // ranges to clear delayed zero allocations.
     Ok(u64::MAX)
 }
 
+/// Make a hole of what the file has in `offset..end`, which then reads as zeros. `limit` is
+/// its `punch_limit`. Returns whether the filesystem could and had the room that even this
+/// can take.
+pub(crate) fn make_hole(file: &File, offset: u64, end: u64, limit: u64) -> io::Result<bool> {
+    if offset >= limit {
+        return Ok(true);
+    }
+    // Old bytes that end inside a block are cleared with all of it.
+    let end = end.min(limit.checked_next_multiple_of(4096).unwrap_or(limit));
+    // Linux clears the parts of blocks at the ends itself.
+    let block = if cfg!(target_os = "macos") {
+        block_size(file)?
+    } else {
+        1
+    };
+    let start = offset.next_multiple_of(block).min(end);
+    let stop = (end - end % block).max(start);
+    if start < stop {
+        #[cfg(target_os = "linux")]
+        let refused = crate::fsops::test_fallocate_errno();
+        #[cfg(not(target_os = "linux"))]
+        let refused = None;
+        let punched = match refused {
+            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+            None => try_punch(file, start, stop - start),
+        };
+        match punched {
+            Err(error) if extent_unsupported(&error) => return Ok(false),
+            #[cfg(target_os = "linux")]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+                // As in a local copy that fills holes (`SourceHoles`).
+                return crate::fsops::check_written(file).map(|()| false);
+            }
+            punched => punched?,
+        }
+    }
+    write_zeros_at(file, offset, start - offset)?;
+    write_zeros_at(file, stop, end - stop)?;
+    Ok(true)
+}
+
 fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    try_punch(file, offset, len).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("sparse hole creation failed at {offset} for {len} bytes: {error}"),
+        )
+    })
+}
+
+fn try_punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
     let offset = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
     let len = i64::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
     #[cfg(target_os = "linux")]
@@ -710,11 +809,7 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if result == 0 {
         Ok(())
     } else {
-        let error = io::Error::last_os_error();
-        Err(io::Error::new(
-            error.kind(),
-            format!("sparse hole creation failed at {offset} for {len} bytes: {error}"),
-        ))
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -1187,7 +1282,13 @@ mod tests {
     }
     #[test]
     fn extent_unsupported_recognizes_platform_errnos() {
-        for errno in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+        for errno in [
+            libc::EINVAL,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOTTY,
+        ] {
             assert!(
                 extent_unsupported(&io::Error::from_raw_os_error(errno)),
                 "errno {errno}"

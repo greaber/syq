@@ -4140,7 +4140,7 @@ impl RestrictedAuthority {
             Request::ConfigurePreservation {
                 selection,
                 sparse,
-                narrow_new_directories,
+                follows_rsync,
                 unchecked_keep,
                 ..
             } => {
@@ -4148,7 +4148,7 @@ impl RestrictedAuthority {
                 if *unchecked_keep {
                     bail!("a restricted receiver keeps existing files atomically");
                 }
-                if *narrow_new_directories
+                if *follows_rsync
                     || (*sparse && !self.rules.copy.options.sparse)
                     || !self.rules.copy.options.allows(*selection)
                 {

@@ -896,6 +896,8 @@ pub struct FsOps {
     /// A new directory whose mode lacks owner access, as `syq rsync` creates
     /// one, gets that mode only after its contents.
     narrow_new_directories: bool,
+    /// The holes of a source are filled, as `syq rsync` does it without `-S`.
+    fills_holes: bool,
     /// What this receiver's lookups for the planner find, kept for a
     /// restricted receiver's authority (`lookups::PlanningLookups`).
     planning_lookups: Option<Arc<lookups::PlanningLookups>>,
@@ -1378,6 +1380,7 @@ impl FsOps {
             receiver_directories: Default::default(),
             inplace_parents: Default::default(),
             narrow_new_directories: false,
+            fills_holes: false,
             planning_lookups: None,
             skips_unmet_conditions: false,
             unchecked_keep: false,

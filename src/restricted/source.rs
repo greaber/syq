@@ -484,7 +484,7 @@ impl SourceConnection {
             selection: policy.preservation,
             sparse: policy.sparse,
             destination: false,
-            narrow_new_directories: false,
+            follows_rsync: false,
             own_links: false,
             skips_unmet_conditions: false,
             unchecked_keep: false,

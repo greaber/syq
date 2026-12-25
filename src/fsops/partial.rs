@@ -110,11 +110,12 @@ struct SourceHoles<'a> {
     spans: crate::sparse::Spans,
     /// Holes stay holes. Otherwise the copy gets room for them.
     keep: bool,
-    /// The copy is written at its final name. It gets room hole by hole, so that one that
-    /// fails does not leave a file with more room than it is long.
+    /// The copy is written at its final name, where a hole can have to replace old bytes. It
+    /// gets room hole by hole, so that one that fails does not leave a file with more room
+    /// than it is long.
     in_place: bool,
-    /// Up to here it then has old bytes, which a hole has to replace.
-    old_len: u64,
+    /// Holes that are shorter are read and written there (`sparse::least_hole`).
+    least: u64,
     /// There is no room to be had without writing: all is read and written.
     dense: bool,
 }
@@ -138,6 +139,12 @@ impl SourceHoles<'_> {
             }
             span => span.with_context(|| format!("find the data of {source}"))?,
         };
+        let span = match span {
+            crate::sparse::Span::Hole(end) if end - at < self.least => {
+                crate::sparse::Span::Data(end)
+            }
+            span => span,
+        };
         if let crate::sparse::Span::Hole(end) = span {
             #[cfg(debug_assertions)]
             test_race_barrier(
@@ -146,10 +153,12 @@ impl SourceHoles<'_> {
                 "local copy at a hole",
             )?;
             let has_room = if self.keep {
-                // Old bytes that end inside a block are cleared with all of it.
-                let old = end.min(self.old_len.next_multiple_of(4096));
-                let mut output = crate::sparse::HoleWrite::Punch.writer(output);
-                output.gap(at, old.saturating_sub(at)).map(|_| true)
+                if self.in_place {
+                    crate::sparse::punch_limit(output)
+                        .and_then(|limit| crate::sparse::make_hole(output, at, end, limit))
+                } else {
+                    Ok(true)
+                }
             } else if self.in_place {
                 match allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at) {
                     // Zeros may still fit into the old blocks. But it can also have been
@@ -1778,8 +1787,21 @@ impl FsOps {
             // Before anything is hashed, too.
             keep_reusable(&output, unit_start(reusable), true)?;
         }
+        // What is a hole in an old file with holes stays one. On macOS that would take
+        // requests that not every filesystem knows.
+        let holes = match &input {
+            Some(donor) if !self.fills_holes && cfg!(target_os = "linux") => {
+                let donor = donor.metadata()?;
+                donor.blocks().saturating_mul(512) < donor.len()
+            }
+            _ => false,
+        };
         if basis_size.unwrap_or(0) == 0 && !cloned {
-            self.preallocate_new_partial(&output, len)?;
+            if holes {
+                crate::sparse::set_len(&output, len)?;
+            } else {
+                self.preallocate_new_partial(&output, len)?;
+            }
         }
         // A cached donor can disappear or become unsuitable before opening.
         // Freshly allocated zeros are not old copy data worth scanning.
@@ -1829,7 +1851,7 @@ impl FsOps {
                             "SYQ_TEST_REUSE_CONTINUE_FILE",
                             "reuse buffered bytes",
                         )?;
-                        if self.sparse {
+                        if self.sparse || holes {
                             crate::sparse::write_at(&output, bytes, off, false)
                         } else {
                             output.write_all_at(bytes, off)
@@ -2356,13 +2378,17 @@ impl FsOps {
         let has_holes = has_holes && !cloned;
         // Otherwise a staged copy gets room for the whole file. That takes no longer than for
         // one hole. Later XFS would count twice what is written by then, and also what it
-        // sets aside for a file that grows.
-        let keeps_holes = self.sparse;
-        let reserved = !has_holes
-            || keeps_holes
-            || inplace
-            || allocate(&d, libc::FALLOC_FL_KEEP_SIZE, 0, size)
-                .with_context(|| format!("write {}", target_label.display()))?;
+        // sets aside for a file that grows. That would also stay in the holes.
+        let keeps_holes = self.sparse || !self.fills_holes;
+        let dense = if !has_holes || inplace {
+            false
+        } else if keeps_holes {
+            ensure_copy_length(&d, size)?;
+            false
+        } else {
+            !allocate(&d, libc::FALLOC_FL_KEEP_SIZE, 0, size)
+                .with_context(|| format!("write {}", target_label.display()))?
+        };
         let mut holes = has_holes.then(|| SourceHoles {
             source: &s,
             source_label: &source_label,
@@ -2371,8 +2397,12 @@ impl FsOps {
             spans: Default::default(),
             keep: keeps_holes,
             in_place: inplace,
-            old_len,
-            dense: !reserved,
+            least: if inplace && keeps_holes {
+                crate::sparse::least_hole(&d)
+            } else {
+                0
+            },
+            dense,
         });
         while remaining > 0 && !userspace_fallback {
             let at = size - remaining;
@@ -2380,7 +2410,11 @@ impl FsOps {
                 None => remaining,
                 // The kernel gets the start, data or not: if it refuses that, nothing is
                 // written yet.
-                Some(_) if at == 0 => size.min(crate::read_ahead::BLOCK),
+                Some(_) if at == 0 => size.min(if keeps_holes {
+                    4096
+                } else {
+                    crate::read_ahead::BLOCK
+                }),
                 Some(holes) => match holes.next(at, &d, pace.as_mut())? {
                     crate::sparse::Span::Data(end) => end - at,
                     crate::sparse::Span::Hole(end) => {
@@ -2499,7 +2533,7 @@ impl FsOps {
 
         if userspace_fallback {
             // Reserve before writing as the range path would.
-            if cross_fs && previously_ranged {
+            if cross_fs && previously_ranged && !(has_holes && keeps_holes) {
                 reserve_stream_space(&d, destination_fs, size)?;
             }
             // Keep every complete block of a successful clone. A refused
@@ -3704,7 +3738,12 @@ impl FsOps {
         self.check_sparse_payload(len, extents, hash)?;
         let sparse = self.sparse;
         let units = self.writes_units_at_once();
+        // APFS fills holes when a file grows, as one can that is written in place.
+        let fills_holes = self.fills_holes || inplace && cfg!(target_os = "macos");
         self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            if !fills_holes {
+                file.keep_holes();
+            }
             let len = len + padding as u64;
             file.write_sparse_range_at(off, len, extents, sparse, inplace, units)
         })
@@ -4468,7 +4507,7 @@ impl FsOps {
                 selection,
                 sparse,
                 destination,
-                narrow_new_directories,
+                follows_rsync,
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,
@@ -4481,7 +4520,8 @@ impl FsOps {
                 validation.map(|()| {
                     self.inode_preservation = *selection;
                     self.sparse = *sparse;
-                    self.narrow_new_directories = *narrow_new_directories;
+                    self.narrow_new_directories = *follows_rsync;
+                    self.fills_holes = *follows_rsync && !*sparse;
                     self.skips_unmet_conditions = *skips_unmet_conditions;
                     self.unchecked_keep = *unchecked_keep;
                     if *own_links {
@@ -5960,6 +6000,11 @@ fn skip_nfs_preallocation(traits: FileSystemTraits) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn on_nfs(file: &File) -> bool {
+    opened_file_system(file).is_ok_and(|(_, traits)| skip_nfs_preallocation(traits))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn zero_range_file_system(file: &File) -> Option<u32> {
     let (_, traits) = opened_file_system(file).ok()?;
     let supported = traits.file_system_type != 0
@@ -5984,12 +6029,12 @@ pub(crate) fn fallocate_at(file: &File, mode: i32, offset: i64, len: i64) -> io:
 thread_local! {
     /// Fails the preallocations this thread makes with this error, as
     /// `SYQ_TEST_FALLOCATE_ERRNO` does for a whole process.
-    pub(super) static FALLOCATE_ERRNO: std::cell::Cell<Option<i32>> =
+    pub(crate) static FALLOCATE_ERRNO: std::cell::Cell<Option<i32>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
-pub(super) fn test_fallocate_errno() -> Option<i32> {
+pub(crate) fn test_fallocate_errno() -> Option<i32> {
     #[cfg(test)]
     if let Some(errno) = FALLOCATE_ERRNO.get() {
         return Some(errno);
@@ -6004,7 +6049,7 @@ pub(super) fn test_fallocate_errno() -> Option<i32> {
 }
 
 #[cfg(all(target_os = "linux", not(any(test, debug_assertions))))]
-pub(super) fn test_fallocate_errno() -> Option<i32> {
+pub(crate) fn test_fallocate_errno() -> Option<i32> {
     None
 }
 
