@@ -372,7 +372,7 @@ impl HandedConnection {
 
     /// Tell the process that handed this connection over how it ended, so
     /// that it exits as a process serving the connection itself would have.
-    pub(crate) fn report_end(mut control: TrackedStream, result: &Result<()>) {
+    pub(crate) fn report_end(mut control: impl Write, result: &Result<()>) {
         let mut ending = Vec::new();
         match result {
             Ok(()) => ending.push(CONNECTION_ENDED),

@@ -63,6 +63,8 @@ fn connect_registered(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Opening {
     pub configuration: Configuration,
+    /// Applied by the process making the provider connection.
+    pub provider_rate: u64,
     /// The command's `--s3-header` and `--s3-write-header` values, which the
     /// server sends with its own requests. They can hold secrets such as an
     /// encryption key, so they travel here rather than on the server's
@@ -80,11 +82,13 @@ pub(crate) fn serve_started_copy(
     signer: &Signer,
     headers: Vec<(String, String)>,
     write_headers: Vec<(String, String)>,
+    provider_rate: u64,
 ) -> Result<Option<String>> {
     write_message(
         stream,
         &Opening {
             configuration: signer.configuration.clone(),
+            provider_rate,
             headers,
             write_headers,
         },
@@ -101,11 +105,13 @@ pub(crate) fn serve_relay(
     headers: Vec<(String, String)>,
     write_headers: Vec<(String, String)>,
     source_headers: Vec<(String, String)>,
+    rates: (u64, u64),
 ) -> Result<Option<String>> {
     write_message(
         stream,
         &Opening {
             configuration: destination.configuration.clone(),
+            provider_rate: rates.0,
             headers,
             write_headers,
         },
@@ -114,6 +120,7 @@ pub(crate) fn serve_relay(
         stream,
         &Opening {
             configuration: source.configuration.clone(),
+            provider_rate: rates.1,
             headers: source_headers,
             write_headers: Vec::new(),
         },
@@ -692,6 +699,7 @@ mod pipeline_tests {
                 "laptop",
                 &Opening {
                     configuration: Signer::fixture(approval()).configuration,
+                    provider_rate: 0,
                     headers: vec![("x-amz-storage-class".into(), "STANDARD_IA".into())],
                     write_headers: vec![],
                 },
@@ -827,6 +835,7 @@ mod pipeline_tests {
                 "laptop",
                 &Opening {
                     configuration: Signer::fixture(approval()).configuration,
+                    provider_rate: 0,
                     headers: vec![],
                     write_headers: vec![],
                 },

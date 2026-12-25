@@ -2431,11 +2431,11 @@ fn run_remote(
         "SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST",
         coordinator_target.clone(),
     ));
-    if args.copy_policy.moving {
-        // A move's copy runs as this machine's syq planned it: options a
-        // server's environment adds, such as --dry-run or --where, would
-        // change it unseen before `syq mv` removes the sources. Empty values
-        // leave the command line unchanged in every release.
+    if args.copy_policy.moving || args.route.path.is_some() {
+        // A move or a routed copy runs as this machine's syq planned it.
+        // A server's defaults such as --dry-run or --where could change
+        // what gets copied, even before a move removes the sources.
+        // Empty values leave the command line unchanged in every release.
         for (_, variable) in crate::cli::EnvironmentOptions::VARIABLES {
             internal_environment.push((variable, String::new()));
         }
@@ -2668,6 +2668,7 @@ fn run_remote(
                     options.source_service.as_ref().map(|source| {
                         crate::s3::authorization::started::header_pairs(&source.headers)
                     }),
+                    (options.provider_rate, options.source_rate),
                 ))
             })
             .transpose()?;
@@ -2755,7 +2756,7 @@ fn run_remote(
                 // Without the marker the coordinator only stops following;
                 // failing to write it must not fail the copy.
                 let _ = stdin.write_all(&[REQUESTER_MARKER]);
-                let Some((signer, ended, requests, headers, write_headers, source_headers)) = signing else {
+                let Some((signer, ended, requests, headers, write_headers, source_headers, rates)) = signing else {
                     return Ok::<_, std::io::Error>(Some(stdin));
                 };
                 // An SSH command that has already ended needs no signer:
@@ -2783,11 +2784,11 @@ fn run_remote(
                         if let Some(source) = source {
                             crate::destination::storage::serve_relay(
                                 &mut session, signer, source, headers, write_headers,
-                                source_headers.expect("a relay has two services")
+                                source_headers.expect("a relay has two services"), rates
                             )
                         } else {
                             crate::destination::storage::serve_started_copy(
-                                &mut session, signer, headers, write_headers,
+                                &mut session, signer, headers, write_headers, rates.0,
                             )
                         }
                         .map(|refusal| {
@@ -2808,6 +2809,7 @@ fn run_remote(
                             name,
                             &crate::destination::storage::Opening {
                                 configuration: configuration.clone(),
+                                provider_rate: rates.0,
                                 headers,
                                 write_headers,
                             },

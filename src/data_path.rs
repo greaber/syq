@@ -2,6 +2,7 @@
 //! authorization and the machine doing the planning don't change that order.
 mod circuit;
 mod files;
+mod login;
 pub(crate) mod mux;
 mod pipe;
 use crate::cli::{parse_native_endpoint, Args, NativeEndpoint};
@@ -113,7 +114,7 @@ impl PathFlags {
         } else if src && dst && args.streams.mapping_fd.is_some() {
             bail!("callbacks run on this machine, include --data-via . between the servers");
         }
-        if let Some(storage) = &args.storage.options {
+        if let Some(storage) = &mut args.storage.options {
             use crate::s3::Route;
             // A mapping stands in for the source operands. Never hand a
             // remote engine its placeholder as if it were the selection.
@@ -128,9 +129,30 @@ impl PathFlags {
             );
             if !matches!(storage.route, Route::Upload) {
                 path.check_storage_link(0)?;
+                storage.provider_rate = path.links[0].bwlimit;
             }
             if !matches!(storage.route, Route::Download) {
                 path.check_storage_link(path.via.len())?;
+                storage.provider_rate = path.links[path.via.len()].bwlimit;
+                if storage.route.is_relay() && !path.via.is_empty() {
+                    storage.source_rate = path.links[0].bwlimit;
+                }
+            }
+            if let Some(limit) = path.request_limit() {
+                if let Some(fixed) = args
+                    .transfer
+                    .tuning_options
+                    .as_mut()
+                    .and_then(|t| t.s3_requests.as_mut())
+                {
+                    *fixed = (*fixed).min(limit);
+                } else {
+                    let limits = args
+                        .transfer
+                        .resource_limits
+                        .get_or_insert_with(Default::default);
+                    limits.s3_requests = Some(limits.s3_requests.unwrap_or(limit).min(limit));
+                }
             }
         }
         if args.no_tcp {
@@ -226,6 +248,19 @@ impl PathFlags {
 }
 
 impl DataPath {
+    // Keep at most four seconds of small objects queued behind a paced
+    // edge. Requests wait for admission before their header deadline
+    // starts. A full rotation of paced body chunks fits this window too.
+    fn request_limit(&self) -> Option<usize> {
+        let rate = self
+            .links
+            .iter()
+            .map(|l| l.bwlimit)
+            .filter(|r| *r != 0)
+            .min()?;
+        Some(crate::s3::request_limit(rate))
+    }
+
     // Number the endpoints 0 and links.len(), with the intermediate
     // machines in between. A client traverses a source arm in reverse.
     fn arm(&self, here: usize, source: bool) -> Vec<(Hop, Link)> {
@@ -335,8 +370,6 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
         return path.files(args);
     };
     if path.via.is_empty() {
-        // A single provider edge uses the native bandwidth scheduler.
-        storage_limit(args, path.links[0].bwlimit);
         return Ok(());
     }
     if let Some(source) = storage.for_source() {
@@ -351,10 +384,6 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
             // requests and results travel to the command machine.
             crate::s3::authorization::started::refuse_customer_keys(storage)?;
             crate::s3::authorization::started::refuse_customer_keys(&source)?;
-            storage_limit(args, path.links[0].bwlimit);
-            if path.via.len() == 1 {
-                storage_limit(args, path.links[1].bwlimit);
-            }
         }
         return Ok(());
     }
@@ -373,14 +402,6 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
     Ok(())
 }
 
-fn storage_limit(args: &mut Args, rate: u64) {
-    let current = args.transfer.bwlimit_bytes;
-    if rate != 0 && (current == 0 || current > rate) {
-        args.transfer.bwlimit_bytes = rate;
-        args.bwlimit = Some(format!("{rate}B"));
-    }
-}
-
 impl DataPath {
     fn storage(
         &self,
@@ -391,7 +412,6 @@ impl DataPath {
         let hops = self.arm(here, source);
         let bwlimit = self.links[if source { 0 } else { self.via.len() }].bwlimit;
         if hops.is_empty() {
-            storage_limit(args, bwlimit);
             return Ok(None);
         }
         let options = args.storage.options.as_ref().unwrap();
@@ -677,6 +697,32 @@ mod tests {
         let args = parse(&["--from", "origin", "f", "--data-via", ".", "--to", "target"]).unwrap();
         assert!(args.route.relay);
     }
+    #[test]
+    fn a_slow_provider_bounds_admission_and_only_paces_its_own_edge() {
+        let args = parse(&[
+            "--from",
+            "first://same/input",
+            "--data-via",
+            "nearby",
+            "--to",
+            "second://same/output",
+            "--s3-profile",
+            "first=one",
+            "--s3-profile",
+            "second=two",
+            "--link",
+            "src->nearby,bwlimit=4K",
+            "--link",
+            "nearby->dst,bwlimit=1M",
+        ])
+        .unwrap();
+        let options = args.storage.options.as_ref().unwrap();
+        assert_eq!(options.provider_rate, 1 << 20);
+        assert_eq!(options.for_source().unwrap().provider_rate, 4096);
+        assert_eq!(args.transfer.bwlimit_bytes, 0);
+        assert_eq!(args.transfer.resource_limits.unwrap().s3_requests, Some(1));
+    }
+
     #[test]
     fn storage_edges_follow_object_direction() {
         let input = parse(&[

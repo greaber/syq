@@ -14,7 +14,8 @@ use crate::{
 use anyhow::{Context, Result};
 use aws_smithy_runtime_api::client::{
     http::{
-        http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector,
+        http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient,
+        SharedHttpConnector,
     },
     orchestrator::{HttpRequest, HttpResponse},
     result::ConnectorError,
@@ -26,6 +27,7 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::{
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     task::{ready, Context as TaskContext, Poll},
 };
@@ -148,6 +150,7 @@ const PROVIDER_TIMEOUT: u32 = 0x53590002;
 const PROVIDER_TLS: u32 = 0x53590003;
 const PROVIDER_DNS: u32 = 0x53590004;
 const PROVIDER_REJECTED: u32 = 0x53590005;
+const ACCEPTED_EARLY: u32 = 0x53590006;
 
 fn provider_error(error: &ConnectorError) -> h2::Reason {
     for cause in retry::causes(error) {
@@ -178,6 +181,9 @@ fn link_error(error: h2::Error) -> ConnectorError {
         return Permanent::connector("the storage data path closed");
     }
     match error.reason().map(u32::from) {
+        Some(ACCEPTED_EARLY) => Permanent::connector(
+            "storage accepted an upload before all of it was sent by the helper",
+        ),
         Some(PROVIDER_TLS) => {
             Permanent::connector("the storage helper could not establish TLS with the service")
         }
@@ -205,6 +211,60 @@ fn incoming(stream: RecvStream) -> SdkBody {
         SdkBody::empty()
     } else {
         SdkBody::from_body_1_x(Incoming(stream))
+    }
+}
+
+/// The sender's completion check ends at the tunnel. Check the last
+/// handoff too, including a short body buffered ahead of the provider.
+struct Outgoing {
+    body: SdkBody,
+    remaining: Option<u64>,
+    sent: Arc<AtomicBool>,
+}
+
+fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBool>>) {
+    if body.is_end_stream() && length.unwrap_or_default() == 0 {
+        return (body, None);
+    }
+    let sent = Arc::new(AtomicBool::new(length == Some(0)));
+    let body = SdkBody::from_body_1_x(Outgoing {
+        body,
+        remaining: length,
+        sent: sent.clone(),
+    });
+    (body, Some(sent))
+}
+
+impl Body for Outgoing {
+    type Data = Bytes;
+    type Error = aws_smithy_types::body::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = ready!(Pin::new(&mut self.body).poll_frame(cx)).transpose()?;
+        if let (Some(left), Some(bytes)) =
+            (self.remaining, frame.as_ref().and_then(Frame::data_ref))
+        {
+            self.remaining = Some(
+                left.checked_sub(bytes.len() as u64)
+                    .ok_or("storage upload exceeds its declared length")?,
+            );
+        }
+        if self.remaining.map_or_else(
+            || frame.is_none() || self.body.is_end_stream(),
+            |left| left == 0,
+        ) {
+            self.sent.store(true, Ordering::Release);
+        }
+        Poll::Ready(frame.map(Ok))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 struct Incoming(RecvStream);
@@ -314,7 +374,59 @@ impl Origin {
     }
 }
 
-/// Charge actual service body bytes on this side of the tunnel. Keep
+/// An engine next to a provider has no tunnel on that side. Meter it at
+/// the same boundary, independently of the connection to the other service.
+pub(super) fn limited(inner: SharedHttpClient, rate: u64) -> SharedHttpClient {
+    if rate == 0 {
+        return inner;
+    }
+    let budget = Arc::new(BandwidthLimit::new(rate));
+    http_client_fn(move |settings, components| {
+        SharedHttpConnector::new(Limited {
+            inner: inner.http_connector(settings, components),
+            budget: budget.clone(),
+        })
+    })
+}
+
+struct Limited {
+    inner: SharedHttpConnector,
+    budget: Arc<BandwidthLimit>,
+}
+impl std::fmt::Debug for Limited {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("paced storage connection")
+    }
+}
+
+impl HttpConnector for Limited {
+    fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
+        let length = request
+            .headers()
+            .get("content-length")
+            .and_then(|n| n.parse().ok());
+        let body = std::mem::replace(request.body_mut(), SdkBody::empty());
+        let (body, delivered) = outgoing(paced(body, Some(&self.budget)), length);
+        *request.body_mut() = body;
+        let reply = self.inner.call(request);
+        let budget = self.budget.clone();
+        HttpConnectorFuture::new(async move {
+            let mut response = reply.await?;
+            if response.status().is_success()
+                && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire))
+            {
+                return Err(Permanent::connector(
+                    "storage accepted an upload before all of it was sent",
+                ));
+            }
+            let body = std::mem::replace(response.body_mut(), SdkBody::empty());
+            *response.body_mut() = paced(body, Some(&budget));
+            Ok(response)
+        })
+    }
+}
+
+/// Charge actual service body bytes at the provider connection. Keep
 /// trailers intact, and do not count private framing or tunnel headers.
 fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
     use futures_util::StreamExt as _;
@@ -333,9 +445,15 @@ fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
                 Err(error) => return Some((Err(error), (body, data, limit))),
             };
         }
-        let piece = data.split_to(data.len().min(limit.request_bytes() as usize));
-        let at = limit.reserve(tokio::time::Instant::now().into_std(), piece.len() as u64);
-        tokio::time::sleep_until(at.into()).await;
+        let piece = data.split_to(
+            data.len()
+                .min(limit.request_bytes().min(tuning::PATH_BUFFER) as usize),
+        );
+        let now = tokio::time::Instant::now().into_std();
+        let at = limit.reserve(now, piece.len() as u64);
+        if at > now {
+            tokio::time::sleep_until(at.into()).await;
+        }
         Some((Ok(Frame::data(piece)), (body, data, limit)))
     });
     // The SDK may poll the body one last time for trailers after EOF.
@@ -395,10 +513,9 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<
                         } else {
                             None
                         };
-                        let request = HttpRequest::try_from(http::Request::from_parts(
-                            parts,
-                            paced(body, limit.as_ref()),
-                        ))?;
+                        let (body, sent) = outgoing(paced(body, limit.as_ref()), length);
+                        let request =
+                            HttpRequest::try_from(http::Request::from_parts(parts, body))?;
                         let attempt = async {
                             tuning::sends(request.method());
                             let reply = if pool == Pool::Small {
@@ -423,9 +540,9 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<
                             Some(slot) => slot.run(attempt).await?,
                             None => attempt.await?,
                         };
-                        anyhow::Ok((permit, reply, length.unwrap_or_default()))
+                        anyhow::Ok((permit, reply, length.unwrap_or_default(), sent))
                     };
-                    let (mut permit, reply, sent) = tokio::select! {
+                    let (mut permit, reply, sent, delivered) = tokio::select! {
                         biased;
                         _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
                         outcome = provider => outcome?,
@@ -438,6 +555,10 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<
                         content_length(&parts.headers).unwrap_or_default()
                     });
                     let success = parts.status.is_success();
+                    if success && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire)) {
+                        response.send_reset(ACCEPTED_EARLY.into());
+                        return Ok(());
+                    }
                     // This is the near-service small-object budget. A large
                     // response already occupies one of the copy's range
                     // slots. It can take longer than the header deadline of
@@ -471,6 +592,10 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<
         }
         Ok(())
     })
+}
+
+pub(crate) fn request_limit(rate: u64) -> usize {
+    (rate.saturating_mul(4) / tuning::PATH_BUFFER).clamp(1, 65536) as usize
 }
 
 fn content_length(headers: &http::HeaderMap) -> Option<u64> {

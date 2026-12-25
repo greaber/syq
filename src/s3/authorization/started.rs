@@ -225,16 +225,18 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
         })
         .context("start the storage signing channel")?;
     let source = local.try_clone()?;
-    let (mut authorization, headers, write_headers) = open(bucket, local)?;
+    let (mut authorization, headers, write_headers, rate) = open(bucket, local)?;
     let options = args.storage.options.as_mut().expect("checked above");
     options.headers = headers;
     options.write_headers = write_headers;
+    options.provider_rate = rate;
     if let Some(service) = options.source_service.as_mut() {
         let bucket = options
             .route
             .source_bucket()
             .context("missing source service")?;
-        let (mut reader, headers, _) = open(bucket.to_owned(), source)?;
+        let (mut reader, headers, _, rate) = open(bucket.to_owned(), source)?;
+        options.source_rate = rate;
         service.headers = headers;
         // The helper sees only the scoped configurations, never a signing
         // key. Distinct authorization caches prevent reusing a signed URL
@@ -257,6 +259,7 @@ pub(crate) fn open(
     Authorization,
     Vec<crate::s3::Header>,
     Vec<crate::s3::Header>,
+    u64,
 )> {
     let opening = crate::destination::storage::open_started_copy(&mut session).context(
         "the machine that started this copy ended before it could sign storage requests",
@@ -282,7 +285,7 @@ pub(crate) fn open(
     let (headers, write_headers) = (headers(opening.headers)?, headers(opening.write_headers)?);
     let mut authorization = Authorization::new(bucket, opening.configuration, session);
     authorization.started_elsewhere = true;
-    Ok((authorization, headers, write_headers))
+    Ok((authorization, headers, write_headers, opening.provider_rate))
 }
 
 /// Hand what the copy sends on its signing session to `line`, as text that
@@ -315,8 +318,14 @@ pub(crate) fn send_lines(
 
 /// Printed once when a copy another machine signs for failed without the
 /// storage service ever answering this server.
-pub(crate) fn unreachable_hint(authorization: &Authorization) -> Option<String> {
+pub(crate) fn unreachable_hint(authorization: &Authorization, via_helper: bool) -> Option<String> {
     (authorization.started_elsewhere() && authorization.never_answered()).then(|| {
+        if via_helper {
+            return format!(
+                "syq: no answer from storage at {} over the selected data path. Check that the helper next to storage can reach that address and, for HTTPS, verify the service's certificate (see SSL_CERT_FILE)",
+                authorization.configuration.endpoint
+            );
+        }
         format!(
             "syq: this server got no answer from the storage service at {}. File data travels directly between this server and storage, never through the machine that started the copy, so this server needs outbound access to that address and, for HTTPS, a working set of CA certificates (see SSL_CERT_FILE)",
             authorization.configuration.endpoint
@@ -881,7 +890,7 @@ mod tests {
         let mut signer = Signer::fixture(request(&command(UPLOAD)).unwrap());
         signer.configuration.expires_at = 1;
         std::thread::spawn(move || {
-            crate::destination::storage::serve_started_copy(&mut remote, &signer, vec![], vec![])
+            crate::destination::storage::serve_started_copy(&mut remote, &signer, vec![], vec![], 0)
         });
         let error = open("bucket".into(), local).err().unwrap().to_string();
         assert!(

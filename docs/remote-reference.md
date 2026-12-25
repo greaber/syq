@@ -190,7 +190,8 @@ direction works. A reverse connection can open a temporary TCP listener
 on this machine's network interfaces. Syq authenticates the connection
 before transferring data. To require SSH, use `transport=ssh` on that link or
 `--no-tcp` throughout. An SSH link between other machines requires one to
-reach the other with its own noninteractive SSH access and TCP forwarding.
+reach the other with its own noninteractive SSH access to the same account
+that runs syq there.
 Syq doesn't forward your agent for this. A data path doesn't use UDP.
 
 With the default restricted copy between two SSH servers, your machine
@@ -201,7 +202,8 @@ source needs its own access to the helpers and the destination.
 `--data-via .` uses the invoking machine's logins on the two sides.
 It can't enforce `--receiver-max-entries` or `--receiver-max-bytes`, so
 syq refuses that combination. Between storage and a server, an SSH link
-from `.` starts a separate noninteractive login and needs TCP forwarding.
+from `.` starts a separate noninteractive login. These SSH links work
+without TCP forwarding.
 
 Use an attached copy. Explicit paths aren't available with `--detach`,
 `--peer-auth broker`, `--peer-auth full-agent`, an unencrypted TCP

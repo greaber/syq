@@ -126,6 +126,9 @@ def data_paths(root, prefix):
     syq(['--from', 'source', REMOTE + '/dataset/sub/small', '--data-via', '.', '--no-tcp',
          '--to', 's3://' + BUCKET, '--as', prefix + '/through-ssh'])
     assert checks.request('GET', prefix + '/through-ssh')[1] == b'small\n'
+    syq(['--from', 's3://' + BUCKET, prefix + '/through-ssh', '--data-via', '.', '--no-tcp',
+         '--to', 'source', '--as', REMOTE + '/through-ssh'])
+    assert lab.remote('source', f'cat {REMOTE}/through-ssh') == 'small\n'
 
     print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
     command = ['syq', 'cp', '--from', 'left://' + BUCKET, *via, '--no-progress']

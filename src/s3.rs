@@ -7,7 +7,9 @@ mod aws;
 mod cancel;
 mod checksum;
 mod client;
-pub(crate) use client::path::{serve as serve_path, Gateway, Target as StorageTarget};
+pub(crate) use client::path::{
+    request_limit, serve as serve_path, Gateway, Target as StorageTarget,
+};
 pub(crate) mod compare;
 mod delete;
 mod diagnostics;
@@ -308,6 +310,10 @@ pub(crate) struct Options {
     pub source_service: Option<Box<prefix::Service>>,
     pub gateway: Option<Arc<Gateway>>,
     pub source_gateway: Option<Arc<Gateway>>,
+    // Independent rates on the HTTP edges, whether a helper or this
+    // process connects to the provider.
+    pub provider_rate: u64,
+    pub source_rate: u64,
 }
 impl Options {
     fn for_bucket(bucket: String, service: prefix::Service) -> Self {
@@ -333,6 +339,8 @@ impl Options {
             source_service: None,
             gateway: None,
             source_gateway: None,
+            provider_rate: 0,
+            source_rate: 0,
         }
     }
 
@@ -354,6 +362,8 @@ impl Options {
             source_service: None,
             gateway: self.source_gateway.clone(),
             source_gateway: None,
+            provider_rate: self.source_rate,
+            source_rate: 0,
             extra_destination_paths: Vec::new(),
             ..self.clone()
         })
@@ -775,7 +785,15 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .storage
         .authorization
         .as_deref()
-        .and_then(authorization::started::unreachable_hint)
+        .and_then(|authorization| {
+            authorization::started::unreachable_hint(
+                authorization,
+                args.storage
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| options.gateway.is_some()),
+            )
+        })
         .filter(|_| result.is_err() || progress.errors.load(Relaxed) != 0);
     let limited = result
         .as_ref()

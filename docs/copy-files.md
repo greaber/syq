@@ -199,9 +199,11 @@ syq cp --from hostA --srcs-in data --data-via west --data-via east \
 - `bwlimit` takes the same units as [`--bwlimit`](commands/cp.md#connections-and-remote-execution).
   You can put both settings on a link, separated by a comma.
   Storage links use the service's HTTP or HTTPS endpoint and accept only
-  a bandwidth limit. On a syq link the limit includes framing. A storage
-  helper applies the storage limit to request and response bodies together,
-  so headers and network buffering can affect the rate you observe.
+  a bandwidth limit. On a syq link the limit includes framing. Each storage
+  limit applies to that service's request and response bodies together,
+  so headers and network buffering can affect the rate you observe. A
+  slow link can reduce simultaneous storage requests, even when you set
+  a higher count, to keep requests from timing out in the queue.
 - You can also set `--link 'src->dst,transport=ssh'` without a helper.
   If syq cannot use a link, the copy fails. It never skips a helper.
 

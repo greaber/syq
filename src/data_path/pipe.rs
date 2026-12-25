@@ -9,7 +9,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,11 +39,15 @@ impl Drop for Login {
 pub(crate) struct Lifetime {
     pub(super) logins: Vec<Login>,
     pub(super) sockets: Vec<TcpStream>,
+    pub(super) handoff: Option<UnixStream>,
 }
 impl Drop for Lifetime {
     fn drop(&mut self) {
         for socket in &self.sockets {
             let _ = socket.shutdown(Shutdown::Both);
+        }
+        if let Some(control) = self.handoff.take() {
+            crate::descriptor_broker::HandedConnection::report_end(control, &Ok(()));
         }
     }
 }
@@ -57,8 +61,8 @@ pub(crate) struct Pipe {
 
 type Deadline = Arc<Mutex<Option<Instant>>>;
 
-struct LoginReader(std::process::ChildStdout, Deadline);
-impl Read for LoginReader {
+struct LoginReader<T>(T, Deadline);
+impl<T: Read + AsRawFd> Read for LoginReader<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let deadline = *self.1.lock().unwrap();
         if let Some(deadline) = deadline {
@@ -88,9 +92,16 @@ impl Pipe {
     }
 
     pub(super) fn ssh(child: &mut Child) -> Self {
+        Self::login(child.stdout.take().unwrap(), child.stdin.take().unwrap())
+    }
+
+    pub(super) fn login(
+        input: impl Read + AsRawFd + Send + 'static,
+        output: impl Write + Send + 'static,
+    ) -> Self {
         let deadline = Deadline::default();
-        let reader = LoginReader(child.stdout.take().unwrap(), deadline.clone());
-        let mut pipe = Self::plain(reader, child.stdin.take().unwrap());
+        let reader = LoginReader(input, deadline.clone());
+        let mut pipe = Self::plain(reader, output);
         pipe.login_deadline = Some(deadline);
         pipe
     }

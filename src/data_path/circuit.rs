@@ -9,6 +9,7 @@ use crate::{
     cli::{Args, Location, NativeEndpoint, SourceSelection},
     conn::Endpoint,
     destination::{read_framed, write_framed, DeadlineIo},
+    private_broker::BrokerTicket,
     process::CommandExt as _,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -61,12 +62,11 @@ fn check_identity(input: impl BufRead) -> Result<()> {
 enum CommandMessage {
     Listen {
         ports: (u16, u16),
-        local: bool,
+        ssh: bool,
     },
+    Join(BrokerTicket),
     Dial {
-        candidates: Vec<crate::conn::TcpCandidate>,
-        port: u16,
-        tunnel: Option<(NativeEndpoint, Vec<String>)>,
+        destination: Destination,
         key: Key,
         congestion: Option<String>,
     },
@@ -103,15 +103,33 @@ pub(crate) enum Service {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Address {
-    candidates: Vec<(String, u32)>,
-    port: u16,
+enum Address {
+    Tcp {
+        candidates: Vec<(String, u32)>,
+        port: u16,
+    },
+    Ssh(BrokerTicket),
+}
+
+#[derive(Serialize, Deserialize)]
+enum Destination {
+    Tcp {
+        candidates: Vec<crate::conn::TcpCandidate>,
+        port: u16,
+    },
+    Ssh {
+        target: NativeEndpoint,
+        rsh: Vec<String>,
+        command: String,
+        ticket: BrokerTicket,
+    },
 }
 type Answer = Result<Option<Address>, String>;
 
 #[derive(Default)]
 struct State {
     listeners: Vec<TcpListener>,
+    login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     connected: Vec<Pipe>,
 }
@@ -121,27 +139,34 @@ impl State {
         match message {
             CommandMessage::Listen {
                 ports: (lo, hi),
-                local,
+                ssh,
             } => {
-                let (port, listeners) = crate::server::bind_data_listeners(lo, hi, local)?;
+                if ssh {
+                    let (login, ticket) = super::login::Waiting::start(SETUP_TIMEOUT)?;
+                    self.login = Some(login);
+                    return Ok(Some(Address::Ssh(ticket)));
+                }
+                let (port, listeners) = crate::server::bind_data_listeners(lo, hi, false)?;
                 let candidates = crate::server::return_tcp_addresses(&listeners);
                 self.listeners = listeners;
-                return Ok(Some(Address { candidates, port }));
+                return Ok(Some(Address::Tcp { candidates, port }));
             }
             CommandMessage::Dial {
-                candidates,
-                port,
-                tunnel,
+                destination,
                 key,
                 congestion,
             } => {
-                let pipe = if let Some((target, rsh)) = tunnel {
-                    ssh_forward(&target, port, rsh)?
-                } else {
-                    Pipe::tcp(
+                let pipe = match destination {
+                    Destination::Ssh {
+                        target,
+                        rsh,
+                        command,
+                        ticket,
+                    } => ssh_login(&target, rsh, command, ticket)?,
+                    Destination::Tcp { candidates, port } => Pipe::tcp(
                         crate::conn::path_connection(candidates, port)?,
                         congestion.as_deref(),
-                    )?
+                    )?,
                 };
                 let mut pipe = pipe.encrypted(key, true);
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
@@ -149,9 +174,14 @@ impl State {
                 self.pending = Some(pipe);
             }
             CommandMessage::Accept { key, congestion } => {
-                let listeners = std::mem::take(&mut self.listeners);
-                let mut pipe =
-                    Pipe::tcp(accept(listeners)?, congestion.as_deref())?.encrypted(key, false);
+                let pipe = match self.login.take() {
+                    Some(login) => login.accept(SETUP_TIMEOUT)?,
+                    None => Pipe::tcp(
+                        accept(std::mem::take(&mut self.listeners))?,
+                        congestion.as_deref(),
+                    )?,
+                };
+                let mut pipe = pipe.encrypted(key, false);
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
                 pipe.check()?;
                 pipe.hello()?;
@@ -171,9 +201,12 @@ impl State {
             }
             CommandMessage::Reset => {
                 self.listeners.clear();
+                self.login = None;
                 self.pending = None;
             }
-            CommandMessage::Run { .. } => bail!("unexpected data helper start"),
+            CommandMessage::Run { .. } | CommandMessage::Join(_) => {
+                bail!("unexpected data helper start")
+            }
         }
         Ok(None)
     }
@@ -224,41 +257,52 @@ fn accept(listeners: Vec<TcpListener>) -> Result<TcpStream> {
     }
 }
 
-// Explicit SSH between two remote machines uses a login from one neighbour
-// to the other. The target only listens on loopback and authenticates the
-// forwarded connection just as it would a direct one.
-fn ssh_forward(target: &NativeEndpoint, port: u16, rsh: Vec<String>) -> Result<Pipe> {
+// Explicit SSH between neighbours uses an ordinary noninteractive login.
+// The joining syq can only hand off this login to the waiting syq.
+fn ssh_login(
+    target: &NativeEndpoint,
+    rsh: Vec<String>,
+    remote: String,
+    ticket: BrokerTicket,
+) -> Result<Pipe> {
     let (program, options) = rsh.split_first().context("missing remote shell")?;
     let mut command = Command::new(program);
-    command.args(options);
-    command.args([
-        "-a",
-        "-T",
-        "-oBatchMode=yes",
-        "-oConnectTimeout=8",
-        "-W",
-        &format!("127.0.0.1:{port}"),
-    ]);
-    if let Some(port) = target.port {
-        command.arg("-p").arg(port.to_string());
+    // An arbitrary --rsh accepts the same host and command operands as
+    // for other syq logins. Only add OpenSSH options for SSH itself.
+    let ssh = program.ends_with("ssh");
+    if ssh {
+        command.args(crate::conn::PERSISTENT_NO_FORWARDING).args([
+            "-T",
+            "-oBatchMode=yes",
+            "-oConnectTimeout=8",
+        ]);
     }
+    command.args(options);
     if let Some(user) = &target.user {
         command.arg("-l").arg(user);
     }
+    if ssh {
+        if let Some(port) = target.port {
+            command.arg("-p").arg(port.to_string());
+        }
+        command.arg("--");
+    }
     let mut child = Login(
         command
-            .arg("--")
             .arg(&target.host)
+            .arg(remote)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn_guarded()?,
     );
+    identify_within(&mut child.0, SETUP_TIMEOUT)?;
+    call(&mut child.0, CommandMessage::Join(ticket))?;
     let mut pipe = Pipe::ssh(&mut child.0);
     pipe.lifetime.logins.push(child);
     Ok(pipe)
 }
 
-fn setup(engine: bool) -> Result<(State, Role)> {
+fn setup(engine: bool) -> Result<Option<(State, Role)>> {
     let mut input = io::stdin();
     let mut output = io::stdout();
     send_identity(&mut output)?;
@@ -266,6 +310,23 @@ fn setup(engine: bool) -> Result<(State, Role)> {
     let mut state = State::default();
     let role = loop {
         let message = read_framed(&mut input, CONTROL_LIMIT, "data path setup")?;
+        if let CommandMessage::Join(ticket) = message {
+            ensure!(
+                !engine
+                    && state.connected.is_empty()
+                    && state.pending.is_none()
+                    && state.listeners.is_empty()
+                    && state.login.is_none(),
+                "unexpected data login"
+            );
+            let handed = super::login::join(ticket, SETUP_TIMEOUT)?;
+            // Until this acknowledgement the peer sends no payload, so
+            // stdin cannot have read ahead into the encrypted records.
+            write_framed(&mut output, &Answer::Ok(None), CONTROL_LIMIT, "data login")?;
+            crate::descriptor_broker::release_standard_streams()?;
+            handed.wait()?;
+            return Ok(None);
+        }
         if let CommandMessage::Run { role, stdio } = message {
             ensure!(
                 engine == matches!(role, Role::Engine { .. }) && (!engine || stdio.is_none()),
@@ -301,11 +362,11 @@ fn setup(engine: bool) -> Result<(State, Role)> {
         let answer: Answer = state.setup(message).map_err(|error| format!("{error:#}"));
         write_framed(&mut output, &answer, CONTROL_LIMIT, "data path setup")?;
     };
-    Ok((state, role))
+    Ok(Some((state, role)))
 }
 
 pub(crate) fn receive() -> Result<Pipe> {
-    let (mut state, role) = setup(true)?;
+    let (mut state, role) = setup(true)?.context("missing remote data engine")?;
     let Role::Engine { key } = role else {
         unreachable!()
     };
@@ -325,7 +386,9 @@ fn confirm(pipe: &mut Pipe) -> Result<()> {
 }
 
 pub(crate) fn serve() -> Result<()> {
-    let (state, role) = setup(false)?;
+    let Some((state, role)) = setup(false)? else {
+        return Ok(());
+    };
     let mut connections = state.connected.into_iter();
     let pipe = connections.next().unwrap();
     match role {
@@ -441,9 +504,13 @@ impl Remote {
 }
 
 fn identify(child: &mut Child) -> Result<()> {
+    identify_within(child, LOGIN_TIMEOUT)
+}
+
+fn identify_within(child: &mut Child, timeout: Duration) -> Result<()> {
     check_identity(BufReader::new(until(
         child.stdout.as_mut().context("missing setup channel")?,
-        Instant::now() + LOGIN_TIMEOUT,
+        Instant::now() + timeout,
     )))?;
     send_identity(&mut until(
         child.stdin.as_mut().context("missing setup channel")?,
@@ -521,39 +588,38 @@ impl Peer<'_> {
     }
 
     fn try_link(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
-        let tunnel = link.transport == Transport::Ssh;
+        let ssh = link.transport == Transport::Ssh;
         let attempt = |from: &mut Self, to: &mut Self| -> Result<()> {
             ensure!(
-                !tunnel || to.host().is_some_and(|host| host.host != "."),
+                !ssh || to.host().is_some_and(|host| host.host != "."),
                 "the invoking machine must start this SSH link"
             );
-            let ports = if tunnel {
+            let ports = if ssh {
                 (0, 0)
             } else {
                 crate::conn::parse_ports(&args.tcp_ports)?
             };
             let address = to
-                .call(CommandMessage::Listen {
-                    ports,
-                    local: tunnel,
-                })?
+                .call(CommandMessage::Listen { ports, ssh })?
                 .context("missing data listener")?;
             let key = Key::fresh();
             let congestion = args.tcp_congestion.clone();
-            let candidates = if tunnel {
-                Vec::new()
-            } else {
-                let server = to
-                    .host()
-                    .filter(|host| host.host != ".")
-                    .map(|host| Remote::spec(args, host))
-                    .transpose()?;
-                crate::conn::path_candidates(address.candidates, server.as_ref())?
-            };
-            from.call(CommandMessage::Dial {
-                candidates,
-                port: address.port,
-                tunnel: if tunnel {
+            let destination = match address {
+                Address::Tcp { candidates, port } if !ssh => {
+                    let server = to
+                        .host()
+                        .filter(|host| host.host != ".")
+                        .map(|host| Remote::spec(args, host))
+                        .transpose()?;
+                    Destination::Tcp {
+                        candidates: crate::conn::path_candidates(candidates, server.as_ref())?,
+                        port,
+                    }
+                }
+                Address::Ssh(ticket) if ssh => {
+                    let target = to.host().context("missing SSH neighbour")?.clone();
+                    let command = Remote::spec(args, &target)?
+                        .program_command(&["--internal-data-hop".into()]);
                     // Never forward the command machine's SSH options to
                     // another login. A remote dialer uses its own account.
                     let rsh = if from.host().is_some_and(|host| host.host == ".") {
@@ -561,10 +627,17 @@ impl Peer<'_> {
                     } else {
                         vec!["ssh".to_owned()]
                     };
-                    to.host().cloned().map(|host| (host, rsh))
-                } else {
-                    None
-                },
+                    Destination::Ssh {
+                        target,
+                        rsh,
+                        command,
+                        ticket,
+                    }
+                }
+                _ => bail!("data listener did not offer the selected transport"),
+            };
+            from.call(CommandMessage::Dial {
+                destination,
                 key: key.clone(),
                 congestion: congestion.clone(),
             })?;

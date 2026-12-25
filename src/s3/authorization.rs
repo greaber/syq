@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) mod started;
 mod transport;
-pub(super) use transport::{http_client, signed_header, SigningWait};
+pub(super) use transport::{deleting, http_client, signed_header, SigningWait};
 
 pub(crate) const DEFAULT_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
@@ -565,6 +565,8 @@ impl Signer {
             source_service: None,
             gateway: None,
             source_gateway: None,
+            provider_rate: 0,
+            source_rate: 0,
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;

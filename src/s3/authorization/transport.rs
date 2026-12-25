@@ -11,6 +11,47 @@ use aws_smithy_runtime_api::client::{
     result::ConnectorError,
 };
 
+tokio::task_local! {
+    // One DeleteObject operation, including the SDK's retries. The signer
+    // counts signatures against --max-delete, even for the same object.
+    static DELETION: std::sync::OnceLock<(Unsigned, String)>;
+}
+
+pub(in crate::s3) async fn deleting<T>(send: impl std::future::Future<Output = T>) -> T {
+    DELETION.scope(Default::default(), send).await
+}
+
+pub(super) async fn sign(
+    authorization: Arc<Authorization>,
+    request: Unsigned,
+) -> Result<String, ConnectorError> {
+    let deletion = authorization.pair.is_some()
+        && request.method == "DELETE"
+        && !request.query.contains_key("uploadId");
+    if deletion {
+        authorization.check_expiry().map_err(Permanent::connector)?;
+        if let Ok(Some(url)) = DELETION.try_with(|saved| {
+            saved
+                .get()
+                .filter(|(signed, _)| *signed == request)
+                .map(|(_, url)| url.clone())
+        }) {
+            return Ok(url);
+        }
+    }
+    let remember = deletion.then(|| request.clone());
+    let url = tokio::task::spawn_blocking(move || authorization.signed(request))
+        .await
+        .map_err(|_| failure("storage authorization task failed"))?
+        .map_err(Permanent::connector)?;
+    if let Some(request) = remember {
+        let _ = DELETION.try_with(|saved| {
+            saved.get_or_init(|| (request, url.clone()));
+        });
+    }
+    Ok(url)
+}
+
 #[derive(Debug)]
 struct Connector {
     inner: SharedHttpConnector,
@@ -48,10 +89,7 @@ impl HttpConnector for Connector {
             let unsigned = describe(&mut request, &authorization).map_err(Permanent::connector)?;
             let payload = unsigned.payload_sha256().map_err(Permanent::connector)?;
             let signing = tokio::time::Instant::now();
-            let signed = tokio::task::spawn_blocking(move || authorization.signed(unsigned))
-                .await
-                .map_err(|_| failure("storage authorization task failed"))?
-                .map_err(Permanent::connector)?;
+            let signed = sign(authorization, unsigned).await?;
             let signing = SigningWait(signing.elapsed());
             *request.uri_mut() = signed
                 .parse()

@@ -744,6 +744,12 @@ fn validation_rejects_bad_buckets_and_scope_counts_on_both_sides() {
 /// A signing session against the authorizing machine's own signing loop.
 /// `stop_after` makes that machine stop receiving after so many messages.
 fn session(stop_after: Option<usize>) -> (Authorization, std::thread::JoinHandle<Result<()>>) {
+    session_for(approval(), stop_after)
+}
+fn session_for(
+    request: Request,
+    stop_after: Option<usize>,
+) -> (Authorization, std::thread::JoinHandle<Result<()>>) {
     let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
     for socket in [&client, &server] {
         socket
@@ -753,7 +759,7 @@ fn session(stop_after: Option<usize>) -> (Authorization, std::thread::JoinHandle
             .set_write_timeout(Some(Duration::from_secs(30)))
             .unwrap();
     }
-    let signer = Signer::fixture(approval());
+    let signer = Signer::fixture(request);
     let configuration = signer.configuration.clone();
     let served = std::thread::spawn(move || {
         let messages = std::sync::atomic::AtomicUsize::new(0);
@@ -773,6 +779,34 @@ fn upload(index: usize) -> Unsigned {
 }
 fn prepared(authorization: &Authorization) -> usize {
     authorization.state.lock().unwrap().requests.len()
+}
+
+#[tokio::test]
+async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends() {
+    let mut request = approval();
+    request.create_only = false;
+    request.delete = true;
+    request.max_delete = Some(1);
+    let (mut authorization, server) = session_for(request, None);
+    authorization.pair = Some((Arc::new(Mutex::new(())), false));
+    let authorization = Arc::new(authorization);
+    let delete = || {
+        transport::sign(
+            authorization.clone(),
+            Unsigned::new("DELETE", "allowed/old"),
+        )
+    };
+    deleting(async {
+        let first = delete().await.unwrap();
+        assert!(first == delete().await.unwrap());
+    })
+    .await;
+    assert_eq!(authorization.exchanges_so_far(), 1);
+    assert_eq!(prepared(&authorization), 0);
+    // Another operation, even on the same key, still needs approval.
+    assert!(deleting(delete()).await.is_err());
+    drop(authorization);
+    let _ = server.join().unwrap();
 }
 
 #[test]
