@@ -14,7 +14,10 @@
 //!
 //! A download may find little to fetch. So it has only a few opened, and none of them goes
 //! on unless all handshakes fit into the round trip that the listing takes anyway.
-use super::{super::super::diagnostics, pool, Connecting, Connection, Stream};
+use super::{
+    super::super::diagnostics, multiplex::Socket, pool, uses_http2, Connecting, Stream,
+    CONNECT_TIMEOUT,
+};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use std::{
@@ -205,6 +208,12 @@ impl Turn {
         self.0.go_on.share && self.1 >= FEW.max(n - n / 4)
     }
 
+    /// Only offer HTTP/2 when the whole group is going on to TLS. On a
+    /// slow path the request waking this connection needs HTTP/1.1.
+    pub(super) fn offers_http2(&self) -> bool {
+        self.0.seen.lock().unwrap().fast == Some(true)
+    }
+
     /// The connection is opened now. Tasks may run in another order than they were made.
     pub fn starts(&self) {
         let started = &mut self.0.seen.lock().unwrap().started;
@@ -233,7 +242,22 @@ fn spread(times: &[Option<Instant>]) -> Option<Duration> {
 }
 
 /// A connection that is being opened for as long as this is kept. `None` if that failed.
-pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>, Turn);
+pub(super) struct Opening(JoinHandle<Result<Ready, BoxError>>, Turn);
+pub(super) enum Ready {
+    Single(Box<Stream>),
+    Shared(Arc<Socket>),
+}
+impl Ready {
+    /// Send the preface and drive SETTINGS as soon as TLS selects HTTP/2,
+    /// even while the copy is still checking the destination.
+    pub(super) async fn start(stream: Stream) -> Result<Self, super::ConnectorError> {
+        if uses_http2(&stream) {
+            Ok(Self::Shared(Socket::start(stream).await?))
+        } else {
+            Ok(Self::Single(Box::new(stream)))
+        }
+    }
+}
 impl Drop for Opening {
     fn drop(&mut self) {
         self.0.abort();
@@ -247,14 +271,18 @@ impl Opening {
     fn stage(&self) -> u8 {
         let Turn(together, place) = &self.1;
         let seen = together.seen.lock().unwrap();
-        if seen.shared[*place].is_some() {
+        // Until the group has decided, this one may still negotiate
+        // HTTP/2. Once a slow path is known it is safe for HTTP/1.1.
+        if seen.shared[*place].is_some()
+            || (self.1.shares() && seen.fast != Some(false) && seen.ready[*place].is_none())
+        {
             return SHARED;
         }
         u8::from(seen.there[*place].is_some()) + u8::from(seen.ready[*place].is_some())
     }
 }
 impl Future for Opening {
-    type Output = Option<Stream>;
+    type Output = Option<Ready>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let opened = Pin::new(&mut self.0).poll(cx);
         opened.map(|opened| opened.ok()?.ok())
@@ -444,23 +472,28 @@ impl Ahead {
             return;
         };
         state.opened += missing;
-        let together = Together::new(missing, state.go_on, round);
+        let mut go_on = state.go_on;
+        go_on.share &= to.scheme() == Some(&Scheme::HTTPS);
+        let together = Together::new(missing, go_on, round);
         state.together = Some(together.clone());
         for place in 0..missing {
             let turn = Turn(together.clone(), place);
             let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
             let since = Instant::now();
             let opening = tokio::spawn(async move {
-                let opened = opening.await;
-                if let Ok(stream) = &opened {
-                    let now = Instant::now();
-                    let mut seen = together.seen.lock().unwrap();
-                    seen.ready[place] = Some(now);
-                    if stream.connected().is_negotiated_h2() {
-                        seen.shared[place] = Some(now.duration_since(since));
-                    }
+                let stream = opening.await?;
+                let ready = tokio::time::timeout_at(
+                    since + CONNECT_TIMEOUT,
+                    Box::pin(Ready::start(stream)),
+                )
+                .await??;
+                let now = Instant::now();
+                let mut seen = together.seen.lock().unwrap();
+                seen.ready[place] = Some(now);
+                if matches!(ready, Ready::Shared(_)) {
+                    seen.shared[place] = Some(now.duration_since(since));
                 }
-                opened
+                Ok(ready)
             });
             state.unused.push_back((since, Opening(opening, turn)));
         }

@@ -30,8 +30,7 @@ use hyper_util::{
     client::legacy::{
         self,
         connect::{
-            capture_connection, dns::Name, CaptureConnection, Connection,
-            HttpConnector as TcpConnector,
+            capture_connection, dns::Name, CaptureConnection, HttpConnector as TcpConnector,
         },
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -296,6 +295,29 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(tls)
 }
+/// Let the usual HTTPS connector finish a TCP connection after the group
+/// has decided whether to go on to TLS without a waiting request.
+struct Connected(Option<TokioIo<TcpStream>>);
+impl Service<http::Uri> for Connected {
+    type Response = TokioIo<TcpStream>;
+    type Error = BoxError;
+    type Future = std::future::Ready<Result<Self::Response, BoxError>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: http::Uri) -> Self::Future {
+        std::future::ready(
+            self.0
+                .take()
+                .ok_or_else(|| "connection already taken".into()),
+        )
+    }
+}
+fn uses_http2(stream: &Stream) -> bool {
+    matches!(stream, Stream::Https(tls) if tls.inner().get_ref().1.alpn_protocol() == Some(b"h2"))
+}
 /// Plain HTTP connects over TCP without loading the system's TLS root
 /// certificates; HTTPS uses pre-warmed TLS when supplied or initializes it
 /// once on a blocking thread on first use.
@@ -316,15 +338,29 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let mut tls = certificates(&https).await?;
-    if let Some(http2) = http2 {
-        tls = http2
+    let tls = certificates(&https).await?;
+    let negotiated = |http2: &Config| {
+        http2
             .get_or_init(|| {
                 let mut config = (*tls).clone();
                 config.alpn_protocols.insert(0, b"h2".to_vec());
                 Arc::new(config)
             })
-            .clone();
+            .clone()
+    };
+    if let Some(http2) = http2 {
+        if let Some(turn) = tcp.turn.clone() {
+            let connected = Connected(Some(tcp.call(uri.clone()).await?));
+            let tls = if turn.offers_http2() {
+                negotiated(&http2)
+            } else {
+                tls
+            };
+            return HttpsConnector::from((connected, tls)).call(uri).await;
+        }
+        return HttpsConnector::from((tcp, negotiated(&http2)))
+            .call(uri)
+            .await;
     }
     HttpsConnector::from((tcp, tls)).call(uri).await
 }
@@ -365,10 +401,9 @@ impl Service<http::Uri> for Connect {
             // another that it has accepted is better than a new one.
             let any = async {
                 while let Some(one) = opening {
-                    if let Some(mut stream) = one.await {
-                        // We may have taken it before TLS chose the protocol.
-                        if !stream.connected().is_negotiated_h2() && is_open(&mut stream) {
-                            return Some(stream);
+                    if let Some(ahead::Ready::Single(mut stream)) = one.await {
+                        if is_open(&mut stream) {
+                            return Some(*stream);
                         }
                     }
                     opening = ahead.take(&uri, ahead::THERE);
