@@ -161,7 +161,9 @@ async fn copy(fault: &'static str, retries: u32, peers: bool, paced: bool) {
 async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool, paced: bool) {
     let dir = crate::test_support::tempdir().unwrap();
     let mut extra = vec!["--integrity-checking=transfer=blake3"];
-    if paced {
+    if paced && fault == "stalled-header-peers" {
+        extra.extend(["--resource-limits", "bandwidth=1GiB"]);
+    } else if paced {
         extra.extend(["--resource-limits", "bandwidth=16KiB"]);
     }
     let mut engine = super::buffer_tests::planning_engine(&extra);
@@ -228,7 +230,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
     let root = Arc::new(Root::open(dir.path()).unwrap());
     let path = RelativePath::new(b"destination").unwrap();
     let dropped = Arc::new(Mutex::new(None));
-    let initial = if paced {
+    let initial = if paced && fault != "stalled-header-peers" {
         Some(ByteStream::from(bytes.clone()))
     } else if matches!(fault, "stalled-header" | "stalled-header-peers") {
         None
@@ -718,6 +720,7 @@ async fn slow_download_making_steady_progress_can_take_hours() {
 #[tokio::test(start_paused = true)]
 async fn stalled_download_headers_recover_from_peers_and_timeout() {
     copy("stalled-header-peers", 1, true, false).await;
+    copy("stalled-header-peers", 1, true, true).await;
     copy("stalled-header", 1, false, false).await;
 }
 

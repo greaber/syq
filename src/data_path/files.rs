@@ -209,7 +209,10 @@ async fn session(
     });
     client.write_all(&prefix).await?;
     drop(prefix);
-    copy(client, std::future::ready(Ok(incoming)), sender).await
+    // Either peer can close a running stream. Only opening the session
+    // needs a separate diagnostic from this helper.
+    let _ = copy(client, std::future::ready(Ok(incoming)), sender).await;
+    Ok(())
 }
 
 pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
@@ -246,13 +249,14 @@ pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
                     }
                 };
                 let sender = response.send_response(http::Response::new(()), false)?;
-                tokio::spawn(session(
-                    request.into_body(),
-                    sender,
-                    receiver.clone(),
-                    permit,
-                    rate,
-                ));
+                let receiver = receiver.clone();
+                tokio::spawn(async move {
+                    if let Err(error) =
+                        session(request.into_body(), sender, receiver, permit, rate).await
+                    {
+                        crate::output::diagnostic!("syq: open a filesystem session: {error:#}");
+                    }
+                });
             }
             Ok(())
         })

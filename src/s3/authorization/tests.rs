@@ -810,7 +810,7 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
 }
 
 #[tokio::test]
-async fn a_relay_releases_signatures_after_the_last_caller() {
+async fn concurrent_relay_requests_get_their_own_signatures_without_caching() {
     let (mut authorization, server) = session(None);
     authorization.pair = Some((authorization.relay().unwrap(), false));
     let authorization = Arc::new(authorization);

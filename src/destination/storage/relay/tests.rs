@@ -59,7 +59,6 @@ async fn invalid_replies_stop_the_session_and_release_every_waiter() {
         SigningReply::Finished,
         SigningReply::Signed(vec![]),
         SigningReply::Signed(vec!["one".into(), "extra".into()]),
-        SigningReply::Error("outside grant".into()),
     ] {
         let (relay, mut peer) = session();
         let signer = tokio::task::spawn_blocking(move || {
@@ -74,6 +73,50 @@ async fn invalid_replies_stop_the_session_and_release_every_waiter() {
         assert!(relay.finish().await.is_err());
         signer.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn every_queued_request_gets_the_reason_for_a_refusal() {
+    let (relay, mut peer) = session();
+    let signer = tokio::task::spawn_blocking(move || {
+        for _ in 0..2 {
+            let _: SigningRequest = read_message(&mut peer).unwrap();
+        }
+        write_message(&mut peer, &SigningReply::Error("outside grant".into())).unwrap();
+    });
+    let (a, b) = tokio::join!(
+        relay.sign(true, Unsigned::new("GET", "first")),
+        relay.sign(false, Unsigned::new("GET", "second")),
+    );
+    for result in [a, b] {
+        assert!(result.unwrap_err().to_string().contains("outside grant"));
+    }
+    signer.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_left_in_the_queue_observes_session_failure() {
+    let (requests, mut queue) = mpsc::channel(1);
+    let (end, done) = watch::channel(None);
+    let relay = Relay { requests, done };
+    let fail = async {
+        let queued = queue.recv().await.unwrap();
+        end.send_replace(Some(Err("storage signer disconnected".into())));
+        // Keep the reply sender alive as if it missed the final drain.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        drop(queued);
+    };
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            relay.sign(true, Unsigned::new("GET", "key"))
+        ),
+        fail
+    );
+    assert_eq!(
+        result.unwrap().unwrap_err().to_string(),
+        "storage signer disconnected"
+    );
 }
 
 #[tokio::test]

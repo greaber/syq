@@ -22,6 +22,7 @@ use aws_smithy_runtime_api::client::{
 };
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
+use futures_util::FutureExt as _;
 use h2::{client::SendRequest, RecvStream, SendStream};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -125,24 +126,36 @@ impl HttpConnector for Connector {
             let (response, sender) = channel
                 .send_request(http::Request::from_parts(parts, ()), end)
                 .map_err(link_error)?;
-            let mut response = std::pin::pin!(response);
             let result = if end {
-                response.await
+                response.await.map_err(link_error)?
             } else {
-                tokio::select! {
-                    biased;
-                    result = &mut response => result,
-                    written = send_body(body, sender) => {
-                        written.map_err(|_| ConnectorError::io(std::io::Error::other("storage data path upload interrupted").into()))?;
-                        response.await
-                    }
-                }
+                upload(response, body, sender).await?
             };
-            let result = result.map_err(link_error)?;
             HttpResponse::try_from(result.map(incoming))
                 .map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
+}
+
+async fn upload(
+    response: impl std::future::Future<Output = Result<http::Response<RecvStream>, h2::Error>>,
+    body: SdkBody,
+    sender: SendStream<Bytes>,
+) -> Result<http::Response<RecvStream>, ConnectorError> {
+    let mut response = std::pin::pin!(response);
+    tokio::select! {
+        biased;
+        result = &mut response => result,
+        written = send_body(body, sender) => match written {
+            Ok(()) => response.await,
+            // A reset can arrive between the two polls. It may say that
+            // the service already accepted this PUT. Never lose that
+            // information by treating it as an ordinary interrupted send.
+            Err(_) => response.now_or_never().ok_or_else(|| {
+                ConnectorError::io(std::io::Error::other("storage data path upload interrupted").into())
+            })?,
+        }
+    }.map_err(link_error)
 }
 
 // Private reset codes on our exact-build connection. A provider URL
@@ -641,6 +654,46 @@ mod tests {
         assert_eq!(u32::from(provider_error(&error)), ACCEPTED_EARLY);
         let unrelated = Permanent::connector("request contains private details");
         assert_eq!(u32::from(provider_error(&unrelated)), PROVIDER_REJECTED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_success_stays_permanent_when_the_sender_sees_the_reset_first() {
+        let (client, server) = tokio::io::duplex(8192);
+        let helper = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server).await.unwrap();
+            let (_request, mut response) = server.accept().await.unwrap().unwrap();
+            response.send_reset(ACCEPTED_EARLY.into());
+            server.accept().await
+        });
+        let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let (mut response, mut sender) = client
+            .send_request(
+                http::Request::put("https://fixture/key").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        let reason = std::future::poll_fn(|cx| sender.poll_reset(cx))
+            .await
+            .unwrap();
+        assert_eq!(u32::from(reason), ACCEPTED_EARLY);
+        // Make the initial response poll miss the reset, as if it
+        // arrived just before polling the upload.
+        let mut first = true;
+        let late = std::future::poll_fn(|cx| {
+            if std::mem::take(&mut first) {
+                Poll::Pending
+            } else {
+                response.poll_unpin(cx)
+            }
+        });
+        let error = upload(late, SdkBody::from("body"), sender)
+            .await
+            .unwrap_err();
+        assert!(retry::marked_permanent(&error), "{error:?}");
+        assert!(retry::causes(&error).any(|e| e.to_string().contains("accepted an upload")));
+        helper.abort();
+        driver.abort();
     }
 
     #[tokio::test(start_paused = true)]

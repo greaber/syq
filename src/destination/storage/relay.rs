@@ -65,11 +65,17 @@ impl Relay {
             reply,
         };
         if self.requests.send(Some(request)).await.is_ok() {
-            if let Ok(url) = result.await {
-                return Ok(url);
+            // A sender can acquire the last queue permit just before the
+            // receiver closes, then enqueue after its final drain. Do not
+            // rely on dropping the reply sender to wake every caller.
+            tokio::select! {
+                biased;
+                Ok(url) = result => return Ok(url),
+                done = self.result() => done?,
             }
+        } else {
+            self.result().await?;
         }
-        self.result().await?;
         bail!("storage signing has already finished")
     }
 
@@ -125,7 +131,10 @@ async fn send(
                 wire.clear();
                 write_message(&mut wire, &make(descriptions[range].to_vec()))?;
                 sent.send(batch).await.context("storage signing stopped")?;
-                socket.write_all(&wire).await?;
+                socket
+                    .write_all(&wire)
+                    .await
+                    .context("storage signer disconnected")?;
             }
         }
         if finish {
@@ -134,7 +143,10 @@ async fn send(
             sent.send(Vec::new())
                 .await
                 .context("storage signing stopped")?;
-            socket.write_all(&wire).await?;
+            socket
+                .write_all(&wire)
+                .await
+                .context("storage signer disconnected")?;
             return Ok(());
         }
     }

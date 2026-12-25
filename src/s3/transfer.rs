@@ -643,9 +643,8 @@ impl Engine {
     }
     // With a bandwidth limit, requests wait for each other. A slow
     // response need not mean that starting over would be faster.
-    fn paced(&self) -> bool {
-        self.args.transfer.bwlimit_bytes > 0
-            || self.options.provider_rate > 0
+    fn paced_link(&self) -> bool {
+        self.options.provider_rate > 0
             || self.options.gateway.as_ref().is_some_and(|path| path.paced)
     }
 
@@ -658,7 +657,8 @@ impl Engine {
         }
         if matches!(engine.options.route, Route::Upload | Route::Download)
             && engine.options.retries > 0
-            && !engine.paced()
+            && args.transfer.bwlimit_bytes == 0
+            && !engine.paced_link()
         {
             let progress = progress.clone();
             engine.tuning.follow_requests(move || {
