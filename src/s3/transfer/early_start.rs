@@ -43,8 +43,7 @@ pub(super) struct EarlyStart {
     mix: Mix,
     /// Those moved in parts when the limits were fitted last.
     divided: (usize, u64),
-    /// How many small objects the open files left room for, if for any.
-    room: Option<usize>,
+    room: crate::s3::tuning::DownloadRoom,
 }
 
 /// Where [`EarlyStart`] sends them.
@@ -113,7 +112,7 @@ impl EarlyStart {
             excluded: 0,
             mix: Mix::default(),
             divided: Default::default(),
-            room: crate::s3::tuning::small_object_capacity(0).ok(),
+            room: crate::s3::tuning::DownloadRoom::current(),
         };
         let arriving = Arriving {
             jobs: planned,
