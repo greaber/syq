@@ -166,8 +166,8 @@ class Judge:
                     wrong.append(f"{path} is missing, source {src[origin]}")
                 continue
             # Two sources of one name do not collide if one goes before syq looks.
-            claims = model.claims[path]
-            if now.kind != "file" or src[origin].kind != "file" or fault.touched & claims or op.in_place:
+            claims = {claim for claim in model.claims[path] if src[claim].kind == "file"}
+            if now.kind != "file" or not claims or fault.touched & claims or op.in_place:
                 continue
             if op.hardlinks and any(src[claim].nlink > 1 for claim in claims):
                 continue
@@ -215,8 +215,9 @@ class Judge:
     def lost_versions(self, model, fault, after_src, after_dst):
         """Files that are gone from the source without their last version having arrived."""
         src, places, wrong = self.before[0], collections.defaultdict(list), []
-        for path, origin in model.origin.items():
-            places[origin].append(path)
+        for path, claims in model.claims.items():
+            for claim in claims:
+                places[claim].append(path)
         for path in src.keys() | set(fault.landed):
             if path in after_src or path in fault.touched | fault.removed:
                 continue
