@@ -1594,13 +1594,13 @@ fn configure_preservation(
     selection: crate::inode_metadata::Selection,
     sparse: bool,
     destination: bool,
-    narrow_new_directories: bool,
+    follows_rsync: bool,
     (own_links, skips_unmet_conditions, unchecked_keep): (bool, bool, bool),
 ) -> Result<()> {
     if selection.any()
         || selection.open_noatime
         || sparse
-        || narrow_new_directories
+        || follows_rsync
         || own_links
         || skips_unmet_conditions
         || unchecked_keep
@@ -1610,7 +1610,7 @@ fn configure_preservation(
                 selection,
                 sparse,
                 destination,
-                narrow_new_directories,
+                follows_rsync,
                 own_links,
                 skips_unmet_conditions,
                 unchecked_keep,

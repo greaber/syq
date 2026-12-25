@@ -251,7 +251,10 @@ async fn a_request_takes_a_connection_that_is_ready() {
     tokio::join!(first, service.answer(1, 3)).0.unwrap();
     let ready = || {
         let state = ahead.state.lock().unwrap();
-        let ready = state.unused.iter().filter(|(_, one)| one.stage() > 0);
+        let ready = state
+            .unused
+            .iter()
+            .filter(|(_, one)| one.stage(state.http1) > 0);
         ready.count()
     };
     while ready() < 2 {
@@ -285,7 +288,9 @@ async fn a_request_takes_the_next_connection_if_one_has_failed() {
         if one_is_accepted {
             let accepted = tokio::spawn(async move {
                 let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
-                Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
+                Ok(Ready::Single(Box::new(Stream::Http(
+                    hyper_util::rt::TokioIo::new(stream),
+                ))))
             });
             opened.push((accepted, true));
         }
@@ -349,6 +354,122 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
     assert!(*ready.0.lock().unwrap() <= CONNECTIONS + 1);
 }
 
+/// A check may need HTTP/1.1 at the same time that the small uploads
+/// want HTTP/2. If the service only speaks HTTP/1.1, all are usable there.
+#[tokio::test]
+async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
+    const COUNT: usize = FEW + 4;
+    for (supports_h2, fast) in [(true, true), (false, true), (true, false)] {
+        let (mut config, trust) = certified();
+        if !supports_h2 {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("https://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let ahead = ahead(ANY);
+        let _client = http_client_for(ahead.clone(), Some(trust.clone()), false);
+        ahead.expect_tiny(COUNT);
+        ahead.asked(&to);
+        ahead.connected(&to, Duration::from_secs(1));
+        let group = ahead.state.lock().unwrap().together.clone().unwrap();
+        group.seen.lock().unwrap().fast = Some(fast);
+        if fast {
+            group.go.iter().for_each(Notify::notify_one);
+        }
+        let accept = async {
+            let mut handshakes = Vec::new();
+            for _ in 0..COUNT {
+                handshakes.push(tls.accept(listener.accept().await.unwrap().0));
+            }
+            futures_util::future::try_join_all(handshakes)
+                .await
+                .unwrap()
+        };
+        if !fast {
+            // These ordinary requests have to wake the last few handshakes.
+            // All must use the existing connections, including those that
+            // would have offered HTTP/2 on a fast path.
+            use super::super::{Connect, Service as _};
+            let mut connector = Connect::new(ahead.clone(), Some(trust), false);
+            let checks =
+                futures_util::future::try_join_all((0..COUNT).map(|_| connector.call(to.clone())));
+            let check = async {
+                let (peers, streams) = tokio::join!(accept, checks);
+                assert!(streams.unwrap().iter().all(|stream| !uses_http2(stream)));
+                assert!(peers
+                    .iter()
+                    .all(|peer| peer.get_ref().1.alpn_protocol() == Some(b"http/1.1")));
+                assert_eq!(unused(&ahead), 0);
+            };
+            tokio::time::timeout(Duration::from_secs(10), check)
+                .await
+                .unwrap();
+            continue;
+        }
+        let peers = tokio::time::timeout(Duration::from_secs(10), accept)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while group.seen.lock().unwrap().ready.iter().any(Option::is_none) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut sharing = Vec::new();
+        for mut peer in peers {
+            if peer.get_ref().1.alpn_protocol() == Some(b"h2") {
+                // Require the preface and acknowledgement before the
+                // client can claim any connections.
+                let setup = async {
+                    peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+                    let mut preface = [0; 24];
+                    peer.read_exact(&mut preface).await.unwrap();
+                    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                    loop {
+                        let mut header = [0; 9];
+                        peer.read_exact(&mut header).await.unwrap();
+                        if header == [0, 0, 0, 4, 1, 0, 0, 0, 0] {
+                            break;
+                        }
+                        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                        peer.read_exact(&mut vec![0; length as usize])
+                            .await
+                            .unwrap();
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), setup)
+                    .await
+                    .unwrap();
+                sharing.push(peer);
+            }
+        }
+        assert!(ahead
+            .shared(&http::Uri::from_static("https://elsewhere/"))
+            .is_none());
+        let shared = if supports_h2 { COUNT - FEW } else { 0 };
+        assert_eq!(sharing.len(), shared);
+        for _ in shared..COUNT {
+            assert!(matches!(
+                ahead.take(&to, THERE).unwrap().await,
+                Some(Ready::Single(_))
+            ));
+        }
+        assert!(ahead.take(&to, 0).is_none());
+        let connect = super::super::Connect::new(ahead.clone(), Some(trust), false);
+        let pools = super::super::multiplex::Pools::new(connect);
+        for _ in 0..shared {
+            let (ready, setup) = pools.open(to.clone()).await.unwrap();
+            assert!(matches!(ready, Ready::Shared(_)));
+            assert!(!setup.is_zero());
+        }
+        assert_eq!(unused(&ahead), 0);
+    }
+}
+
 /// Counts the connections that `ahead` opens and has not given up. They never get ready.
 fn counted(ahead: &Ahead) -> Arc<()> {
     let count = Arc::new(());
@@ -365,6 +486,29 @@ fn counted(ahead: &Ahead) -> Arc<()> {
 /// How many there are.
 fn count(connections: &Arc<()>) -> usize {
     Arc::strong_count(connections) - 2
+}
+
+/// A listing may choose HTTP/1.1 just before the other TLS handshakes
+/// finish. Ordinary requests can then claim even the last quarter.
+#[tokio::test(start_paused = true)]
+async fn http1_can_use_pending_handshakes_after_negotiation() {
+    let to = http::Uri::from_static("https://storage.example/");
+    let other = http::Uri::from_static("https://storage.example:8443/");
+    let ahead = ahead(ANY);
+    let _open = counted(&ahead);
+    ahead.expect_tiny(FEW + 4);
+    ahead.asked(&to);
+    ahead.connected(&to, FAR);
+    for _ in 0..FEW {
+        assert!(ahead.take(&to, 0).is_some());
+    }
+    ahead.http1(&other);
+    assert!(ahead.take(&to, 0).is_none());
+    ahead.http1(&to);
+    for _ in 0..4 {
+        assert!(ahead.take(&to, 0).is_some());
+    }
+    assert_eq!(unused(&ahead), 0);
 }
 
 /// Later connections may have waited for others that were opened at the same time.

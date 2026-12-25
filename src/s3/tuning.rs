@@ -408,9 +408,13 @@ impl Tuning {
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
-    pub fn expect(&self, requests: usize) {
+    pub fn expect(&self, requests: usize, tiny: bool) {
         let requests = requests.min(self.request_capacity());
-        self.control.ahead.expect(requests);
+        if tiny {
+            self.control.ahead.expect_tiny(requests);
+        } else {
+            self.control.ahead.expect(requests);
+        }
     }
     /// Open connections for so many requests that may be sent when the first ones are
     /// answered.
