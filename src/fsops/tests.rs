@@ -12749,7 +12749,7 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     // So is the time.
     names.files[6] = None;
     names.hashing.as_mut().unwrap().most = std::time::Duration::ZERO;
-    assert!(hashed(&names) < 6);
+    assert_eq!(hashed(&names), 0);
     // These files are newer than their sources.
     names.hashing = Some(HashingAhead {
         keeps_newer: true,

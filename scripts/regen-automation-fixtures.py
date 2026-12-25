@@ -28,14 +28,18 @@ OUT = REPOSITORY / "tests/fixtures/automation"
 output_directory = OUT
 SYQ = REPOSITORY / "target/debug/syq"
 
-MAPPING_MANIFEST = "\n".join([
+MAP_DIRECTORY = (
     '{"src":{"encoding":"utf-8","value":"Berlin"},"dst":{"encoding":"utf-8","value":"berlin"},'
-    '"kind":"dir"}',
+    '"kind":"dir"}\n'
+)
+MAP_IMAGE = (
     '{"src":{"encoding":"utf-8","value":"Berlin/IMG.JPG"},"dst":{"encoding":"utf-8",'
-    '"value":"berlin/2024/07/img.jpg"},"kind":"file"}',
+    '"value":"berlin/2024/07/img.jpg"},"kind":"file"}\n'
+)
+MAP_NOTES = (
     '{"src":{"encoding":"utf-8","value":"Notes.TXT"},"dst":{"encoding":"utf-8",'
-    '"value":"notes.txt"},"kind":"file"}',
-]) + "\n"
+    '"value":"notes.txt"},"kind":"file"}\n'
+)
 
 
 def normalize(raw, fixture):
@@ -115,8 +119,11 @@ def main():
         directory = work / "success"
         write(directory / "src/Berlin/IMG.JPG", "img")
         write(directory / "src/Notes.TXT", "hello")
-        syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping-fd", "0",
-            "--into", "dst", "--results", "raw.ndjson", "-q", stdin=MAPPING_MANIFEST)
+        # A worker can reorder a batch by inode. Use one file per batch and list
+        # the larger file first so planning order and size order agree.
+        syq(directory, "cp", "--performance-tuning", "workers=1,batch-files=1", "-C", "src",
+            "--mapping-fd", "0", "--into", "dst", "--results", "raw.ndjson", "-q",
+            stdin=MAP_DIRECTORY + MAP_NOTES + MAP_IMAGE)
         normalize(directory / "raw.ndjson", "success.ndjson")
 
         # partial: one mapping entry's source is missing; the rest settle. Exit 23.
@@ -143,7 +150,7 @@ def main():
         touch_tree(directory / "dst", "2024-01-01T00:00:00Z")
         syq(directory, "cp", "--performance-tuning", "workers=1", "-C", "src", "--mapping-fd", "0",
             "--into", "dst", "--copy-metadata=mtime", "-n", "--results", "raw.ndjson", "-q",
-            stdin=MAPPING_MANIFEST)
+            stdin=MAP_DIRECTORY + MAP_IMAGE + MAP_NOTES)
         normalize(directory / "raw.ndjson", "dry-run.ndjson")
 
         # refused: --prune finds more destination-only entries than --max-delete
