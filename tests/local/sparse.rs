@@ -807,9 +807,9 @@ fn holes_passed(events: &Path) -> u64 {
     holes.sum()
 }
 
-/// A copy on one machine reads and writes only the data of a file with holes. What
-/// it leaves is the same as if it had read all of it: without `--sparse`, a file with
-/// room for its holes.
+/// A copy on one machine reads and writes only the data of a file with holes. These stay
+/// holes, except that `syq rsync` without `-S` leaves a file with room for them. Only
+/// `--sparse` makes holes of the zeros in the data.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn local_copies_skip_the_holes_of_their_source() {
@@ -832,23 +832,31 @@ fn local_copies_skip_the_holes_of_their_source() {
     let zfs = file_system_magic(&t.0) == 0x2fc1_2fc1;
     let reserves = reserves_room(&t.0);
     let mut runs = 0;
-    for sparse in [false, true] {
+    for (command, sparse) in [("rsync", false), ("cp", false), ("cp", true)] {
+        let keeps = command == "cp" && tells_holes(&t.0) || sparse;
         for refuse_kernel_copy in [false, true] {
             for old in [None, Some(MIB as usize + 100), Some(total as usize + 5000)] {
                 runs += 1;
-                let name = format!("{sparse} {refuse_kernel_copy} {old:?}");
+                let name = format!("{command} {sparse} {refuse_kernel_copy} {old:?}");
                 let (destination, events) = (t.path("dst"), t.path(&format!("events{runs}")));
                 let _ = fs::remove_file(&destination);
                 if let Some(old) = old {
                     write(&destination, &prng(old, 6));
                 }
                 let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
-                copy.args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+                copy.args([command, "--no-progress", &t.s("src")])
                     // A clone has the holes anyway.
                     .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
                     .env("SYQ_TEST_COPY_LOCAL_HOLES", &events);
+                match command {
+                    "cp" => copy.args(["--as", &t.s("dst")]),
+                    _ => copy.arg(t.s("dst")),
+                };
                 if old.is_some() {
-                    copy.arg("--in-place=update");
+                    copy.arg(match command {
+                        "cp" => "--in-place=update",
+                        _ => "--inplace",
+                    });
                 }
                 if sparse {
                     copy.arg("--sparse");
@@ -862,11 +870,12 @@ fn local_copies_skip_the_holes_of_their_source() {
                 fs::File::open(&destination).unwrap().sync_all().unwrap();
                 let allocated = fs::metadata(&destination).unwrap().blocks() * 512;
                 if !zfs && (sparse || reserves) {
-                    let sparse_now = allocated < total / 4;
-                    assert_eq!(sparse_now, sparse, "{name}: {allocated} bytes");
+                    assert_eq!(allocated < 8 * MIB, keeps, "{name}: {allocated} bytes");
                     // XFS clones what the kernel copies at the start, a hole here.
-                    let room = sparse || allocated >= total - MIB;
+                    let room = keeps || allocated >= total - MIB;
                     assert!(room, "{name}: {allocated} bytes");
+                    let zeros = sparse || !reserves || allocated > 3 * MIB;
+                    assert!(zeros, "{name}: {allocated} bytes");
                 }
                 // Without `--sparse`, files that the kernel does not copy go in ranges.
                 if tells_holes(&t.0) && (sparse || reserves && !refuse_kernel_copy) {
@@ -875,6 +884,114 @@ fn local_copies_skip_the_holes_of_their_source() {
                 }
             }
         }
+    }
+}
+
+/// Check that a copy is right and has the holes of its source. Returns whether the `zeros`
+/// that are data take up space, or `None` if the filesystem does not let one see that.
+#[cfg(debug_assertions)]
+fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) -> Option<bool> {
+    let file = fs::File::open(t.path(path)).unwrap();
+    file.sync_all().unwrap();
+    assert!(read(&t.path(path)) == expected, "{path}");
+    let taken = file.metadata().unwrap().blocks() * 512;
+    #[cfg(target_os = "linux")]
+    let (told, compressed) = (tells_holes(&t.0), !reserves_room(&t.0));
+    #[cfg(target_os = "macos")]
+    let (told, compressed) = (true, false);
+    let few = taken < zeros + (1 << 20);
+    assert!(few || !told, "{path} takes up {taken} bytes");
+    (told && !compressed).then_some(taken >= zeros)
+}
+
+/// The holes of a file that is too large for a patch (64 MiB) also stay holes on the way
+/// to and from another machine, unless `syq rsync` fills them.
+#[cfg(debug_assertions)]
+#[test]
+fn holes_stay_holes_between_machines() {
+    const MIB: u64 = 1 << 20;
+    let t = Tmp::new();
+    let zeros = 2 * MIB;
+    let data = [prng(9000, 31), vec![0; zeros as usize], prng(9000, 32)].concat();
+    let image = |path: &str, seed| {
+        write_sparse_extents(
+            &t.path(path),
+            70 * MIB + 77,
+            &[(5 * MIB + 5, &data), (60 * MIB, &prng(10, seed))],
+        )
+    };
+    let run = |command: &str, args: &[&str]| {
+        let arguments = [&[command, "--no-progress"], args].concat();
+        let out = super::mv::remote_verb(&t, &arguments).run().unwrap();
+        assert_output_ok(&out);
+    };
+    let up = [
+        "--srcs-in",
+        &t.s("src"),
+        "--to",
+        "fake",
+        "--into",
+        &t.s("dst"),
+    ];
+    let down = [
+        "--from",
+        "fake",
+        "--srcs-in",
+        &t.s("src"),
+        "--into",
+        &t.s("dst"),
+    ];
+    for (command, options, has_old) in [
+        ("cp", &up[..], false),
+        ("cp", &down[..], false),
+        ("cp", &[&up[..], &["--in-place=update"]].concat(), true),
+        ("cp", &[&down[..], &["--in-place=new"]].concat(), false),
+        (
+            "cp",
+            &[&up[..], &["--transfer-strategy=whole-file"]].concat(),
+            true,
+        ),
+        ("mv", &up[..], false),
+    ] {
+        let expected = image("src/image", 33);
+        let _ = fs::remove_dir_all(t.path("dst"));
+        if has_old {
+            write(&t.path("dst/image"), &prng(80 * MIB as usize, 35));
+        }
+        run(command, options);
+        // APFS fills holes when a file that is written in place grows.
+        if cfg!(target_os = "macos") && options.last().is_some_and(|o| o.contains("in-place")) {
+            assert!(read(&t.path("dst/image")) == expected);
+            continue;
+        }
+        let kept = assert_holes_kept(&t, "dst/image", &expected, zeros);
+        assert_ne!(kept, Some(false), "only `--sparse` makes holes of zeros");
+    }
+    // A newer version of the source, of which most is at the destination already. There,
+    // zeros in the blocks that are reused can become holes.
+    let expected = image("src/image", 37);
+    run("cp", &up);
+    assert_holes_kept(&t, "dst/image", &expected, zeros);
+    // The same if the matching blocks are known first and are copied into a new file.
+    let expected = image("src/image", 38);
+    let arguments = [&["cp", "--no-progress"], &up[..], &["--compare", "hash"]].concat();
+    let out = super::mv::remote_verb(&t, &arguments)
+        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_holes_kept(&t, "dst/image", &expected, zeros);
+
+    t.expose_remote_syq();
+    let (from, to) = (t.s("src/image"), t.path("filled"));
+    let remote = format!("fake:{}", to.display());
+    let arguments = ["-a", "--syq-no-bootstrap", &from, &remote];
+    assert_output_ok(&remote_syq(&t, &fake_rsh(&t), &arguments));
+    assert!(read(&to) == expected);
+    #[cfg(target_os = "linux")]
+    if reserves_room(&t.0) && file_system_magic(&t.0) != 0x2fc1_2fc1 {
+        let taken = fs::metadata(&to).unwrap().blocks() * 512;
+        assert!(taken >= expected.len() as u64, "{taken} bytes");
     }
 }
 
@@ -921,17 +1038,23 @@ fn a_sparse_source_is_cloned_in_place_too() {
 fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
     use std::os::unix::fs::FileExt;
     const MIB: u64 = 1 << 20;
-    for (sparse, shrink, in_place) in [
-        (false, false, ""),
-        (false, true, ""),
-        (true, false, ""),
-        (true, true, ""),
-        (false, false, "--in-place=new"),
-        (false, true, "--in-place=new"),
-        (false, true, "--in-place=update"),
+    for (command, option, shrink) in [
+        ("cp", "", false),
+        ("cp", "", true),
+        ("cp", "--sparse", false),
+        ("cp", "--sparse", true),
+        ("cp", "--in-place=new", false),
+        ("cp", "--in-place=new", true),
+        ("cp", "--in-place=update", true),
+        // These fill the holes.
+        ("rsync", "", false),
+        ("rsync", "", true),
+        ("rsync", "--inplace", false),
+        ("rsync", "--inplace", true),
     ] {
+        let in_place = option.contains("place");
         let t = Tmp::new();
-        if in_place == "--in-place=update" {
+        if option == "--in-place=update" {
             write(&t.path("dst"), b"");
         }
         let mut expected = write_sparse_extents(
@@ -941,9 +1064,10 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         );
         let (ready, resume, events) = (t.path("ready"), t.path("continue"), t.path("holes"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
-            .args(sparse.then_some("--sparse"))
-            .args(Some(in_place).filter(|option| !option.is_empty()))
+            .args([command, "--no-progress", &t.s("src")])
+            .args((command == "cp").then_some("--as"))
+            .arg(t.s("dst"))
+            .args(Some(option).filter(|option| !option.is_empty()))
             .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
             // At the first hole, after 64 MiB of the source were looked at.
             .env("SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE", &ready)
@@ -973,9 +1097,9 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         }
         write(&resume, b"continue");
         let out = child.wait_with_output().unwrap();
-        let name = format!("sparse {sparse}, shrink {shrink}, {in_place}: {out:?}");
-        let reserves = sparse || reserves_room(&t.0);
-        let looks = tells_holes(&t.0) && (reserves || !in_place.is_empty());
+        let name = format!("{command} {option}, shrink {shrink}: {out:?}");
+        let reserves = command == "cp" || reserves_room(&t.0);
+        let looks = tells_holes(&t.0) && (reserves || in_place);
         assert_eq!(paused, looks, "{name}");
         if paused && reserves {
             // It went past the hole as it had seen it.
@@ -985,7 +1109,7 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
             assert_eq!(out.status.code(), Some(23), "{name}");
             let error = "source shortened while copying";
             assert!(stderr_of(&out).contains(error), "{name}");
-            if in_place.is_empty() {
+            if !in_place {
                 assert!(!t.path("dst").exists(), "{name}");
             } else {
                 let left = fs::metadata(t.path("dst")).unwrap();
@@ -999,28 +1123,33 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
     }
 }
 
-/// Without `--sparse` a copy that has no room for the holes of its source fails. One
-/// that cannot reserve room writes zeros.
+/// A copy that fills holes and has no room for them fails. One that cannot reserve room
+/// writes zeros. One that keeps them needs no room.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_local_copy_without_room_for_holes_is_not_published() {
     let t = Tmp::new();
     let total = 40 << 20;
     let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 21))]);
-    for (errno, sparse) in [
-        (libc::ENOSPC, false),
-        (libc::ENOSPC, true),
-        (libc::EOPNOTSUPP, false),
+    for (command, errno, sparse) in [
+        ("rsync", libc::ENOSPC, false),
+        ("rsync", libc::ENOSPC, true),
+        ("rsync", libc::EOPNOTSUPP, false),
+        ("cp", libc::ENOSPC, false),
+        ("cp", libc::EOPNOTSUPP, false),
     ] {
         let _ = fs::remove_file(t.path("dst"));
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+            .args([command, "--no-progress", &t.s("src")])
+            .args((command == "cp").then_some("--as"))
+            .arg(t.s("dst"))
             .args(sparse.then_some("--sparse"))
             .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
             .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
             .run()
             .unwrap();
-        if errno == libc::ENOSPC && !sparse && tells_holes(&t.0) && reserves_room(&t.0) {
+        let fills = command == "rsync" && !sparse;
+        if errno == libc::ENOSPC && fills && tells_holes(&t.0) && reserves_room(&t.0) {
             assert!(!out.status.success(), "{out:?}");
             assert!(!t.path("dst").exists());
             assert!(stderr_of(&out).contains("No space left on device"));
@@ -1031,30 +1160,87 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
     }
 }
 
-/// An update in place writes zeros if there is no room to clear a hole of its source, but
-/// a failed write, which the attempt may be the first to report, ends the copy.
+/// On NFS a short hole takes longer than its zeros.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn only_long_holes_are_made_on_nfs() {
+    const MIB: u64 = 1 << 20;
+    let t = Tmp::new();
+    // Holes of 200 KiB up to 8 MiB, and long ones after that.
+    let pieces: Vec<_> = (0..32)
+        .map(|i| (i * MIB / 4, prng(50 << 10, i)))
+        .chain([(20 * MIB, prng(9000, 40))])
+        .collect();
+    let slices: Vec<_> = pieces.iter().map(|(at, data)| (*at, &data[..])).collect();
+    let expected = write_sparse_extents(&t.path("src"), 40 * MIB, &slices);
+    for ranges in [false, true] {
+        write(&t.path("dst"), &prng(30 << 20, 41));
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            // A clone has the holes anyway.
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_DESTINATION_NFS", "1")
+            .envs(ranges.then_some(("SYQ_TEST_COPY_LOCAL_EXDEV", "1")))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let file = File::open(t.path("dst")).unwrap();
+        file.sync_all().unwrap();
+        assert!(read(&t.path("dst")) == expected, "ranges {ranges}");
+        let taken = file.metadata().unwrap().blocks() * 512;
+        // The kernel can share blocks instead, and holes with them.
+        let copies = ranges || !data_safety::clones_file_range(&t.0, 4096, 0);
+        if copies && tells_holes(&t.0) && reserves_room(&t.0) {
+            assert!(
+                (7 * MIB..10 * MIB).contains(&taken),
+                "ranges {ranges}: {taken} bytes"
+            );
+        }
+    }
+}
+
+/// An update in place writes zeros if there is no room to clear or make a hole, but a
+/// failed write, which the attempt may be the first to report, ends the copy.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_write_error_at_a_hole_ends_an_update_in_place() {
     let t = Tmp::new();
     let total = 40 << 20;
     let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 22))]);
-    for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
-        write(&t.path("dst"), &prng(30 << 20, 23));
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", "--in-place=update"])
-            .args([&t.s("src"), "--as", &t.s("dst")])
-            // A clone has the holes anyway.
-            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
-            .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
-            .run()
-            .unwrap();
-        if errno == libc::EIO && tells_holes(&t.0) && reserves_room(&t.0) {
-            assert!(!out.status.success(), "{out:?}");
-            assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
-        } else {
-            assert_output_ok(&out);
-            assert!(read(&t.path("dst")) == expected, "{errno}");
+    let (from, to) = (t.s("src"), t.s("dst"));
+    let cp = ["cp", "--in-place=update", &from, "--as", &to];
+    for (arguments, ranges, asks) in [
+        (&cp[..], false, tells_holes(&t.0)),
+        // As from another machine.
+        (&cp, true, holes_are_relied_on(&t.0)),
+        (
+            &["rsync", "--inplace", &from, &to],
+            false,
+            tells_holes(&t.0) && reserves_room(&t.0),
+        ),
+    ] {
+        for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
+            write(&t.path("dst"), &prng(30 << 20, 23));
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(arguments)
+                .arg("--no-progress")
+                // A clone has the holes anyway.
+                .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                .envs(ranges.then_some(("SYQ_TEST_COPY_LOCAL_EXDEV", "1")))
+                .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
+                .run()
+                .unwrap();
+            if errno == libc::EIO && asks {
+                assert!(!out.status.success(), "{out:?}");
+                assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
+            } else {
+                assert_output_ok(&out);
+                assert!(
+                    read(&t.path("dst")) == expected,
+                    "{arguments:?} {ranges} {errno}"
+                );
+            }
         }
     }
 }

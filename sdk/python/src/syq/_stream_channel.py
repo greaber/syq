@@ -16,7 +16,10 @@ _MARKER = b"S"
 
 
 def _exact(channel: socket.socket, size: int) -> bytes:
-    result = bytearray()
+    initial = channel.recv(size)
+    if len(initial) == size:
+        return initial
+    result = bytearray(initial)
     while len(result) < size:
         chunk = channel.recv(size - len(result))
         if not chunk:

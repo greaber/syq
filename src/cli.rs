@@ -1790,7 +1790,7 @@ struct NativeCopyOperationalArgs {
     /// Request reads without access-time updates; warn and continue if unavailable
     #[arg(long)]
     open_noatime: bool,
-    /// Turn written zero ranges into sparse holes
+    /// Turn written zero ranges into sparse holes; most holes of the source stay holes without this
     #[arg(long)]
     sparse: bool,
     /// Write files directly at their final names, with no staging file; interruption can leave them incomplete
@@ -2064,6 +2064,8 @@ impl NativeCopyFields {
 )]
 #[command(group(clap::ArgGroup::new("pruning").args(["prune", "prune_before"]).multiple(true)))]
 struct NativeCopyCommand {
+    #[command(flatten)]
+    data_path: crate::data_path::PathFlags,
     #[command(flatten)]
     s3: crate::s3::Flags,
     #[command(flatten)]
@@ -2532,6 +2534,8 @@ fn parse_descriptor_copy(
         if !matches!(
             id.as_str(),
             "src_fd"
+                | "data_via"
+                | "link"
                 | "if_exists"
                 | "copy_metadata"
                 | "dry_run"
@@ -2784,6 +2788,7 @@ fn parse_descriptor_copy(
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
     crate::descriptor_copy::validate_controls(&mut args)?;
     apply_native_remote(&mut args, parsed.remote)?;
+    parsed.data_path.apply(&mut args)?;
     if args.storage.options.is_none()
         && !args
             .streams
@@ -2903,6 +2908,7 @@ fn parse_http_copy(
         placement: crate::descriptor_copy::StreamPlacement {
             name,
             existence: option.existence,
+            admission: None,
         },
     });
     args.native.interface = Interface::NativeCp;
@@ -3027,6 +3033,10 @@ fn parse_native_copy_with_env(
     let mut parsed = NativeCopyCommand::from_arg_matches(&matches)?;
     let implicit_storage_prefix = apply_copy_storage_paths(&mut parsed.copy)?;
     if let Some(url) = http_source_url(&parsed.copy)? {
+        anyhow::ensure!(
+            !parsed.data_path.present(),
+            "HTTP sources do not support --data-via or --link"
+        );
         return parse_http_copy(parsed, &matches, url);
     }
     if parsed.copy.delegated_operands_b64 {
@@ -3064,6 +3074,7 @@ fn parse_native_copy_with_env(
         return parse_descriptor_copy(parsed, &matches, stream);
     }
     let NativeCopyCommand {
+        data_path,
         s3,
         // Options::parse reads the object-writing headers from the matches.
         s3_write: _,
@@ -3249,7 +3260,7 @@ fn parse_native_copy_with_env(
     args.max_delete = max_delete;
     args.mapping.input = mapping;
     args.streams.mapping_fd = copy.stream_mapping_fd;
-    args.streams.concurrency = usize::from(copy.stream_concurrency.unwrap_or(4));
+    args.streams.concurrency = copy.stream_concurrency.map(usize::from);
     args.streams.preserve_times = copy
         .operational
         .copy_metadata
@@ -3365,6 +3376,7 @@ fn parse_native_copy_with_env(
             }
         }
     }
+    data_path.apply(&mut args)?;
     Ok(args)
 }
 

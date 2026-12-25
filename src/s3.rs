@@ -7,6 +7,9 @@ mod aws;
 mod cancel;
 mod checksum;
 mod client;
+pub(crate) use client::path::{
+    limits_requests, request_limit, serve as serve_path, Gateway, Target as StorageTarget,
+};
 pub(crate) mod compare;
 mod delete;
 mod diagnostics;
@@ -305,6 +308,12 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    pub gateway: Option<Arc<Gateway>>,
+    pub source_gateway: Option<Arc<Gateway>>,
+    // Independent rates on the HTTP edges, whether a helper or this
+    // process connects to the provider.
+    pub provider_rate: u64,
+    pub source_rate: u64,
 }
 impl Options {
     fn for_bucket(bucket: String, service: prefix::Service) -> Self {
@@ -328,6 +337,10 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            gateway: None,
+            source_gateway: None,
+            provider_rate: 0,
+            source_rate: 0,
         }
     }
 
@@ -347,6 +360,10 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
+            gateway: self.source_gateway.clone(),
+            source_gateway: None,
+            provider_rate: self.source_rate,
+            source_rate: 0,
             extra_destination_paths: Vec::new(),
             ..self.clone()
         })
@@ -557,7 +574,8 @@ impl Options {
         ] {
             let allowed = match id {
                 // How this machine reaches the server.
-                "rsh" | "syq_path" | "no_bootstrap" | "pscope" => server,
+                "rsh" | "syq_path" | "no_bootstrap" | "pscope" => server || explicit("data_via"),
+                "no_tcp" | "tcp_ports" | "tcp_congestion" => explicit("data_via"),
                 "delegated_operands_b64" | "relay_results" => started_elsewhere,
                 _ => false,
             };
@@ -605,8 +623,16 @@ impl Options {
             write_headers: given_write_headers,
             ..flags.into()
         };
-        let resolved = prefix::resolve(&given, &prefixes, env)?;
-        if (server || started_elsewhere || explicit("auth_from"))
+        // A delegated copy gets both services and their signing scopes
+        // from the command machine. No credentials or headers are taken
+        // from the environment of the machine running this copy.
+        let delegated = started_elsewhere && explicit("delegated_operands_b64");
+        let resolved = if delegated {
+            prefix::delegated(&given, &prefixes)?
+        } else {
+            prefix::resolve(&given, &prefixes, env)?
+        };
+        if (server && !explicit("data_via") || explicit("auth_from"))
             && prefixes.iter().any(|prefix| *prefix != prefix::DEFAULT)
         {
             bail!("only s3:// buckets can be used with --auth-from or with an SSH server; name the bucket as s3://BUCKET and set its endpoint with --s3-endpoint");
@@ -714,6 +740,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .locations
         .iter()
         .any(crate::cli::Location::is_ssh_server)
+        || crate::data_path::storage_engine(&args).is_some()
     {
         return run_on_server(args);
     }
@@ -733,12 +760,24 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let ticker = progress.spawn_ticker();
     let result = (|| {
         args.read_copy_inputs()?;
-        // A copy another machine started here takes its storage signatures
-        // from that machine.
-        authorization::started::attach(&mut args)?;
+        crate::data_path::prepare(&mut args)?;
         runtime()?.block_on(async {
+            // A copy another machine started here takes its storage signatures
+            // from that machine.
+            authorization::started::attach(&mut args)?;
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
-            engine.run().await
+            engine.run().await?;
+            // A relay signs as it streams, including metadata discovered
+            // while reading and any multipart cleanup on the destination.
+            if args.storage.source_authorization.is_some() {
+                args.storage
+                    .authorization
+                    .as_ref()
+                    .unwrap()
+                    .finish()
+                    .await?;
+            }
+            anyhow::Ok(())
         })
     })();
     diagnostics::finish();
@@ -746,7 +785,15 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .storage
         .authorization
         .as_deref()
-        .and_then(authorization::started::unreachable_hint)
+        .and_then(|authorization| {
+            authorization::started::unreachable_hint(
+                authorization,
+                args.storage
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| options.gateway.is_some()),
+            )
+        })
         .filter(|_| result.is_err() || progress.errors.load(Relaxed) != 0);
     let limited = result
         .as_ref()
@@ -831,7 +878,8 @@ fn run_on_server(mut args: Args) -> Result<i32> {
             mapping: false,
         },
     )?;
-    let outcome = crate::remote_to_remote::run_storage(&args, writer.clone());
+    let outcome = crate::data_path::prepare(&mut args)
+        .and_then(|()| crate::remote_to_remote::run_storage(&args, writer.clone()));
     if let (Err(error), Some(writer)) = (&outcome, &writer) {
         // A failure before or outside the server's own results still settles
         // the stream; one that already settled it ignores these records.

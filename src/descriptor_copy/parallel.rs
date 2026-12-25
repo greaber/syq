@@ -158,6 +158,7 @@ fn prepare(
     } else {
         args.transfer.connections
     };
+    let worker_limit = worker_limit.min(session.resources().per_entry);
     let workers = if args.transfer.connections_default {
         start.min(worker_limit)
     } else {
@@ -273,7 +274,7 @@ struct Workers {
     results: mpsc::Sender<Job>,
     gate: Arc<tune::Gate>,
     cancelled: Arc<AtomicBool>,
-    draining: Arc<AtomicBool>,
+    draining: tokio::sync::watch::Receiver<bool>,
     /// There will be no more jobs.
     all_taken: Arc<AtomicBool>,
     ready: Arc<tokio::sync::Notify>,
@@ -584,7 +585,7 @@ impl Workers {
         // workers to that pool rather than parking with shared worker permits
         // that another entry could use. The connection remains reusable.
         if !self.gate.park(id, || {
-            self.draining.load(Relaxed)
+            *self.draining.borrow()
                 || self.cancelled.load(Relaxed)
                 || !self.gate.connection_needed(id)
         }) {
@@ -751,12 +752,26 @@ impl Workers {
 }
 async fn credit(
     budget: &Arc<Semaphore>,
+    reserved: Option<&Arc<Semaphore>>,
     bytes: usize,
     cancelled: &AtomicBool,
 ) -> Result<OwnedSemaphorePermit> {
-    let acquire = budget
-        .clone()
-        .acquire_many_owned(bytes.div_ceil(GRANULE) as u32);
+    let needed = bytes.div_ceil(GRANULE) as u32;
+    let acquire = async {
+        let shared = budget.clone().acquire_many_owned(needed);
+        let Some(reserved) = reserved else {
+            return shared.await;
+        };
+        // Normally use full requests. When the shared window fills,
+        // even one data worker must be able to make an independent
+        // round trip using just this entry's slice of the window.
+        let small = needed.min((super::session::Resources::RESERVED / GRANULE) as u32);
+        tokio::select! {
+            biased;
+            permit = shared => permit,
+            permit = reserved.clone().acquire_many_owned(small) => permit,
+        }
+    };
     tokio::pin!(acquire);
     loop {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
@@ -857,18 +872,26 @@ pub(crate) async fn execute(
     let _cancel = fd::CancelOnDrop(cancelled.clone());
     let args = &session.args;
     let single = callback.is_none();
-    let prepared = if !session.endpoint.is_remote() {
+    if !single {
+        Controls::record_ranges(args, &controls.progress, controls.settings.request_size);
+    }
+    let background = session.endpoint.is_remote() || !single;
+    let prepared = if !background {
         prepare(session.clone(), &plan, &controls, input_meta, single)?
     } else {
         let (s, p, c) = (session.clone(), plan.clone(), controls.clone());
         tokio::task::spawn_blocking(move || prepare(s, &p, &c, input_meta, single)).await??
     };
     let Some(mut prepared) = prepared else {
+        anyhow::ensure!(
+            callback.is_none() || input.is_none(),
+            "stream destination changed after producer admission"
+        );
         crate::process::signals::mark_operation_complete();
         return Ok(());
     };
     controls.report.ready();
-    if let Some(payload) = &callback {
+    if let Some(payload) = callback.as_ref().filter(|_| input.is_none()) {
         let upload = plan.source.is_some();
         let (descriptor, acknowledge) = payload.open(upload, cancelled.clone())?;
         if upload {
@@ -907,6 +930,7 @@ pub(crate) async fn execute(
         Descriptors::current()
     };
     let budget = session.budget.clone();
+    let reserved = session.reserved();
     let (jobs_tx, jobs_rx) = mpsc::channel(QUEUE);
     let (results_tx, mut results_rx) = mpsc::channel(QUEUE);
     if let Some(history) = controls.progress.tuning_history.get() {
@@ -932,7 +956,7 @@ pub(crate) async fn execute(
         gate.set_history(history.clone());
         history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.first,"automatic":args.transfer.connections_default}));
     }
-    let draining = Arc::new(AtomicBool::new(false));
+    let (finish_workers, draining) = tokio::sync::watch::channel(false);
     let alone = prepared.first < prepared.workers;
     let ready = Arc::new(tokio::sync::Notify::new());
     let workers = Workers {
@@ -944,7 +968,7 @@ pub(crate) async fn execute(
         results: results_tx,
         gate: gate.clone(),
         cancelled: cancelled.clone(),
-        draining: draining.clone(),
+        draining,
         all_taken: Arc::default(),
         ready: ready.clone(),
         upload: input.is_some(),
@@ -968,7 +992,7 @@ pub(crate) async fn execute(
             let result = async {
                 let Some(permit) = worker
                     .session
-                    .worker_permit(&worker.cancelled, &worker.draining)
+                    .worker_permit(id, &worker.cancelled, worker.draining.clone())
                     .await?
                 else {
                     return Ok(true);
@@ -1073,6 +1097,7 @@ pub(crate) async fn execute(
                     // bytes actually read become initialized buffer contents.
                     let permit = runtime.block_on(credit(
                         &budget,
+                        reserved.as_ref(),
                         controls.settings.request_size,
                         &cancelled,
                     ))?;
@@ -1085,7 +1110,10 @@ pub(crate) async fn execute(
                         (off + more as u64).saturating_sub(sent)
                     };
                     let data = input.read_while(
-                        controls.settings.request_size,
+                        controls
+                            .settings
+                            .request_size
+                            .min(permit.num_permits() * GRANULE),
                         resources.buffer(),
                         |piece| {
                             let room = jobs_tx.capacity();
@@ -1134,7 +1162,8 @@ pub(crate) async fn execute(
                 let mut off = 0;
                 while off < size {
                     let len = (size - off).min(controls.settings.request_size as u64) as usize;
-                    let permit = credit(&budget, len, &cancelled).await?;
+                    let permit = credit(&budget, reserved.as_ref(), len, &cancelled).await?;
+                    let len = len.min(permit.num_permits() * GRANULE);
                     jobs_tx
                         .send(Job {
                             off,
@@ -1301,7 +1330,7 @@ pub(crate) async fn execute(
                 () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
             }
         }
-        draining.store(true, Relaxed);
+        finish_workers.send_replace(true);
         // Those that wait for the tuner now leave at once, and no others begin.
         gate.set_connect_target(gate.active());
         while let Some(result) = tasks.join_next().await { result??; }
@@ -1311,7 +1340,7 @@ pub(crate) async fn execute(
         }
         let is_cancelled = cancelled.clone();
         let mut finish = move || prepared.entry.finish(size, &is_cancelled);
-        if session.endpoint.is_remote() {
+        if background {
             tokio::task::spawn_blocking(finish).await??;
         } else {
             finish()?;
@@ -1326,7 +1355,7 @@ pub(crate) async fn execute(
         crate::process::signals::mark_operation_complete();
         Ok(())
     }.await;
-    draining.store(true, Relaxed);
+    finish_workers.send_replace(true);
     if result.is_err() {
         cancelled.store(true, Relaxed);
         // The shared session budget remains available to other entries.
@@ -1370,17 +1399,19 @@ pub(crate) async fn direct(
     let source_meta = input.metadata();
     let mut check = controls.expected.start();
     loop {
-        let _credit = if let Some(budget) = &budget {
-            Some(
-                budget
-                    .clone()
-                    .acquire_many_owned(controls.settings.request_size.div_ceil(GRANULE) as u32)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let (next, data) = input.read_available(controls.settings.request_size).await?;
+        let mut size = controls.settings.request_size;
+        // A direct pair has only one outstanding buffer. If sibling
+        // streams filled the window, use this entry's reserved slice.
+        let credit = budget.as_ref().and_then(|shared| {
+            shared
+                .clone()
+                .try_acquire_many_owned(size.div_ceil(GRANULE) as u32)
+                .ok()
+        });
+        if budget.is_some() && credit.is_none() {
+            size = size.min(super::session::Resources::RESERVED);
+        }
+        let (next, data) = input.read_available(size).await?;
         input = next;
         if data.is_empty() {
             break;

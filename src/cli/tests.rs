@@ -2480,6 +2480,7 @@ mod coordinator_argv_roundtrip {
                     metadata: s3_metadata,
                     remove: s3_remove,
                     authorization: storage_authorization,
+                    source_authorization,
                     signing: storage_signing,
                 },
             output:
@@ -2495,6 +2496,8 @@ mod coordinator_argv_roundtrip {
                 },
             route:
                 state::CopyRoute {
+                    path: data_path,
+                    file_paths,
                     coordinate_at,
                     relay,
                     detach,
@@ -2794,11 +2797,12 @@ mod coordinator_argv_roundtrip {
         assert!(descriptor_copy.is_none());
         assert!(http_source.is_none());
         assert!(stream_mapping_fd.is_none());
-        assert_eq!(*stream_concurrency, 4);
+        assert_eq!(*stream_concurrency, None);
         assert!(!s3_metadata.active());
         assert!(results_override.is_none());
         assert!(parsed_mapping.is_none());
         assert!(storage_authorization.is_none());
+        assert!(source_authorization.is_none());
         assert!(!s3_remove.s3_all_versions && s3_remove.s3_version_id.is_none());
         assert!(return_selection.is_none());
         assert!(coordinated_copy.is_none());
@@ -2833,6 +2837,8 @@ mod coordinator_argv_roundtrip {
             ctx()
         );
         assert_eq!(*coordinate_at, CoordinateAt::Auto);
+        assert!(data_path.is_none());
+        assert!(file_paths.is_empty());
         assert!(!*relay);
         assert!(!*detach);
         assert_eq!(*peer_auth, PeerAuth::Restricted);
@@ -3272,6 +3278,10 @@ mod coordinator_argv_roundtrip {
             "src-non-dirs",
             // Deprecated hidden flag refused during parse.
             "inplace",
+            // Applied when connecting the data path. A coordinator using
+            // its own SSH logins receives the resolved links separately.
+            "data-via",
+            "link",
             // Consumed on the invoking machine (not forwarded to coordinator).
             "auth-from",
             "coordinate-at",

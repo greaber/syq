@@ -1821,6 +1821,42 @@ ssh destination '
 
 python3 /usr/local/libexec/syq-test-restricted-mapping.py
 
+printf 'case: explicit data paths carry control and workers through the selected machines\n'
+continue_after_receiving
+make_tree source /tmp/syq-path-in path-test
+syq cp --from source --srcs-in /tmp/syq-path-in --data-via destination \
+    --link 'destination->dst,transport=ssh' --link 'src->destination,transport=tcp' \
+    --into /tmp/syq-path-here
+syq cp --srcs-in /tmp/syq-path-here --data-via source --to destination \
+    --into /tmp/syq-path-upload
+assert_same_tree source /tmp/syq-path-in destination /tmp/syq-path-upload path-upload
+syq cp --from source --srcs-in /tmp/syq-path-in --data-via . --to destination \
+    --into /tmp/syq-path-through-runner
+assert_same_tree source /tmp/syq-path-in destination /tmp/syq-path-through-runner path-runner
+# Exercise the signed receiver even though neither server has SSH keys.
+# The lab's two servers also run the two intermediate helper processes.
+syq cp --from source --srcs-in /tmp/syq-path-in --data-via source --data-via destination \
+    --link 'source->destination,transport=tcp' --to destination --into /tmp/syq-path-remote
+assert_same_tree source /tmp/syq-path-in destination /tmp/syq-path-remote path-restricted
+if syq cp --from source --srcs-in /tmp/syq-path-in --data-via source \
+    --receiver-max-bytes=1 --to destination --into /tmp/syq-path-refused; then
+    echo 'data path ignored the receiver byte limit' >&2
+    exit 1
+fi
+ssh destination 'test ! -s /tmp/syq-path-refused/subdir/chunks.bin'
+# The first neighbour cannot accept TCP on this port. Both links can
+# reverse who connects, while the path itself stays the same.
+syq cp --data-via destination --link 'src->destination,transport=tcp' \
+    --tcp-ports "$blocked_tcp_port-$blocked_tcp_port" --srcs-in /tmp/syq-path-here \
+    --to source --into /tmp/syq-path-reverse
+assert_same_tree source /tmp/syq-path-reverse destination /tmp/syq-path-upload path-reverse
+if syq cp --data-via destination:1 --srcs-in /tmp/syq-path-here \
+    --to source --into /tmp/syq-path-impossible; then
+    echo 'copy silently skipped a required data link' >&2
+    exit 1
+fi
+ssh source 'test ! -e /tmp/syq-path-impossible'
+
 printf 'case: small server-to-server copy to a restricted destination takes one turn\n'
 continue_after_receiving
 # A restricted receiver serves the one-turn path too: a new file, an

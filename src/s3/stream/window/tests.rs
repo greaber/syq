@@ -207,6 +207,69 @@ async fn streams_that_stand_still_leave_others_room_for_a_part() {
 }
 
 #[tokio::test]
+async fn known_short_streams_do_not_each_need_a_full_part() {
+    let options = options(true);
+    let part = part_size(&options);
+    assert_eq!(buffer_size(part, 17 * 1024), UNIT);
+    assert_eq!(buffer_size(part, 3 * MIB + 1), 4 * MIB);
+    assert_eq!(buffer_size(part, part - 1), part);
+    assert_eq!(buffer_size(part, u64::MAX), part);
+    // An explicit limit on both streams and objects can exceed the
+    // number of full parts. These streams still all fit at once.
+    let window = window(&options, 96);
+    let before = window.free();
+    assert!(before < 96 * part);
+    let mut active = Vec::new();
+    for _ in 0..96 {
+        let mut share = window.enter();
+        share.reserve(buffer_size(part, 3 * MIB + 1)).await.unwrap();
+        active.push(share);
+    }
+    assert_eq!(window.free(), before - 96 * 4 * MIB);
+    drop(active);
+    assert_eq!(window.free(), before);
+}
+
+/// Automatic admission has grown past the original four streams. Seven
+/// parts fit. The next callback must wait outside the application until
+/// it too can progress, even if it takes the application lock first.
+#[tokio::test]
+async fn every_admitted_callback_keeps_a_reusable_part_after_growth() {
+    use futures_util::FutureExt;
+    for upload in [true, false] {
+        let mut options = options(upload);
+        let part = 64 * MIB;
+        (options.part_size, options.automatic_part_size) = (part, false);
+        let window = Arc::new(Window::with_memory(&options, 4, 16, None, None, 768 * MIB));
+        let mut active = Vec::new();
+        for _ in 0..7 {
+            let mut share = window.enter();
+            share.reserve(part).now_or_never().unwrap().unwrap();
+            active.push(share);
+        }
+        let mut next = window.enter();
+        assert!(next.reserve(part).now_or_never().is_none());
+        let last = active.pop().unwrap();
+        let waiting: Vec<_> = active
+            .iter()
+            .map(|s| s.room(part).now_or_never().unwrap().unwrap())
+            .collect();
+        for _ in 0..3 {
+            let room = last.room(part).now_or_never().unwrap().unwrap();
+            assert!(last.room(part).now_or_never().is_none());
+            drop(room);
+        }
+        let bytes = last.room(part).await.unwrap().fill(vec![1]);
+        drop(last);
+        assert!(next.reserve(part).now_or_never().is_none());
+        drop(bytes);
+        next.reserve(part).now_or_never().unwrap().unwrap();
+        assert_eq!(waiting.len(), 6);
+        next.room(part).now_or_never().unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_part_leaves_its_buffer_and_its_room_to_the_next() {
     let window = window(&options(true), 1);
     let share = window.enter();

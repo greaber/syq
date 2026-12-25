@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::{
     fs::File,
     io::Write,
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
@@ -177,6 +177,8 @@ impl Retirement {
 
 pub(crate) struct Descriptor {
     file: File,
+    // The start of a callback that outgrew a small-file batch.
+    prefix: bytes::Bytes,
     retired: Arc<Retirement>,
     metadata: Option<std::fs::Metadata>,
     original: i32,
@@ -186,25 +188,13 @@ impl Descriptor {
     /// For a pipe/socket whose open-file description is exclusively owned by
     /// syq (including SDK payload ends). Caller-owned FDs use `open` instead.
     pub(crate) fn owned(file: File, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
-        let mut result = Self::open(file.as_raw_fd(), upload, cancelled)?;
-        if result.metadata.is_none() {
-            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-            if flags < 0
-                || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                    < 0
-            {
-                return Err(std::io::Error::last_os_error())
-                    .context("make owned stream cancellable");
-            }
-        }
-        // The original is ours to close, not a caller's.
-        result.original = -1;
-        Ok(result)
+        let flags = Self::check_access(file.as_raw_fd(), upload)?;
+        Self::attach(file, -1, flags, cancelled)
     }
     pub(crate) fn retirement(&self) -> Option<Arc<Retirement>> {
         (self.original == -1).then(|| self.retired.clone())
     }
-    pub fn open(fd: i32, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
+    fn check_access(fd: i32, upload: bool) -> Result<i32> {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 {
             bail!("descriptor {fd} is not open");
@@ -216,26 +206,49 @@ impl Descriptor {
                 if upload { "reading" } else { "writing" }
             );
         }
+        Ok(flags)
+    }
+    pub fn open(fd: i32, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
+        let flags = Self::check_access(fd, upload)?;
         let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
         if duplicate < 0 {
             return Err(std::io::Error::last_os_error()).context("duplicate stream descriptor");
         }
-        let file = unsafe { File::from_raw_fd(duplicate) };
+        Self::attach(
+            unsafe { File::from_raw_fd(duplicate) },
+            fd,
+            flags,
+            cancelled,
+        )
+    }
+    fn attach(file: File, original: i32, flags: i32, cancelled: Arc<AtomicBool>) -> Result<Self> {
+        let fd = if original == -1 {
+            file.as_raw_fd()
+        } else {
+            original
+        };
         let metadata = file.metadata()?;
         use std::os::unix::fs::FileTypeExt;
         let kind = metadata.file_type();
         if !(kind.is_file() || kind.is_fifo() || kind.is_socket() || kind.is_char_device()) {
             bail!("descriptor {fd} must refer to a file, pipe, socket, or character device");
         }
+        if original == -1
+            && !kind.is_file()
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(std::io::Error::last_os_error()).context("make owned stream cancellable");
+        }
         #[cfg(target_os = "linux")]
         if kind.is_fifo() {
             enlarge_pipe(&file);
         }
         let result = Self {
+            prefix: bytes::Bytes::new(),
             file,
             retired: Arc::default(),
             metadata: kind.is_file().then_some(metadata),
-            original: fd,
+            original,
             cancelled,
         };
         // No program that syq starts may get the original, however late. This
@@ -245,6 +258,10 @@ impl Descriptor {
                 .context("protect stream descriptor inheritance");
         }
         Ok(result)
+    }
+    pub(crate) fn prepend(&mut self, prefix: bytes::Bytes) {
+        debug_assert!(self.prefix.is_empty());
+        self.prefix = prefix;
     }
     pub(crate) fn remaining_len(&self) -> Result<Option<u64>> {
         let Some(metadata) = &self.metadata else {
@@ -310,7 +327,71 @@ impl Descriptor {
             }
         }
     }
+    /// Short payloads and commit acknowledgements use exclusively owned,
+    /// nonblocking pipe and socket ends. Most are ready immediately. When
+    /// one is not, let the runtime wait without parking a thread per entry.
+    async fn ready_io(
+        &self,
+        interest: tokio::io::Interest,
+        mut op: impl FnMut(&File) -> std::io::Result<usize>,
+    ) -> Result<usize> {
+        use std::{io::ErrorKind, time::Duration};
+        self.check_cancelled()?;
+        match op(&self.file) {
+            Ok(n) => return Ok(n),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // SAFETY: the File owns this descriptor throughout the borrow.
+        // The registration drops before the borrow ends, even on cancellation.
+        let ready = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(self.file.as_fd(), interest)
+        }
+        .map_err(std::io::Error::from)?;
+        loop {
+            self.check_cancelled()?;
+            let attempt = ready.async_io(interest, |_| op(&self.file));
+            match tokio::time::timeout(Duration::from_millis(100), attempt).await {
+                // Some FIFO implementations miss a readiness event when
+                // a large write is pending. Recheck the descriptor itself
+                // on the cancellation timer.
+                Err(_) => match op(&self.file) {
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                    {
+                        continue
+                    }
+                    outcome => return Ok(outcome?),
+                },
+                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(outcome) => return Ok(outcome?),
+            }
+        }
+    }
     pub async fn read_chunk(self, size: usize) -> Result<(Self, bytes::Bytes)> {
+        if self.original == -1
+            && self.metadata.is_none()
+            && self.prefix.is_empty()
+            && size <= super::batch::BYTES + 1
+        {
+            use std::io::Read;
+            let mut data = vec![0; size];
+            let mut used = 0;
+            while used < size {
+                let n = self
+                    .ready_io(tokio::io::Interest::READABLE, |mut file| {
+                        file.read(&mut data[used..])
+                    })
+                    .await
+                    .context("read input stream")?;
+                if n == 0 {
+                    break;
+                }
+                used += n;
+            }
+            data.truncate(used);
+            return Ok((self, data.into()));
+        }
         let (input, bytes) = self.read(size, true, Vec::new()).await?;
         Ok((input, bytes.into()))
     }
@@ -354,6 +435,10 @@ impl Descriptor {
         bytes
             .try_reserve_exact(size)
             .context("allocate stream part")?;
+        if !self.prefix.is_empty() {
+            let take = size.min(self.prefix.len());
+            bytes.extend_from_slice(&self.prefix.split_to(take));
+        }
         while bytes.len() < size {
             self.check_cancelled()?;
             let how = if bytes.is_empty() {
@@ -407,6 +492,22 @@ impl Descriptor {
         Ok(bytes)
     }
     pub async fn write_chunk(mut self, bytes: bytes::Bytes) -> Result<Self> {
+        if self.original == -1 && self.metadata.is_none() && bytes.len() <= super::batch::BYTES {
+            let mut remaining = &bytes[..];
+            while !remaining.is_empty() {
+                let n = self
+                    .ready_io(tokio::io::Interest::WRITABLE, |mut file| {
+                        file.write(remaining)
+                    })
+                    .await
+                    .context("write output stream")?;
+                if n == 0 {
+                    bail!("output stream made no progress")
+                }
+                remaining = &remaining[n..];
+            }
+            return Ok(self);
+        }
         tokio::task::spawn_blocking(move || {
             let mut remaining = &bytes[..];
             while !remaining.is_empty() {
@@ -452,6 +553,26 @@ pub(crate) async fn await_commit(control: Option<Descriptor>) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owned_completion_waits_for_eof_and_still_cancels() {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream};
+        for outcome in ["success", "extra", "cancel"] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let end = Descriptor::owned(File::from(OwnedFd::from(socket)), true, cancelled.clone())
+                .unwrap();
+            peer.write_all(b"C").unwrap();
+            let mut commit = std::pin::pin!(await_commit(Some(end)));
+            assert!(futures_util::poll!(&mut commit).is_pending());
+            match outcome {
+                "success" => drop(peer),
+                "extra" => peer.write_all(b"C").unwrap(),
+                _ => cancelled.store(true, Relaxed),
+            }
+            assert_eq!(commit.await.is_ok(), outcome == "success");
+        }
+    }
     use std::os::unix::net::UnixStream;
     #[test]
     fn stream_descriptor_preserves_flags_and_reads_blocking_or_nonblocking_input() {

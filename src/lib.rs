@@ -79,6 +79,7 @@ mod persistence;
 mod private_broker;
 mod process;
 use process::group as process_group;
+mod data_path;
 mod progress;
 pub mod proto;
 #[cfg(target_os = "linux")]
@@ -267,7 +268,11 @@ fn max_files_per_process() -> Option<libc::rlim_t> {
 /// SSH login.
 fn reaches_ssh(args: &cli::Args) -> bool {
     let ssh = cli::Location::is_ssh_server;
-    args.native.locations.iter().any(ssh)
+    args.route.path.as_ref().is_some_and(|path| {
+        path.via
+            .iter()
+            .any(|hop| matches!(hop, data_path::Hop::Server(_)))
+    }) || args.native.locations.iter().any(ssh)
         || args
             .streams
             .plan
@@ -321,6 +326,15 @@ fn run() {
         }
     };
     tune_allocator(&argv);
+    let path = if argv.get(1).is_some_and(|a| a == data_path::ENGINE) {
+        argv.remove(1);
+        match data_path::receive() {
+            Ok(pipe) => Some(pipe),
+            Err(error) => crate::output::exit_on_error(&error, 1, "syq data path"),
+        }
+    } else {
+        None
+    };
     if argv.get(1).and_then(|arg| arg.to_str()) == Some("help") {
         if let Err(error) = help::show_topic(&argv[2..]) {
             crate::output::exit_on_error(&error, 2, "syq");
@@ -422,6 +436,12 @@ fn run() {
         fsops::reserve_startup_descriptors();
         if let Err(error) = session_pool::run(&argv[2..]) {
             crate::output::exit_on_error(&error, 1, "syq session pool");
+        }
+        return;
+    }
+    if argv.len() == 2 && argv[1] == "--internal-data-hop" {
+        if let Err(error) = data_path::serve() {
+            crate::output::exit_on_error(&error, 1, "syq data path");
         }
         return;
     }
@@ -645,7 +665,12 @@ fn run() {
     // enrollment out of date and the next copy updates the receiver.
     let reports_other_build = args.route.delegated
         && std::env::var_os(remote_to_remote::REPORT_OTHER_BUILD).is_some_and(|value| value == "1");
-    let result = if let Some(plan) = args.streams.http_source.take() {
+    // Only the remote engine receives an already open connection. The
+    // initiating copy opens its helpers inside its results lifecycle.
+    let prepared = path.map_or(Ok(()), |pipe| data_path::attach(&mut args, pipe));
+    let result = if let Err(error) = prepared {
+        Err(error)
+    } else if let Some(plan) = args.streams.http_source.take() {
         http_source::download(plan, &args)
     } else if args.streams.mapping_fd.is_some() {
         stream_mapping::run(args)

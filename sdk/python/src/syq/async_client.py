@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import inspect
 import os
 import signal
@@ -821,7 +823,10 @@ class AsyncClient:
                         await value
             def event_callback(event):
                 callbacks.wait_async(dispatch(event))
-            task = asyncio.create_task(asyncio.to_thread(client._typed, argv, mode=mode, prune=prune,
+            # Keep the application executor free for work awaited by its
+            # callbacks, even when it has only one worker.
+            coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="syq-copy")
+            task = asyncio.wrap_future(coordinator.submit(copy_context().run, client._typed, argv, mode=mode, prune=prune,
                 mapping=mapping, dry_run=dry_run, selectors_total=selectors_total,
                 on_event=event_callback if on_event is not None else None, results=results,
                 timeout=timeout, check=check, callbacks=callbacks))
@@ -838,7 +843,10 @@ class AsyncClient:
                     raise subprocess.TimeoutExpired(argv, resolve_timeout(timeout, self.timeout)) from None
                 raise
             finally:
-                await asyncio.to_thread(callbacks.close, abort=False)
+                try:
+                    await asyncio.wrap_future(coordinator.submit(callbacks.close, abort=False))
+                finally:
+                    coordinator.shutdown(wait=False)
         process = await self._start_results(argv, timeout=timeout)
         writer = _ResultsFileWriter(results)
         decoder = AutomationDecoder(
@@ -912,7 +920,7 @@ class AsyncClient:
             | AsyncIterable[MappingEntry]
             | None
         ) = None,
-        stream_concurrency: int = 4,
+        stream_concurrency: int | None = None,
         results: BinaryIO | None = None,
         prune: bool = False,
         prune_before: bool = False,
@@ -937,6 +945,8 @@ class AsyncClient:
         s3_write_header: Iterable[str] | None = None,
         s3_directory_markers: str | None = None,
         auth_from: str | None = None,
+        data_via: str | Sequence[str] = (),
+        link: str | Sequence[str] = (),
         coordinate_at: str | None = None,
         rsh: str | None = None,
         pscope: PathArgument | None = None,
@@ -1025,6 +1035,8 @@ class AsyncClient:
             argv.extend(("--auth-from", _text_arg(connection.auth_from, label="auth_from")))
         _append_remote_arguments(
             argv,
+            data_via=data_via,
+            link=link,
             coordinate_at=coordinate_at,
             rsh=connection.rsh,
             pscope=connection.pscope,

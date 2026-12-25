@@ -85,7 +85,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--copy-metadata <FEATURE>` | Match selected source metadata, including on unchanged files (repeatable/comma-separated)<br><br>Possible values:<br>- mtime: Match source modification times<br>- permissions: Preserve permission bits<br>- ownership: Preserve owner and group IDs<br>- specials: Copy device nodes and special files<br>- hardlinks: Preserve hard links between selected regular files<br>- acls: Preserve native Linux or macOS ACLs and permission bits<br>- xattrs: Preserve Linux or macOS extended attributes<br>- atimes: Preserve access times captured before reading<br>- crtimes: Preserve birth times; requires a macOS destination<br>- content-type: Content-Type (S3-to-S3 only)<br>- content-encoding: Content-Encoding (S3-to-S3 only)<br>- content-language: Content-Language (S3-to-S3 only)<br>- content-disposition: Content-Disposition (S3-to-S3 only)<br>- cache-control: Cache-Control (S3-to-S3 only)<br>- expires: Expires (S3-to-S3 only)<br>- website-redirect: Website redirect (S3-to-S3 only)<br>- user-metadata: User metadata, except syq-* keys (S3-to-S3 only)<br>- tags: The complete tag set (S3-to-S3 only)<br>- storage-class: Storage class (S3-to-S3 only) |
 | `--widen-dirs <MODE>` | Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards<br><br>Possible values:<br>- none: Never change directory permissions<br>- rsync: Directories the copy includes, as rsync does, but not the directory it copies into<br>- all: Also the directory the copy goes into and the directories above it<br><br>[default: none] |
 | `--open-noatime` | Request reads without access-time updates; warn and continue if unavailable |
-| `--sparse` | Turn written zero ranges into sparse holes |
+| `--sparse` | Turn written zero ranges into sparse holes; most holes of the source stay holes without this |
 
 <a id="integrity-checking"></a>
 
@@ -105,6 +105,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 
 | Argument / option | Meaning |
 |---|---|
+| `--data-via <HOST>` | Carry file data through this SSH host, or . for this machine. Repeat in source-to-destination order |
+| `--link <FROM->TO,SETTING=VALUE,...>` | Set transport=auto\|tcp\|ssh or bwlimit=RATE on one link, e.g. 'src->nearby,transport=tcp'. Use src and dst for the ends |
 | `--no-compress` | Disable transport compression |
 | `--receiver-max-entries <N>` | Between two servers, refuse a restricted copy that would change more than N destination entries |
 | `--receiver-max-bytes <SIZE>` | Between two servers, refuse a restricted copy that would write more than SIZE bytes of file data |

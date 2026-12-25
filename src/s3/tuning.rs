@@ -149,6 +149,9 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// The largest request buffered at a storage helper before it opens a
+/// provider connection. A full window of 4,096 fits in 64 MiB.
+pub(super) const PATH_BUFFER: u64 = 16 << 10;
 /// Requests in flight when a download of objects of a few megabytes, up to
 /// `FAR_AVERAGE` on average, starts from a far endpoint. A new connection is
 /// slow until its data has gone back and forth many times, so at first more of
@@ -405,9 +408,13 @@ impl Tuning {
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
-    pub fn expect(&self, requests: usize) {
+    pub fn expect(&self, requests: usize, tiny: bool) {
         let requests = requests.min(self.request_capacity());
-        self.control.ahead.expect(requests);
+        if tiny {
+            self.control.ahead.expect_tiny(requests);
+        } else {
+            self.control.ahead.expect(requests);
+        }
     }
     /// Open connections for so many requests that may be sent when the first ones are
     /// answered.
@@ -1517,6 +1524,30 @@ impl Budget {
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.settled = gradual);
+    }
+    /// Short callbacks and requests waiting for signatures can queue
+    /// far ahead of the service. Start by doubling the request count,
+    /// then grow in eighths so a burst of replies need not open another
+    /// thousand connections all at once.
+    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize) {
+        let (initial, gradual) = small_object_requests(false);
+        self.start(initial.max(minimum), ceiling, |control| {
+            control.policy.settled = gradual;
+            control.policy.double_to = Some(1024 / services);
+        });
+    }
+    /// The two services have independent request limits, but both can
+    /// release a batch of signed work on the same helper at once.
+    pub fn configure_signed_relay(&self, ceiling: usize) {
+        self.configure_pipeline(1, ceiling, 2);
+    }
+    /// Small callbacks share admission with large streams. Leave the
+    /// multipart ceiling in place if that allows more requests.
+    pub fn configure_callbacks(&self, objects: usize) {
+        let current = self.limit();
+        if objects > current {
+            self.configure_pipeline(current, objects.max(self.capacity()), 1);
+        }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);

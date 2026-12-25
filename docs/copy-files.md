@@ -155,6 +155,62 @@ Other routes use the same options:
 Copies to and from servers compress data in transit. Use `--no-compress` to
 compare its effect on CPU use and copy speed.
 
+## Choose where the data travels
+
+Use `--data-via HOST` on `syq cp` to send the data through a machine
+you can reach with SSH. For example, put a machine close to an S3-compatible
+storage service to handle many small objects there. These commands copy the
+contents of `dataset` in either direction, keeping each file a separate object.
+
+```sh
+syq cp --from s3://bucket/dataset --data-via nearby --into dataset
+syq cp --srcs-in dataset --data-via nearby --to s3://bucket/dataset
+```
+
+Syq streams the data through the helper. It needs memory for work in progress
+and may need space to [install syq](install.md#automatic-installation-on-ssh-servers).
+It needs no disk space for a copy of the dataset. Choose a helper you trust
+with the contents, names and [storage requests](security.md#data-paths).
+Check the cost of moving data between the machines and the storage service.
+
+Repeat `--data-via` in order from source to destination. For a copy between
+two remote endpoints, use `.` for the machine where you start syq.
+
+```sh
+syq cp --from hostA --srcs-in data --data-via . --to hostB --into /archive
+syq cp --from hostA --srcs-in data --data-via west --data-via east \
+  --to hostB --into /archive
+```
+
+You can leave the connections to syq. To choose a transport or limit
+the bandwidth on one link, name its two ends with `--link`. Use `src` for the
+source, `dst` for the destination and the name from `--data-via` for a helper.
+Quote the argument so the shell doesn't treat `>` as redirection.
+
+```sh
+syq cp --from hostA --srcs-in data --data-via west --data-via east \
+  --to hostB --into /archive \
+  --link 'west->east,transport=tcp' --link 'east->dst,bwlimit=100M'
+```
+
+- `transport=tcp` requires encrypted TCP between those two syq machines.
+  `transport=ssh` uses SSH. Syq can make the connection in either direction.
+  See [Connection requirements](remote-reference.md#data-path-connections).
+- `bwlimit` takes the same units as [`--bwlimit`](commands/cp.md#connections-and-remote-execution).
+  You can put both settings on a link, separated by a comma.
+  Storage links use the service's HTTP or HTTPS endpoint and accept only
+  a bandwidth limit. On a syq link the limit includes framing. Each storage
+  limit applies to that service's request and response bodies together,
+  so headers and network buffering can affect the rate you observe. A
+  slow link can reduce simultaneous storage requests, even when you set
+  a higher count, to keep requests from timing out in the queue.
+- You can also set `--link 'src->dst,transport=ssh'` without a helper.
+  If syq cannot use a link, the copy fails. It never skips a helper.
+
+The route says where file data travels. The machine you type the command
+on can still set up connections, authorize work and collect results.
+Use `--data-via` and `--link` with the default `--coordinate-at auto`.
+
 <a id="output-and-diagnostics"></a>
 <a id="performance-and-time-limits"></a>
 
@@ -576,9 +632,18 @@ S3 headers, tags and storage class.
 
 <a id="times-and-sparse-files"></a>
 
-`--sparse` (rsync `-S`) turns runs of zeros into holes in local and SSH
-copies. The destination filesystem must support holes, or the copy fails. It
-isn't part of `-a`.
+A sparse file, such as a disk image, has holes: areas that read as zeros and take up
+no space. In local and SSH copies they stay holes if the source's filesystem tells
+syq where they are and the destination's can have holes. Otherwise syq writes zeros.
+It also writes zeros for files of up to 64 MiB that go to or come from another
+machine, for files that it writes in place on a Mac, and for short holes on NFS. A
+new file on another filesystem or machine still needs room for its whole length at
+first.
+
+`--sparse` also turns runs of zeros in the data into holes, and needs room only for
+the rest. Then the destination filesystem must support holes, or the copy fails.
+Blocks that syq reuses or clones from an old copy with filled holes keep their room.
+`--sparse` usually frees it.
 
 ### Hard links, ACLs, and extended attributes
 

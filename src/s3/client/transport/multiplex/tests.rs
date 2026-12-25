@@ -255,6 +255,7 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
         .await
         .unwrap();
     let socket = Arc::new(Socket {
+        available: OnceLock::new(),
         sender,
         responded: AtomicBool::new(false),
         busy: AtomicUsize::new(1),
@@ -269,6 +270,41 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
     // A real limit of one is binding after the peer has responded.
     socket.responded.store(true, Relaxed);
     assert!(choose().opening.is_some());
+}
+
+/// The listing connection is full and the two opened ahead have sent
+/// their first requests. Their stream limits are still on the way.
+#[tokio::test]
+async fn a_full_connection_waits_for_the_others_to_receive_settings() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let request = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    let choose = || OBJECT_SIZE.sync_scope(4, || pools.choose(&request).unwrap());
+    let origin = choose().origin.clone();
+    let mut connections = Vec::new();
+    for streams in [4, 1, 1] {
+        let (wire, peer) = tokio::io::duplex(8192);
+        let (sender, driver) = h2::client::Builder::new()
+            .initial_max_send_streams(streams)
+            .handshake(wire)
+            .await
+            .unwrap();
+        connections.push((peer, driver));
+        let mut state = origin.lock().unwrap();
+        state.active += streams;
+        state.ready.push(Arc::new(Socket {
+            available: OnceLock::new(),
+            sender,
+            responded: AtomicBool::new(streams > 1),
+            busy: AtomicUsize::new(streams),
+            retired: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+        }));
+    }
+    let turn = choose();
+    assert!(turn.wait.is_some());
+    assert!(turn.opening.is_none());
 }
 
 #[test]
@@ -366,6 +402,44 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
             .await
             .unwrap();
         assert!(result.unwrap_err().is_timeout());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_must_follow_the_last_byte_of_a_put() {
+    use tokio::io::AsyncWriteExt;
+    for window in [0, 2, 4] {
+        let (wire, mut peer) = tokio::io::duplex(8192);
+        let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+        // SETTINGS_INITIAL_WINDOW_SIZE permits none, half or all of the PUT.
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, window])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let request = Request::put("https://example.test/a").body(()).unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        // A 200 response with END_STREAM before any further WINDOW_UPDATE.
+        peer.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let result = tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .unwrap();
+        if window == 4 {
+            assert_eq!(result.unwrap().status(), 200);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                crate::s3::retry::marked_permanent(&error),
+                "accepted {window} bytes"
+            );
+            assert!(crate::s3::retry::causes(&error).any(|e| e.is::<super::super::AcceptedEarly>()));
+        }
     }
 }
 

@@ -845,12 +845,31 @@ pub fn canonicalize_following_protected(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) struct OperatorDirectoryIdentity {
     pub(super) dev: u64,
     pub(super) ino: u64,
     #[cfg(target_os = "linux")]
     pub(super) mount_id: Option<u64>,
+}
+
+/// Identifies a directory and the mount through which it was opened,
+/// for as long as that directory stays open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct OpenDirectoryKey(OperatorDirectoryIdentity);
+
+impl OpenDirectoryKey {
+    /// Only share an open handle when the resolver can establish equality.
+    /// An older Linux kernel can omit the mount ID even for a bind mount.
+    pub fn of(directory: &File) -> Result<Option<Self>> {
+        Ok(Self::from_identity(operator_directory_identity(directory)?))
+    }
+
+    fn from_identity(identity: OperatorDirectoryIdentity) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        identity.mount_id?;
+        Some(Self(identity))
+    }
 }
 
 pub(super) fn operator_directory_identity(directory: &File) -> Result<OperatorDirectoryIdentity> {
@@ -867,17 +886,8 @@ pub(super) fn operator_directory_identities_match(
     left: OperatorDirectoryIdentity,
     right: OperatorDirectoryIdentity,
 ) -> bool {
-    if left.dev != right.dev || left.ino != right.ino {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        matches!((left.mount_id, right.mount_id), (Some(left), Some(right)) if left == right)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
+    OpenDirectoryKey::from_identity(left)
+        .is_some_and(|key| Some(key) == OpenDirectoryKey::from_identity(right))
 }
 
 #[cfg(target_os = "linux")]

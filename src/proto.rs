@@ -1785,9 +1785,11 @@ pub(crate) enum WireRequest<Data> {
         selection: crate::inode_metadata::Selection,
         sparse: bool,
         destination: bool,
-        /// A new directory whose mode lacks owner access, as `syq rsync`
-        /// creates one, gets that mode only after its contents.
-        narrow_new_directories: bool,
+        /// The copy belongs to `syq rsync` and does some things as rsync does.
+        /// A new directory whose mode lacks owner access gets that mode only
+        /// after its contents. The holes of a source are filled, unless the
+        /// copy is `sparse`.
+        follows_rsync: bool,
         /// The copy keeps existing files and copies hard links: a hard link
         /// gives a new name only to a file this copy created
         /// (`fsops::owned`).
@@ -2579,6 +2581,7 @@ pub(crate) enum WireResponse<Data> {
         size: Option<u64>,
         metadata: Option<Meta>,
     },
+    DescriptorBatch(Vec<Result<crate::descriptor_copy::batch::Outcome, String>>),
     /// Cumulative bytes written by the current CopyLocal request. This is
     /// progress only; a terminal response still determines success.
     CopyLocalProgress(u64),
@@ -3375,6 +3378,7 @@ impl SizeHint for Response {
             Response::Block { .. }
             | Response::SparseBlock { .. }
             | Response::SmallBlocks(_)
+            | Response::DescriptorBatch(_)
             | Response::ScanContents(_)
             | Response::ExistingHashes(_)
             | Response::DifferingBlocks(_)

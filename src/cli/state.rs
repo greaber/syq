@@ -124,8 +124,14 @@ pub(crate) struct StreamCopy {
     pub(crate) plan: Option<crate::descriptor_copy::Plan>,
     pub(crate) http_source: Option<crate::http_source::Plan>,
     pub(crate) mapping_fd: Option<i32>,
-    pub(crate) concurrency: usize,
+    pub(crate) concurrency: Option<usize>,
     pub(crate) preserve_times: bool,
+}
+impl StreamCopy {
+    /// Also used by clients that predate automatic callback admission.
+    pub(crate) fn concurrency(&self) -> usize {
+        self.concurrency.unwrap_or(4)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,6 +142,7 @@ pub(crate) struct S3State {
     pub(crate) remove: crate::s3::RemoveFlags,
     /// Shared only within one invoking process, including mixed stream mappings.
     pub(crate) authorization: Option<Arc<crate::s3::authorization::Authorization>>,
+    pub(crate) source_authorization: Option<Arc<crate::s3::authorization::Authorization>>,
     /// On a server: the machine that started this copy signs its storage
     /// requests, and runs the build with this identity.
     pub(crate) signing: Option<String>,
@@ -165,6 +172,8 @@ pub(crate) struct RunOutput {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyRoute {
+    pub(crate) path: Option<crate::data_path::DataPath>,
+    pub(crate) file_paths: Vec<(super::NativeEndpoint, crate::data_path::FileClient)>,
     /// Native coordinator placement.
     pub(crate) coordinate_at: CoordinateAt,
     /// Native local-relay selection derived from `--coordinate-at local`.

@@ -1,5 +1,6 @@
 //! Raw byte copies through caller-owned descriptors. The named counterpart is
 //! one regular file or one exact S3 key; no file-tree or recovery state is made.
+pub(crate) mod batch;
 pub(crate) mod check;
 pub(crate) mod controls;
 pub(crate) mod fd;
@@ -71,6 +72,8 @@ pub(crate) struct Plan {
 pub(crate) struct StreamPlacement {
     pub name: Option<Vec<u8>>,
     pub existence: crate::cli::Existence,
+    /// A callback already selected this file's parent on the control session.
+    pub(crate) admission: Option<u64>,
 }
 
 // Carried by the trailing DescriptorCopy request, behind the exact-build
@@ -96,9 +99,8 @@ pub(crate) enum Operation {
         entry: u64,
         size: u64,
     },
-    Abort {
-        entry: u64,
-    },
+    Abort(Vec<u64>),
+    Batch(Vec<batch::Item>),
 }
 pub(crate) use file::{
     resolve_source, write_local_stream, FileWorker, Session, StagePlace, StreamWrite,
@@ -107,6 +109,10 @@ pub(crate) use file::{
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     crate::process::signals::mark_operation_cancels_on_signals();
     let report = report::Report::start(&args)?;
+    if let Err(error) = crate::data_path::prepare(&mut args) {
+        Controls::new(&args, report).finish(Some(&error));
+        return Err(error);
+    }
     let plan = args.streams.plan.take().unwrap();
     let controls = Arc::new(Controls::new(&args, report));
     if args.storage.options.is_some() {

@@ -3200,6 +3200,7 @@ enum SshConnection {
 
 #[derive(Clone, Debug)]
 pub struct RemoteSpec {
+    pub(crate) file_path: Option<crate::data_path::FileClient>,
     pub(crate) snapshots: crate::fsops::snapshots::Options,
     /// Run the receiver helper as a local child. This gives local copies the
     /// same process-local cwd anchoring as an SSH receiver while its workers
@@ -3280,6 +3281,7 @@ impl RemoteSpec {
         rsh: Vec<String>,
     ) -> Self {
         Self {
+            file_path: None,
             snapshots: Default::default(),
             local_process: false,
             user,
@@ -3612,6 +3614,9 @@ impl RemoteSpec {
     /// process reads the reply. Anything short of a usable session is a
     /// reason to connect directly, never an error.
     fn take_pooled_control(&self, compress: bool) -> Option<RemoteConn> {
+        if self.file_path.is_some() {
+            return None;
+        }
         if let PrimedControl::Checked(conn) = &mut *self.primed_control.lock().unwrap() {
             return conn.take().map(|conn| *conn);
         }
@@ -3908,6 +3913,9 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
+        if let Some(client) = &self.file_path {
+            return self.file_connection(client, compress, role);
+        }
         if matches!(role, ConnectionRole::Control) {
             // Automatic authorization may already have opened this exact
             // connection, including for --no-compress. Pool-created sessions
@@ -4090,6 +4098,48 @@ impl RemoteSpec {
         self.open(transport, compress, role, |conn| conn)
     }
 
+    fn admission(&self, role: &ConnectionRole) -> Result<Vec<u8>> {
+        Ok(match self.restricted_grant.as_ref() {
+            Some(directive) if matches!(role, ConnectionRole::Control) => {
+                use base64::Engine as _;
+                crate::restricted::Admission::Copy(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(directive)
+                        .context("decode the copy's directive")?,
+                )
+                .frame()?
+            }
+            Some(_) => {
+                let ticket = self
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .peer
+                    .as_ref()
+                    .and_then(|peer| peer.ssh_worker_ticket.clone())
+                    .context(
+                        "restricted receiver did not authorize SSH workers; refresh its enrollment",
+                    )?
+                    .map_err(anyhow::Error::msg)
+                    .context("restricted SSH data transport is unavailable")?;
+                crate::restricted::Admission::Worker(ticket).frame()?
+            }
+            None => Vec::new(),
+        })
+    }
+
+    fn file_connection(
+        &self,
+        client: &crate::data_path::FileClient,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<RemoteConn> {
+        let admission = self.admission(&role)?;
+        let mut stream = client.session()?;
+        stream.write_all(&admission)?;
+        self.stream_connection(stream, compress, role)
+    }
+
     fn connect_once(
         &self,
         compress: bool,
@@ -4100,6 +4150,9 @@ impl RemoteSpec {
     ) -> Result<RemoteConn> {
         if setups.is_some_and(|setups| setups.cancelled()) {
             return Err(SetupCancelled.into());
+        }
+        if let Some(client) = &self.file_path {
+            return self.file_connection(client, compress, role);
         }
         let return_stream = if crate::destination::is_named(&self.restricted_grant) {
             let control = matches!(role, ConnectionRole::Control);
@@ -4183,33 +4236,7 @@ impl RemoteSpec {
         // An enrolled receiver reads its admission frame before anything
         // else: the control's directive, or a worker's ticket. Neither goes
         // on a command line.
-        let admission = match self.restricted_grant.as_ref() {
-            Some(directive) if matches!(role, ConnectionRole::Control) => {
-                use base64::Engine as _;
-                crate::restricted::Admission::Copy(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(directive)
-                        .context("decode the copy's directive")?,
-                )
-                .frame()?
-            }
-            Some(_) => {
-                let ticket = self
-                    .diagnostics
-                    .lock()
-                    .unwrap()
-                    .peer
-                    .as_ref()
-                    .and_then(|peer| peer.ssh_worker_ticket.clone())
-                    .context(
-                        "restricted receiver did not authorize SSH workers; refresh its enrollment",
-                    )?
-                    .map_err(anyhow::Error::msg)
-                    .context("restricted SSH data transport is unavailable")?;
-                crate::restricted::Admission::Worker(ticket).frame()?
-            }
-            None => Vec::new(),
-        };
+        let admission = self.admission(&role)?;
         let login = if matches!(role, ConnectionRole::Control) {
             None
         } else {
@@ -4802,15 +4829,22 @@ impl RemoteSpec {
         &self,
         advertised: Vec<(String, u32)>,
     ) -> Result<(Vec<TcpCandidate>, Option<SshDestination>)> {
+        let ssh_target = self.ssh_destination();
+        let candidates = Self::data_candidates(advertised, ssh_target.as_ref())?;
+        Ok((candidates, ssh_target))
+    }
+
+    fn data_candidates(
+        advertised: Vec<(String, u32)>,
+        ssh_target: Option<&SshDestination>,
+    ) -> Result<Vec<TcpCandidate>> {
         if advertised.len() > MAX_ADVERTISED_TCP_ADDRESSES {
             bail!(
                 "TCP listener advertised too many addresses (limit {MAX_ADVERTISED_TCP_ADDRESSES})"
             );
         }
-        let ssh_target = self.ssh_destination();
-        let reached_locally = ssh_target
-            .as_ref()
-            .is_some_and(|target| target.direct && names_this_machine(&target.hostname));
+        let reached_locally =
+            ssh_target.is_some_and(|target| target.direct && names_this_machine(&target.hostname));
         let mut candidates: Vec<TcpCandidate> = advertised
             .into_iter()
             .filter(|(address, _)| dials_advertised_address(address, reached_locally))
@@ -4829,7 +4863,7 @@ impl RemoteSpec {
         // what we connected to. It goes after the LAN / fast-NIC addresses
         // (better when reachable) but before CGNAT / Tailscale ones, which
         // are overlay paths and must not win over the direct public address.
-        if let Some(h) = ssh_target.as_ref().map(|target| target.hostname.clone()) {
+        if let Some(h) = ssh_target.map(|target| target.hostname.clone()) {
             if !candidates.iter().any(|candidate| candidate.address == h) {
                 let at = candidates
                     .iter()
@@ -4848,7 +4882,7 @@ impl RemoteSpec {
                 );
             }
         }
-        Ok((candidates, ssh_target))
+        Ok(candidates)
     }
 
     fn finish_tcp_setup_inner(&self, pending: PendingTcpSetup) -> Result<()> {
@@ -5414,6 +5448,26 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 }
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
+
+/// Only the command machine knows the SSH configuration that selected this
+/// server. The dialer may be on a different network, so it resolves the
+/// resulting host name and probes its addresses from there.
+pub(crate) fn path_candidates(
+    advertised: Vec<(String, u32)>,
+    server: Option<&RemoteSpec>,
+) -> Result<Vec<TcpCandidate>> {
+    let target = server.and_then(RemoteSpec::ssh_destination);
+    RemoteSpec::data_candidates(advertised, target.as_ref())
+}
+
+pub(crate) fn path_connection(candidates: Vec<TcpCandidate>, port: u16) -> Result<TcpStream> {
+    let probed = probe_candidates(candidates, port, TCP_PROBE_CEILING, false, None)?;
+    probed
+        .candidates
+        .iter()
+        .find_map(|candidate| probed.tested.take(&candidate.address))
+        .context("no reachable TCP address for the selected data link")
+}
 
 /// Whether each of these addresses answers on `port` within `wait`, if it is
 /// asked `again` when no answer comes (`probe_address`), and which ones answer

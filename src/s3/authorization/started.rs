@@ -20,27 +20,95 @@ const LINE_BYTES: usize = 48 * 1024;
 /// operations it implies. The server supplies none of this. Its URLs last as
 /// long as those signed for any `--auth-from` copy ([`DEFAULT_LIFETIME`]).
 pub(crate) fn request(args: &crate::cli::Args) -> Result<Request> {
-    let mut options = args
+    let options = args
         .storage
         .options
         .clone()
         .context("a copy between a server and storage names s3://")?;
     anyhow::ensure!(
-        !args.native.rm && !options.route.between_buckets() && args.streams.plan.is_none(),
+        !args.native.rm && !options.route.is_server_copy() && args.streams.plan.is_none(),
         "this machine signs storage requests only for a file or tree copy between a server and a bucket"
     );
+    service_request(args, options)
+}
+
+fn service_request(args: &crate::cli::Args, mut options: crate::s3::Options) -> Result<Request> {
     refuse_customer_keys(&options)?;
     // As for a copy run here, this machine's environment may name the endpoint.
-    options.endpoint = options
-        .endpoint
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-        .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
-    request_for(args, &options)
+    if options.ambient() {
+        options.endpoint = options
+            .endpoint
+            .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
+            .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
+    }
+    let mut request = request_for(args, &options)?;
+    // The source is on a separate service. Its signer has no write
+    // permission. A read scope also admits GET tagging on the same keys
+    // and version, but only when the original command selected tags.
+    if args.storage.metadata.tags
+        && !request.upload
+        && args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|options| options.route.is_relay())
+    {
+        request.source = Some(ReadAccess {
+            bucket: request.bucket.clone(),
+            scopes: request.scopes.clone(),
+        });
+    }
+    Ok(request)
+}
+
+pub(crate) struct Authority {
+    pub request: Request,
+    prefix: String,
+    credentials: Option<crate::s3::prefix::Credentials>,
+}
+
+impl Authority {
+    pub(crate) fn for_copy(
+        args: &crate::cli::Args,
+        options: &crate::s3::Options,
+    ) -> Result<(Self, Option<Self>)> {
+        let destination = Self {
+            request: request(args)?,
+            prefix: options.prefix.clone(),
+            credentials: options.credentials.clone(),
+        };
+        let source = options
+            .for_source()
+            .map(|options| -> Result<_> {
+                Ok(Self {
+                    request: service_request(args, options.clone())?,
+                    prefix: options.prefix,
+                    credentials: options.credentials,
+                })
+            })
+            .transpose()?;
+        Ok((destination, source))
+    }
+
+    pub(crate) fn sign(self) -> Result<Box<Signer>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(Signer::for_service(
+                self.request,
+                self.credentials,
+                self.prefix,
+            ))
+            .map(Box::new)
+            .context(
+                "prepare to sign the server's storage requests with this machine's credentials",
+            )
+    }
 }
 
 /// Refuse headers that carry a customer-provided encryption key (SSE-C):
 /// the server makes the storage requests, so the key would go to it.
-fn refuse_customer_keys(options: &crate::s3::Options) -> Result<()> {
+pub(crate) fn refuse_customer_keys(options: &crate::s3::Options) -> Result<()> {
     let customer_key = options
         .headers
         .iter()
@@ -71,20 +139,6 @@ pub(crate) fn receiving_machine(args: &crate::cli::Args) -> Option<&str> {
         crate::cli::AuthFrom::Provider(crate::auth_from::Provider::Return(name)) => Some(name),
         _ => None,
     }
-}
-
-/// A signer for [`request`], using this machine's storage credentials:
-/// `credentials` from its `SYQ_S3_*` variables, or else its AWS
-/// configuration.
-pub(crate) fn signer(
-    request: Request,
-    credentials: Option<crate::s3::prefix::Credentials>,
-) -> Result<Signer> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(Signer::with_credentials(request, credentials))
-        .context("prepare to sign the server's storage requests with this machine's credentials")
 }
 
 /// A time as messages show it.
@@ -147,7 +201,7 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
     let bucket = args
         .storage.options
         .as_ref()
-        .filter(|options| !options.route.between_buckets())
+        .filter(|options| !options.route.is_server_copy())
         .filter(|_| args.route.delegated && !args.native.rm && args.streams.plan.is_none())
         .map(|options| options.bucket.clone())
         .context("storage signing by the machine that started a copy is internal to a copy between a server and a bucket")?;
@@ -170,10 +224,28 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
             })
         })
         .context("start the storage signing channel")?;
-    let (authorization, headers, write_headers) = open(bucket, local)?;
+    let source = local.try_clone()?;
+    let (mut authorization, headers, write_headers, rate) = open(bucket, local)?;
     let options = args.storage.options.as_mut().expect("checked above");
     options.headers = headers;
     options.write_headers = write_headers;
+    options.provider_rate = rate;
+    if let Some(service) = options.source_service.as_mut() {
+        let bucket = options
+            .route
+            .source_bucket()
+            .context("missing source service")?;
+        let (mut reader, headers, _, rate) = open(bucket.to_owned(), source)?;
+        options.source_rate = rate;
+        service.headers = headers;
+        // Both openings arrived on the same connection. Keep a single
+        // reader for all subsequent replies and select the grant per batch.
+        drop(reader.state.get_mut().unwrap().connection.take());
+        let relay = authorization.relay()?;
+        authorization.pair = Some((relay.clone(), false));
+        reader.pair = Some((relay, true));
+        args.storage.source_authorization = Some(Arc::new(reader));
+    }
     args.storage.authorization = Some(Arc::new(authorization));
     Ok(())
 }
@@ -187,6 +259,7 @@ pub(crate) fn open(
     Authorization,
     Vec<crate::s3::Header>,
     Vec<crate::s3::Header>,
+    u64,
 )> {
     let opening = crate::destination::storage::open_started_copy(&mut session).context(
         "the machine that started this copy ended before it could sign storage requests",
@@ -212,7 +285,7 @@ pub(crate) fn open(
     let (headers, write_headers) = (headers(opening.headers)?, headers(opening.write_headers)?);
     let mut authorization = Authorization::new(bucket, opening.configuration, session);
     authorization.started_elsewhere = true;
-    Ok((authorization, headers, write_headers))
+    Ok((authorization, headers, write_headers, opening.provider_rate))
 }
 
 /// Hand what the copy sends on its signing session to `line`, as text that
@@ -245,8 +318,14 @@ pub(crate) fn send_lines(
 
 /// Printed once when a copy another machine signs for failed without the
 /// storage service ever answering this server.
-pub(crate) fn unreachable_hint(authorization: &Authorization) -> Option<String> {
+pub(crate) fn unreachable_hint(authorization: &Authorization, via_helper: bool) -> Option<String> {
     (authorization.started_elsewhere() && authorization.never_answered()).then(|| {
+        if via_helper {
+            return format!(
+                "syq: no answer from storage at {} over the selected data path. Check that the helper next to storage can reach that address and, for HTTPS, verify the service's certificate (see SSL_CERT_FILE)",
+                authorization.configuration.endpoint
+            );
+        }
         format!(
             "syq: this server got no answer from the storage service at {}. File data travels directly between this server and storage, never through the machine that started the copy, so this server needs outbound access to that address and, for HTTPS, a working set of CA certificates (see SSL_CERT_FILE)",
             authorization.configuration.endpoint
@@ -270,6 +349,68 @@ mod tests {
         Unsigned::new("GET", "")
             .query("list-type", "2")
             .query("prefix", prefix)
+    }
+
+    #[test]
+    fn only_a_selected_tag_set_enables_reading_tags_at_the_source() {
+        for tags in [false, true] {
+            let mut words = vec![
+                "cp",
+                "--from",
+                "first://same/input",
+                "--data-via",
+                "nearby",
+                "--to",
+                "second://same/output",
+                "--s3-profile",
+                "first=one",
+                "--s3-profile",
+                "second=two",
+            ];
+            if tags {
+                words.push("--copy-metadata=tags");
+            }
+            let args = command(&words);
+            let (_, reader) =
+                Authority::for_copy(&args, args.storage.options.as_ref().unwrap()).unwrap();
+            let reader = reader.unwrap().request;
+            let tag = |method, key| Unsigned::new(method, key).query("tagging", "");
+            assert_eq!(permits(&reader, tag("GET", "input/x")), tags);
+            assert!(!permits(&reader, tag("PUT", "input/x")));
+            assert!(!permits(&reader, tag("GET", "output/x")));
+        }
+    }
+
+    #[test]
+    fn relay_scopes_are_separate_even_with_identical_bucket_names() {
+        let args = command(&[
+            "cp",
+            "--from",
+            "first://same/input",
+            "--data-via",
+            "nearby",
+            "--to",
+            "second://same/output",
+            "--s3-profile",
+            "first=one",
+            "--s3-profile",
+            "second=two",
+            "--s3-endpoint",
+            "first=https://first.example",
+            "--s3-endpoint",
+            "second=https://second.example",
+        ]);
+        let (writer, reader) =
+            Authority::for_copy(&args, args.storage.options.as_ref().unwrap()).unwrap();
+        let reader = reader.unwrap().request;
+        let writer = writer.request;
+        assert_eq!(reader.profile.as_deref(), Some("one"));
+        assert_eq!(writer.profile.as_deref(), Some("two"));
+        assert!(permits(&reader, Unsigned::new("GET", "input/x")));
+        assert!(!permits(&reader, Unsigned::new("PUT", "input/x")));
+        assert!(!permits(&reader, Unsigned::new("GET", "output/x")));
+        assert!(!permits(&writer, Unsigned::new("GET", "input/x")));
+        assert!(permits(&writer, Unsigned::new("PUT", "output/x")));
     }
     const UPLOAD: &[&str] = &[
         "cp",
@@ -749,7 +890,7 @@ mod tests {
         let mut signer = Signer::fixture(request(&command(UPLOAD)).unwrap());
         signer.configuration.expires_at = 1;
         std::thread::spawn(move || {
-            crate::destination::storage::serve_started_copy(&mut remote, &signer, vec![], vec![])
+            crate::destination::storage::serve_started_copy(&mut remote, &signer, vec![], vec![], 0)
         });
         let error = open("bucket".into(), local).err().unwrap().to_string();
         assert!(

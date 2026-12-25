@@ -14,7 +14,7 @@ fn verb(t: &Tmp, args: &[&str]) -> Command {
 
 /// A command whose `--from fake` or `--to fake` server runs locally through
 /// the `fake_ssh` fixture, with this build as the remote syq.
-fn remote_verb(t: &Tmp, args: &[&str]) -> Command {
+pub(super) fn remote_verb(t: &Tmp, args: &[&str]) -> Command {
     let ssh = fake_ssh(t);
     fs::create_dir_all(t.path("remote-home")).unwrap();
     let mut command = verb(t, args);

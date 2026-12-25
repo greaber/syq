@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) mod started;
 mod transport;
-pub(super) use transport::{http_client, signed_header, SigningWait};
+pub(super) use transport::{deleting, http_client, signed_header, SigningWait};
 
 pub(crate) const DEFAULT_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
@@ -531,6 +531,16 @@ impl Signer {
         request: Request,
         credentials: Option<super::prefix::Credentials>,
     ) -> Result<Self> {
+        Self::for_service(request, credentials, super::prefix::DEFAULT.into()).await
+    }
+
+    /// Keep a named service isolated from the signer's ambient settings
+    /// just as it is when this machine carries the data itself.
+    async fn for_service(
+        request: Request,
+        credentials: Option<super::prefix::Credentials>,
+        prefix: String,
+    ) -> Result<Self> {
         use aws_credential_types::provider::ProvideCredentials;
         request.validate()?;
         let mut options = super::Options {
@@ -550,9 +560,13 @@ impl Signer {
             short_of_memory: false,
             directory_markers: super::DirectoryMarkers::default(),
             extra_destination_paths: Vec::new(),
-            prefix: super::prefix::DEFAULT.into(),
+            prefix,
             credentials,
             source_service: None,
+            gateway: None,
+            source_gateway: None,
+            provider_rate: 0,
+            source_rate: 0,
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
@@ -790,6 +804,12 @@ pub(crate) struct Authorization {
     /// The machine that started this copy over SSH signs for it, rather
     /// than a receiving machine that approved it.
     started_elsewhere: bool,
+    /// One ordered session for both grants. The flag selects the source.
+    pair: Option<(crate::destination::storage::Relay, bool)>,
+    /// Unknown-length producers in a pipelined mapping that have not yet
+    /// revealed whether they need multipart requests. The pathname phase
+    /// can finish its preparation before they start.
+    unmeasured: std::sync::atomic::AtomicUsize,
     /// Whether the storage service has answered a request, and whether one
     /// sent to it got no answer.
     answered: std::sync::atomic::AtomicBool,
@@ -825,6 +845,8 @@ impl Authorization {
             }),
             exchanged: Condvar::new(),
             started_elsewhere: false,
+            pair: None,
+            unmeasured: Default::default(),
             answered: Default::default(),
             unanswered: Default::default(),
         }
@@ -1049,7 +1071,42 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
+    fn relay(&mut self) -> Result<crate::destination::storage::Relay> {
+        let socket = self
+            .state
+            .get_mut()
+            .unwrap()
+            .connection
+            .take()
+            .context("missing storage signing session")?;
+        crate::destination::storage::Relay::new(socket)
+    }
+    pub(super) fn await_stream_length(&self) {
+        self.unmeasured
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) async fn stream_measured(self: &Arc<Self>) {
+        if self
+            .unmeasured
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            if let Err(error) = self.finish().await {
+                // This stream has all its signatures. A signer that hung
+                // up before Finish cannot invalidate an independent PUT.
+                crate::output::diagnostic!(
+                    "syq: could not confirm the end of storage authorization: {error:#}"
+                );
+            }
+        }
+    }
     pub(crate) async fn finish(self: &Arc<Self>) -> Result<()> {
+        if self.unmeasured.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        if let Some((relay, _)) = &self.pair {
+            return relay.finish().await;
+        }
         let deadline = aws_smithy_types::DateTime::from_secs(self.configuration.expires_at as i64)
             .fmt(aws_smithy_types::date_time::Format::DateTime)?;
         let authorization = self.clone();
@@ -1122,7 +1179,7 @@ pub(crate) async fn connect(
 /// The authorization a command requests. The authorizing machine derives the
 /// same request from the command it shows for approval.
 pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> Result<Request> {
-    let upload = options.route == super::Route::Upload || options.route.is_server_copy();
+    let upload = options.route != super::Route::Download;
     // Every location but the last, as keys under the source's base.
     let source_scopes = || -> Result<Vec<Scope>> {
         let base = super::local::key_path(
@@ -1178,6 +1235,7 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
     let source = options
         .route
         .source_bucket()
+        .filter(|_| !options.route.is_relay())
         .map(|bucket| -> Result<_> {
             Ok(ReadAccess {
                 bucket: bucket.into(),
@@ -1192,7 +1250,10 @@ pub(crate) fn request_for(args: &crate::cli::Args, options: &super::Options) -> 
         profile: options.profile.clone(),
         scopes,
         source,
-        source_version: options.source_version.clone(),
+        source_version: options
+            .source_version
+            .clone()
+            .filter(|_| !options.route.is_relay()),
         acl: acl_headers(options),
         removal: args.native.rm.then(|| {
             if args.storage.remove.s3_all_versions {

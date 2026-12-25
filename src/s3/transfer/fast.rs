@@ -553,7 +553,17 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
-        let (initial, gradual) = if neighbors.is_some() {
+        let (initial, gradual) = if self.options.gateway.is_some()
+            && self.tuning.far()
+            && largest <= tuning::PATH_BUFFER
+            && single_request
+        {
+            // The helper budgets the provider's sockets separately. These
+            // requests share a single WAN connection, so there is no TCP or
+            // TLS startup for each new request. As with tiny uploads, fill
+            // the bounded window on the first trip.
+            (capacity, false)
+        } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
             // at a time to avoid opening several times as many as pay.
@@ -584,7 +594,13 @@ impl Engine {
         let opens =
             tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        if !opens || !self.tuning.open(count as usize, average, capacity) {
+        if self.args.storage.source_authorization.is_some()
+            && single_request
+            && largest <= tuning::PATH_BUFFER
+        {
+            self.tuning.requests.configure_signed_relay(capacity);
+            self.source_requests().configure_signed_relay(capacity);
+        } else if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }
@@ -1070,6 +1086,7 @@ impl Engine {
                         || self.options.retries == 0
                         || done >= length
                         || waited < next_check
+                        || self.paced_link()
                     {
                         return false;
                     }

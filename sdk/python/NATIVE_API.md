@@ -87,7 +87,7 @@ what they do.
 | `into`, `into_new`, `into_existing` | Destination directory |
 | `as_`, `as_new`, `as_existing` | Exact destination path |
 | `mapping` | `Mapping`, `MapStream`, manifest path, or iterable of `MappingEntry`, instead of selectors; conflicts with `as_*`, `prune`, and `prune_before`. Async clients also accept `AsyncMapping` and async iterables |
-| `stream_concurrency` | Most callback entries active at once; default `4`, range `1..256` |
+| `stream_concurrency` | By default (`None`), tune callback concurrency and overlap network work. Set `1` through `256` to limit whole active entries |
 | `follow_dst` | Follow destination symlinks |
 | `prune`, `dry_run` | Mirror or preview the copy |
 | `compare` | `"metadata"` (size and modification time, the default), `"size"`, `"hash"` (BLAKE3), `"blake3"`, `"sha256"`, `"md5"`, or `"xxh3-128"` |
@@ -113,6 +113,7 @@ what they do.
 | `s3_write_header` | Like `s3_header`, but only on requests that create or replace objects |
 | `s3_directory_markers` | `"all"` (default), `"empty"`, or `"none"`: which directories get 0-byte `dir/` markers on an S3 destination |
 | `s3_retries` | Retries per S3 request after a temporary failure or throttling, 0 to 100; default 10 |
+| `data_via`, `link` | A host or ordered sequence of SSH helpers and per-link settings, as in [Choose where the data travels](https://greaber.github.io/syq/copy-files.html#choose-where-the-data-travels). For example, `data_via=["west", "east"], link="west->east,transport=tcp"`. Use `"."` for this machine between two remote endpoints. |
 | `coordinate_at`, `rsh`, `peer_auth` | As `--coordinate-at`, `--rsh`, and `--peer-auth` |
 | `pscope` | A [persistence scope](https://greaber.github.io/syq/persistence-reference.html#isolated-script-scopes) for connections and saved authorization choices |
 | `syq_path`, `no_bootstrap` | Use this remote syq, or the one on the remote `PATH`, instead of installing one |
@@ -123,7 +124,8 @@ what they do.
 To copy between two SSH servers, `cp` uses
 [restricted copying](https://greaber.github.io/syq/remote-to-remote.html) on
 the destination (the first copy sets it up, as in the CLI), approved account
-access to both servers, or `coordinate_at="local"`. For `--detach` and
+access to both servers, or your direct logins with `data_via="."` or
+`coordinate_at="local"`. For `--detach` and
 human-readable output options, use `run`.
 
 `IgnoreFrom(path)` names a rule file, so you can interleave files and patterns:
@@ -394,20 +396,51 @@ Use callbacks to produce or consume an entry's bytes in your own code.
 `dst` of a `MappingEntry` whose `kind` is `None` or `"file"`. Callbacks work
 only in a `cp(mapping=...)` call, not in a saved manifest.
 
-Entries with paths copy first; then up to `stream_concurrency` callback
-entries run at once. A failed entry does not undo the others.
+Entries with paths copy first. By default syq starts callbacks for up to
+four entries at a time. When more callbacks are waiting, syq tries different
+counts and keeps increases that improve throughput. It can return to the
+initial count, keeping those slots available throughout. Callbacks that wait for
+I/O can overlap. Callbacks that share a CPU or lock may run best with fewer
+workers. The SDK allows up to 256 callback workers per copy, fewer when
+resources are limited. An entry with both a producer and a consumer needs
+two workers. A paced copy or one following links keeps the initial limit.
+If the mapping includes file callbacks, a ceiling on file transfer workers
+can also lower the automatic starting count and caps any increase. This
+leaves room for an active callback to start transferring large files.
+
+Before starting a storage callback that might need a part buffer, syq
+reserves enough space for that callback to make progress. This also applies
+with an explicit `stream_concurrency`. When the size is known, short
+streams can use smaller buffers. For unknown lengths syq allows for a full
+part. This can limit how many callbacks run at once, especially with large
+part sizes. It keeps a callback that holds an application lock from waiting
+for space held by other callbacks waiting for that lock.
+
+Avoid waiting on another callback while holding a lock or other resource.
+Let each callback finish independently. The number of available slots
+depends on the machine, and an entry can be skipped entirely.
+
+Syq can read ahead and send small files together. After a producer returns,
+the next one can start while syq finishes publishing the previous upload.
+If your code needs to limit memory, connections or other resources it owns,
+set `stream_concurrency`. This counts each entry until it finishes,
+including publication. Use `stream_concurrency=1` if each entry must finish
+before the next starts. A failed entry does not undo the others.
 
 A producer gets a writable binary file object. Its entry is published only if
 it returns normally, and cancelled if it raises, even after closing the file
-object. A consumer gets a readable one. Reading to the end checks that the
-transfer succeeded; if the consumer returns early, the SDK reads and checks the
-rest, and if it raises, the remaining work is cancelled. Syq cannot undo what a
-consumer did, so write extracted files to a staging directory and publish it
-after `cp` succeeds.
+object. A consumer gets a readable one. A call to `read(size)` can return
+fewer bytes than requested. For a positive size, keep reading until you get
+`b""` to check that the transfer succeeded. If the consumer returns early,
+the SDK reads and checks the rest. If it raises, the remaining work is
+cancelled. Syq cannot undo what a consumer did, so write extracted files to
+a staging directory and publish it after `cp` succeeds.
 
-`Client` runs callbacks on worker threads. `AsyncClient` also accepts
+`Client` reuses worker threads across entries. `AsyncClient` also accepts
 `async def` callbacks, which await `read`, `write`, and `close` on your event
-loop. Cancellation interrupts blocked reads and writes, but code that computes
+loop. Each endpoint's worker handles its own stream I/O, leaving the event
+loop's executor available to your code. Cancellation interrupts blocked reads
+and writes, but code that computes
 without I/O must check for cancellation itself.
 
 `StreamSource(size=...)` promises the exact byte count, and a mismatch fails
@@ -419,7 +452,8 @@ A skip policy or dry run never calls the callbacks of entries it excludes,
 but a selected callback always transfers. Callback mappings cannot use size or digest comparison,
 content comparison, `in_place`, pruning, or ignore rules; leave unwanted
 entries out instead. Callbacks run on this machine, so a mapping that also
-copies paths between two SSH servers needs `coordinate_at="local"`.
+copies paths between two SSH servers needs this machine on its data path
+(`data_via="."` or `coordinate_at="local"`).
 
 Each callback entry is reported as a `MappingStreamResult` event, using
 automation schema version 5:

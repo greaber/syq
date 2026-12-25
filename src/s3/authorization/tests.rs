@@ -744,6 +744,12 @@ fn validation_rejects_bad_buckets_and_scope_counts_on_both_sides() {
 /// A signing session against the authorizing machine's own signing loop.
 /// `stop_after` makes that machine stop receiving after so many messages.
 fn session(stop_after: Option<usize>) -> (Authorization, std::thread::JoinHandle<Result<()>>) {
+    session_for(approval(), stop_after)
+}
+fn session_for(
+    request: Request,
+    stop_after: Option<usize>,
+) -> (Authorization, std::thread::JoinHandle<Result<()>>) {
     let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
     for socket in [&client, &server] {
         socket
@@ -753,7 +759,7 @@ fn session(stop_after: Option<usize>) -> (Authorization, std::thread::JoinHandle
             .set_write_timeout(Some(Duration::from_secs(30)))
             .unwrap();
     }
-    let signer = Signer::fixture(approval());
+    let signer = Signer::fixture(request);
     let configuration = signer.configuration.clone();
     let served = std::thread::spawn(move || {
         let messages = std::sync::atomic::AtomicUsize::new(0);
@@ -768,11 +774,143 @@ fn session(stop_after: Option<usize>) -> (Authorization, std::thread::JoinHandle
         served,
     )
 }
+#[tokio::test]
+async fn pipelined_unknown_uploads_sign_one_put_each_and_disconnect_after_classification() {
+    use crate::descriptor_copy::{controls::Controls, report::Report};
+    use crate::s3::stream::{Prepared, Session};
+    let (authorization, served) = session_for(
+        Request {
+            create_only: false,
+            ..approval()
+        },
+        None,
+    );
+    let authorization = Arc::new(authorization);
+    let args = crate::cli::Args::parse_args(
+        &[
+            "cp",
+            "--quiet",
+            "--src-fd",
+            "0",
+            "--to",
+            "s3://fixture",
+            "--as",
+            "allowed/one",
+        ]
+        .map(Into::into),
+    )
+    .unwrap();
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let session = Session::connect(
+        args.storage.options.clone().unwrap(),
+        &controls,
+        2,
+        2,
+        Some(authorization.clone()),
+    )
+    .await
+    .unwrap();
+    for key in ["allowed/one", "allowed/two"] {
+        let prepared = session
+            .prepare_callback(key.into(), true, true, &controls)
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepared,
+            Some(Prepared::Upload {
+                id: None,
+                unmeasured: true,
+                ..
+            })
+        ));
+    }
+    // The pathname phase of a mixed mapping may finish first.
+    authorization.finish().await.unwrap();
+    assert_eq!(prepared(&authorization), 2);
+    authorization.stream_measured().await;
+    assert!(authorization.state.lock().unwrap().connection.is_some());
+    authorization.stream_measured().await;
+    served.join().unwrap().unwrap();
+    assert!(authorization.state.lock().unwrap().connection.is_none());
+    let requests = authorization.signed_so_far();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.method == "PUT" && request.query.is_empty()));
+    assert!(authorization.authorize(vec![upload(3)]).is_err());
+}
+#[tokio::test]
+async fn already_signed_upload_survives_a_lost_finish_connection() {
+    let (authorization, served) = session(None);
+    let authorization = Arc::new(authorization);
+    authorization.await_stream_length();
+    let signed = authorization.signed(upload(1)).unwrap();
+    authorization
+        .state
+        .lock()
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let _ = served.join().unwrap();
+    authorization.stream_measured().await;
+    assert_eq!(authorization.signed(upload(1)).unwrap(), signed);
+    assert!(authorization.authorize(vec![upload(2)]).is_err());
+}
+
 fn upload(index: usize) -> Unsigned {
     Unsigned::new("PUT", &format!("allowed/{index}")).header("if-none-match", "*")
 }
 fn prepared(authorization: &Authorization) -> usize {
     authorization.state.lock().unwrap().requests.len()
+}
+
+#[tokio::test]
+async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends() {
+    let mut request = approval();
+    request.create_only = false;
+    request.delete = true;
+    request.max_delete = Some(1);
+    let (mut authorization, server) = session_for(request, None);
+    authorization.pair = Some((authorization.relay().unwrap(), false));
+    let authorization = Arc::new(authorization);
+    let delete = || {
+        transport::sign(
+            authorization.clone(),
+            Unsigned::new("DELETE", "allowed/old"),
+        )
+    };
+    deleting(async {
+        let first = delete().await.unwrap();
+        assert!(first == delete().await.unwrap());
+    })
+    .await;
+    // The signer allows just one deletion. Even the second call must work.
+    assert_eq!(prepared(&authorization), 0);
+    // Another operation, even on the same key, still needs approval.
+    assert!(deleting(delete()).await.is_err());
+    drop(authorization);
+    let _ = server.join().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_relay_requests_get_their_own_signatures_without_caching() {
+    let (mut authorization, server) = session(None);
+    authorization.pair = Some((authorization.relay().unwrap(), false));
+    let authorization = Arc::new(authorization);
+    let work = (0..256).map(|i| transport::sign(authorization.clone(), upload(i % 32)));
+    let urls = futures_util::future::try_join_all(work).await.unwrap();
+    for (i, url) in urls.iter().enumerate() {
+        assert!(url::Url::parse(url)
+            .unwrap()
+            .path()
+            .ends_with(&format!("/allowed/{}", i % 32)));
+    }
+    assert_eq!(prepared(&authorization), 0);
+    authorization.finish().await.unwrap();
+    server.join().unwrap().unwrap();
 }
 
 #[test]

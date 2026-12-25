@@ -645,6 +645,13 @@ struct Point {
     measured_at: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preference {
+    Grow,
+    Stay,
+    Shrink,
+}
+
 /// Pure decision logic. Feed it one stable score per worker count; it
 /// returns the number of workers that should be active from now on.
 #[derive(Debug, Clone)]
@@ -662,7 +669,7 @@ pub struct Policy {
     local_discovery: bool,
     /// Only SSH transfers starting with coarse search qualify for a faster ramp.
     ssh_discovery: bool,
-    require_gain: bool,
+    preference: Preference,
     /// Scores come from the first files only (`first_files`).
     first_files: bool,
     state: State,
@@ -742,7 +749,7 @@ impl Policy {
             startup_doubling: true,
             local_discovery: false,
             ssh_discovery: false,
-            require_gain: false,
+            preference: Preference::Grow,
             first_files: false,
             state: State::Initial,
             points: BTreeMap::new(),
@@ -980,7 +987,15 @@ impl Policy {
     /// Retain a changed count only when it measurably improves throughput;
     /// other transfers keep their treatment of uncertain increases.
     pub fn require_gain(mut self) -> Self {
-        self.require_gain = true;
+        self.preference = Preference::Stay;
+        self
+    }
+
+    /// Application callbacks can hold a thread and other resources each.
+    /// Require a gain to add workers, but use fewer if they do at least
+    /// as much work. Even a small measured loss rejects the reduction.
+    pub fn prefer_fewer(mut self) -> Self {
+        self.preference = Preference::Shrink;
         self
     }
 
@@ -1535,6 +1550,7 @@ impl Policy {
             }
             Direction::Up if self.first_files => score >= base * first_files::GAIN,
             Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
+            Direction::Down if self.preference == Preference::Shrink => score >= base,
             Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
         }
     }
@@ -1613,7 +1629,7 @@ impl Policy {
                 self.comparisons += 1;
                 let idx = direction.index();
                 let inverse = direction.opposite().index();
-                if !self.require_gain
+                if self.preference == Preference::Grow
                     && !self.first_files
                     && direction == Direction::Up
                     && !keep
@@ -1688,7 +1704,9 @@ impl Policy {
                     }
                     self.set_candidate(from);
                     self.state = State::Hold;
-                    if (self.require_gain || self.local_discovery) && direction == Direction::Up {
+                    if (self.preference != Preference::Grow || self.local_discovery)
+                        && direction == Direction::Up
+                    {
                         // An unhelpful increase is also a reason to check
                         // whether fewer workers improve throughput under contention.
                         self.begin(Direction::Down, base, base_congestion);

@@ -533,6 +533,8 @@ def _append_text(argv: list[Argument], option: str, value: object | None) -> Non
 def _append_remote_arguments(
     argv: list[Argument],
     *,
+    data_via: str | Sequence[str],
+    link: str | Sequence[str],
     coordinate_at: str | None,
     rsh: str | None,
     pscope: PathArgument | None,
@@ -544,6 +546,15 @@ def _append_remote_arguments(
     tcp_congestion: str | None,
     peer_auth: str | None,
 ) -> None:
+    for values, name in ((data_via, "data-via"), (link, "link")):
+        if isinstance(values, str):
+            values = (values,)
+        if not isinstance(values, Sequence) or isinstance(values, (bytes, bytearray)):
+            raise SyqInvocationError(f"--{name} requires text or a sequence of strings")
+        for value in values:
+            if not isinstance(value, str) or not value:
+                raise SyqInvocationError(f"--{name} requires nonempty text")
+            argv.extend((f"--{name}", _text_value(value, label=name)))
     if coordinate_at is not None:
         if coordinate_at not in {"auto", "local", "src", "dst"}:
             raise SyqInvocationError(
@@ -1456,7 +1467,9 @@ class Client:
         callbacks: Callbacks | None = None,
     ) -> OperationSummary:
         if callbacks is not None:
-            argv = [*argv, f"--stream-mapping-fd={callbacks.child.fileno()}", f"--stream-concurrency={callbacks.concurrency}"]
+            argv = [*argv, f"--stream-mapping-fd={callbacks.child.fileno()}"]
+            if callbacks.argument is not None:
+                argv.append(f"--stream-concurrency={callbacks.argument}")
         command = (self._executable_value(), *argv)
         process = _LineProcess.start_results(
             command,
@@ -1531,7 +1544,7 @@ class Client:
         as_new: PathArgument | None = None,
         as_existing: PathArgument | None = None,
         mapping: PathArgument | Iterable[MappingEntry] | None = None,
-        stream_concurrency: int = 4,
+        stream_concurrency: int | None = None,
         results: BinaryIO | None = None,
         prune: bool = False,
         prune_before: bool = False,
@@ -1556,6 +1569,8 @@ class Client:
         s3_write_header: Iterable[str] | None = None,
         s3_directory_markers: str | None = None,
         auth_from: str | None = None,
+        data_via: str | Sequence[str] = (),
+        link: str | Sequence[str] = (),
         coordinate_at: str | None = None,
         rsh: str | None = None,
         pscope: PathArgument | None = None,
@@ -1642,6 +1657,8 @@ class Client:
             argv.extend(("--auth-from", _text_arg(connection.auth_from, label="auth_from")))
         _append_remote_arguments(
             argv,
+            data_via=data_via,
+            link=link,
             coordinate_at=coordinate_at,
             rsh=connection.rsh,
             pscope=connection.pscope,

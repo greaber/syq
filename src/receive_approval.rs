@@ -1093,6 +1093,26 @@ fn storage_request(
         ("wants to download", storage, "to", destination)
     };
     let mut notes = Vec::new();
+    if let Some(path) = parsed
+        .as_ref()
+        .and_then(|args| args.route.path.as_ref())
+        .filter(|path| !path.via.is_empty())
+    {
+        let hops = path
+            .via
+            .iter()
+            .map(|hop| match hop {
+                crate::data_path::Hop::Here => "requesting machine".to_owned(),
+                crate::data_path::Hop::Server(host) => {
+                    crate::approval_command::display_arg(host.label().as_bytes())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" → ");
+        notes.push(format!(
+            "data via {hops}. The machine next to storage can read the data and signed requests"
+        ));
+    }
     if let Some(version) = &request.source_version {
         notes.push(format!(
             "source version {}",
@@ -3313,6 +3333,25 @@ mod tests {
         );
         assert_eq!((preposition, target.as_str()), ("to", "s3://bucket/runs"));
         assert_eq!(notes, ["endpoint https://storage.example"]);
+        let via = command(&[
+            "cp",
+            "results",
+            "--data-via",
+            "first",
+            "--data-via",
+            "distant",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "runs",
+            "--auth-from",
+            "@laptop",
+        ]);
+        let routed = storage_request(&via, &request);
+        assert!(routed
+            .notes
+            .iter()
+            .any(|note| note.contains("first → distant") && note.contains("signed requests")));
         let named = command(&[
             "cp",
             "results",

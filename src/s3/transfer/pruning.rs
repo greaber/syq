@@ -585,7 +585,9 @@ impl Engine {
             client: &self.client,
             bucket: &self.options.bucket,
             concurrency: crate::deletion::Concurrency::s3(&self.args),
-            individual: self.authorization.is_some(),
+            // The delegated relay signs each operation as it runs. A
+            // bucket-level bulk request is outside its grant too.
+            individual: self.authorization.is_some() || self.args.storage.authorization.is_some(),
             retries: self.options.retries,
         }
         .run(

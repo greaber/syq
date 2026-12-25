@@ -5,15 +5,15 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    certificates, http1, pool, BoxError, CaptureSmithyConnection, Connect, ConnectTimedOut,
-    ConnectionMetadata, ConnectorError, HttpResponse, HttpsConnector, SdkBody, Service, Stream,
-    TokioIo, CONNECT_TIMEOUT,
+    ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config, Connect,
+    ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
+    CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
-use hyper_util::client::legacy::{self, connect::Connection};
+use hyper_util::client::legacy;
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -46,6 +46,10 @@ pub(in crate::s3) fn whole_object<F: Future>(
     call: F,
 ) -> impl Future<Output = F::Output> {
     OBJECT_SIZE.scope(size, call)
+}
+
+pub(super) fn small_object() -> bool {
+    OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -109,12 +113,9 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     }
     let headers = request.headers();
     let small = match *request.method() {
-        Method::GET => {
-            !headers.contains_key(http::header::RANGE)
-                && OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
-        }
+        Method::GET => !headers.contains_key(http::header::RANGE) && small_object(),
         Method::PUT => {
-            OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false) && {
+            small_object() && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {
@@ -141,7 +142,7 @@ fn eligible(request: &Request<SdkBody>) -> bool {
 #[derive(Debug)]
 pub(super) struct Pools {
     connect: Connect,
-    tls: OnceLock<Arc<rustls::ClientConfig>>,
+    pub(super) tls: Config,
     origins: Mutex<HashMap<Authority, Arc<Mutex<Origin>>>>,
 }
 
@@ -174,6 +175,7 @@ impl Origin {
             return;
         }
         state.setup = setup;
+        let _ = socket.available.set(state.available.clone());
         state.ready.push(socket);
         state.available.notify_one();
         if state.sweeping {
@@ -199,7 +201,9 @@ impl Origin {
 }
 
 #[derive(Debug)]
-struct Socket {
+pub(super) struct Socket {
+    /// Only wake the pool once a request has claimed this connection.
+    available: OnceLock<Arc<Notify>>,
     sender: h2::client::SendRequest<UploadData>,
     responded: AtomicBool,
     busy: AtomicUsize,
@@ -221,7 +225,7 @@ impl Pools {
     pub(super) fn new(connect: Connect) -> Self {
         Self {
             connect,
-            tls: OnceLock::new(),
+            tls: Config::default(),
             origins: Mutex::default(),
         }
     }
@@ -265,13 +269,18 @@ impl Pools {
         // The initial limit of one lets a connection send the first
         // request safely. Until SETTINGS or a reply confirms a limit,
         // don't turn that provisional value into a socket per object.
+        // A connection opened ahead may be ready for its first request
+        // while the peer's SETTINGS are still on the way.
+        let mut opening = state.opening != 0;
         let limit = if best.is_none() {
             state
                 .ready
                 .iter()
                 .filter_map(|s| {
                     let limit = s.sender.current_max_send_streams();
-                    (limit != 1 || s.responded.load(Relaxed)).then_some(limit)
+                    let known = limit != 1 || s.responded.load(Relaxed);
+                    opening |= !known;
+                    known.then_some(limit)
                 })
                 .max()
         } else {
@@ -282,7 +291,7 @@ impl Pools {
         } else if paths.saturating_mul(paths) < state.active {
             true
         } else if let Some(limit) = limit {
-            limit > 0 && (state.opening == 0 || paths.saturating_mul(limit) < state.active)
+            limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
         } else {
             false
         };
@@ -292,7 +301,7 @@ impl Pools {
         } else if let Some(socket) = best {
             socket.busy.fetch_add(1, Relaxed);
             turn.socket = Some(socket);
-        } else if !state.ready.is_empty() && (state.opening != 0 || limit.is_none()) {
+        } else if !state.ready.is_empty() && opening {
             // A whole burst needn't open one HTTP/1.1 connection per
             // request while its HTTP/2 connections are still on the way.
             turn.wait = Some((
@@ -303,16 +312,25 @@ impl Pools {
         Some(turn)
     }
 
-    async fn open(&self, uri: Uri) -> Result<Stream, BoxError> {
-        let config = certificates(&self.connect.https).await?;
-        let tls = self.tls.get_or_init(|| {
-            let mut config = (*config).clone();
-            config.alpn_protocols.insert(0, b"h2".to_vec());
-            Arc::new(config)
-        });
-        HttpsConnector::from((self.connect.tcp.clone(), tls.clone()))
-            .call(uri)
-            .await
+    pub(super) async fn open(&self, uri: Uri) -> Result<(Ready, Duration), ConnectorError> {
+        while let Some((opening, setup)) = self.connect.ahead.shared(&uri) {
+            if let Some(Ready::Shared(socket)) = opening.await {
+                if !socket.retired.load(Relaxed) {
+                    return Ok((Ready::Shared(socket), setup));
+                }
+            }
+        }
+        let started = Instant::now();
+        let stream = connect_to(
+            uri,
+            self.connect.tcp.clone(),
+            self.connect.https.clone(),
+            Some(self.tls.clone()),
+        )
+        .await
+        .map_err(ConnectorError::io)?;
+        let ready = Ready::start(stream).await?;
+        Ok((ready, started.elapsed()))
     }
 }
 
@@ -367,33 +385,28 @@ impl Turn {
                 .flatten();
         }
         if let Some(pools) = &self.opening {
-            let started = Instant::now();
-            let stream =
+            let (ready, setup) =
                 tokio::time::timeout(CONNECT_TIMEOUT, Box::pin(pools.open(request.uri().clone())))
                     .await
-                    .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))?
-                    .map_err(ConnectorError::io)?;
-            if !stream.connected().is_negotiated_h2() {
-                {
-                    let mut state = self.origin.lock().unwrap();
-                    state.http1 = true;
-                    state.ready.clear();
-                    state.available.notify_waiters();
+                    .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))??;
+            let socket = match ready {
+                Ready::Shared(socket) => socket,
+                Ready::Single(stream) => {
+                    pools.connect.ahead.http1(request.uri());
+                    {
+                        let mut state = self.origin.lock().unwrap();
+                        state.http1 = true;
+                        state.ready.clear();
+                        state.available.notify_waiters();
+                    }
+                    let handoff = (
+                        request.uri().authority().unwrap().clone(),
+                        Mutex::new(Some(stream)),
+                    );
+                    return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
                 }
-                let handoff = (
-                    request.uri().authority().unwrap().clone(),
-                    Mutex::new(Some(Box::new(stream))),
-                );
-                return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
-            }
-            let available = self.origin.lock().unwrap().available.clone();
-            let socket = tokio::time::timeout_at(
-                started + CONNECT_TIMEOUT,
-                Box::pin(Socket::start(stream, available)),
-            )
-            .await
-            .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))??;
-            Origin::add(&self.origin, socket.clone(), started.elapsed());
+            };
+            Origin::add(&self.origin, socket.clone(), setup);
             self.opening = None;
             self.socket = Some(socket);
         }
@@ -528,7 +541,7 @@ async fn put(
         }
         Ok(())
     };
-    tokio::select! {
+    let response = tokio::select! {
         biased;
         received = &mut response => received,
         result = send => match result {
@@ -538,11 +551,18 @@ async fn put(
             Err(error) => response.now_or_never().ok_or(error)?,
         }
     }
-    .map_err(failure)
+    .map_err(failure)?;
+    // h2 can still have DATA queued when the service replies, even
+    // when it has read the entire request from the body. The driver
+    // counts only bytes that made it past flow control.
+    if response.status().is_success() && sent.load(Relaxed) < size {
+        return Err(super::AcceptedEarly::error());
+    }
+    Ok(response)
 }
 
 impl Socket {
-    async fn start(stream: Stream, available: Arc<Notify>) -> Result<Arc<Self>, ConnectorError> {
+    pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
         let (sender, mut driver) = h2::client::Builder::new()
             .enable_push(false)
             .initial_max_send_streams(1)
@@ -552,6 +572,7 @@ impl Socket {
             .await
             .map_err(|error| ConnectorError::io(error.into()))?;
         let socket = Arc::new(Self {
+            available: OnceLock::new(),
             sender,
             responded: AtomicBool::new(false),
             busy: AtomicUsize::new(1),
@@ -568,7 +589,9 @@ impl Socket {
                 } else {
                     let now = socket.sender.current_max_send_streams();
                     if now > limit {
-                        available.notify_one();
+                        if let Some(available) = socket.available.get() {
+                            available.notify_one();
+                        }
                     }
                     limit = now;
                 }

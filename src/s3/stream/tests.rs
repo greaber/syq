@@ -171,6 +171,107 @@ async fn copy(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_multipart_does_not_hold_the_signer_for_a_sibling() {
+    use crate::s3::authorization::{Authorization, Signer, Unsigned};
+    use std::os::unix::net::UnixStream;
+    let args = arguments(true);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let mut options = args.storage.options.clone().unwrap();
+    options.part_size = 4096;
+    options.automatic_part_size = false;
+    options.retries = 0;
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut signer = Signer::fixture(authorization_request(
+        &args,
+        &options,
+        "object",
+        crate::cli::Existence::Any,
+    ));
+    signer.configuration.endpoint = format!("http://{}", http.local_addr().unwrap());
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let authorization = Arc::new(Authorization::new(
+        options.bucket.clone(),
+        signer.configuration.clone(),
+        client,
+    ));
+    let signed = std::thread::spawn(move || {
+        crate::destination::storage::serve_signing(&mut server, &signer, || false)
+    });
+    let store = Arc::new(Mutex::new(Store::default()));
+    let saved = store.clone();
+    let service = tokio::spawn(async move {
+        let (mut socket, _) = http.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+            assert!(headers.len() < 65536);
+        }
+        assert!(headers.starts_with(b"POST /fixture/object/big?"));
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        drop(socket);
+        serve(
+            http.accept().await.unwrap().0,
+            saved,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+    });
+    let session = Session::connect(
+        options.clone(),
+        &controls,
+        2,
+        2,
+        Some(authorization.clone()),
+    )
+    .await
+    .unwrap();
+    let plan = |key: &str| Plan {
+        session: &session,
+        options: options.clone(),
+        controls: &controls,
+        key: key.into(),
+        target: key.into(),
+        placement: Default::default(),
+        source_meta: None,
+    };
+    let big = plan("object/big");
+    let small = plan("object/small");
+    let first = session.prepare(&big, None, true).await.unwrap();
+    let second = session.prepare(&small, None, true).await.unwrap();
+    authorization.finish().await.unwrap();
+    for (plan, prepared, data) in [(&big, first, &[1; 4096][..]), (&small, second, &b"ok"[..])] {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = Descriptor::owned(input(data), true, cancelled.clone()).unwrap();
+        let result = execute(plan, None, Some(source), None, cancelled, None, prepared).await;
+        if plan.key.ends_with("/big") {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("prepare multipart stream upload"),
+                "{error:#}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(authorization
+        .authorize(vec![Unsigned::new("PUT", "object/extra")])
+        .is_err());
+    signed.join().unwrap().unwrap();
+    service.await.unwrap();
+    assert_eq!(
+        store.lock().unwrap().objects["/fixture/object/small"],
+        b"ok"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -242,6 +343,7 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
         authorization: None,
         client,
         options: options.clone(),
+        interrupt: tokio::sync::watch::Sender::new(false),
         cancellation: Arc::default(),
         window: Arc::new(Window::new(
             &options,
@@ -434,6 +536,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
             authorization: None,
             client: client.clone(),
             options: options.clone(),
+            interrupt: tokio::sync::watch::Sender::new(false),
             cancellation: Arc::default(),
             window: Arc::new(Window::new(&options, 1, 1, None, None)),
             objects: tokio::sync::Semaphore::new(2).into(),
@@ -590,11 +693,95 @@ fn session(service: &Service, part: usize) -> Session {
         client,
         window: Arc::new(Window::new(&options, 1, 1, None, None)),
         options,
+        interrupt: tokio::sync::watch::Sender::new(false),
         cancellation: Arc::default(),
         objects: tokio::sync::Semaphore::new(1).into(),
         bandwidth: None,
         content_md5: Default::default(),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_callbacks_wait_for_part_space_before_sending_start() {
+    use crate::descriptor_broker::receive_message;
+    for upload in [true, false] {
+        let (store, session) = service(2, 128 * 1024, Duration::from_secs(3), false);
+        let args = arguments(upload);
+        let controls = Controls::new(&args, Report::start(&args).unwrap());
+        let (payload, peer) =
+            crate::stream_mapping::Payload::fixed_for_test(controls.progress.clone());
+        peer.set_nonblocking(true).unwrap();
+        let prepared = (!upload).then(|| {
+            Prepared::Download(Box::new(
+                HeadObjectOutput::builder()
+                    .content_length(store.object.len() as i64)
+                    .e_tag("\"fixture\"")
+                    .build(),
+            ))
+        });
+        // Other callbacks own all the memory. Starting a new one now
+        // would let it take a lock they need before it can move data.
+        let held = session
+            .window
+            .enter()
+            .room(session.window.free())
+            .await
+            .unwrap();
+        let transfer = session.callback(
+            "object".into(),
+            upload,
+            controls.into(),
+            payload.into(),
+            Arc::default(),
+            prepared,
+        );
+        tokio::pin!(transfer);
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        assert_eq!(
+            receive_message(&peer, 1).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        let (marker, pipes) = receive_message(&peer, 1).unwrap();
+        assert_eq!(marker, b"S");
+        assert_eq!(pipes.len(), 2);
+        session.interrupt();
+        drop(pipes);
+        drop(peer);
+        assert!(transfer.await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_streams_follow_request_capacity_and_stop_together() {
+    let (_, session) = service(5, 4096, Duration::from_secs(3), false);
+    for requests in [32, 512, 16] {
+        session.window.requests.configure(requests, 4096, false);
+        assert_eq!(session.queued(), 2 * requests);
+    }
+
+    // Both streams are waiting for room. Interrupting the copy must
+    // wake both without waiting for a timer or returning the permit.
+    let _hold = session.objects.acquire().await.unwrap();
+    let mut both = std::pin::pin!(async {
+        tokio::join!(
+            copy(&session, "a", input(b""), false, None),
+            copy(&session, "b", input(b"upload"), true, None),
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = &mut both => panic!("a stream started without an object permit"),
+        _ = std::future::ready(()) => (),
+    }
+    let now = tokio::time::Instant::now();
+    session.interrupt();
+    let (a, b) = both.await;
+    for result in [a, b] {
+        assert_eq!(result.unwrap_err().to_string(), "stream cancelled");
+    }
+    assert_eq!(now.elapsed(), Duration::ZERO);
 }
 
 /// Where each connection is slow, a stream uses many. On a path that one part
