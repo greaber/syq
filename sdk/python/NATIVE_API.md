@@ -419,11 +419,12 @@ before the next starts. A failed entry does not undo the others.
 
 A producer gets a writable binary file object. Its entry is published only if
 it returns normally, and cancelled if it raises, even after closing the file
-object. A consumer gets a readable one. Reading to the end checks that the
-transfer succeeded; if the consumer returns early, the SDK reads and checks the
-rest, and if it raises, the remaining work is cancelled. Syq cannot undo what a
-consumer did, so write extracted files to a staging directory and publish it
-after `cp` succeeds.
+object. A consumer gets a readable one. A call to `read(size)` can return
+fewer bytes than requested. For a positive size, keep reading until you get
+`b""` to check that the transfer succeeded. If the consumer returns early,
+the SDK reads and checks the rest. If it raises, the remaining work is
+cancelled. Syq cannot undo what a consumer did, so write extracted files to
+a staging directory and publish it after `cp` succeeds.
 
 `Client` reuses worker threads across entries. `AsyncClient` also accepts
 `async def` callbacks, which await `read`, `write`, and `close` on your event

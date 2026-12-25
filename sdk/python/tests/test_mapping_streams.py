@@ -174,7 +174,12 @@ class MappingStreamCopies(unittest.TestCase):
             with output:
                 # The stream that got a worker first might get the lock last.
                 for _ in range(20):
-                    self.assertEqual(reader.read(len(block)), block)
+                    offset = 0
+                    while offset < len(block):
+                        chunk = reader.read(len(block) - offset)
+                        self.assertTrue(chunk, "unexpected end of stream")
+                        self.assertEqual(chunk, block[offset : offset + len(chunk)])
+                        offset += len(chunk)
                 self.assertEqual(reader.read(1), b"")
 
         entries = [syq.MappingEntry("source", syq.StreamDestination(consume)) for _ in range(2)]

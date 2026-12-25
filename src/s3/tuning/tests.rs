@@ -2223,6 +2223,25 @@ async fn far_small_objects_ramp_up_smoothly_from_a_small_start() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
+    let budget = new_budget(None, None);
+    budget.configure_callbacks(4096);
+    let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
+    assert_eq!(run.at(0.0), OBJECT_PARTS);
+    assert!(run.limits.windows(2).any(|p| p == [512, 1024]));
+    for pair in run.limits.windows(2).filter(|p| p[0] >= 1024) {
+        assert!(pair[1] <= pair[0] + pair[0] / 8, "{pair:?}");
+    }
+    assert_eq!(run.at(11.9), 4096);
+    let capped = new_budget(None, Some(40));
+    capped.configure_callbacks(4096);
+    assert_eq!((capped.limit(), capped.capacity()), (40, 40));
+    let fixed = new_budget(Some(3), None);
+    fixed.configure_callbacks(4096);
+    assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_gradual_start_grows_by_eighths_and_still_reaches_the_ceiling() {
     let budget = new_budget(None, None);
     budget.configure(256, 4096, true);

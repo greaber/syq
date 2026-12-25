@@ -123,18 +123,7 @@ impl Session {
             .min(capacity)
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
-        let requests = &self.window.requests;
-        // A short mapping can fit inside the initial part capacity but
-        // still need more than the starting count of multipart requests.
-        // Keep the part ceiling for large streams in the same mapping.
-        if objects > requests.limit() {
-            let (initial, gradual) = super::tuning::small_object_requests(false);
-            requests.configure(
-                initial.max(requests.limit()),
-                objects.max(requests.capacity()),
-                gradual,
-            );
-        }
+        self.window.requests.configure_callbacks(objects);
         objects
     }
 

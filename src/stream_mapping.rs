@@ -804,6 +804,20 @@ impl Sessions {
                 .remove(&entry.id)
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
+            // Signing requests and parsing replies for all the ready
+            // entries on this one task can leave the other runtime
+            // workers idle. The caller still awaits each task, including
+            // cleanup after cancellation.
+            if payload.pipelined() {
+                let session = session.clone();
+                return tokio::spawn(async move {
+                    session
+                        .callback(key, upload, controls, payload, cancelled, prepared)
+                        .await
+                })
+                .await?;
+            }
+
             return Box::pin(session.callback(key, upload, controls, payload, cancelled, prepared))
                 .await;
         }
