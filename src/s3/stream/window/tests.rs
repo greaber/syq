@@ -45,28 +45,39 @@ async fn helper_connections_limit_streamed_bodies_before_admission() {
     use std::time::Duration;
     use tokio::time::timeout;
 
-    // Keep an ordinary batch, even when only one connection is available.
-    // Hold that ceiling as the request controller grows.
-    assert_eq!(Window::request_ceiling(None, None), None);
-    assert_eq!(Window::request_ceiling(Some(7), Some(1)), Some(7));
-    let ceiling = Window::request_ceiling(None, Some(1));
-    let mut window = with_requests(&options(false), 4, None, ceiling);
+    // A standalone --as-fd or --src-fd keeps the usual range parallelism.
+    assert!(Window::batch_connections(1, 1).is_none());
+    assert_eq!(
+        Window::batch_connections(20, 13)
+            .unwrap()
+            .available_permits(),
+        13
+    );
+    let mut window = with_requests(&options(false), 4, None, None);
+    window.helper = Window::batch_connections(4096, 1);
     window
         .requests
-        .configure_callbacks(4096, Duration::from_millis(150));
+        .configure_callbacks(4096, Some((Duration::from_millis(150), 1)));
     assert_eq!(
         (window.requests.limit(), window.requests.capacity()),
-        (64, 64)
+        (64, 4096)
     );
-    window.helper = Some(Semaphore::new(1));
-    let held = window.data_request(PATH_BUFFER + 1).await;
+    // A single unacknowledged PUT cannot block all other streamed bodies.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            timeout(Duration::from_secs(1), window.data_request(PATH_BUFFER + 1))
+                .await
+                .unwrap(),
+        );
+    }
     let wait = window.data_request(MIB);
     tokio::pin!(wait);
     assert!(timeout(Duration::from_secs(128), &mut wait).await.is_err());
     // The long wait should not tie up a request. All the remaining
     // permits can serve short bodies.
     let mut short = Vec::new();
-    for _ in 1..64 {
+    for _ in held.len()..64 {
         short.push(
             timeout(Duration::from_secs(1), window.data_request(PATH_BUFFER))
                 .await
@@ -76,7 +87,7 @@ async fn helper_connections_limit_streamed_bodies_before_admission() {
     drop(held);
     let next = timeout(Duration::from_secs(1), wait).await.unwrap();
     drop(next);
-    assert_eq!(window.helper.as_ref().unwrap().available_permits(), 1);
+    assert_eq!(window.helper.as_ref().unwrap().available_permits(), 8);
 }
 
 #[test]

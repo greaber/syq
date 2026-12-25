@@ -123,14 +123,13 @@ impl Session {
             .min(capacity)
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
-        let delay = self
-            .options
-            .gateway
-            .as_ref()
-            .map_or(Duration::ZERO, |path| {
-                path.callback_delay(self.options.provider_rate)
-            });
-        self.window.requests.configure_callbacks(objects, delay);
+        let helper = self.options.gateway.as_ref().map(|path| {
+            (
+                path.callback_delay(self.options.provider_rate),
+                path.capacity,
+            )
+        });
+        self.window.requests.configure_callbacks(objects, helper);
         objects
     }
 

@@ -868,6 +868,9 @@ struct Control {
     /// Count only completed GETs throughout this batch, including
     /// after a step back or a refusal ends the larger increases.
     small_downloads: bool,
+    /// Callback requests can wait for a provider connection at the helper
+    /// while their response header timers are already running.
+    helper_callbacks: bool,
     /// The batch's ceiling, within the user's.
     max: usize,
     /// The ceiling the user set, if any.
@@ -881,12 +884,20 @@ impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
         Self {
             small_downloads: false,
+            helper_callbacks: false,
             max,
             ceiling,
             policy: Policy::default(),
             window: Window::new(now),
             opening: None,
         }
+    }
+
+    /// At a busy helper some requests wait several times the mean. Leave
+    /// room for that spread and the next doubling. Check each sample so
+    /// growth can resume as soon as the queue drains.
+    fn slow_helper(&self, response: Duration) -> bool {
+        self.helper_callbacks && response >= super::client::HEADER_TIMEOUT / 8
     }
 }
 
@@ -965,6 +976,9 @@ impl State {
         let Some(control) = &mut self.control else {
             return false;
         };
+        if control.slow_helper(response) {
+            return false;
+        }
         let mut policy = control.policy;
         let after = policy.observe(self.limit, control.max, sample);
         let raises = after > self.limit;
@@ -1025,11 +1039,12 @@ impl State {
         let slots = (self.active, limit);
         let budget = &permit.turn.budget;
         let long: Vec<_> = self.overdue.long().chain(self.relief.long()).collect();
-        let max = if budget.too_late(&long, slots, response, now) {
+        let max = if control.slow_helper(response) || budget.too_late(&long, slots, response, now) {
             limit
         } else {
             control.max
         };
+        let window = &mut control.window;
         // Most small reads used a stream beside other streams, yet they
         // still finished in about one round trip. More streams can fill
         // the path without opening a connection for each request.
@@ -1632,32 +1647,41 @@ impl Budget {
     /// far ahead of the service. Start by doubling the request count,
     /// then grow in eighths so a burst of replies need not open another
     /// thousand connections all at once.
-    fn configure_pipeline(&self, minimum: usize, ceiling: usize, services: usize) {
+    fn configure_pipeline(
+        &self,
+        minimum: usize,
+        ceiling: usize,
+        services: usize,
+        helper_callbacks: bool,
+    ) {
         let (initial, gradual) = small_object_requests(false);
         self.start(initial.max(minimum), ceiling, |control| {
             control.policy.start(gradual);
             control.policy.double_to = Some(1024 / services);
+            control.helper_callbacks = helper_callbacks;
         });
     }
     /// The two services have independent request limits, but both can
     /// release a batch of signed work on the same helper at once.
     pub fn configure_signed_relay(&self, ceiling: usize) {
-        self.configure_pipeline(1, ceiling, 2);
+        self.configure_pipeline(1, ceiling, 2, false);
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
-    pub fn configure_callbacks(&self, objects: usize, helper_round_trip: Duration) {
+    pub fn configure_callbacks(&self, objects: usize, helper: Option<(Duration, usize)>) {
         let current = self.limit();
         if objects > current {
-            // A distant helper shares one connection across these requests
-            // and budgets its own provider connections. Save two rounds of
-            // doubling without opening the whole window for unknown sizes.
-            let initial = if helper_round_trip >= HIGH_LATENCY {
-                current.max(FAR_SMALL_REQUESTS.min(objects))
-            } else {
-                current
+            // A distant helper can save two rounds of doubling. Limit only
+            // the extra work at startup. At one second per GET, 32 queued
+            // per connection already put some requests past 60 seconds,
+            // while 16 left room for responses that came out of order.
+            let initial = match helper {
+                Some((delay, connections)) if delay >= HIGH_LATENCY => {
+                    current.max(FAR_SMALL_REQUESTS.min(objects).min(16 * connections))
+                }
+                _ => current,
             };
-            self.configure_pipeline(initial, objects.max(self.capacity()), 1);
+            self.configure_pipeline(initial, objects.max(self.capacity()), 1, helper.is_some());
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
