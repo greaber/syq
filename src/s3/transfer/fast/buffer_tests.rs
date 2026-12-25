@@ -1292,6 +1292,21 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
 }
 
 #[tokio::test]
+async fn tiny_downloads_keep_requests_busy_while_the_files_are_written() {
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(100));
+    let workers = engine
+        .object_workers(std::iter::repeat_n(FIRST_TRIP, 8192))
+        .unwrap();
+    // A task still writing a file has already released its request slot.
+    // Keep room for the next task to use it even after several doublings.
+    for limit in [256, 512, 1024, 2048] {
+        workers.requests.as_ref().unwrap().set_limit(limit);
+        assert_eq!(workers.limit(), workers.objects.min(2 * limit));
+    }
+}
+
+#[tokio::test]
 async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     let engine = planning_engine(&[]);
     engine.tuning.observe_control(Duration::from_millis(100));

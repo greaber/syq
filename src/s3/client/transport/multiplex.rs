@@ -39,8 +39,8 @@ tokio::task_local! {
     static HTTP1: (Authority, Mutex<Option<Box<Stream>>>);
 }
 
-/// Only whole-object reads and buffered PutObject calls opt in. A range,
-/// a streamed upload and metadata operations stay on the ordinary path.
+/// Whole-object reads, their comparison HEADs and buffered PutObject
+/// calls opt in. Ranges and streamed uploads stay on the ordinary path.
 pub(in crate::s3) fn whole_object<F: Future>(
     size: u64,
     call: F,
@@ -113,7 +113,7 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     }
     let headers = request.headers();
     let small = match *request.method() {
-        Method::GET => !headers.contains_key(http::header::RANGE) && small_object(),
+        Method::GET | Method::HEAD => !headers.contains_key(http::header::RANGE) && small_object(),
         Method::PUT => {
             small_object() && {
                 put_size(request).is_some()
@@ -251,6 +251,12 @@ impl Pools {
             return None;
         }
         let best = state.best();
+        // A copy may switch from fetching missing files to checking many
+        // existing ones. Use the same pool without making a metadata
+        // request probe a new destination for protocol support.
+        if request.method() == Method::HEAD && state.ready.is_empty() {
+            return None;
+        }
         if list && best.is_none() && !self.connect.ahead.first_of_copy(request.uri()) {
             return None;
         }
@@ -439,13 +445,14 @@ impl Turn {
         // A closed connection can be replaced only before submission.
         // Once send_request succeeds the S3 retry policy owns any error.
         let mut sender = socket.sender.clone();
-        if poll_fn(|cx| sender.poll_ready(cx)).await.is_err()
-            || sender.current_max_send_streams() == 0
-        {
+        let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
+        let streams = sender.current_max_send_streams();
+        if ready.is_err() || streams == 0 {
             socket.retired.store(true, Relaxed);
             return http1(&usual, request, reuse).await;
         }
         let upload = put_size(&request);
+        let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
         *request.version_mut() = http::Version::HTTP_2;
@@ -460,11 +467,28 @@ impl Turn {
             response.await.map_err(failure)?
         };
         let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
+        // Even doubling should add at most about one connection per
+        // eight requests. A very small stream limit buys little sharing.
+        if upload.is_none()
+            && !metadata
+            && response.status().is_success()
+            && streams >= 8
+            && socket.busy.load(Relaxed) > 1
+            && small_object()
+        {
+            crate::s3::tuning::shared_read();
+        }
         socket.responded.store(true, Relaxed);
-        let remaining = response
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok()?.parse().ok());
+        // For HEAD, Content-Length describes the object to compare.
+        // Preserve the header but report an empty body to the SDK.
+        let remaining = if metadata {
+            Some(0)
+        } else {
+            response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+        };
         HttpResponse::try_from(response.map(|body| {
             SdkBody::from_body_1_x(Answer {
                 body,

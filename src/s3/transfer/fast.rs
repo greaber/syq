@@ -785,10 +785,10 @@ impl Engine {
                     false,
                 );
             }
-            // Each download in flight holds its response, so more of them
-            // are added an eighth at a time: a short copy then ends before
-            // it holds thousands it would barely use, and a long one still
-            // reaches what its requests show pays.
+            // Each download in flight holds its response. Start gradually
+            // so that short copies don't hold thousands they would barely
+            // use. A long copy can speed up once small reads show they
+            // share connections without queuing.
             return tuning::small_object_requests(true);
         }
         if single_request && !tiny {

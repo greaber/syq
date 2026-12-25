@@ -147,6 +147,28 @@ impl Peer {
 }
 
 #[tokio::test]
+async fn only_a_read_beside_another_stream_counts_as_shared() {
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
+    for (streams, shared) in [(1, false), (2, false), (7, false), (8, true), (100, true)] {
+        let peer = Peer::start(streams).await;
+        let first = budget.acquire().await;
+        let one = first.run(peer.start_sharing()).await;
+        assert!(!first.shared_read());
+        let two = peer.get().await;
+        let next = budget.acquire().await;
+        let three = next.run(peer.get()).await;
+        assert_eq!(next.shared_read(), shared);
+        peer.bodies.add_permits(3);
+        for response in [one, two, three] {
+            ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn shares_several_connections_and_observes_the_peer_limit() {
     for limit in [100, 2] {
         let peer = Peer::start(limit).await;
@@ -559,6 +581,90 @@ async fn an_early_rejection_releases_the_only_stream_without_a_peer_reset() {
     })
     .await
     .expect("the rejected upload must free the stream for the next request");
+}
+
+#[test]
+fn comparison_heads_do_not_probe_for_http2() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let head = Request::head("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    OBJECT_SIZE.sync_scope(4, || {
+        assert!(eligible(&head));
+        assert!(pools.choose(&head).is_none());
+    });
+}
+
+#[tokio::test]
+async fn comparison_heads_reuse_the_listing_connection_without_reading_object_bytes() {
+    let (config, trust) = certified();
+    let client = for_copy(trust);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}/bucket", listener.local_addr().unwrap());
+    let server = async {
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let stream = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut connection = h2::server::handshake(stream).await.unwrap();
+        let (request, mut list) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.method(), Method::GET);
+        list.send_response(http::Response::new(()), true).unwrap();
+        for status in [200, 404, 200] {
+            let (request, mut reply) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::HEAD);
+            assert_eq!(
+                request.uri().path_and_query().unwrap(),
+                "/bucket/file?versionId=x"
+            );
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-length", "4096")
+                .header("x-amz-version-id", "x")
+                .body(())
+                .unwrap();
+            reply.send_response(response, true).unwrap();
+        }
+        connection.accept().await
+    };
+    let requests = async {
+        get(&client, &format!("{base}?list-type=2")).await.unwrap();
+        let connector = client.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        for status in [200, 404, 200] {
+            let head = Request::head(format!("{base}/file?versionId=x"))
+                .body(SdkBody::empty())
+                .unwrap();
+            assert!(!eligible(&head));
+            assert!(!OBJECT_SIZE.sync_scope(SMALL + 1, || eligible(&head)));
+            let response = whole_object(4096, async {
+                connector.call(HttpRequest::try_from(head).unwrap()).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers().get("content-length"), Some("4096"));
+            assert_eq!(response.headers().get("x-amz-version-id"), Some("x"));
+            assert_eq!(response.body().content_length(), Some(0));
+            assert!(ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap()
+                .into_bytes()
+                .is_empty());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = server => panic!("connection closed before the checks finished"),
+            _ = requests => (),
+        }
+    })
+    .await
+    .expect("comparison HEADs must reuse the one accepted connection");
 }
 
 #[tokio::test]
