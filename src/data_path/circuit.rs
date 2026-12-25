@@ -260,12 +260,7 @@ fn accept(listeners: Vec<TcpListener>) -> Result<TcpStream> {
 
 // Explicit SSH between neighbours uses an ordinary noninteractive login.
 // The joining syq can only hand off this login to the waiting syq.
-fn ssh_login(
-    target: &NativeEndpoint,
-    rsh: Vec<String>,
-    remote: String,
-    ticket: BrokerTicket,
-) -> Result<Pipe> {
+fn ssh_command(target: &NativeEndpoint, rsh: &[String]) -> Result<Command> {
     let (program, options) = rsh.split_first().context("missing remote shell")?;
     let mut command = Command::new(program);
     // An arbitrary --rsh accepts the same host and command operands as
@@ -276,11 +271,14 @@ fn ssh_login(
             "-T",
             "-oBatchMode=yes",
             "-oConnectTimeout=8",
-            "-o",
-            crate::conn::CIPHERS,
         ]);
     }
     command.args(options);
+    if ssh {
+        // OpenSSH uses the first value. Respect an explicit --rsh
+        // cipher list here as on the control login.
+        command.args(["-o", crate::conn::CIPHERS]);
+    }
     if let Some(user) = &target.user {
         command.arg("-l").arg(user);
     }
@@ -290,9 +288,18 @@ fn ssh_login(
         }
         command.arg("--");
     }
+    command.arg(&target.host);
+    Ok(command)
+}
+
+fn ssh_login(
+    target: &NativeEndpoint,
+    rsh: Vec<String>,
+    remote: String,
+    ticket: BrokerTicket,
+) -> Result<Pipe> {
     let mut child = Login(
-        command
-            .arg(&target.host)
+        ssh_command(target, &rsh)?
             .arg(remote)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -772,12 +779,7 @@ fn establish(
     let key = (nodes.len() > 1).then(Key::fresh);
     // Both endpoints must size their frames for the slowest link,
     // including one between two intermediate helpers.
-    let path_rate = hops
-        .iter()
-        .map(|(_, link)| link.bwlimit)
-        .filter(|rate| *rate > 0)
-        .min()
-        .unwrap_or(0);
+    let path_rate = Link::slowest(hops.iter().map(|(_, link)| link)).unwrap_or(0);
     let mut end = Some(Role::End {
         service,
         key: key.clone(),
@@ -824,6 +826,28 @@ fn establish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbour_logins_preserve_the_callers_cipher_choice() {
+        let host = NativeEndpoint {
+            user: None,
+            host: "destination".into(),
+            port: None,
+        };
+        let chosen = "Ciphers=aes256-gcm@openssh.com";
+        let command = ssh_command(&host, &["ssh", "-o", chosen].map(String::from)).unwrap();
+        let ciphers: Vec<_> = command
+            .get_args()
+            .filter_map(|s| s.to_str())
+            .filter(|s| s.starts_with("Ciphers="))
+            .collect();
+        assert_eq!(ciphers, [chosen, crate::conn::CIPHERS]);
+        let command = ssh_command(&host, &["custom".into(), "--connect".into()]).unwrap();
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--connect", "destination"]
+        );
+    }
 
     #[test]
     fn a_listener_can_be_reached_by_its_ssh_address_alone() {

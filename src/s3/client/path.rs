@@ -156,6 +156,9 @@ const ACCEPTED_EARLY: u32 = 0x53590006;
 
 fn provider_error(error: &ConnectorError) -> h2::Reason {
     for cause in retry::causes(error) {
+        if cause.is::<super::transport::AcceptedEarly>() {
+            return ACCEPTED_EARLY.into();
+        }
         if cause.is::<rustls::Error>()
             || cause
                 .downcast_ref::<std::io::Error>()
@@ -631,6 +634,14 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_premature_success_has_a_specific_reset_without_provider_details() {
+        let error = transport::AcceptedEarly::error();
+        assert_eq!(u32::from(provider_error(&error)), ACCEPTED_EARLY);
+        let unrelated = Permanent::connector("request contains private details");
+        assert_eq!(u32::from(provider_error(&unrelated)), PROVIDER_REJECTED);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_stream_releases_a_stalled_provider_body() {

@@ -1080,6 +1080,7 @@ impl Engine {
                         || self.options.retries == 0
                         || done >= length
                         || waited < next_check
+                        || self.paced()
                     {
                         return false;
                     }

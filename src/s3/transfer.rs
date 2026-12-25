@@ -641,6 +641,14 @@ impl Engine {
                 .as_bytes(),
         )
     }
+    // With a bandwidth limit, requests wait for each other. A slow
+    // response need not mean that starting over would be faster.
+    fn paced(&self) -> bool {
+        self.args.transfer.bwlimit_bytes > 0
+            || self.options.provider_rate > 0
+            || self.options.gateway.as_ref().is_some_and(|path| path.paced)
+    }
+
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
         let (engine, note) = Self::connect(args, progress).await?;
@@ -648,16 +656,9 @@ impl Engine {
         if let Some(note) = note.filter(|_| args.verbose > 0) {
             progress.println(&note);
         }
-        // With a bandwidth limit, requests wait for each other.
         if matches!(engine.options.route, Route::Upload | Route::Download)
             && engine.options.retries > 0
-            && args.transfer.bwlimit_bytes == 0
-            && engine.options.provider_rate == 0
-            && !engine
-                .options
-                .gateway
-                .as_ref()
-                .is_some_and(|path| path.paced)
+            && !engine.paced()
         {
             let progress = progress.clone();
             engine.tuning.follow_requests(move || {

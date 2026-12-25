@@ -50,6 +50,15 @@ pub(crate) struct Link {
     pub bwlimit: u64,
 }
 
+impl Link {
+    fn slowest<'a>(links: impl Iterator<Item = &'a Self>) -> Option<u64> {
+        links
+            .map(|link| link.bwlimit)
+            .filter(|rate| *rate > 0)
+            .min()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DataPath {
     pub via: Vec<Hop>,
@@ -250,15 +259,9 @@ impl PathFlags {
 impl DataPath {
     // Keep at most four seconds of small objects queued behind a paced
     // edge. Requests wait for admission before their header deadline
-    // starts. A full rotation of paced body chunks fits this window too.
+    // starts. Large bodies can use bigger frames than these small objects.
     fn request_limit(&self) -> Option<usize> {
-        let rate = self
-            .links
-            .iter()
-            .map(|l| l.bwlimit)
-            .filter(|r| *r != 0)
-            .min()?;
-        Some(crate::s3::request_limit(rate))
+        Link::slowest(self.links.iter()).map(crate::s3::request_limit)
     }
 
     // Number the endpoints 0 and links.len(), with the intermediate
@@ -721,6 +724,33 @@ mod tests {
         assert_eq!(options.for_source().unwrap().provider_rate, 4096);
         assert_eq!(args.transfer.bwlimit_bytes, 0);
         assert_eq!(args.transfer.resource_limits.unwrap().s3_requests, Some(1));
+    }
+
+    #[test]
+    fn an_inner_link_can_limit_the_whole_data_path() {
+        let mut path = parse(&[
+            "file",
+            "--data-via",
+            "one",
+            "--data-via",
+            "two",
+            "--to",
+            "target",
+        ])
+        .unwrap()
+        .route
+        .path
+        .unwrap();
+        assert_eq!(path.request_limit(), None);
+        path.links[0].bwlimit = 2 << 20;
+        path.links[1].bwlimit = 8 << 10;
+        assert_eq!(path.request_limit(), Some(2));
+        for hops in [path.arm(0, false), path.arm(3, true)] {
+            assert_eq!(
+                Link::slowest(hops.iter().map(|(_, link)| link)),
+                Some(8 << 10)
+            );
+        }
     }
 
     #[test]

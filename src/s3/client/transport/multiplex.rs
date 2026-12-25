@@ -544,9 +544,7 @@ async fn put(
     // when it has read the entire request from the body. The driver
     // counts only bytes that made it past flow control.
     if response.status().is_success() && sent.load(Relaxed) < size {
-        return Err(ConnectorError::user(
-            "storage accepted an upload before all of it was sent over HTTP/2".into(),
-        ));
+        return Err(super::AcceptedEarly::error());
     }
     Ok(response)
 }

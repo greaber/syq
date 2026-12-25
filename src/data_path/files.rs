@@ -9,6 +9,7 @@ use h2::{client::SendRequest, RecvStream, SendStream};
 use std::future::Future;
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -103,6 +104,114 @@ async fn copy(
     Ok(())
 }
 
+/// At 1 KiB/s even the first DATA frame can take longer than the
+/// restricted receiver's admission timeout. Read the bounded envelope
+/// before starting its clock. Only the receiver interprets and verifies
+/// it. Keep any following greeting bytes in the last frame too.
+async fn admission(incoming: &mut RecvStream, rate: u64) -> Result<Vec<u8>> {
+    use crate::restricted::{ADMISSION_TIMEOUT, MAX_ADMISSION_BYTES};
+    let allowance = Duration::from_secs((MAX_ADMISSION_BYTES as u64 + 4).div_ceil(rate));
+    tokio::time::timeout(ADMISSION_TIMEOUT + allowance, async {
+        let mut frame = Vec::new();
+        loop {
+            let bytes = incoming.data().await.context("missing admission frame")??;
+            frame.extend_from_slice(&bytes);
+            incoming.flow_control().release_capacity(bytes.len())?;
+            if frame.len() >= 4 {
+                let size = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+                ensure!(size <= MAX_ADMISSION_BYTES, "invalid admission length");
+                if frame.len() >= size + 4 {
+                    return Ok(frame);
+                }
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test(start_paused = true)]
+async fn paced_admission_keeps_the_greeting_and_releases_flow_control() {
+    let (a, b) = tokio::io::duplex(8192);
+    let (client, server) = tokio::join!(h2::client::handshake(a), h2::server::handshake(b));
+    let (mut client, driver) = client.unwrap();
+    let mut server: h2::server::Connection<_, Bytes> = server.unwrap();
+    let client_task = tokio::spawn(driver);
+    let request = http::Request::post("https://syq/files").body(()).unwrap();
+    let (_response, mut send) = client.send_request(request, false).unwrap();
+    let (request, _reply) = server.accept().await.unwrap().unwrap();
+    let server_task = tokio::spawn(async move { server.accept().await });
+    let mut incoming = request.into_body();
+    // Split the length field. The rest exceeds the default stream window,
+    // followed by a greeting in the same DATA frame as the last byte.
+    let mut frame = crate::restricted::Admission::Copy(vec![1; 100 << 10])
+        .frame()
+        .unwrap();
+    frame.extend_from_slice(b"hello");
+    let produce = async {
+        mux::send(&mut send, Bytes::copy_from_slice(&frame[..2]), false)
+            .await
+            .unwrap();
+        tokio::time::sleep(crate::restricted::ADMISSION_TIMEOUT + Duration::from_secs(1)).await;
+        mux::send(&mut send, Bytes::copy_from_slice(&frame[2..]), false)
+            .await
+            .unwrap();
+    };
+    let (received, ()) = tokio::join!(admission(&mut incoming, 1024), produce);
+    let mut received = received.unwrap();
+    // h2 may split the greeting from the last fragment.
+    while received.len() < frame.len() {
+        received.extend_from_slice(&incoming.data().await.unwrap().unwrap());
+    }
+    assert_eq!(received, frame);
+    send.send_data(Bytes::from_static(&[255; 4]), false)
+        .unwrap();
+    assert!(admission(&mut incoming, 1024)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("invalid admission length"));
+    client_task.abort();
+    server_task.abort();
+}
+
+async fn session(
+    mut incoming: RecvStream,
+    sender: SendStream<Bytes>,
+    receiver: Option<(String, u64)>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    rate: u64,
+) -> Result<()> {
+    let mut command = crate::process::self_command()?;
+    let mut prefix = Vec::new();
+    if let Some((id, generation)) = receiver {
+        if rate > 0 {
+            prefix = admission(&mut incoming, rate).await?;
+        }
+        command.args([
+            "--restricted-receiver",
+            &format!("--enrollment={id}"),
+            &format!("--generation={generation}"),
+        ]);
+    } else {
+        command.arg("--server");
+    }
+    let (client, server) = UnixStream::pair()?;
+    client.set_nonblocking(true)?;
+    let mut client = tokio::net::UnixStream::from_std(client)?;
+    let mut child = command
+        .stdin(Stdio::from(OwnedFd::from(server.try_clone()?)))
+        .stdout(Stdio::from(OwnedFd::from(server)))
+        .spawn_guarded()?;
+    drop(command);
+    tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+        drop(permit);
+    });
+    client.write_all(&prefix).await?;
+    drop(prefix);
+    copy(client, std::future::ready(Ok(incoming)), sender).await
+}
+
 pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
     // The usual SSH server entry point owns the descriptor broker, staging
     // and cleanup for its session. Its command is fixed by this executable.
@@ -110,6 +219,7 @@ pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
+            let rate = pipe.path_rate;
             let (mut connection, _lifetime) = mux::server(pipe).await?;
             // A restricted endpoint must apply a bound before spawning
             // anything, even before the child reads a signed admission.
@@ -135,31 +245,14 @@ pub(super) fn serve(pipe: Pipe, receiver: Option<(String, u64)>) -> Result<()> {
                         continue;
                     }
                 };
-                let (client, server) = UnixStream::pair()?;
-                client.set_nonblocking(true)?;
-                let client = tokio::net::UnixStream::from_std(client)?;
-                let mut command = crate::process::self_command()?;
-                if let Some((id, generation)) = &receiver {
-                    command.args([
-                        "--restricted-receiver",
-                        &format!("--enrollment={id}"),
-                        &format!("--generation={generation}"),
-                    ]);
-                } else {
-                    command.arg("--server");
-                }
-                let mut child = command
-                    .stdin(Stdio::from(OwnedFd::from(server.try_clone()?)))
-                    .stdout(Stdio::from(OwnedFd::from(server)))
-                    .spawn_guarded()?;
-                tokio::task::spawn_blocking(move || {
-                    let _ = child.wait();
-                    drop(permit);
-                });
                 let sender = response.send_response(http::Response::new(()), false)?;
-                tokio::spawn(async move {
-                    let _ = copy(client, std::future::ready(Ok(request.into_body())), sender).await;
-                });
+                tokio::spawn(session(
+                    request.into_body(),
+                    sender,
+                    receiver.clone(),
+                    permit,
+                    rate,
+                ));
             }
             Ok(())
         })

@@ -397,7 +397,12 @@ async fn a_success_must_follow_the_last_byte_of_a_put() {
         if window == 4 {
             assert_eq!(result.unwrap().status(), 200);
         } else {
-            assert!(result.unwrap_err().is_user(), "accepted {window} bytes");
+            let error = result.unwrap_err();
+            assert!(
+                crate::s3::retry::marked_permanent(&error),
+                "accepted {window} bytes"
+            );
+            assert!(crate::s3::retry::causes(&error).any(|e| e.is::<super::super::AcceptedEarly>()));
         }
     }
 }

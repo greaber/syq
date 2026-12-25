@@ -53,6 +53,34 @@ use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::whole_object;
 
+/// Keep this distinct through the helper, where only a private error
+/// code crosses the data path. Repeating the PUT can turn a premature
+/// success into a misleading conflict.
+#[derive(Debug)]
+pub(super) struct AcceptedEarly(crate::s3::retry::Permanent);
+
+impl AcceptedEarly {
+    pub(super) fn error() -> ConnectorError {
+        ConnectorError::other(
+            Box::new(Self(crate::s3::retry::Permanent::new(
+                "storage accepted an upload before all of it was sent over HTTP/2",
+            ))),
+            None,
+        )
+    }
+}
+
+impl std::fmt::Display for AcceptedEarly {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, out)
+    }
+}
+impl std::error::Error for AcceptedEarly {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
     http_client_for(Default::default(), None, false)

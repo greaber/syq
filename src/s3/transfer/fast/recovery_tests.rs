@@ -166,6 +166,9 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
     }
     let mut engine = super::buffer_tests::planning_engine(&extra);
     engine.options.retries = retries;
+    if fault == "paced-link" {
+        engine.options.provider_rate = 16 << 10;
+    }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let connector = Responses {
         size,
@@ -284,7 +287,11 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
         2
     } else if fault == "long-pause" {
         usize::from(retries > 0)
-    } else if retries == 0 || !peers || paced || matches!(fault, "uniform" | "slow-trickle") {
+    } else if retries == 0
+        || !peers
+        || paced
+        || matches!(fault, "uniform" | "slow-trickle" | "paced-link")
+    {
         0
     } else if matches!(fault, "truncated" | "throttled") {
         2
@@ -678,6 +685,11 @@ async fn unreadable_metadata_in_replacement_get_reports_header() {
 #[tokio::test(start_paused = true)]
 async fn download_throttling_honors_server_delay_before_restarting() {
     copy("throttled", 2, true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deliberately_paced_get_is_not_restarted_when_peers_finish() {
+    copy("paced-link", 1, true, false).await;
 }
 
 #[tokio::test(start_paused = true)]
