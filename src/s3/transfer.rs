@@ -652,6 +652,12 @@ impl Engine {
         if matches!(engine.options.route, Route::Upload | Route::Download)
             && engine.options.retries > 0
             && args.transfer.bwlimit_bytes == 0
+            && engine.options.provider_rate == 0
+            && !engine
+                .options
+                .gateway
+                .as_ref()
+                .is_some_and(|path| path.paced)
         {
             let progress = progress.clone();
             engine.tuning.follow_requests(move || {

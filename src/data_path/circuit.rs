@@ -80,6 +80,7 @@ enum CommandMessage {
     Run {
         role: Role,
         stdio: Option<u64>,
+        path_rate: u64,
     },
 }
 
@@ -275,6 +276,8 @@ fn ssh_login(
             "-T",
             "-oBatchMode=yes",
             "-oConnectTimeout=8",
+            "-o",
+            crate::conn::CIPHERS,
         ]);
     }
     command.args(options);
@@ -319,7 +322,14 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                     && state.login.is_none(),
                 "unexpected data login"
             );
-            let handed = super::login::join(ticket, SETUP_TIMEOUT)?;
+            let handed = match super::login::join(ticket, SETUP_TIMEOUT) {
+                Ok(handed) => handed,
+                Err(error) => {
+                    let reply = Answer::Err(format!("join SSH data link: {error:#}"));
+                    write_framed(&mut output, &reply, CONTROL_LIMIT, "data login")?;
+                    return Ok(None);
+                }
+            };
             // Until this acknowledgement the peer sends no payload, so
             // stdin cannot have read ahead into the encrypted records.
             write_framed(&mut output, &Answer::Ok(None), CONTROL_LIMIT, "data login")?;
@@ -327,7 +337,12 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
             handed.wait()?;
             return Ok(None);
         }
-        if let CommandMessage::Run { role, stdio } = message {
+        if let CommandMessage::Run {
+            role,
+            stdio,
+            path_rate,
+        } = message
+        {
             ensure!(
                 engine == matches!(role, Role::Engine { .. }) && (!engine || stdio.is_none()),
                 "unexpected data path role"
@@ -356,6 +371,9 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                         let _ = input.read(&mut [0]);
                         crate::output::exit(0);
                     })?;
+            }
+            if !matches!(role, Role::Forward) {
+                state.connected[0].path_rate = path_rate;
             }
             break role;
         }
@@ -752,6 +770,14 @@ fn establish(
             })?;
     }
     let key = (nodes.len() > 1).then(Key::fresh);
+    // Both endpoints must size their frames for the slowest link,
+    // including one between two intermediate helpers.
+    let path_rate = hops
+        .iter()
+        .map(|(_, link)| link.bwlimit)
+        .filter(|rate| *rate > 0)
+        .min()
+        .unwrap_or(0);
     let mut end = Some(Role::End {
         service,
         key: key.clone(),
@@ -760,6 +786,7 @@ fn establish(
         node.call(CommandMessage::Run {
             role: end.take().unwrap_or(Role::Forward),
             stdio: (i == 0 && stdio).then_some(first.bwlimit),
+            path_rate,
         })?;
     }
     if let Some((child, _)) = engine {
@@ -768,6 +795,7 @@ fn establish(
             CommandMessage::Run {
                 role: Role::Engine { key },
                 stdio: None,
+                path_rate,
             },
         )?;
         let mut guard = super::pipe::Lifetime::default();
@@ -785,6 +813,7 @@ fn establish(
     pipe.lifetime
         .logins
         .extend(nodes.into_iter().map(|node| node.login));
+    pipe.path_rate = path_rate;
     if let Some(key) = key {
         pipe = pipe.encrypted(key, true);
     }

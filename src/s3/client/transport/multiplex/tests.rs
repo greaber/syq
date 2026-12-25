@@ -370,6 +370,39 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_success_must_follow_the_last_byte_of_a_put() {
+    use tokio::io::AsyncWriteExt;
+    for window in [0, 2, 4] {
+        let (wire, mut peer) = tokio::io::duplex(8192);
+        let (mut client, mut driver) = h2::client::Builder::new().handshake(wire).await.unwrap();
+        // SETTINGS_INITIAL_WINDOW_SIZE permits none, half or all of the PUT.
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, window])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let request = Request::put("https://example.test/a").body(()).unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        // A 200 response with END_STREAM before any further WINDOW_UPDATE.
+        peer.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let result = tokio::time::timeout(Duration::from_secs(1), send)
+            .await
+            .unwrap();
+        if window == 4 {
+            assert_eq!(result.unwrap().status(), 200);
+        } else {
+            assert!(result.unwrap_err().is_user(), "accepted {window} bytes");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_put_preserves_an_early_rejection_followed_by_a_reset() {
     use tokio::io::AsyncWriteExt;
     for window in [4, 0] {

@@ -56,6 +56,9 @@ pub(crate) struct Pipe {
     pub input: Input,
     pub output: Output,
     pub lifetime: Lifetime,
+    /// The slowest syq edge, for sizing buffers. Only the two ends of
+    /// each individual link pace their writes.
+    pub path_rate: u64,
     login_deadline: Option<Deadline>,
 }
 
@@ -87,6 +90,7 @@ impl Pipe {
             input: Box::new(input),
             output: Box::new(output),
             lifetime: Lifetime::default(),
+            path_rate: 0,
             login_deadline: None,
         }
     }
@@ -168,7 +172,7 @@ impl Pipe {
             std::thread::Builder::new()
                 .name("data-forward".into())
                 .spawn(move || {
-                    let _ = done.send(pump(input, output));
+                    let _ = done.send(pump(input, output, RECORD_MAX));
                 })?;
         }
         drop(done);
@@ -193,24 +197,31 @@ impl Pipe {
         let (client, bridge) = UnixStream::pair()?;
         client.set_nonblocking(true)?;
         let out = bridge.try_clone()?;
+        // A record reader cannot see progress until it can authenticate
+        // a complete record. Flush at least once per second of payload.
+        let chunk = if self.path_rate == 0 {
+            RECORD_MAX
+        } else {
+            self.path_rate.min(RECORD_MAX as u64) as usize
+        };
         std::thread::Builder::new()
             .name("data-in".into())
             .spawn(move || {
-                let _ = pump(self.input, &out);
+                let _ = pump(self.input, &out, RECORD_MAX);
                 let _ = out.shutdown(Shutdown::Both);
             })?;
         std::thread::Builder::new()
             .name("data-out".into())
             .spawn(move || {
-                let _ = pump(&bridge, self.output);
+                let _ = pump(&bridge, self.output, chunk);
                 let _ = bridge.shutdown(Shutdown::Both);
             })?;
         Ok((tokio::net::UnixStream::from_std(client)?, self.lifetime))
     }
 }
 
-fn pump(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
-    let mut buf = vec![0; RECORD_MAX];
+fn pump(mut input: impl Read, mut output: impl Write, chunk: usize) -> io::Result<()> {
+    let mut buf = vec![0; chunk];
     loop {
         let read = input.read(&mut buf)?;
         if read == 0 {
@@ -230,6 +241,10 @@ impl Write for Paced {
         let n = data.len().min(self.budget.request_bytes() as usize);
         self.budget.wait(n as u64);
         self.inner.write_all(&data[..n])?;
+        if n < data.len() {
+            // Forwarders may coalesce data from several incoming records.
+            self.inner.flush()?;
+        }
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {

@@ -146,7 +146,7 @@ impl PathFlags {
                     .and_then(|t| t.s3_requests.as_mut())
                 {
                     *fixed = (*fixed).min(limit);
-                } else {
+                } else if crate::s3::limits_requests(limit) {
                     let limits = args
                         .transfer
                         .resource_limits
@@ -721,6 +721,40 @@ mod tests {
         assert_eq!(options.for_source().unwrap().provider_rate, 4096);
         assert_eq!(args.transfer.bwlimit_bytes, 0);
         assert_eq!(args.transfer.resource_limits.unwrap().s3_requests, Some(1));
+    }
+
+    #[test]
+    fn a_fast_link_does_not_make_reads_and_writes_share_a_request_limit() {
+        let args = parse(&[
+            "--from",
+            "first://same/input",
+            "--data-via",
+            "nearby",
+            "--to",
+            "second://same/output",
+            "--s3-profile",
+            "first=one",
+            "--s3-profile",
+            "second=two",
+            "--link",
+            "src->nearby,bwlimit=100M",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.transfer
+                .resource_limits
+                .and_then(|limits| limits.s3_requests),
+            None
+        );
+        assert_eq!(
+            args.storage
+                .options
+                .unwrap()
+                .for_source()
+                .unwrap()
+                .provider_rate,
+            100 << 20
+        );
     }
 
     #[test]

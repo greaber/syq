@@ -34,6 +34,7 @@ use std::{
 
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
+    pub(crate) paced: bool,
     client: tokio::sync::OnceCell<SharedHttpClient>,
 }
 impl std::fmt::Debug for Gateway {
@@ -44,6 +45,7 @@ impl std::fmt::Debug for Gateway {
 impl Gateway {
     pub(crate) fn new(pipe: Pipe) -> Arc<Self> {
         Arc::new(Self {
+            paced: pipe.path_rate != 0,
             pipe: Mutex::new(Some(pipe)),
             client: Default::default(),
         })
@@ -596,6 +598,13 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<
 
 pub(crate) fn request_limit(rate: u64) -> usize {
     (rate.saturating_mul(4) / tuning::PATH_BUFFER).clamp(1, 65536) as usize
+}
+
+/// A cap above even the shortest requests' memory limit cannot bind an
+/// automatic copy. Installing a shared ceiling would make each relay part
+/// wait for its whole read before starting the write.
+pub(crate) fn limits_requests(limit: usize) -> bool {
+    limit < tuning::small_object_room(1)
 }
 
 fn content_length(headers: &http::HeaderMap) -> Option<u64> {

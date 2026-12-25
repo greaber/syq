@@ -8,7 +8,7 @@ mod cancel;
 mod checksum;
 mod client;
 pub(crate) use client::path::{
-    request_limit, serve as serve_path, Gateway, Target as StorageTarget,
+    limits_requests, request_limit, serve as serve_path, Gateway, Target as StorageTarget,
 };
 pub(crate) mod compare;
 mod delete;

@@ -529,7 +529,7 @@ async fn put(
         }
         Ok(())
     };
-    tokio::select! {
+    let response = tokio::select! {
         biased;
         received = &mut response => received,
         result = send => match result {
@@ -539,7 +539,16 @@ async fn put(
             Err(error) => response.now_or_never().ok_or(error)?,
         }
     }
-    .map_err(failure)
+    .map_err(failure)?;
+    // h2 can still have DATA queued when the service replies, even
+    // when it has read the entire request from the body. The driver
+    // counts only bytes that made it past flow control.
+    if response.status().is_success() && sent.load(Relaxed) < size {
+        return Err(ConnectorError::user(
+            "storage accepted an upload before all of it was sent over HTTP/2".into(),
+        ));
+    }
+    Ok(response)
 }
 
 impl Socket {
