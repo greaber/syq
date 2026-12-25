@@ -153,11 +153,11 @@ async fn only_a_read_beside_another_stream_counts_as_shared() {
         let peer = Peer::start(streams).await;
         let first = budget.acquire().await;
         let one = first.run(peer.start_sharing()).await;
-        assert!(!first.shared_read());
+        assert!(!first.multiplexed());
         let two = peer.get().await;
         let next = budget.acquire().await;
         let three = next.run(peer.get()).await;
-        assert_eq!(next.shared_read(), shared);
+        assert_eq!(next.multiplexed(), shared);
         peer.bodies.add_permits(3);
         for response in [one, two, three] {
             ByteStream::new(response.into_body())
@@ -225,8 +225,20 @@ async fn small_puts_share_and_poisoning_retires_only_the_chosen_socket() {
         });
         (capture, future)
     };
-    let (capture, response) = send();
-    let response = response.await.unwrap();
+    let budget = Arc::new(crate::s3::tuning::Budget::new(None, None));
+    let upload = budget.acquire().await;
+    let (capture, response) = upload
+        .run(whole_object(4, async {
+            let (capture, response) = send();
+            (capture, response.await.unwrap())
+        }))
+        .await;
+    assert!(upload.multiplexed());
+    upload.run(async { crate::s3::tuning::sends("PUT") }).await;
+    assert!(
+        !upload.multiplexed(),
+        "a retry has yet to share a connection"
+    );
     let failed = response.headers().get("socket").unwrap().to_owned();
     assert!(failed == "0" || failed == "1");
     capture.get().unwrap().poison();

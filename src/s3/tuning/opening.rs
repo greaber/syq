@@ -4,8 +4,8 @@
 //! all its time waiting for the service. So the more of them are in flight, the sooner all
 //! are done, up to as many as can be sent while a usual one waits for its answer. From
 //! there on, the path, the service or this machine is busy all the time. More requests
-//! would only wait in line, and each needs a connection, which costs about as much again. A
-//! path drops what its queue has no room for, and that takes long to make up for.
+//! would only wait in line. With HTTP/1.1 each needs a connection, which costs about as
+//! much again. A path drops what its queue has no room for, and that takes long to make up for.
 //!
 //! What a request costs shows before the first one is sent, from the connections
 //! that were opened together while the copy listed what is there ([`Ahead`]):
@@ -21,8 +21,9 @@
 //! - From there, the limit grows to as many as fit, and no faster than they can be sent and
 //!   connections be opened for them. A service may drop those that come too fast. It does
 //!   not grow if all files will be done before a new connection is open.
-//! - How long the service takes shows from the first checks and the first uploads, which do
-//!   not wait in line. A usual one takes as long as half of them do at most, or longer if
+//! - How long the service takes shows from the first checks and the first uploads. Shared
+//!   uploads may wait for HTTP/2 connections at first, so use the quickest ones too.
+//!   A usual one takes as long as half of them do at most, or longer if
 //!   fewer are answered yet. Some services answer a few of them much sooner than most. How
 //!   many of each kind were sent last tells what a usual request is.
 //! - The first ones may have waited behind many of the other kind, or for a service that was
@@ -94,6 +95,8 @@ const PATIENT: usize = 2;
 /// A batch of tiny files. Times are in seconds.
 #[derive(Debug)]
 pub(super) struct Opening {
+    /// Fastest successful upload alongside another stream, in seconds.
+    fastest_shared: Option<f64>,
     began: Instant,
     files: usize,
     /// A round trip, without the time that the service takes for an answer.
@@ -230,6 +233,7 @@ impl Opening {
     pub fn new(files: usize, size: u64, round: Duration) -> Self {
         let now = Instant::now();
         Self {
+            fastest_shared: None,
             began: now,
             files,
             round: round.as_secs_f64(),
@@ -245,6 +249,15 @@ impl Opening {
             back: None,
         }
     }
+    /// The service finished a PUT while another request shared the connection.
+    pub(super) fn shared_upload(&mut self, took: Duration) {
+        let seconds = took.as_secs_f64().max(self.round);
+        self.fastest_shared = Some(
+            self.fastest_shared
+                .map_or(seconds, |fast| fast.min(seconds)),
+        );
+    }
+
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
     pub(super) fn starts_below_usual(mut self, cost: Option<Cost>) -> bool {
@@ -271,7 +284,15 @@ impl Opening {
         // What a usual request is like now.
         let part = self.part;
         let usual = |(check, upload): (f64, f64)| check + part * (upload - check);
-        let firsts = (self.checks.usual(now), self.uploads.usual(now));
+        let mut uploads = self.uploads.usual(now);
+        // Most of the first uploads can be waiting for HTTP/2
+        // connections. That wait can hide a queue at the service
+        // later on. Allow a step's worth of variation above the
+        // fastest shared upload when judging the recent median.
+        if let Some(fastest) = self.fastest_shared {
+            uploads.0 = uploads.0.min(MORE * fastest);
+        }
+        let firsts = (self.checks.usual(now), uploads);
         let wait = usual((firsts.0 .0.max(self.round), firsts.1 .0.max(self.round)));
         let Some(costs) = self.costs else {
             let Some(Cost { path, spaced, all }) = cost else {
@@ -342,6 +363,9 @@ impl Opening {
                 // There is room for more, and this is how long a usual one takes now.
                 let kind = self.kind(checks);
                 kind.first = kind.last.clone();
+                if !checks {
+                    self.fastest_shared = None;
+                }
                 self.shown = self.shown.max(more(back.limit as f64));
             }
             self.patience *= 2;
@@ -365,7 +389,14 @@ impl Opening {
         if since <= wait {
             return before;
         }
-        self.shown = self.shown.max(fit);
+        // A shared upload uses a stream on an open connection. Once
+        // above the initial climb to MOST, trust the connection cost
+        // only if recent uploads are nearly as quick as the fastest.
+        // Otherwise keep taking ordinary steps while they pay.
+        let shared = self.fastest_shared.filter(|_| !checks);
+        if shared.is_none() {
+            self.shown = self.shown.max(fit);
+        }
         let ((usual, Some(_)), (took, Some(pace))) = (first, last) else {
             return before;
         };
@@ -373,6 +404,9 @@ impl Opening {
         if took <= (1.0 + VARIES) * usual {
             self.longer = 0;
             self.shown = self.shown.max(more(limit));
+            if shared.is_some_and(|fast| took <= (1.0 + VARIES) * fast) {
+                self.shown = self.shown.max(fit);
+            }
             return before;
         }
         self.longer += 1;

@@ -105,6 +105,11 @@ check the metadata of objects whose files already exist.
 Large transfers, ranged reads, empty uploads and uploads streamed from disk
 use HTTP/1.1.
 
+For small uploads over HTTP/2, syq can increase the number of requests
+in flight quickly while uploads that share a connection still finish
+about as fast as the quickest ones. As uploads slow down, it takes
+smaller steps or tries fewer requests.
+
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant
 service. It does this when many objects remain and most share connections
