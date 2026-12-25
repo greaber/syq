@@ -573,3 +573,154 @@ fn a_worker_that_reaches_another_machine_logs_in_again() {
         assert_eq!(helpers.lines().count(), 3, "{pull} {limits}: {helpers}");
     }
 }
+
+/// A copy with one worker. Each time that a server has carried out `after` requests of
+/// this kind, its connection is lost, `times` in all. Such a loss counts as the first
+/// again if the connection had worked for `steady` milliseconds, or else for a minute.
+#[cfg(debug_assertions)]
+fn losing_connections(
+    t: &Tmp,
+    pull: bool,
+    (request, after, times): (&str, usize, usize),
+    steady: Option<u64>,
+) -> Command {
+    let mut command = copy_with_helpers(t, "", pull, "bandwidth=3M,workers=1");
+    let tuning = match request {
+        "write" | "read" => Some("--performance-tuning=copy-path=ranges,request-size=64K"),
+        // A loss throws away the batch of small files that is under way.
+        "put-small-batch" => Some("--performance-tuning=batch-files=50"),
+        _ => None,
+    };
+    command
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
+        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", after.to_string())
+        .env("SYQ_TEST_DROP_TIMES", times.to_string())
+        .env("SYQ_TEST_DROP_MARKER", t.path("marker"))
+        .env("SYQ_TEST_DESTINATION_WRITES", t.path("writes"))
+        .envs(steady.map(|steady| ("SYQ_TEST_STEADY_CONNECTION_MS", steady.to_string())))
+        .args(tuning)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// How many times the copy has announced that it opens a lost connection again.
+#[cfg(debug_assertions)]
+fn reopened(out: &Output, how: &str) -> usize {
+    let announced = format!("connection dropped; reopening{how}");
+    stderr_of(out).matches(&announced).count()
+}
+
+/// How many ranges have been written.
+#[cfg(debug_assertions)]
+fn ranges_written(t: &Tmp) -> usize {
+    let writes = fs::read_to_string(t.path("writes")).unwrap_or_default();
+    writes.lines().count()
+}
+
+/// Lose the connection four times, each time after it has answered several requests.
+#[cfg(debug_assertions)]
+fn outlasts_losses(pull: bool, request: &str, files: usize) {
+    const LOSSES: usize = 4;
+    let t = Tmp::new();
+    let size = (6 << 20) / files;
+    for i in 0..files {
+        write(&t.path(&format!("src/f{i}")), &prng(size, i as u64));
+    }
+    let out = losing_connections(&t, pull, (request, 8, LOSSES), Some(1))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(reopened(&out, " in 1s"), LOSSES, "{}", stderr_of(&out));
+    for i in 0..files {
+        let copied = read(&t.path(&format!("dst/f{i}")));
+        assert!(copied == prng(size, i as u64), "f{i}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_upload_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(false, "write", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_download_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(true, "read", 1);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_long_upload_of_small_files_outlasts_losses_that_are_far_apart() {
+    outlasts_losses(false, "put-small-batch", 2000);
+}
+
+/// The same losses end the copy if they come within a minute, although it has got
+/// further each time.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_ends_when_its_connection_is_lost_soon_again_and_again() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), &prng(6 << 20, 4173));
+    let out = losing_connections(&t, false, ("write", 8, 4), None)
+        .run()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(reopened(&out, ""), 2, "{}", stderr_of(&out));
+    assert_eq!(ranges_written(&t), 3 * 8);
+}
+
+/// Nor does it work while it is silent, however long it stays open.
+#[cfg(debug_assertions)]
+#[test]
+fn a_connection_that_went_silent_has_not_worked_until_it_was_lost() {
+    let t = Tmp::new();
+    // Far more than is copied before the third loss.
+    write(&t.path("src/file"), &prng(64 << 20, 4174));
+    // This test ends the connections itself.
+    let never = ("read", usize::MAX, 1);
+    let mut child = losing_connections(&t, true, never, Some(4000))
+        .start()
+        .unwrap();
+    for nth in 1..=3 {
+        let mut wait = |what: &str, ready: &dyn Fn() -> bool| {
+            wait_for(what, Duration::from_secs(60), || {
+                assert!(child.try_wait().unwrap().is_none(), "the copy has ended");
+                ready()
+            });
+        };
+        // The first one serves the control connection.
+        let helpers = || fs::read_to_string(t.path("helpers")).unwrap_or_default();
+        wait("a connection", &|| helpers().lines().count() > nth);
+        let before = ranges_written(&t);
+        wait("an answer", &|| ranges_written(&t) > before);
+        let helper = helpers().lines().last().unwrap().parse().unwrap();
+        if nth == 3 {
+            unsafe { libc::kill(helper, libc::SIGSTOP) };
+            std::thread::sleep(Duration::from_millis(4500));
+            assert!(child.try_wait().unwrap().is_none(), "the copy has ended");
+        }
+        unsafe { libc::kill(helper, libc::SIGKILL) };
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(60));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(reopened(&out, ""), 2, "{}", stderr_of(&out));
+}
+
+/// A loss throws away a check for equal contents that was not over, however long the
+/// connection has worked on it. Such losses add up, or the copy would never end.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_gets_no_further_ends_at_the_third_loss() {
+    let t = Tmp::new();
+    let contents = prng(80 << 20, 4175);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("dst/file"), &contents);
+    set_mtime(&t.path("dst/file"), 1);
+    let out = losing_connections(&t, false, ("hash-and-hold", 2, 4), Some(0))
+        .run()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(reopened(&out, ""), 2, "{}", stderr_of(&out));
+}

@@ -91,6 +91,15 @@ class RandomCopiesTests(unittest.TestCase):
         model = expect(self.copy(prune=True, ignore=[b"kept/"]), src, dst)
         self.assertEqual(model.prune, {b"old", b"b", b"b/y"})
 
+    def test_nothing_is_expected_below_a_file_that_is_kept_in_a_mapping(self):
+        src, dst = self.seen("src", d__sub__f=b"new"), self.seen("dst", d=b"kept")
+        mapping = [(b"d", b"d"), (b"d/sub/f", b"d/sub/f")]
+        for policy, fails in (("keep", False), ("update", True)):
+            with self.subTest(policy):
+                model = expect(self.copy(mapping=mapping, exists=policy), src, dst)
+                self.assertEqual(sorted(model.final), [b"d"])
+                self.assertEqual(bool(model.fails), fails)
+
     def test_a_move_may_not_lose_or_change_a_file(self):
         src = self.seen("src", a=b"a", b=b"b")
         op = self.copy(verb="mv")

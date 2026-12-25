@@ -148,6 +148,11 @@ pub trait Conn: Send {
     fn finish_streaming_writes(&mut self, _sent: u64, _fence: Result<()>) -> Result<()> {
         bail!("no streaming writes are active")
     }
+    /// How many of the last ones the receiver has carried out before any failed, as
+    /// far as this lost connection could still tell.
+    fn streamed_writes(&self) -> u64 {
+        0
+    }
     fn stop_read_stream(&mut self) -> Result<u64> {
         self.send(Request::StopReadStream)?;
         crate::streaming::drain_reads(|| self.recv())
@@ -250,6 +255,10 @@ pub trait Conn: Send {
     /// True once the transport has failed (remote process gone).
     fn is_dead(&self) -> bool {
         false
+    }
+    /// How long it has worked (`RemoteSample::worked_for`).
+    fn worked_for(&self) -> std::time::Duration {
+        Default::default()
     }
     /// This connection, if it goes to a receiver and others can do its work.
     fn replaced(&self) -> Option<Replaced> {
@@ -1221,9 +1230,12 @@ fn spawn_opening_reader(
             };
             let mut r = FrameReader::new(input);
             r.set_limit(MAX_HANDSHAKE_FRAME);
-            let mut hello = r
-                .read_budgeted_with_start::<Response>()
-                .map(ReceivedResponse::from_frame);
+            let received = |frame| {
+                let message = ReceivedResponse::from_frame(frame);
+                observation.answered(message.started_at);
+                message
+            };
+            let mut hello = r.read_budgeted_with_start::<Response>().map(received);
             // A direct connection has a time limit until it is open.
             let late = std::io::ErrorKind::TimedOut;
             if socket.is_some() && matches!(&hello, Err(error) if error.kind() == late) {
@@ -1249,9 +1261,7 @@ fn spawn_opening_reader(
             drop(socket);
             r.set_limit(MAX_FRAME);
             loop {
-                let msg = r
-                    .read_budgeted_with_start::<Response>()
-                    .map(ReceivedResponse::from_frame);
+                let msg = r.read_budgeted_with_start::<Response>().map(received);
                 if let Ok(message) = &msg {
                     // A restricted receiver's results are for the syq that
                     // started this coordinator, not for any request here.
@@ -2090,6 +2100,9 @@ impl Conn for RemoteConn {
     fn is_dead(&self) -> bool {
         self.dead
     }
+    fn worked_for(&self) -> std::time::Duration {
+        self.observation.worked_for()
+    }
     fn replaced(&self) -> Option<Replaced> {
         self.given_up.itself()
     }
@@ -2195,6 +2208,10 @@ impl Conn for RemoteConn {
             bail!("streaming write completion fence/count mismatch");
         }
         streaming_result(state.error)
+    }
+    fn streamed_writes(&self) -> u64 {
+        let replies = self.rx.as_ref().map(|rx| &rx.write_replies);
+        replies.map_or(0, |replies| replies.written())
     }
     fn tcp_rtt_us(&self) -> Option<u64> {
         self.data_socket

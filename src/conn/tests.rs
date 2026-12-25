@@ -5635,6 +5635,29 @@ fn a_local_scan_without_a_registered_source_is_refused() {
     assert_eq!(entries, 0);
 }
 
+/// Answers count that nobody waits for, such as those to streamed writes, and
+/// silence after the last one does not, however long the connection is open.
+#[test]
+fn a_connection_has_worked_from_its_first_answer_to_its_last() {
+    use std::time::Duration;
+    let (mut conn, mut replies, requests) = connection_with_peer();
+    conn.begin_streaming_writes().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(conn.worked_for().is_zero());
+    replies.write_msg(&Response::Ok).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while conn.worked_for().is_zero() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let worked = conn.worked_for();
+    assert!(worked >= Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(50));
+    drop((replies, requests));
+    conn.reader.take().unwrap().join().unwrap();
+    assert_eq!(conn.worked_for(), worked);
+}
+
 /// A connection over a socket pair whose peer the test plays: the replies
 /// it writes and the requests it reads.
 fn connection_with_peer() -> (
@@ -5645,11 +5668,12 @@ fn connection_with_peer() -> (
     let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
+    let observation = std::sync::Arc::<crate::transfer_observations::RemoteSample>::default();
     let (rx, reader, batch_receipts) = spawn_observed_reader(
         Box::new(client.try_clone().unwrap()),
         4,
         Some(1 << 20),
-        Default::default(),
+        observation.clone(),
     )
     .unwrap();
     let mut replies = FrameWriter::new(peer.try_clone().unwrap(), false);
@@ -5659,7 +5683,7 @@ fn connection_with_peer() -> (
         deferred: Default::default(),
         transport_stop: None,
         rpc_observation: None,
-        observation: Default::default(),
+        observation,
         child: None,
         approved_login: None,
         worker_setup: None,
@@ -5681,6 +5705,30 @@ fn connection_with_peer() -> (
     };
     let conn = receive_hello(conn, true).unwrap();
     (conn, replies, FrameReader::new(peer))
+}
+
+/// A connection that is lost still tells which streamed writes are certain.
+#[test]
+fn a_lost_connection_tells_how_many_streamed_writes_were_answered() {
+    for (answers, written) in [("", 0), ("++", 2), ("+-+", 1), ("-+", 0)] {
+        let (mut conn, mut replies, requests) = connection_with_peer();
+        conn.begin_streaming_writes().unwrap();
+        for answer in answers.chars() {
+            let failed = || Response::Err("no space".into());
+            let answer = if answer == '+' {
+                Response::Ok
+            } else {
+                failed()
+            };
+            replies.write_msg(&answer).unwrap();
+        }
+        drop((replies, requests));
+        conn.reader.take().unwrap().join().unwrap();
+        let fence = conn.fence_streaming_writes();
+        conn.finish_streaming_writes(4, fence).unwrap_err();
+        assert!(conn.is_dead(), "{answers}");
+        assert_eq!(conn.streamed_writes(), written, "{answers}");
+    }
 }
 
 #[test]

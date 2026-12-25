@@ -48,6 +48,9 @@ pub struct Progress {
     /// `bytes_done` back, but retransmitting the same range is not fresh useful
     /// throughput and cannot advance this meter until progress passes the mark.
     tuning_high_water: AtomicU64,
+    /// Bytes of ranges that are written, or were found there. No loss of a connection
+    /// takes them back.
+    pub(crate) bytes_kept: AtomicU64,
     /// Capped network copies score continuous transport activity instead of
     /// delayed batch acknowledgments. Display/results still use file progress.
     pub(crate) tuning_transport_bytes: Arc<AtomicU64>,
@@ -271,6 +274,7 @@ impl Progress {
             bytes_total: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
             tuning_high_water: AtomicU64::new(0),
+            bytes_kept: AtomicU64::new(0),
             tuning_transport_bytes: Arc::new(AtomicU64::new(0)),
             tuning_transport: AtomicBool::new(false),
             bytes_unchanged: AtomicU64::new(0),
@@ -476,6 +480,13 @@ impl Progress {
             .load(Relaxed)
             .saturating_sub(self.files_done.load(Relaxed))
             .saturating_sub(self.files_unchanged.load(Relaxed))
+    }
+
+    /// More whenever the copy has got further for good. It can become less if a file is
+    /// replaced after all that was found unchanged. A new maximum is reached only so often.
+    pub(crate) fn kept(&self) -> u64 {
+        let files = self.files_done.load(Relaxed) + self.files_unchanged.load(Relaxed);
+        self.bytes_kept.load(Relaxed) + files
     }
 
     pub fn add_bytes(&self, n: u64) {

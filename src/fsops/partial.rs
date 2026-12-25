@@ -3853,6 +3853,8 @@ impl FsOps {
                 format_args!("write {off} {len}"),
             )?;
             let result = apply(file, padding);
+            #[cfg(debug_assertions)]
+            let result = crate::write_gate::write_error_for_test(off).and(result);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
@@ -3863,6 +3865,9 @@ impl FsOps {
             });
             #[cfg(not(target_os = "linux"))]
             let result = result.map(|_| ());
+            if let (Err(error), Some(writes)) = (&result, file.file().writes()) {
+                writes.failed(error);
+            }
             if result.is_ok() {
                 writing.bytes(len);
                 if let Some(end) = &mut end {
@@ -6073,11 +6078,11 @@ pub(super) fn timespec(sec: i64, nsec: u32) -> libc::timespec {
 }
 
 /// `check_destination_writes` for a file this receiver wrote beneath `root`,
-/// with what closing any of its descriptors reported before, wherever a
-/// close may report a write error. On a local Linux filesystem whose close
-/// reports none, the check would cost each file two system calls that take
-/// the lock on the process's descriptor table, which the threads of a
-/// receiver writing small files contend for. `dev` is the device `file` is
+/// with what a write to it or closing any of its descriptors reported before.
+/// On a local Linux filesystem whose close reports no write error, that is
+/// all: the check would cost each file two system calls that take the lock
+/// on the process's descriptor table, which the threads of a receiver
+/// writing small files contend for. `dev` is the device `file` is
 /// on when the caller already knows it, so that the decision needs no
 /// system call; without it the check is made.
 pub(super) fn check_written_file(
@@ -6086,15 +6091,23 @@ pub(super) fn check_written_file(
     file: &HeldFile,
     label: &Path,
 ) -> Result<()> {
-    if dev.is_some_and(|dev| !root.close_reports_writes_on(dev)) {
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        check_destination_writes(file, label)?;
+    let known = || {
         file.writes()
             .map_or(Ok(()), |writes| writes.closed())
             .with_context(|| format!("check destination writes {}", label.display()))
+    };
+    if dev.is_some_and(|dev| !root.close_reports_writes_on(dev)) {
+        return known();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let told = check_destination_writes(file, label);
+        let error = told.as_ref().err().and_then(|error| error.downcast_ref());
+        if let (Some(error), Some(writes)) = (error, file.writes()) {
+            // It may be told only once, and this answer be lost.
+            writes.failed(error);
+        }
+        told.and_then(|()| known())
     }
     #[cfg(not(target_os = "macos"))]
     close_writer(duplicate_writer(|| file.try_clone(), label)?, label)
