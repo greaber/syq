@@ -333,11 +333,12 @@ fn xfs_write_zeros(len: u64, remainder: &mut u64) -> bool {
 }
 
 /// How long a hole has to be to be made. NFS writes out the whole file before that and
-/// waits for the server's disk, so zeros take less time than a short one.
+/// waits for the server's disk, so zeros take less time than a short one. A higher limit
+/// would fill much of the long holes too, which arrive in pieces.
 pub(crate) fn least_hole(_file: &File) -> u64 {
     #[cfg(target_os = "linux")]
     if crate::fsops::on_nfs(_file) {
-        return 1 << 20;
+        return 256 << 10;
     }
     0
 }

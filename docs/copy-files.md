@@ -579,8 +579,8 @@ S3 headers, tags and storage class.
 In local and SSH copies, the holes of a sparse file, such as a disk image, stay
 holes if its filesystem tells syq where they are and the destination's can have
 holes. Otherwise syq writes zeros. It also writes zeros for files of up to 64 MiB
-that go to or come from another machine, and for files that it writes in place on a
-Mac. A new file on another filesystem or machine still needs room for its whole
+that go to or come from another machine, for files that it writes in place on a Mac,
+and for holes of less than 256 KiB on NFS. A new file on another filesystem or machine still needs room for its whole
 length at first.
 
 `--sparse` also turns runs of zeros in the data into holes, and needs room only for
