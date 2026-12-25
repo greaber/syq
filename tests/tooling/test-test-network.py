@@ -94,6 +94,17 @@ with socket.socket() as listener:
             children.return_value.run.side_effect = run
             return rust.main(), calls
 
+    def test_target_symlink_outside_checkout(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "checkout"
+            root.mkdir()
+            build = Path(work).resolve() / "shared"
+            build.mkdir()
+            (root / "target").symlink_to(build, target_is_directory=True)
+            with patch.object(rust, "ROOT", root), patch.object(os, "chdir"):
+                _, calls = self.run_rust({"test": "matches"})
+            self.assertIn(f"type=bind,src={build},dst={build},readonly", calls[2])
+
     def test_mixed_selection_and_failure(self):
         result, calls = self.run_rust({"remote::example": "matches", "mv::another": "matches"},
                                       "--test", "local", "-E", "test(example) | test(another)",

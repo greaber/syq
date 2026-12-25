@@ -65,7 +65,7 @@ def container(directory, *, mounts=(), options=(), network="none"):
                (directory / "passwd", "/etc/passwd"), (directory / "group", "/etc/group")]
     # Preserve setup.sh's interpreter, including its standard library.
     python = Path(sys.executable).resolve()
-    if not python.is_relative_to("/usr/bin"):
+    if not python.is_relative_to("/usr/bin") and python.parent.parent != Path("/"):
         volumes.append((python.parent.parent, "/python"))
     for path in ("/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/alternatives",
                  "/bin", "/lib", "/lib64"):

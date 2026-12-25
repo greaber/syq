@@ -96,6 +96,10 @@ def main():
         paths = json.loads(bins)["rust-build-meta"]
         for key in ("target-directory", "build-directory"):
             path = Path(paths[key])
+            # A symlink in the checkout is already mounted, but the
+            # directory it points at can be on a different volume.
+            if path.is_relative_to(ROOT):
+                path = path.resolve()
             if not path.is_relative_to(ROOT) and (path, path) not in mounts:
                 mounts.append((path, path))
         docker = container(directory, mounts=mounts, options=[

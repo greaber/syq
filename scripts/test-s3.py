@@ -69,7 +69,7 @@ def create_bucket(binary, children):
     checks.create_fixture_bucket(60, children.check)
 
 
-def linux_checks(binary, server, children):
+def linux_checks(binary, server, children, label_args):
     # Join the server's loopback-only network. Neither process has a route to
     # the host or the Internet. No Docker socket or host ports are needed.
     with tempfile.TemporaryDirectory(prefix="syq-s3-") as work:
@@ -77,7 +77,7 @@ def linux_checks(binary, server, children):
         directory.mkdir()
         source = Path(binary).resolve(strict=True)
         mounts = [(source, "/candidate")]
-        options = ["-e", "AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000"]
+        options = [*label_args, "-e", "AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000"]
         for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION",
                      "AWS_EC2_METADATA_DISABLED", "SYQ_TEST_BUCKET", "SYQ_S3_TEST_TIMEOUT"):
             options.extend(["-e", name])
@@ -138,7 +138,7 @@ def main():
         if status:
             return status
         if linux:
-            return linux_checks(binary, container, children)
+            return linux_checks(binary, container, children, label_args)
         status, port = children.run(
             "docker", "inspect", "--format",
             '{{(index (index .NetworkSettings.Ports "9000/tcp") 0).HostPort}}', container,

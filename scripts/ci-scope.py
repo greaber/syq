@@ -285,7 +285,7 @@ def classify(paths, preparation_only):
             macos_lint = True
 
         for patterns, target in [
-            (("tests/local.rs", "tests/local/*"), "local"),
+            (("tests/local.rs", "tests/local/*", "scripts/test.py", "scripts/test_network.py"), "local"),
             (("tests/help.rs", "tests/help/*"), "help"),
             (("tests/output.rs", "tests/output/*"), "output"),
             (("tests/update.rs", "tests/update/*"), "update"),
@@ -401,7 +401,8 @@ def classify(paths, preparation_only):
                      "tests/tooling/test-dispatched-checks-status.py"):
             path_tooling_checks.append("branch")
         elif matches(path, "scripts/setup.sh", "tests/tooling/test-setup.sh",
-                     "tests/tooling/test-rust-test-timeouts.py", ".config/nextest.toml"):
+                     "tests/tooling/test-rust-test-timeouts.py", "tests/tooling/test-test-network.py",
+                     ".config/nextest.toml"):
             path_tooling_checks.append("setup")
         elif path == "scripts/setup.lock":
             path_tooling_checks += ALL_TOOLING.split()
