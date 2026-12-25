@@ -110,11 +110,19 @@ fn answer(mut socket: TcpStream, state: &State) {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let head = read_head(&mut socket);
-    if !head.ends_with(b"\r\n\r\n") {
-        return;
+    // A rerun test can make thousands of requests. A fresh TCP connection
+    // for each can exhaust the local ports of other tests running beside it.
+    socket.set_nodelay(true).unwrap();
+    loop {
+        let head = read_head(&mut socket);
+        if !head.ends_with(b"\r\n\r\n") {
+            return;
+        }
+        request(&mut socket, state, std::str::from_utf8(&head).unwrap());
     }
-    let head = String::from_utf8(head).unwrap();
+}
+
+fn request(socket: &mut TcpStream, state: &State, head: &str) {
     let mut lines = head.lines();
     let mut first = lines.next().unwrap().split(' ');
     let (method, target) = (first.next().unwrap(), first.next().unwrap());
@@ -153,15 +161,7 @@ fn answer(mut socket: TcpStream, state: &State) {
     }
     // The next request can arrive as soon as this one is answered.
     state.active.fetch_sub(1, Ordering::Relaxed);
-    respond(
-        &mut socket,
-        state,
-        (method, target),
-        &headers,
-        &query,
-        key,
-        body,
-    );
+    respond(socket, state, (method, target), &headers, &query, key, body);
 }
 
 fn respond(
@@ -208,7 +208,7 @@ fn respond(
         let refused = from.is_some_and(|from| from >= state.refused.load(Ordering::Relaxed));
         if refused || !held(state, &request, from) {
             let text = b"<Error><Code>AccessDenied</Code></Error>";
-            return reply(socket, 403, &[date], text, method == "HEAD");
+            return reply_and_stay(socket, 403, &[date], text, method == "HEAD");
         }
     }
     let mut objects = state.objects.lock().unwrap();
@@ -228,7 +228,7 @@ fn respond(
     let refused = *state.unreadable.lock().unwrap();
     if read.is_some_and(|read| refused.is_some_and(|key| read.ends_with(&format!("bucket/{key}"))))
     {
-        return reply(socket, 403, &[date], b"", method == "HEAD");
+        return reply_and_stay(socket, 403, &[date], b"", method == "HEAD");
     }
     match operation {
         "LIST" => {
@@ -243,7 +243,7 @@ fn respond(
             let only = *state.only.lock().unwrap();
             if only.is_some_and(|only| only != prefix) {
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
-                return reply(socket, 403, &[date], text, false);
+                return reply_and_stay(socket, 403, &[date], text, false);
             }
             let hidden = *state.unlisted_key.lock().unwrap();
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
@@ -252,15 +252,15 @@ fn respond(
             let status = state.undivided.load(Ordering::Relaxed);
             if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
                 let text = b"<Error><Code>Refused</Code></Error>";
-                return reply(socket, status as u16, &[date], text, false);
+                return reply_and_stay(socket, status as u16, &[date], text, false);
             }
             if state.unlisted.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
-                return reply(socket, 403, &[date], text, false);
+                return reply_and_stay(socket, 403, &[date], text, false);
             }
             if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
-                return reply(socket, 400, &[date], text, false);
+                return reply_and_stay(socket, 400, &[date], text, false);
             }
             if state.reversed {
                 keys.reverse();
@@ -318,7 +318,7 @@ fn respond(
                 false => format!("<IsTruncated>{more}</IsTruncated>"),
             };
             let text = format!("<ListBucketResult>{truncated}{next}{out}</ListBucketResult>");
-            reply(socket, 200, &[date], text.as_bytes(), false);
+            reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
             }
@@ -340,7 +340,7 @@ fn respond(
                 object.etag()
             );
             objects.insert(key, object);
-            reply(socket, 200, &[date], text.as_bytes(), false);
+            reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
             let object = Stored {
@@ -351,11 +351,11 @@ fn respond(
             };
             let etag = object.etag();
             objects.insert(key, object);
-            reply(socket, 200, &[date, ("ETag".into(), etag)], b"", false);
+            reply_and_stay(socket, 200, &[date, ("ETag".into(), etag)], b"", false);
         }
         "HEAD" | "GET" => {
             let Some(object) = objects.get(&key).cloned() else {
-                return reply(socket, 404, &[date], b"", method == "HEAD");
+                return reply_and_stay(socket, 404, &[date], b"", method == "HEAD");
             };
             let size = object.bytes.len();
             let range = headers.get("range").map(|range| {
@@ -381,12 +381,12 @@ fn respond(
                 drop(objects);
                 fields.push(("Content-Length".into(), body.len().to_string()));
                 let (first, second) = body.split_at(body.len() / 2);
-                reply(socket, status, &fields, first, false);
+                reply_and_stay(socket, status, &fields, first, false);
                 thread::sleep(Duration::from_millis(pause as u64));
                 let _ = socket.write_all(second);
                 return;
             }
-            reply(socket, status, &fields, body, method == "HEAD");
+            reply_and_stay(socket, status, &fields, body, method == "HEAD");
         }
         _ => panic!("unexpected {method} {target}"),
     }
