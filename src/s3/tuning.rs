@@ -1522,6 +1522,25 @@ impl Budget {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.start(initial, ceiling, |control| control.policy.settled = gradual);
     }
+    /// Small callbacks share admission with large streams. Leave the
+    /// multipart ceiling in place if that allows more requests. Once
+    /// there are a thousand requests in flight, doubling can open a
+    /// thousand more connections and queue twice as many callbacks
+    /// before the next sample. Grow in eighths from there.
+    pub fn configure_callbacks(&self, objects: usize) {
+        let current = self.limit();
+        if objects > current {
+            let (initial, gradual) = small_object_requests(false);
+            self.start(
+                initial.max(current),
+                objects.max(self.capacity()),
+                |control| {
+                    control.policy.settled = gradual;
+                    control.policy.double_to = Some(1024);
+                },
+            );
+        }
+    }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();

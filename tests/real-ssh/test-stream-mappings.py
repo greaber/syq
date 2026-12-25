@@ -38,7 +38,7 @@ def path(name):
     return dict(encoding='utf-8', value=name)
 
 
-def run(directory, upload, options, payloads, *, abort=False, skipped=False):
+def run(directory, upload, options, payloads, *, abort=False, skipped=False, pipeline=False):
     manifest = directory / 'manifest'
     manifest.write_text(''.join(json.dumps(dict(src=dict(stream=i) if upload else path(str(i)),
                                                  dst=path(str(i)) if upload else dict(stream=i))) + '\n'
@@ -67,7 +67,7 @@ def run(directory, upload, options, payloads, *, abort=False, skipped=False):
         try:
             hello, fds = receive(left)
             assert hello == dict(type='hello', version=1) and not fds
-            answer = b'{"version":1}'
+            answer = b'{"version":1,"pipeline":true}' if pipeline else b'{"version":1}'
             left.sendall(b'S' + struct.pack('!I', len(answer)) + answer)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 while True:
@@ -130,6 +130,11 @@ def main():
             run(directory, True, upload + ['--if-exists=keep'], payloads, skipped=True)
             run(directory, True, upload, [b'partial'], abort=True)
             run(directory, False, download, payloads)
+            mixed = [os.urandom(size) for size in (0, 16384, 16385, 1100000)] + [os.urandom(4096) for _ in range(64)]
+            run(directory, True, upload, mixed, pipeline=True)
+            run(directory, True, upload + ['--if-exists=keep'], mixed, skipped=True, pipeline=True)
+            run(directory, True, upload, [b'partial', b'bad'], abort=True, pipeline=True)
+            run(directory, False, download, mixed, pipeline=True)
             print('PASS: shared stream mappings, skip, and failed publication over ' + name, flush=True)
 
 

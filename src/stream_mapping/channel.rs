@@ -23,9 +23,48 @@ pub(super) enum Message<'a> {
 #[derive(Deserialize)]
 struct Hello {
     version: u64,
+    #[serde(default)]
+    pipeline: Option<bool>,
+    max_callbacks: Option<usize>,
 }
 
-pub(super) struct Channel(Mutex<UnixStream>);
+pub(super) struct Channel {
+    socket: Mutex<UnixStream>,
+    /// The client can accept a new callback before an earlier upload's
+    /// transferred message, once it has committed and closed both FDs.
+    pub pipeline: bool,
+    /// With an explicit false, batch within the original entry bound.
+    pub batch: bool,
+    /// Opt in separately from pipelining. Older callback pools cannot
+    /// necessarily run additional producer/consumer pairs concurrently.
+    pub maximum: Option<usize>,
+}
+
+#[cfg(test)]
+impl super::Payload {
+    /// The control socket after the Python SDK requested a fixed count.
+    pub(crate) fn fixed_for_test(
+        progress: std::sync::Arc<crate::progress::Progress>,
+    ) -> (Self, UnixStream) {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let channel = Channel {
+            socket: Mutex::new(socket),
+            pipeline: false,
+            batch: true,
+            maximum: None,
+        };
+        (
+            Self::new(
+                channel.into(),
+                0,
+                Some(super::Slots::new(4, None)),
+                progress,
+            ),
+            peer,
+        )
+    }
+}
+
 impl Channel {
     pub fn connect(fd: RawFd) -> Result<Self> {
         // Take ownership before any helper can inherit the stream control socket.
@@ -43,9 +82,14 @@ impl Channel {
         socket
             .peer_addr()
             .context("stream mapping control descriptor must be a connected Unix socket")?;
-        let channel = Self(Mutex::new(socket));
+        let mut channel = Self {
+            socket: Mutex::new(socket),
+            pipeline: false,
+            batch: false,
+            maximum: None,
+        };
         channel.send(Message::Hello { version: VERSION }, &[])?;
-        let mut socket = channel.0.lock().unwrap();
+        let mut socket = channel.socket.lock().unwrap();
         let (marker, descriptors) = crate::descriptor_broker::receive_message(&socket, 1)?;
         ensure!(
             marker == b"S" && descriptors.is_empty(),
@@ -66,20 +110,36 @@ impl Channel {
             "unsupported stream mapping protocol version"
         );
         drop(socket);
+        channel.pipeline = hello.pipeline.unwrap_or(false);
+        channel.batch = hello.pipeline.is_some();
+        if let Some(maximum) = hello.max_callbacks {
+            ensure!(
+                channel.pipeline && (1..=256).contains(&maximum),
+                "max_callbacks needs pipeline and a maximum from 1 to 256"
+            );
+            channel.maximum = Some(maximum);
+        }
         Ok(channel)
     }
     pub fn send(&self, message: Message<'_>, descriptors: &[RawFd]) -> Result<()> {
-        let payload = serde_json::to_vec(&message)?;
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(b"S\0\0\0\0");
+        serde_json::to_writer(&mut frame, &message)?;
+        let length = frame.len() - 5;
         ensure!(
-            payload.len() <= MAX_FRAME,
+            length <= MAX_FRAME,
             "stream mapping control message is too large"
         );
-        let mut socket = self.0.lock().unwrap();
-        // Restrict recvmsg to this marker so stream reads cannot split or
-        // accidentally consume the descriptors attached to the next frame.
-        crate::descriptor_broker::send_message(socket.as_raw_fd(), b"S", descriptors)?;
-        socket.write_all(&(payload.len() as u32).to_be_bytes())?;
-        socket.write_all(&payload)?;
+        frame[1..5].copy_from_slice(&(length as u32).to_be_bytes());
+        let mut socket = self.socket.lock().unwrap();
+        if descriptors.is_empty() {
+            socket.write_all(&frame)?;
+        } else {
+            // Keep the marker separate. A short write of the body must
+            // never send SCM_RIGHTS twice.
+            crate::descriptor_broker::send_message(socket.as_raw_fd(), b"S", descriptors)?;
+            socket.write_all(&frame[1..])?;
+        }
         Ok(())
     }
 }

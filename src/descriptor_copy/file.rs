@@ -1,5 +1,9 @@
 //! Entry-scoped pinned files and private staging, owned by a control session.
-use super::{Operation, Settings, StreamPlacement};
+mod parents;
+use super::{
+    batch::{self, Action, Outcome},
+    Operation, Settings, StreamPlacement,
+};
 use crate::{
     proto::{OperatorSymlinkPolicy, Response},
     rooted::{OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath, Root},
@@ -16,6 +20,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Session {
     entries: std::collections::HashMap<u64, FileSession>,
+    parents: parents::Parents,
 }
 impl Session {
     pub(crate) fn handle(
@@ -24,7 +29,26 @@ impl Session {
         descriptors: &crate::descriptor_broker::DescriptorSessionSlot,
         ops: &mut crate::fsops::FsOps,
     ) -> Result<Response> {
+        let check_cancelled = || {
+            let is_cancelled = crate::process::signals::operation_is_cancelled();
+            anyhow::ensure!(!is_cancelled, "stream cancelled");
+            Ok(())
+        };
         let entry = match operation {
+            Operation::Batch(items) => {
+                anyhow::ensure!(
+                    !items.is_empty() && items.len() <= batch::ITEMS,
+                    "invalid callback batch length"
+                );
+                let results = items
+                    .iter()
+                    .map(|item| {
+                        FileSession::short(item, &mut slot.parents, ops, check_cancelled)
+                            .map_err(|error| format!("{error:#}"))
+                    })
+                    .collect();
+                return Ok(Response::DescriptorBatch(results));
+            }
             Operation::Open { entry, .. } => {
                 anyhow::ensure!(
                     !slot.entries.contains_key(entry),
@@ -32,19 +56,21 @@ impl Session {
                 );
                 *entry
             }
-            Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
+            Operation::Finish { entry, .. } => *entry,
+            Operation::Abort(entries) => {
+                for entry in entries {
+                    slot.parents.cancel(*entry);
+                    slot.entries.remove(entry);
+                }
+                return Ok(Response::Ok);
+            }
         };
         let mut file = slot.entries.remove(&entry);
-        // For a copy within the process that handles its signals.
-        let check_cancelled = || {
-            let is_cancelled = crate::process::signals::operation_is_cancelled();
-            anyhow::ensure!(!is_cancelled, "stream cancelled");
-            Ok(())
-        };
         let result = FileSession::handle(
             &mut file,
             operation,
             Some(descriptors),
+            Some(&mut slot.parents),
             ops,
             check_cancelled,
         );
@@ -210,6 +236,77 @@ fn resolve_destination(
 }
 
 impl FileSession {
+    /// The same pinned open, private stage, source recheck, and conditional
+    /// publication as for range workers. No descriptor escapes this call.
+    fn short(
+        item: &batch::Item,
+        parents: &mut parents::Parents,
+        ops: &mut crate::fsops::FsOps,
+        check_cancelled: impl Fn() -> Result<()> + Copy,
+    ) -> Result<Outcome> {
+        check_cancelled()?;
+        if let Action::Put { data, hash } = &item.action {
+            anyhow::ensure!(
+                data.len() <= item.limit() && item.hash(data) == *hash,
+                "invalid data in stream write batch"
+            );
+        }
+        let mut slot = None;
+        if let Response::DescriptorInspected { skipped, .. } = Self::handle(
+            &mut slot,
+            &item.open(),
+            None,
+            Some(parents),
+            ops,
+            check_cancelled,
+        )? {
+            anyhow::ensure!(
+                !matches!(item.action, Action::Put { .. }),
+                "stream destination changed after producer admission"
+            );
+            if !skipped && item.admission.is_some_and(|id| !parents.contains(id)) {
+                return Ok(Outcome::Stream);
+            }
+            return Ok(Outcome::Inspected { skipped });
+        }
+        let stream = slot.as_ref().context("missing batch stream")?;
+        let (size, outcome) = match &item.action {
+            Action::Inspect => bail!("unexpected open stream during inspection"),
+            Action::Read => {
+                let size = stream.original.len();
+                if size > item.limit() as u64 {
+                    return Ok(Outcome::Stream);
+                }
+                let mut data = vec![0; size as usize];
+                stream.file.read_exact_at(&mut data, 0)?;
+                (
+                    size,
+                    Outcome::Read {
+                        hash: item.hash(&data),
+                        data,
+                    },
+                )
+            }
+            Action::Put { data, .. } => {
+                stream.file.write_all_at(data, 0)?;
+                crate::fsops::check_destination_writes(
+                    &stream.file,
+                    std::path::Path::new(std::ffi::OsStr::from_bytes(&item.path)),
+                )?;
+                (data.len() as u64, Outcome::Published)
+            }
+        };
+        Self::handle(
+            &mut slot,
+            &Operation::Finish { entry: 0, size },
+            None,
+            None,
+            ops,
+            check_cancelled,
+        )?;
+        Ok(outcome)
+    }
+
     fn open(
         selected: PinnedPath,
         write: bool,
@@ -320,10 +417,14 @@ impl FileSession {
         slot: &mut Option<Self>,
         operation: &Operation,
         descriptors: Option<&crate::descriptor_broker::DescriptorSessionSlot>,
+        mut parents: Option<&mut parents::Parents>,
         ops: &mut crate::fsops::FsOps,
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Response> {
         let result = (|| match operation {
+            Operation::Batch(_) | Operation::Abort(_) => {
+                bail!("unexpected nested stream operation")
+            }
             Operation::Open {
                 entry: _,
                 dry_run,
@@ -352,7 +453,14 @@ impl FileSession {
                         root.is_none(),
                         "source root does not apply to a destination"
                     );
-                    resolve_destination(path, *follow, placement, !check_only)?
+                    if let Some(id) = placement.admission.filter(|_| !*dry_run) {
+                        parents
+                            .as_deref_mut()
+                            .context("missing stream admissions")?
+                            .take(id)?
+                    } else {
+                        resolve_destination(path, *follow, placement, !check_only)?
+                    }
                 } else {
                     resolve_source(path, root.as_deref(), *follow)?
                 };
@@ -399,6 +507,13 @@ impl FileSession {
                     *only_new
                 };
                 if *dry_run || skipped {
+                    if *write && !skipped {
+                        if let Some(id) = placement.admission {
+                            parents
+                                .context("missing stream admissions")?
+                                .save(id, selected)?;
+                        }
+                    }
                     return Ok(Response::DescriptorInspected {
                         skipped,
                         size,
@@ -414,7 +529,12 @@ impl FileSession {
                 {
                     selected = resolve_destination(path, *follow, placement, true)?;
                 }
-                let mut stream = Self::open(selected, *write, *metadata, source_meta.clone(), ops)?;
+                let mut policy = *metadata;
+                if *write && *only_new {
+                    // The file can appear between inspection and publication.
+                    policy.if_exists = Some(crate::cli::IfExists::Error);
+                }
+                let mut stream = Self::open(selected, *write, policy, source_meta.clone(), ops)?;
                 let size = (!*write).then_some(stream.original.len());
                 let Some(descriptors) = descriptors else {
                     // In-process readers write directly into the same private stage.
@@ -574,10 +694,6 @@ impl FileSession {
                 slot.take();
                 Ok(Response::Ok)
             }
-            Operation::Abort { .. } => {
-                slot.take();
-                Ok(Response::Ok)
-            }
         })();
         if result.is_err() {
             slot.take();
@@ -638,7 +754,7 @@ pub(crate) fn write_local_stream(
         source_meta,
     };
     if let Response::DescriptorInspected { skipped, .. } =
-        FileSession::handle(&mut slot, &open, None, &mut ops, &check_cancelled)?
+        FileSession::handle(&mut slot, &open, None, None, &mut ops, &check_cancelled)?
     {
         return Ok(if skipped {
             StreamWrite::Skipped
@@ -669,6 +785,7 @@ pub(crate) fn write_local_stream(
     FileSession::handle(
         &mut slot,
         &Operation::Finish { entry: 0, size },
+        None,
         None,
         &mut ops,
         check_cancelled,

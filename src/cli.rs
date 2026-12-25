@@ -2903,6 +2903,7 @@ fn parse_http_copy(
         placement: crate::descriptor_copy::StreamPlacement {
             name,
             existence: option.existence,
+            admission: None,
         },
     });
     args.native.interface = Interface::NativeCp;
@@ -3249,7 +3250,7 @@ fn parse_native_copy_with_env(
     args.max_delete = max_delete;
     args.mapping.input = mapping;
     args.streams.mapping_fd = copy.stream_mapping_fd;
-    args.streams.concurrency = usize::from(copy.stream_concurrency.unwrap_or(4));
+    args.streams.concurrency = copy.stream_concurrency.map(usize::from);
     args.streams.preserve_times = copy
         .operational
         .copy_metadata

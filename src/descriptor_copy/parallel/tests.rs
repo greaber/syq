@@ -1,4 +1,23 @@
 use super::*;
+
+#[tokio::test]
+async fn a_full_shared_window_still_leaves_every_live_stream_a_turn() {
+    let bytes = 2 << 20;
+    let shared = Arc::new(Semaphore::new(bytes / GRANULE));
+    let room = super::super::session::Resources::RESERVED / GRANULE;
+    let private = Arc::new(Semaphore::new(room));
+    let cancelled = AtomicBool::new(false);
+    let take = || credit(&shared, Some(&private), bytes, &cancelled);
+    let full = take().await.unwrap();
+    assert_eq!(full.num_permits() * GRANULE, bytes);
+    for _ in 0..3 {
+        let part = take().await.unwrap();
+        assert_eq!(part.num_permits(), room);
+        assert_eq!(private.available_permits(), 0);
+    }
+    drop(full);
+    assert_eq!(take().await.unwrap().num_permits() * GRANULE, bytes);
+}
 use std::{fs::File, io::Write, os::fd::AsRawFd};
 
 fn arguments(path: &std::path::Path, upload: bool) -> Args {

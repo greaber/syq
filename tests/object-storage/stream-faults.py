@@ -382,6 +382,41 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
             else:
                 raise AssertionError('callback failure disappeared')
             assert STATE['published'] == DATA
+
+            # More than one entry selects the automatic pipeline. Cancel
+            # it after a part has reached storage, before either producer
+            # commits, and check cleanup when the SDK returns.
+            PART_UPLOADED.clear()
+            before = STATE['aborts']
+            STATE.update(completed=False, published=None)
+            def cancel_after_part(out):
+                assert PART_UPLOADED.wait(8), 'first part never reached storage'
+                raise ValueError('cancel after part')
+            def upload_first_part(out):
+                out.write(DATA)
+                cancel_after_part(out)
+            try:
+                sdk.cp(mapping=[
+                    syq.MappingEntry(syq.StreamSource(upload_first_part), 'started'),
+                    syq.MappingEntry(syq.StreamSource(cancel_after_part), 'waiting'),
+                ], to='s3://bucket', into='.', **options)
+            except ValueError as error:
+                assert str(error) == 'cancel after part'
+            else:
+                raise AssertionError('pipelined callback failure disappeared')
+            assert STATE['aborts'] == before + 1
+            assert not STATE['completed'] and STATE['published'] is None
+
+            # A bounded first read must include at least one byte past
+            # the promised length, including at the size of its buffer.
+            for size in (16384, 65536):
+                def too_much(out):
+                    out.write(b'x' * (size + 1))
+                entries = [syq.MappingEntry(syq.StreamSource(too_much, size=size), key)
+                           for key in ('one', 'two')]
+                result = sdk.cp(mapping=entries, to='s3://bucket', into='.', check=False, **options)
+                assert (result.exit_code, result.errors) == (23, 2), result
+                assert not STATE['completed'] and STATE['published'] is None
             CASE = 'truncated'
             values = []
             result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(lambda inp: values.append(inp.read())))],

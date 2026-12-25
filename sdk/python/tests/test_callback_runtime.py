@@ -116,7 +116,11 @@ class PayloadLifetimeTests(unittest.IsolatedAsyncioTestCase):
         payload = OwnedPayload(PausedRead())
         state = TransferState()
         state.settle(None)
-        task = asyncio.create_task(AsyncPayload(Reader(payload, state)).read())
+        stream = AsyncPayload(Reader(payload, state))
+        worker = threading.Thread(target=stream.serve, daemon=True)
+        worker.start()
+        task = asyncio.create_task(stream.read())
+        task.add_done_callback(lambda _: stream.finish())
         self.assertTrue(await asyncio.to_thread(entered.wait, 2))
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -129,6 +133,8 @@ class PayloadLifetimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             await asyncio.to_thread(closing.join, 2)
+            await asyncio.to_thread(worker.join, 2)
+        self.assertFalse(worker.is_alive())
         self.assertFalse(closing.is_alive())
         self.assertTrue(closed.is_set())
         with self.assertRaises(ValueError):

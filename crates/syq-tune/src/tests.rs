@@ -1844,6 +1844,18 @@ fn deletion_policy_requires_a_gain_in_either_direction() {
 }
 
 #[test]
+fn callback_policy_takes_ties_on_reductions_but_rejects_small_losses() {
+    let policy = simulate_policy(Policy::new(32, 1, 64).prefer_fewer(), 4, 200, |_| 1.0);
+    assert_eq!(policy.settled(), 4, "{:?}", policy.history);
+    let mut policy = Policy::refine(32, 1, 64).prefer_fewer();
+    for _ in 0..200 {
+        let score = 1000.0 + policy.n as f64;
+        measure(&mut policy, score);
+    }
+    assert_eq!(policy.settled(), 32, "{:?}", policy.history);
+}
+
+#[test]
 fn resource_ceiling_survives_tuning_and_retires_surplus_connections() {
     let gate = Gate::new(8);
     gate.begin_warming(8);
