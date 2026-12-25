@@ -931,6 +931,15 @@ impl Args {
             && self.native.target_existence != Existence::New
     }
 
+    /// Whether files are only created where there are none, or only replace the ones
+    /// that were found (`Planner::leaf_condition_for`). Once that has happened, the
+    /// copy cannot send them again as if it had not, if only the answer got lost.
+    pub(crate) fn publishes_conditionally(&self) -> bool {
+        let new_file = self.native.target_existence == Existence::New
+            && self.native.placement == Placement::As;
+        self.protects_existing_contents() || self.ignore_existing || self.existing || new_file
+    }
+
     pub(crate) fn matching_meta_flags(&self) -> u8 {
         let flags = self.meta_flags();
         if self.native.interface == Interface::NativeCp && !self.copy_policy.copy_mtime_metadata {

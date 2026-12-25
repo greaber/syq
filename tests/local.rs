@@ -560,17 +560,8 @@ fn live_group_members(group: i32) -> Option<String> {
 fn earlier_partials_removable(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-        // SAFETY: statfs writes only into the local structure.
-        assert_eq!(
-            unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
-            0
-        );
-        let kind = unsafe { stats.assume_init() }.f_type as u32;
         matches!(
-            kind,
+            file_system_magic(dir),
             0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x2fc1_2fc1
         )
     }
@@ -578,6 +569,53 @@ fn earlier_partials_removable(dir: &Path) -> bool {
     {
         let _ = dir;
         false
+    }
+}
+
+/// What `statfs` calls the filesystem of `dir`.
+#[cfg(target_os = "linux")]
+fn file_system_magic(dir: &Path) -> u32 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: statfs writes only into the local structure.
+    assert_eq!(
+        unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
+        0
+    );
+    unsafe { stats.assume_init() }.f_type as u32
+}
+
+#[cfg(target_os = "linux")]
+const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
+
+/// Whether syq relies on what the filesystem of `dir` says about the holes of a file there
+/// (`reliable_extent_map`): not on tmpfs and overlayfs, nor on ext filesystems that keep
+/// files without extents.
+fn holes_are_relied_on(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        match file_system_magic(dir) {
+            0xef53 => {
+                let probe = dir.join("probe-extents");
+                let file = File::create(&probe).unwrap();
+                fs::remove_file(probe).unwrap();
+                let mut flags: libc::c_int = 0;
+                // SAFETY: the request takes an int, whatever its number says.
+                let result =
+                    unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+                result == 0 && flags & FS_EXTENT_FL != 0
+            }
+            magic => {
+                ![libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32].contains(&magic)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
     }
 }
 

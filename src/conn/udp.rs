@@ -728,43 +728,6 @@ fn note_end(label: &str, kind: std::fmt::Arguments) {
     }
 }
 
-/// Ends a connection that is opening, unless this is dropped before its time.
-pub(super) struct Opening {
-    /// Whether it has been ended, or is not going to be.
-    settled: Arc<AtomicBool>,
-    _kept: std::sync::mpsc::Sender<()>,
-}
-
-impl Opening {
-    /// It has opened. This fails if that is too late.
-    pub(super) fn has_opened(self) -> Result<()> {
-        let is_over = self.settled.swap(true, Ordering::Relaxed);
-        anyhow::ensure!(!is_over, "the server took too long to answer");
-        Ok(())
-    }
-}
-
-/// End `stream` after this `time` unless the result is dropped before.
-pub(super) fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<Opening> {
-    use std::sync::mpsc::{channel, RecvTimeoutError};
-    let (kept, dropped) = channel();
-    let stream = stream.try_clone()?;
-    let settled = Arc::new(AtomicBool::new(false));
-    let is_settled = settled.clone();
-    let watch = std::thread::Builder::new().name("syq-tcp-trial".into());
-    watch.spawn(move || {
-        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout)
-            && !is_settled.swap(true, Ordering::Relaxed)
-        {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    })?;
-    Ok(Opening {
-        settled,
-        _kept: kept,
-    })
-}
-
 /// Whether `error`, of a new connection of one kind, would meet one of the
 /// other kind too, or the copy was stopped.
 pub(super) fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
@@ -1421,34 +1384,6 @@ mod tests {
         assert!(route.works());
         let answered = format!("UDP {}:{}: answered", Ipv4Addr::LOCALHOST, server.port);
         assert!(route.describe().starts_with(&answered));
-    }
-
-    #[test]
-    fn a_connection_that_is_not_answered_in_time_ends() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let connect = |patience| {
-            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            // macOS refuses to set this once the connection has ended.
-            stream.set_read_timeout(Some(patience)).unwrap();
-            stream
-        };
-        let ended = |mut stream: TcpStream| stream.read(&mut [0]).is_ok_and(|count| count == 0);
-        let time = Duration::from_millis(50);
-        let stream = connect(4 * time);
-        let started = Instant::now();
-        drop(end_unless_dropped(&stream, time).unwrap());
-        // A busy machine can be too slow to drop it before.
-        let in_time = started.elapsed() < time;
-        assert!(!in_time || !ended(stream));
-        let stream = connect(Duration::from_secs(20));
-        let kept = end_unless_dropped(&stream, time).unwrap();
-        assert!(ended(stream));
-        // An answer that came meanwhile is too late.
-        assert!(kept.has_opened().is_err());
-        let stream = connect(4 * time);
-        let kept = end_unless_dropped(&stream, Duration::from_secs(20)).unwrap();
-        kept.has_opened().unwrap();
-        assert!(!ended(stream));
     }
 
     #[test]

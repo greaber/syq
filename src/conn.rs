@@ -1189,6 +1189,8 @@ fn spawn_observed_reader(
     spawn_opening_reader(input, replies, bytes, observation, || Ok(()), None)
 }
 
+const LATE: &str = "the server took too long to answer";
+
 /// The same for a connection that asks `opened` once its Hello is accepted. If it
 /// is not, this ends the `socket`, as the server may read nothing more that is
 /// being sent to it.
@@ -1222,6 +1224,11 @@ fn spawn_opening_reader(
             let mut hello = r
                 .read_budgeted_with_start::<Response>()
                 .map(ReceivedResponse::from_frame);
+            // A direct connection has a time limit until it is open.
+            let late = std::io::ErrorKind::TimedOut;
+            if socket.is_some() && matches!(&hello, Err(error) if error.kind() == late) {
+                hello = Err(std::io::Error::new(late, LATE));
+            }
             // Make the same acceptance check as receive_hello before allowing the
             // background reader to allocate any ordinary data frame. This also
             // covers pooled sessions, whose Hello was sent by another process.
@@ -3721,7 +3728,7 @@ impl RemoteSpec {
         let mut args = vec!["--server".to_owned()];
         if self.runs_this_build() {
             args.push("--hello".into());
-            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control);
+            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control, None);
             args.push(encoded_hello(true, hello)?);
         }
         Ok(crate::session_pool::PoolEndpoint {
@@ -4217,7 +4224,13 @@ impl RemoteSpec {
             server_args.push("--hello".into());
             server_args.push(encoded_hello(
                 compress,
-                hello_request(compress, crate::output::debug(), Vec::new(), role.clone()),
+                hello_request(
+                    compress,
+                    crate::output::debug(),
+                    Vec::new(),
+                    role.clone(),
+                    None,
+                ),
             )?);
         }
         // An enrolled receiver reads its admission frame before anything
@@ -5126,8 +5139,13 @@ impl RemoteSpec {
             // A worker that begins to use it takes work that others could do.
             wanted.unanswered.then_some(UNANSWERED_FOR)
         };
-        let opening = limit.map(|time| udp::end_unless_dropped(&stream, time));
-        let opening = opening.transpose()?;
+        // The thread that reads the answer keeps to it, and then ends the connection.
+        let pending = std::sync::Arc::new(AtomicBool::new(limit.is_some()));
+        let deadline = std::time::Instant::now() + limit.unwrap_or_default();
+        let input = stream.try_clone()?;
+        let input = crate::server::HandshakeReader::new(input, pending.clone(), deadline, LATE);
+        let socket = DataSocket::from(stream.try_clone()?);
+        let data_socket = Some(socket.clone());
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {
@@ -5139,13 +5157,20 @@ impl RemoteSpec {
         };
         let transport = Transport {
             records: Some(ciphers),
-            data_socket: Some(stream.try_clone()?.into()),
+            data_socket,
             udp,
             token: info.token.clone(),
             unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
-            opened: Box::new(|| opening.map_or(Ok(()), udp::Opening::has_opened)),
+            opened: Box::new(move || {
+                if pending.swap(false, Ordering::Release) {
+                    // macOS refuses that if the connection has ended meanwhile. The
+                    // next read finds out.
+                    let _ = socket.end_handshake();
+                }
+                Ok(())
+            }),
             ..Transport::new(
-                stream.try_clone()?,
+                input.on_socket(),
                 stream,
                 format!("{} (tcp {addr_s})", self.label()),
                 info.pacing.clone(),
@@ -5303,6 +5328,10 @@ impl RemoteSpec {
         };
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
+        let mut given_up = given_up::Membership::new(&self.given_up);
+        if matches!(role, ConnectionRole::DestinationWorker { .. }) {
+            given_up.set_number(Some(given_up::next_number()));
+        }
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -5318,7 +5347,7 @@ impl RemoteSpec {
             reader: Some(reader),
             label: transport.label,
             dead: false,
-            given_up: given_up::Membership::new(&self.given_up),
+            given_up,
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -6143,12 +6172,14 @@ pub(crate) fn hello_request(
     debug: bool,
     token: Vec<u8>,
     role: ConnectionRole,
+    number: Option<u64>,
 ) -> Request {
     Request::Hello {
         compress,
         debug,
         token,
         role,
+        number,
     }
 }
 
@@ -6176,7 +6207,7 @@ fn hello(
     role: ConnectionRole,
 ) -> Result<RemoteConn> {
     let worker = !matches!(role, ConnectionRole::Control);
-    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    conn.send_hello(compress, token, role)?;
     receive_hello(conn, worker)
 }
 
@@ -6187,6 +6218,12 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
 }
 
 impl RemoteConn {
+    fn send_hello(&mut self, compress: bool, token: Vec<u8>, role: ConnectionRole) -> Result<()> {
+        let number = self.given_up.number();
+        let debug = crate::output::debug();
+        self.send(hello_request(compress, debug, token, role, number))
+    }
+
     /// The `answer` to the Hello.
     fn take_hello(&mut self, answer: Result<Response>, worker: bool) -> Result<()> {
         match answer {
@@ -6195,9 +6232,7 @@ impl RemoteConn {
                 platform,
                 supports_confined_socket_nodes,
                 ssh_worker_ticket,
-                number,
             }) => {
-                self.given_up.set_number(number);
                 self.peer = Some(PeerInfo {
                     descriptors,
                     platform,
@@ -6530,6 +6565,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn connect_with_copy_capabilities(
         &self,
         compress: bool,
@@ -6617,7 +6653,10 @@ impl Endpoint {
                         return Ok(Box::new(conn));
                     }
                     let wanted = Wanted {
-                        unanswered: wanted.unanswered && may_be_unanswered(&info),
+                        // The answer of a process on this machine takes no time.
+                        unanswered: wanted.unanswered
+                            && !spec.local_process
+                            && may_be_unanswered(&info),
                         ..wanted
                     };
                     match spec.connect_data(&info, wanted) {

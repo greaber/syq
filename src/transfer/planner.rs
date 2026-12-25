@@ -6117,7 +6117,7 @@ impl Planner<'_> {
     /// publication renames over whatever the name holds by then
     /// (`fsops::publish_partial_rooted`), while other changes are held to
     /// it. A restricted receiver holds its grant's copies to the same
-    /// policies itself.
+    /// policies itself. `Args::publishes_conditionally` knows when there is one.
     pub(super) fn leaf_condition_for(
         &self,
         path: &[u8],

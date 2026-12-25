@@ -22,8 +22,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-#[cfg(target_os = "linux")]
-use std::io::Write;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -305,6 +303,7 @@ impl StageScope {
 impl Drop for StageScope {
     fn drop(&mut self) {
         release_stages(self.0);
+        crate::server::forget_connections(self.0);
     }
 }
 
@@ -1259,11 +1258,6 @@ impl FsOps {
         // lock of this one.
         let ended = !self.whole_unit_writes || file.metadata()?.len() == end;
         Ok(ended.then_some(found))
-    }
-
-    /// This connection's number, which no other in this process has.
-    pub(crate) fn stage_connection(&self) -> u64 {
-        self.stage_connection
     }
 
     /// Set this to end what this connection is doing.

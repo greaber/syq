@@ -822,6 +822,8 @@ pub struct Opts {
     pub update: bool,
     /// --ignore-existing: never touch a destination path that already exists.
     pub ignore_existing: bool,
+    /// `Args::publishes_conditionally`
+    pub publishes_conditionally: bool,
     /// Native missing-only copies leave existing directory metadata alone.
     pub preserve_existing_directory_metadata: bool,
     /// --existing: never create a destination path that doesn't exist.
@@ -2987,58 +2989,93 @@ struct WorkerConnector {
     setups: Arc<crate::conn::WorkerSetups>,
 }
 
-/// The source that a worker opens after one that the server did not accept.
+/// The connections that a worker opens after one that the server did not accept.
 #[derive(Default)]
-struct NextSource {
-    /// Why there is no use in opening one.
+struct NextConnections {
+    /// Why there is no use in opening them.
     error: Option<anyhow::Error>,
-    /// Which of the server's addresses it goes to, if that matters.
-    turn: Option<usize>,
+    /// Which of the server's addresses each goes to, if that matters.
+    source_turn: Option<usize>,
+    destination_turn: Option<usize>,
+}
+
+/// A connection that a worker had begun to use, and that the server did not accept.
+struct UnopenedConnection {
+    is_source: bool,
+    unopened: crate::conn::Unopened,
+    /// What the server said about it, if something else failed first.
+    reason: Option<anyhow::Error>,
+}
+
+impl UnopenedConnection {
+    /// If one of these is that. If both are, the source: the worker finds out about
+    /// the destination when it opens another one.
+    fn of(src: Option<&mut Box<dyn Conn>>, dst: Option<&mut Box<dyn Conn>>) -> Option<Self> {
+        let src = src.map(|src| (true, src));
+        let dst = dst.map(|dst| (false, dst));
+        src.into_iter().chain(dst).find_map(|(is_source, conn)| {
+            let (unopened, reason) = conn.unopened()?;
+            Some(Self {
+                is_source,
+                unopened,
+                reason,
+            })
+        })
+    }
 }
 
 impl WorkerConnector {
-    /// `turn` is from `NextSource`.
+    /// `turn` is from `NextConnections`.
     fn source(&self, reuse_control: bool, turn: Option<usize>) -> Result<Box<dyn Conn>> {
-        self.src_ep.connect_source_worker(
+        self.src_ep.connect_worker(
             self.compress && !self.opts.same_host,
-            self.sources.clone(),
+            ConnectionRole::SourceWorker {
+                roots: self.sources.clone(),
+                send_budget: None,
+            },
             reuse_control,
             turn,
             &self.setups,
         )
     }
 
-    /// What to do after the server has not accepted a source that a worker had
-    /// begun to use, as if it had not connected. The next connection goes another
-    /// way, if there is one.
-    fn after_unopened(
-        &self,
-        (unopened, reason): (crate::conn::Unopened, Option<anyhow::Error>),
-        error: anyhow::Error,
-    ) -> NextSource {
-        let error = reason.unwrap_or(error);
-        // Nobody needs another one.
-        if self.setups.cancelled() {
-            return NextSource::default();
-        }
-        let next = self.src_ep.failed_to_open(unopened, error, &self.setups);
-        next.map_or_else(
-            |error| NextSource {
-                error: Some(error),
-                turn: None,
+    /// `turn` is from `NextConnections`.
+    fn destination(&self, reuse_control: bool, turn: Option<usize>) -> Result<Box<dyn Conn>> {
+        self.dst_ep.connect_worker(
+            self.compress,
+            ConnectionRole::DestinationWorker {
+                destination: self.destination.clone(),
+                copy_sources: self.copy_sources.clone(),
             },
-            |turn| NextSource { error: None, turn },
+            reuse_control,
+            turn,
+            &self.setups,
         )
     }
 
-    fn destination(&self, reuse_control: bool) -> Result<Box<dyn Conn>> {
-        self.dst_ep.connect_with_copy_capabilities(
-            self.compress,
-            self.destination.clone(),
-            self.copy_sources.clone(),
-            reuse_control,
-            Some(&self.setups),
-        )
+    /// What to do after `connection` failed a worker with this `error`, as if it had
+    /// not connected. The next one goes another way, if there is one.
+    fn after_unopened(
+        &self,
+        connection: UnopenedConnection,
+        error: anyhow::Error,
+    ) -> NextConnections {
+        let mut next = NextConnections::default();
+        // Nobody needs another one.
+        if self.setups.cancelled() {
+            return next;
+        }
+        let (endpoint, turn) = if connection.is_source {
+            (&self.src_ep, &mut next.source_turn)
+        } else {
+            (&self.dst_ep, &mut next.destination_turn)
+        };
+        let error = connection.reason.unwrap_or(error);
+        match endpoint.failed_to_open(connection.unopened, error, &self.setups) {
+            Ok(which) => *turn = which,
+            Err(error) => next.error = Some(error),
+        }
+        next
     }
 
     fn configure_source(&self, src: &mut dyn Conn) -> Result<()> {
@@ -3088,7 +3125,7 @@ impl WorkerConnector {
             None
         };
         let dst = if destination {
-            let mut dst = self.destination(false)?;
+            let mut dst = self.destination(false, None)?;
             self.configure_destination(&mut *dst)?;
             configure_hashing(&mut *dst, self.opts.hash_policy)?;
             Some(dst)
@@ -4083,6 +4120,7 @@ fn run_transfer(
         expressions: args.selection.expressions.clone(),
         update: args.update,
         ignore_existing: args.ignore_existing,
+        publishes_conditionally: args.publishes_conditionally(),
         preserve_existing_directory_metadata: args.only_new_native_entries(),
         existing: args.existing,
         operator_symlink_policy: destination_operator_symlink_policy(&args, !dst_ep.is_remote()),
@@ -4569,7 +4607,7 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
-                let mut next_source = NextSource::default();
+                let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
                 loop {
                     // Once every file is finished or the copy has failed, a
@@ -4582,13 +4620,17 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let src = if let Some(error) = next_source.error.take() {
+                    let NextConnections {
+                        error,
+                        source_turn,
+                        destination_turn,
+                    } = std::mem::take(&mut next);
+                    let src = if let Some(error) = error {
                         Err(error)
                     } else if control.is_some_and(|lent| lent.source) {
                         Ok(None)
                     } else {
-                        let turn = next_source.turn.take();
-                        connector.source(reuse_control, turn).map(Some)
+                        connector.source(reuse_control, source_turn).map(Some)
                     };
                     let conns = src.and_then(|src| {
                         if control.is_some_and(|lent| !lent.source) {
@@ -4611,7 +4653,7 @@ fn run_transfer(
                                 &connector.setups,
                             )?
                         } else {
-                            connector.destination(reuse_control)?
+                            connector.destination(reuse_control, destination_turn)?
                         };
                         Ok((src, Some(dst)))
                     });
@@ -4640,7 +4682,7 @@ fn run_transfer(
                         }
                         _ => conns,
                     };
-                    let (src, dst) = match conns {
+                    let (mut src, mut dst) = match conns {
                         Ok((_, None)) if control.is_none() => {
                             // The server refused the extra channel. Do not retry
                             // a login or fail a copy that has two senders.
@@ -4705,6 +4747,22 @@ fn run_transfer(
                             continue;
                         }
                     };
+                    let configured = src
+                        .as_mut()
+                        .map_or(Ok(()), |src| connector.configure_source(&mut **src))
+                        .and_then(|()| {
+                            dst.as_mut()
+                                .map_or(Ok(()), |dst| connector.configure_destination(&mut **dst))
+                        });
+                    if let Err(error) = configured {
+                        let unopened = UnopenedConnection::of(src.as_mut(), dst.as_mut());
+                        let Some(unopened) = unopened else {
+                            return Err(error);
+                        };
+                        drop((dst, src));
+                        next = connector.after_unopened(unopened, error);
+                        continue;
+                    }
                     // The control has already been configured, and has been
                     // used to scan the source or inspect the destination.
                     let take_control = || {
@@ -4716,27 +4774,8 @@ fn run_transfer(
                             .take()
                             .context("control connection already in use")
                     };
-                    let src = if let Some(mut src) = src {
-                        if let Err(error) = connector.configure_source(&mut *src) {
-                            let unopened = src.unopened();
-                            let Some(unopened) = unopened else {
-                                return Err(error);
-                            };
-                            drop(dst);
-                            drop(src);
-                            next_source = connector.after_unopened(unopened, error);
-                            continue;
-                        }
-                        src
-                    } else {
-                        take_control()?
-                    };
-                    let dst = if let Some(mut dst) = dst {
-                        connector.configure_destination(&mut *dst)?;
-                        dst
-                    } else {
-                        take_control()?
-                    };
+                    let src = src.map_or_else(take_control, Ok)?;
+                    let dst = dst.map_or_else(take_control, Ok)?;
                     let fast_batch_files = opts.tuning.batch_files.unwrap_or(FAST_BATCH_FILES);
                     let transport_paced = (opts.src_remote || opts.dst_remote)
                         && (!opts.src_remote || src.transport_paced())
@@ -4848,7 +4887,11 @@ fn run_transfer(
                         transport_stats.lock().unwrap().extend(stats);
                     }
                     let dropped = result.is_err() && !invalid_range && worker.transport_dead();
-                    let unopened = worker.src.unopened().filter(|_| dropped);
+                    let unopened = dropped
+                        .then(|| {
+                            UnopenedConnection::of(Some(&mut worker.src), Some(&mut worker.dst))
+                        })
+                        .flatten();
                     match result {
                         Ok(()) if worker.leaving_shared_login => {
                             // Use the ordinary login retry limit even if the
@@ -4885,7 +4928,7 @@ fn run_transfer(
                             drop(worker.src);
                             gate.mark_warming(id);
                             let unopened = unopened.expect("just seen");
-                            next_source = connector.after_unopened(unopened, error);
+                            next = connector.after_unopened(unopened, error);
                         }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination

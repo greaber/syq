@@ -384,8 +384,11 @@ impl Stream {
 /// pace through its end instead of alternating between stalls and bursts.
 pub(super) struct Local {
     target: Target,
+    /// Up to here in the file, holes included.
     submitted: u64,
     pending: u64,
+    /// Holes since then.
+    skipped: u64,
     pace: Pace,
     keep: u64,
 }
@@ -396,6 +399,7 @@ impl Local {
             target: Target::new(fs)?,
             submitted: 0,
             pending: 0,
+            skipped: 0,
             pace: Pace::Off,
             keep: 0,
         })
@@ -414,6 +418,11 @@ impl Local {
         }
     }
 
+    /// The copy went past a hole, for which it wrote nothing.
+    pub(super) fn skip(&mut self, bytes: u64) {
+        self.skipped += bytes;
+    }
+
     pub(super) fn advance(&mut self, file: &File, bytes: u64, last: bool) -> io::Result<()> {
         self.pending += bytes;
         if !last && self.pending >= LOCAL_STEP {
@@ -430,7 +439,7 @@ impl Local {
                         .writeback(file, 0, self.submitted, Some(self.keep))?;
                 }
             }
-            self.submitted += n;
+            self.submitted += n + std::mem::take(&mut self.skipped);
         }
         Ok(())
     }
@@ -950,6 +959,24 @@ mod tests {
         assert_eq!(next(INTERVAL - 1, Piece::End), Pace::Wait);
         assert_eq!(next(1, Piece::Stream), Pace::Submit);
         assert_eq!(data, 72 * MIB + 1);
+    }
+
+    #[test]
+    fn a_local_copy_counts_the_holes_it_went_past() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = File::create(dir.path().join("data")).unwrap();
+        let mut local = Local::new(fs_caps::XFS_SUPER_MAGIC).unwrap();
+        local.skip(100 * MIB);
+        assert_eq!(local.submitted, 0);
+        // What is written out next starts before the hole, and what is waited for
+        // later ends after it.
+        local.advance(&file, LOCAL_STEP, false).unwrap();
+        assert_eq!(local.submitted, 100 * MIB + LOCAL_STEP);
+        local.advance(&file, MIB, false).unwrap();
+        local.skip(7);
+        local.advance(&file, LOCAL_STEP - MIB, false).unwrap();
+        assert_eq!(local.submitted, 100 * MIB + 2 * LOCAL_STEP + 7);
+        assert_eq!((local.pending, local.skipped), (0, 0));
     }
 
     #[test]

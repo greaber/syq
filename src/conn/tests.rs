@@ -74,13 +74,12 @@ use super::*;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
-fn hello_ok() -> Response {
+pub(crate) fn hello_ok() -> Response {
     Response::HelloOk {
         descriptors: None,
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: None,
-        number: None,
     }
 }
 
@@ -1460,7 +1459,6 @@ fn hello_carries_destination_initialization_before_readiness() {
                 platform: crate::identity::platform(),
                 supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
                 ssh_worker_ticket: None,
-                number: None,
             })
             .unwrap();
     });
