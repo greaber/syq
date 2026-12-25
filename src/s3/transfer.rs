@@ -2007,6 +2007,9 @@ impl Engine {
         })
     }
 
+    // Keep the large futures for checking and updating existing objects
+    // out of every pending upload. A match can return before either is
+    // needed, and those waiting for a request slot need neither yet.
     async fn prepare_accepted_upload(
         self: &Arc<Self>,
         source: Source,
@@ -2036,8 +2039,7 @@ impl Engine {
         let current;
         let (object, head) = if refresh_head {
             let head = client::head_output(&self.client, &self.options.bucket, &source.key, None);
-            refreshed = slot
-                .run(head)
+            refreshed = Box::pin(slot.run(head))
                 .await?
                 .context("destination disappeared during comparison")?;
             current = client::from_head(&source.key, &refreshed)?;
@@ -2084,7 +2086,7 @@ impl Engine {
             self.part_size(size),
             self.copy_request_limit(size),
         );
-        let update = slot.run(update).await?;
+        let update = Box::pin(slot.run(update)).await?;
         drop(slot);
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
@@ -2127,7 +2129,7 @@ impl Engine {
             let mut first = None;
             self.first_upload_checksum_head
                 .get_or_init(|| async {
-                    first = Some(head().await);
+                    first = Some(Box::pin(head()).await);
                 })
                 .await;
             if let Some(result) = first {
@@ -2141,7 +2143,7 @@ impl Engine {
             permit.unused();
             return Ok(None);
         }
-        permit.check(head).await
+        Box::pin(permit.check(head)).await
     }
 
     async fn reserve_upload_buffer(
@@ -2584,7 +2586,7 @@ impl Engine {
             || (self.args.protects_existing_contents() && existing.is_none());
         let multipart = if size > part_size && source.kind() == ObjectKind::File {
             Some(
-                self.prepare_multipart(&source, digest, part_size, &metadata, algorithm)
+                Box::pin(self.prepare_multipart(&source, digest, part_size, &metadata, algorithm))
                     .await?,
             )
         } else {
