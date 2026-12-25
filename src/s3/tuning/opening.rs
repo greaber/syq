@@ -42,11 +42,11 @@
 //! if the service refuses a request. How many it takes sets the limit then.
 //!
 //! [`Ahead`]: crate::s3::client::Ahead
-use super::{Budget, Permit, FAR_SMALL_REQUESTS};
+use super::{Budget, Permit, FAR_SMALL_REQUESTS, SMALL_OBJECTS};
 use crate::s3::client::Cost;
 use std::{
     future::Future,
-    sync::{Arc, Weak},
+    sync::{atomic::Ordering::Relaxed, Arc, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -94,6 +94,11 @@ const PATIENT: usize = 2;
 /// A batch of tiny files. Times are in seconds.
 #[derive(Debug)]
 pub(super) struct Opening {
+    /// Only known new uploads can exceed the usual task ceiling. Count
+    /// the PUTs that shared a connection and succeeded at this limit.
+    pub(super) shared_ceiling: usize,
+    finished: usize,
+    shared: usize,
     began: Instant,
     files: usize,
     /// A round trip, without the time that the service takes for an answer.
@@ -230,6 +235,9 @@ impl Opening {
     pub fn new(files: usize, size: u64, round: Duration) -> Self {
         let now = Instant::now();
         Self {
+            shared_ceiling: 0,
+            finished: 0,
+            shared: 0,
             began: now,
             files,
             round: round.as_secs_f64(),
@@ -244,6 +252,30 @@ impl Opening {
             patience: PATIENT,
             back: None,
         }
+    }
+    pub(super) fn completed(&mut self, shared: bool) {
+        self.finished += 1;
+        self.shared += usize::from(shared);
+    }
+
+    /// A fast response alone can come from a few lucky requests. Wait for
+    /// at least half the slots to finish new shared uploads at this limit.
+    /// Check how many PUTs the service answered per round trip, and leave
+    /// several rounds to recover the cost of opening any new connections.
+    fn extend(&self, before: usize, active: usize, now: Instant) -> bool {
+        if self.shared_ceiling <= before
+            || self.back.is_some()
+            || self.longer > 0
+            || self.files.saturating_sub(self.uploads.done) < before.saturating_mul(4)
+            || active < before - before / 8
+            || self.shared < before / 2
+            || self.shared < self.finished - self.finished / 8
+        {
+            return false;
+        }
+        let (took, pace) = self.uploads.last.half(now);
+        took <= MORE * self.round
+            && pace.is_some_and(|p| p * self.round >= before as f64 * (1.0 - VARIES))
     }
     /// Whether a batch that might grow past the usual start should instead
     /// keep the smaller opening, including while its cost is still unknown.
@@ -444,7 +476,8 @@ impl Budget {
     fn open_more(&self, began: Instant, cost: Option<Cost>) -> Option<Duration> {
         let mut state = self.state.lock().unwrap();
         let (now, before, changed) = (Instant::now(), state.limit, state.changed);
-        let used = 2 * state.active >= before;
+        let active = state.active;
+        let used = 2 * active >= before;
         let control = state.control.as_mut()?;
         let opening = control.opening.as_mut().filter(|o| o.began == began)?;
         let unknown = opening.costs.is_none();
@@ -460,8 +493,21 @@ impl Budget {
             opening.look_anew();
             return Some(wait);
         }
+        if before == control.max && opening.extend(before, active, now) {
+            // Let next() pace the increase and keep testing latency.
+            control.max = (before + before / 4)
+                .min(opening.shared_ceiling)
+                .min(control.ceiling.unwrap_or(usize::MAX));
+            opening.shown = opening.shown.max(control.max as f64);
+        }
         let after = opening.next(now, (before, changed, control.max), cost);
         if after != before {
+            (opening.finished, opening.shared) = (0, 0);
+            // Above the usual ceiling, only prepare another file when
+            // its request can use the extra slot.
+            if opening.shared_ceiling > 0 && before.max(after) > SMALL_OBJECTS {
+                self.objects.store(after.max(SMALL_OBJECTS), Relaxed);
+            }
             let sent = (opening.checks.sent, opening.uploads.sent);
             crate::s3::diagnostics::request_opening(before, after, sent, opening.costs);
             // If the service refuses some that were sent before, those are too many now too.

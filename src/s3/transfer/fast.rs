@@ -261,9 +261,13 @@ impl Mix {
     /// memory. Allow twice the usual descriptors per active request because
     /// the pool can complete extra connections while reusing an existing one.
     fn room(&self, memory: u64, slots: usize) -> usize {
+        Self::with_payloads(self.payload_room(), memory, slots)
+    }
+
+    fn with_payloads(payloads: usize, memory: u64, slots: usize) -> usize {
         let spare = (memory / 8).saturating_sub(tuning::UPLOAD_BUFFER_BYTES);
         let connections = usize::try_from(spare / REQUEST_MEMORY).unwrap_or(usize::MAX);
-        self.payload_room().min(connections).min(slots / 2)
+        payloads.min(connections).min(slots / 2)
     }
 }
 
@@ -315,6 +319,47 @@ impl Engine {
             .min(self.request_limits().1.unwrap_or(usize::MAX));
         // There must be room for at least one full step.
         (capacity >= PARTS_IN_PROGRESS + PARTS_IN_PROGRESS / 8).then_some(capacity)
+    }
+
+    /// Only grow an upload when the rest of the batch can also share
+    /// connections. A later check of an existing object, a mapped file
+    /// that grew, or an empty PUT could need a connection of its own.
+    fn shared_upload_room(
+        &self,
+        mix: &Mix,
+        listed: impl Fn(usize) -> Option<Listed>,
+        room: impl FnOnce() -> Option<(u64, usize)>,
+    ) -> usize {
+        let (fixed, requests) = self.request_limits();
+        if mix.largest > FIRST_TRIP
+            || mix.count < 4 * tuning::SMALL_OBJECTS as u64
+            || fixed.is_some()
+            || self.args.dry_run
+            || self.args.existing
+            || self.authorization.is_some()
+            || self.options.gateway.is_some()
+            || self.bandwidth.is_some()
+            || self.args.mapping.input.is_some()
+            || self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
+        {
+            return 0;
+        }
+        let Some((memory, slots)) = room() else {
+            return 0;
+        };
+        // Even a run of the largest files must fit in the payload budget.
+        let largest = crate::s3::file_body::held_size(mix.largest);
+        let payloads = (tuning::UPLOAD_BUFFER_BYTES / u64::from(largest)) as usize;
+        let ceiling = Mix::with_payloads(payloads, memory, slots)
+            .min(self.object_limit().unwrap_or(usize::MAX))
+            .min(requests.unwrap_or(usize::MAX));
+        if ceiling > tuning::SMALL_OBJECTS
+            && (0..mix.count as usize).all(|i| listed(i) == Some(Listed::Absent))
+        {
+            ceiling
+        } else {
+            0
+        }
     }
 
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
@@ -593,6 +638,11 @@ impl Engine {
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         let opens =
             tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
+        let shared = if opens && copying && empty == 0 && capacity == tuning::SMALL_OBJECTS {
+            self.shared_upload_room(&mix, listed, || tuning::upload_room(reserve))
+        } else {
+            0
+        };
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
         if self.args.storage.source_authorization.is_some()
             && single_request
@@ -600,7 +650,7 @@ impl Engine {
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
-        } else if !opens || !self.tuning.open(count as usize, average, capacity) {
+        } else if !opens || !self.tuning.open(count as usize, average, capacity, shared) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }

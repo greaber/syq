@@ -106,7 +106,7 @@ async fn shared_reads_grow_faster_only_while_they_pay() {
         for (i, mut read) in reads.into_iter().enumerate() {
             read.run(async {
                 sends("GET");
-                shared_read();
+                multiplexed();
                 if i >= shared {
                     // This read took another attempt on a separate connection.
                     sends("GET");
@@ -142,7 +142,7 @@ fn small_download_budget() -> Arc<Budget> {
 async fn shared_headers(mut read: Permit, complete: bool) {
     read.run(async {
         sends("GET");
-        shared_read();
+        multiplexed();
         attempted(Some(200), Duration::ZERO);
     })
     .await;

@@ -150,6 +150,8 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// The usual ceiling for simultaneous small objects.
+pub(super) const SMALL_OBJECTS: usize = 4096;
 /// The largest request buffered at a storage helper before it opens a
 /// provider connection. A full window of 4,096 fits in 64 MiB.
 pub(super) const PATH_BUFFER: u64 = 16 << 10;
@@ -433,12 +435,13 @@ impl Tuning {
     /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
     /// the connections that were opened ahead tell how many of these pay.
-    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
+    pub fn open(&self, files: usize, size: u64, ceiling: usize, shared: usize) -> bool {
         let ahead = self.control.ahead.clone();
         let Some(round) = ahead.tells() else {
             return false;
         };
-        let opening = Opening::new(files, size, round);
+        let mut opening = Opening::new(files, size, round);
+        opening.shared_ceiling = shared;
         self.requests.open(opening, ceiling, move || ahead.cost());
         true
     }
@@ -1001,7 +1004,12 @@ impl State {
         let Some(control) = &mut self.control else {
             return;
         };
-        if control.opening.is_some() {
+        if let Some(opening) = &mut control.opening {
+            if opening.shared_ceiling > limit && started >= self.changed && !permit.unused {
+                opening.completed(
+                    place.kind == apart::Kind::Put && place.multiplexed && permit.bytes.is_some(),
+                );
+            }
             return;
         }
         let window = &mut control.window;
@@ -1012,7 +1020,9 @@ impl State {
             return;
         }
         window.completed += 1;
-        window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
+        window.shared_reads += usize::from(
+            place.kind == apart::Kind::Get && place.multiplexed && permit.bytes.is_some(),
+        );
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         // Score both sides of each change alike. A failed body still
         // counts towards the time spent.
@@ -1297,7 +1307,7 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
-    shared_read: bool,
+    multiplexed: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1341,13 +1351,13 @@ pub(super) fn sends(method: &str) {
     let _ = CURRENT.try_with(|turn| {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
-        place.shared_read = false;
+        place.multiplexed = false;
     });
 }
 
 /// This attempt got its answer while another request shared the connection.
-pub(super) fn shared_read() {
-    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().shared_read = true);
+pub(super) fn multiplexed() {
+    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().multiplexed = true);
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1424,8 +1434,8 @@ impl Permit {
         format!("{:?}", self.turn.place.lock().unwrap().kind)
     }
     #[cfg(test)]
-    pub fn shared_read(&self) -> bool {
-        self.turn.place.lock().unwrap().shared_read
+    pub fn multiplexed(&self) -> bool {
+        self.turn.place.lock().unwrap().multiplexed
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1672,8 +1682,10 @@ impl Budget {
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
-        self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
+        // A step on the previous batch cannot publish a larger object
+        // count between this reset and the start of the new one.
+        self.objects.store(0, Relaxed);
         let Some(control) = &mut state.control else {
             return;
         };
@@ -1825,7 +1837,7 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
-            shared_read: false,
+            multiplexed: false,
             refusals: 0,
             apart: None,
             kind: Default::default(),
@@ -1987,12 +1999,32 @@ impl Budget {
 // for sockets and transient source opens. TLS/SDK allocations are additional;
 // this is not a total process-memory bound. Upload buffers have a separate budget.
 fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
-    let descriptors = soft.saturating_sub(open as u64).saturating_sub(64) / 4;
-    small_object_room(largest).min(descriptors as usize)
+    small_object_room(largest).min(descriptor_room(soft, open))
 }
+fn descriptor_room(soft: u64, open: usize) -> usize {
+    let spare = soft.saturating_sub(open as u64).saturating_sub(64);
+    usize::try_from(spare / 4).unwrap_or(usize::MAX)
+}
+
+/// For growth beyond the usual ceiling, require a current estimate of
+/// both available memory and the number of open files we can afford.
+pub(super) fn upload_room(reserve: usize) -> Option<(u64, usize)> {
+    #[cfg(target_os = "linux")]
+    {
+        let memory = crate::resources::Capacity::available_memory()?;
+        let (soft, open) = descriptor_counts().ok()?;
+        Some((memory, descriptor_room(soft, open.saturating_add(reserve))))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = reserve;
+        None
+    }
+}
+
 /// How many objects of up to `largest` bytes can be in memory at once.
 pub(super) fn small_object_room(largest: u64) -> usize {
-    (UPLOAD_BUFFER_BYTES / largest.max(1)).min(4096) as usize
+    SMALL_OBJECTS.min((UPLOAD_BUFFER_BYTES / largest.max(1)) as usize)
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
     small_object_capacity_reserving(largest, 0)

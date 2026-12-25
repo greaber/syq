@@ -1399,6 +1399,63 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+/// New tiny uploads can use more slots only when all their sizes are
+/// known and the payload, request, memory and open-file budgets allow it.
+#[test]
+fn shared_uploads_require_room_and_a_known_destination() {
+    const GIB: u64 = 1 << 30;
+    let upload = |memory, extra: &[&str]| {
+        let (mut engine, source) = route_engine("upload", extra);
+        engine.tuning =
+            tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || memory);
+        (engine, source)
+    };
+    let (engine, _temp) = upload(16 * GIB, &[]);
+    let mix = Mix {
+        count: 30_000,
+        largest: 4096,
+        ..Default::default()
+    };
+    let absent = |_| Some(Listed::Absent);
+    let room = || Some((16 * GIB, 20_000));
+    let available =
+        |memory, slots| engine.shared_upload_room(&mix, absent, || Some((memory, slots)));
+    assert_eq!(available(10 * GIB, 20_000), 0);
+    assert_eq!(available(16 * GIB, 20_000), 7_168);
+    assert_eq!(available(16 * GIB, 10_000), 5_000);
+    assert_eq!(available(16 * GIB, 8_000), 0);
+    assert_eq!(available(256 * GIB, 250_000), 65_536);
+    assert_eq!(engine.shared_upload_room(&mix, absent, || None), 0);
+    // A larger estimate now does not expand the buffers set up at startup.
+    let (tight, _source) = upload(384 << 20, &[]);
+    assert_eq!(tight.shared_upload_room(&mix, absent, room), 0);
+    let last = mix.count as usize - 1;
+    for key in [None, Some(Listed::Present(4096)), Some(Listed::Unknown)] {
+        let listing = |i| if i == last { key } else { absent(i) };
+        assert_eq!(engine.shared_upload_room(&mix, listing, room), 0);
+    }
+    let large = Mix {
+        largest: FIRST_TRIP + 1,
+        ..mix
+    };
+    let short = Mix {
+        count: 4 * tuning::SMALL_OBJECTS as u64 - 1,
+        ..mix
+    };
+    for other in [&large, &short] {
+        assert_eq!(engine.shared_upload_room(other, absent, room), 0);
+    }
+    for (flag, value, expected) in [
+        ("--resource-limits", "s3-requests=4700", 4700),
+        ("--resource-limits", "s3-objects=4500", 4500),
+        ("--resource-limits", "s3-objects=4500,s3-requests=4000", 0),
+        ("--performance-tuning", "s3-requests=5000", 0),
+    ] {
+        let (limited, _source) = upload(16 * GIB, &[flag, value]);
+        assert_eq!(limited.shared_upload_room(&mix, absent, room), expected);
+    }
+}
+
 #[test]
 fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
     let mut mix = Mix::default();

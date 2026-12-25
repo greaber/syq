@@ -491,6 +491,85 @@ fn batch() -> Opening {
     Opening::new(10_000, size, Duration::from_millis(110))
 }
 
+/// Finishing most of a window is useful evidence only when most of the PUTs
+/// shared connections and their answers kept up with the link.
+#[tokio::test(start_paused = true)]
+async fn only_fast_shared_uploads_get_more_room() {
+    use super::super::{attempted, multiplexed, sends};
+    let full = SMALL_OBJECTS;
+    let round = Duration::from_millis(150);
+    let replies = full * 5 / 8;
+    let enough = replies - replies / 8;
+    for (shared, finished, files, duration, rate, ceiling, grows) in [
+        (enough, true, 30_000, 0.15, 26_000., full + 50, true),
+        (enough - 1, true, 30_000, 0.15, 26_000., full + 50, false),
+        (enough, false, 30_000, 0.15, 26_000., full + 50, false),
+        (replies, true, 18_000, 0.15, 26_000., full + 50, false),
+        (replies, true, 30_000, 0.25, 26_000., full + 50, false),
+        (replies, true, 30_000, 0.15, 20_000., full + 50, false),
+        (replies, true, 30_000, 0.15, 26_000., full, false),
+    ] {
+        let budget = new_budget(None, Some(ceiling));
+        let began = Instant::now();
+        let mut opening = Opening::new(files, SIZE, round);
+        opening.shared_ceiling = 8192;
+        opening.costs = Some((COST, COST));
+        opening.shown = full as f64;
+        budget.start(full, full, |control| control.opening = Some(opening));
+        let mut first = Vec::new();
+        for _ in 0..full {
+            first.push(budget.acquire().await);
+        }
+        let mut still_busy = first.split_off(replies);
+        tokio::time::advance(round + STEP).await;
+        for (i, mut permit) in first.into_iter().enumerate() {
+            permit
+                .run(async {
+                    sends("PUT");
+                    multiplexed();
+                    if i >= shared {
+                        // A retry had to go alone.
+                        sends("PUT");
+                    }
+                    attempted(Some(200), Duration::ZERO);
+                })
+                .await;
+            if i + 1 != shared || finished {
+                permit.completed(SIZE);
+            }
+            drop(permit);
+            still_busy.push(budget.acquire().await);
+        }
+        {
+            let mut state = budget.state.lock().unwrap();
+            let open = state.control.as_mut().unwrap().opening.as_mut().unwrap();
+            open.uploads.done = replies;
+            took(&mut open.uploads.first, began, &[0.15]);
+            paced(&mut open.uploads.last, began, &[duration], rate);
+        }
+        budget.open_more(began, None);
+        tokio::time::advance(STEP).await;
+        budget.open_more(began, None);
+        assert_eq!(
+            budget.limit(),
+            if grows { ceiling } else { full },
+            "{shared} {finished} {files} {duration} {rate}"
+        );
+        assert_eq!(budget.objects(), grows.then_some(ceiling));
+        if grows {
+            // A refusal hands control back to the ordinary retry policy.
+            let permit = still_busy.pop().unwrap();
+            answer(&permit, 503);
+            drop(permit);
+            assert!(budget.open_more(began, None).is_none());
+        }
+        // A later batch does not inherit the permission to prepare extra files.
+        drop(still_busy);
+        budget.configure(256, 4096, true);
+        assert_eq!(budget.objects(), None);
+        assert!(budget.open_more(began, None).is_none());
+    }
+}
 #[tokio::test(start_paused = true)]
 async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     let start = |fixed, ceiling| {
