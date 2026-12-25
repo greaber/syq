@@ -161,6 +161,23 @@ class RandomCopiesTests(unittest.TestCase):
             for message in ("b'a' is missing", "again: b'b' is missing", "outside"):
                 self.assert_found(message, wrong)
 
+    def test_either_of_two_sources_of_a_name_may_arrive_once_the_other_is_gone(self):
+        src = self.seen("src", a__x=b"first", b__x=b"second")
+        op = self.copy(sources=[("name", b"a/x"), ("in", b"b")])
+        judge, model = self.judge(op, src, {}), expect(op, src, {})
+        judge.execute, judge.say = lambda: (0, ""), lambda text: None
+        fault = Fault(SimpleNamespace(rng=None))
+        fault.touched, fault.versions = set(), {}
+        for gone, contents in ((b"b/x", b"first"), (b"a/x", b"second")):
+            left = {path: seen for path, seen in src.items() if path != gone}
+            copied = self.seen(f"without {gone}", x=contents)
+            judge.look = lambda: (left, copied, {})
+            with self.subTest(gone):
+                self.assertEqual(judge.judge_changes(model, fault, 0)[1], [])
+        neither = self.seen("neither", x=b"third")
+        judge.look = lambda: (src, neither, {})
+        self.assert_found("b'x' is no version of b'a/x' or b'b/x'", judge.judge_changes(model, fault, 0)[1])
+
     def test_what_has_not_struck_when_the_command_ends_never_does(self):
         struck = []
         fault = Fault(SimpleNamespace(rng=None))
