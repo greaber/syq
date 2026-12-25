@@ -249,8 +249,9 @@ done
 case "$action" in
   setup)
     cat >&2 <<'EOF'
-setup: done. To use the pinned tools in a shell, run:
+setup: done. To use the pinned tools in a shell and run the Rust tests:
   eval "$(scripts/setup.sh env)"
+  scripts/test.py
 EOF
     ;;
   env)

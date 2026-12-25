@@ -11,10 +11,13 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
+from test_network import container
 from tooling import ForwardSignals
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
@@ -66,6 +69,26 @@ def create_bucket(binary, children):
     checks.create_fixture_bucket(60, children.check)
 
 
+def linux_checks(binary, server, children):
+    # Join the server's loopback-only network. Neither process has a route to
+    # the host or the Internet. No Docker socket or host ports are needed.
+    with tempfile.TemporaryDirectory(prefix="syq-s3-") as work:
+        directory = Path(work)
+        directory.chmod(0o755)
+        source = Path(binary).resolve(strict=True)
+        python = Path(sys.executable).resolve()
+        mounts = [(source, "/candidate")]
+        if not python.is_relative_to("/usr/bin"):
+            mounts.append((python.parent.parent, python.parent.parent))
+        options = ["-e", "AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000"]
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION",
+                     "AWS_EC2_METADATA_DISABLED", "SYQ_TEST_BUCKET", "SYQ_S3_TEST_TIMEOUT"):
+            options.extend(["-e", name])
+        command = container(directory, mounts=mounts, network=f"container:{server}", options=options)
+        status, _ = children.run(*command, str(python), "-B", __file__, "--inside", "/candidate")
+        return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -73,7 +96,14 @@ def main():
     mode.add_argument("--cleanup-stale", action="store_true",
                       help="remove test containers whose PID has exited in this host boot "
                            "and PID namespace, then exit")
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.inside:
+        if [name for _, name in socket.if_nameindex()] != ["lo"]:
+            raise SystemExit("S3 checks require an isolated loopback interface")
+        children = ForwardSignals()
+        create_bucket(args.binary, children)
+        os.execv(sys.executable, [sys.executable, "tests/object-storage/run.py", args.binary])
     scope = pid_scope()
     labels = ["syq.ephemeral=true", "syq.script=test-s3.py"]
     if scope:
@@ -94,12 +124,14 @@ def main():
         os.environ.pop(name, None)
     children = ForwardSignals()
     container = None
+    linux = sys.platform == "linux"
+    network = ["--network", "none"] if linux else ["-p", "127.0.0.1::9000"]
     try:
         labels.extend([f"syq.pid={os.getpid()}", f"syq.created_at={int(time.time())}"])
         label_args = [arg for label in labels for arg in ("--label", label)]
         status, output = children.run(
             "docker", "run", "--detach", "--rm", *label_args, "--tmpfs", "/data:rw,size=2g",
-            "-p", "127.0.0.1::9000", "-e", f"MINIO_ROOT_USER={os.environ['AWS_ACCESS_KEY_ID']}",
+            *network, "-e", f"MINIO_ROOT_USER={os.environ['AWS_ACCESS_KEY_ID']}",
             "-e", f"MINIO_ROOT_PASSWORD={os.environ['AWS_SECRET_ACCESS_KEY']}", IMAGE,
             "server", "/data", capture=True, stop=False)
         if status == 0:
@@ -107,6 +139,8 @@ def main():
         children.check()
         if status:
             return status
+        if linux:
+            return linux_checks(binary, container, children)
         status, port = children.run(
             "docker", "inspect", "--format",
             '{{(index (index .NetworkSettings.Ports "9000/tcp") 0).HostPort}}', container,

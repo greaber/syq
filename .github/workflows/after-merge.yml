@@ -24,6 +24,7 @@ on:
       - "scripts/setup.sh"
       - "scripts/test-real-ssh.py"
       - "scripts/test-s3.py"
+      - "scripts/test_network.py"
       - "scripts/tooling.py"
       - ".github/workflows/after-merge.yml"
       - ".github/workflows/real-ssh-and-s3.yml"

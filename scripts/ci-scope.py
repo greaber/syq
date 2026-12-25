@@ -336,6 +336,10 @@ def classify(paths, preparation_only):
                 native = True
         elif matches(path, "src/*macos*", "crates/*macos*", "tests/macos*"):
             native = macos = True
+        elif path in ("scripts/test.py", "scripts/test_network.py"):
+            native = path_tooling = True
+            if path == "scripts/test_network.py":
+                python_sdk = True
         elif path == ".config/nextest.toml":
             native = macos = True
         elif matches(path, "rust-toolchain.toml", "build.rs", "src/*", "crates/*", "tests/*.rs", "schemas/*"):
