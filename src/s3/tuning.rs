@@ -101,15 +101,6 @@ mod relief;
 /// The bytes that a new connection usually sends in its first round trip.
 pub(super) const FIRST_TRIP: u64 = 14_600;
 
-/// How much of an upload can share HTTP/2 connections.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TinyUploads {
-    /// Most of the first requests can share, but others may need HTTP/1.1.
-    Most,
-    /// Every file in the plan fits in the first round trip.
-    All,
-}
-
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
 pub(super) const INITIAL_REQUESTS: usize = 32;
@@ -418,7 +409,7 @@ impl Tuning {
     }
     /// Open connections for so many requests, which will be sent at once when the
     /// first ones are answered.
-    pub fn expect(&self, requests: usize, tiny: Option<TinyUploads>) {
+    pub fn expect(&self, requests: usize, tiny: Option<impl Iterator<Item = u64>>) {
         let requests = requests.min(self.request_capacity());
         if let Some(tiny) = tiny {
             self.control.ahead.expect_tiny(requests, tiny);

@@ -39,8 +39,8 @@ tokio::task_local! {
     static HTTP1: (Authority, Mutex<Option<Box<Stream>>>);
 }
 
-/// Whole-object reads, their comparison HEADs and buffered PutObject
-/// calls opt in. Ranges and streamed uploads stay on the ordinary path.
+/// Whole-object reads, buffered PutObject calls and their comparison HEADs
+/// opt in. Ranges and streamed uploads stay on the ordinary path.
 pub(in crate::s3) fn whole_object<F: Future>(
     size: u64,
     call: F,

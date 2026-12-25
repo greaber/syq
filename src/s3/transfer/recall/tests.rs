@@ -5,24 +5,6 @@ use std::sync::Mutex;
 
 const NOW: i64 = 1_790_000_000;
 
-#[test]
-fn only_an_entirely_tiny_plan_can_use_the_extra_connections() {
-    use tuning::TinyUploads::{All, Most};
-
-    let files = std::iter::repeat_n(4096, FIRST);
-    assert_eq!(tiny_uploads(256, 256, files.clone()), Some(All));
-    let bounds = [1, tuning::FIRST_TRIP];
-    assert_eq!(tiny_uploads(2, 2, bounds.into_iter()), Some(All));
-    for other in [0, tuning::FIRST_TRIP + 1] {
-        let mixed = files.clone().chain([other]);
-        assert_eq!(tiny_uploads(256, 256, mixed), Some(Most));
-    }
-    let sizes = [1, tuning::FIRST_TRIP, 4096, 0];
-    assert_eq!(tiny_uploads(4, 3, sizes.into_iter()), Some(Most));
-    assert_eq!(tiny_uploads(4, 2, [1, 4096, 0, 0].into_iter()), None);
-    assert_eq!(tiny_uploads(0, 0, std::iter::empty()), None);
-}
-
 fn entry(key: &str) -> Entry {
     Entry {
         key: key.into(),

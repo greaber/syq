@@ -100,7 +100,7 @@ impl Ahead {
         count: usize,
     ) {
         assert!(count <= FEW);
-        self.expect_tiny(FEW + count, TinyUploads::Most);
+        self.expect_tiny(FEW + count, std::iter::repeat_n(1, FEW + count));
         self.asked(to);
         self.connected(to, Duration::from_secs(1));
         let group = {
@@ -401,6 +401,35 @@ fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
 }
 
 #[test]
+fn sharing_the_checks_needs_room_for_every_upload() {
+    let ahead = ahead(ANY);
+    let files = std::iter::repeat_n(4096, 4096);
+    let batch = 256;
+    for (extra, share) in [
+        (vec![1, FIRST_TRIP], true),
+        (vec![FIRST_TRIP + 1], false),
+        (vec![0; FEW], true),
+        (vec![0; FEW + 1], false),
+    ] {
+        ahead.expect_tiny(batch, files.clone().chain(extra));
+        assert_eq!(ahead.share_upload_checks(), share);
+    }
+
+    let no_scan = || std::iter::from_fn(|| panic!("no need to inspect the plan"));
+    ahead.expect_tiny(2 * FEW, no_scan());
+    assert!(!ahead.share_upload_checks());
+    ahead.expect_tiny(2 * FEW + 1, files.clone());
+    assert!(ahead.share_upload_checks());
+
+    // For example, --into-existing checks the placement first.
+    let to = http::Uri::from_static("https://example.test/");
+    ahead.asked(&to);
+    ahead.connected(&to, Duration::from_millis(100));
+    ahead.expect_tiny(batch, no_scan());
+    assert!(!ahead.share_upload_checks());
+}
+
+#[test]
 fn all_tiny_uploads_can_share_every_connection_after_the_first_few() {
     for count in [FEW - 1, FEW, FEW + 1, 255, 256] {
         let together = Together::new(
@@ -421,7 +450,7 @@ fn all_tiny_uploads_can_share_every_connection_after_the_first_few() {
 /// want HTTP/2. If the service only speaks HTTP/1.1, all are usable there.
 #[tokio::test]
 async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
-    const COUNT: usize = FEW + 4;
+    const COUNT: usize = 2 * FEW + 4;
     for (supports_h2, fast) in [(true, true), (false, true), (true, false)] {
         let (mut config, trust) = certified();
         if !supports_h2 {
@@ -434,7 +463,7 @@ async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
             .unwrap();
         let ahead = ahead(ANY);
         let _client = http_client_for(ahead.clone(), Some(trust.clone()), false);
-        ahead.expect_tiny(COUNT, TinyUploads::All);
+        ahead.expect_tiny(COUNT, std::iter::repeat_n(4096, COUNT));
         ahead.asked(&to);
         ahead.connected(&to, Duration::from_secs(1));
         let group = ahead.state.lock().unwrap().together.clone().unwrap();
@@ -559,7 +588,7 @@ async fn http1_can_use_pending_handshakes_after_negotiation() {
     let other = http::Uri::from_static("https://storage.example:8443/");
     let ahead = ahead(ANY);
     let _open = counted(&ahead);
-    ahead.expect_tiny(FEW + 4, TinyUploads::Most);
+    ahead.expect_tiny(FEW + 4, std::iter::repeat_n(1, FEW + 4));
     ahead.asked(&to);
     ahead.connected(&to, FAR);
     for _ in 0..FEW {

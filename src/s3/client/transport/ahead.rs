@@ -18,7 +18,7 @@ use super::{
     super::super::diagnostics, multiplex::Socket, pool, uses_http2, Connecting, Stream,
     CONNECT_TIMEOUT,
 };
-use crate::s3::tuning::TinyUploads;
+use crate::s3::tuning::FIRST_TRIP;
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use std::{
@@ -43,6 +43,14 @@ struct GoOn {
     share: Option<TinyUploads>,
 }
 const FEW: usize = 32;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TinyUploads {
+    /// Most of the first requests can share.
+    Most,
+    /// All objects fit in one trip. The first few connections can
+    /// handle any empty objects, which still use HTTP/1.1.
+    All,
+}
 /// If requests are sure to need them, and if not.
 const SURE: GoOn = GoOn {
     few: FEW,
@@ -205,9 +213,8 @@ impl fmt::Debug for Turn {
 }
 impl Turn {
     /// Each HTTP/2 connection has its own send window. When all the
-    /// uploads can share, use as many windows as we have ready. Keep
-    /// the first few for checks over HTTP/1.1, and half the connections
-    /// when larger files or directory markers may also need them.
+    /// files are tiny, use the windows of all but the first few.
+    /// Otherwise, keep half the connections for HTTP/1.1.
     pub(super) fn shares(&self) -> bool {
         let first = match self.0.go_on.share {
             None => return false,
@@ -317,7 +324,24 @@ impl Ahead {
         self.prepare(requests, SURE);
     }
     /// Many of the requests will upload a file small enough for HTTP/2.
-    pub fn expect_tiny(&self, requests: usize, tiny: TinyUploads) {
+    pub fn expect_tiny(&self, requests: usize, mut sizes: impl Iterator<Item = u64>) {
+        // The first few connections can take an empty file or directory
+        // marker each. Check the whole plan before giving up any more
+        // HTTP/1.1 connections: large files can follow a long run of tiny
+        // ones. Skip that scan when both splits are the same, or when
+        // an earlier request means the listing won't negotiate HTTP/2
+        // for the checks that can come before the first PUT.
+        let mut empty = 0;
+        let tiny = if requests > 2 * FEW
+            && self.round().is_none()
+            && sizes.all(|size| {
+                empty += usize::from(size == 0);
+                empty <= FEW && size <= FIRST_TRIP
+            }) {
+            TinyUploads::All
+        } else {
+            TinyUploads::Most
+        };
         self.prepare(
             requests,
             GoOn {
@@ -325,6 +349,11 @@ impl Ahead {
                 ..SURE
             },
         );
+    }
+    /// Share the comparison requests too when we keep fewer
+    /// connections for HTTP/1.1.
+    pub fn share_upload_checks(&self) -> bool {
+        self.state.lock().unwrap().go_on.share == Some(TinyUploads::All)
     }
     /// So many may be.
     pub fn may_expect(&self, requests: usize) {

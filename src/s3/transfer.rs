@@ -2109,17 +2109,24 @@ impl Engine {
     async fn upload_head(
         &self,
         key: &str,
+        size: u64,
         ask_checksums: bool,
         unresolved: Option<usize>,
     ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
         let permit = self.tuning.requests.acquire().await;
-        let head = || {
-            client::head_output(
+        let shared = self.tuning.ahead().share_upload_checks();
+        let head = || async {
+            let check = client::head_output(
                 &self.client,
                 &self.options.bucket,
                 key,
                 ask_checksums.then_some(&self.checksum_unsupported),
-            )
+            );
+            if shared {
+                client::whole_object(size, check).await
+            } else {
+                check.await
+            }
         };
         // On an upload-only role, let the first comparison discover whether it
         // can read checksums before a batch of uploads all try the same probe.
@@ -2218,7 +2225,7 @@ impl Engine {
                     && discovery::trusts_absence(&self.args)
             });
             clock = self.tuning.service_clock();
-            self.upload_head(&source.key, ask_checksums, unresolved)
+            self.upload_head(&source.key, source.object_size(), ask_checksums, unresolved)
                 .await?
         };
         let existing = head
@@ -2532,7 +2539,9 @@ impl Engine {
                 let seen = || self.seen.get()?.current(&source.key, true);
                 if same_contents && head.is_none() && seen().is_none() {
                     clock = self.tuning.service_clock();
-                    let head = self.upload_head(&source.key, false, None).await?;
+                    let head = self
+                        .upload_head(&source.key, source.object_size(), false, None)
+                        .await?;
                     let object = head
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
@@ -6427,6 +6436,36 @@ mod tests {
         drop(rest);
     }
 
+    #[tokio::test]
+    async fn upload_comparisons_share_only_when_the_batch_uses_more_http2_connections() {
+        #[derive(Clone, Debug)]
+        struct Missing(bool);
+        impl HttpConnector for Missing {
+            fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+                assert_eq!(client::using_small_object_pool(), self.0);
+                HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                    404u16.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                )))
+            }
+        }
+
+        let mut engine = engine(&["cp", "local", "--to", "s3://bucket", "--as", "object"]);
+        for (size, shared) in [(4096, true), (crate::s3::tuning::FIRST_TRIP + 1, false)] {
+            engine
+                .tuning
+                .expect(256, Some(std::iter::repeat_n(4096, 255).chain([size])));
+            engine.client = client::throttling_tests::client(Missing(shared));
+            for checksums in [true, false] {
+                assert!(engine
+                    .upload_head("tiny", 4096, checksums, None)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+        }
+    }
+
     /// Refuses the first request, and finds nothing for the others.
     #[derive(Debug, Clone, Default)]
     struct RefusesFirst(Arc<std::sync::atomic::AtomicUsize>);
@@ -6463,7 +6502,7 @@ mod tests {
         ]);
         let service = RefusesFirst::default();
         engine.client = client::throttling_tests::client(service.clone());
-        let heads = ["a", "b", "c", "d"].map(|key| engine.upload_head(key, true, None));
+        let heads = ["a", "b", "c", "d"].map(|key| engine.upload_head(key, 8, true, None));
         let heads = futures_util::future::join_all(heads);
         tokio::pin!(heads);
         assert!(futures_util::poll!(&mut heads).is_pending());
@@ -6539,14 +6578,17 @@ mod tests {
                 assert!(engine.seen.set(seen.into()).is_ok());
             }
             assert!(!engine.recall_uploads(&plan).await.unwrap());
-            (engine.tuning.ahead().expected(), plan)
+            let ahead = engine.tuning.ahead();
+            (ahead.expected(), plan, ahead.share_upload_checks())
         };
         add(0..10, 1);
         assert_eq!(expected("--no-progress").await.0, 10);
         assert_eq!(expected("--dry-run").await.0, 0);
         add(10..300, 1);
-        let (all, plan) = expected("--no-progress").await;
+        let (all, plan, checks) = expected("--no-progress").await;
         assert_eq!(all, 256);
+        assert!(checks);
+        assert!(!expected("--compare=hash").await.2);
         for (extra, connections) in [
             ("--performance-tuning=s3-requests=40", 40),
             ("--performance-tuning=s3-objects=40", 40),
@@ -6554,7 +6596,9 @@ mod tests {
             // These start with fewer requests.
             ("--s3-endpoint=https://t3.storage.dev", 64),
         ] {
-            assert_eq!(expected(extra).await.0, connections, "{extra}");
+            let (opened, _, checks) = expected(extra).await;
+            assert_eq!(opened, connections, "{extra}");
+            assert!(!checks, "{extra}");
         }
 
         // An earlier copy has sent most of them. Pruning lists everything later.
@@ -6585,8 +6629,12 @@ mod tests {
 
         // A few large files among them change nothing. Without small ones, fewer are
         // in progress at once.
+        add(300..301, 0);
+        assert!(expected("--no-progress").await.2);
         add(300..301, 20 << 20);
-        assert_eq!(expected("--no-progress").await.0, 256);
+        let (opened, _, checks) = expected("--no-progress").await;
+        assert_eq!(opened, 256);
+        assert!(!checks);
         add(0..300, 2 << 20);
         assert_eq!(expected("--no-progress").await.0, 32);
     }
