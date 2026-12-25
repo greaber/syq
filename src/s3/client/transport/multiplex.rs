@@ -5,9 +5,8 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    certificates, http1, pool, BoxError, CaptureSmithyConnection, Connect, ConnectTimedOut,
-    ConnectionMetadata, ConnectorError, HttpResponse, HttpsConnector, SdkBody, Service, Stream,
-    TokioIo, CONNECT_TIMEOUT,
+    connect_to, http1, pool, BoxError, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
+    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -20,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     task::{ready, Context, Poll},
     time::Duration,
@@ -141,7 +140,7 @@ fn eligible(request: &Request<SdkBody>) -> bool {
 #[derive(Debug)]
 pub(super) struct Pools {
     connect: Connect,
-    tls: OnceLock<Arc<rustls::ClientConfig>>,
+    pub(super) tls: Config,
     origins: Mutex<HashMap<Authority, Arc<Mutex<Origin>>>>,
 }
 
@@ -221,7 +220,7 @@ impl Pools {
     pub(super) fn new(connect: Connect) -> Self {
         Self {
             connect,
-            tls: OnceLock::new(),
+            tls: Config::default(),
             origins: Mutex::default(),
         }
     }
@@ -303,16 +302,20 @@ impl Pools {
         Some(turn)
     }
 
-    async fn open(&self, uri: Uri) -> Result<Stream, BoxError> {
-        let config = certificates(&self.connect.https).await?;
-        let tls = self.tls.get_or_init(|| {
-            let mut config = (*config).clone();
-            config.alpn_protocols.insert(0, b"h2".to_vec());
-            Arc::new(config)
-        });
-        HttpsConnector::from((self.connect.tcp.clone(), tls.clone()))
-            .call(uri)
-            .await
+    async fn open(&self, uri: Uri) -> Result<(Stream, Duration), BoxError> {
+        if let Some((ready, cost)) = self.connect.ahead.shared(&uri) {
+            if let Some(stream) = ready.await {
+                return Ok((stream, cost));
+            }
+        }
+        let stream = connect_to(
+            uri,
+            self.connect.tcp.clone(),
+            self.connect.https.clone(),
+            Some(self.tls.clone()),
+        )
+        .await?;
+        Ok((stream, Duration::ZERO))
     }
 }
 
@@ -368,7 +371,7 @@ impl Turn {
         }
         if let Some(pools) = &self.opening {
             let started = Instant::now();
-            let stream =
+            let (stream, prepared) =
                 tokio::time::timeout(CONNECT_TIMEOUT, Box::pin(pools.open(request.uri().clone())))
                     .await
                     .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))?
@@ -393,7 +396,7 @@ impl Turn {
             )
             .await
             .map_err(|_| ConnectorError::timeout(ConnectTimedOut.into()))??;
-            Origin::add(&self.origin, socket.clone(), started.elapsed());
+            Origin::add(&self.origin, socket.clone(), prepared + started.elapsed());
             self.opening = None;
             self.socket = Some(socket);
         }

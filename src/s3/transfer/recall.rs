@@ -244,8 +244,14 @@ impl Engine {
                     || self.same_upload(source, false)
             })
         };
-        let sent = first.iter().filter(sent).take(most).count();
-        self.tuning.expect(sent.min(limit.unwrap_or(sent)));
+        let mut tiny = self.authorization.is_none();
+        let sent = first
+            .iter()
+            .filter(sent)
+            .take(most.min(limit.unwrap_or(most)))
+            .inspect(|source| tiny &= (1..=tuning::FIRST_TRIP).contains(&source.object_size()))
+            .count();
+        self.tuning.expect(sent, tiny);
     }
     /// Have a few connections opened for the objects that a listing is about to show, none of
     /// which are here yet.

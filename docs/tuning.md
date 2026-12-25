@@ -109,6 +109,7 @@ files. A download of one source from a distant service to a new directory
 can open up to 16 while it lists the source, or fewer if you allow fewer
 requests or objects. It opens none in advance if you limit the bandwidth.
 These connections can open before syq knows whether the service offers HTTP/2.
+For a batch of small uploads, syq can use some of them for HTTP/2.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that

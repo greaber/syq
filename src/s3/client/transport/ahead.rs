@@ -2,7 +2,7 @@
 //!
 //! Over HTTPS, a new connection takes two round trips before it can send a
 //! request. An upload starts by asking what is there already, and then sends many
-//! files at once, each on a connection of its own. A download first lists what there
+//! files at once. Small uploads can share HTTP/2 connections. A download first lists what there
 //! is to fetch. So the connections can be opened while it waits for the answers to its
 //! questions. That is only worth it if the service is some way off, which the first one shows.
 //!
@@ -14,7 +14,7 @@
 //!
 //! A download may find little to fetch. So it has only a few opened, and none of them goes
 //! on unless all handshakes fit into the round trip that the listing takes anyway.
-use super::{super::super::diagnostics, pool, Connecting, Stream};
+use super::{super::super::diagnostics, pool, Connecting, Connection, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use std::{
@@ -36,14 +36,20 @@ const FAR: Duration = Duration::from_millis(5);
 struct GoOn {
     few: usize,
     rounds: u32,
+    share: bool,
 }
 const FEW: usize = 32;
 /// If requests are sure to need them, and if not.
 const SURE: GoOn = GoOn {
     few: FEW,
     rounds: 2,
+    share: false,
 };
-const UNSURE: GoOn = GoOn { few: 0, rounds: 1 };
+const UNSURE: GoOn = GoOn {
+    few: 0,
+    rounds: 1,
+    share: false,
+};
 /// About how much more a TLS handshake sends than it takes to connect.
 const HANDSHAKE: u32 = 60;
 /// How long an unused connection may wait for a request, or a request for one that is
@@ -131,6 +137,8 @@ struct Seen {
     /// ready to be used.
     went_on: Vec<usize>,
     ready: Vec<Option<Instant>>,
+    /// Time spent opening connections that negotiated HTTP/2.
+    shared: Vec<Option<Duration>>,
 }
 impl Together {
     fn new(connections: usize, go_on: GoOn, round: Duration) -> Arc<Self> {
@@ -144,6 +152,7 @@ impl Together {
             spaced: false,
             went_on: Vec::with_capacity(connections),
             ready: vec![None; connections],
+            shared: vec![None; connections],
         };
         let seen = Mutex::new(seen);
         Arc::new(Self {
@@ -188,6 +197,14 @@ impl fmt::Debug for Turn {
     }
 }
 impl Turn {
+    /// Offer HTTP/2 on the last quarter. At the usual start of 256, that
+    /// fits the pool for up to 4,096 simultaneous requests. Keep the
+    /// others, including the first few on a slow path, for HTTP/1.1.
+    pub(super) fn shares(&self) -> bool {
+        let n = self.0.go.len();
+        self.0.go_on.share && self.1 >= FEW.max(n - n / 4)
+    }
+
     /// The connection is opened now. Tasks may run in another order than they were made.
     pub fn starts(&self) {
         let started = &mut self.0.seen.lock().unwrap().started;
@@ -224,11 +241,15 @@ impl Drop for Opening {
 }
 /// The service has accepted it, but it has not gone through TLS.
 pub(super) const THERE: u8 = 1;
+const SHARED: u8 = 3;
 impl Opening {
-    /// How far it has got: not there yet, `THERE`, or ready to be used.
+    /// How far it has got: not there yet, `THERE`, ready for HTTP/1.1, or `SHARED`.
     fn stage(&self) -> u8 {
         let Turn(together, place) = &self.1;
         let seen = together.seen.lock().unwrap();
+        if seen.shared[*place].is_some() {
+            return SHARED;
+        }
         u8::from(seen.there[*place].is_some()) + u8::from(seen.ready[*place].is_some())
     }
 }
@@ -252,13 +273,25 @@ impl Ahead {
     }
     /// So many requests will be sent at once when the next ones are answered.
     pub fn expect(&self, requests: usize) {
-        let mut state = self.state.lock().unwrap();
-        (state.wanted, state.go_on) = (requests, SURE);
+        self.prepare(requests, SURE);
+    }
+    /// Many of the requests will upload a file small enough for HTTP/2.
+    pub fn expect_tiny(&self, requests: usize) {
+        self.prepare(
+            requests,
+            GoOn {
+                share: true,
+                ..SURE
+            },
+        );
     }
     /// So many may be.
     pub fn may_expect(&self, requests: usize) {
+        self.prepare(requests, UNSURE);
+    }
+    fn prepare(&self, requests: usize, go_on: GoOn) {
         let mut state = self.state.lock().unwrap();
-        (state.wanted, state.go_on) = (requests, UNSURE);
+        (state.wanted, state.go_on) = (requests, go_on);
     }
     /// How long a round trip to the service took for the first connection.
     pub fn round(&self) -> Option<Duration> {
@@ -349,6 +382,32 @@ impl Ahead {
             self.open(&mut state);
         }
     }
+    /// Only take a connection that has already negotiated HTTP/2. Keep the
+    /// handshake time for deciding how long to wait for other connections.
+    pub(super) fn shared(&self, to: &http::Uri) -> Option<(Opening, Duration)> {
+        let mut state = self.state.lock().unwrap();
+        if !state.leads(to) {
+            return None;
+        }
+        let (position, cost) =
+            state
+                .unused
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, (_, opening))| {
+                    if !opening.1.shares() {
+                        return None;
+                    }
+                    let Turn(together, place) = &opening.1;
+                    let seen = together.seen.lock().unwrap();
+                    seen.shared[*place].map(|cost| (i, cost))
+                })?;
+        state
+            .unused
+            .remove(position)
+            .map(|(_, opening)| (opening, cost))
+    }
     /// A request needs a connection to `to`. Returns the one that has got furthest of
     /// those that were opened ahead, if any has got to the `least` stage. The service may
     /// have refused some, and others may be stuck.
@@ -358,7 +417,11 @@ impl Ahead {
             return None;
         }
         let stages = state.unused.iter().map(|(_, opening)| opening.stage());
-        let furthest = stages.enumerate().rev().max_by_key(|(_, stage)| *stage);
+        let furthest = stages
+            .enumerate()
+            .rev()
+            .filter(|(_, stage)| *stage != SHARED)
+            .max_by_key(|(_, stage)| *stage);
         let furthest = furthest.filter(|(_, stage)| *stage >= least);
         let Some((_, opening)) = furthest.and_then(|(place, _)| state.unused.remove(place)) else {
             state.opened += 1;
@@ -386,15 +449,20 @@ impl Ahead {
         for place in 0..missing {
             let turn = Turn(together.clone(), place);
             let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
+            let since = Instant::now();
             let opening = tokio::spawn(async move {
                 let opened = opening.await;
-                let ready = opened.is_ok().then(Instant::now);
-                together.seen.lock().unwrap().ready[place] = ready;
+                if let Ok(stream) = &opened {
+                    let now = Instant::now();
+                    let mut seen = together.seen.lock().unwrap();
+                    seen.ready[place] = Some(now);
+                    if stream.connected().is_negotiated_h2() {
+                        seen.shared[place] = Some(now.duration_since(since));
+                    }
+                }
                 opened
             });
-            state
-                .unused
-                .push_back((Instant::now(), Opening(opening, turn)));
+            state.unused.push_back((since, Opening(opening, turn)));
         }
         // The copy may turn out not to need them.
         let (ahead, kept) = (Arc::downgrade(self), self.kept);

@@ -349,6 +349,58 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
     assert!(*ready.0.lock().unwrap() <= CONNECTIONS + 1);
 }
 
+/// A check may need HTTP/1.1 at the same time that the small uploads
+/// want HTTP/2. If the service only speaks HTTP/1.1, all are usable there.
+#[tokio::test]
+async fn small_uploads_reuse_the_connections_that_negotiated_http2() {
+    const COUNT: usize = FEW + 4;
+    for supports_h2 in [true, false] {
+        let (mut config, trust) = certified();
+        if !supports_h2 {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("https://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let ahead = ahead(ANY);
+        let _client = http_client_for(ahead.clone(), Some(trust), false);
+        ahead.expect_tiny(COUNT);
+        ahead.asked(&to);
+        ahead.connected(&to, Duration::from_secs(1));
+        let group = ahead.state.lock().unwrap().together.clone().unwrap();
+        // Let all finish TLS independently of how quickly they connected.
+        group.go.iter().for_each(Notify::notify_one);
+        let accept = async {
+            let mut handshakes = Vec::new();
+            for _ in 0..COUNT {
+                handshakes.push(tls.accept(listener.accept().await.unwrap().0));
+            }
+            futures_util::future::try_join_all(handshakes)
+                .await
+                .unwrap()
+        };
+        let _peers = tokio::time::timeout(Duration::from_secs(10), accept)
+            .await
+            .unwrap();
+        assert!(ahead
+            .shared(&http::Uri::from_static("https://elsewhere/"))
+            .is_none());
+        let shared = if supports_h2 { COUNT - FEW } else { 0 };
+        for _ in shared..COUNT {
+            let stream = ahead.take(&to, THERE).unwrap().await.unwrap();
+            assert!(!stream.connected().is_negotiated_h2());
+        }
+        assert!(ahead.take(&to, 0).is_none());
+        for _ in 0..shared {
+            let (opening, _) = ahead.shared(&to).unwrap();
+            assert!(opening.await.unwrap().connected().is_negotiated_h2());
+        }
+        assert_eq!(unused(&ahead), 0);
+    }
+}
+
 /// Counts the connections that `ahead` opens and has not given up. They never get ready.
 fn counted(ahead: &Ahead) -> Arc<()> {
     let count = Arc::new(());

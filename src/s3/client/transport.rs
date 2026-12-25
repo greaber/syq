@@ -30,7 +30,8 @@ use hyper_util::{
     client::legacy::{
         self,
         connect::{
-            capture_connection, dns::Name, CaptureConnection, HttpConnector as TcpConnector,
+            capture_connection, dns::Name, CaptureConnection, Connection,
+            HttpConnector as TcpConnector,
         },
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -72,13 +73,15 @@ pub(in crate::s3) fn http_client_for(
 ) -> SharedHttpClient {
     let connect = Connect::new(ahead.clone(), tls, short_of_memory);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
+    let small = Arc::new(multiplex::Pools::new(connect.clone()));
+    let http2 = small.tls.clone();
     ahead.opens_with(move |to, turn| {
-        let turn = Some(turn);
+        let offer = turn.shares().then(|| http2.clone());
         let tcp = Tcp {
-            turn,
+            turn: Some(turn),
             ..tcp.clone()
         };
-        within_time(connect_to(to, tcp, https.clone()))
+        within_time(connect_to(to, tcp, https.clone(), offer))
     });
     let pool = |idle: usize| {
         legacy::Client::builder(TokioExecutor::new())
@@ -90,7 +93,7 @@ pub(in crate::s3) fn http_client_for(
         usual: pool(usize::MAX),
         apart: pool(usize::MAX),
         fresh: pool(0),
-        small: Arc::new(multiplex::Pools::new(connect)),
+        small,
         ahead,
     })
 }
@@ -265,6 +268,7 @@ impl std::fmt::Display for ConnectTimedOut {
 impl Error for ConnectTimedOut {}
 
 type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Config = Arc<OnceLock<Arc<rustls::ClientConfig>>>;
 type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 
 /// Connects within `CONNECT_TIMEOUT`, TLS included, unless there is a connection
@@ -272,7 +276,7 @@ type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
 #[derive(Clone, Debug)]
 struct Connect {
     tcp: Tcp,
-    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+    https: Config,
     ahead: Arc<Ahead>,
 }
 impl Connect {
@@ -298,7 +302,8 @@ fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
 async fn connect_to(
     uri: http::Uri,
     mut tcp: Tcp,
-    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+    https: Config,
+    http2: Option<Config>,
 ) -> Result<Stream, BoxError> {
     match uri.scheme() {
         Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
@@ -311,7 +316,16 @@ async fn connect_to(
         }
         None => return Err(std::io::Error::other("missing scheme").into()),
     }
-    let tls = certificates(&https).await?;
+    let mut tls = certificates(&https).await?;
+    if let Some(http2) = http2 {
+        tls = http2
+            .get_or_init(|| {
+                let mut config = (*tls).clone();
+                config.alpn_protocols.insert(0, b"h2".to_vec());
+                Arc::new(config)
+            })
+            .clone();
+    }
     HttpsConnector::from((tcp, tls)).call(uri).await
 }
 
@@ -352,7 +366,8 @@ impl Service<http::Uri> for Connect {
             let any = async {
                 while let Some(one) = opening {
                     if let Some(mut stream) = one.await {
-                        if is_open(&mut stream) {
+                        // We may have taken it before TLS chose the protocol.
+                        if !stream.connected().is_negotiated_h2() && is_open(&mut stream) {
                             return Some(stream);
                         }
                     }
@@ -364,7 +379,7 @@ impl Service<http::Uri> for Connect {
             if let Ok(Some(stream)) = tokio::time::timeout(ahead.kept, any).await {
                 return Ok(stream);
             }
-            connect_to(uri, tcp, https).await
+            connect_to(uri, tcp, https, None).await
         };
         within_time(pool::open(connect, started))
     }
