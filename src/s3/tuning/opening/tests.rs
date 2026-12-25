@@ -500,14 +500,19 @@ async fn only_fast_shared_uploads_get_more_room() {
     let round = Duration::from_millis(150);
     let replies = full * 5 / 8;
     let enough = replies - replies / 8;
-    for (shared, finished, files, duration, rate, ceiling, grows) in [
-        (enough, true, 30_000, 0.15, 26_000., full + 50, true),
-        (enough - 1, true, 30_000, 0.15, 26_000., full + 50, false),
-        (enough, false, 30_000, 0.15, 26_000., full + 50, false),
-        (replies, true, 18_000, 0.15, 26_000., full + 50, false),
-        (replies, true, 30_000, 0.25, 26_000., full + 50, false),
-        (replies, true, 30_000, 0.15, 20_000., full + 50, false),
-        (replies, true, 30_000, 0.15, 26_000., full, false),
+    for (shared, finished, files, duration, rate, ceiling, busy, grows) in [
+        (enough, true, 30_000, 0.15, 26_000., full + 50, 2, true),
+        (enough - 1, true, 30_000, 0.15, 26_000., full + 50, 2, false),
+        (enough, false, 30_000, 0.15, 26_000., full + 50, 2, false),
+        (replies, true, 18_000, 0.15, 26_000., full + 50, 2, false),
+        (replies, true, 30_000, 0.25, 26_000., full + 50, 2, false),
+        (replies, true, 30_000, 0.15, 20_000., full + 50, 2, false),
+        (replies, true, 30_000, 0.15, 26_000., full, 2, false),
+        // Near the stream limit, taking another quarter of requests
+        // needs new connections and a longer run to pay for them.
+        (replies, true, 30_000, 0.15, 26_000., full + 50, 26, true),
+        (replies, true, 30_000, 0.15, 26_000., full + 50, 27, false),
+        (replies, true, 80_000, 0.15, 26_000., full + 50, 32, true),
     ] {
         let budget = new_budget(None, Some(ceiling));
         let began = Instant::now();
@@ -526,7 +531,7 @@ async fn only_fast_shared_uploads_get_more_room() {
             permit
                 .run(async {
                     sends("PUT");
-                    multiplexed();
+                    multiplexed(busy, 32);
                     if i >= shared {
                         // A retry had to go alone.
                         sends("PUT");
@@ -574,6 +579,43 @@ async fn only_fast_shared_uploads_get_more_room() {
     }
 }
 
+/// With one marker in twenty, more replies are needed
+/// after half the slots have answered to see that many shared PUTs.
+#[tokio::test(start_paused = true)]
+async fn directory_markers_do_not_end_a_promising_sample_early() {
+    let full = SMALL_OBJECTS;
+    let round = Duration::from_millis(300);
+    let began = Instant::now();
+    let mut opening = Opening::new(80_000, SIZE, round);
+    opening.shared_ceiling = full * 2;
+    opening.costs = Some((COST, COST));
+    took(&mut opening.uploads.first, began, &[0.3]);
+    paced(&mut opening.uploads.last, began, &[0.3], 13_500.);
+    tokio::time::advance(round).await;
+    for group in 0..16 {
+        tokio::time::advance(STEP).await;
+        for i in 0..128 {
+            opening.completed(if (group * 128 + i) % 20 != 0 {
+                Sharing::Room
+            } else {
+                Sharing::Alone
+            });
+        }
+        let now = Instant::now();
+        assert!(!opening.extend(full, full, now));
+        assert_eq!(opening.next(now, (full, began, full), None), full);
+    }
+    tokio::time::advance(STEP).await;
+    for i in 0..128 {
+        opening.completed(if (16 * 128 + i) % 20 != 0 {
+            Sharing::Room
+        } else {
+            Sharing::Alone
+        });
+    }
+    assert!(opening.extend(full, full, Instant::now()));
+}
+
 /// The request tuner opens the next quarter gradually. The service
 /// refuses a PUT after only the first step, then accepts the rest.
 #[tokio::test(start_paused = true)]
@@ -589,7 +631,7 @@ async fn recovery_does_not_inherit_extra_upload_slots() {
     took(&mut opening.uploads.first, began, &[0.15]);
     paced(&mut opening.uploads.last, began, &[0.15], 27_000.);
     for _ in 0..full {
-        opening.completed(true);
+        opening.completed(Sharing::Room);
     }
     budget.start(full, full, |c| c.opening = Some(opening));
     let mut held = Vec::new();
@@ -669,6 +711,43 @@ async fn recovery_counts_the_whole_flight_above_the_new_ceiling() {
     }
 }
 
+/// The service answers new PUTs before some refusals from the first burst.
+#[tokio::test(start_paused = true)]
+async fn later_successes_cannot_hide_queued_refusals() {
+    let full = SMALL_OBJECTS;
+    let raised = full + full / 4;
+    let round = Duration::from_millis(150);
+    let budget = new_budget(None, None);
+    let mut opening = Opening::new(120_000, SIZE, round);
+    opening.shared_ceiling = raised;
+    budget.start(raised, raised, |c| c.opening = Some(opening));
+    let mut held = Vec::new();
+    for _ in 0..raised {
+        held.push(budget.acquire().await);
+    }
+    tokio::time::advance(round).await;
+    let first = held.pop().unwrap();
+    answer(&first, 503);
+    for permit in held.drain(..2500) {
+        answer(&permit, 200);
+    }
+    let mut faster = Vec::new();
+    for _ in 0..2 {
+        for _ in 0..1400 {
+            faster.push(budget.acquire().await);
+        }
+        tokio::time::advance(round).await;
+        for permit in faster.drain(..) {
+            answer(&permit, 200);
+        }
+    }
+    assert!(budget.state.lock().unwrap().pressure.is_some());
+    for permit in &held {
+        answer(permit, 503);
+    }
+    assert_eq!(budget.limit(), 2500);
+}
+
 /// A new timing group starts without a change of limit. All the previous
 /// requests share, but none sent during this measurement do.
 #[tokio::test(start_paused = true)]
@@ -690,7 +769,7 @@ async fn a_new_sample_excludes_shared_puts_already_in_flight() {
         permit
             .run(async {
                 sends("PUT");
-                multiplexed();
+                multiplexed(2, 8);
             })
             .await;
         held.push(permit);
@@ -745,7 +824,7 @@ fn growth_needs_recent_sharing_and_timely_uploads() {
     opening.shared_ceiling = full * 2;
     took(&mut opening.uploads.first, now, &[0.15]);
     for _ in 0..full {
-        opening.completed(true);
+        opening.completed(Sharing::Room);
     }
     let fast = 27_000.;
     paced(&mut opening.uploads.last, now, &[0.15], fast);
@@ -758,7 +837,7 @@ fn growth_needs_recent_sharing_and_timely_uploads() {
     // The connection stops sharing, but answers are quick again.
     opening.look_anew();
     for _ in 0..ENOUGH {
-        opening.completed(false);
+        opening.completed(Sharing::Alone);
     }
     paced(&mut opening.uploads.last, now, &[0.15], fast);
     assert!(!opening.extend(full, full, now));
@@ -810,7 +889,7 @@ async fn a_step_back_must_qualify_again_before_growing() {
         let mut state = budget.state.lock().unwrap();
         let open = state.control.as_mut().unwrap().opening.as_mut().unwrap();
         for _ in 0..full {
-            open.completed(true);
+            open.completed(Sharing::Room);
         }
     }
     step(0.16);

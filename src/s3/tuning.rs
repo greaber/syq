@@ -1007,7 +1007,11 @@ impl State {
         if let Some(opening) = &mut control.opening {
             if opening.shared_ceiling > limit && started >= opening.sample && !permit.unused {
                 opening.completed(
-                    place.kind == apart::Kind::Put && place.multiplexed && permit.bytes.is_some(),
+                    if place.kind == apart::Kind::Put && permit.bytes.is_some() {
+                        place.sharing
+                    } else {
+                        Sharing::Alone
+                    },
                 );
             }
             return;
@@ -1021,7 +1025,9 @@ impl State {
         }
         window.completed += 1;
         window.shared_reads += usize::from(
-            place.kind == apart::Kind::Get && place.multiplexed && permit.bytes.is_some(),
+            place.kind == apart::Kind::Get
+                && place.sharing != Sharing::Alone
+                && permit.bytes.is_some(),
         );
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         // Score both sides of each change alike. A failed body still
@@ -1091,6 +1097,10 @@ impl State {
         }
         if place.generation != self.generation {
             self.old = self.old.saturating_sub(1);
+        } else if !place.after_refusal {
+            if let Some(pressure) = &mut self.pressure {
+                pressure.left();
+            }
         }
     }
     /// The request at `place` was refused or not, or did not get an answer. That
@@ -1145,9 +1155,10 @@ impl State {
             let soon = self.persistent;
             // After a lower ceiling, the current generation can have
             // more requests to judge than we would now send at once.
-            let pending = self.active - self.old + usize::from(place.generation == self.generation);
+            let pending = self.active - self.old;
             self.pressure.get_or_insert_with(|| {
-                Pressure::new(limit, in_flight, soon, now).draining(pending)
+                Pressure::new(limit, in_flight, soon, now)
+                    .draining(pending, place.generation == self.generation)
             });
         }
         let Some(pressure) = &mut self.pressure else {
@@ -1272,6 +1283,7 @@ impl State {
         place.status = Status::Sent;
         place.accepted = false;
         place.generation = self.generation;
+        place.after_refusal = self.pressure.is_some();
         place.since = now;
     }
 }
@@ -1305,6 +1317,14 @@ struct Turn {
     /// Wakes the refused request when it gets a slot.
     granted: Notify,
 }
+/// Whether one more quarter would fit on the connection that answered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    Alone,
+    Crowded,
+    Room,
+}
+
 struct Place {
     status: Status,
     /// The generation it was last sent in, and when it was sent or refused.
@@ -1313,7 +1333,9 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
-    multiplexed: bool,
+    sharing: Sharing,
+    /// Sent while judging how many requests the service will accept.
+    after_refusal: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1357,13 +1379,19 @@ pub(super) fn sends(method: &str) {
     let _ = CURRENT.try_with(|turn| {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
-        place.multiplexed = false;
+        place.sharing = Sharing::Alone;
     });
 }
 
 /// This attempt got its answer while another request shared the connection.
-pub(super) fn multiplexed() {
-    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().multiplexed = true);
+pub(super) fn multiplexed(busy: usize, streams: usize) {
+    let _ = CURRENT.try_with(|turn| {
+        turn.place.lock().unwrap().sharing = if busy > streams - streams / 5 {
+            Sharing::Crowded
+        } else {
+            Sharing::Room
+        };
+    });
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1441,7 +1469,7 @@ impl Permit {
     }
     #[cfg(test)]
     pub fn multiplexed(&self) -> bool {
-        self.turn.place.lock().unwrap().multiplexed
+        self.turn.place.lock().unwrap().sharing != Sharing::Alone
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1852,7 +1880,8 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
-            multiplexed: false,
+            sharing: Sharing::Alone,
+            after_refusal: false,
             refusals: 0,
             apart: None,
             kind: Default::default(),

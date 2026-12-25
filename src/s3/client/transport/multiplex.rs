@@ -513,13 +513,10 @@ impl Turn {
         let rejected = (upload.is_some() && !response.status().is_success()).then_some(stream);
         // A very small stream limit buys little sharing. Even doubling
         // reads should add at most one connection per eight requests.
-        if !metadata
-            && response.status().is_success()
-            && streams >= 8
-            && socket.busy.load(Relaxed) > 1
-            && small_object()
+        let busy = socket.busy.load(Relaxed);
+        if !metadata && response.status().is_success() && streams >= 8 && busy > 1 && small_object()
         {
-            crate::s3::tuning::multiplexed();
+            crate::s3::tuning::multiplexed(busy, streams);
         }
         socket.responded.store(true, Relaxed);
         // For HEAD, Content-Length describes the object to compare.

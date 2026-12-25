@@ -42,7 +42,7 @@
 //! if the service refuses a request. How many it takes sets the limit then.
 //!
 //! [`Ahead`]: crate::s3::client::Ahead
-use super::{Budget, Permit, FAR_SMALL_REQUESTS, SMALL_OBJECTS};
+use super::{Budget, Permit, Sharing, FAR_SMALL_REQUESTS, SMALL_OBJECTS};
 use crate::s3::client::Cost;
 use std::{
     future::Future,
@@ -100,6 +100,7 @@ pub(super) struct Opening {
     pub(super) sample: Instant,
     finished: usize,
     shared: usize,
+    crowded: usize,
     began: Instant,
     files: usize,
     /// A round trip, without the time that the service takes for an answer.
@@ -240,6 +241,7 @@ impl Opening {
             sample: now,
             finished: 0,
             shared: 0,
+            crowded: 0,
             began: now,
             files,
             round: round.as_secs_f64(),
@@ -255,9 +257,14 @@ impl Opening {
             back: None,
         }
     }
-    pub(super) fn completed(&mut self, shared: bool) {
+    pub(super) fn completed(&mut self, sharing: Sharing) {
         self.finished += 1;
-        self.shared += usize::from(shared);
+        self.shared += usize::from(sharing != Sharing::Alone);
+        self.crowded += usize::from(sharing == Sharing::Crowded);
+    }
+
+    fn mostly_shared(&self) -> bool {
+        self.shared >= self.finished - self.finished / 8
     }
 
     /// A fast response alone can come from a few lucky requests. Wait for
@@ -265,13 +272,22 @@ impl Opening {
     /// Check how many PUTs the service answered per round trip, and leave
     /// several rounds to recover the cost of opening any new connections.
     fn extend(&self, before: usize, active: usize, now: Instant) -> bool {
+        // When many connections would fill up, a step needs new TLS
+        // connections. Those take two round trips and queued requests
+        // can slow the rest down in the meantime. Require a longer run
+        // at the higher rate to recover that cost.
+        let rounds = if self.crowded > self.shared / 4 {
+            16
+        } else {
+            4
+        };
         if self.shared_ceiling <= before
             || self.back.is_some()
             || self.longer > 0
-            || self.files.saturating_sub(self.uploads.done) < before.saturating_mul(4)
+            || self.files.saturating_sub(self.uploads.done) < before.saturating_mul(rounds)
             || active < before - before / 8
             || self.shared < before / 2
-            || self.shared < self.finished - self.finished / 8
+            || !self.mostly_shared()
         {
             return false;
         }
@@ -414,7 +430,8 @@ impl Opening {
         // finish, unless replies are already slowing down.
         if self.shared_ceiling > before
             && before == most
-            && self.finished < before / 2
+            && self.shared < before / 2
+            && (self.finished < before / 2 || self.mostly_shared())
             && took <= (1.0 + VARIES) * usual
             && (now - self.sample).as_secs_f64() < 2.0 * self.round.min(usual)
         {
@@ -441,7 +458,7 @@ impl Opening {
     /// Only requests that are sent from now on show what happens with as many in flight.
     fn look_anew(&mut self) {
         self.sample = Instant::now();
-        (self.finished, self.shared) = (0, 0);
+        (self.finished, self.shared, self.crowded) = (0, 0, 0);
         for kind in [&mut self.checks, &mut self.uploads] {
             kind.last = Group::new(ENOUGH, kind.last.number + 1);
         }
