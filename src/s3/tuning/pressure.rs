@@ -105,6 +105,8 @@ pub(super) enum Change {
 enum Outage {
     /// It was not, or a try has failed since.
     No,
+    /// Only requests sent well before the first refusal succeeded.
+    Possible,
     /// It refuses everything.
     Now,
     /// It accepts requests again, and the limit goes back.
@@ -154,6 +156,8 @@ pub(super) struct Pressure {
     /// how many requests were refused so far.
     refused: bool,
     accepted: Option<Instant>,
+    /// The latest start of any successful request in the first round.
+    latest_start: Option<Instant>,
     refusals: usize,
     /// Since when no refusal has arrived for what is in flight, and the
     /// longest that one took to arrive lately.
@@ -212,6 +216,7 @@ impl Pressure {
             open_until: None,
             refused: false,
             accepted: None,
+            latest_start: None,
             refusals: 0,
             quiet: now,
             slowest: Duration::ZERO,
@@ -286,14 +291,15 @@ impl Pressure {
     /// Whether a limit of so many is on the way back from a short outage, of a
     /// service that takes more than a few, and the last try went well.
     fn returns(&self, limit: usize) -> bool {
-        let short = self.outage == Outage::Past { short: true };
+        let short = self.outage == Outage::Past { short: true }
+            || self.outage == Outage::Possible && self.replying();
         short && self.good > FEW && limit < self.back() && self.wait == 1
     }
     /// The limit doubles up to here. What the service took until a short outage is
     /// not far off.
     fn back(&self) -> usize {
         match self.outage {
-            Outage::Past { short: true } => self.fast.max(self.good / 2),
+            Outage::Past { short: true } | Outage::Possible => self.fast.max(self.good / 2),
             _ => self.fast,
         }
     }
@@ -314,6 +320,11 @@ impl Pressure {
     fn stay(&mut self, least: usize) {
         self.good = least.max(self.good / 2);
         self.outage = Outage::No;
+    }
+    /// Once the service has replied to at least half the round,
+    /// there is more to go on than silence.
+    fn replying(&self) -> bool {
+        self.round.answered * 2 >= self.round.size
     }
     /// When it will have been quiet for long enough.
     fn quiet_at(&self) -> Instant {
@@ -344,6 +355,9 @@ impl Pressure {
     pub fn tick(&mut self, in_flight: usize, now: Instant) -> Change {
         if in_flight == 0 || now < self.quiet_at() {
             return Change::None;
+        }
+        if self.outage == Outage::Possible && !self.replying() {
+            self.outage = Outage::No;
         }
         self.accept(now);
         self.end_pause();
@@ -385,6 +399,9 @@ impl Pressure {
             }
         } else {
             self.accept(now);
+            if !self.round.accepts {
+                self.latest_start = self.latest_start.max(now.checked_sub(took));
+            }
             // Where requests wait in a queue, accepted ones do so as well.
             self.slowest = self.slowest.min(took * 32);
             self.pause = if self.paced {
@@ -465,20 +482,23 @@ impl Pressure {
         // In an outage, everything is refused, and nothing in flight counts as
         // accepted. Or few are in flight, which it may have accepted before.
         let everything = self.limit == 1 && !quiet;
-        // Replies to requests accepted before the outage can still
-        // arrive alongside the first refusals. Count them only if
-        // refusals continued alone for most of a round trip.
-        let stopped = !quiet
-            && self.refused
-            && !self.slowest.is_zero()
-            && self.accepted.is_some_and(|at| {
-                now.saturating_duration_since(at) >= self.slowest - self.slowest / 4
-            });
-        let few = self.soon && (round.accepts || stopped) && 4 * left < round.size;
-        if most && (everything || few) {
+        let few = self.soon && 4 * left < round.size;
+        if most && (everything || few && round.accepts) {
             self.outage = Outage::Now;
             let size = if everything { round.size } else { 0 };
             (self.wait, self.fast) = (1, self.fast.max(FEW).max(size / 2));
+        } else if most && few && !quiet && self.outage == Outage::No {
+            // A late reply may be for a request accepted before the
+            // outage. A service still accepting new requests may just
+            // have a low limit.
+            let span = self.slowest.max(now.saturating_duration_since(self.began));
+            if !self.slowest.is_zero()
+                && self
+                    .latest_start
+                    .is_some_and(|at| self.began.saturating_duration_since(at) >= span - span / 4)
+            {
+                self.outage = Outage::Possible;
+            }
         }
         left
     }
@@ -487,6 +507,13 @@ impl Pressure {
         let (round, share) = (self.round, self.round.share());
         let added = std::mem::take(&mut self.added);
         let tried = added > 0;
+        // When an outage is only a guess, double only on evidence of
+        // timely replies. Silence can mean the service is still busy.
+        if self.outage == Outage::Possible
+            && (now >= self.start + DOWN || now > self.began + self.slowest * 2)
+        {
+            self.outage = Outage::No;
+        }
         if let Some(before) = self.before.take() {
             if share <= MOST_REFUSED && 2.0 * share > before.share() {
                 // Fewer slots did not help.
@@ -668,6 +695,85 @@ mod tests {
         }
         assert_eq!(client.round(10), 31);
         assert_eq!(client.rounds(4096, 5), [10, 20, 40, 80, 160]);
+    }
+
+    /// One of the 31 replies took twice as long as a refusal. Its
+    /// request had gone out at the same time as the other 30.
+    #[test]
+    fn a_late_reply_to_an_early_request_does_not_hide_an_outage() {
+        let mut client = Client::new(4096, 4092);
+        client.answer(true, 4091);
+        for left in (4061..4091).rev() {
+            client.answer(false, left);
+        }
+        client.now += ROUND_TRIP;
+        for left in (1..4061).rev() {
+            client.answer(true, left);
+        }
+        client.took = 2 * ROUND_TRIP;
+        client.answer(false, 0);
+        client.took = ROUND_TRIP;
+        assert_eq!(client.round(10), 31);
+        assert_eq!(client.rounds(4096, 5), [10, 20, 40, 80, 160]);
+    }
+
+    /// The service starts taking longer. Sixteen requests per round may
+    /// be all it can manage. Silence alone must not trigger doubling.
+    #[test]
+    fn slow_answers_after_a_burst_are_no_sign_of_recovery() {
+        for trip in [ROUND_TRIP, Duration::from_millis(800)] {
+            let mut client = Client::new(256, 256);
+            client.took = trip;
+            client.answer(true, 255);
+            for left in (239..255).rev() {
+                client.answer(false, left);
+            }
+            client.now += trip;
+            for left in (0..239).rev() {
+                client.answer(true, left);
+            }
+            assert_eq!(client.pressure.limit(), 16);
+            client.now += trip;
+            for left in (0..16).rev() {
+                client.answer(false, left);
+            }
+            assert_eq!(client.pressure.limit(), 32);
+            for in_flight in 0..32 {
+                client.pressure.sent(in_flight, client.now);
+            }
+            for _ in 0..3 {
+                client.now += SHORT_QUIET;
+                client.pressure.tick(32, client.now);
+                assert_eq!(client.pressure.limit(), 32);
+            }
+            client.now += 2 * SHORT_QUIET;
+            client.pressure.tick(32, client.now);
+            assert!(client.pressure.limit() <= 36);
+        }
+    }
+
+    /// A fast refusal follows many slow successes. The last success
+    /// came well into the round, despite the final gap of one trip.
+    #[test]
+    fn a_long_round_of_slow_successes_can_be_a_low_rate() {
+        let mut client = Client::new(256, 256);
+        for left in (32..256).rev() {
+            client.answer(true, left);
+        }
+        // Keep 32 requests out. When 16 slow replies come in, the
+        // service refuses the 16 replacements right away.
+        client.took = 12 * ROUND_TRIP;
+        client.now += 11 * ROUND_TRIP;
+        for _ in 0..16 {
+            client.answer(false, 31);
+            client.pressure.sent(31, client.now);
+        }
+        client.took = ROUND_TRIP;
+        client.now += ROUND_TRIP;
+        for left in (16..32).rev() {
+            client.answer(true, left);
+        }
+        assert_eq!(client.rounds(16, 2), [16, 18]);
     }
 
     #[test]
