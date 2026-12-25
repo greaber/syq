@@ -308,6 +308,45 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
     assert!(choose().opening.is_some());
 }
 
+#[tokio::test]
+async fn the_first_uploads_can_spread_over_already_open_connections() {
+    let (wire, _peer) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::Builder::new()
+        .initial_max_send_streams(20)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = |busy| {
+        Arc::new(Socket {
+            available: OnceLock::new(),
+            sender: sender.clone(),
+            responded: AtomicBool::new(false),
+            busy: AtomicUsize::new(busy),
+            retired: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
+        })
+    };
+    let mut origin = Origin::default();
+    origin.spread_uploads(|| unreachable!("wait for the first connection"));
+    origin.ready = (0..4).map(|_| socket(3)).collect();
+    origin.active = 12;
+    origin.opening = 1;
+    origin.spread_uploads(|| unreachable!("one is already opening"));
+    origin.opening = 0;
+    let spare = socket(1);
+    origin.spread_uploads(|| Some((spare.clone(), Duration::from_millis(120))));
+    assert_eq!(spare.busy.load(Relaxed), 0);
+    assert!(Arc::ptr_eq(&origin.best().unwrap(), &spare));
+    assert!(spare
+        .available
+        .get()
+        .is_some_and(|n| Arc::ptr_eq(n, &origin.available)));
+    origin.active = 15;
+    origin.spread_uploads(|| None);
+    origin.spread_uploads(|| unreachable!("no more open connections"));
+    assert_eq!(origin.ready.len(), 5);
+}
+
 /// The listing connection is full and the two opened ahead have sent
 /// their first requests. Their stream limits are still on the way.
 #[tokio::test]

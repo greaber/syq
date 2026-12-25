@@ -354,6 +354,23 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
     assert!(*ready.0.lock().unwrap() <= CONNECTIONS + 1);
 }
 
+#[test]
+fn tiny_uploads_can_share_half_the_connections_and_keep_the_first_few() {
+    for (count, first) in [(FEW, FEW), (FEW + 1, FEW), (255, 128), (256, 128)] {
+        let together = Together::new(
+            count,
+            GoOn {
+                share: true,
+                ..SURE
+            },
+            Duration::from_millis(100),
+        );
+        for i in 0..count {
+            assert_eq!(Turn(together.clone(), i).shares(), i >= first);
+        }
+    }
+}
+
 /// A check may need HTTP/1.1 at the same time that the small uploads
 /// want HTTP/2. If the service only speaks HTTP/1.1, all are usable there.
 #[tokio::test]

@@ -150,6 +150,8 @@ pub(super) struct Pools {
 struct Origin {
     active: usize,
     opening: usize,
+    /// Stop checking the startup pool once it has no ready sockets.
+    drained: bool,
     http1: bool,
     sweeping: bool,
     available: Arc<Notify>,
@@ -178,16 +180,39 @@ impl Origin {
         }
         best.cloned()
     }
+    /// The first TCP window fits only a few small uploads. Before
+    /// queueing more on each connection, use one that is already
+    /// open. The first regular connection starts the idle sweep.
+    fn spread_uploads(&mut self, ready: impl FnOnce() -> Option<(Arc<Socket>, Duration)>) {
+        if self.drained
+            || self.ready.is_empty()
+            || self.active < (self.ready.len() + self.opening).saturating_mul(3)
+        {
+            return;
+        }
+        if let Some((socket, setup)) = ready() {
+            // Openings normally reserve the first stream. Let best()
+            // check the peer's current limit even for this one.
+            socket.busy.store(0, Relaxed);
+            self.attach(socket, setup);
+        } else {
+            self.drained = true;
+        }
+    }
+    fn attach(&mut self, socket: Arc<Socket>, setup: Duration) {
+        self.setup = setup;
+        let _ = socket.available.set(self.available.clone());
+        self.ready.push(socket);
+        self.available.notify_one();
+    }
+
     fn add(origin: &Arc<Mutex<Self>>, socket: Arc<Socket>, setup: Duration) {
         let mut state = origin.lock().unwrap();
         state.opening -= 1;
         if state.http1 {
             return;
         }
-        state.setup = setup;
-        let _ = socket.available.set(state.available.clone());
-        state.ready.push(socket);
-        state.available.notify_one();
+        state.attach(socket, setup);
         if state.sweeping {
             return;
         }
@@ -260,6 +285,9 @@ impl Pools {
         if state.http1 || (list && state.active != 0) {
             return None;
         }
+        if request.method() == Method::PUT {
+            state.spread_uploads(|| self.prepared(request.uri()));
+        }
         let best = state.best();
         // A copy may switch from fetching missing files to checking many
         // existing ones. Use the same pool without making a metadata
@@ -328,13 +356,17 @@ impl Pools {
         Some(turn)
     }
 
-    pub(super) async fn open(&self, uri: Uri) -> Result<(Ready, Duration), ConnectorError> {
-        while let Some((opening, setup)) = self.connect.ahead.shared(&uri) {
-            if let Some(Ready::Shared(socket)) = opening.await {
-                if !socket.retired.load(Relaxed) {
-                    return Ok((Ready::Shared(socket), setup));
-                }
+    fn prepared(&self, uri: &Uri) -> Option<(Arc<Socket>, Duration)> {
+        while let Some((socket, setup)) = self.connect.ahead.shared(uri) {
+            if !socket.retired.load(Relaxed) {
+                return Some((socket, setup));
             }
+        }
+        None
+    }
+    pub(super) async fn open(&self, uri: Uri) -> Result<(Ready, Duration), ConnectorError> {
+        if let Some((socket, setup)) = self.prepared(&uri) {
+            return Ok((Ready::Shared(socket), setup));
         }
         let started = Instant::now();
         let stream = connect_to(
