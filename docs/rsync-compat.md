@@ -191,7 +191,8 @@ the [tuning table](tuning.md#transfer-controls).
 `-H` preserves hardlinks between selected regular files. On Linux and macOS,
 `-A` preserves ACLs and `-X` extended attributes. `-S` turns written zero
 ranges into sparse holes. It isn't part of `-a`. Without it, `syq rsync` fills the
-holes of sparse files, as rsync does, while `syq cp` keeps them. See the
+holes of sparse files that it doesn't clone, as rsync does, while `syq cp` keeps
+them. See the
 [preservation rules and limits](copy-files.md#copy-metadata).
 
 ## Unsupported features

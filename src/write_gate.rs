@@ -600,10 +600,11 @@ impl CachedFile {
                 cursor = start + extent.data.len() as u64;
             }
             if cursor < len {
-                dirty += writer.gap(offset + cursor, len - cursor)?;
-                if matches!(hole_mode, crate::sparse::HoleWrite::Keep { .. }) {
+                let filled = writer.gap(offset + cursor, len - cursor)?;
+                if filled == 0 && matches!(hole_mode, crate::sparse::HoleWrite::Keep { .. }) {
                     writer.reach(offset + len)?;
                 }
+                dirty += filled;
             }
             Ok(dirty)
         })

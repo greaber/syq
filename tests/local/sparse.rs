@@ -972,6 +972,15 @@ fn holes_stay_holes_between_machines() {
     let expected = image("src/image", 37);
     run("cp", &up);
     assert_holes_kept(&t, "dst/image", &expected, zeros);
+    // The same if the matching blocks are known first and are copied into a new file.
+    let expected = image("src/image", 38);
+    let arguments = [&["cp", "--no-progress"], &up[..], &["--compare", "hash"]].concat();
+    let out = super::mv::remote_verb(&t, &arguments)
+        .env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_holes_kept(&t, "dst/image", &expected, zeros);
 
     t.expose_remote_syq();
     let (from, to) = (t.s("src/image"), t.path("filled"));

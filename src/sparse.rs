@@ -752,11 +752,13 @@ pub(crate) fn make_hole(file: &File, offset: u64, end: u64, limit: u64) -> io::R
     let start = offset.next_multiple_of(block).min(end);
     let stop = (end - end % block).max(start);
     if start < stop {
-        let punched = try_punch(file, start, stop - start);
-        #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
-        let punched = match crate::fsops::test_fallocate_errno() {
+        #[cfg(target_os = "linux")]
+        let refused = crate::fsops::test_fallocate_errno();
+        #[cfg(not(target_os = "linux"))]
+        let refused = None;
+        let punched = match refused {
             Some(errno) => Err(io::Error::from_raw_os_error(errno)),
-            None => punched,
+            None => try_punch(file, start, stop - start),
         };
         match punched {
             Err(error) if extent_unsupported(&error) => return Ok(false),
