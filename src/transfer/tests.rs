@@ -187,6 +187,8 @@ struct PipelineState {
     /// The addresses of the actors telemetry was set up with, in order.
     observed_by: Vec<usize>,
     replaceable: Option<&'static crate::conn::Replaceable>,
+    /// It is only so after this many replies.
+    replaceable_after: usize,
     streamed_writes: u64,
 }
 
@@ -299,7 +301,8 @@ impl Conn for PipelineConn {
         Ok(())
     }
     fn replaceable(&self) -> Option<&crate::conn::Replaceable> {
-        self.0.lock().unwrap().replaceable
+        let state = self.0.lock().unwrap();
+        (state.replaceable).filter(|_| state.received >= state.replaceable_after)
     }
 
     fn uses_ssh(&self) -> bool {
@@ -428,7 +431,9 @@ impl Conn for PipelineConn {
         Ok(())
     }
     fn streamed_writes(&self) -> u64 {
-        self.0.lock().unwrap().streamed_writes
+        let state = self.0.lock().unwrap();
+        // Like `LocalConn`, one that answers at once does not tell.
+        [state.streamed_writes, 0][usize::from(state.synchronous)]
     }
     fn send(&mut self, request: Request) -> Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -4962,6 +4967,7 @@ fn a_download_keeps_what_a_lost_connection_has_brought() {
         };
         // The reply to the request, and four blocks.
         let (src, dst) = (state(Some(6), ended), state(None, None));
+        dst.lock().unwrap().synchronous = true;
         let mut worker = pipeline_worker(&sched, &src, &dst, true);
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         (opts.src_remote, opts.dst_remote) = (true, false);
@@ -4969,7 +4975,7 @@ fn a_download_keeps_what_a_lost_connection_has_brought() {
         assert!(worker.transfer_range(&h, &mut credited).is_err());
         assert!(worker.transport_dead() && worker.was_ended() == ended.is_some());
         assert_eq!(dst.lock().unwrap().requests.len(), 4);
-        let kept = fails.unwrap_or(2048);
+        let kept = if fails.is_none() { 2048 } else { 0 };
         assert_eq!(credited, kept, "{fails:?}");
         sched.retry_range(&h, credited);
         assert_eq!(job.done().load(Relaxed), kept);
@@ -4996,8 +5002,12 @@ fn after_a_loss_a_range_goes_on_where_it_is_certain() {
     let mut losses = 0;
     for way in ["windowed", "streamed", "download", "compared", "staged"] {
         let fails = [None, Some(0), Some(1536), Some(4608)];
-        let cases = fails.map(|fails| [(fails, true), (fails, false)]);
-        for (fails, loses_source) in cases.into_iter().flatten() {
+        // The destination of a download is on this machine.
+        let sources = [true, false]
+            .into_iter()
+            .take(if way == "download" { 1 } else { 2 });
+        let cases = sources.flat_map(|source| fails.map(|fails| (fails, source)));
+        for (fails, loses_source) in cases {
             for reply in 1.. {
                 let (mut worker, h, job, src, dst) = adaptive_comparison(
                     SIZE,
@@ -5017,6 +5027,7 @@ fn after_a_loss_a_range_goes_on_where_it_is_certain() {
                     }
                 }
                 dst.lock().unwrap().auto_fail_write = fails;
+                dst.lock().unwrap().synchronous = way == "download";
                 let lost = if loses_source { &src } else { &dst };
                 lost.lock().unwrap().fail_receive = Some(reply);
                 let mut credited = 0;
@@ -5066,13 +5077,75 @@ fn after_a_loss_a_range_goes_on_where_it_is_certain() {
                     assert!(has, "{case}: {off} is missing");
                 }
                 assert_eq!(job.done().load(Relaxed), SIZE, "{case}");
-                let counted = worker.progress.bytes_done.load(Relaxed);
-                let unchanged = worker.progress.bytes_unchanged.load(Relaxed);
-                assert_eq!(counted + unchanged, SIZE, "{case}");
+                // Six blocks differ, and ten match.
+                let compared = matches!(way, "compared" | "staged");
+                let unchanged = if compared { 10 * 512 } else { 0 };
+                let progress = &worker.progress;
+                assert_eq!(
+                    progress.bytes_done.load(Relaxed),
+                    SIZE - unchanged,
+                    "{case}"
+                );
+                assert_eq!(progress.bytes_unchanged.load(Relaxed), unchanged, "{case}");
             }
         }
     }
     assert!(losses > 300, "{losses}");
+}
+
+/// The same where the worker leaves its source for a faster one, and the destination is
+/// lost with some of the writes unanswered. The source can be lost as well, after it.
+#[test]
+fn a_loss_while_the_source_is_left_costs_only_what_was_not_acknowledged() {
+    let outdated = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    outdated.outdate();
+    let cases = (0..8).flat_map(|answered| {
+        [None, Some(1024)].map(|fails| [(answered, fails, false), (answered, fails, true)])
+    });
+    for (answered, fails, loses_source) in cases.flatten() {
+        let (sched, h, job) = pipeline_ranges(&[(0, 8192)]);
+        let state = |fail_receive| PipelineState {
+            auto_ranges: true,
+            auto_fail_write: fails,
+            fail_receive,
+            ..Default::default()
+        };
+        // The reply to the request, and half of the blocks.
+        let src = Arc::new(Mutex::new(PipelineState {
+            replaceable: Some(outdated),
+            replaceable_after: 9,
+            ..state(loses_source.then_some(10))
+        }));
+        let dst = Arc::new(Mutex::new(state(Some(answered + 1))));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let mut credited = 0;
+        assert!(worker.transfer_range(&h, &mut credited).is_err());
+        let case = format!("{answered} answered, {fails:?}, source {loses_source}");
+        assert_eq!(dst.lock().unwrap().requests.len(), 8, "{case}");
+        let answered = answered as u64 * 512;
+        if !worker.transport_dead() {
+            assert!(fails.is_some_and(|fails| fails < answered), "{case}");
+            continue;
+        }
+        assert_eq!(credited, fails.unwrap_or(answered).min(answered), "{case}");
+        assert_eq!(job.done().load(Relaxed), credited, "{case}");
+        sched.retry_range(&h, credited);
+        let mut left = Vec::new();
+        loop {
+            let Item::Range(range) = sched.next() else {
+                panic!("{case}: lost retry range");
+            };
+            {
+                let range = range.lock().unwrap();
+                left.push((range.pos, range.end));
+            }
+            if sched.range_done(&range) {
+                break;
+            }
+        }
+        left.sort_unstable();
+        assert_eq!(left, [(credited, 4096), (4096, 8192)], "{case}");
+    }
 }
 
 #[test]

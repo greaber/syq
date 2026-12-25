@@ -279,7 +279,9 @@ impl Flow {
                 ..
             } if off == self.written => {
                 self.staged(progress, job, len, reused);
-                self.staged(progress, job, held, true);
+                if held > 0 {
+                    self.staged(progress, job, held, true);
+                }
             }
             _ => {}
         }

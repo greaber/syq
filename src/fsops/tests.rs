@@ -10502,6 +10502,31 @@ fn written_files_are_checked_at_close_only_where_a_close_reports() {
     assert_eq!(closes(), 1);
 }
 
+/// The check can be the only one that is told of a lost write. If its answer is lost with
+/// a connection, the file is finished again.
+#[cfg(debug_assertions)]
+#[test]
+fn what_the_check_of_a_files_writes_is_told_stays_with_the_file() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let root = Root::open(directory.path()).unwrap();
+    let file: crate::write_gate::HeldFile =
+        File::create(directory.path().join("file")).unwrap().into();
+    let check = || super::partial::check_written_file(&root, None, &file, Path::new("file"));
+    check().unwrap();
+    // macOS asks with `fsync`, and others by closing a duplicate.
+    if cfg!(target_os = "macos") {
+        std::env::set_var("SYQ_TEST_FAIL_WRITER_CLOSE", "file");
+    } else {
+        crate::write_gate::FAIL_CLOSES.set(1);
+    }
+    for _ in 0..2 {
+        let error = check().unwrap_err();
+        let told = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(told.raw_os_error(), Some(libc::ENOSPC));
+        std::env::remove_var("SYQ_TEST_FAIL_WRITER_CLOSE");
+    }
+}
+
 #[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
 fn native_copy_reports_original_writer_close_error() {

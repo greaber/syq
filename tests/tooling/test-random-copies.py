@@ -161,6 +161,34 @@ class RandomCopiesTests(unittest.TestCase):
             for message in ("b'a' is missing", "again: b'b' is missing", "outside"):
                 self.assert_found(message, wrong)
 
+    def left_of_two(self, src, gone, after, **changes):
+        """What is wrong with this after somebody removed one of two sources of the name `x`."""
+        op = self.copy(sources=[("name", b"a/x"), ("in", b"b")], **changes)
+        judge, fault = self.judge(op, src, {}), Fault(SimpleNamespace(rng=None))
+        fault.touched, fault.versions, fault.landed, fault.removed = set(), {}, {}, {gone}
+        moved = {b"a/x", b"b/x"} if op.verb == "mv" else {gone}
+        left = {path: seen for path, seen in src.items() if path not in moved}
+        judge.execute, judge.say, judge.look = lambda: (0, ""), lambda text: None, lambda: (left, after, {})
+        return judge.judge_changes(expect(op, src, {}), fault, 0)[1]
+
+    def test_either_of_two_sources_of_a_name_may_arrive_once_the_other_is_gone(self):
+        src = self.seen("src", a__x=b"first", b__x=b"second")
+        first, second, third = (self.seen(name.decode(), x=name) for name in (b"first", b"second", b"third"))
+        for verb in ("cp", "mv"):
+            with self.subTest(verb):
+                self.assertEqual(self.left_of_two(src, b"b/x", first, verb=verb), [])
+                self.assertEqual(self.left_of_two(src, b"a/x", second, verb=verb), [])
+                self.assert_found("b'x' is no version of b'a/x' or b'b/x'",
+                                  self.left_of_two(src, b"b/x", third, verb=verb))
+        self.assert_found("the last version of b'a/x' is lost", self.left_of_two(src, b"b/x", second, verb="mv"))
+
+    def test_the_target_of_a_link_is_no_version_of_a_file(self):
+        root = str(self.root / "src").encode()
+        write_tree(root, {b"a": Node("dir", mode=0o755), b"a/x": Node("link", b"missing"),
+                          b"b": Node("dir", mode=0o755), b"b/x": Node("file", b"second")})
+        wrong = self.left_of_two(look(root), b"b/x", self.seen("after", x=b"missing"))
+        self.assert_found("b'x' is no version of b'b/x'", wrong)
+
     def test_what_has_not_struck_when_the_command_ends_never_does(self):
         struck = []
         fault = Fault(SimpleNamespace(rng=None))
