@@ -2007,6 +2007,9 @@ impl Engine {
         })
     }
 
+    // Keep the large futures for checking and updating existing objects
+    // out of every pending upload. A match can return before either is
+    // needed, and those waiting for a request slot need neither yet.
     async fn prepare_accepted_upload(
         self: &Arc<Self>,
         source: Source,
@@ -2036,8 +2039,7 @@ impl Engine {
         let current;
         let (object, head) = if refresh_head {
             let head = client::head_output(&self.client, &self.options.bucket, &source.key, None);
-            refreshed = slot
-                .run(head)
+            refreshed = Box::pin(slot.run(head))
                 .await?
                 .context("destination disappeared during comparison")?;
             current = client::from_head(&source.key, &refreshed)?;
@@ -2084,7 +2086,7 @@ impl Engine {
             self.part_size(size),
             self.copy_request_limit(size),
         );
-        let update = slot.run(update).await?;
+        let update = Box::pin(slot.run(update)).await?;
         drop(slot);
         Ok(UploadPreparation::Ready(Box::new(PreparedUpload {
             source,
@@ -2127,7 +2129,7 @@ impl Engine {
             let mut first = None;
             self.first_upload_checksum_head
                 .get_or_init(|| async {
-                    first = Some(head().await);
+                    first = Some(Box::pin(head()).await);
                 })
                 .await;
             if let Some(result) = first {
@@ -2141,7 +2143,7 @@ impl Engine {
             permit.unused();
             return Ok(None);
         }
-        permit.check(head).await
+        Box::pin(permit.check(head)).await
     }
 
     async fn reserve_upload_buffer(
@@ -2160,9 +2162,6 @@ impl Engine {
         }
     }
 
-    // Keep the futures for checking an existing object and starting a
-    // multipart upload out of every pending upload. Thousands of new
-    // small files can be in flight without needing either.
     async fn prepare_upload(
         self: &Arc<Self>,
         source: Source,
@@ -2219,7 +2218,8 @@ impl Engine {
                     && discovery::trusts_absence(&self.args)
             });
             clock = self.tuning.service_clock();
-            Box::pin(self.upload_head(&source.key, ask_checksums, unresolved)).await?
+            self.upload_head(&source.key, ask_checksums, unresolved)
+                .await?
         };
         let existing = head
             .as_ref()
@@ -2315,13 +2315,14 @@ impl Engine {
             } else {
                 source.bytes()?;
             }
-            return Box::pin(self.prepare_accepted_upload(
-                source,
-                (existing.as_ref().unwrap(), head.as_ref()),
-                false,
-                basis,
-            ))
-            .await;
+            return self
+                .prepare_accepted_upload(
+                    source,
+                    (existing.as_ref().unwrap(), head.as_ref()),
+                    false,
+                    basis,
+                )
+                .await;
         }
         let comparable = existing
             .as_ref()
@@ -2531,7 +2532,7 @@ impl Engine {
                 let seen = || self.seen.get()?.current(&source.key, true);
                 if same_contents && head.is_none() && seen().is_none() {
                     clock = self.tuning.service_clock();
-                    let head = Box::pin(self.upload_head(&source.key, false, None)).await?;
+                    let head = self.upload_head(&source.key, false, None).await?;
                     let object = head
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
@@ -2567,13 +2568,14 @@ impl Engine {
                 let reported = asked.as_ref().or(reported);
                 self.found_same(&source.key, reported, &source.meta);
             }
-            return Box::pin(self.prepare_accepted_upload(
-                source,
-                (existing.as_ref().unwrap(), head.as_ref()),
-                true,
-                basis,
-            ))
-            .await;
+            return self
+                .prepare_accepted_upload(
+                    source,
+                    (existing.as_ref().unwrap(), head.as_ref()),
+                    true,
+                    basis,
+                )
+                .await;
         }
         if self.args.dry_run {
             self.progress.add_bytes(size);
