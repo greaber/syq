@@ -3849,6 +3849,8 @@ impl FsOps {
                 format_args!("write {off} {len}"),
             )?;
             let result = apply(file, padding);
+            #[cfg(debug_assertions)]
+            let result = crate::write_gate::write_error_for_test(off).and(result);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
@@ -3859,6 +3861,9 @@ impl FsOps {
             });
             #[cfg(not(target_os = "linux"))]
             let result = result.map(|_| ());
+            if let (Err(error), Some(writes)) = (&result, file.file().writes()) {
+                writes.failed(error);
+            }
             if result.is_ok() {
                 writing.bytes(len);
                 if let Some(end) = &mut end {
@@ -6069,8 +6074,8 @@ pub(super) fn timespec(sec: i64, nsec: u32) -> libc::timespec {
 }
 
 /// `check_destination_writes` for a file this receiver wrote beneath `root`,
-/// with what closing any of its descriptors reported before, wherever a
-/// close may report a write error. On a local Linux filesystem whose close
+/// with what a write to it or closing any of its descriptors reported before,
+/// wherever a close may report a write error. On a local Linux filesystem whose close
 /// reports none, the check would cost each file two system calls that take
 /// the lock on the process's descriptor table, which the threads of a
 /// receiver writing small files contend for. `dev` is the device `file` is
@@ -6082,15 +6087,18 @@ pub(super) fn check_written_file(
     file: &HeldFile,
     label: &Path,
 ) -> Result<()> {
+    let known = || {
+        file.writes()
+            .map_or(Ok(()), |writes| writes.closed())
+            .with_context(|| format!("check destination writes {}", label.display()))
+    };
     if dev.is_some_and(|dev| !root.close_reports_writes_on(dev)) {
-        return Ok(());
+        return known();
     }
     #[cfg(target_os = "macos")]
     {
         check_destination_writes(file, label)?;
-        file.writes()
-            .map_or(Ok(()), |writes| writes.closed())
-            .with_context(|| format!("check destination writes {}", label.display()))
+        known()
     }
     #[cfg(not(target_os = "macos"))]
     close_writer(duplicate_writer(|| file.try_clone(), label)?, label)

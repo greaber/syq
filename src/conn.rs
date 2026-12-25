@@ -148,6 +148,11 @@ pub trait Conn: Send {
     fn finish_streaming_writes(&mut self, _sent: u64, _fence: Result<()>) -> Result<()> {
         bail!("no streaming writes are active")
     }
+    /// How many of the last ones the receiver has carried out before any failed, as
+    /// far as this lost connection could still tell.
+    fn streamed_writes(&self) -> u64 {
+        0
+    }
     fn stop_read_stream(&mut self) -> Result<u64> {
         self.send(Request::StopReadStream)?;
         crate::streaming::drain_reads(|| self.recv())
@@ -2195,6 +2200,10 @@ impl Conn for RemoteConn {
             bail!("streaming write completion fence/count mismatch");
         }
         streaming_result(state.error)
+    }
+    fn streamed_writes(&self) -> u64 {
+        let replies = self.rx.as_ref().map(|rx| &rx.write_replies);
+        replies.map_or(0, |replies| replies.written())
     }
     fn tcp_rtt_us(&self) -> Option<u64> {
         self.data_socket
