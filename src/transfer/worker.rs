@@ -3829,6 +3829,7 @@ impl Worker {
         let mut written = 0;
         let result = self.transfer_range_somehow(h, credited, &mut written);
         self.can_end(false);
+        self.progress.bytes_kept.fetch_add(written, Relaxed);
         if result.is_err() && self.transport_dead() {
             // The rest of what it has counted may not have reached the receiver.
             let idx = h.lock().unwrap().idx;

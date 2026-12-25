@@ -581,12 +581,17 @@ fn a_worker_that_reaches_another_machine_logs_in_again() {
 #[cfg(debug_assertions)]
 fn losing_connections(t: &Tmp, pull: bool, request: &str) -> Command {
     let mut command = copy_with_helpers(t, "", pull, "bandwidth=3M,workers=1");
-    let ranges = request == "write";
+    let tuning = match request {
+        "write" => Some("--performance-tuning=copy-path=ranges,request-size=64K"),
+        // A loss throws away the batch of small files that is under way.
+        "put-small-batch" => Some("--performance-tuning=batch-files=50"),
+        _ => None,
+    };
     command
         .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
         .env("SYQ_TEST_DROP_MARKER", t.path("marker"))
         .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
-        .args(ranges.then_some("--performance-tuning=copy-path=ranges,request-size=64K"))
+        .args(tuning)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -705,4 +710,34 @@ fn a_connection_that_went_silent_has_not_worked_until_it_was_lost() {
     }
     let out = wait_for_child_output(child, Duration::from_secs(10));
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+/// A loss throws away a check for equal contents that was not over, however long the
+/// connection has worked on it. Such losses add up, or the copy would never end.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_that_gets_no_further_ends_at_the_third_loss() {
+    let t = Tmp::new();
+    let contents = prng(80 << 20, 4175);
+    write(&t.path("src/file"), &contents);
+    write(&t.path("dst/file"), &contents);
+    set_mtime(&t.path("dst/file"), 1);
+    let child = losing_connections(&t, false, "hash-and-hold")
+        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "2")
+        .env("SYQ_TEST_STEADY_CONNECTION_MS", "0")
+        .start()
+        .unwrap();
+    for loss in 1..=3 {
+        wait_for("the loss", Duration::from_secs(60), || {
+            t.path("marker").exists()
+        });
+        if loss < 3 {
+            fs::remove_file(t.path("marker")).unwrap();
+        }
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(10));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = stderr_of(&out);
+    let reopened = stderr.matches("connection dropped; reopening").count();
+    assert_eq!(reopened, 2, "{stderr}");
 }

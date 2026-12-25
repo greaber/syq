@@ -111,7 +111,8 @@ fn source_request_len(path: usize, source: usize) -> usize {
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
 /// The loss of a connection that worked for this long is the first again, so
-/// that losses hours apart do not end a copy.
+/// that losses hours apart do not end a copy. That is only so if the copy has got
+/// further for good since the last one, or it might go on forever.
 const STEADY_CONNECTION: std::time::Duration = std::time::Duration::from_secs(60);
 fn steady_connection() -> std::time::Duration {
     #[cfg(debug_assertions)]
@@ -4617,6 +4618,8 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                // What the copy had for good at the last loss.
+                let mut kept = 0;
                 let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
                 loop {
@@ -4949,7 +4952,9 @@ fn run_transfer(
                             // so a retry can resume its received prefix.
                             drop(worker.dst);
                             drop(worker.src);
-                            let steady = worked >= Some(steady_connection());
+                            let further = progress.kept() > kept;
+                            kept = kept.max(progress.kept());
+                            let steady = further && worked >= Some(steady_connection());
                             failures = if steady { 1 } else { failures + 1 };
                             if failures >= CONNECTION_RECOVERY_ATTEMPTS {
                                 gate.mark_failed(id);
