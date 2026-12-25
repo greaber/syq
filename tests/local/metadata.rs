@@ -3003,6 +3003,82 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
     }
 }
 
+/// Run `command` from `src` to `dst`, to another machine (`up`), from one (`down`) or
+/// `local`. Make `change` once `dst/file` is written in place and before `Finalize`,
+/// so that the copy tries again. What `appears` comes to that name after the scan.
+#[cfg(debug_assertions)]
+fn retry_in_place(
+    t: &Tmp,
+    (command, way): (&[&str], &str),
+    appears: Option<&[u8]>,
+    change: impl FnOnce(),
+) -> Output {
+    let (written, publish) = (t.path("written"), t.path("publish"));
+    let (preparing, prepare) = (t.path("preparing"), t.path("prepare"));
+    let (from, to) = (t.s("src/"), t.s("dst/"));
+    let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+    copy.args(command).arg("--no-progress");
+    if command[0] == "rsync" {
+        copy.arg("-e")
+            .arg(fake_rsh(t))
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
+        let remote = |path: &str, is: bool| match is {
+            true => format!("127.0.0.1:{path}"),
+            false => path.to_string(),
+        };
+        copy.args([remote(&from, way == "down"), remote(&to, way == "up")]);
+    } else {
+        copy.arg("--rsh")
+            .arg(fake_rsh(t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+        if way == "down" {
+            copy.args(["--from", "127.0.0.1"]);
+        }
+        copy.args(["--srcs-in", &from]);
+        if way == "up" {
+            copy.args(["--to", "127.0.0.1"]);
+        }
+        copy.args(["--into", &to]);
+    }
+    copy.env("FAKE_REMOTE_HOME", t.path("home"))
+        .env("FAKE_RSH_LOG", t.path("ssh.log"))
+        // Files compared in groups are written and finished in one step.
+        .env("SYQ_TEST_PER_FILE_COMPARISON", "1")
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &written)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &publish);
+    if appears.is_some() {
+        copy.env("SYQ_TEST_HOLD_REQUEST", "prepare")
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &preparing)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &prepare)
+            .env("SYQ_TEST_COPY_LOCAL_READY_FILE", &preparing)
+            .env("SYQ_TEST_COPY_LOCAL_OPEN_CONTINUE_FILE", &prepare);
+    }
+    unsafe {
+        copy.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
+    let mut child = copy
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    if let Some(contents) = appears {
+        wait_for_confinement_marker(&mut child, &preparing, "preparing the file");
+        write(&t.path("dst/file"), contents);
+        release_confinement_barrier(&prepare);
+    }
+    wait_for_confinement_marker(&mut child, &written, "source recheck before publication");
+    change();
+    release_confinement_barrier(&publish);
+    let out = child.wait_with_output().unwrap();
+    let log = stderr_of(&out);
+    let retried = log.contains("changed during transfer, retrying");
+    assert!(retried, "{command:?} {way}: {log}");
+    out
+}
+
 /// While it is written in place, a file is writable by its owner, whatever mode it
 /// gets in the end.
 #[cfg(debug_assertions)]
@@ -3045,56 +3121,87 @@ fn in_place_retry_gives_a_file_its_mode_when_the_written_bytes_match() {
                 write(&dst, b"old");
                 fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).unwrap();
             }
-            let (ready, go_on) = (t.path("written"), t.path("publish"));
-            let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
-            copy.args(command).arg("--no-progress");
-            let (from, to) = (t.s("src/"), t.s("dst/"));
-            if command[0] == "rsync" {
-                copy.arg("-e")
-                    .arg(fake_rsh(&t))
-                    .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
-                let remote = |path: &str, is: bool| match is {
-                    true => format!("127.0.0.1:{path}"),
-                    false => path.to_string(),
-                };
-                copy.args([remote(&from, way == "down"), remote(&to, way == "up")]);
-            } else {
-                copy.arg("--rsh")
-                    .arg(fake_rsh(&t))
-                    .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
-                if way == "down" {
-                    copy.args(["--from", "127.0.0.1"]);
-                }
-                copy.args(["--srcs-in", &from]);
-                if way == "up" {
-                    copy.args(["--to", "127.0.0.1"]);
-                }
-                copy.args(["--into", &to]);
-            }
-            let mut child = copy
-                .env("FAKE_REMOTE_HOME", t.path("home"))
-                .env("FAKE_RSH_LOG", t.path("ssh.log"))
-                .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
-                .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .start()
-                .unwrap();
-            wait_for_confinement_marker(&mut child, &ready, "source recheck before publication");
-            // The retry finds the bytes in place before Finalize has set the mode.
-            set_mtime(&src, 1_600_000_000);
-            release_confinement_barrier(&go_on);
-            let out = child.wait_with_output().unwrap();
+            let out = retry_in_place(&t, (command, way), None, || {
+                assert!(read(&dst) == bytes, "{case}: not written yet");
+                set_mtime(&src, 1_600_000_000);
+            });
             assert_output_ok(&out);
-            let log = stderr_of(&out);
-            assert!(
-                log.contains("changed during transfer, retrying"),
-                "{case}: {log}"
-            );
             let after = fs::metadata(&dst).unwrap();
             assert_eq!(after.mode() & 0o7777, wanted, "{case}");
             assert_eq!(after.mtime(), 1_600_000_000, "{case}");
             assert!(read(&dst) == bytes, "{case}");
+        }
+    }
+}
+
+/// An update in place cuts a longer file only in the end. If the source has grown by
+/// then to what the file holds, nothing is left to cut.
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_keeps_the_old_end_of_a_file_when_the_source_has_it_too() {
+    let update = &["cp", "--in-place=update"][..];
+    let rsync = &["rsync", "-rt", "--inplace"][..];
+    let hashed = &[
+        "cp",
+        "--in-place=update",
+        "--compare=hash",
+        "--transfer-strategy=whole-file",
+    ][..];
+    let blocks = &[
+        "cp",
+        "--in-place=update",
+        "--transfer-strategy=aligned-block",
+    ][..];
+    for command in [update, rsync, hashed, blocks] {
+        for way in ["up", "down", "local"] {
+            let case = format!("{command:?} {way}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let whole = prng(6 << 20, 32);
+            let (start, _) = whole.split_at(5 << 20);
+            write(&src, start);
+            let mut old = whole.clone();
+            old[..5 << 20].fill(1);
+            write(&dst, &old);
+            let out = retry_in_place(&t, (command, way), None, || {
+                assert!(read(&dst) == whole, "{case}: not written yet");
+                write(&src, &whole);
+            });
+            assert_output_ok(&out);
+            assert!(read(&dst) == whole, "{case}: {}", read(&dst).len());
+        }
+    }
+}
+
+/// If another file takes the name first, the copy writes beside it. A retry that finds
+/// the other one right must not publish what an earlier attempt wrote.
+#[cfg(debug_assertions)]
+#[test]
+fn in_place_retry_leaves_a_file_that_appeared_when_it_matches_the_source() {
+    let new = &["cp", "--in-place=new"][..];
+    let update = &["cp", "--in-place=update"][..];
+    let rsync = &["rsync", "-rt", "--inplace"][..];
+    let hashed = &[
+        "cp",
+        "--in-place=new",
+        "--compare=hash",
+        "--transfer-strategy=whole-file",
+    ][..];
+    for command in [new, update, rsync, hashed] {
+        for way in ["up", "down", "local"] {
+            let case = format!("{command:?} {way}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let (first, second) = (prng(5 << 20, 33), prng(5 << 20, 34));
+            write(&src, &first);
+            fs::create_dir(t.path("dst")).unwrap();
+            let out = retry_in_place(&t, (command, way), Some(&second), || {
+                write(&src, &second);
+            });
+            assert!(read(&dst) == second, "{case}");
+            let log = stderr_of(&out);
+            let refused = log.contains("changed after it was compared");
+            assert!(out.status.success() || refused, "{case}: {log}");
         }
     }
 }

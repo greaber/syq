@@ -2449,10 +2449,15 @@ impl Worker {
             }
 
             // What this copy wrote in place before its source changed still
-            // needs `Finalize`, which gives a new file its mode.
-            let finish_match = |worker: &mut Self| match job.wrote_in_place {
-                true => Ok(Plan::Send(vec![])),
-                false => worker.finish_matched_basis(idx, &job).map(Plan::Matched),
+            // needs `Finalize`, which gives a new file its mode. `Prepare` sees
+            // to it that this is the file that was compared, and that it keeps
+            // the length that the source has now.
+            let finish_match = |worker: &mut Self| {
+                if job.wrote_in_place {
+                    worker.prepare_file(idx, &job, true)?;
+                    return Ok(Plan::Send(vec![]));
+                }
+                worker.finish_matched_basis(idx, &job).map(Plan::Matched)
             };
             // A file a grouped comparison already found different, or could not
             // patch, is copied whole without comparing it again.
