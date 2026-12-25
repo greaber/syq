@@ -1997,18 +1997,56 @@ pub(super) fn small_object_room(largest: u64) -> usize {
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
     small_object_capacity_reserving(largest, 0)
 }
+fn descriptor_counts() -> anyhow::Result<(u64, usize)> {
+    use anyhow::Context;
+    let limits = crate::fsops::nofile_limits().context("read S3 descriptor limit")?;
+    let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur)?;
+    Ok((limits.rlim_cur, open))
+}
+
+/// Descriptor space for downloading objects in one request each. Snapshot
+/// it before listing so later pages don't count the copy's own files again.
+#[derive(Clone, Copy)]
+pub(super) struct DownloadRoom {
+    pub small: Option<usize>,
+    streamed: usize,
+}
+
+impl DownloadRoom {
+    pub fn current() -> Self {
+        let Ok((limit, open)) = descriptor_counts() else {
+            return Self {
+                small: None,
+                streamed: DEFAULT_CEILING,
+            };
+        };
+        let small = small_capacity(limit, open, 0);
+        // A streamed download can hold the socket and its destination file
+        // together, and need another descriptor to check the write or open
+        // a directory. Allow for all three as requests grow.
+        let streamed = (limit.saturating_sub(open as u64) / 3).clamp(1, DEFAULT_CEILING as u64);
+        Self {
+            small: (small > 0).then_some(small),
+            streamed: streamed as usize,
+        }
+    }
+
+    pub fn capacity(self, largest: u64) -> usize {
+        if largest < 1 << 20 {
+            self.small
+                .map_or(DEFAULT_CEILING, |room| room.min(small_object_room(largest)))
+        } else {
+            self.streamed
+        }
+    }
+}
+
 pub(super) fn small_object_capacity_reserving(
     largest: u64,
     reserve: usize,
 ) -> anyhow::Result<usize> {
-    use anyhow::Context;
-    let limits = crate::fsops::nofile_limits().context("read S3 descriptor limit")?;
-    let open = crate::fsops::current_open_descriptor_count(limits.rlim_cur)?;
-    let capacity = small_capacity(
-        limits.rlim_cur as u64,
-        open.saturating_add(reserve),
-        largest,
-    );
+    let (limit, open) = descriptor_counts()?;
+    let capacity = small_capacity(limit, open.saturating_add(reserve), largest);
     if reserve > 0 && capacity == 0 {
         anyhow::bail!("insufficient file descriptors for S3 objects beside {reserve} connections for deletions. Prune after the copy or increase the open-file limit");
     }

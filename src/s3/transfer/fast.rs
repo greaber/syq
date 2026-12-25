@@ -470,11 +470,9 @@ impl Engine {
             .and_then(|limits| limits.s3_object_workers)
             .unwrap_or(usize::MAX);
         let small_upload = *route == Route::Upload && largest <= SMALL_UPLOAD;
-        // What memory and descriptors allow in progress at once when each
-        // object takes one request: payloads within 256 MiB and four
-        // descriptors per object. Larger objects stream their parts. Every
-        // small upload needs room for its files; anything else keeps the
-        // usual ceiling where the open-file limit leaves little room.
+        // For small objects allow payloads within 256 MiB and four
+        // descriptors per object. Only small uploads require that much
+        // room to proceed at all.
         let small_capacity = |largest| {
             let capacity = tuning::small_object_capacity_reserving(largest, reserve);
             if small_upload {
@@ -503,6 +501,8 @@ impl Engine {
                 1 << 20
             };
             small_capacity(largest.min(buffer_size))?
+        } else if *route == Route::Download {
+            tuning::DownloadRoom::current().capacity(largest)
         } else if largest < 1024 * 1024 {
             small_capacity(largest)?
         } else {
@@ -699,24 +699,22 @@ impl Engine {
 
     /// Fit the limits of a download that has begun to the objects it is known to
     /// hold by now, as if it had begun with all of them. Only the requests in
-    /// flight go on from what has been measured. The open files left `room` for
-    /// so many small objects when it began, if for any. `divided` tells whether
+    /// flight go on from what has been measured. `room` is the allowance for
+    /// open files when it began. `divided` tells whether
     /// more of them are moved in parts than when this was called last.
-    pub(super) fn go_on_with(&self, mix: &Mix, room: Option<usize>, divided: bool) {
+    pub(super) fn go_on_with(&self, mix: &Mix, room: tuning::DownloadRoom, divided: bool) {
         let single = self.single_requests(mix.largest);
-        let neighbors = self.small_neighbors(mix, || room);
+        let neighbors = self.small_neighbors(mix, || room.small);
         self.tuning.ahead().wait_for_pool(neighbors.is_some());
-        let capacity = match (neighbors, room) {
-            (Some(room), _) => room,
-            (_, Some(room)) if single && mix.largest < 1024 * 1024 => {
-                room.min(tuning::small_object_room(mix.largest))
-            }
+        let capacity = match neighbors {
+            Some(room) => room,
+            None if single => room.capacity(mix.largest),
             _ => 256,
         };
         let objects = if single || neighbors.is_some() {
             capacity
         } else {
-            let roomy = room.is_some_and(|room| room >= PARTS_IN_PROGRESS);
+            let roomy = room.small.is_some_and(|room| room >= PARTS_IN_PROGRESS);
             self.objects_in_parts(mix, self.more_objects(mix) && roomy)
         };
         let options = self.args.transfer.tuning_options;

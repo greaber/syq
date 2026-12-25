@@ -556,8 +556,43 @@ fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
     }
 }
 
+#[test]
+fn streamed_downloads_leave_room_for_files_as_requests_grow() {
+    if !in_own_process("streamed_downloads_leave_room_for_files_as_requests_grow") {
+        return;
+    }
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    limits.rlim_cur = limits.rlim_cur.min(112);
+    crate::fsops::set_nofile_limits(&limits).unwrap();
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(100));
+    let requests = &engine.tuning.requests;
+    let room = tuning::DownloadRoom::current();
+    for size in [1 << 20, 4 << 20] {
+        let workers = engine
+            .object_workers(std::iter::repeat_n(size, 72))
+            .unwrap();
+        let limit = room.capacity(size);
+        assert!((1..=112 / 3).contains(&limit));
+        assert_eq!(workers.objects, limit);
+        assert_eq!(requests.capacity(), limit);
+
+        // The same objects are discovered a page at a time. Even with
+        // more files open now, the original allowance still applies.
+        let _held = [(); 3].map(|_| std::fs::File::open(".").unwrap());
+        let mut mix = Mix::default();
+        engine.count(&mut mix, 4096);
+        engine.go_on_with(&mix, room, false);
+        assert_eq!(requests.capacity(), room.capacity(4096));
+        engine.count(&mut mix, size);
+        engine.go_on_with(&mix, room, false);
+        assert_eq!(requests.capacity(), limit);
+        assert_eq!(requests.objects(), Some(limit));
+    }
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
-/// sockets and opens, only small uploads fail; other copies keep the usual
+/// sockets and opens, only small uploads fail. Small downloads keep the usual
 /// ceiling.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {

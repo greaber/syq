@@ -142,7 +142,7 @@ async fn later_pages_give_a_download_room_to_grow_in_small_steps() {
     }
     // Keep what was measured, doubling only as far as the original ceiling.
     assert_eq!(requests.limit(), 32);
-    if start.room.unwrap() >= 1024 && crate::s3::tuning::initial_memory() >= 3 << 30 {
+    if start.room.small.unwrap() >= 1024 && crate::s3::tuning::initial_memory() >= 3 << 30 {
         assert!(requests.capacity() >= 512);
     }
     for expected in [64, 128, 256, 288] {
@@ -171,7 +171,7 @@ fn larger_downloads_together_lower_the_ceiling_before_the_next_page() {
     }
     start.send(&engine, job(120 * MIB)).unwrap();
     let requests = &engine.tuning.requests;
-    let room = start.room.unwrap();
+    let room = start.room.small.unwrap();
     if room >= 1024 && crate::s3::tuning::initial_memory() >= 3 << 30 {
         assert!(requests.capacity() >= 512);
     }
