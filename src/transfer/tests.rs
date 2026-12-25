@@ -4987,7 +4987,7 @@ fn a_download_keeps_what_a_lost_connection_has_brought() {
 fn after_a_loss_a_range_goes_on_where_it_is_certain() {
     use crate::transfer_tuning::CopyPath;
     const SIZE: u64 = 8 << 10;
-    let matches = |off: u64| off % 1536 != 0;
+    let matches = |off: u64| !off.is_multiple_of(1536);
     let written = |request: &Request| match request {
         Request::WriteRange { off, data, .. } => *off..*off + data.len() as u64,
         Request::ReuseComparedRange { off, len, .. } => *off..*off + u64::from(*len),
@@ -5109,9 +5109,9 @@ fn multiblock_ranges_refill_windows_and_retry_only_unfinished_shares() {
             let mut credited = 0;
             let result = worker.transfer_range(&h, &mut credited);
             assert_eq!(result.is_ok(), failure.is_none(), "{result:?}");
-            if failure.is_some() {
-                // The source answered all but the last read, and each answer was written.
-                let written = (failure.unwrap() as u64 - 1) * 512;
+            if let Some(reply) = failure {
+                // The source answered all reads before this, and each answer was written.
+                let written = (reply as u64 - 1) * 512;
                 assert_eq!(job.done().load(Relaxed), written);
                 sched.retry_range(&h, credited);
                 let mut retried = Vec::new();
