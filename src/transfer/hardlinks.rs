@@ -1432,11 +1432,6 @@ impl Worker {
     /// Ask for the same mtime repair as the preview, including exact mapped
     /// times. Even a redundant request can force replacement of a hard link.
     pub(super) fn unchanged_flags(&self, job: &WorkerJob) -> u8 {
-        // The retry matched our own write before Finalize. Apply all
-        // publication metadata, including the default mtime for new bytes.
-        if job.wrote_in_place {
-            return self.publication_flags(job);
-        }
         let path = job.rel_bytes();
         let mut flags = self.publication_flags(job) & !flags::TIMES;
         if self.opts.matching_flags_for(path) & flags::TIMES != 0

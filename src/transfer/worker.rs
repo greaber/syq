@@ -2448,6 +2448,17 @@ impl Worker {
                 return Ok(Plan::Matched(outcome));
             }
 
+            // What this copy wrote in place before its source changed still
+            // needs `Finalize`, which gives a new file its mode. `Prepare` sees
+            // to it that this is the file that was compared, and that it keeps
+            // the length that the source has now.
+            let finish_match = |worker: &mut Self| {
+                if job.wrote_in_place {
+                    worker.prepare_file(idx, &job, true)?;
+                    return Ok(Plan::Send(vec![]));
+                }
+                worker.finish_matched_basis(idx, &job).map(Plan::Matched)
+            };
             // A file a grouped comparison already found different, or could not
             // patch, is copied whole without comparing it again.
             let reuse_blocks = !job.compared && self.opts.reuses_blocks();
@@ -2463,7 +2474,7 @@ impl Worker {
             if checksum && self.opts.same_host && !reuse_blocks && size > 0 && !job.replace {
                 if let Some(existing) = final_file {
                     if existing.size() == size && self.matches_final_windows(&job)? {
-                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
+                        return finish_match(self);
                     }
                     known_different = true;
                 }
@@ -2576,7 +2587,7 @@ impl Worker {
                 if inplace && final_is_file && (reuse_blocks || (checksum && !known_different)) {
                     let diff = self.diff_final_and_hold(&job)?;
                     if diff.ranges.is_empty() && diff.held_len == Some(size) {
-                        return self.finish_matched_basis(idx, &job).map(Plan::Matched);
+                        return finish_match(self);
                     }
                     // `--in-place=update`: a differing file the receiver will
                     // not update in place is replaced, from the file it
