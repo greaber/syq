@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 from test_network import isolated
 from tooling import ForwardSignals, ToolError, report_errors
@@ -608,7 +609,9 @@ def main():
         # Starting rustup inside the namespace cannot install a missing
         # toolchain. Resolve the checkout's pin before the temporary crates.
         if selected & {"test-rust-test-timeouts.py", "test-release-readiness.py"}:
-            status = subprocess.call(["cargo", "--version"], cwd=ROOT)
+            channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+            status = subprocess.call(["cargo", "--version"], cwd=ROOT,
+                                     env=dict(os.environ, RUSTUP_TOOLCHAIN=channel))
             if status:
                 return status
         manifests = []

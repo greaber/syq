@@ -59,6 +59,8 @@ with socket.socket() as listener:
         self.assertNotIn("--privileged", command)
         self.assertFalse(any("docker.sock" in arg for arg in command))
         self.assertNotIn("-p", command)
+        for option in ("HTTP_PROXY=", "http_proxy=", "HTTPS_PROXY=", "https_proxy="):
+            self.assertIn(option, command)
 
     def run_rust(self, matches, *args, fail=0):
         bins = json.dumps({"rust-build-meta": {"target-directory": str(rust.ROOT / "target"),

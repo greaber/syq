@@ -186,8 +186,10 @@ missing.
 
 Run `scripts/test.py` from the checkout. On Linux it builds with the host's
 Cargo cache, then discovers and runs the tests without Internet access.
-It needs a local Docker Engine, iproute2 and util-linux with unprivileged
-user namespaces enabled. Docker runs the binaries with the host's system
+It needs a local Docker Engine that preserves host user IDs, iproute2 and
+util-linux with unprivileged user namespaces enabled. Rootless Docker and
+Docker with user ID remapping are unsupported because they can leave test
+files the host user cannot remove. Docker runs the binaries with the host's system
 libraries and tools. Tests for bind mounts, deep paths and sparse files
 use a separate network namespace on the host. A setup failure stops the
 run. The first run may download a pinned base image and build dependencies.

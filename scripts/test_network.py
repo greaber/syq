@@ -58,6 +58,9 @@ def container(directory, *, mounts=(), options=(), network="none"):
         "-w", str(ROOT), "-e", "HOME=/tmp/user", "-e", "USER=user", "-e", "LANG=C.UTF-8",
         "-e", "SHELL=/bin/sh", "-e", "PATH=/tools:/python/bin:/usr/bin:/usr/sbin:/bin", "-e", "GITHUB_ACTIONS",
     ]
+    # Docker can otherwise inject client proxy settings into loopback tests.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"):
+        command.extend(["-e", name + "=", "-e", name.lower() + "="])
     volumes = [(ROOT, ROOT), (directory, "/fixtures"),
                (directory / "passwd", "/etc/passwd"), (directory / "group", "/etc/group")]
     # Preserve setup.sh's interpreter, including its standard library.
@@ -75,7 +78,17 @@ def container(directory, *, mounts=(), options=(), network="none"):
             (scratch / Path(target).relative_to("/tmp")).mkdir(parents=True, exist_ok=True)
         command.extend(["--mount", f"type=bind,src={source},dst={target},readonly"])
     return [*command, *options, BASE, "/bin/sh", "-ec",
-            'mkdir -p "$HOME"; exec "$@"', "test-network"]
+            # With remapped UIDs, even an empty cache created here can
+            # become impossible for the developer to remove afterwards.
+            r'''
+                if [ "$(stat -c %u /tmp)" != "$1" ]; then
+                    echo "Test scratch files require Docker without UID remapping" >&2
+                    exit 1
+                fi
+                shift
+                mkdir -p "$HOME"
+                exec "$@"
+            ''', "test-network", str(os.getuid())]
 
 
 if __name__ == "__main__":
