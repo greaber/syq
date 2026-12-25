@@ -178,15 +178,32 @@ struct Origin {
 impl Origin {
     /// Read the live SETTINGS value even on a connection idle since the
     /// previous request. It can fall to zero between two requests.
-    fn best(&mut self) -> Option<Arc<Socket>> {
+    fn best(&mut self, larger: bool) -> Option<Arc<Socket>> {
         self.ready.retain(|socket| !socket.retired.load(Relaxed));
         let mut best = None;
-        let mut least = usize::MAX;
+        let mut least = if larger {
+            // Use the same square rule as for opening connections,
+            // counting only those that can carry the larger PUTs.
+            let paths = self
+                .ready
+                .iter()
+                .filter(|s| s.can_share_larger_put())
+                .count();
+            if paths < 2 {
+                return None;
+            }
+            paths
+        } else {
+            usize::MAX
+        };
         for socket in &self.ready {
             // Reading the peer's limit takes the connection lock. Only
             // take it if the connection could improve on our choice.
             let busy = socket.busy.load(Relaxed);
-            if busy < least && busy < socket.sender.current_max_send_streams() {
+            if busy < least
+                && (!larger || socket.can_share_larger_put())
+                && busy < socket.sender.current_max_send_streams()
+            {
                 best = Some(socket);
                 least = busy;
                 if busy == 0 {
@@ -259,6 +276,7 @@ pub(super) struct Socket {
     available: OnceLock<Arc<Notify>>,
     sender: h2::client::SendRequest<UploadData>,
     responded: AtomicBool,
+    credit: Arc<Credit>,
     busy: AtomicUsize,
     retired: AtomicBool,
     idle: AtomicBool,
@@ -307,11 +325,11 @@ impl Pools {
         if request.method() == Method::PUT && !reuse_only {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
-        let best = state.best();
-        // A listing alone can leave a single HTTP/2 connection. For
-        // larger bodies only reuse a connection that has received
-        // a response, and only if there are several to share.
-        if reuse_only && (state.ready.len() < 2 || !best.as_ref()?.responded.load(Relaxed)) {
+        let best = state.best(reuse_only);
+        // The larger PUT itself neither opens an HTTP/2 connection
+        // nor waits for one. It contributes to the load a subsequent
+        // small request sees, like every other stream.
+        if reuse_only && best.is_none() {
             return None;
         }
         // A copy may switch from fetching missing files to checking many
@@ -402,7 +420,7 @@ impl Pools {
         )
         .await
         .map_err(ConnectorError::io)?;
-        let ready = Ready::start(stream).await?;
+        let ready = Ready::start(stream, self.connect.ahead.round().unwrap_or_default()).await?;
         Ok((ready, started.elapsed()))
     }
 }
@@ -434,7 +452,7 @@ impl Turn {
                 if state.http1 {
                     return None;
                 }
-                if let Some(socket) = state.best() {
+                if let Some(socket) = state.best(false) {
                     socket.busy.fetch_add(1, Relaxed);
                     // Pass the wakeup on while more requests might fit.
                     available.notify_one();
@@ -529,7 +547,9 @@ impl Turn {
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
         let response = if let Some(size) = upload {
-            put(&mut stream, body, response, size).await?
+            let credit = &socket.credit;
+            let measure = !credit.round.is_zero() && !credit.large_window.load(Relaxed);
+            put(&mut stream, body, response, size, measure.then_some(credit)).await?
         } else {
             response.await.map_err(failure)?
         };
@@ -571,17 +591,52 @@ impl Turn {
 
 /// Queuing a DATA frame doesn't mean the stream is making progress.
 /// Use the bytes taken by the driver to time out a stalled upload.
-struct UploadData(Bytes, Arc<AtomicUsize>);
+struct UploadData {
+    bytes: Bytes,
+    sent: Arc<AtomicUsize>,
+    credit: Option<Arc<Credit>>,
+}
+
+/// A peer can allow many streams but grant only the initial 65,535
+/// bytes per round trip. A larger PUT can then queue for several
+/// trips behind the others. Look for that window plus another full
+/// frame getting through in less than a measured TCP round trip.
+/// Slow replies can leave many PUTs in flight even on a small window.
+#[derive(Debug, Default)]
+struct Credit {
+    round: Duration,
+    burst: Mutex<Option<(Instant, usize)>>,
+    large_window: AtomicBool,
+}
+
+impl Credit {
+    fn advance(&self, n: usize) {
+        let mut burst = self.burst.lock().unwrap();
+        let now = Instant::now();
+        let (start, bytes) = burst.get_or_insert((now, 0));
+        if now.duration_since(*start) >= self.round {
+            (*start, *bytes) = (now, 0);
+        }
+        *bytes += n;
+        if *bytes > 65_535 + WARM_PUT as usize {
+            self.large_window.store(true, Relaxed);
+        }
+    }
+}
+
 impl bytes::Buf for UploadData {
     fn remaining(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
     fn chunk(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
     fn advance(&mut self, n: usize) {
-        self.0.advance(n);
-        self.1.fetch_add(n, Relaxed);
+        self.bytes.advance(n);
+        self.sent.fetch_add(n, Relaxed);
+        if let Some(credit) = &self.credit {
+            credit.advance(n);
+        }
     }
 }
 
@@ -592,6 +647,7 @@ async fn put(
     mut body: SdkBody,
     mut response: h2::client::ResponseFuture,
     size: usize,
+    credit: Option<&Arc<Credit>>,
 ) -> Result<http::Response<h2::RecvStream>, ConnectorError> {
     use futures_util::FutureExt;
     let failure = |error: h2::Error| ConnectorError::io(error.into());
@@ -610,7 +666,14 @@ async fn put(
                     .map_err(|_| ConnectorError::user("unexpected upload trailers".into()))?,
             };
             stream
-                .send_data(UploadData(data, sent.clone()), done)
+                .send_data(
+                    UploadData {
+                        bytes: data,
+                        sent: sent.clone(),
+                        credit: credit.cloned(),
+                    },
+                    done,
+                )
                 .map_err(failure)?;
             if done {
                 break;
@@ -653,7 +716,14 @@ async fn put(
 }
 
 impl Socket {
-    pub(super) async fn start(stream: Stream) -> Result<Arc<Self>, ConnectorError> {
+    fn can_share_larger_put(&self) -> bool {
+        self.responded.load(Relaxed) && self.credit.large_window.load(Relaxed)
+    }
+
+    pub(super) async fn start(
+        stream: Stream,
+        round: Duration,
+    ) -> Result<Arc<Self>, ConnectorError> {
         let (sender, mut driver) = h2::client::Builder::new()
             .enable_push(false)
             .initial_max_send_streams(1)
@@ -666,6 +736,10 @@ impl Socket {
             available: OnceLock::new(),
             sender,
             responded: AtomicBool::new(false),
+            credit: Arc::new(Credit {
+                round,
+                ..Default::default()
+            }),
             busy: AtomicUsize::new(1),
             retired: AtomicBool::new(false),
             idle: AtomicBool::new(false),

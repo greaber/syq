@@ -98,8 +98,8 @@ the count, both to list the sources and to delete them.
 Each request counts once, even when several share a connection. With HTTPS
 services that offer HTTP/2, syq can spread small whole-object downloads and
 nonempty buffered uploads (up to about 14 KB each) over several connections.
-Once several are open, syq can also reuse them for buffered uploads up to
-16 KiB each.
+If several connections have carried enough data at once, syq can reuse them
+for buffered uploads up to 16 KiB each.
 As more requests run at once, syq can use both more connections and more
 streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to

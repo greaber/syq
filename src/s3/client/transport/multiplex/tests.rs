@@ -27,6 +27,7 @@ fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
 /// holds every body open until the test lets it finish.
 struct Peer {
     client: SharedHttpClient,
+    pools: Arc<Pools>,
     ahead: Arc<Ahead>,
     url: String,
     bodies: Arc<Semaphore>,
@@ -106,8 +107,10 @@ impl Peer {
         });
         let ahead = Arc::<Ahead>::default();
         ahead.copying();
+        let transport = super::super::transport(ahead.clone(), Some(trust), false);
         Self {
-            client: http_client_for(ahead.clone(), Some(trust), false),
+            pools: transport.small.clone(),
+            client: SharedHttpClient::new(transport),
             ahead,
             url,
             bodies,
@@ -245,13 +248,25 @@ async fn a_put_uses_the_spare_connection_before_growing_the_pool() {
 #[tokio::test]
 async fn a_full_frame_put_reuses_an_established_pool() {
     let peer = Peer::start(100).await;
-    // A fifth small request would open a third connection.
-    let held = [
-        peer.start_sharing().await,
-        peer.get().await,
-        peer.get().await,
-        peer.get().await,
-    ];
+    let held = [peer.start_sharing().await, peer.get().await];
+    assert_ne!(
+        held[0].headers().get("socket"),
+        held[1].headers().get("socket")
+    );
+    // Model the completed warmup on these two connections. The wire
+    // peer deliberately grants only two bytes of stream credit at a time.
+    let origin = peer
+        .pools
+        .origins
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    for socket in &origin.lock().unwrap().ready {
+        socket.credit.large_window.store(true, Relaxed);
+    }
     let bytes = vec![b'x'; WARM_PUT as usize];
     let request = Request::put(&peer.url)
         .header("content-length", bytes.len())
@@ -293,10 +308,120 @@ fn a_full_frame_put_does_not_start_a_pool() {
         });
     }
     assert!(!OBJECT_SIZE.sync_scope(WARM_PUT + 1, || eligible(&put(WARM_PUT + 1))));
+    assert!(!OBJECT_SIZE.sync_scope(WARM_PUT, || eligible(&put(SMALL + 1))));
     OBJECT_SIZE.sync_scope(0, || {
         assert!(eligible(&put(SMALL)));
         assert!(!eligible(&put(WARM_PUT)));
     });
+}
+
+fn socket(
+    sender: h2::client::SendRequest<UploadData>,
+    busy: usize,
+    responded: bool,
+) -> Arc<Socket> {
+    Arc::new(Socket {
+        available: OnceLock::new(),
+        sender,
+        responded: AtomicBool::new(responded),
+        busy: AtomicUsize::new(busy),
+        credit: Arc::default(),
+        retired: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+    })
+}
+
+#[tokio::test]
+async fn full_frame_puts_use_only_the_spare_room_on_answering_connections() {
+    let pools = Arc::new(Pools::new(Connect::new(Arc::default(), None, false)));
+    let request = Request::put("https://example.test/a")
+        .header("content-length", WARM_PUT)
+        .body(SdkBody::empty())
+        .unwrap();
+    let choose = || OBJECT_SIZE.sync_scope(WARM_PUT, || pools.choose(&request));
+    assert!(choose().is_none());
+    let origin = pools.origins.lock().unwrap()[request.uri().authority().unwrap()].clone();
+    let (wire, _peer) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::Builder::new()
+        .initial_max_send_streams(usize::MAX)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let attach = |busy, responded| {
+        let socket = socket(sender.clone(), busy, responded);
+        let mut state = origin.lock().unwrap();
+        state.active += busy;
+        state.ready.push(socket.clone());
+        socket
+    };
+    // Neither a listing on its own nor another connection still
+    // awaiting its first answer establishes a pool to share.
+    let first = attach(1, true);
+    assert!(choose().is_none());
+    first.credit.large_window.store(true, Relaxed);
+    let pending = attach(0, false);
+    pending.credit.large_window.store(true, Relaxed);
+    assert!(choose().is_none());
+    let second = attach(1, true);
+    assert!(choose().is_none());
+    second.credit.large_window.store(true, Relaxed);
+    let a = choose().unwrap();
+    let b = choose().unwrap();
+    assert_eq!(first.busy.load(Relaxed), 2);
+    assert_eq!(second.busy.load(Relaxed), 2);
+    assert_eq!(pending.busy.load(Relaxed), 0);
+    // No fifth stream and no new connection even if the peer has
+    // advertised no limit of its own.
+    assert!(choose().is_none());
+    assert_eq!(origin.lock().unwrap().active, 4);
+    pending.retired.store(true, Relaxed);
+    // Both PUTs count as active streams, so a subsequent small PUT
+    // can open another connection when demand warrants one.
+    let small = Request::put("https://example.test/a")
+        .header("content-length", 4)
+        .body(SdkBody::empty())
+        .unwrap();
+    assert!(OBJECT_SIZE
+        .sync_scope(4, || pools.choose(&small))
+        .unwrap()
+        .opening
+        .is_some());
+    drop((a, b));
+    assert_eq!(origin.lock().unwrap().active, 2);
+    first.retired.store(true, Relaxed);
+    assert!(choose().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_burst_that_passes_flow_control_can_qualify_a_connection() {
+    use bytes::Buf;
+    let round = Duration::from_millis(150);
+    let credit = Arc::new(Credit {
+        round,
+        ..Default::default()
+    });
+    let body = || UploadData {
+        bytes: Bytes::from(vec![0; 4096]),
+        sent: Arc::default(),
+        credit: Some(credit.clone()),
+    };
+    // Slow replies could keep many windows' worth of PUTs outstanding.
+    // Only the rate at which the driver takes their data counts.
+    for _ in 0..3 {
+        for _ in 0..15 {
+            body().advance(4096);
+        }
+        tokio::time::advance(round).await;
+    }
+    assert!(!credit.large_window.load(Relaxed));
+    for _ in 0..19 {
+        body().advance(4096);
+    }
+    let mut last = body();
+    last.advance(4095);
+    assert!(!credit.large_window.load(Relaxed));
+    last.advance(1);
+    assert!(credit.large_window.load(Relaxed));
 }
 
 #[tokio::test]
@@ -374,14 +499,7 @@ async fn the_provisional_limit_does_not_open_a_socket_per_request() {
         .handshake(wire)
         .await
         .unwrap();
-    let socket = Arc::new(Socket {
-        available: OnceLock::new(),
-        sender,
-        responded: AtomicBool::new(false),
-        busy: AtomicUsize::new(1),
-        retired: AtomicBool::new(false),
-        idle: AtomicBool::new(false),
-    });
+    let socket = socket(sender, 1, false);
     Origin::add(&opening.origin, socket.clone(), Duration::from_millis(100));
     opening.socket = Some(socket.clone());
     turns.extend((0..100).map(|_| choose()));
@@ -400,16 +518,7 @@ async fn the_first_uploads_can_spread_over_already_open_connections() {
         .handshake(wire)
         .await
         .unwrap();
-    let socket = |busy| {
-        Arc::new(Socket {
-            available: OnceLock::new(),
-            sender: sender.clone(),
-            responded: AtomicBool::new(false),
-            busy: AtomicUsize::new(busy),
-            retired: AtomicBool::new(false),
-            idle: AtomicBool::new(false),
-        })
-    };
+    let socket = |busy| socket(sender.clone(), busy, false);
     let mut origin = Origin::default();
     origin.spread_uploads(|| unreachable!("wait for the first connection"));
     origin.ready = (0..4).map(|_| socket(3)).collect();
@@ -420,7 +529,7 @@ async fn the_first_uploads_can_spread_over_already_open_connections() {
     let spare = socket(1);
     origin.spread_uploads(|| Some((spare.clone(), Duration::from_millis(120))));
     assert_eq!(spare.busy.load(Relaxed), 0);
-    assert!(Arc::ptr_eq(&origin.best().unwrap(), &spare));
+    assert!(Arc::ptr_eq(&origin.best(false).unwrap(), &spare));
     assert!(spare
         .available
         .get()
@@ -455,14 +564,7 @@ async fn a_full_connection_waits_for_the_others_to_receive_settings() {
         connections.push((peer, driver));
         let mut state = origin.lock().unwrap();
         state.active += streams;
-        state.ready.push(Arc::new(Socket {
-            available: OnceLock::new(),
-            sender,
-            responded: AtomicBool::new(streams > 1),
-            busy: AtomicUsize::new(streams),
-            retired: AtomicBool::new(false),
-            idle: AtomicBool::new(false),
-        }));
+        state.ready.push(socket(sender, streams, streams > 1));
     }
     let turn = choose();
     assert!(turn.wait.is_some());
@@ -532,7 +634,7 @@ async fn a_limit_drop_after_submission_cannot_strand_a_put() {
     assert!(futures_util::poll!(&mut driver).is_pending());
     let result = tokio::time::timeout(
         BODY_IDLE_TIMEOUT * 2,
-        put(&mut stream, SdkBody::from("body"), response, 4),
+        put(&mut stream, SdkBody::from("body"), response, 4, None),
     )
     .await
     .expect("PUT must time out waiting for admission");
@@ -551,7 +653,7 @@ async fn a_put_cannot_wait_forever_for_the_first_or_next_window_update() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, 4, None);
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -580,7 +682,7 @@ async fn a_success_must_follow_the_last_byte_of_a_put() {
         assert!(futures_util::poll!(&mut driver).is_pending());
         let request = Request::put("https://example.test/a").body(()).unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, 4, None);
         tokio::pin!(send);
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(futures_util::poll!(&mut driver).is_pending());
@@ -620,7 +722,7 @@ async fn a_put_preserves_an_early_rejection_followed_by_a_reset() {
         let (response, mut stream) = client.send_request(request, false).unwrap();
         // Flush only the headers.
         assert!(futures_util::poll!(&mut driver).is_pending());
-        let send = put(&mut stream, SdkBody::from("body"), response, 4);
+        let send = put(&mut stream, SdkBody::from("body"), response, 4, None);
         tokio::pin!(send);
         // Let the client queue DATA. Hold the driver
         // until the peer has sent its response and reset.

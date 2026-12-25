@@ -253,9 +253,12 @@ pub(super) enum Ready {
 impl Ready {
     /// Send the preface and drive SETTINGS as soon as TLS selects HTTP/2,
     /// even while the copy is still checking the destination.
-    pub(super) async fn start(stream: Stream) -> Result<Self, super::ConnectorError> {
+    pub(super) async fn start(
+        stream: Stream,
+        round: Duration,
+    ) -> Result<Self, super::ConnectorError> {
         if uses_http2(&stream) {
-            Ok(Self::Shared(Socket::start(stream).await?))
+            Ok(Self::Shared(Socket::start(stream, round).await?))
         } else {
             Ok(Self::Single(Box::new(stream)))
         }
@@ -499,7 +502,7 @@ impl Ahead {
                 let stream = opening.await?;
                 let ready = tokio::time::timeout_at(
                     since + CONNECT_TIMEOUT,
-                    Box::pin(Ready::start(stream)),
+                    Box::pin(Ready::start(stream, round)),
                 )
                 .await??;
                 let now = Instant::now();
