@@ -161,7 +161,9 @@ fn a_download_does_not_ask_again_for_what_it_has_written() {
         assert_eq!(written(&t), SIZE, "{path}");
     };
     std::thread::scope(|scope| {
-        ["ranges", "streaming"].map(|path| scope.spawn(move || download(path)));
+        for path in ["ranges", "streaming"] {
+            scope.spawn(move || download(path));
+        }
     });
 }
 
