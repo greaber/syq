@@ -820,7 +820,7 @@ async fn the_limit_stays_as_long_as_that_is_not_sure() {
         let (mut size, mut seconds) = (64 * MIB, 3.0);
         match case {
             // By plan, or as a change has been undone.
-            "gradual" => copy.policy(|policy| policy.settled = true),
+            "gradual" => copy.policy(|policy| policy.start(true)),
             "refused" => copy.policy(Policy::refused),
             "nearly done" => {
                 (size, seconds) = (2 * MIB, 0.23);

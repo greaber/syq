@@ -3688,9 +3688,9 @@ impl Sched {
         guard
     }
 
-    /// A connection died with this range's acknowledgements uncertain. Put
-    /// its whole claimed interval back without changing `outstanding`: the
-    /// replacement carries the failed handle's existing share.
+    /// A connection died while it copied this range, of which all before `start` is
+    /// written. Put the rest of its claimed interval back without changing
+    /// `outstanding`: the replacement carries the failed handle's existing share.
     pub fn retry_range(&self, h: &RangeHandle, start: u64) {
         let mut g = self.inner.lock().unwrap();
         g.inflight.retain(|candidate| !Arc::ptr_eq(candidate, h));
