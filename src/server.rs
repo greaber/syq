@@ -2896,21 +2896,28 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
     if !is_kind_for_test("SYQ_TEST_DROP_AFTER_REQUEST", request) {
         return false;
     }
-    let target = std::env::var_os("SYQ_TEST_DROP_AFTER_N_REQUESTS")
-        .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1);
-    if TEST_DROP_MATCHES.fetch_add(1, Relaxed) + 1 < target {
+    let number = |variable| {
+        std::env::var_os(variable)
+            .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(1)
+    };
+    let count = TEST_DROP_MATCHES.fetch_add(1, Relaxed) + 1;
+    if !count.is_multiple_of(number("SYQ_TEST_DROP_AFTER_N_REQUESTS")) {
         return false;
     }
     let Some(marker) = std::env::var_os("SYQ_TEST_DROP_MARKER") else {
         return false;
     };
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(marker)
-        .is_ok()
+    // The first loss creates the marker, and each later one another file beside it.
+    (1..=number("SYQ_TEST_DROP_TIMES")).any(|time| {
+        let mut marker = marker.clone();
+        if time > 1 {
+            marker.push(format!("-{time}"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).open(marker).is_ok()
+    })
 }
 
 #[cfg(not(debug_assertions))]

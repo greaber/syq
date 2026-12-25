@@ -4618,7 +4618,7 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
-                // What the copy had for good at the last loss.
+                // The most that the copy had for good at any loss so far.
                 let mut kept = 0;
                 let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
@@ -4952,8 +4952,9 @@ fn run_transfer(
                             // so a retry can resume its received prefix.
                             drop(worker.dst);
                             drop(worker.src);
-                            let further = progress.kept() > kept;
-                            kept = kept.max(progress.kept());
+                            let now = progress.kept();
+                            let further = now > kept;
+                            kept = kept.max(now);
                             let steady = further && worked >= Some(steady_connection());
                             failures = if steady { 1 } else { failures + 1 };
                             if failures >= CONNECTION_RECOVERY_ATTEMPTS {

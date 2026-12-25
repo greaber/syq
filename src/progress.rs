@@ -482,7 +482,8 @@ impl Progress {
             .saturating_sub(self.files_unchanged.load(Relaxed))
     }
 
-    /// More whenever the copy has got further for good.
+    /// More whenever the copy has got further for good. It can become less if a file is
+    /// replaced after all that was found unchanged. A new maximum is reached only so often.
     pub(crate) fn kept(&self) -> u64 {
         let files = self.files_done.load(Relaxed) + self.files_unchanged.load(Relaxed);
         self.bytes_kept.load(Relaxed) + files
