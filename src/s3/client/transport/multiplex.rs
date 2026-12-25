@@ -162,11 +162,21 @@ impl Origin {
     /// previous request. It can fall to zero between two requests.
     fn best(&mut self) -> Option<Arc<Socket>> {
         self.ready.retain(|socket| !socket.retired.load(Relaxed));
-        self.ready
-            .iter()
-            .filter(|s| s.busy.load(Relaxed) < s.sender.current_max_send_streams())
-            .min_by_key(|s| s.busy.load(Relaxed))
-            .cloned()
+        let mut best = None;
+        let mut least = usize::MAX;
+        for socket in &self.ready {
+            // Reading the peer's limit takes the connection lock. Only
+            // take it if the connection could improve on our choice.
+            let busy = socket.busy.load(Relaxed);
+            if busy < least && busy < socket.sender.current_max_send_streams() {
+                best = Some(socket);
+                least = busy;
+                if busy == 0 {
+                    break;
+                }
+            }
+        }
+        best.cloned()
     }
     fn add(origin: &Arc<Mutex<Self>>, socket: Arc<Socket>, setup: Duration) {
         let mut state = origin.lock().unwrap();

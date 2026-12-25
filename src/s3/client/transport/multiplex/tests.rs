@@ -183,6 +183,8 @@ async fn shares_several_connections_and_observes_the_peer_limit() {
         }
         assert!(used.values().all(|&count| count <= limit), "{used:?}");
         assert_eq!(used.len(), if limit == 2 { 18 } else { 6 }, "{used:?}");
+        // All 36 bodies are still open and should be evenly spread.
+        assert_eq!(used.values().min(), used.values().max(), "{used:?}");
         // A body timeout drops the response without reading the rest.
         // Its retry needs another connection. Its siblings still finish.
         let cancelled = responses.pop().unwrap();
