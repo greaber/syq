@@ -2445,52 +2445,37 @@ async fn callback_wave(budget: &Arc<Budget>, elapsed: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn distant_helpers_accelerate_only_after_prompt_replies_within_the_same_limits() {
-    let distant = Duration::from_millis(150);
-    for (delay, elapsed, connections, entries, expected) in [
-        (Duration::ZERO, distant, 4096, 4096, 128),
-        (Duration::from_millis(10), distant, 4096, 4096, 128),
-        // The usual doubling into the multipart window still applies.
-        (distant, distant, 4096, 100, 128),
-        (distant, distant, 4096, 180, 180),
-        (distant, distant, 4096, 4096, FAR_SMALL_REQUESTS),
-        (distant, 2 * distant, 4096, 4096, FAR_SMALL_REQUESTS),
-        (distant, 3 * distant, 4096, 4096, 128),
-        (distant, distant, 4, 4096, 128),
-        (distant, distant, 193, 4096, 193),
-    ] {
-        let budget = new_budget(None, None);
-        budget.configure_callbacks(entries, Some((delay, connections)));
-        assert_eq!(budget.limit(), OBJECT_PARTS);
-        callback_wave(&budget, elapsed).await;
-        assert_eq!(budget.limit(), expected);
-    }
-    let helper = Some((distant, 4096));
-    let capped = new_budget(None, Some(193));
-    capped.configure_callbacks(4096, helper);
-    callback_wave(&capped, distant).await;
-    assert_eq!((capped.limit(), capped.capacity()), (193, 193));
-    let fixed = new_budget(Some(3), None);
-    fixed.configure_callbacks(4096, helper);
-    callback_wave(&fixed, distant).await;
-    assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
-    let refused = new_budget(None, None);
-    refused.configure_callbacks(4096, helper);
-    refused
-        .state
-        .lock()
-        .unwrap()
-        .control
-        .as_mut()
-        .unwrap()
-        .policy
-        .refused();
-    callback_wave(&refused, distant).await;
-    assert_eq!(refused.limit(), 64 + 64 / 8);
-    let large = new_budget(None, None);
-    large.configure(300, 2048, false);
-    large.configure_callbacks(900, helper);
-    assert_eq!((large.limit(), large.capacity()), (300, 2048));
+async fn prompt_replies_do_not_overrun_a_helper_when_the_service_slows() {
+    // At 150 ms to the helper, the first downloads can finish before
+    // its independent controller admits more than 64 at once. Skipping
+    // straight to 256 on the client then times out the last requests.
+    let client = new_budget(None, None);
+    let helper = new_budget(None, Some(493));
+    client.configure_callbacks(320, Some(493));
+    let (initial, gradual) = small_object_requests(false);
+    helper.configure(initial, 493, gradual);
+    let one_way = Duration::from_millis(75);
+    futures_util::future::join_all((0..320).map(|id| {
+        let client = &client;
+        let helper = &helper;
+        async move {
+            let mut request = client.acquire().await;
+            let start = Instant::now();
+            tokio::time::sleep(one_way).await;
+            let mut slot = helper.acquire().await;
+            if id >= 64 {
+                tokio::time::sleep(Duration::from_secs(22)).await;
+            }
+            answer(&slot, 200);
+            slot.completed(4096);
+            drop(slot);
+            tokio::time::sleep(one_way).await;
+            assert!(start.elapsed() < crate::s3::client::HEADER_TIMEOUT);
+            answer(&request, 200);
+            request.completed(4096);
+        }
+    }))
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -2501,10 +2486,10 @@ async fn slow_helper_queues_hold_growth_only_until_responses_speed_up() {
     // with hundreds of free sockets. Start with the same ordinary batch
     // everywhere. Slow replies can still fill spare connections.
     for (helper, after_slow) in [
-        (Some((fast, 4)), 64),
-        (Some((fast, 17)), 64),
-        (Some((fast, 93)), 93),
-        (Some((fast, 237)), 128),
+        (Some(4), 64),
+        (Some(17), 64),
+        (Some(93), 93),
+        (Some(237), 128),
         (None, 128),
     ] {
         let budget = new_budget(None, None);

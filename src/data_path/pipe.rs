@@ -59,8 +59,6 @@ pub(crate) struct Pipe {
     /// The slowest syq edge, for sizing buffers. Only the two ends of
     /// each individual link pace their writes.
     pub path_rate: u64,
-    /// Time for the end-to-end greeting on the established path.
-    pub round_trip: Duration,
     login_deadline: Option<Deadline>,
 }
 
@@ -93,7 +91,6 @@ impl Pipe {
             output: Box::new(output),
             lifetime: Lifetime::default(),
             path_rate: 0,
-            round_trip: Duration::ZERO,
             login_deadline: None,
         }
     }

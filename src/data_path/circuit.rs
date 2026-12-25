@@ -406,10 +406,8 @@ pub(crate) fn receive() -> Result<Pipe> {
 
 fn confirm(pipe: &mut Pipe) -> Result<()> {
     pipe.timeout(Some(CONTROL_TIMEOUT))?;
-    let start = Instant::now();
     pipe.hello()?;
     pipe.check().context("confirm data path")?;
-    pipe.round_trip = start.elapsed();
     pipe.timeout(None)
 }
 
@@ -833,34 +831,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_only_uses_the_greeting_delay_on_unpaced_paths() {
-        const DELAY: Duration = Duration::from_millis(25);
-        struct DelayedReply;
-        impl Read for DelayedReply {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                std::thread::sleep(DELAY);
-                b"syq link\n".as_slice().read(buf)
-            }
-        }
-        let limits = || io::Cursor::new(13u16.to_be_bytes());
-        let mut pipe = Pipe::plain(DelayedReply.take(9).chain(limits()), io::sink());
-        confirm(&mut pipe).unwrap();
-        let measured = pipe.round_trip;
-        assert!(measured >= DELAY);
-        let gateway = crate::s3::Gateway::new(pipe).unwrap();
-        assert_eq!(gateway.callback_delay(0), measured);
-        assert_eq!(gateway.callback_delay(1), Duration::ZERO);
-        let mut paced = Pipe::plain(limits(), io::sink());
-        paced.round_trip = measured;
-        paced.path_rate = 1;
-        assert_eq!(
-            crate::s3::Gateway::new(paced).unwrap().callback_delay(0),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn storage_rejects_an_incomplete_or_impossible_upload_limit() {
+    fn storage_rejects_an_incomplete_or_impossible_connection_budget() {
         for bytes in [vec![1], vec![0, 0], vec![255, 255]] {
             let pipe = Pipe::plain(io::Cursor::new(bytes), io::sink());
             assert!(crate::s3::Gateway::new(pipe).is_err());

@@ -55,9 +55,7 @@ async fn helper_connections_limit_streamed_bodies_before_admission() {
     );
     let mut window = with_requests(&options(false), 4, None, None);
     window.helper = Window::batch_connections(4096, 1);
-    window
-        .requests
-        .configure_callbacks(4096, Some((Duration::from_millis(150), 1)));
+    window.requests.configure_callbacks(4096, Some(1));
     assert_eq!(
         (window.requests.limit(), window.requests.capacity()),
         (64, 4096)

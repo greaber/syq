@@ -32,13 +32,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     task::{ready, Context as TaskContext, Poll},
-    time::Duration,
 };
 
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
     pub(crate) paced: bool,
-    round_trip: Duration,
     pub(in crate::s3) capacity: usize,
     client: tokio::sync::OnceCell<SharedHttpClient>,
 }
@@ -59,21 +57,10 @@ impl Gateway {
         );
         Ok(Arc::new(Self {
             paced: pipe.path_rate != 0,
-            round_trip: pipe.round_trip,
             capacity,
             pipe: Mutex::new(Some(pipe)),
             client: Default::default(),
         }))
-    }
-
-    /// A rate limit can make a greeting slow without leaving room
-    /// for more requests. Keep the usual growth on those paths.
-    pub(crate) fn callback_delay(&self, provider_rate: u64) -> Duration {
-        if self.paced || provider_rate != 0 {
-            Duration::ZERO
-        } else {
-            self.round_trip
-        }
     }
 
     pub(super) async fn client(&self) -> Result<SharedHttpClient> {
@@ -502,10 +489,10 @@ fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
     SdkBody::from_body_1_x(http_body_util::StreamBody::new(frames.fuse()))
 }
 
-/// A helper can have a long queue of requests with header deadlines
-/// already running. A newly arrived request must not keep beating an
-/// older waiter to a free connection. Serialize only admission, never
-/// the actual requests, when even the ordinary batch has to queue.
+/// A batch can outgrow the helper's current request limit even with
+/// plenty of spare sockets. Header deadlines already run in this queue.
+/// Admit waiters in order so new arrivals cannot starve them. Release
+/// the lock before sending so all admitted requests run concurrently.
 struct ProviderRequests {
     room: Arc<tuning::Budget>,
     order: Option<tokio::sync::Mutex<()>>,
@@ -517,7 +504,7 @@ impl ProviderRequests {
         room.configure(initial, capacity, gradual);
         Self {
             room,
-            order: (callback_batch && capacity < initial).then(|| tokio::sync::Mutex::new(())),
+            order: callback_batch.then(|| tokio::sync::Mutex::new(())),
         }
     }
 
@@ -711,7 +698,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_constrained_helper_admits_waiting_requests_in_order() {
         assert!(ProviderRequests::new(2, false).order.is_none());
-        assert!(ProviderRequests::new(256, true).order.is_none());
+        assert!(ProviderRequests::new(256, true).order.is_some());
         let room = ProviderRequests::new(2, true);
         // Both provider requests can run together.
         let first = room.acquire().now_or_never().unwrap();
