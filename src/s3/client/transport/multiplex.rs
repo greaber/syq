@@ -159,26 +159,55 @@ struct Origin {
     ready: Vec<Arc<Socket>>,
 }
 
+enum Choice {
+    Full,
+    /// There is room, but most connections have yet to advertise theirs.
+    Wait,
+    Ready(Arc<Socket>),
+}
+
 impl Origin {
     /// Read the live SETTINGS value even on a connection idle since the
     /// previous request. It can fall to zero between two requests.
-    fn best(&mut self) -> Option<Arc<Socket>> {
+    fn best(&mut self, upload: bool) -> Choice {
         self.ready.retain(|socket| !socket.retired.load(Relaxed));
         let mut best = None;
         let mut least = usize::MAX;
+        let mut starting = 0;
         for socket in &self.ready {
             // Reading the peer's limit takes the connection lock. Only
             // take it if the connection could improve on our choice.
             let busy = socket.busy.load(Relaxed);
-            if busy < least && busy < socket.sender.current_max_send_streams() {
+            if busy >= least {
+                continue;
+            }
+            let limit = socket.sender.current_max_send_streams();
+            if busy < limit {
                 best = Some(socket);
                 least = busy;
                 if busy == 0 {
                     break;
                 }
+            } else if busy == 1 && limit == 1 && !socket.responded.load(Relaxed) {
+                starting += 1;
             }
         }
-        best.cloned()
+        let Some(socket) = best else {
+            return Choice::Full;
+        };
+        // The listing can be the only connection with a known stream
+        // limit for a round trip. Don't queue many windows of uploads
+        // there while most of the other connections await SETTINGS.
+        // When the least busy choice has more than twice the average
+        // load, the scan above checked every socket with one upload.
+        if upload
+            && starting > self.ready.len() / 2
+            && least > self.active.div_ceil(self.ready.len()).saturating_mul(2)
+        {
+            Choice::Wait
+        } else {
+            Choice::Ready(socket.clone())
+        }
     }
     /// The first TCP window fits only a few small uploads. Before
     /// queueing more on each connection, use one that is already
@@ -290,14 +319,15 @@ impl Pools {
         if request.method() == Method::PUT {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
-        let best = state.best();
+        let best = state.best(request.method() == Method::PUT);
         // A copy may switch from fetching missing files to checking many
         // existing ones. Use the same pool without making a metadata
         // request probe a new destination for protocol support.
         if request.method() == Method::HEAD && state.ready.is_empty() {
             return None;
         }
-        if list && best.is_none() && !self.connect.ahead.first_of_copy(request.uri()) {
+        if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
+        {
             return None;
         }
         state.active += 1;
@@ -317,8 +347,8 @@ impl Pools {
         // don't turn that provisional value into a socket per object.
         // A connection opened ahead may be ready for its first request
         // while the peer's SETTINGS are still on the way.
-        let mut opening = state.opening != 0;
-        let limit = if best.is_none() {
+        let mut opening = state.opening != 0 || matches!(best, Choice::Wait);
+        let limit = if matches!(best, Choice::Full) {
             state
                 .ready
                 .iter()
@@ -344,7 +374,7 @@ impl Pools {
         if grow {
             state.opening += 1;
             turn.opening = Some(self.clone());
-        } else if let Some(socket) = best {
+        } else if let Choice::Ready(socket) = best {
             socket.busy.fetch_add(1, Relaxed);
             turn.socket = Some(socket);
         } else if !state.ready.is_empty() && opening {
@@ -403,7 +433,13 @@ impl Drop for Turn {
 }
 
 impl Turn {
-    async fn spare(&self, available: Arc<Notify>) -> Option<Arc<Socket>> {
+    async fn spare(
+        &self,
+        available: Arc<Notify>,
+        wait: Duration,
+        upload: bool,
+    ) -> Option<Arc<Socket>> {
+        let deadline = Instant::now() + wait;
         loop {
             let changed = available.notified();
             {
@@ -411,14 +447,20 @@ impl Turn {
                 if state.http1 {
                     return None;
                 }
-                if let Some(socket) = state.best() {
+                // At the deadline prefer even a busy connection with
+                // room over starting a new HTTP/1.1 handshake.
+                let expired = Instant::now() >= deadline;
+                if let Choice::Ready(socket) = state.best(upload && !expired) {
                     socket.busy.fetch_add(1, Relaxed);
                     // Pass the wakeup on while more requests might fit.
                     available.notify_one();
                     return Some(socket);
                 }
+                if expired {
+                    return None;
+                }
             }
-            changed.await;
+            let _ = tokio::time::timeout_at(deadline, changed).await;
         }
     }
 
@@ -429,10 +471,9 @@ impl Turn {
         reuse: Option<pool::Wait>,
     ) -> Result<HttpResponse, ConnectorError> {
         if let Some((available, wait)) = self.wait.take() {
-            self.socket = tokio::time::timeout(wait, self.spare(available))
-                .await
-                .ok()
-                .flatten();
+            self.socket = self
+                .spare(available, wait, request.method() == Method::PUT)
+                .await;
         }
         if let Some(pools) = &self.opening {
             let (ready, setup) =
