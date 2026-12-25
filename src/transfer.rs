@@ -110,6 +110,17 @@ fn source_request_len(path: usize, source: usize) -> usize {
     path.saturating_add(source).saturating_add(64)
 }
 const CONNECTION_RECOVERY_ATTEMPTS: u32 = 3;
+/// The loss of a connection that worked for this long is the first again, so
+/// that losses hours apart do not end a copy. That is only so if the copy has got
+/// further for good since the last one, or it might go on forever.
+const STEADY_CONNECTION: std::time::Duration = std::time::Duration::from_secs(60);
+fn steady_connection() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(millis) = std::env::var("SYQ_TEST_STEADY_CONNECTION_MS") {
+        return std::time::Duration::from_millis(millis.parse().expect("milliseconds"));
+    }
+    STEADY_CONNECTION
+}
 
 // Group whole files up to this payload. A larger file travels alone.
 const FAST_GROUP_BYTES: u64 = 1 << 20;
@@ -4607,6 +4618,8 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                // The most that the copy had for good at any loss so far.
+                let mut kept = 0;
                 let mut next = NextConnections::default();
                 let mut allow_planned_sharing = true;
                 loop {
@@ -4931,12 +4944,19 @@ fn run_transfer(
                             next = connector.after_unopened(unopened, error);
                         }
                         Err(error) if dropped => {
+                            let lost = [&worker.src, &worker.dst].into_iter();
+                            let lost = lost.filter(|conn| conn.is_dead());
+                            let worked = lost.map(|conn| conn.worked_for()).min();
                             // A lost source can leave an open destination
                             // stream. Release it before the reconnect delay
                             // so a retry can resume its received prefix.
                             drop(worker.dst);
                             drop(worker.src);
-                            failures += 1;
+                            let now = progress.kept();
+                            let further = now > kept;
+                            kept = kept.max(now);
+                            let steady = further && worked >= Some(steady_connection());
+                            failures = if steady { 1 } else { failures + 1 };
                             if failures >= CONNECTION_RECOVERY_ATTEMPTS {
                                 gate.mark_failed(id);
                                 return Err(error);

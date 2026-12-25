@@ -256,6 +256,10 @@ pub trait Conn: Send {
     fn is_dead(&self) -> bool {
         false
     }
+    /// How long it has worked (`RemoteSample::worked_for`).
+    fn worked_for(&self) -> std::time::Duration {
+        Default::default()
+    }
     /// This connection, if it goes to a receiver and others can do its work.
     fn replaced(&self) -> Option<Replaced> {
         None
@@ -1226,9 +1230,12 @@ fn spawn_opening_reader(
             };
             let mut r = FrameReader::new(input);
             r.set_limit(MAX_HANDSHAKE_FRAME);
-            let mut hello = r
-                .read_budgeted_with_start::<Response>()
-                .map(ReceivedResponse::from_frame);
+            let received = |frame| {
+                let message = ReceivedResponse::from_frame(frame);
+                observation.answered(message.started_at);
+                message
+            };
+            let mut hello = r.read_budgeted_with_start::<Response>().map(received);
             // A direct connection has a time limit until it is open.
             let late = std::io::ErrorKind::TimedOut;
             if socket.is_some() && matches!(&hello, Err(error) if error.kind() == late) {
@@ -1254,9 +1261,7 @@ fn spawn_opening_reader(
             drop(socket);
             r.set_limit(MAX_FRAME);
             loop {
-                let msg = r
-                    .read_budgeted_with_start::<Response>()
-                    .map(ReceivedResponse::from_frame);
+                let msg = r.read_budgeted_with_start::<Response>().map(received);
                 if let Ok(message) = &msg {
                     // A restricted receiver's results are for the syq that
                     // started this coordinator, not for any request here.
@@ -2094,6 +2099,9 @@ impl Conn for RemoteConn {
     }
     fn is_dead(&self) -> bool {
         self.dead
+    }
+    fn worked_for(&self) -> std::time::Duration {
+        self.observation.worked_for()
     }
     fn replaced(&self) -> Option<Replaced> {
         self.given_up.itself()
