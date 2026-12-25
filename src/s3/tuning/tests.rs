@@ -265,7 +265,7 @@ fn a_batch_of_signatures_can_start_requests_on_both_services_at_once() {
     let mut relay = policy();
     assert_eq!(relay.observe(256, 4096, sample(256.0, 0.1)), 512);
     assert_eq!(relay.observe(512, 4096, sample(512.0, 0.1)), 576);
-    budget.configure_callbacks(4096);
+    budget.configure_callbacks(4096, None);
     let mut callbacks = policy();
     assert_eq!(callbacks.observe(512, 4096, sample(512.0, 0.1)), 1024);
     assert_eq!(callbacks.observe(1024, 4096, sample(1024.0, 0.1)), 1152);
@@ -2416,7 +2416,7 @@ async fn far_small_objects_ramp_up_smoothly_from_a_small_start() {
 #[tokio::test(start_paused = true)]
 async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     let budget = new_budget(None, None);
-    budget.configure_callbacks(4096);
+    budget.configure_callbacks(4096, None);
     let run = simulate(&budget, Service::far_small_objects(), 8192, 12, None).await;
     assert_eq!(run.at(0.0), OBJECT_PARTS);
     assert!(run.limits.windows(2).any(|p| p == [512, 1024]));
@@ -2425,11 +2425,81 @@ async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     }
     assert_eq!(run.at(11.9), 4096);
     let capped = new_budget(None, Some(40));
-    capped.configure_callbacks(4096);
+    capped.configure_callbacks(4096, None);
     assert_eq!((capped.limit(), capped.capacity()), (40, 40));
     let fixed = new_budget(Some(3), None);
-    fixed.configure_callbacks(4096);
+    fixed.configure_callbacks(4096, None);
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
+}
+
+async fn callback_wave(budget: &Arc<Budget>, elapsed: Duration) {
+    let mut reads = Vec::new();
+    for _ in 0..budget.limit() {
+        reads.push(budget.acquire().await);
+    }
+    tokio::time::advance(elapsed).await;
+    for mut read in reads {
+        answer(&read, 200);
+        read.completed(4096);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_replies_do_not_overrun_a_helper_when_the_service_slows() {
+    // At 150 ms to the helper, the first downloads can finish before
+    // its independent controller admits more than 64 at once. Skipping
+    // straight to 256 on the client then times out the last requests.
+    let client = new_budget(None, None);
+    let helper = new_budget(None, Some(493));
+    client.configure_callbacks(320, Some(493));
+    let (initial, gradual) = small_object_requests(false);
+    helper.configure(initial, 493, gradual);
+    let one_way = Duration::from_millis(75);
+    futures_util::future::join_all((0..320).map(|id| {
+        let client = &client;
+        let helper = &helper;
+        async move {
+            let mut request = client.acquire().await;
+            let start = Instant::now();
+            tokio::time::sleep(one_way).await;
+            let mut slot = helper.acquire().await;
+            if id >= 64 {
+                tokio::time::sleep(Duration::from_secs(22)).await;
+            }
+            answer(&slot, 200);
+            slot.completed(4096);
+            drop(slot);
+            tokio::time::sleep(one_way).await;
+            assert!(start.elapsed() < crate::s3::client::HEADER_TIMEOUT);
+            answer(&request, 200);
+            request.completed(4096);
+        }
+    }))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_helper_queues_hold_growth_only_until_responses_speed_up() {
+    let fast = Duration::from_millis(150);
+    let slow = Duration::from_secs(8);
+    // The helper initially admits at most 64 provider requests even
+    // with hundreds of free sockets. Start with the same ordinary batch
+    // everywhere. Slow replies can still fill spare connections.
+    for (helper, after_slow) in [
+        (Some(4), 64),
+        (Some(17), 64),
+        (Some(93), 93),
+        (Some(237), 128),
+        (None, 128),
+    ] {
+        let budget = new_budget(None, None);
+        budget.configure_callbacks(4096, helper);
+        assert_eq!((budget.limit(), budget.capacity()), (64, 4096));
+        callback_wave(&budget, slow).await;
+        assert_eq!(budget.limit(), after_slow, "{helper:?}");
+        callback_wave(&budget, fast).await;
+        assert_eq!(budget.limit(), after_slow * 2, "{helper:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

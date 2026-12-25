@@ -10,7 +10,7 @@
 //! when a producer fills parts more slowly than they are sent, nor when parts
 //! wait for a slow reader, as a stream then stops asking for more.
 use crate::s3::{
-    tuning::{initial_memory, Budget, DOWNLOAD_PART, MIN_DOWNLOAD_PART},
+    tuning::{initial_memory, Budget, Permit, DOWNLOAD_PART, MIN_DOWNLOAD_PART, PATH_BUFFER},
     Options, Route,
 };
 use anyhow::{Context, Result};
@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 /// The most bytes in parts that a session holds for each stream it can run at
 /// once, up to `STREAMS` of them. It holds more only for larger parts that the
@@ -117,6 +117,9 @@ fn most_parts_in(options: &Options, available: u64) -> usize {
 
 pub(super) struct Window {
     pub requests: Arc<Budget>,
+    /// One provider connection per streamed body. Short requests can
+    /// queue together at the helper without holding a connection each.
+    helper: Option<Semaphore>,
     /// What all streams share, besides the room for one part that each has for
     /// itself where that leaves enough. Streams whose readers have stopped could
     /// otherwise take all of it, while a reader waits for another stream.
@@ -146,6 +149,15 @@ struct Division {
     shared: u64,
 }
 impl Window {
+    /// Only a batch can multiply the number of streamed bodies across
+    /// objects. A single file keeps its usual range and memory limits.
+    /// The small-object estimate reserves 64 descriptors. Even at its
+    /// lowest, allow a batch the ordinary start of one stream so a slow
+    /// upload need not hold up every other object.
+    fn batch_connections(in_all: usize, capacity: usize) -> Option<Semaphore> {
+        (in_all > 1).then(|| Semaphore::new(capacity.max(START)))
+    }
+
     /// `streams` can run at once, of so many `in_all`. `fixed` is a number of requests the user set,
     /// `ceiling` one the user capped.
     pub fn new(
@@ -188,6 +200,10 @@ impl Window {
         };
         Self {
             requests: Arc::new(requests),
+            helper: options
+                .gateway
+                .as_ref()
+                .and_then(|path| Self::batch_connections(in_all, path.capacity)),
             memory: Arc::new(Semaphore::new(shared.div_ceil(UNIT) as usize)),
             own: Arc::new(Semaphore::new(rooms)),
             division: Mutex::new(Division {
@@ -203,6 +219,18 @@ impl Window {
             parts: options.concurrency,
             buffers: Mutex::default(),
         }
+    }
+
+    /// Wait before signing, starting any timers or opening a stream.
+    /// The caller holds both slots until the body finishes.
+    pub(super) async fn data_request(&self, bytes: u64) -> (Permit, Option<SemaphorePermit<'_>>) {
+        let socket = match &self.helper {
+            Some(helper) if bytes > PATH_BUFFER => {
+                Some(helper.acquire().await.expect("helper admission stays open"))
+            }
+            _ => None,
+        };
+        (self.requests.acquire().await, socket)
     }
     /// A stream has ended. When fewer are left than have rooms for themselves, the
     /// others' rooms are for all of them.

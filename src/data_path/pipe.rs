@@ -151,6 +151,12 @@ impl Pipe {
         Ok(())
     }
 
+    pub(crate) fn read_setup(&mut self, data: &mut [u8]) -> Result<()> {
+        self.timeout(Some(super::circuit::CONTROL_TIMEOUT))?;
+        self.input.read_exact(data)?;
+        self.timeout(None)
+    }
+
     pub(super) fn hello(&mut self) -> Result<()> {
         self.output.write_all(b"syq link\n")?;
         self.output.flush()?;

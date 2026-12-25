@@ -356,6 +356,10 @@ impl DataPath {
 }
 
 pub(crate) fn prepare(args: &mut Args) -> Result<()> {
+    prepare_with_callbacks(args, 0)
+}
+
+pub(crate) fn prepare_with_callbacks(args: &mut Args, storage_streams: usize) -> Result<()> {
     let Some(path) = args.route.path.clone() else {
         return Ok(());
     };
@@ -377,8 +381,8 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
     }
     if let Some(source) = storage.for_source() {
         if let Some(here) = path.here() {
-            let reader = path.storage(args, here, true)?;
-            let writer = path.storage(args, here, false)?;
+            let reader = path.storage(args, here, true, storage_streams)?;
+            let writer = path.storage(args, here, false, storage_streams)?;
             let storage = args.storage.options.as_mut().unwrap();
             storage.source_gateway = reader;
             storage.gateway = writer;
@@ -400,7 +404,12 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
         return Ok(());
     }
     let download = storage.route == crate::s3::Route::Download;
-    let gateway = path.storage(args, if download { path.links.len() } else { 0 }, download)?;
+    let gateway = path.storage(
+        args,
+        if download { path.links.len() } else { 0 },
+        download,
+        storage_streams,
+    )?;
     args.storage.options.as_mut().unwrap().gateway = gateway;
     Ok(())
 }
@@ -411,6 +420,7 @@ impl DataPath {
         args: &mut Args,
         here: usize,
         source: bool,
+        storage_streams: usize,
     ) -> Result<Option<std::sync::Arc<crate::s3::Gateway>>> {
         let hops = self.arm(here, source);
         let bwlimit = self.links[if source { 0 } else { self.via.len() }].bwlimit;
@@ -427,10 +437,11 @@ impl DataPath {
             &hops,
             circuit::Service::Storage {
                 bwlimit,
+                callback_batch: storage_streams > 1,
                 target: None,
             },
         )?;
-        Ok(Some(crate::s3::Gateway::new(pipe)))
+        Ok(Some(crate::s3::Gateway::new(pipe)?))
     }
 }
 
@@ -473,7 +484,7 @@ pub(crate) fn attach(args: &mut Args, pipe: Pipe) -> Result<()> {
             args.storage.signing.is_some(),
             "missing signing channel on routed storage copy"
         );
-        storage.gateway = Some(crate::s3::Gateway::new(pipe));
+        storage.gateway = Some(crate::s3::Gateway::new(pipe)?);
     } else {
         ensure!(
             args.receiver.directive_stdin.is_some(),
@@ -521,6 +532,7 @@ impl RemotePath {
             }
             circuit::Service::Storage {
                 bwlimit: edge.bwlimit,
+                callback_batch: false,
                 target: None,
             }
         } else if let Some((enrollment, generation)) = receiver {

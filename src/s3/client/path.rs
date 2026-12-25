@@ -27,6 +27,7 @@ use h2::{client::SendRequest, RecvStream, SendStream};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::{
+    io::Write,
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
@@ -36,6 +37,7 @@ use std::{
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
     pub(crate) paced: bool,
+    pub(in crate::s3) capacity: usize,
     client: tokio::sync::OnceCell<SharedHttpClient>,
 }
 impl std::fmt::Debug for Gateway {
@@ -44,12 +46,21 @@ impl std::fmt::Debug for Gateway {
     }
 }
 impl Gateway {
-    pub(crate) fn new(pipe: Pipe) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(mut pipe: Pipe) -> Result<Arc<Self>> {
+        let mut bytes = [0; 2];
+        pipe.read_setup(&mut bytes)
+            .context("read storage helper capacity")?;
+        let capacity = usize::from(u16::from_be_bytes(bytes));
+        anyhow::ensure!(
+            (1..=tuning::small_object_room(1)).contains(&capacity),
+            "invalid storage helper capacity"
+        );
+        Ok(Arc::new(Self {
             paced: pipe.path_rate != 0,
+            capacity,
             pipe: Mutex::new(Some(pipe)),
             client: Default::default(),
-        })
+        }))
     }
 
     pub(super) async fn client(&self) -> Result<SharedHttpClient> {
@@ -478,18 +489,54 @@ fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
     SdkBody::from_body_1_x(http_body_util::StreamBody::new(frames.fuse()))
 }
 
-pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<()> {
+/// A batch can outgrow the helper's current request limit even with
+/// plenty of spare sockets. Header deadlines already run in this queue.
+/// Admit waiters in order so new arrivals cannot starve them. Release
+/// the lock before sending so all admitted requests run concurrently.
+struct ProviderRequests {
+    room: Arc<tuning::Budget>,
+    order: Option<tokio::sync::Mutex<()>>,
+}
+impl ProviderRequests {
+    fn new(capacity: usize, callback_batch: bool) -> Self {
+        let room = Arc::new(tuning::Budget::new(None, Some(capacity)));
+        let (initial, gradual) = tuning::small_object_requests(false);
+        room.configure(initial, capacity, gradual);
+        Self {
+            room,
+            order: callback_batch.then(|| tokio::sync::Mutex::new(())),
+        }
+    }
+
+    async fn acquire(&self) -> tuning::Permit {
+        let _turn = match &self.order {
+            Some(order) => Some(order.lock().await),
+            None => None,
+        };
+        self.room.acquire().await
+    }
+}
+
+pub(crate) fn serve(
+    mut pipe: Pipe,
+    target: Option<Target>,
+    bwlimit: u64,
+    callback_batch: bool,
+) -> Result<()> {
     let target = target.map(Target::origin).transpose()?;
     let limit = (bwlimit != 0).then(|| Arc::new(BandwidthLimit::new(bwlimit)));
     crate::s3::runtime()?.block_on(async {
+        // Send the socket budget with the greeting, before the HTTP/2
+        // preface. Short bodies can still queue here over the long link.
+        let capacity = tuning::small_object_capacity(1).unwrap_or(4);
+        pipe.output
+            .write_all(&u16::try_from(capacity)?.to_be_bytes())?;
+        pipe.output.flush()?;
         let (mut connection, _lifetime) = mux::server(pipe).await?;
         // A WAN's worth of requests queued over one link need far fewer
         // connections close to the provider. Use the same adaptive budget
         // as a copy made at this end and count only time at the provider.
-        let capacity = tuning::small_object_capacity(1).unwrap_or(4);
-        let room = Arc::new(tuning::Budget::new(None, Some(capacity)));
-        let (initial, gradual) = tuning::small_object_requests(false);
-        room.configure(initial, capacity, gradual);
+        let room = Arc::new(ProviderRequests::new(capacity, callback_batch));
         let transport = transport::transport(Default::default(), None, false);
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request?;
@@ -647,6 +694,31 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_constrained_helper_admits_waiting_requests_in_order() {
+        assert!(ProviderRequests::new(2, false).order.is_none());
+        assert!(ProviderRequests::new(256, true).order.is_some());
+        let room = ProviderRequests::new(2, true);
+        // Both provider requests can run together.
+        let first = room.acquire().now_or_never().unwrap();
+        let second = room.acquire().now_or_never().unwrap();
+        let mut waiting = Box::pin(room.acquire());
+        let mut cancelled = Box::pin(room.acquire());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        assert!(cancelled.as_mut().now_or_never().is_none());
+
+        // A new task polls before the waiter that the release just woke.
+        drop(first);
+        let mut late = Box::pin(room.acquire());
+        assert!(late.as_mut().now_or_never().is_none());
+        let admitted = waiting.now_or_never().unwrap();
+        drop(second);
+        // Cancelling the next waiter must pass the free slot along.
+        drop(cancelled);
+        let last = late.now_or_never().unwrap();
+        drop((admitted, last));
+    }
 
     #[test]
     fn a_premature_success_has_a_specific_reset_without_provider_details() {

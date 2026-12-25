@@ -24,7 +24,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 // Allow interactive login before the greeting. Thereafter an exchange
 // can include both accepting and authenticating a new connection.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn until<T>(inner: &mut T, deadline: Instant) -> DeadlineIo<'_, T> {
     DeadlineIo {
@@ -99,6 +99,7 @@ pub(crate) enum Service {
     },
     Storage {
         bwlimit: u64,
+        callback_batch: bool,
         target: Option<crate::s3::StorageTarget>,
     },
 }
@@ -432,9 +433,11 @@ pub(crate) fn serve() -> Result<()> {
                     enrollment,
                     generation,
                 } => super::files::serve(pipe, Some((enrollment, generation))),
-                Service::Storage { bwlimit, target } => {
-                    crate::s3::serve_path(pipe, target, bwlimit)
-                }
+                Service::Storage {
+                    bwlimit,
+                    callback_batch,
+                    target,
+                } => crate::s3::serve_path(pipe, target, bwlimit, callback_batch),
             }
         }
     }
@@ -826,6 +829,14 @@ fn establish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_rejects_an_incomplete_or_impossible_connection_budget() {
+        for bytes in [vec![1], vec![0, 0], vec![255, 255]] {
+            let pipe = Pipe::plain(io::Cursor::new(bytes), io::sink());
+            assert!(crate::s3::Gateway::new(pipe).is_err());
+        }
+    }
 
     #[test]
     fn neighbour_logins_preserve_the_callers_cipher_choice() {

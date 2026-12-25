@@ -40,6 +40,54 @@ fn read(share: &Share) -> usize {
     count(share, |asked| share.may_read(asked))
 }
 
+#[tokio::test(start_paused = true)]
+async fn helper_connections_limit_streamed_bodies_before_admission() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    // A standalone --as-fd or --src-fd keeps the usual range parallelism.
+    assert!(Window::batch_connections(1, 1).is_none());
+    assert_eq!(
+        Window::batch_connections(20, 13)
+            .unwrap()
+            .available_permits(),
+        13
+    );
+    let mut window = with_requests(&options(false), 4, None, None);
+    window.helper = Window::batch_connections(4096, 1);
+    window.requests.configure_callbacks(4096, Some(1));
+    assert_eq!(
+        (window.requests.limit(), window.requests.capacity()),
+        (64, 4096)
+    );
+    // A single unacknowledged PUT cannot block all other streamed bodies.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            timeout(Duration::from_secs(1), window.data_request(PATH_BUFFER + 1))
+                .await
+                .unwrap(),
+        );
+    }
+    let wait = window.data_request(MIB);
+    tokio::pin!(wait);
+    assert!(timeout(Duration::from_secs(128), &mut wait).await.is_err());
+    // The long wait should not tie up a request. All the remaining
+    // permits can serve short bodies.
+    let mut short = Vec::new();
+    for _ in held.len()..64 {
+        short.push(
+            timeout(Duration::from_secs(1), window.data_request(PATH_BUFFER))
+                .await
+                .unwrap(),
+        );
+    }
+    drop(held);
+    let next = timeout(Duration::from_secs(1), wait).await.unwrap();
+    drop(next);
+    assert_eq!(window.helper.as_ref().unwrap().available_permits(), 8);
+}
+
 #[test]
 fn streams_share_the_limit_and_the_memory() {
     assert_eq!(part_size(&options(false)), 4 * MIB);

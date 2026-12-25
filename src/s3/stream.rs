@@ -123,7 +123,10 @@ impl Session {
             .min(capacity)
             .min(entries);
         self.objects = Arc::new(tokio::sync::Semaphore::new(objects));
-        self.window.requests.configure_callbacks(objects);
+        let connections = self.options.gateway.as_ref().map(|path| path.capacity);
+        self.window
+            .requests
+            .configure_callbacks(objects, connections);
         objects
     }
 
@@ -813,7 +816,7 @@ async fn upload(
         plan.session.pace(length).await;
         let checksum = plan.session.checksum(algorithm, &first).await?;
         let comparison = comparison_digest(plan, &first);
-        let mut request = plan.session.window.requests.acquire().await;
+        let (mut request, socket) = plan.session.window.data_request(length).await;
         let published = plan
             .session
             .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
@@ -851,7 +854,7 @@ async fn upload(
         if published.is_ok() {
             request.completed(length);
         }
-        drop(request);
+        drop((request, socket));
         if let Err(error) = published {
             if protects_existing(plan)
                 && plan.placement.existence != crate::cli::Existence::New
@@ -1013,8 +1016,8 @@ async fn accept_existing(
         "destination already exists: {} (--if-exists=error)",
         plan.key
     );
-    let mut request = plan.session.window.requests.acquire().await;
-    let expected_len: i64 = parts.iter().map(|(_, len)| *len as i64).sum();
+    let expected_len: u64 = parts.iter().map(|(_, len)| *len).sum();
+    let (mut request, socket) = plan.session.window.data_request(expected_len).await;
     let mut captured_etag: Option<String> = None;
     let etag = {
         let mut attempt = 0;
@@ -1038,7 +1041,7 @@ async fn accept_existing(
                 Err(e) => return Err(e.into()),
             };
             anyhow::ensure!(
-                object.content_length() == Some(expected_len),
+                object.content_length() == Some(expected_len as i64),
                 "destination contents differ: {} (--if-exists=error-if-different)",
                 plan.key
             );
@@ -1111,8 +1114,8 @@ async fn accept_existing(
             break etag;
         }
     };
-    request.completed(expected_len as u64);
-    drop(request);
+    request.completed(expected_len);
+    drop((request, socket));
     let window = &plan.session.window;
     if metadata_update_flags(plan) != 0 {
         let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
@@ -1243,7 +1246,7 @@ async fn upload_part(
     plan.session.pace(length).await;
     let checksum = plan.session.checksum(algorithm, &data).await?;
     let comparison = comparison_digest(plan, &data);
-    let mut request = plan.session.window.requests.acquire().await;
+    let (mut request, socket) = plan.session.window.data_request(length).await;
     let output = plan
         .session
         .upload_request(
@@ -1282,7 +1285,7 @@ async fn upload_part(
         .map_err(|e| e.into_service_error())
         .context("upload stream part")?;
     request.completed(length);
-    drop(request);
+    drop((request, socket));
     controls.add_bytes(length);
     Ok((
         CompletedPart::builder()
@@ -1517,7 +1520,11 @@ async fn read_part(
 ) -> Result<Bytes> {
     let mut buffer = room.buffer()?;
     plan.session.pace(part.end - part.start).await;
-    let mut request = plan.session.window.requests.acquire().await;
+    let (mut request, socket) = plan
+        .session
+        .window
+        .data_request(part.end - part.start)
+        .await;
     for attempt in 0..=plan.options.retries {
         // MinIO omits the header for the literal null version.
         let version = plan
@@ -1556,7 +1563,7 @@ async fn read_part(
                 continue;
             }
             Err(e) => {
-                drop(request);
+                drop((request, socket));
                 let error = client::archive_error(
                     client::get_error(e),
                     plan.session.authorization.is_none().then_some(client),
