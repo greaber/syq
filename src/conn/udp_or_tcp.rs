@@ -590,8 +590,13 @@ impl Comparison {
         while clock.now() < end && !self.any(|one| one.kind == Kind::Tcp && one.is_working()) {
             let now = clock.now();
             let leaves = self.any(|one| one.is_outdated());
-            // Those that can still change to TCP.
-            let others = self.any(|one| one.kind == Kind::Udp);
+            // Only those that use UDP can still change to TCP, unless all do already.
+            let all = self.all_try_tcp();
+            if self.any(|one| all || one.kind == Kind::Udp) {
+                there = now;
+            }
+            // One may be about to open another connection.
+            let others = now < there + SETTLING;
             let patience = if self.one_first {
                 PATIENCE
             } else {
@@ -613,9 +618,7 @@ impl Comparison {
                 }
                 self.trial(|trial| trial.changing = first)?;
             }
-            if others || self.all_try_tcp() && self.any(|_| true) {
-                there = now;
-            } else if now >= there + OVER {
+            if now >= there + OVER {
                 self.settle(Kind::Udp);
                 return None;
             }
@@ -850,6 +853,8 @@ mod tests {
         tcp_dies: Option<Duration>,
         /// Those that try TCP wait for an answer before they get to work.
         tcp_sticks: bool,
+        /// From when to when no worker has a connection over UDP.
+        udp_reopens: std::ops::Range<Duration>,
         /// There is a connection for the only one that tries TCP.
         ready: bool,
         /// What the tuner does, and when. The last comes first.
@@ -882,6 +887,7 @@ mod tests {
                 tcp_takes: Duration::ZERO,
                 tcp_dies: None,
                 tcp_sticks: false,
+                udp_reopens: Duration::ZERO..Duration::ZERO,
                 ready: false,
                 tuning: Vec::new(),
                 done: None,
@@ -936,6 +942,11 @@ mod tests {
         /// What a worker does at one moment.
         fn work(&mut self, number: usize) {
             let worker = &mut self.workers[number];
+            if worker.kind == Kind::Udp && self.udp_reopens.contains(&self.now) {
+                self.waiting.extend(worker.part.take());
+                worker.connection = None;
+                return;
+            }
             let Some(connection) = &worker.connection else {
                 if self.now >= worker.opens && !worker.parked {
                     let (delivered, ended) = (worker.delivered.clone(), worker.ended.clone());
@@ -1726,6 +1737,23 @@ mod tests {
                 let name = format!("{one_first} {workers} workers, {takes} s");
                 assert!(late < most, "{name}: {late:.1} s late");
             }
+        }
+    }
+
+    #[test]
+    fn a_worker_that_has_no_connection_for_a_moment_can_still_try_tcp() {
+        for hundredths in 0..400 {
+            let workers = 2 + hundredths as usize % 2;
+            let comparison = Comparison::with_one_first();
+            let limits = Limits::new(10.0, NONE, 50.0, NONE);
+            let mut copy = Copy::new(&comparison, limits, workers, &[ENDLESS; 100]);
+            // Others are asked some six seconds after the first was, and it is parked.
+            copy.tuning = vec![(Duration::from_secs(1), Tuning::ParksOneThatWould)];
+            let begins = Duration::from_millis(8000 + 10 * hundredths);
+            copy.udp_reopens = begins..begins + Duration::from_millis(500);
+            copy.wait(Duration::from_secs(1));
+            let outcome = compare(&comparison, &mut copy);
+            assert!(outcome.is_some(), "{workers} workers, {begins:?}");
         }
     }
 
