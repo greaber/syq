@@ -3114,7 +3114,7 @@ for coordinator in src dst local; do
     if [ "$coordinator" = local ]; then set --; else set -- --peer-auth broker; fi
     syq cp --no-tcp --coordinate-at "$coordinator" "$@" --copy-metadata=permissions,mtime \
         --from source --srcs-in snapshot-source --to destination --into "snapshot-$coordinator" \
-        --link-dest 'previous copy' --dedupe
+        --link-dest='~/previous copy' --dedupe
 done
 ssh destination sh -s <<'CHECK_SNAPSHOTS'
 set -eu

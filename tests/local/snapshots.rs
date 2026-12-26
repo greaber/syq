@@ -428,6 +428,36 @@ fn ssh_push_does_not_link_a_source_reached_through_another_login() {
     );
 }
 
+/// An earlier batch can have given the same file another name after the
+/// source scan. Its change time at snapshot lookup is then a new one.
+#[cfg(debug_assertions)]
+#[test]
+fn ssh_push_rechecks_a_snapshot_alias_after_the_source_gains_a_link() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"match");
+    let (ready, go) = (tree.path("ready"), tree.path("continue"));
+    let mut child = remote_command(&tree, &["--no-tcp"])
+        .arg("--link-dest")
+        .arg(tree.path("src"))
+        .args(["--srcs-in", "src", "--to", "host", "--into", "~/today"])
+        .arg("--performance-tuning=workers=1")
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &ready)
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "worker connection");
+    fs::hard_link(tree.path("src/item"), tree.path("other-name")).unwrap();
+    release_confinement_barrier(&go);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(read(&tree.path("remote-home/today/item")), b"match");
+    assert_ne!(
+        inode(&tree, "remote-home/today/item"),
+        inode(&tree, "src/item")
+    );
+}
+
 #[test]
 fn ssh_relay_to_the_same_server_never_links_the_source_itself() {
     let tree = Tmp::new();

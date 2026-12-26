@@ -2951,6 +2951,14 @@ impl Worker {
         }
     }
 
+    /// The receiver ruled out a link to the source using the identity from
+    /// planning. Even giving that file another name changes its change time,
+    /// so only rely on the decision while the full identity still matches.
+    fn snapshot_source_changed(&self, job: &WorkerJob, now: Option<&Entry>) -> bool {
+        self.opts.source_changed(&job.entry, now)
+            || now.is_some_and(|entry| entry.identity() != job.entry.identity())
+    }
+
     /// Link the snapshot file that is held for `job` if the source has not
     /// changed.
     fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
@@ -2958,7 +2966,7 @@ impl Worker {
         snapshots::hold_with_snapshot_files_for_test()?;
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() || self.opts.source_changed(&job.entry, now.as_ref()) {
+        if self.sched.is_aborted() || self.snapshot_source_changed(job, now.as_ref()) {
             return Ok(UNUSED);
         }
         let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);

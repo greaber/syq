@@ -365,10 +365,13 @@ used more space.
 These options work with named filesystem sources and a local destination
 or an ordinary SSH login. Between two servers, the default
 [restricted receiver](remote-reference.md#limits-and-unsupported-options)
-has no permission to use an earlier snapshot. You can use
-`--coordinate-at local` to relay the copy through your machine with your
-own logins. S3 copies, descriptor streams and `--in-place` do not support
-these options. See
+has no permission to use an earlier snapshot. Use `--coordinate-at local`
+to relay the copy through your machine with your own logins. Direct copies
+also work when the server running the copy has an
+[ordinary login to the other server](remote-reference.md#other-authentication-modes),
+for example with `--peer-auth own-credentials`.
+
+S3 copies, descriptor streams and `--in-place` do not support these options. See
 [Snapshot links](commands/cp.md#snapshot-links) for which files are linked
 and how symlinks in these paths are treated.
 

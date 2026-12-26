@@ -531,8 +531,9 @@ impl Worker {
             let mut unchanged = Vec::new();
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
                 match found {
-                    // Copying it finds the change again, and retries.
-                    Ok(now) if self.opts.source_changed(&job.entry, now.as_ref()) => {
+                    // Copy it separately. The held file can still supply blocks.
+                    Ok(now) if self.snapshot_source_changed(&job, now.as_ref()) => {
+                        self.note_older_snapshot(file.idx, true);
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
