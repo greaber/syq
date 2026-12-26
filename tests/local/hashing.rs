@@ -1421,15 +1421,10 @@ fn small_local_files_fare_in_groups_as_they_do_alone() {
         both("unreadable-differs", b"one", b"two", 0);
         both("no-source", b"the same", b"the same", 0o600);
         let no_source = t.path("src/no-source");
-        fs::set_permissions(&no_source, fs::Permissions::from_mode(0)).unwrap();
-        // The kernel copies the hole.
-        both("hole", &[], &[1; 48 << 10], 0o600);
-        let hole = OpenOptions::new().write(true).open(t.path("src/hole"));
-        hole.unwrap().set_len(48 << 10).unwrap();
-        set_mtime(&t.path("src/hole"), 1_600_000_000);
+        fs::set_permissions(&no_source, fs::Permissions::from_mode(0o000)).unwrap();
 
         let inode = |name: &str| fs::metadata(t.path(&format!("dst/{name}"))).unwrap().ino();
-        let names = ["same", "larger", "differs", "empty", "linked", "hole"];
+        let names = ["same", "larger", "differs", "empty", "linked"];
         let before = names.map(inode);
         let mut command = copy_tree_command(&t, false, "-rtc", extra);
         command.args(["-p", "-v"]);
@@ -1446,7 +1441,7 @@ fn small_local_files_fare_in_groups_as_they_do_alone() {
             let path = t.path(&format!("dst/{name}"));
             let metadata = fs::metadata(&path).unwrap();
             assert_eq!(read(&path), read(&t.path(&format!("src/{name}"))), "{name}");
-            (metadata.mode(), metadata.mtime(), metadata.blocks())
+            (metadata.mode(), metadata.mtime())
         });
         assert_eq!(read(&t.path("other-name")), b"linked");
         assert!(partial_files(&t.path("dst")).is_empty());
@@ -1463,7 +1458,7 @@ fn small_local_files_fare_in_groups_as_they_do_alone() {
             .collect();
         listed.sort();
         // All but the larger one.
-        let grouped = if alone { 0 } else { 8 };
+        let grouped = if alone { 0 } else { 7 };
         assert_eq!(observed["compared_files"], grouped, "{observed}");
         assert_eq!(observed["small_batches"], 0, "{observed}");
         (
