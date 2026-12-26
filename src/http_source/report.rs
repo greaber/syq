@@ -67,7 +67,14 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
         let (class, os_kind) = outcome
             .as_ref()
             .err()
-            .map(crate::transfer::copy_error_details)
+            .map(|error| match error.downcast_ref::<ureq::Error>() {
+                // ureq does not expose socket errors through Error::source.
+                Some(ureq::Error::Io(io)) => {
+                    (Some("transport"), Some(crate::transfer::io_os_kind(io)))
+                }
+                Some(_) => (Some("transport"), None),
+                None => crate::transfer::copy_error_details(error),
+            })
             .unwrap_or_default();
         if let Ok(StreamWrite::Preview { reason }) = outcome {
             writer.emit_trace(&TraceRecord {

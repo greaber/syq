@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -349,6 +350,16 @@ def check_results(cp, url, directory, server):
     cp(signed, '--as', target, '--results', log, error='already exists')
     assert log.read_bytes() == b'old' and not target.exists() and not server.requests
     log.unlink()
+    # Reserve the port without listening so no other test can take it.
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        refused = cp(f'http://127.0.0.1:{reserved.getsockname()[1]}/file?signature=private',
+                     '--as', target, '--results-fd=1', error='HTTP source request failed')
+    check_failure(refused, 0)
+    assert 'private' not in refused.stdout + refused.stderr and not target.exists()
+    for event in records(refused.stdout):
+        if event['type'] in ('operation_result', 'error'):
+            assert (event['class'], event['os_kind']) == ('transport', 'other'), event
     preview = cp('--from', signed, '--into', 'new', '-nv', '--results', log)
     assert not preview.stdout and not (directory / 'new').exists()
     assert 'private' not in log.read_text() + preview.stderr
