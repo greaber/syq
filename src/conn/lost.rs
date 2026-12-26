@@ -1,4 +1,4 @@
-//! Finds out within about a minute that the network has lost a connection.
+//! Finds out soon that the network has lost a connection.
 //!
 //! When a laptop joins another network, or a router forgets its connections,
 //! neither end hears of it. The system gives up only after a quarter of an hour
@@ -12,6 +12,11 @@
 //! Whatever comes from the other end counts as an answer, even if it only
 //! acknowledges what arrived. Its system does that by itself. So neither a slow link
 //! nor a server that is busy or waits for its storage makes a connection seem lost.
+//!
+//! All that takes about a minute. When a laptop has joined another network, it takes
+//! seconds: it does not have the address any more that its connections come from. The
+//! first connection of a copy gets a minute nevertheless, as the address can come back,
+//! and nothing replaces that one.
 
 use super::*;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -25,12 +30,16 @@ const LATE_LOOK: Duration = Duration::from_secs(5);
 /// Without an answer for this long, and after asking this often, it is worth a login
 /// to find out whether the server can be reached.
 const DOUBTFUL: (Duration, u32) = (Duration::from_secs(10), 3);
+/// The same for a connection whose address this machine does not have any more.
+const DOUBTFUL_WITHOUT_ADDRESS: (Duration, u32) = (Duration::from_secs(2), 2);
 /// Without one for this long, after asking this often, and in vain this often while
 /// the new login got answers, a connection is lost. If one packet in ten is lost each
 /// way, a good one looks like that once in 20,000 times that it waits. The system
 /// asks at ever longer intervals. Over a slow link it begins with longer ones, and
 /// this takes longer, too.
 const LOST: (Duration, u32, u32) = (Duration::from_secs(60), 6, 2);
+/// The same without its address, if a worker opens another one instead.
+const LOST_WITHOUT_ADDRESS: (Duration, u32, u32) = (Duration::from_secs(4), 3, 2);
 /// Where the system does not tell that it asks (`Traffic::tells_what_it_asks`), it is
 /// worth a login once nothing has come over any connection for this long. If that gets
 /// answers for this long, every good connection has had one, too. Those that have been
@@ -48,6 +57,9 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// How long to wait after a login that failed, and at most after several. The network
 /// may still be away, or the server may never let syq in like this.
 const LOGIN_AGAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(60));
+/// The first pause if this machine is changing networks: it has just lost an address, or
+/// got another way to the server. The rest of the new network may need a moment more.
+const LOGIN_SOONEST: Duration = Duration::from_secs(3);
 
 /// Whether this machine still has the address that a connection comes from. It loses
 /// that when it leaves a network, and mostly gets another one in the next.
@@ -57,13 +69,25 @@ fn is_ours(mut own: SocketAddr) -> bool {
     !bound.is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
 }
 
+/// From which of its addresses this machine would reach `server` now, if it knows a way.
+/// This sends nothing.
+fn way_to(server: SocketAddr) -> Option<std::net::IpAddr> {
+    let any: std::net::IpAddr = match server {
+        SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+    socket.connect(server).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
 /// What the other end of a connection has not answered.
 #[derive(Debug)]
 struct Silence {
     traffic: Traffic,
     since: Instant,
-    /// This machine does not have the address that it comes from.
-    lacks_address: bool,
+    /// Since when this machine does not have the address that it comes from.
+    lacks_address: Option<Instant>,
     /// In how many looks the system has asked. Everything within one, such as the
     /// packets that were on their way as the network went away, is one question.
     asked: u32,
@@ -81,7 +105,7 @@ impl Silence {
         Self {
             traffic,
             since: now,
-            lacks_address: false,
+            lacks_address: None,
             asked: 0,
             open: None,
             in_vain: 0,
@@ -94,22 +118,28 @@ impl Silence {
     fn look(&mut self, now: Instant, traffic: Traffic, has_address: impl FnOnce() -> bool) {
         let before = std::mem::replace(&mut self.traffic, traffic);
         // Most connections are asked for nothing else.
-        let is_fine = !self.lacks_address && now - self.since < DOUBTFUL.0;
+        let is_fine = self.lacks_address.is_none() && now - self.since < DOUBTFUL_WITHOUT_ADDRESS.0;
         let has_address = is_fine || has_address();
-        let lacked = std::mem::replace(&mut self.lacks_address, !has_address);
+        let lacked = self.lacks_address.is_some();
+        let lacks_address = (!has_address).then(|| self.lacks_address.unwrap_or(now));
+        self.lacks_address = lacks_address;
         // Up to now there may have been answers that the system has not told of.
         let is_unknown = !lacked && !has_address && !before.tells_what_it_asks;
         if lacked && has_address || is_unknown || traffic.is_answered_since(&before) {
             *self = Self::new(now, traffic);
-            self.lacks_address = !has_address;
-        } else if self.lacks_address || traffic.asked != before.asked {
+            self.lacks_address = lacks_address;
+        } else if !has_address || traffic.asked != before.asked {
             self.asked += 1;
             self.open.get_or_insert(now);
         }
     }
 
     fn is_doubtful(&self, now: Instant) -> bool {
-        now - self.since >= DOUBTFUL.0 && self.asked >= DOUBTFUL.1
+        let without = self.lacks_address.is_some_and(|since| {
+            let (long, often) = DOUBTFUL_WITHOUT_ADDRESS;
+            now - since >= long && self.asked >= often
+        });
+        without || now - self.since >= DOUBTFUL.0 && self.asked >= DOUBTFUL.1
     }
 
     /// The new login got an answer to what it was asked at `then`. A question from shortly
@@ -125,8 +155,12 @@ impl Silence {
         (self.in_vain, self.open) = (0, None);
     }
 
-    fn is_lost(&self, now: Instant) -> bool {
-        now - self.since >= LOST.0 && self.asked >= LOST.1 && self.in_vain >= LOST.2
+    fn is_lost(&self, now: Instant, is_replaceable: bool) -> bool {
+        let lost = |since, (long, often, in_vain): (Duration, u32, u32)| {
+            now - since >= long && self.asked >= often && self.in_vain >= in_vain
+        };
+        let without = self.lacks_address.filter(|_| is_replaceable);
+        without.is_some_and(|since| lost(since, LOST_WITHOUT_ADDRESS)) || lost(self.since, LOST)
     }
 }
 
@@ -228,7 +262,8 @@ impl OwnConnection {
 
 /// A connection that syq has made to a server. It ends when its user drops it.
 enum Connection {
-    Tcp(Weak<TcpStream>, Option<Silence>),
+    /// And whether it was found lost, for whoever uses it.
+    Tcp(Weak<TcpStream>, Option<Silence>, Arc<AtomicBool>),
     /// This finds out by itself (`udp::Client`). Here, it only shows whether the
     /// server can be reached: what it has received, and since when no more.
     Udp(syq_proto::udp::Stream, u64, Option<Instant>),
@@ -271,17 +306,23 @@ impl<R: Read> Read for OutputOf<R> {
 }
 
 impl Watched {
-    pub(super) fn add(&self, socket: &DataSocket) {
+    /// Returns what tells whether it was found lost.
+    pub(super) fn add(&self, socket: &DataSocket) -> Arc<AtomicBool> {
+        let is_lost = Arc::new(AtomicBool::new(false));
         let connection = match socket {
-            DataSocket::Tcp(connection) => Connection::Tcp(Arc::downgrade(connection), None),
+            DataSocket::Tcp(connection) => {
+                Connection::Tcp(Arc::downgrade(connection), None, is_lost.clone())
+            }
             DataSocket::Udp(stream) => Connection::Udp(stream.clone(), 0, None),
         };
         let mut watched = self.connections.lock().unwrap();
         watched.retain(Connection::is_used);
         watched.push(connection);
+        is_lost
     }
 
-    /// The same, for as long as there is this list.
+    /// The same for the first one, and for others that nothing replaces, for as long as
+    /// there is this list.
     pub(crate) fn hold(&self, connection: TcpStream) {
         let socket = DataSocket::from(connection);
         self.add(&socket);
@@ -299,7 +340,34 @@ impl Watched {
         });
     }
 
-    fn note_lost(&self, since: Instant) {
+    fn is_replaceable(&self, connection: &TcpStream) -> bool {
+        let held = self.held.lock().unwrap();
+        !held.iter().any(|held| std::ptr::eq(&**held, connection))
+    }
+
+    /// Whether this machine lacks the address of any of them.
+    fn lacks_address(&self) -> bool {
+        let mut lacks = false;
+        self.for_each(|_, silence, _| {
+            let since = silence.as_ref().and_then(|silence| silence.lacks_address);
+            lacks |= since.is_some();
+            true
+        });
+        lacks
+    }
+
+    /// From where this machine would reach the server now (`way_to`).
+    fn way(&self) -> Option<std::net::IpAddr> {
+        let mut server = None;
+        self.for_each(|connection, _, _| {
+            server = server.or_else(|| connection.peer_addr().ok());
+            true
+        });
+        way_to(server?)
+    }
+
+    fn note_lost(&self, since: Instant, is_lost: &AtomicBool) {
+        is_lost.store(true, Ordering::Relaxed);
         *self.lost.lock().unwrap() = Some(since);
         self.untold.fetch_add(1, Ordering::Relaxed);
     }
@@ -310,16 +378,18 @@ impl Watched {
     }
 
     /// For each over TCP, which it is of no use to watch any longer if `act` says no.
-    fn for_each(&self, mut act: impl FnMut(&TcpStream, &mut Option<Silence>) -> bool) {
+    fn for_each(&self, mut act: impl FnMut(&TcpStream, &mut Option<Silence>, &AtomicBool) -> bool) {
         // The last user may drop one meanwhile. It is closed after the lock is free.
         let mut in_use = Vec::new();
         let mut watched = self.connections.lock().unwrap();
         watched.retain_mut(|connection| {
-            let Connection::Tcp(connection, silence) = connection else {
+            let Connection::Tcp(connection, silence, is_lost) = connection else {
                 return true;
             };
             let connection = connection.upgrade();
-            let goes_on = connection.as_ref().is_some_and(|tcp| act(tcp, silence));
+            let goes_on = connection
+                .as_ref()
+                .is_some_and(|tcp| act(tcp, silence, is_lost));
             in_use.extend(connection);
             goes_on
         });
@@ -346,12 +416,12 @@ impl Watched {
                 heard = heard.max(*since);
             }
         }
-        self.for_each(|connection, silence| {
+        self.for_each(|connection, silence, is_lost| {
             let ended_soon = silence.as_ref().is_some_and(|silence| silence.ends_soon);
             let Some(traffic) = tcp_traffic(connection) else {
                 if ended_soon && connection.peer_addr().is_err() {
                     // The system has not heard of the other end for that long.
-                    self.note_lost(now.checked_sub(LOST.0).unwrap_or(now));
+                    self.note_lost(now.checked_sub(LOST.0).unwrap_or(now), is_lost);
                 }
                 return false;
             };
@@ -374,7 +444,7 @@ impl Watched {
     }
 
     fn others_get_answers(&self, then: Instant) {
-        self.for_each(|_, silence| {
+        self.for_each(|_, silence, _| {
             let silence = silence.iter_mut();
             silence.for_each(|silence| silence.others_get_answers(then));
             true
@@ -383,7 +453,7 @@ impl Watched {
 
     /// The network may be away. So the system is to be as patient as usual again.
     fn nobody_gets_answers(&self) {
-        self.for_each(|connection, silence| {
+        self.for_each(|connection, silence, _| {
             if let Some(silence) = silence {
                 silence.nobody_gets_answers();
                 if std::mem::take(&mut silence.ends_soon) {
@@ -396,7 +466,7 @@ impl Watched {
 
     fn forget(&self, now: Instant) {
         self.nobody_gets_answers();
-        self.for_each(|_, silence| {
+        self.for_each(|_, silence, _| {
             *silence = None;
             true
         });
@@ -410,10 +480,10 @@ impl Watched {
     /// The new login has got answers since `then`. End those connections that are lost,
     /// so that whoever uses them opens others, or fails.
     fn end_lost(&self, now: Instant, then: Instant) {
-        self.for_each(|connection, silence| {
+        self.for_each(|connection, silence, is_lost| {
             let Some(silence) = silence else { return true };
-            if silence.is_lost(now) {
-                self.note_lost(silence.since);
+            if silence.is_lost(now, self.is_replaceable(connection)) {
+                self.note_lost(silence.since, is_lost);
                 shut_down(connection);
                 return false;
             }
@@ -434,7 +504,7 @@ impl Watched {
 impl Connection {
     fn is_used(&self) -> bool {
         match self {
-            Self::Tcp(connection, _) => connection.strong_count() > 0,
+            Self::Tcp(connection, ..) => connection.strong_count() > 0,
             Self::Udp(stream, ..) => !stream.is_closed(),
         }
     }
@@ -595,7 +665,7 @@ impl RemoteSpec {
                 };
                 let mut login = None;
                 let (mut looked, mut next_login) = (Instant::now(), None);
-                let mut pause = LOGIN_AGAIN.0;
+                let (mut pause, mut tried) = (LOGIN_AGAIN.0, Vec::new());
                 while !shared.is_over_within(LOOK) {
                     let now = Instant::now();
                     if now - std::mem::replace(&mut looked, now) > LATE_LOOK {
@@ -605,10 +675,22 @@ impl RemoteSpec {
                     tell(watched.untold.swap(0, Ordering::Relaxed));
                     if !is_doubtful {
                         (login, next_login, pause) = (None, None, LOGIN_AGAIN.0);
+                        tried.clear();
                         continue;
                     }
                     let Some(open) = &mut login else {
-                        if next_login.is_none_or(|next| now >= next) {
+                        // Once there is another way to the server, a new one is worth it.
+                        // Only once for each: the system can change its mind all the time.
+                        let way = watched.way();
+                        let last = tried.last().map(|&(_, at): &(_, Instant)| at);
+                        let is_new = way.is_some()
+                            && tried.iter().all(|&(before, _)| before != way)
+                            && last.is_some_and(|last| now - last >= LOGIN_SOONEST);
+                        if is_new || last.is_none() && watched.lacks_address() {
+                            pause = LOGIN_SOONEST;
+                        }
+                        if is_new || next_login.is_none_or(|next| now >= next) {
+                            tried.push((way, now));
                             login = shared.login(&new_login);
                             next_login = Some(Instant::now() + pause);
                             pause = (pause * 2).min(LOGIN_AGAIN.1);
@@ -668,6 +750,7 @@ mod tests {
         traffic: Traffic,
         /// When the system asks, in milliseconds.
         asks: Vec<u64>,
+        is_replaceable: bool,
     }
 
     /// The questions of a system that waits twice as long each time, for at most two
@@ -694,6 +777,7 @@ mod tests {
                 silence,
                 traffic,
                 asks,
+                is_replaceable: false,
             }
         }
 
@@ -724,7 +808,7 @@ mod tests {
                         self.silence.nobody_gets_answers();
                     }
                 }
-                self.silence.is_lost(now)
+                self.silence.is_lost(now, self.is_replaceable)
             })
         }
     }
@@ -772,6 +856,83 @@ mod tests {
         // The old one was gone for a while, as when Wi-Fi is off.
         let back = |second| second > 50;
         assert_eq!(lost(vec![300], |_| true, back), None);
+    }
+
+    /// A worker opens another one, so that need not take so long.
+    #[test]
+    fn a_connection_without_its_address_that_can_be_replaced_is_lost_after_seconds() {
+        let lost = |asks: &Vec<u64>, tells, works: fn(u64) -> bool, address: fn(u64) -> bool| {
+            let mut simulated = Simulated::new(asks.clone());
+            simulated.is_replaceable = true;
+            simulated.traffic.tells_what_it_asks = tells;
+            simulated.silence = Silence::new(simulated.start, simulated.traffic);
+            simulated.lost_with(|_| false, works, address)
+        };
+        for asks in [vec![300], WAITS()] {
+            for tells in [true, false] {
+                // The address goes after ten seconds, and there is a way again after twenty.
+                let after = lost(&asks, tells, |_| true, |second| second < 10);
+                assert!(
+                    after.is_some_and(|after| (13..18).contains(&after)),
+                    "{after:?}"
+                );
+                let after = lost(&asks, tells, |second| second > 20, |second| second < 10);
+                assert!(
+                    after.is_some_and(|after| (21..25).contains(&after)),
+                    "{after:?}"
+                );
+                assert_eq!(lost(&asks, tells, |_| false, |_| false), None);
+            }
+        }
+        // The address is there again, as when Wi-Fi was off for a moment, or it never went.
+        let short = |second| !(10..13).contains(&second);
+        for address in [short, |_| true] {
+            let after = lost(&WAITS(), true, |_| true, address);
+            assert!(after.is_some_and(|after| after >= 60), "{after:?}");
+        }
+    }
+
+    /// The worker that uses it hears of that, so that it does not count as a failure.
+    #[test]
+    fn whoever_uses_a_connection_hears_that_the_network_lost_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect =
+            || DataSocket::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (watched, sockets) = (Watched::default(), [connect(), connect()]);
+        let is_lost = sockets.each_ref().map(|socket| watched.add(socket));
+        let is_lost = || is_lost.each_ref().map(|lost| lost.load(Ordering::Relaxed));
+        let now = Instant::now();
+        watched.look(now);
+        let mut first = true;
+        watched.for_each(|_, silence, _| {
+            let silence = silence.as_mut().unwrap();
+            if std::mem::take(&mut first) {
+                (silence.asked, silence.in_vain) = (LOST_WITHOUT_ADDRESS.1, LOST_WITHOUT_ADDRESS.2);
+                silence.lacks_address = Some(now);
+            }
+            true
+        });
+        assert!(watched.lacks_address());
+        watched.end_lost(now + LOST_WITHOUT_ADDRESS.0 - LOOK, now);
+        assert_eq!(is_lost(), [false, false]);
+        watched.end_lost(now + LOST_WITHOUT_ADDRESS.0, now);
+        assert_eq!(is_lost(), [true, false]);
+    }
+
+    #[test]
+    fn the_first_connection_is_not_replaceable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (watched, other) = (Watched::default(), DataSocket::from(connect()));
+        watched.hold(connect());
+        watched.add(&other);
+        let mut found = Vec::new();
+        watched.for_each(|connection, _, _| {
+            found.push(watched.is_replaceable(connection));
+            true
+        });
+        assert_eq!(found, [false, true]);
+        assert_eq!(watched.way(), Some("127.0.0.1".parse().unwrap()));
     }
 
     /// macOS does not tell when an idle connection last got an answer. That can have been
@@ -836,7 +997,7 @@ mod tests {
         let after = |seconds| start + Duration::from_secs(seconds);
         // The new login has got answers since `since`.
         let doubt = |now, since| {
-            watched.for_each(|_, silence| {
+            watched.for_each(|_, silence, _| {
                 let mut quiet = Silence::new(start, tcp_traffic(tcp).unwrap());
                 quiet.traffic.tells_what_it_asks = false;
                 *silence = Some(quiet);
@@ -887,7 +1048,7 @@ mod tests {
         let ours = listener.accept().unwrap();
         watched.look(now);
         assert_eq!(count(), 1);
-        watched.for_each(|_, silence| {
+        watched.for_each(|_, silence, _| {
             let silence = silence.as_mut().unwrap();
             (silence.asked, silence.in_vain) = (LOST.1, LOST.2);
             true
@@ -911,7 +1072,7 @@ mod tests {
         watched.hold(connect());
         let (server, _) = listener.accept().unwrap();
         watched.look(now);
-        watched.for_each(|_, silence| {
+        watched.for_each(|_, silence, _| {
             silence.as_mut().unwrap().ends_soon = true;
             true
         });

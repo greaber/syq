@@ -515,7 +515,8 @@ the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
 If your laptop joins another network during a copy, its connections die
-without notice. Syq finds out within about a minute:
+without notice. Syq finds out within seconds, or within about a minute if the
+laptop keeps its address or the data goes over SSH:
 
 - A download finishes over new connections. But it stops like an upload if syq was
   still looking for the files to copy, if it moves files or copies hard links, or if
