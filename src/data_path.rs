@@ -85,6 +85,8 @@ impl PathFlags {
             args.route.coordinate_at == crate::cli::CoordinateAt::Auto,
             "choose --data-via or --coordinate-at, not both"
         );
+        args.transfer
+            .refuse_nice("copies with --data-via or --link")?;
         ensure!(
             !args
                 .native

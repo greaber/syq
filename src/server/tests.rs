@@ -1681,6 +1681,101 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// The session with which a nice copy sees how full the line is.
+#[test]
+fn a_session_that_paces_a_copy_does_nothing_else() {
+    let copy = DescriptorSessionSlot::default();
+    let (budget, ticket) = copy.send_budget(u64::MAX).unwrap();
+    let connect = |budget: &crate::descriptor_broker::DescriptorTicket, over_ssh, checker| {
+        let compress = Option::is_some(&checker);
+        let (socket, served) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let session = ServeSession {
+                over_ssh,
+                checker,
+                ..ServeSession::new(DescriptorSessionSlot::default())
+            };
+            serve(served.try_clone().unwrap(), served, session)
+        });
+        let mut writer = FrameWriter::new(socket.try_clone().unwrap(), compress);
+        let mut reader = FrameReader::new(socket);
+        let mut ask = move |request: Request| {
+            writer.write_msg(&request).unwrap();
+            reader.read_msg::<Response>()
+        };
+        let hello = ask(Request::Hello {
+            compress,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Pacer {
+                budget: budget.clone(),
+            },
+            number: None,
+        });
+        (hello, ask, server)
+    };
+    let (hello, mut ask, server) = connect(&ticket, true, None);
+    assert!(matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+    let before = crate::nice::clock();
+    let answer = ask(Request::Pace { rate: None }).unwrap();
+    let Response::Paced { at, sent, received } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!((before..=crate::nice::clock()).contains(&at));
+    assert_eq!((sent, received), (0, 0));
+    // However long the copy took until then, it begins slowly now.
+    assert_eq!(budget.rate(), crate::nice::START);
+    let answer = ask(Request::Pace { rate: Some(1234) });
+    assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
+    assert_eq!(budget.rate(), 1234);
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("file");
+    std::fs::write(&path, b"stays").unwrap();
+    let new_budget = |gently| Request::CreateSendBudget { rate: 1, gently };
+    for other in [removals(&[&[&path]]), new_budget(true)] {
+        let answer = ask(other);
+        assert!(matches!(answer, Ok(Response::Err(_))), "{answer:?}");
+    }
+    assert!(path.exists());
+    // Nobody sets the rate any more.
+    drop(ask);
+    server.join().unwrap().unwrap();
+    assert_eq!(budget.rate(), u64::MAX);
+
+    // Not with something else, not over TCP, and not where a copy may only do what was
+    // approved.
+    let root = directory.path().join("root");
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    let authority = crate::restricted::tests::recorded_test_authority(&root, 10, 2).0;
+    let authority = Arc::new(authority);
+    let restricted = || Some(Checker::Destination(authority.clone()));
+    let other = std::fs::File::open(directory.path()).unwrap();
+    let other = copy.register(other).unwrap();
+    for (ticket, over_ssh, checker) in [
+        (&other, true, None),
+        (&ticket, false, None),
+        (&ticket, true, restricted()),
+    ] {
+        let (hello, ask, server) = connect(ticket, over_ssh, checker);
+        assert!(!matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+        drop(ask);
+        assert!(server.join().unwrap().is_err());
+    }
+    let mut control = TestControl::connect(None);
+    let mut approved = RestrictedPeer::connect(&authority, true);
+    let pace = || Request::Pace { rate: Some(1) };
+    for answer in [
+        control.ask(pace()),
+        approved.ask(pace()),
+        approved.ask(new_budget(true)),
+    ] {
+        let refused = matches!(answer, Response::Err(_) | Response::EndpointError(_));
+        assert!(refused, "{answer:?}");
+    }
+    assert_eq!(budget.rate(), u64::MAX);
+    control.end();
+}
+
 /// Only a missing helper can be at home on another machine. A source that has
 /// gone, as a named pipe that is opened by its path can, is missing there too.
 #[test]

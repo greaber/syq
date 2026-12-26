@@ -29,6 +29,7 @@ impl From<&ConnectionRole> for LocalConnectionRole {
             ConnectionRole::SourceWorker { .. } => Self::SourceWorker,
             ConnectionRole::DestinationWorker { .. } => Self::DestinationWorker,
             ConnectionRole::StreamWorker { .. } => Self::StreamWorker,
+            ConnectionRole::Pacer { .. } => unreachable!("only for remote copies"),
         }
     }
 }

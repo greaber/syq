@@ -4502,7 +4502,10 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
     let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
     connection.rx = Some(receiver.into());
     let scheduler = std::sync::Arc::new(crate::sched::Sched::new(4 << 20, 32 << 20));
-    connection.transport_stop = Some(std::sync::Arc::downgrade(&scheduler));
+    connection.transport_stop = Some(PacedCopy {
+        scheduler: std::sync::Arc::downgrade(&scheduler),
+        is_capped: true,
+    });
     let receiving = std::thread::spawn(move || connection.recv());
     std::thread::sleep(std::time::Duration::from_millis(20));
     scheduler.abort();
@@ -5222,7 +5225,11 @@ fn only_a_copy_that_has_returned_gives_up_on_its_session() {
         let mut answer = kept_login::Answer {
             output: child.stdout.take().unwrap(),
             by: None,
-            opening: Some(kept_login::Opening { copy, is_open }),
+            opening: Some(kept_login::Opening {
+                copy,
+                is_open,
+                by: None,
+            }),
         };
         let mut said = String::new();
         let read = answer.read_to_string(&mut said);

@@ -1193,9 +1193,13 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         Some(DataSocket::Udp(_)) => " (udp)",
         None => "",
     };
-    let mut r = FrameReader::new(r);
-    r.set_limit(MAX_HANDSHAKE_FRAME);
     let sending_budget = Arc::new(std::sync::OnceLock::new());
+    let counting_budget = Arc::new(std::sync::OnceLock::new());
+    let mut r = FrameReader::new(crate::bwlimit::transport::CountedReader {
+        inner: r,
+        budget: counting_budget.clone(),
+    });
+    r.set_limit(MAX_HANDSHAKE_FRAME);
     let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = disconnected.clone();
     let lost = disconnected.clone();
@@ -1351,6 +1355,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             .map(|(budget, _)| budget),
         None => None,
     };
+    let mut paced_budget = None;
     match &role {
         ConnectionRole::SourceWorker { .. } if authority.is_some() => {
             w.write_msg(&Response::Err(
@@ -1405,6 +1410,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             destination: Some(destination),
             copy_sources,
         } => {
+            // It counts what arrives for a nice copy, which over TCP is done already.
+            if !matches!(data_socket, Some(DataSocket::Tcp(_))) {
+                let budget = descriptor_session.budget();
+                budget.map(|budget| counting_budget.set(budget));
+            }
             if let Err(error) = ops.initialize_destination(destination) {
                 w.write_msg(&Response::Err(format!(
                     "initialize destination worker: {error:#}"
@@ -1434,6 +1444,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 )))?;
                 return Err(error);
             }
+        }
+        ConnectionRole::Pacer { budget } => {
+            anyhow::ensure!(
+                over_ssh && checker.is_none() && budget.is_bandwidth(),
+                "the session cannot pace a copy"
+            );
+            let file = descriptor_session.acquire(budget)?;
+            paced_budget = Some(crate::bwlimit::transport::Budget::from_shared(&file)?);
         }
         ConnectionRole::Control
         | ConnectionRole::DestinationWorker {
@@ -1489,6 +1507,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         sweep_on_loss,
     )
     .context("start request reader")?;
+    if let Some(budget) = paced_budget {
+        return serve_pacer(&reader, &mut w, &budget);
+    }
     let server_actor = ops.observations.actor("server");
     let mut w = ObservedWriter {
         inner: w,
@@ -1772,7 +1793,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         }
         match req {
             Request::Shutdown => break,
-            Request::CreateSendBudget { rate } => {
+            Request::CreateSendBudget { rate, gently } => {
                 let response = if let Some(source) = &source_authority {
                     match source.sending_budget(&descriptor_session) {
                         Ok(Some((_, ticket))) => Response::SendBudget(ticket),
@@ -1781,7 +1802,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     }
                 } else if authority.is_none() && over_ssh {
                     match descriptor_session.send_budget(rate) {
-                        Ok((_, ticket)) => Response::SendBudget(ticket),
+                        Ok((budget, ticket)) => {
+                            if gently {
+                                budget.start_gently();
+                            }
+                            Response::SendBudget(ticket)
+                        }
                         Err(error) => Response::Err(format!("{error:#}")),
                     }
                 } else {
@@ -2760,7 +2786,13 @@ fn serve_tcp(
         ),
         None => (None, None),
     };
-    let reader = RecordReader::new(handshake_reader, rc);
+    // A record is long, so what arrives of it counts already.
+    let counted = descriptor_session.budget();
+    let counted = crate::bwlimit::transport::CountedReader {
+        inner: handshake_reader,
+        budget: Arc::new(counted.map_or_else(Default::default, Into::into)),
+    };
+    let reader = RecordReader::new(counted, rc);
     let output: Box<dyn Write + Send> = if let Some(budget) = pacing {
         let session = descriptor_session.clone();
         let socket = stream.try_clone()?;
@@ -2926,6 +2958,37 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
 #[cfg(not(debug_assertions))]
 fn drop_after_handling_for_test(_request: &Request) -> bool {
     false
+}
+
+/// Serve the session with which a nice copy measures how long messages take
+/// (`crate::nice`), until it ends.
+fn serve_pacer<W: Write>(
+    reader: &RequestReader,
+    w: &mut FrameWriter<W>,
+    budget: &crate::bwlimit::transport::Budget,
+) -> Result<()> {
+    // What came before may have taken longer than that waits.
+    budget.start_gently();
+    let mut answer = |request| {
+        let at = crate::nice::clock();
+        let Request::Pace { rate } = request else {
+            return w.write_msg(&Response::Err("this session only paces a copy".into()));
+        };
+        rate.into_iter().for_each(|rate| budget.follow(rate));
+        let (sent, received) = (budget.sent(), budget.received());
+        w.write_msg(&Response::Paced { at, sent, received })
+    };
+    let mut result = Ok(());
+    while let (Ok(()), Ok(Ok(request))) = (&result, reader.recv()) {
+        let (request, _hold) = request.into_parts();
+        if matches!(request, Request::Shutdown) {
+            break;
+        }
+        result = answer(request);
+    }
+    // Nobody is left who would have the copy speed up again.
+    budget.release();
+    Ok(result?)
 }
 
 /// Stats follow the same exact-build response protocol. They are consumed by

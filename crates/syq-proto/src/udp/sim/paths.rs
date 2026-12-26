@@ -541,6 +541,22 @@ fn repeats_take_little_of_a_long_copy() {
     assert!(outcome.rate > 0.9 * 20e6);
 }
 
+/// Others are to have what the writer leaves.
+#[test]
+fn a_connection_that_sends_once_repeats_only_what_is_lost() {
+    let mut copy = Copy::new(100 << 20, 1000.0, 100 * MILLISECOND, 30 * MILLISECOND).loss(0.02);
+    copy.writer = Some(20e6);
+    copy.sends_once = true;
+    let outcome = copy.run();
+    // Two in a hundred were lost.
+    assert!(
+        outcome.resent > 0.015 && outcome.resent < 0.03,
+        "{:.3}",
+        outcome.resent
+    );
+    assert!(outcome.rate > 0.9 * 20e6);
+}
+
 /// Run every case on its own thread, a machine's worth at a time, and return
 /// the outcomes in order.
 fn run_all(cases: Vec<Copy>) -> Vec<Outcome> {

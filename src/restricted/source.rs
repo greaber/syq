@@ -674,9 +674,9 @@ impl SourceConnection {
                 );
                 state.tcp_listener_started = true;
             }
-            Request::CreateSendBudget { rate } => {
+            Request::CreateSendBudget { rate, gently } => {
                 ensure!(
-                    self.control && Some(*rate) == policy.send_rate,
+                    self.control && Some(*rate) == policy.send_rate && !gently,
                     "source sender budget differs from approval"
                 );
             }

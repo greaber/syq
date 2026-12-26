@@ -571,6 +571,12 @@ impl DescriptorSessionSlot {
         self.send_budget_with_file(rate, None)
     }
 
+    /// The one that this session has, if it does.
+    pub(crate) fn budget(&self) -> Option<Arc<crate::bwlimit::transport::Budget>> {
+        let budget = self.bandwidth.lock().unwrap();
+        budget.as_ref().map(|(budget, _)| budget.clone())
+    }
+
     /// Like [`Self::send_budget`], using a backing file already opened before
     /// Landlock confinement when one was prepared.
     pub(crate) fn send_budget_with_file(
@@ -583,7 +589,7 @@ impl DescriptorSessionSlot {
         if let Some((existing, ticket)) = budget.as_ref() {
             anyhow::ensure!(!self.is_closed(), "descriptor session is closed");
             anyhow::ensure!(
-                existing.rate() == rate,
+                existing.limit() == rate,
                 "session bandwidth rate is already configured"
             );
             return Ok((existing.clone(), ticket.clone()));

@@ -1,7 +1,8 @@
 # Resource limits
 
 Use `--resource-limits` with `syq cp`, `syq mv` or `syq rsync` to limit
-bandwidth or the number of transfers in progress. Syq adjusts concurrency
+bandwidth or the number of transfers in progress, or to
+[give way to other traffic](#give-way-to-other-traffic). Syq adjusts concurrency
 up to the ceilings you set for this command. To fix a count instead, use
 [`--performance-tuning`](tuning.md). You can't set the same count with both
 options.
@@ -11,6 +12,7 @@ Supply limits as comma-separated `KEY=VALUE` pairs.
 | Key | Default | Meaning |
 |---|---|---|
 | `bandwidth` | `0` (unlimited) | Total byte rate across the copy's workers |
+| `nice` | `0` | 0–100: how much of its speed, in percent, a copy [gives up when others want the network](#give-way-to-other-traffic) |
 | `workers` | Automatic | 1–65536 filesystem copy workers |
 | `s3-requests` | Automatic | 1–65536 simultaneous [S3 data requests](tuning.md#s3-copies) across all objects |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
@@ -56,6 +58,52 @@ Rates accept decimals and case-insensitive suffixes:
 For example, `1024` and `1M` both select 1 MiB/s. Syq accepts rates of at
 least 512 bytes/s and rounds them to the nearest KiB/s. Zero turns the
 limit off.
+
+## Give way to other traffic
+
+```sh
+syq cp data --to server --into backup --resource-limits nice=100
+```
+
+This copy uses the bandwidth that nobody else wants, and makes room when others want
+more. The number is how much of its best speed the copy gives up at most, in percent.
+With `nice=50` it keeps about half. With `nice=100` it goes on at about 1%, but no
+slower than 64 KiB/s. By default, a copy competes for bandwidth like any other
+connection. Add `bandwidth` if the copy should also never go beyond a certain rate.
+
+This works in both directions, whether data goes over UDP, TCP or SSH. It is only
+about the network, so it changes nothing for local copies.
+
+The copy sees that others want bandwidth when packets begin to queue somewhere on
+the way. It measures that with small messages over one more session on its SSH
+connection. So keep in mind:
+
+- It begins slowly, and takes about a second to reach its full speed.
+- With `nice=100`, traffic that was there first keeps nearly all of its speed. With
+  a lower number, the copy first competes like any other to see how fast it can be,
+  for up to three seconds, or longer over long distances. The higher the number, the
+  less time it takes for that. So with `nice=80`, for example, it can end up with less
+  than a fifth of the bandwidth.
+- To what begins later, it gives way step by step. Over long distances it can take
+  twenty seconds or more until that has most of the bandwidth.
+- It can't tell where packets don't queue for long, or where every connection has a
+  queue of its own. That is how some routers work, and also Linux in front of a
+  computer's own network card. So when the tightest spot is the network card of the
+  sending computer, as on many servers, a nice copy takes as much as any other.
+- Where the speed of the network changes all the time, as over some wireless
+  networks, it doesn't use all that is left. On networks of several gigabits per
+  second, it can also be slower than an ordinary copy, above all over SSH, since a
+  busy computer delays the messages as well.
+- Sometimes it can't open that session, for example because the server allows only
+  one on a connection (`MaxSessions 1`), or with a remote shell other than `ssh`. Or
+  it gets no answers for ten seconds. Then syq says so and copies as it would without
+  `nice`.
+
+Copies to or from S3, streams, copies with `--data-via` or `--link` and
+[restricted copies](remote-reference.md#limits-and-unsupported-options) refuse
+`nice`, and so do copies straight between two servers that you start on a third
+machine. Run such a copy on one of the two servers, or send its data through your
+machine with `--coordinate-at local`.
 
 ## Concurrency ceilings
 

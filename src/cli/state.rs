@@ -110,6 +110,23 @@ pub(crate) struct TransferSettings {
     pub(crate) integrity_checking: Option<crate::advanced::IntegrityChecking>,
 }
 
+impl TransferSettings {
+    /// How nice the copy is to be, if it is (`crate::nice`).
+    pub(crate) fn nice(&self) -> Option<u8> {
+        let nice = self.resource_limits.as_ref()?.nice;
+        nice.filter(|nice| *nice > 0)
+    }
+
+    /// `what` cannot be nice.
+    pub(crate) fn refuse_nice(&self, what: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.nice().is_none(),
+            "--resource-limits nice is not available for {what}"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MappingManifest {
     /// The local NDJSON manifest selected instead of source operands.

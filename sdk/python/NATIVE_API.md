@@ -107,7 +107,7 @@ what they do.
 | `no_compress` | Disable compression |
 | `transfer_strategy` | `"whole-file"`, `"aligned-block"`, or `"locality"` (default); filesystem copies only; see [transfer strategies](https://greaber.github.io/syq/copy-files.html#choose-a-transfer-strategy) |
 | `performance_tuning` | Overrides such as `"workers=4"` or `"s3-objects=4,s3-parts-per-object=8"`; default: automatic |
-| `resource_limits` | Ceilings such as `"bandwidth=10M,workers=4"`, below which tuning stays automatic; a concurrency key cannot also appear in `performance_tuning` |
+| `resource_limits` | Ceilings such as `"bandwidth=10M,workers=4"`, below which tuning stays automatic; a concurrency key cannot also appear in `performance_tuning`. `"nice=100"` [gives way to other traffic](https://greaber.github.io/syq/resource-limits.html#give-way-to-other-traffic) |
 | `s3_endpoint`, `s3_region`, `s3_profile` | S3 endpoint URL, signing region, and AWS profile |
 | `s3_header` | Iterable of `"NAME: VALUE"` headers added before signing to every S3 request |
 | `s3_write_header` | Like `s3_header`, but only on requests that create or replace objects |

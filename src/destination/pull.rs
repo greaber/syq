@@ -66,6 +66,8 @@ pub(crate) fn source_request(
         workers <= usize::from(crate::delegation::MAX_CONNECTIONS),
         "too many source workers"
     );
+    args.transfer
+        .refuse_nice("copies that another machine approves")?;
     let (port_lo, port_hi) = crate::conn::parse_ports(&args.tcp_ports)?;
     let mut request = SourcePolicy {
         base,

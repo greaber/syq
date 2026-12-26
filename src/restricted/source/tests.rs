@@ -387,7 +387,11 @@ fn approved_sources_never_admit_mutation_or_pathname_authority() {
             refuses_directory: false,
             contents: None,
         },
-        Request::CreateSendBudget { rate: 1 },
+        Request::CreateSendBudget {
+            rate: 1,
+            gently: false,
+        },
+        Request::Pace { rate: Some(1) },
         Request::TcpListen {
             key: None,
             token: Vec::new(),

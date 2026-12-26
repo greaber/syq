@@ -562,6 +562,27 @@ impl SshMultiplexer {
         }
     }
 
+    /// The same login for somebody who may go on for longer than the copy. What becomes of
+    /// the login then is up to the copy alone.
+    pub(super) fn lent(&self) -> Self {
+        let rejected = self.workers_rejected.load(Ordering::Relaxed);
+        Self {
+            directory: None,
+            path: self.path.clone(),
+            domain: self.domain.clone(),
+            persistent: self.persistent,
+            existing_only: self.existing_only,
+            approved_workers: None,
+            idle_timeout: self.idle_timeout,
+            automatic_receiving: false,
+            session_pool: false,
+            reuse_for_workers: AtomicBool::new(false),
+            workers_rejected: AtomicBool::new(rejected),
+            starting_master: AtomicBool::new(false),
+            kept: None,
+        }
+    }
+
     /// The explicit connect command starts receiving once and propagates setup errors.
     pub(crate) fn defer_receiving(&mut self) {
         self.automatic_receiving = false;
