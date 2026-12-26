@@ -261,7 +261,7 @@ pub(super) fn compare(
     mode: Mode,
     algorithm: HashAlgorithm,
     rehash: bool,
-    mut emit: impl FnMut(merge::Change, &[u8]) -> Result<()>,
+    mut emit: impl FnMut(merge::Change, &[u8], &[u8]) -> Result<()>,
 ) -> Result<bool> {
     let input = crate::mapping::read_input(&left.args)?;
     let mut pairs = crate::mapping::read_mapping_manifest(input)?.entries;
@@ -346,7 +346,7 @@ pub(super) fn compare(
                 _ => unreachable!("excluded entries have no pair"),
             };
             if let Some(change) = change {
-                emit(change, &pair.dst)?;
+                emit(change, &pair.src, &pair.dst)?;
                 different = true;
             }
         }

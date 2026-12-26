@@ -74,7 +74,7 @@ struct Diff {
     /// Compare metadata, size or content. Add ,rehash to a digest to read current S3 bytes
     #[arg(long, default_value="metadata", value_parser=["metadata","size","hash","blake3","sha256","hash,rehash","blake3,rehash","sha256,rehash"])]
     compare: String,
-    /// Write one JSON object per difference
+    /// Write one JSON object per difference, with src and dst for a mapping or path otherwise
     #[arg(long)]
     json: bool,
     #[command(flatten)]

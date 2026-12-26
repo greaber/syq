@@ -101,12 +101,25 @@ before relying on the result. The mapping takes the place of path arguments,
 source instead of ignore patterns. As in `cp`, directories always remain.
 Exclude special files such as FIFOs, which `diff` can't compare.
 
-Differences use the **destination** path, including the `path` field in
-`--json`. For example, `only-left` with `cover.jpg` means the source exists
-and the expected copy is missing. `only-right` means the source is missing,
-even with `--where`, since there is no source to filter. Both filesystem
-bases must exist. If both names are missing or the source disagrees with a
-row's `kind`, the comparison stops with exit status 2.
+For each difference, syq prints the status, source name and destination
+name, separated by tabs, in destination order. For example, if the original
+photo exists and its copy is missing, you see
+
+```text
+only-left	cat.jpg	cover.jpg
+```
+
+With `--json`, a mapped difference has `status` and the two tagged names
+from the mapping. Comparisons without a mapping keep their single `path`.
+
+```json
+{"status":"only-left","src":{"encoding":"utf-8","value":"cat.jpg"},"dst":{"encoding":"utf-8","value":"cover.jpg"}}
+```
+
+`only-right` means the source is missing, even with `--where`, since
+there is no source to filter. Both filesystem bases must exist. If both
+names are missing or the source disagrees with a row's `kind`, the
+comparison stops with exit status 2.
 
 `--compare` checks the two entries as they are now. Copy instructions such as
 `metadata` and `expected_hash` don't change that comparison. If the copy set
@@ -145,7 +158,7 @@ syq diff [OPTIONS] [PATH]...
 | `--into <INTO>` | Compare the source with its name inside DIR, or compare --srcs-in with DIR itself |
 | `--as <PATH>` | Compare with this exact destination path |
 | `--compare <COMPARE>` | Compare metadata, size or content. Add ,rehash to a digest to read current S3 bytes<br><br>[default: metadata] [possible values: metadata, size, hash, blake3, sha256, hash,rehash, blake3,rehash, sha256,rehash] |
-| `--json` | Write one JSON object per difference |
+| `--json` | Write one JSON object per difference, with src and dst for a mapping or path otherwise |
 | `-C, --cwd <CWD>` | Resolve tree paths relative to this directory or S3 prefix |
 | `--srcs-in <DIR>` | Select the contents of this directory |
 | `--follow` | Follow symlinks in the filesystem paths you give |

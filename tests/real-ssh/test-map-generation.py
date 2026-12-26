@@ -82,7 +82,8 @@ try:
         (destination/'renamed/photos/line\n%2F+').write_bytes(b'other')
         changed = run([*check, '--json'], input=manifest.read_bytes(), ok=False)
         assert changed.returncode == 1
-        assert json.loads(changed.stdout)['status'] == 'modified'
+        photo = next(entry for entry in entries if entry['src']['value'] == 'photos/line\n%2F+')
+        assert json.loads(changed.stdout) == {'status': 'modified', **photo}
     named = run(['syq', 'map', '--from', 'source', '-C', root, 'photos/line\n%2F+'])
     entry = json.loads(named.stdout)
     assert entry['src']['value'] == 'photos/line\n%2F+'

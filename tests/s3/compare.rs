@@ -1055,14 +1055,14 @@ fn mapped_bucket_pairs_check_only_selected_names_and_declared_kinds() {
         .unwrap();
     pair("dir/blob", "regular", "symlink");
     let out = compare(&["--from", "s3://first", "--into", "."], 1);
-    assert_eq!(out.stdout, b"kind-changed\tregular\n");
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tregular\n");
     compare(
         &["--from", "s3://first", "--into", ".", "--compare", "size"],
         0,
     );
     pair("dir/blob", "regular", "file");
     let out = compare(&["--from", "s3://second", "--into", "."], 1);
-    assert_eq!(out.stdout, b"modified\tregular\n");
+    assert_eq!(out.stdout, b"modified\tdir/blob\tregular\n");
     pair("dir/blob", "link", "symlink");
     std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
     compare(
@@ -1090,10 +1090,10 @@ fn mapped_bucket_pairs_check_only_selected_names_and_declared_kinds() {
         ],
         1,
     );
-    assert_eq!(out.stdout, b"kind-changed\tdir/blob\n");
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tdir/blob\n");
     pair("dir/blob", "missing", "file");
     let out = compare(&["--from", "s3://second", "--to", "s3://first"], 1);
-    assert_eq!(out.stdout, b"only-left\tmissing\n");
+    assert_eq!(out.stdout, b"only-left\tdir/blob\tmissing\n");
 }
 
 #[test]
@@ -1150,7 +1150,7 @@ fn mapped_metadata_uses_one_object_kind_for_all_its_destinations() {
         &["diff", "--from", "s3://first", "--mapping", "pairs"],
         1,
     );
-    assert_eq!(out.stdout, b"kind-changed\tregular\n");
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tregular\n");
     assert_eq!(service.requests.load(Ordering::SeqCst), 3);
 }
 

@@ -714,14 +714,14 @@ fn mapped_pairs_use_live_names_and_compare_individual_entries() {
     }
     write(&t.path("dst/z"), b"two");
     set_mtime(&t.path("dst/z"), 5);
-    assert_eq!(diff(&["--compare", "hash"], 1), b"modified\tz\n");
+    assert_eq!(diff(&["--compare", "hash"], 1), b"modified\tsub/old\tz\n");
     assert!(diff(&["--compare", "size"], 0).is_empty());
     assert_eq!(
         diff(
             &["--compare", "sha256", "--where", "src.path = 'sub/old'"],
             1
         ),
-        b"modified\tz\n"
+        b"modified\tsub/old\tz\n"
     );
     assert!(diff(&["--where", "src.path = 'z'"], 0).is_empty());
     fs::remove_file(t.path("dst/dir/a")).unwrap();
@@ -729,12 +729,12 @@ fn mapped_pairs_use_live_names_and_compare_individual_entries() {
     fs::create_dir(t.path("dst/shortcut")).unwrap();
     assert_eq!(
         diff(&["--compare", "hash"], 1),
-        b"only-left\tdir/a\nkind-changed\tshortcut\nmodified\tz\n"
+        b"only-left\tsub/old\tdir/a\nkind-changed\tlink\tshortcut\nmodified\tsub/old\tz\n"
     );
     fs::remove_file(t.path("src/link")).unwrap();
     assert_eq!(
         diff(&["--compare", "size"], 1),
-        b"only-left\tdir/a\nonly-right\tshortcut\n"
+        b"only-left\tsub/old\tdir/a\nonly-right\tlink\tshortcut\n"
     );
     fs::remove_file(t.path("src/sub/old")).unwrap();
     diff(&[], 2);
@@ -755,7 +755,7 @@ fn mapped_comparison_uses_live_files_across_batches() {
     });
     write(&t.path("pairs"), entry.to_string().as_bytes());
     let args = ["diff", "-C", "src", "--mapping", "pairs", "--into", "dst"];
-    assert_eq!(run(&t, &args, 1).stdout, b"modified\tfile\n");
+    assert_eq!(run(&t, &args, 1).stdout, b"modified\tfile\tfile\n");
     let hash = [&args[..], &["--compare", "hash"]].concat();
     assert!(run(&t, &hash, 0).stdout.is_empty());
 
@@ -765,7 +765,7 @@ fn mapped_comparison_uses_live_files_across_batches() {
     for i in 0..4100 {
         let name = format!("copy-{i:04}");
         input.push_str(&entry_line("file", &name, None));
-        output.push_str(&format!("only-left\t{name}\n"));
+        output.push_str(&format!("only-left\tfile\t{name}\n"));
     }
     input.push_str(&entry.to_string());
     write(&t.path("pairs"), input.as_bytes());
@@ -796,8 +796,8 @@ fn mapping_is_checked_before_connecting_and_names_cannot_escape() {
     let follow = [&args[..], &["--follow", "--compare", "hash"]].concat();
     run(&t, &follow, 0);
     for (src, dst, expected) in [
-        ("link/file", "file", "only-right\tfile\n"),
-        ("file", "link/file", "only-left\tlink/file\n"),
+        ("link/file", "file", "only-right\tlink/file\tfile\n"),
+        ("file", "link/file", "only-left\tfile\tlink/file\n"),
     ] {
         write(&t.path("mapping"), entry_line(src, dst, None).as_bytes());
         assert_eq!(run(&t, &follow, 1).stdout, expected.as_bytes());
@@ -923,8 +923,10 @@ fn mapped_names_are_lossless_between_helpers() {
         let pair = serde_json::json!({"src": path(from), "dst": path(to)});
         write(&t.path("-"), pair.to_string().as_bytes());
         let row: serde_json::Value = serde_json::from_slice(&run(&t, &args, 1).stdout).unwrap();
-        assert_eq!(row["status"], "modified");
-        assert_eq!(row["path"], path(to));
+        assert_eq!(
+            row,
+            serde_json::json!({"status": "modified", "src": path(from), "dst": path(to)})
+        );
         write(&name("two", dst), b"old");
         assert!(run(&t, &args, 0).stdout.is_empty());
     };
