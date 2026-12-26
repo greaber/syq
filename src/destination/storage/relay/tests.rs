@@ -154,7 +154,8 @@ async fn a_selection_failure_leaves_signing_available_for_cleanup() {
         if failed_input {
             // The plan must learn about the failure even while it has
             // not taken a single entry from the queue.
-            relay.mapping_failure().unwrap().notified().await;
+            let mut failed = relay.mapping_failure().unwrap();
+            assert!(*failed.wait_for(|failed| *failed).await.unwrap());
         }
         let reader = relay.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -165,7 +166,15 @@ async fn a_selection_failure_leaves_signing_available_for_cleanup() {
         })
         .await
         .unwrap();
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        if failed_input {
+            assert!(
+                error.to_string().contains("initiating machine"),
+                "{error:#}"
+            );
+        } else {
+            assert!(error.to_string().contains("planner stopped"), "{error:#}");
+        }
         assert_eq!(
             relay
                 .sign(

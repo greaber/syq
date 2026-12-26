@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::{mpsc, oneshot, watch, Notify},
+    sync::{mpsc, oneshot, watch},
 };
 
 #[cfg(test)]
@@ -28,7 +28,7 @@ enum Job {
 
 struct Selection {
     records: Mutex<Option<mpsc::Receiver<MappingRecord>>>,
-    failed: Notify,
+    failed: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -45,11 +45,12 @@ impl Relay {
         let (requests, incoming) = mpsc::channel(128);
         let (records, selection) = if mapped {
             let (send, receive) = mpsc::channel(mapping::CAPACITY);
+            let (stop, failed) = watch::channel(false);
             let selection = Arc::new(Selection {
                 records: Mutex::new(Some(receive)),
-                failed: Notify::new(),
+                failed,
             });
-            (Some((send, selection.clone())), Some(selection))
+            (Some((send, stop)), Some(selection))
         } else {
             (None, None)
         };
@@ -78,8 +79,8 @@ impl Relay {
         })
     }
 
-    pub(crate) fn mapping_failure(&self) -> Option<&Notify> {
-        Some(&self.selection.as_ref()?.failed)
+    pub(crate) fn mapping_failure(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.selection.as_ref()?.failed.clone())
     }
 
     /// Called by the mapping reader, outside the async runtime. The
@@ -88,17 +89,21 @@ impl Relay {
         &self,
         mut send: impl FnMut(MappingRecord) -> Result<()>,
     ) -> Result<()> {
-        let mut records = self
-            .selection
-            .as_ref()
-            .context("missing storage mapping")?
+        let selection = self.selection.as_ref().context("missing storage mapping")?;
+        let mut records = selection
             .records
             .lock()
             .unwrap()
             .take()
             .context("storage mapping already read")?;
         let mut left = mapping::GROUP;
-        while let Some(record) = records.blocking_recv() {
+        loop {
+            let record = records.blocking_recv();
+            ensure!(
+                !*selection.failed.borrow(),
+                "could not read the mapping on the initiating machine"
+            );
+            let record = record.context("storage mapping ended before its last entry")?;
             if matches!(record, MappingRecord::End) {
                 return Ok(());
             }
@@ -111,7 +116,6 @@ impl Relay {
                 left = mapping::GROUP;
             }
         }
-        bail!("storage mapping ended before its last entry")
     }
 
     async fn result(&self) -> Result<()> {
@@ -242,7 +246,7 @@ async fn send(
 async fn receive(
     mut socket: tokio::net::unix::ReadHalf<'_>,
     mut pending: mpsc::Receiver<Vec<Reply>>,
-    mut records: Option<(mpsc::Sender<MappingRecord>, Arc<Selection>)>,
+    mut records: Option<(mpsc::Sender<MappingRecord>, watch::Sender<bool>)>,
 ) -> Result<()> {
     let mut wire = Vec::new();
     let mut replies = Vec::<Reply>::new().into_iter();
@@ -262,13 +266,12 @@ async fn receive(
             .context("storage signer disconnected")?;
         match serde_json::from_slice(&wire)? {
             SigningReply::MappingFailed => {
-                // Wake the planner ahead of buffered entries. Closing
-                // without End also fails a whole-plan reader. Workers
-                // can still sign cleanup on this same connection.
-                let (_sender, selection) = records
+                // Stop job admission and wake the planner ahead of
+                // buffered entries. Workers can still sign cleanup.
+                let (_sender, stop) = records
                     .take()
                     .context("unexpected storage mapping failure")?;
-                selection.failed.notify_one();
+                stop.send_replace(true);
             }
             SigningReply::Mapping(batch) => {
                 ensure!(

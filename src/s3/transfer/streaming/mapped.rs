@@ -517,7 +517,15 @@ impl Engine {
         let (base, target) = self.mapping_roots()?;
         let entries = self.mapping_entries()?;
         let (sender, receiver) = mpsc::channel(QUEUE);
-        let started = Arc::new(Started::default());
+        let started = Arc::new(Started {
+            mapping_failed: self
+                .args
+                .storage
+                .source_authorization
+                .as_ref()
+                .and_then(|a| a.mapping_failure()),
+            ..Started::default()
+        });
         let mut planner = Planner::new(self.clone(), sender, target.clone())?;
         planner.lookup.unordered_jobs(started.clone());
         let mut mapping = Mapping {
@@ -532,16 +540,10 @@ impl Engine {
         };
         let planned = async {
             let plan = mapping.plan(&mut planner, entries);
-            let result = match self
-                .args
-                .storage
-                .source_authorization
-                .as_ref()
-                .and_then(|a| a.mapping_failure())
-            {
-                Some(failed) => tokio::select! {
+            let result = match started.mapping_failed.clone() {
+                Some(mut failed) => tokio::select! {
                     biased;
-                    () = failed.notified() => Err(anyhow::anyhow!("could not read the mapping on the initiating machine")),
+                    Ok(_) = failed.wait_for(|failed| *failed) => Err(anyhow::anyhow!("could not read the mapping on the initiating machine")),
                     result = plan => result,
                 },
                 None => plan.await,

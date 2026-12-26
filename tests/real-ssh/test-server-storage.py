@@ -182,7 +182,8 @@ def data_paths(root, prefix):
     missing = between(mapping, target, '--results-fd=1', success=False)
     assert missing.returncode == 1, missing
     records = [json.loads(row) for row in missing.stdout.splitlines()]
-    assert any(r['type'] == 'error' and str(manifest) in r['message'] for r in records), records
+    assert any(r['type'] == 'error' and str(manifest) in r['message'] and
+               r.get('class') == 'io' and r.get('os_kind') == 'not_found' for r in records), records
     assert records[-1]['errors'] == sum(r['type'] == 'error' for r in records), records
     assert records[-1]['exit_code'] == 1, records[-1]
     line = json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n'

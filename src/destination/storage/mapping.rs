@@ -149,10 +149,18 @@ impl Inputs {
                         // Diagnostics may name a local file.
                         crate::output::diagnostic!("syq: {error:#}");
                         if let Some(writer) = &self.results {
-                            writer.emit_value(serde_json::json!({
+                            let mut record = serde_json::json!({
                                 "type": "error",
                                 "message": format!("syq: {error:#}"),
-                            }));
+                            });
+                            let (class, os_kind) = crate::transfer::copy_error_details(&error);
+                            if let Some(class) = class {
+                                record["class"] = class.into();
+                            }
+                            if let Some(kind) = os_kind {
+                                record["os_kind"] = kind.into();
+                            }
+                            writer.emit_value(record);
                         }
                         // Earlier work may still need signatures, for
                         // instance to abort a multipart upload.

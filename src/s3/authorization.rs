@@ -1071,7 +1071,7 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
-    pub(super) fn mapping_failure(&self) -> Option<&tokio::sync::Notify> {
+    pub(super) fn mapping_failure(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.pair.as_ref()?.0.mapping_failure()
     }
     pub(super) fn read_mapping(
