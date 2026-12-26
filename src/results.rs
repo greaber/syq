@@ -73,6 +73,8 @@ pub struct ResultsWriter {
     destination_reports: bool,
     /// This is a move's copy, which tells what sources it copied (`emit_sources`).
     tells_sources: bool,
+    /// The move also needs records for its caller.
+    move_results: bool,
     /// Those that wait to be told together, once it has begun to tell.
     sources: Mutex<Option<Vec<crate::native_rm::EntryKey>>>,
     parent: Option<Arc<ResultsWriter>>,
@@ -565,9 +567,10 @@ fn typed(kind: &str, body: &impl Serialize) -> serde_json::Value {
 pub enum RunMode {
     Cp { prune: bool, mapping: bool },
     Rm,
+    Mv,
 }
 
-/// Create the caller-side result target and emit its first record. Both
+/// Create the caller-side result target and emit its first record. All
 /// native commands use this path so descriptor ownership, symlink policy,
 /// fresh-file semantics, and run identity cannot drift.
 pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
@@ -590,6 +593,9 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
                 bail!("--results-fd 1 needs writable stdout for its result stream");
             }
+            if matches!(mode, RunMode::Mv) {
+                crate::mv::check_results_file(args, &crate::cli::InputFd(1).reader()?)?;
+            }
             Box::new(crate::output::stdout())
         }
         Some(ResultsTarget::Descriptor(fd)) => {
@@ -611,6 +617,9 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             // Safety: the descriptor is inherited, open, and explicitly handed
             // to syq. The operation owns it until the writer is dropped.
             let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
+            if matches!(mode, RunMode::Mv) {
+                crate::mv::check_results_file(args, &file)?;
+            }
             Box::new(crate::output::Waiting::new(file, fd))
         }
         Some(ResultsTarget::File(results)) => {
@@ -636,16 +645,22 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
                     anyhow::anyhow!("--results {}: {error}", path.display())
                 }
             })?;
+            if matches!(mode, RunMode::Mv) {
+                crate::mv::check_results_file(args, &file)?;
+            }
             Box::new(file)
         }
     };
     let mut writer = ResultsWriter::new(out);
-    if args.streams.mapping_fd.is_some() {
+    if matches!(mode, RunMode::Mv) {
+        writer.schema_version = 6;
+    } else if args.streams.mapping_fd.is_some() {
         writer.schema_version = 5;
     }
     writer.destination_reports =
         args.output.relay_results && crate::destination::reports_results(args);
     writer.tells_sources = tells_sources(args);
+    writer.move_results = args.output.move_results;
     let writer = Arc::new(writer);
     let run_id = {
         let mut bytes = [0u8; 16];
@@ -665,6 +680,7 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
     let (name, prune, mapping) = match mode {
         RunMode::Cp { prune, mapping } => ("cp", Some(prune), Some(mapping)),
         RunMode::Rm => ("rm", None, None),
+        RunMode::Mv => ("mv", None, None),
     };
     writer.emit_run(&RunRecord {
         run_id: &run_id,
@@ -745,6 +761,7 @@ impl ResultsWriter {
             schema_version: SCHEMA_VERSION,
             destination_reports: false,
             tells_sources: false,
+            move_results: false,
             sources: Mutex::new(None),
             parent: None,
             phase_result: Mutex::new(None),
@@ -776,7 +793,7 @@ impl ResultsWriter {
     }
 
     pub fn emit_progress(&self, progress: &ProgressRecord<'_>) {
-        if self.tells_sources {
+        if self.tells_sources && !self.move_results {
             return;
         }
         self.write(typed("progress", progress));
@@ -837,6 +854,11 @@ impl ResultsWriter {
 
     pub fn emit_selection_result(&self, selection: &SelectionResultRecord) {
         self.write(typed("selection_result", selection));
+    }
+
+    /// Only a move's removal can keep an entry it found.
+    pub(crate) fn emit_kept(&self, path: &[u8]) {
+        self.write(serde_json::json!({"type": "source_kept", "path": tagged(path)}));
     }
 
     pub fn emit_removal_trace(&self, removal: &RemovalRecord) {
@@ -991,7 +1013,7 @@ impl ResultsWriter {
         metadata: Option<&crate::mapping::Metadata>,
     ) {
         // To write and read this takes longer than to copy a small file.
-        if self.tells_sources && op.disposition == "succeeded" {
+        if self.tells_sources && !self.move_results && op.disposition == "succeeded" {
             return;
         }
         if self.destination_reports {
@@ -1047,6 +1069,10 @@ impl ResultsWriter {
         self.write_and_seal(record, true);
     }
 
+    pub(crate) fn emit_mv_result(&self, record: serde_json::Value) {
+        self.write_and_seal(record, true);
+    }
+
     pub(crate) fn schema_version(&self) -> u64 {
         self.schema_version
     }
@@ -1088,6 +1114,7 @@ impl ResultsWriter {
         // As in `emit_operation_with`, for what a restricted destination reports.
         records.retain(|record| {
             !self.tells_sources
+                || self.move_results
                 || record["type"] != "operation_result"
                 || record["disposition"] != "succeeded"
         });

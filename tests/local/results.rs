@@ -1258,6 +1258,7 @@ fn automation_fixtures_validate_against_schema() {
         [
             "dry-run.ndjson",
             "failed.ndjson",
+            "mv.ndjson",
             "partial.ndjson",
             "refused.ndjson",
             "rm-dry-partial.ndjson",

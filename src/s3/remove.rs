@@ -624,6 +624,7 @@ fn split_listed(entries: Vec<Entry>, listed: &Listed) -> (Vec<Entry>, Vec<String
 }
 
 pub(super) fn run(args: Args) -> Result<i32> {
+    let writer = crate::results::start(&args, RunMode::Rm)?;
     let listed = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
             Some(listed) => Some(listed),
@@ -632,7 +633,6 @@ pub(super) fn run(args: Args) -> Result<i32> {
         None => None,
     };
     let mut kept = crate::rm::Kept::default();
-    let writer = crate::results::start(&args, RunMode::Rm)?;
     let mut progress = Progress::new(
         !args.quiet && !args.no_progress && !args.dry_run,
         args.progress,
@@ -686,6 +686,9 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 entries = remove;
                 for key in new {
                     kept.add(key.as_bytes());
+                    if let Some(writer) = progress.results_writer() {
+                        writer.emit_kept(key.as_bytes());
+                    }
                 }
             }
             if let Some(authorization) = &authorization {

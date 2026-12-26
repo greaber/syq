@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/greaber/syq/blob/master/schemas/automation.schema.json",
   "title": "syq automation results stream",
-  "description": "One record per NDJSON line of copy, removal or partial cleanup results (--results or --results-fd). This schema is strict (additionalProperties: false) so that any change to syq's output shape fails the repository's validation tests and gets reviewed as an API change; consumers should instead ignore unknown record types and unknown optional fields, per docs/automation.md.",
+  "description": "One record per NDJSON line of copy, move, removal or partial cleanup results (--results or --results-fd). This schema is strict (additionalProperties: false) so that any change to syq's output shape fails the repository's validation tests and gets reviewed as an API change; consumers should instead ignore unknown record types and unknown optional fields, per docs/automation.md.",
   "oneOf": [
     {
       "$ref": "#/$defs/run"
@@ -48,6 +48,18 @@
     },
     {
       "$ref": "#/$defs/mapping_stream_result"
+    },
+    {
+      "$ref": "#/$defs/mv_run"
+    },
+    {
+      "$ref": "#/$defs/rename_result"
+    },
+    {
+      "$ref": "#/$defs/source_kept"
+    },
+    {
+      "$ref": "#/$defs/mv_result"
     }
   ],
   "$defs": {
@@ -60,7 +72,8 @@
         "schema_version": {
           "enum": [
             4,
-            5
+            5,
+            6
           ]
         },
         "seq": {
@@ -157,7 +170,12 @@
       "type": "object",
       "properties": {
         "schema": true,
-        "schema_version": true,
+        "schema_version": {
+          "enum": [
+            4,
+            5
+          ]
+        },
         "seq": true,
         "type": {
           "const": "run"
@@ -245,7 +263,12 @@
       "type": "object",
       "properties": {
         "schema": true,
-        "schema_version": true,
+        "schema_version": {
+          "enum": [
+            4,
+            5
+          ]
+        },
         "seq": true,
         "type": {
           "const": "run"
@@ -311,6 +334,27 @@
       "allOf": [
         {
           "$ref": "#/$defs/envelope"
+        },
+        {
+          "if": {
+            "properties": {
+              "schema_version": {
+                "const": 6
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "phase"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "phase"
+              ]
+            }
+          }
         }
       ],
       "type": "object",
@@ -359,6 +403,12 @@
         },
         "timings": {
           "$ref": "#/$defs/timings"
+        },
+        "phase": {
+          "enum": [
+            "copy",
+            "removal"
+          ]
         }
       },
       "required": [
@@ -429,7 +479,12 @@
       "description": "A destination entry that a preview's safety limit prevents pruning.",
       "properties": {
         "schema": true,
-        "schema_version": true,
+        "schema_version": {
+          "enum": [
+            4,
+            5
+          ]
+        },
         "seq": true,
         "type": {
           "const": "blocked_deletion"
@@ -735,6 +790,23 @@
       "allOf": [
         {
           "$ref": "#/$defs/envelope"
+        },
+        {
+          "if": {
+            "properties": {
+              "schema_version": {
+                "const": 6
+              }
+            }
+          },
+          "then": true,
+          "else": {
+            "not": {
+              "required": [
+                "phase"
+              ]
+            }
+          }
         }
       ],
       "type": "object",
@@ -756,6 +828,12 @@
         },
         "diagnostic_for": {
           "$ref": "#/$defs/taggedPath"
+        },
+        "phase": {
+          "enum": [
+            "copy",
+            "removal"
+          ]
         }
       },
       "required": [
@@ -772,7 +850,12 @@
       "type": "object",
       "properties": {
         "schema": true,
-        "schema_version": true,
+        "schema_version": {
+          "enum": [
+            4,
+            5
+          ]
+        },
         "seq": true,
         "type": {
           "const": "result"
@@ -898,7 +981,12 @@
       "type": "object",
       "properties": {
         "schema": true,
-        "schema_version": true,
+        "schema_version": {
+          "enum": [
+            4,
+            5
+          ]
+        },
         "seq": true,
         "type": {
           "const": "result"
@@ -1953,6 +2041,248 @@
       },
       "required": [
         "total_ms"
+      ],
+      "additionalProperties": false
+    },
+    "mv_run": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "schema": true,
+        "schema_version": {
+          "const": 6
+        },
+        "seq": true,
+        "type": {
+          "const": "run"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "integer"
+        },
+        "syq_version": {
+          "type": "string"
+        },
+        "mode": {
+          "const": "mv"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "endpoints": {
+          "$ref": "#/$defs/run/properties/endpoints",
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "required": [
+        "run_id",
+        "started_at",
+        "syq_version",
+        "mode",
+        "dry_run",
+        "endpoints"
+      ],
+      "additionalProperties": false
+    },
+    "rename_result": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "schema": true,
+        "schema_version": {
+          "const": 6
+        },
+        "seq": true,
+        "type": {
+          "const": "rename_result"
+        },
+        "src": {
+          "$ref": "#/$defs/taggedPath"
+        },
+        "dst": {
+          "$ref": "#/$defs/taggedPath"
+        },
+        "kind": {
+          "$ref": "#/$defs/objectKind"
+        },
+        "disposition": {
+          "enum": [
+            "would_rename",
+            "renamed",
+            "failed",
+            "not_attempted"
+          ]
+        },
+        "replaces": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "src",
+        "dst",
+        "kind",
+        "disposition"
+      ],
+      "additionalProperties": false
+    },
+    "source_kept": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "schema": true,
+        "schema_version": {
+          "const": 6
+        },
+        "seq": true,
+        "type": {
+          "const": "source_kept"
+        },
+        "path": {
+          "$ref": "#/$defs/taggedPath"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "mv_result": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "schema": true,
+        "schema_version": {
+          "const": 6
+        },
+        "seq": true,
+        "type": {
+          "const": "result"
+        },
+        "mode": {
+          "const": "mv"
+        },
+        "status": {
+          "enum": [
+            "success",
+            "partial",
+            "refused",
+            "failed"
+          ]
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "copy_status": {
+          "enum": [
+            "not_started",
+            "success",
+            "partial",
+            "refused",
+            "failed"
+          ]
+        },
+        "removal_status": {
+          "enum": [
+            "not_started",
+            "success",
+            "partial",
+            "refused",
+            "failed"
+          ]
+        },
+        "renames_planned": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_renamed": {
+          "$ref": "#/$defs/u64"
+        },
+        "renames_failed": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_kept": {
+          "$ref": "#/$defs/u64"
+        },
+        "files_transferred": {
+          "$ref": "#/$defs/u64"
+        },
+        "files_unchanged": {
+          "$ref": "#/$defs/u64"
+        },
+        "files_excluded": {
+          "$ref": "#/$defs/u64"
+        },
+        "directories_created": {
+          "$ref": "#/$defs/u64"
+        },
+        "symlinks_created": {
+          "$ref": "#/$defs/u64"
+        },
+        "specials_created": {
+          "$ref": "#/$defs/u64"
+        },
+        "bytes_transferred": {
+          "$ref": "#/$defs/u64"
+        },
+        "bytes_unchanged": {
+          "$ref": "#/$defs/u64"
+        },
+        "metadata_updates": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_planned": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_removed": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_already_absent": {
+          "$ref": "#/$defs/u64"
+        },
+        "entries_failed": {
+          "$ref": "#/$defs/u64"
+        },
+        "errors": {
+          "$ref": "#/$defs/u64"
+        },
+        "timings": {
+          "$ref": "#/$defs/timings"
+        }
+      },
+      "required": [
+        "mode",
+        "status",
+        "exit_code",
+        "dry_run",
+        "copy_status",
+        "removal_status",
+        "renames_planned",
+        "entries_renamed",
+        "renames_failed",
+        "entries_kept",
+        "errors",
+        "timings"
       ],
       "additionalProperties": false
     }

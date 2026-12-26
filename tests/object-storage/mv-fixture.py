@@ -345,7 +345,13 @@ def mv_case(s3):
     # move lists its sources before the copy and removes only those.
     OBJECTS['growing/one'] = b'one'
     ON_GET['growing/one'] = ('growing/added', b'added')
-    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'growing', '--into', 'grown'])
+    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'growing', '--into', 'grown',
+                  '--results-fd=1'])
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert all(r['schema_version'] == 6 and r['type'] != 'move_sources' for r in records)
+    assert [r['path']['value'] for r in records if r['type'] == 'source_kept'] == ['growing/added'], records
+    assert records[-1]['entries_removed'] == records[-1]['entries_kept'] == 1, records
+    assert records[-1]['copy_status'] == records[-1]['removal_status'] == 'success', records
     assert Path(TEMP, 'grown', 'growing', 'one').read_bytes() == b'one'
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()

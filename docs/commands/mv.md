@@ -22,6 +22,20 @@ To move a tree out of a bucket, name it with `--src-dir`.
 syq mv --from s3://bucket --src-dir runs/42 --into results -nv
 ```
 
+For a script, save the [move results](../automation.md#move-records) in a
+new file outside the sources and destination, or use `--results-fd 1` for
+stdout.
+
+```sh
+syq mv photos --into archive --results move.ndjson
+```
+
+Check the exit code and the final `result`. If `copy_status` is `success`
+and `removal_status` is `partial` or `failed`, the copy finished but some
+sources may remain. Check which entries were removed before retrying.
+A successful move can also leave new or changed entries in the source.
+Look for `source_kept` records to see their paths.
+
 ## How syq moves
 
 Syq renames each source that is on the same local filesystem as the
@@ -234,6 +248,8 @@ syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 
 | Argument / option | Meaning |
 |---|---|
+| `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |
@@ -256,7 +272,7 @@ syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 `syq mv` refuses the `syq cp` options that would let the copy pass over a
 source: `--where`, `--copy-if`, `--ignore`, `--ignore-from`, `--mapping`,
 `--prune`, `--prune-before`, and `--if-exists=keep` or `update-if-older`. It
-also refuses `--src-fd`, `--as-fd`, `--results`, `--detach`, and
+also refuses `--src-fd`, `--as-fd`, `--detach`, and
 `--s3-directory-markers=none`, which would leave empty directories out of the
 bucket and still remove them. It cannot move one version of an S3 object,
 since the removal would delete the key's current object instead; copy it with

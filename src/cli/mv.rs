@@ -28,8 +28,6 @@ const REFUSED: &[&str] = &[
     "ignore",
     "ignore_from",
     "ignore_from_fd",
-    "results",
-    "results_fd",
     "detach",
 ];
 
@@ -44,6 +42,7 @@ const INTERNAL: &[&str] = &[
     "existing",
     "inplace",
     "compare_contents",
+    "move_results",
 ];
 
 /// Selectors that name an object without saying whether it is a directory.
@@ -109,6 +108,39 @@ impl Request {
     /// keeps as it is.
     pub(crate) fn asks_for_metadata(&self) -> bool {
         self.matches.value_source("copy_metadata") == Some(ValueSource::CommandLine)
+    }
+
+    /// Keep the copy's argument boundaries, including the end of a variadic
+    /// selector. Replace the caller's results option in place. Native option
+    /// values starting with -- have to be attached, and after -- every word
+    /// is a source.
+    pub(crate) fn copy_arguments(&self, argv: &[OsString], fd: i32) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("cp"),
+            format!("--results-fd={fd}").into(),
+            "--compare-contents".into(),
+        ];
+        let mut words = argv.iter();
+        if self.copy.output.results.is_some() {
+            for word in words.by_ref() {
+                let bytes = word.as_bytes();
+                if bytes == b"--" {
+                    args.push(word.clone());
+                    break;
+                }
+                if matches!(bytes, b"--results" | b"--results-fd") {
+                    words.next();
+                } else if !bytes.starts_with(b"--results=") && !bytes.starts_with(b"--results-fd=")
+                {
+                    args.push(word.clone());
+                    continue;
+                }
+                args.push("--move-results".into());
+                break;
+            }
+        }
+        args.extend(words.cloned());
+        args
     }
 
     /// The arguments for the same move of `sources` alone.

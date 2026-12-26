@@ -1843,6 +1843,9 @@ pub(crate) fn coordinator_arguments(
         // last conditional GET. With the comparison alone, this would be an
         // ordinary copy there.
         remote.push("--compare-contents".into());
+        if args.output.move_results {
+            remote.push("--move-results".into());
+        }
     }
     if let Some(n) = args.max_delete {
         remote.push(format!("--max-delete={n}"));

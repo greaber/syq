@@ -110,7 +110,7 @@ fn suggestion(command: &str, argument: &str, argv: &[OsString]) -> Option<String
         ("syq cp", "--verify") => "To check an existing copy, run syq diff project --into backup --compare hash. To check data in transit, add --integrity-checking transfer=blake3 to syq cp.",
         ("syq cp", "--delete") => "Preview with syq cp project --into backup --prune -nv. After a successful copy, --prune deletes extras inside backup/project.",
         ("syq cp", "--exclude" | "--exclude-from") => "Use --ignore '*.tmp' or --ignore-from FILE. Patterns use gitignore syntax relative to each selected directory.",
-        ("syq cp" | "syq rm" | "syq clean-partials", "--json") => RESULTS_HINT,
+        ("syq cp" | "syq mv" | "syq rm" | "syq clean-partials", "--json") => RESULTS_HINT,
         ("syq ls" | "syq find", "-a" | "--all") => "Dotfiles are already included. Use syq ls -l for types, readable sizes and UTC times. -h shows help.",
         ("syq ls" | "syq find", "--from") => return Some(format!("List a server with {command} --on server or a bucket with {command} --on s3://bucket.")),
         ("syq cp", "--hash") => "use --compare hash to compare existing files by BLAKE3",
