@@ -3477,7 +3477,12 @@ fn mv_results_stop_on_a_signal_even_when_the_reader_stalls() {
         let marker = if mixed { "dest/file-0" } else { "dest/tree/0" };
         wait_for_confinement_marker(&mut child, &t.path(marker), "copy or rename");
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
+        wait_for(
+            "the interrupted move",
+            std::time::Duration::from_secs(5),
+            || child.try_wait().unwrap().is_some(),
+        );
+        let out = child.wait_with_output().unwrap();
         assert_eq!(
             out.status.signal(),
             Some(libc::SIGTERM),
