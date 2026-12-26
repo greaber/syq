@@ -26,9 +26,9 @@ def _async(function) -> bool:
     return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(getattr(function, "__call__", None))
 
 
-async def _run_callback(function):
+async def _run_callback(function, *args):
     try:
-        await function()
+        await function(*args)
     except TimeoutError as error:
         # Python 3.11 and 3.12 copy TimeoutError across futures. Callback
         # return values are unused, so carry the original as the result.
@@ -206,8 +206,8 @@ class Callbacks:
                 with self._lock:
                     self._active -= 1
 
-    def wait_async(self, function, payload: AsyncPayload | None = None):
-        task = asyncio.run_coroutine_threadsafe(_run_callback(function), self.loop)
+    def wait_async(self, coroutine, payload: AsyncPayload | None = None):
+        task = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         with self._lock:
             self._async_tasks.add(task)
         try:
@@ -243,7 +243,7 @@ class Callbacks:
                 view = AsyncPayload(stream)
                 async def invoke():
                     return await function(view)
-                self.wait_async(invoke, view)
+                self.wait_async(_run_callback(invoke), view)
             else:
                 result = function(stream)
                 if inspect.isawaitable(result):

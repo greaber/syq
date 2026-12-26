@@ -24,7 +24,7 @@ from collections.abc import (
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from ._callback_runtime import Callbacks
+from ._callback_runtime import Callbacks, _run_callback
 from ._stream_endpoints import StreamSource, StreamDestination
 from ._streams import AsyncStreamReader, AsyncStreamWriter
 from ._defaults import CLIENT_DEFAULT, Timeout, resolve_timeout
@@ -826,7 +826,7 @@ class AsyncClient:
                     if inspect.isawaitable(value):
                         await value
             def event_callback(event):
-                callbacks.wait_async(lambda: dispatch(event))
+                callbacks.wait_async(_run_callback(dispatch, event))
             # Keep the application executor free for work awaited by its
             # callbacks, even when it has only one worker.
             coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="syq-copy")
