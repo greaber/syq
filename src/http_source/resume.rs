@@ -315,7 +315,9 @@ impl Recovery {
         // Of what is copied, zeros at the end do not make a file longer.
         let sized = stage.set_len(old.size).map_err(Into::into);
         match sized
-            .and_then(|()| seed_download_parts(&file, stage, sizes, &old.blocks, checks, check))
+            .and_then(|()| {
+                seed_download_parts(&file, stage, sizes, &old.blocks, checks, false, check)
+            })
             .and_then(|blocks| {
                 ensure!(
                     !blocks.is_empty(),

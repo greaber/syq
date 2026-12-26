@@ -561,6 +561,68 @@ pub(crate) fn write_at(
     plan(file, data, offset, clear_existing)?.apply(file)
 }
 
+/// All workers have stopped growing this private stage. XFS can leave
+/// speculative, unwritten extents inside it when later writes extend EOF.
+/// Only XFS needs this pass on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_stream(
+    file: &File,
+    size: u64,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if crate::fsops::file_system_of(file)?.magic() != syq_rooted::fs_caps::XFS_SUPER_MAGIC {
+        return Ok(());
+    }
+    // Finish writeback and extent conversion before relying on the map.
+    // The usual sync before publication also covers the punches below.
+    file.sync_data()?;
+    let mut offset = 0;
+    while offset < size {
+        check()?;
+        let start = seek_extent(file, offset, libc::SEEK_HOLE)?;
+        if start >= size {
+            break;
+        }
+        let end = match seek_extent(file, start, libc::SEEK_DATA) {
+            Ok(data) => data.min(size),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => size,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(start >= offset && end > start, "invalid stream extent map");
+        punch(file, start, end - start)?;
+        offset = end;
+    }
+    Ok(())
+}
+
+/// One SSH worker cannot know which trailing holes another worker's
+/// extending write allocated on APFS. SEEK_DATA can still skip gaps
+/// with delayed allocation. Check every block once the length is final,
+/// including blocks split across short requests.
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_stream(
+    file: &File,
+    size: u64,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let block = block_size(file)?;
+    let mut buffer = vec![0; (1_u64 << 20).next_multiple_of(block) as usize];
+    let mut offset = 0;
+    while offset < size {
+        check()?;
+        let end = size.min(offset + buffer.len() as u64);
+        let data = &mut buffer[..(end - offset) as usize];
+        file.read_exact_at(data, offset)?;
+        for request in plan(file, data, offset, true)?.requests {
+            if let Request::Punch(range) = request {
+                punch(file, offset + range.start as u64, range.len() as u64)?;
+            }
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
 /// A private, sequential stream has only one possible gap to carry
 /// between pieces. Even if the prefix is extended with set_len, APFS
 /// can allocate its trailing hole when the next piece writes data.
@@ -652,6 +714,17 @@ pub(crate) fn plan<'a>(
 }
 
 impl Planned<'_> {
+    /// Bytes skipped at the end of a new, growing stream range.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn trailing_gap(&self) -> std::ops::Range<u64> {
+        let written = match self.requests.last() {
+            Some(Request::Write(range)) => range.end,
+            Some(Request::Punch(range)) => range.start,
+            None => 0,
+        };
+        self.offset + written as u64..self.offset + self.data.len() as u64
+    }
+
     /// Make the planned requests, in order.
     pub(crate) fn apply(&self, file: &File) -> io::Result<()> {
         self.apply_counted(file).map(|_| ())

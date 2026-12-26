@@ -30,6 +30,8 @@ pub(crate) struct Settings {
     request_size: usize,
     algorithm: crate::hashing::HashAlgorithm,
     verify: bool,
+    open_noatime: bool,
+    sparse: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -37,6 +39,8 @@ impl Default for Settings {
             request_size: CHUNK,
             algorithm: Default::default(),
             verify: false,
+            open_noatime: false,
+            sparse: false,
         }
     }
 }
