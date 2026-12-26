@@ -23,6 +23,8 @@ pub(crate) use given_up::forget as forget_connections;
 mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
+#[cfg(debug_assertions)]
+pub(crate) use udp::protect_for_test;
 
 // A client can queue this many small scans without waiting for any
 // replies, even if the first scan alone fills the return pipe.
@@ -1107,14 +1109,19 @@ pub(crate) fn run_named_tcp(
 }
 
 pub(crate) fn return_tcp_addresses(listeners: &[TcpListener]) -> Vec<(String, u32)> {
-    local_addrs(BoundFamilies {
-        v4: listeners
-            .iter()
-            .any(|l| l.local_addr().is_ok_and(|a| a.is_ipv4())),
-        v6: listeners
-            .iter()
-            .any(|l| l.local_addr().is_ok_and(|a| a.is_ipv6())),
-    })
+    data_addresses(listeners.iter().filter_map(|l| l.local_addr().ok()))
+}
+
+pub(crate) fn data_addresses(bound: impl Iterator<Item = SocketAddr>) -> Vec<(String, u32)> {
+    let mut families = BoundFamilies {
+        v4: false,
+        v6: false,
+    };
+    for address in bound {
+        families.v4 |= address.is_ipv4();
+        families.v6 |= address.is_ipv6();
+    }
+    local_addrs(families)
 }
 
 /// The batches of a scan. That of a `source` in an ordinary session is compact

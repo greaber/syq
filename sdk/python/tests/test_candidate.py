@@ -8,7 +8,9 @@ import os
 import sys
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest import mock
 
 import syq
@@ -37,6 +39,60 @@ def reported_version(executable: str | os.PathLike[str]) -> str:
     "candidate compatibility requires SYQ_CANDIDATE_EXECUTABLE and version",
 )
 class CandidateCompatibilityTests(unittest.TestCase):
+    def test_url_downloads_with_both_clients(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(404 if self.path.startswith("/missing") else 200)
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+
+            def do_GET(self):
+                self.do_HEAD()
+                self.wfile.write(b"data")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                root = f"http://127.0.0.1:{server.server_port}"
+                url = root + "/source?sig=private"
+                for asynchronous in (False, True):
+                    with self.subTest(asynchronous=asynchronous), resolved_temporary_directory() as tmp:
+                        client = (syq.AsyncClient if asynchronous else syq.Client)(
+                            executable=EXECUTABLE, process_cwd=tmp, timeout=10,
+                            env={**os.environ, "NO_PROXY": "*", "no_proxy": "*", "SYQ_NO_UPDATE_CHECK": "1"},
+                        )
+                        events = []
+                        saved = io.BytesIO()
+
+                        def cp(*args, **kwargs):
+                            events.clear()
+                            result = client.cp(*args, **kwargs, results=saved, on_event=events.append)
+                            return asyncio.run(result) if asynchronous else result
+
+                        preview = cp(from_=url, into="out", dry_run=True)
+                        self.assertEqual(preview.bytes_transferred, 4)
+                        self.assertTrue(any(isinstance(e, syq.TraceEvent) for e in events))
+                        self.assertFalse((Path(tmp) / "out").exists())
+                        copied = cp(url, into="out", resource_limits="bandwidth=1M")
+                        self.assertEqual((copied.files_transferred, copied.bytes_transferred), (1, 4))
+                        self.assertEqual((Path(tmp) / "out/source").read_bytes(), b"data")
+                        [event] = [e for e in events if isinstance(e, syq.OperationResult)]
+                        self.assertEqual((event.src, event.dst.text, event.bytes), (None, "source", 4))
+                        self.assertEqual(cp(url, into="out", if_exists="keep").files_excluded, 1)
+                        with self.assertRaises(syq.SyqOperationError) as failed:
+                            cp(root + "/missing?sig=private", as_="missing")
+                        self.assertEqual(failed.exception.result.exit_code, 1)
+                        self.assertTrue(any(isinstance(e, syq.ErrorEvent) for e in events))
+                        self.assertNotIn(b"private", failed.exception.stderr)
+                        self.assertNotIn(b"private", saved.getvalue())
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_expression_selection_and_update(self) -> None:
         for asynchronous in (False, True):
             with self.subTest(asynchronous=asynchronous), resolved_temporary_directory() as temporary:

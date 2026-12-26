@@ -22,9 +22,11 @@ use std::process::{Command, Stdio};
 // Not every target writes executable fixtures.
 #[allow(dead_code)]
 pub(crate) fn write_executable(path: &Path, contents: impl AsRef<[u8]>, mode: u32) {
-    let mut tee = Command::new("tee");
-    tee.arg(path);
-    create(path, mode, &mut tee, Some(contents.as_ref()));
+    // Not `tee`: some versions fail if Linux gives them small pipes, as it does once a
+    // user has many.
+    let mut cat = Command::new("/bin/sh");
+    cat.args(["-c", "exec cat > \"$1\"", "sh"]).arg(path);
+    create(path, mode, &mut cat, Some(contents.as_ref()));
 }
 
 /// Copy `source` to the executable `path` with `mode`, creating its parent

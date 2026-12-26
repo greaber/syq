@@ -34,6 +34,10 @@ can use `--bwlimit 10M` instead. What counts toward the limit depends on the rou
 - Local copies and file descriptor copies count file data before compression.
   On a local copy, a bandwidth limit prevents syq from cloning the
   source file directly.
+- [URL downloads](copy-files.md#download-a-url) count response body bytes read
+  across all connections, including retries and overlapping ranges. Data
+  reused from a previous download costs no bandwidth. Only the `bandwidth`
+  key applies to these downloads.
 - S3 uploads and downloads count file data, including objects that are
   downloaded only to compare them. For a
   [copy between services](object-storage.md#copy-between-services), the limit

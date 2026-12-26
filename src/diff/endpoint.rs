@@ -23,6 +23,9 @@ use std::time::Duration;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tree {
     pub source: RegisteredPath,
+    /// With a mapping, inspect just these entries beneath the registered
+    /// directory. A listed directory never implies its children.
+    pub mapped: Option<Paths>,
     /// The path as given: the selection matches a named file by its name.
     pub path: PathBytes,
     /// The path must name a directory.
@@ -35,6 +38,9 @@ pub struct Tree {
     /// Not all of them, but only those that the reader needs (`Wanted`).
     pub on_request: Option<OnRequest>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Paths(#[serde(with = "crate::wire_budget::budgeted_vec_bytes")] pub Vec<PathBytes>);
 
 /// How far a tree goes ahead of what its reader says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +161,10 @@ pub(crate) fn read(
         if !policy.selects(&crate::expression::file_from_entry(entry), name)? {
             return Ok(false);
         }
+        // For a mapping the caller applies --where to each source before
+        // conversion, so it can exclude a special file just as a walk can.
         ensure!(
-            matches!(entry.kind, Kind::File | Kind::Dir | Kind::Symlink),
+            tree.mapped.is_some() || matches!(entry.kind, Kind::File | Kind::Dir | Kind::Symlink),
             "unsupported entry kind {:?} at {}",
             entry.kind,
             super::display(&entry.path)
@@ -174,8 +182,33 @@ pub(crate) fn read(
         }
         Ok(selected)
     };
+    let visit = |sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>| {
+        if let Some(paths) = &tree.mapped {
+            let (_, root) = crate::scan::read_selected_root(
+                &source.root,
+                &source.relative,
+                source.expected_leaf.as_ref(),
+            )?;
+            ensure!(
+                root.kind == Kind::Dir,
+                "expected a directory at {}",
+                super::display(&tree.path)
+            );
+            sink(vec![root])?;
+            for batch in paths.0.chunks(crate::scan::BATCH) {
+                ensure!(!abandoned(), "comparison ended");
+                let entries = source.mapped_entries(batch)?;
+                if !entries.is_empty() {
+                    sink(entries)?;
+                }
+            }
+            Ok(())
+        } else {
+            crate::scan::ordered::walk(source, &tree.ignore, sink).map(drop)
+        }
+    };
     let Some(algorithm) = tree.digest else {
-        crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
+        visit(&mut |entries| {
             let rows: Vec<_> = select(entries)?.into_iter().map(|e| (e, None)).collect();
             if rows.is_empty() {
                 return Ok(());
@@ -197,7 +230,7 @@ pub(crate) fn read(
         }
     };
     let walk = |sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>| {
-        crate::scan::ordered::walk(source, &tree.ignore, &mut |entries| {
+        visit(&mut |entries| {
             ensure!(!queue.closed.load(Relaxed), "comparison ended");
             let entries = select(entries)?;
             if entries.is_empty() {
@@ -205,7 +238,6 @@ pub(crate) fn read(
             }
             sink(entries)
         })
-        .map(drop)
     };
     if let Some(on_request) = tree.on_request {
         let undecided = Undecided::new(on_request);
@@ -783,6 +815,7 @@ mod tests {
     fn tree(source: &RegisteredPath, digest: Option<HashAlgorithm>) -> Tree {
         Tree {
             source: source.clone(),
+            mapped: None,
             path: b"tree".to_vec(),
             directory: false,
             ignore: Vec::new(),

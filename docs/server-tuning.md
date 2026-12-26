@@ -50,8 +50,14 @@ TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU
 time. If a distant copy is slower than it should be, compare it with `--no-udp`.
 
-[Restricted copies](remote-to-remote.md) between servers, and copies to or from
-your laptop through a [receiving connection](receive.md), never use UDP.
+The connections a [restricted receiver](remote-to-remote.md) sets up and
+copies through a [receiving connection](receive.md) never use UDP.
+
+With [an explicit data path](remote-reference.md#data-path-connections),
+your SSH logins set up the links between neighbors. Each link can use UDP
+on a reachable port, even when it carries a restricted copy. These links
+keep the transport they start with and don't use the firewall technique
+below.
 
 ### When only SSH is open
 

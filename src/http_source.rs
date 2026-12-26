@@ -1,13 +1,15 @@
 //! Download one HTTP resource into a staged local file.
 mod parts;
+mod report;
 mod resume;
 
 use crate::process::signals;
 use crate::{
+    bwlimit::BandwidthLimit,
     cli::Args,
     descriptor_copy::{StreamPlacement, StreamWrite},
     output::display_name,
-    progress::human,
+    progress::{human, Progress},
 };
 use anyhow::{ensure, Context, Result};
 use http::{header, HeaderName, HeaderValue, Response, StatusCode};
@@ -88,6 +90,7 @@ fn request(
         let response = req
             .header(header::ACCEPT_ENCODING, "identity")
             .call()
+            .map_err(request_error)
             .context("HTTP source request failed")?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok((response, asked.elapsed()));
@@ -103,6 +106,28 @@ fn request(
                 .to_str()?,
         )?;
     }
+}
+
+fn request_error(error: ureq::Error) -> anyhow::Error {
+    // Neither the signed request URI nor the names from a failed certificate
+    // check belong in diagnostics. TLS handshakes can fail within socket I/O.
+    let tls = match &error {
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
+            return anyhow::anyhow!("invalid HTTP source address");
+        }
+        ureq::Error::Rustls(tls) => Some(tls),
+        ureq::Error::Io(io) => io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    if matches!(
+        tls,
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+    ) {
+        return anyhow::anyhow!("TLS certificate is not valid for the HTTP server name");
+    }
+    error.into()
 }
 
 fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
@@ -197,6 +222,22 @@ fn cancellable<T: Send + 'static>(
     }
 }
 
+struct Transfer<'a> {
+    progress: &'a Progress,
+    limit: Option<Arc<BandwidthLimit>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Transfer<'_> {
+    /// Like filesystem copies, count only the bytes to download toward
+    /// progress and ETA. Starting over keeps the same network budget.
+    fn start_attempt(&self, size: u64, reused: u64) {
+        self.progress.bytes_done.store(0, Relaxed);
+        self.progress.bytes_total.store(size - reused, Relaxed);
+        self.progress.bytes_unchanged.store(reused, Relaxed);
+    }
+}
+
 /// Write the whole file from one response, which `length` and what HEAD says
 /// have to agree with.
 fn copy_whole(
@@ -205,15 +246,17 @@ fn copy_whole(
     response: Response<ureq::Body>,
     length: Option<u64>,
     stage: &mut std::fs::File,
-    cancelled: &AtomicBool,
+    transfer: &Transfer<'_>,
 ) -> Result<u64> {
     let (parts, body) = response.into_parts();
     let headers = parts.headers;
-    let bytes = copy_body(body, stage, cancelled)?;
+    let bytes = copy_body(body, stage, transfer)?;
     let length = match length {
         None if !framed(&headers) => {
             let (agent, url) = (agent.clone(), url.clone());
-            cancellable(cancelled, move || length_from_head(&agent, &url, &headers))?
+            cancellable(&transfer.cancelled, move || {
+                length_from_head(&agent, &url, &headers)
+            })?
         }
         length => length,
     };
@@ -242,12 +285,12 @@ fn begin_anew(
     url: &Url,
     (first, size): (&http::HeaderMap, u64),
     stage: &mut std::fs::File,
-    cancelled: &AtomicBool,
+    transfer: &Transfer<'_>,
 ) -> Result<u64> {
     use std::io::Seek;
     let (response, url) = {
         let (agent, mut url) = (agent.clone(), url.clone());
-        cancellable(cancelled, move || {
+        cancellable(&transfer.cancelled, move || {
             let (response, _) = request(&agent, &mut url, false, &[])?;
             Ok((response, url))
         })?
@@ -261,14 +304,31 @@ fn begin_anew(
     ensure!(same && length.is_none_or(|length| length == size), Changed);
     // What is there already is the same.
     stage.rewind()?;
+    // The full response replaces all the ranges, even those from a previous run.
+    transfer.start_attempt(size, 0);
     // Without a length of its own, being as long as before does not show that
     // it is complete.
-    let bytes = copy_whole(agent, &url, response, length, stage, cancelled)?;
+    let bytes = copy_whole(agent, &url, response, length, stage, transfer)?;
     ensure!(bytes == size, Changed);
     Ok(bytes)
 }
 
-pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
+pub(crate) fn download(plan: &Plan, args: &Args) -> Result<i32> {
+    let progress = report::start(args)?;
+    let transfer = Transfer {
+        progress: &progress,
+        limit: (args.transfer.bwlimit_bytes > 0)
+            .then(|| Arc::new(BandwidthLimit::new(args.transfer.bwlimit_bytes))),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let ticker = progress.spawn_ticker();
+    let outcome = download_file(plan, args, &transfer);
+    drop(ticker);
+    report::finish(args, plan, &progress, &outcome);
+    outcome.map(|_| 0)
+}
+
+fn download_file(plan: &Plan, args: &Args, transfer: &Transfer<'_>) -> Result<StreamWrite> {
     let config = crate::tls::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -295,10 +355,14 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         }
     };
     let length = content_length(response.headers())?;
-    if args.verbose != 0 && !args.quiet {
-        if let Some(tag) = response.headers().get(header::ETAG) {
-            crate::output::diagnostic!("HTTP ETag {tag:?}");
-        }
+    transfer.progress.scanned.store(1, Relaxed);
+    if let Some(size) = length {
+        transfer.progress.bytes_total.store(size, Relaxed);
+        transfer.progress.scan_done.store(true, Relaxed);
+    }
+    if args.verbose != 0 && !args.quiet && response.headers().contains_key(header::ETAG) {
+        // A server can echo signed URL parameters in the ETag.
+        crate::output::diagnostic!("HTTP server supplied an ETag");
     }
     let time = last_modified(response.headers());
     ensure!(
@@ -315,8 +379,8 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     });
     // From here a private stage can exist. A signal ends the download through
     // the error path, which removes it, or records what it holds.
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let _signals = cancel_on_signals(&cancelled)?;
+    let cancelled = &transfer.cancelled;
+    let _signals = cancel_on_signals(cancelled)?;
     let source = length.and_then(|size| {
         parts::Source::new(&agent, (&plan.url, &url), response.headers(), size, setup)
     });
@@ -327,7 +391,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         &plan.destination,
         &plan.placement,
         metadata,
-        || check_cancelled(&cancelled),
+        || check_cancelled(cancelled),
         |stage, place| {
             recovery = resume::Recovery::open(&plan.url, place, source.as_ref());
             let anew = |why: &str| {
@@ -343,10 +407,10 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 {
                     anew("the server does not offer the rest alone any more");
                 }
-                return copy_whole(&agent, &url, response, length, stage, &cancelled);
+                return copy_whole(&agent, &url, response, length, stage, transfer);
             };
             let size = source.size();
-            let check = || check_cancelled(&cancelled);
+            let check = || check_cancelled(cancelled);
             let (first, body) = response.into_parts();
             let mut body = Some(body);
             let mut before = resume::Written::default();
@@ -364,6 +428,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                     None => {}
                 }
             }
+            transfer.start_attempt(size, before.bytes());
             if before.bytes() > 0 && !args.quiet {
                 crate::output::diagnostic!(
                     "Resuming {}: {} of {} downloaded before",
@@ -396,7 +461,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 check()
             };
             let fetch = || {
-                let failed = parts::download(source, body, stage, &written, check)?;
+                let failed = parts::download(source, body, stage, &written, transfer)?;
                 if failed.is_none() {
                     flush(stage)?;
                 }
@@ -419,7 +484,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                 kept = 0;
                 return Ok(size);
             };
-            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, &cancelled)
+            let whole = begin_anew(&agent, &plan.url, (&first.headers, size), stage, transfer)
                 .and_then(|bytes| flush(stage).map(|()| bytes));
             if whole.as_ref().is_err_and(|error| error.is::<Changed>()) {
                 // Nothing can complete what is there any more.
@@ -448,10 +513,10 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
     if !args.quiet {
         let destination = plan.destination_name();
         match copied {
-            StreamWrite::Written(bytes) => {
+            StreamWrite::Written(bytes) | StreamWrite::Unchanged(bytes) => {
                 crate::output::diagnostic!("Downloaded {} → {destination}", human(bytes));
             }
-            StreamWrite::Preview => {
+            StreamWrite::Preview { .. } => {
                 let plan = match length {
                     Some(bytes) => format!("Would download {} → {destination}", human(bytes)),
                     None => format!("Would download → {destination} · size unknown"),
@@ -475,7 +540,7 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
             }
         }
     }
-    Ok(0)
+    Ok(copied)
 }
 
 fn cancel_on_signals(
@@ -512,23 +577,30 @@ const CHUNK: usize = 256 * 1024;
 /// Copy the body into the stage. A reader thread does the network reads, so
 /// a signal during a stalled read still ends the download promptly; the
 /// thread ends with the process.
-fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool) -> Result<u64> {
+fn copy_body(body: ureq::Body, stage: &mut std::fs::File, transfer: &Transfer<'_>) -> Result<u64> {
     use std::io::{ErrorKind, Read, Write};
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
     let (sender, chunks) = sync_channel::<std::io::Result<Vec<u8>>>(2);
+    let limit = transfer.limit.clone();
     std::thread::Builder::new()
         .name("http-download".into())
         .spawn(move || {
             let mut reader = body.into_reader();
+            let chunk_size = limit.as_ref().map_or(CHUNK, |limit| {
+                limit.burst_bytes().min(CHUNK as u64) as usize
+            });
             loop {
-                let mut chunk = vec![0; CHUNK];
+                let mut chunk = vec![0; chunk_size];
                 let mut filled = 0;
                 let result = loop {
                     match reader.read(&mut chunk[filled..]) {
                         Ok(0) => break Ok(()),
                         Ok(read) => {
+                            if let Some(limit) = &limit {
+                                limit.wait(read as u64);
+                            }
                             filled += read;
-                            if filled == CHUNK {
+                            if filled == chunk_size {
                                 break Ok(());
                             }
                         }
@@ -537,7 +609,7 @@ fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool
                     }
                 };
                 chunk.truncate(filled);
-                let end = filled < CHUNK || result.is_err();
+                let end = filled < chunk_size || result.is_err();
                 if filled > 0 && sender.send(Ok(chunk)).is_err() {
                     return;
                 }
@@ -551,13 +623,16 @@ fn copy_body(body: ureq::Body, stage: &mut std::fs::File, cancelled: &AtomicBool
         })?;
     let mut copied = 0;
     loop {
-        check_cancelled(cancelled)?;
+        check_cancelled(&transfer.cancelled)?;
         match chunks.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(chunk)) => {
                 stage.write_all(&chunk)?;
                 copied += chunk.len() as u64;
+                transfer.progress.add_bytes(chunk.len() as u64);
             }
-            Ok(Err(error)) => return Err(error).context("HTTP download did not complete"),
+            Ok(Err(error)) => {
+                return Err(request_error(error.into())).context("HTTP download did not complete");
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(copied),
         }
