@@ -84,8 +84,9 @@ If you move the file onto itself in that time, you can lose it. Many SMB, SSHFS,
 and other FUSE mounts always show other numbers or times for the same file. Don't
 move files onto their own storage through one of those: syq finds each of them at
 the destination already and removes the only copy. Between two SSHFS or rclone
-mounts, a finished copy can also look like the source itself. If so, compare the
-two, and if they are the same, remove the source with [`syq rm`](rm.md).
+mounts, a finished copy can also look like the source itself. Only if you are sure
+that the two are separate files, and their contents match, remove the source with
+[`syq rm`](rm.md). Two mounts can also show one and the same file.
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike a rename, it leaves out owners, extended
@@ -145,16 +146,17 @@ the bucket, where they are still stored and billed until you delete them.
 ### Moving what is left
 
 After a failure, or if some files stayed, move the sources that are still there
-once more:
+once more. Name only those: syq refuses a source that is gone.
 
-- Name only those. syq refuses a source that is gone.
-- Use `--into` or `--as`. The first move may have created the destination, which
-  `--into-new` and `--as-new` refuse, or some of its files, which
-  `--if-exists=error` and `--if-exists=error-if-different` refuse.
+`--into-new`, `--as-new` and `--if-exists=error` refuse what the first move left
+at the destination, and `--if-exists=error-if-different` refuses a file there if
+its source was written to since. Look at the destination first. Only if what is in
+the way came from the first move, use `--into` or `--as` without these options.
+Otherwise you would replace files that have nothing to do with this move.
 
 Files that reached the destination already are not copied again if their contents
-match. Don't remove what stayed with `syq rm` instead: it can be newer than its
-copy.
+match, though `--hash-or-copy` can do that. Don't remove what stayed with `syq rm`
+instead: it can be newer than its copy.
 
 <!-- CLI: mv -->
 ```text
