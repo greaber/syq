@@ -212,7 +212,7 @@ fn a_child_that_a_test_waits_for_can_print_any_amount() {
     let t = Tmp::new();
     let ready = t.path("ready");
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "seq 200000 | tee /dev/stderr; : > \"$1\"; cat", "sh"])
+        .args(["-c", "seq 200000; seq 200000 >&2; : > \"$1\"; cat", "sh"])
         .arg(&ready)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -421,20 +421,33 @@ fn write_sparse_extents(path: &Path, total_len: u64, extents: &[(u64, &[u8])]) -
     expected
 }
 
+/// A remote shell that keeps what it passes on in `$WIRE_COUNT_DIR`. Like ssh, it ends
+/// with the command. A pipeline would not, and the copy would wait for it forever.
 pub(super) fn counting_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("counting-rsh");
     executable(
         &path,
-        br#"#!/bin/sh
-shift
-HOME="$FAKE_REMOTE_HOME"
-PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
-export HOME PATH
-unset SYQ_TEST_PLATFORM SYQ_TEST_CONFINED_SOCKET_NODES SSH_CONNECTION
-id="$$"
-in_file="$WIRE_COUNT_DIR/in-$id"
-out_file="$WIRE_COUNT_DIR/out-$id"
-tee "$in_file" | /bin/sh -c "$1" | tee "$out_file"
+        br#"#!/usr/bin/env python3
+import os, subprocess, sys, threading
+env = dict(os.environ, HOME=os.environ["FAKE_REMOTE_HOME"])
+env["PATH"] = os.environ.get("FAKE_REMOTE_BIN", "") + ":/usr/bin:/bin"
+for name in "SYQ_TEST_PLATFORM", "SYQ_TEST_CONFINED_SOCKET_NODES", "SSH_CONNECTION":
+    env.pop(name, None)
+command = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], env=env,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def relay(name, source, sink):
+    try:
+        # Whatever ends one direction closes its pipes, and so ends the rest.
+        with open(f"{env['WIRE_COUNT_DIR']}/{name}-{os.getpid()}", "wb") as wire, source, sink:
+            while data := source.read1(1 << 16):
+                for to in wire, sink:
+                    to.write(data)
+                    to.flush()
+    except BrokenPipeError:
+        pass
+threading.Thread(target=relay, args=("in", sys.stdin.buffer, command.stdin), daemon=True).start()
+relay("out", command.stdout, sys.stdout.buffer)
+os._exit(command.wait() & 255)
 "#,
     );
     path
