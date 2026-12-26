@@ -1659,6 +1659,7 @@ impl RestrictedAuthority {
         let outcome_wire =
             |index: usize| operation_failure(response, index).and_then(|(_, wire)| wire);
         let failed = |index: usize| outcome_error(index).is_some();
+        let is_repeated = |index: usize| repeated.binary_search(&index).is_ok();
         // A matched symlink can be kept (with at most its access time
         // restored). That gives the grant no new name and creates no link
         // for its results to count.
@@ -1681,7 +1682,10 @@ impl RestrictedAuthority {
             self.settled.notify_all();
         }
         for creation in creations {
-            if creation.persist && !failed(creation.index) && !kept_in_place(creation.index) {
+            // The earlier request made it this grant's own. A later one can have put
+            // something else at the name since.
+            let made = !is_repeated(creation.index) && !kept_in_place(creation.index);
+            if creation.persist && made && !failed(creation.index) {
                 state.created.insert(creation.path);
             }
         }
@@ -1820,6 +1824,10 @@ impl RestrictedAuthority {
                     if matches!(change, Change::CreateSymlink) && kept_in_place(index) {
                         continue;
                     }
+                    // The earlier request told of it.
+                    if is_repeated(index) {
+                        continue;
+                    }
                     let creation = matches!(
                         change,
                         Change::PublishFile { .. }
@@ -1865,7 +1873,7 @@ impl RestrictedAuthority {
                     // A Finalize answered as one that already published its
                     // file changed nothing, and leaves alone any newer file
                     // the copy writes under its name.
-                    if stage == FileStage::Finalize && repeated {
+                    if stage == FileStage::Finalize && is_repeated(index) {
                         continue;
                     }
                     // A published file is no longer in flight; what it
@@ -2520,6 +2528,7 @@ impl RestrictedAuthority {
         ops.install_restricted_destination(self.root.clone(), &self.root_path);
         ops.settle_listings(&self.settled_listings);
         ops.set_planning_lookups(self.lookups.clone());
+        ops.grant_keeps_files = self.creation_policy(false) == ExistingDestinationPolicy::Skip;
     }
 
     /// An executor set up as one of this copy's connections, for tests.
@@ -3411,7 +3420,7 @@ impl RestrictedAuthority {
             Ok(()) => Ok(Settlement {
                 creations: pending,
                 outcomes,
-                repeated: false,
+                repeated: Vec::new(),
                 tracked,
                 stream: step,
             }),
@@ -4222,9 +4231,9 @@ impl RestrictedAuthority {
 pub(crate) struct Settlement {
     pub(super) creations: Vec<PendingCreation>,
     pub(super) outcomes: Vec<PendingOutcome>,
-    /// The receiver answered the request, a Finalize, as one that already
-    /// published its file (`Settlement::execute`).
-    pub(super) repeated: bool,
+    /// The files of the request, a Finalize or a small-file batch, that the
+    /// receiver answered as already published, in order (`Settlement::execute`).
+    pub(super) repeated: Vec<usize>,
     /// The request counts as in flight until settled.
     pub(super) tracked: bool,
     /// Where the request leaves its connection's streamed patch.
@@ -4233,16 +4242,16 @@ pub(crate) struct Settlement {
 
 impl Settlement {
     /// Execute the authorized request with `execute` on `ops`, noting for
-    /// `settle` whether a Finalize was answered as one that already
-    /// published its file.
+    /// `settle` which files were answered as ones that were already
+    /// published.
     pub(crate) fn execute<T>(
         &mut self,
         ops: &mut crate::fsops::FsOps,
         execute: impl FnOnce(&mut crate::fsops::FsOps) -> T,
     ) -> T {
-        ops.take_finalize_repeated();
+        ops.take_repeated();
         let result = execute(ops);
-        self.repeated = ops.take_finalize_repeated();
+        self.repeated = ops.take_repeated();
         result
     }
 }

@@ -11766,6 +11766,9 @@ fn every_receiver_links_new_names_and_renames_over_replaced_ones() {
         } else {
             FsOps::test_destination(dir.path())
         };
+        // Each is another copy, even if both directories have one inode number.
+        let scope = StageScope::new();
+        ops.set_stage_scope(scope.get());
         let root = ops.destination_root.as_ref().unwrap();
         let mut profile = root.profile();
         profile.exchange = false;
@@ -11891,6 +11894,9 @@ fn an_unchecked_keep_renames_where_no_replace_would_cost_a_link() {
         let dir = crate::test_support::tempdir().unwrap();
         fs::write(dir.path().join("taken"), b"theirs").unwrap();
         let mut ops = FsOps::test_destination(dir.path());
+        // Each is another copy, even if both directories have one inode number.
+        let scope = StageScope::new();
+        ops.set_stage_scope(scope.get());
         assert!(matches!(
             ops.handle(&Request::ConfigurePreservation {
                 selection: Default::default(),

@@ -23,6 +23,11 @@
 //! then gets the same answer: the file was published, with the identity the
 //! first one reported.
 //!
+//! The same goes for the last small files that a connection published at names which
+//! had to be free (`remember`): sent again, such a file would find itself there. The
+//! same request gets the first answer again, whatever is at the name by now. It has
+//! to bring the same contents and metadata, as the source can have changed.
+//!
 //! Each held file keeps the size the request that created or opened it
 //! declared, and no write goes past it: what a copy writes is bounded by
 //! what it said it would write, on every receiver.
@@ -30,6 +35,7 @@
 use super::*;
 use crate::write_gate::HeldFile;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, MutexGuard};
 
@@ -52,6 +58,14 @@ pub(crate) fn new_scope() -> u64 {
 /// has at most two Finalize replies unread, and they are for the last
 /// Finalizes its connection ran (`transfer::publication`).
 const REMEMBERED: usize = 4;
+
+/// The small files at names that had to be free that each connection remembers: as
+/// many as a worker can have no answer for.
+const REMEMBERED_PUTS: usize = if cfg!(test) {
+    16
+} else {
+    crate::transfer_tuning::MAX_BATCH_FILES
+};
 
 /// A new number for a connection, which the files its Finalize published
 /// are remembered by (`Finalizing::published`).
@@ -154,6 +168,24 @@ pub(super) struct Got {
     pub(super) declared: u64,
 }
 
+/// A request to put a small file at a name that has to be free (`put_request`).
+pub(super) type PutRequest = u128;
+
+/// The inode that such a request was answered with, if it asked for that.
+pub(super) type PutAnswer = Option<(u64, u64)>;
+
+/// What stands for a request that has all these `parts`. It takes less room than they
+/// do. Two different requests share it only by a chance of one in 2^128, or if they
+/// differ in nothing but a part that is a digest itself, and share that.
+pub(super) fn put_request(parts: impl std::hash::Hash) -> PutRequest {
+    static HASHERS: OnceLock<[std::hash::RandomState; 2]> = OnceLock::new();
+    let [high, low] = HASHERS
+        .get_or_init(Default::default)
+        .each_ref()
+        .map(|hasher| u128::from(hasher.hash_one(&parts)));
+    high << 64 | low
+}
+
 #[derive(Default)]
 struct Registry {
     held: HashMap<Key, Held>,
@@ -170,6 +202,10 @@ struct Registry {
     published: HashMap<Key, (u64, Option<(u64, u64)>)>,
     /// The files in `published`, oldest first, by copy scope and connection.
     published_by: HashMap<(u64, u64), VecDeque<Key>>,
+    /// The answers to requests that put small files at names which had to be free.
+    answers: HashMap<PutRequest, PutAnswer>,
+    /// The requests in `answers`, oldest first, by copy scope and connection.
+    answered: HashMap<(u64, u64), VecDeque<PutRequest>>,
     /// The scopes from `new_scope` whose copy has not ended (`release`).
     running: HashSet<u64>,
     clock: u64,
@@ -533,12 +569,49 @@ pub(super) fn finalize(target: For<'_>) -> Option<Found> {
     Some(Found::Held(Box::new(held), Finalizing(key)))
 }
 
+/// The first answers to those of these requests that a connection of their copy
+/// carried out and still remembers.
+pub(super) fn answers(requests: &[Option<PutRequest>]) -> Vec<Option<PutAnswer>> {
+    let registry = registry();
+    let answer = |request: &Option<PutRequest>| registry.answers.get(request.as_ref()?).copied();
+    requests.iter().map(answer).collect()
+}
+
+/// `connection` of the copy `scope` carried these requests out, with these answers.
+/// Nothing is remembered for a copy that has ended.
+pub(super) fn remember(scope: u64, connection: u64, answered: Vec<(PutRequest, PutAnswer)>) {
+    if answered.is_empty() {
+        return;
+    }
+    let mut guard = registry();
+    let registry = &mut *guard;
+    if !registry.running(scope) {
+        return;
+    }
+    let last = registry.answered.entry((scope, connection)).or_default();
+    for (request, answer) in answered {
+        // The first answer stays. And each request is in one queue once, so
+        // forgetting it there takes no other along.
+        if registry.answers.contains_key(&request) {
+            continue;
+        }
+        registry.answers.insert(request, answer);
+        if last.len() == REMEMBERED_PUTS {
+            if let Some(oldest) = last.pop_front() {
+                registry.answers.remove(&oldest);
+            }
+        }
+        last.push_back(request);
+    }
+}
+
 /// Let go of every file held for the copy `scope`, and forget those it
 /// published, when its control connection ends. Nothing is held for it
 /// after that.
 pub(crate) fn release(scope: u64) {
     let released: Vec<Held> = {
-        let mut registry = registry();
+        let mut guard = registry();
+        let registry = &mut *guard;
         registry.running.remove(&scope);
         for (key, ended) in &mut registry.finalizing {
             *ended |= key.scope == scope;
@@ -547,6 +620,16 @@ pub(crate) fn release(scope: u64) {
         registry
             .published_by
             .retain(|&(published, _), _| published != scope);
+        let answers = &mut registry.answers;
+        registry.answered.retain(|&(answered, _), requests| {
+            if answered != scope {
+                return true;
+            }
+            for request in requests.iter() {
+                answers.remove(request);
+            }
+            false
+        });
         let keys: Vec<Key> = registry
             .held
             .keys()
@@ -614,6 +697,63 @@ mod tests {
 
     fn another(file: &File) -> HeldFile {
         file.try_clone().unwrap().into()
+    }
+
+    #[test]
+    fn each_connection_remembers_its_last_answers_until_the_copy_ends() {
+        let (scope, other) = (new_scope(), new_scope());
+        let request = |scope: u64, n: usize| put_request((scope, n));
+        let carry_out = |scope, connection, files: std::ops::Range<usize>| {
+            let answer = |n| (request(scope, n), (n % 2 == 0).then_some((1, n as u64)));
+            remember(scope, connection, files.map(answer).collect());
+        };
+        let known = |scope| -> Vec<usize> {
+            let requests: Vec<_> = (0..REMEMBERED_PUTS + 4)
+                .map(|n| Some(request(scope, n)))
+                .collect();
+            let answers = answers(&requests).into_iter().enumerate();
+            answers
+                .filter_map(|(n, answer)| {
+                    let expected = (n % 2 == 0).then_some((1, n as u64));
+                    answer.map(|answer| assert_eq!(answer, expected))?;
+                    Some(n)
+                })
+                .collect()
+        };
+        // Another connection's files make no room for these.
+        carry_out(scope, 1, 0..1);
+        carry_out(scope, 2, 1..3);
+        // One that is remembered stays where it is, with its first answer.
+        remember(scope, 3, vec![(request(scope, 1), Some((9, 9)))]);
+        assert_eq!(answers(&[Some(request(scope, 1))]), [Some(None)]);
+        assert!(
+            !registry().answered.contains_key(&(scope, 3))
+                || registry().answered[&(scope, 3)].is_empty()
+        );
+        carry_out(scope, 2, 3..REMEMBERED_PUTS + 2);
+        let mut expected: Vec<_> = (0..REMEMBERED_PUTS + 2).collect();
+        expected.remove(1);
+        assert_eq!(known(scope), expected);
+        // Forgotten and then carried out by another connection, it is remembered as
+        // long as any other that this one carries out.
+        carry_out(scope, 3, 1..2);
+        carry_out(scope, 2, REMEMBERED_PUTS + 2..REMEMBERED_PUTS + 4);
+        assert!(known(scope).contains(&1));
+        assert!(registry().answered[&(scope, 2)].capacity() <= REMEMBERED_PUTS);
+        assert_eq!(answers(&[None, Some(request(other, 0))]), [None, None]);
+        carry_out(other, 4, 0..1);
+        release(scope);
+        assert!(known(scope).is_empty());
+        // Nothing would forget it.
+        carry_out(scope, 2, 0..1);
+        assert!(known(scope).is_empty());
+        assert_eq!(known(other), [0]);
+        release(other);
+        let registry = registry();
+        assert!(!registry
+            .answered
+            .keys()
+            .any(|&(of, _)| of == scope || of == other));
     }
 
     #[test]

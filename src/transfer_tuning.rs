@@ -5,6 +5,9 @@ use anyhow::{bail, Context, Result};
 use std::str::FromStr;
 
 pub(crate) const DEFAULT_PIPELINE_DEPTH: usize = 4;
+/// Most small files a worker takes at once. It has the answers for all of them
+/// before it takes others.
+pub(crate) const MAX_BATCH_FILES: usize = 4096;
 /// Groups a worker keeps in flight while comparing replaced files in groups
 /// (`transfer::small_compare`), each with one request outstanding.
 pub(crate) const COMPARE_WINDOW: usize = 16;
@@ -306,7 +309,7 @@ const KEYS: &[Key] = &[
     key!("request-size", COPY | STREAM, request_size, |v, k| size(v, Some(k), 512, MAX_REQUEST_BYTES)),
     key!("pipeline-depth", COPY | STREAM, pipeline_depth, |v, k| count(v, k, MAX_PIPELINE_DEPTH)),
     key!("copy-path", COPY, copy_path, copy_path),
-    key!("batch-files", COPY, batch_files, |v, k| count(v, k, 4096)),
+    key!("batch-files", COPY, batch_files, |v, k| count(v, k, MAX_BATCH_FILES)),
     key!("batch-bytes", COPY, batch_bytes, |v, k| size(v, Some(k), 512, 64 << 20)),
     key!("split-min-size", COPY, split_min_size, |v, k| size(v, Some(k), 1, 1 << 30)),
 ];

@@ -15563,6 +15563,165 @@ fn small_put_with(path: &Path, condition: proto::TargetCondition) -> Request {
     request
 }
 
+/// The same with other contents. The very same request would only get the first answer
+/// again.
+fn other_contents(mut request: Request) -> Request {
+    if let Request::PutSmallBatch(puts) = &mut request {
+        puts[0].data = b"other".to_vec();
+        puts[0].hash = crate::fsops::content_digest(b"other");
+    }
+    request
+}
+
+/// A new file whose answer was lost is sent again over another connection. A
+/// restricted receiver gives the first answer again, too, whether the grant, the copy
+/// or both keep it from replacing files, and tells of the file once. Another file at
+/// such a name stays refused.
+#[test]
+fn a_new_file_sent_again_under_a_grant_gets_the_first_answer() {
+    use proto::TargetCondition::{Absent, Any};
+    for (policy, condition) in [
+        (ExistingDestinationPolicy::Replace, Absent),
+        (ExistingDestinationPolicy::Skip, Absent),
+        (ExistingDestinationPolicy::Skip, Any),
+    ] {
+        // Without a no-replace rename the receiver relies on its own lookups.
+        for lacking in [false, true] {
+            let case = format!("{policy:?} {condition:?} {lacking}");
+            let temporary = crate::test_support::tempdir().unwrap();
+            let root = temporary.path().join("root");
+            let target = root.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let (secret, recipient) = results_recipient();
+            let key = generate_results_key(EnrollmentId::random()).unwrap();
+            let mut authority = test_authority_with_results(
+                &root,
+                DeletionPolicy::Forbid,
+                1024,
+                FilterPolicy::default(),
+                PublicationPolicy::AtomicStaged,
+                policy,
+                DestinationPlacement::DirectoryContents,
+                RootExistence::Any,
+                Some((key, recipient)),
+            )
+            .unwrap();
+            authority.rules.copy.limits.max_entries = 64;
+            authority.rules.copy.options.preserve_times = true;
+            if lacking {
+                assume_lacking(&authority, true, false);
+            }
+            let path = |name: &str| target.join(name);
+            let names = ["one", "foreign", "two"];
+            let mut look = Request::StatMany {
+                paths: vec![path_bytes(&path("one")), path_bytes(&path("two"))],
+                sources: None,
+                follow: false,
+            };
+            let mut ops = authority.test_ops();
+            let mut settlement = authority.authorize(&mut look, false).unwrap();
+            let response = settlement.execute(&mut ops, |ops| ops.handle(&look));
+            authority.settle(settlement, &response);
+            let mut reader = start_results(&authority, secret);
+            fs::write(path("foreign"), b"new").unwrap();
+            // A batch with a file of each kind, over a connection of its own.
+            let send = |names: &[&str]| -> Vec<bool> {
+                let puts = names.iter().flat_map(|name| {
+                    let Request::PutSmallBatch(mut puts) = small_put_with(&path(name), condition)
+                    else {
+                        unreachable!()
+                    };
+                    puts[0].flags = proto::flags::TIMES;
+                    puts[0].meta.mtime = 1_600_000_000;
+                    puts
+                });
+                let mut request = Request::PutSmallBatch(puts.collect());
+                let mut ops = authority.test_ops();
+                let mut settlement = authority.authorize(&mut request, false).unwrap();
+                let response = settlement.execute(&mut ops, |ops| ops.handle(&request));
+                authority.settle(settlement, &response);
+                match response {
+                    proto::Response::Applied(results)
+                    | proto::Response::AppliedInTurns(results, _) => {
+                        results.iter().map(Result::is_ok).collect()
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+            };
+            assert_eq!(send(&names[..2]), [true, false], "{case}");
+            let published = fs::metadata(path("one")).unwrap().ino();
+            assert_eq!(send(&names), [true, false, true], "{case}");
+            assert_eq!(send(&names), [true, false, true], "{case}");
+            // It was not published again.
+            assert_eq!(
+                fs::metadata(path("one")).unwrap().ino(),
+                published,
+                "{case}"
+            );
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 3, "{case}");
+            let results = finish_results(&authority, &mut reader);
+            assert_eq!(results.totals.files_transferred, 2, "{case}");
+            let mut copied: Vec<_> = results
+                .changes()
+                .into_iter()
+                .filter(|(_, _, disposition)| disposition == "succeeded")
+                .map(|(action, path, _)| (action, path))
+                .collect();
+            copied.sort();
+            let copy = |name: &[u8]| ("transfer_file".to_string(), name.to_vec());
+            assert_eq!(copied, [copy(b"one"), copy(b"two")], "{case}");
+        }
+    }
+}
+
+/// A grant that keeps files lets the copy replace those that it made. A hard link made
+/// at such a name ends that, and the put of the file before, sent again, does not
+/// bring it back.
+#[test]
+fn a_repeated_answer_makes_no_file_the_grants_own_again() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let mut authority = existence_authority(
+        &root,
+        ExistingDestinationPolicy::Skip,
+        DestinationPlacement::DirectoryContents,
+        RootExistence::Any,
+    )
+    .unwrap();
+    authority.rules.copy.limits.max_entries = 64;
+    authority.rules.copy.options.hardlinks = true;
+    let send = |mut request: Request| {
+        let mut ops = authority.test_ops();
+        let mut settlement = authority.authorize(&mut request, false).unwrap();
+        let response = settlement.execute(&mut ops, |ops| ops.handle(&request));
+        authority.settle(settlement, &response);
+        response
+    };
+    let (name, source) = (target.join("name"), target.join("source"));
+    let is_own = || authority.created_by_this_grant(&path_bytes(&name));
+    let put = |path: &Path| small_put_with(path, proto::TargetCondition::Absent);
+    for path in [&source, &name] {
+        assert!(all_applied(&send(put(path))));
+    }
+    assert!(is_own());
+    let linked = fs::metadata(&source).unwrap();
+    fs::remove_file(&name).unwrap();
+    let link = send(apply(Op::Hardlink {
+        path: path_bytes(&name),
+        source: path_bytes(&source),
+        dev: linked.dev(),
+        ino: linked.ino(),
+        condition: proto::TargetCondition::Absent,
+    }));
+    assert!(all_applied(&link), "{link:?}");
+    assert!(!is_own());
+    assert!(all_applied(&send(put(&name))));
+    assert!(!is_own());
+    assert_eq!(fs::metadata(&name).unwrap().ino(), linked.ino());
+}
+
 /// Under a grant that creates nothing (`MustExist`), on a filesystem
 /// without an exchange, a file the receiver's own lookup for the planner
 /// found is replaced with no look of its own; one it did not look up is
@@ -15745,7 +15904,7 @@ fn keeping_files_renames_unchecked_beneath_directories_found_empty_or_made() {
     // held to the strict publication, which refuses the name the first
     // took.
     let mut first = small_put_with(&target.join("new"), Absent);
-    let mut second = small_put_with(&target.join("new"), Any);
+    let mut second = other_contents(small_put_with(&target.join("new"), Any));
     let first_settlement = authority.authorize(&mut first, false).unwrap();
     let second_settlement = authority.authorize(&mut second, false).unwrap();
     assert_eq!(small_put_condition(&first), Any);
@@ -15760,6 +15919,7 @@ fn keeping_files_renames_unchecked_beneath_directories_found_empty_or_made() {
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
+    assert_eq!(fs::read(target.join("new")).unwrap(), b"new");
 
     // A directory this receiver created.
     carry_out(
@@ -16184,7 +16344,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
     // Two publications of one name: the second is held to the strict
     // publication, which refuses the name the first has taken.
     let mut first = small_put_with(&target.join("twice"), Any);
-    let mut second = small_put_with(&target.join("twice"), Any);
+    let mut second = other_contents(small_put_with(&target.join("twice"), Any));
     let first_settlement = authority.authorize(&mut first, false).unwrap();
     let second_settlement = authority.authorize(&mut second, false).unwrap();
     assert_eq!(small_put_condition(&first), Any);
@@ -16198,6 +16358,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
+    assert_eq!(fs::read(target.join("twice")).unwrap(), b"new");
 
     // A publication that failed has used the name up: another program's
     // file there since is kept.
