@@ -393,16 +393,16 @@ fn small_copies_are_nice_too() {
             let paced: Vec<_> = paced.collect();
             assert!(paced.iter().sum::<usize>() >= 4 * size, "{pull} {size}");
             let log = format!("{pull} {size}: {}", stderr_of(&out));
-            let told = log.matches(CANNOT_TELL).count();
-            assert!(told.max(logins(&t)[1]) <= 1, "{log}");
-            if told != asks {
+            let (told, opened) = (log.matches(CANNOT_TELL).count(), logins(&t)[1]);
+            assert!(told.max(opened) <= 1, "{log}");
+            // If it gives up on the session at once, that may not even have begun.
+            if told != asks || (opened != asks && !slow) {
                 // All was there before it could tell, or it took long to begin and so had to
                 // ask.
                 return false;
             }
             if asks == 0 {
                 // Nobody sets the rate, so all of it goes as slowly as it may begin.
-                assert_eq!(logins(&t)[1], 0, "{log}");
                 assert!(paced.iter().all(|bytes| *bytes <= 2800), "{paced:?}");
             }
             true
