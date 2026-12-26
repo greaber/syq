@@ -21,7 +21,8 @@ Argument = str | bytes
 def arguments(*, executable: str, writing: bool, path: PathArgument | None,
               endpoint: str | None, options: Mapping[str, object]) -> list[Argument]:
     from .client import (
-        _append_path_option, _argument, _s3_retries, _text_arg, _warn_only_existing,
+        _append_copy_version, _append_no_udp, _append_path_option, _argument, _s3_retries,
+        _text_arg, _warn_only_existing,
     )
     argv: list[Argument] = [executable, "cp"]
     if writing:
@@ -53,6 +54,12 @@ def arguments(*, executable: str, writing: bool, path: PathArgument | None,
             retries = _s3_retries(value)
             if retries is not None:
                 argv.append(f"--s3-retries={retries}")
+            continue
+        if name == "s3_version_id" and value is not None:
+            _append_copy_version(argv, value)
+            continue
+        if name == "no_udp":
+            _append_no_udp(argv, value)
             continue
         if value is None or value is False:
             continue
