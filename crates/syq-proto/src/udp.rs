@@ -236,11 +236,59 @@ pub fn serve_with_policy(
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
-    let accepting = reactor::Accepting {
-        listeners,
+    let service = reactor::Service::Session {
         may_let_in: Box::new(may_let_in),
         accept: Box::new(accept),
         stopped: Box::new(stopped),
+    };
+    listen(listeners, secret, service, coordinator).map(drop)
+}
+
+/// One encrypted link between two neighbours. No requests to let in
+/// additional ports are served. Dropping this stops the listener and stream.
+pub struct LinkListener {
+    mailbox: Arc<stream::Mailbox>,
+    incoming: std::sync::mpsc::Receiver<Stream>,
+}
+
+impl LinkListener {
+    pub fn new(listeners: Vec<UdpSocket>, secret: &[u8]) -> io::Result<Self> {
+        let (sender, incoming) = std::sync::mpsc::channel();
+        let mailbox = listen(
+            listeners,
+            secret,
+            reactor::Service::Link(Some(sender)),
+            None,
+        )?;
+        Ok(Self { mailbox, incoming })
+    }
+
+    pub fn accept(&self, timeout: std::time::Duration) -> io::Result<Stream> {
+        use std::sync::mpsc::RecvTimeoutError;
+        self.incoming
+            .recv_timeout(timeout)
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                RecvTimeoutError::Disconnected => io::ErrorKind::ConnectionAborted.into(),
+            })
+    }
+}
+
+impl Drop for LinkListener {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+    }
+}
+
+fn listen(
+    listeners: Vec<UdpSocket>,
+    secret: &[u8],
+    service: reactor::Service,
+    coordinator: Option<Coordinator>,
+) -> io::Result<Arc<stream::Mailbox>> {
+    let accepting = reactor::Accepting {
+        listeners,
+        service,
         unasked_since: Some(socket::now()),
     };
     // The client says what datagrams the path takes with its first packet.
@@ -252,8 +300,7 @@ pub fn serve_with_policy(
         Some(accepting),
         coordinator,
         None,
-    )?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]
@@ -344,6 +391,53 @@ mod tests {
         let route = probes.first(&[server.address], deadline);
         assert!(Instant::now() < deadline, "waiting although nobody asks");
         (probes, route)
+    }
+
+    #[test]
+    fn a_link_accepts_one_stream_and_stops_with_its_owner() {
+        let (port, sockets) = bind(0, 0, true).unwrap();
+        let listener = LinkListener::new(sockets, &SECRET).unwrap();
+        let server = Echo {
+            address: (Ipv4Addr::LOCALHOST, port).into(),
+            stop: Arc::default(),
+        };
+        let client = server.client();
+        let wait = Duration::from_secs(5);
+        let send = || {
+            let (reader, mut writer) = client.connect().unwrap().split();
+            writer.write_all(b"hello").unwrap();
+            writer.flush().unwrap();
+            (reader, writer)
+        };
+        let _first = send();
+        let stream = listener.accept(wait).unwrap();
+        stream.set_read_deadline(Some(Instant::now() + wait));
+        let (mut reader, _writer) = stream.split();
+        let mut bytes = [0; 5];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hello");
+        let _second = send();
+        assert!(listener.accept(wait).is_err());
+        drop(listener);
+        assert_eq!(
+            reader.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn a_link_never_asks_the_firewall_to_let_in_more_ports() {
+        let (port, sockets) = bind(0, 0, true).unwrap();
+        let (known, client) = bind(0, 0, true).unwrap();
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        protect_for_test(port, Duration::from_secs(60), 0);
+        let_in(&sockets, address(known), None).unwrap();
+        let _listener = LinkListener::new(sockets, &SECRET).unwrap();
+        let server = Echo {
+            address: address(port),
+            stop: Arc::default(),
+        };
+        assert!(ask(&server, client).1.is_none());
     }
 
     /// The client of a [`guarded`] server that has let in these sockets.

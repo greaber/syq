@@ -902,6 +902,16 @@ fn refused() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_some()
 }
 
+pub(super) fn shortest_round_trip() -> Duration {
+    if forced().is_some() {
+        Duration::ZERO
+    } else if refused() {
+        Duration::MAX
+    } else {
+        LONG_ROUND_TRIP
+    }
+}
+
 /// Tests in which UDP seems to be held back once it carries data, and what is
 /// faster then.
 fn decided_by_test() -> Option<Kind> {
@@ -989,13 +999,7 @@ impl RemoteSpec {
             round_trip,
             #[cfg(debug_assertions)]
             forced_by_coordinator: false,
-            shortest: if forced().is_some() {
-                Duration::ZERO
-            } else if refused() {
-                Duration::MAX
-            } else {
-                LONG_ROUND_TRIP
-            },
+            shortest: shortest_round_trip(),
             way: None,
             client: None,
             slow: SlowUdp::default(),

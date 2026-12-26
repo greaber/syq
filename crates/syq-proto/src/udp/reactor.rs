@@ -55,12 +55,21 @@ pub(super) static MOVED: [std::sync::atomic::AtomicUsize; 2] =
 /// The server's part: where new connections arrive and what to do with them.
 pub(super) struct Accepting {
     pub(super) listeners: Vec<UdpSocket>,
-    pub(super) may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
-    /// Takes a new connection, or returns false when there are too many.
-    pub(super) accept: Box<dyn FnMut(Stream) -> bool + Send>,
-    pub(super) stopped: Box<dyn Fn() -> bool + Send>,
+    pub(super) service: Service,
     /// Since when it waits for a client's first packet.
     pub(super) unasked_since: Option<Time>,
+}
+
+pub(super) enum Service {
+    Session {
+        /// Only sessions can request additional ports at the client's address.
+        may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
+        accept: Box<dyn FnMut(Stream) -> bool + Send>,
+        stopped: Box<dyn Fn() -> bool + Send>,
+    },
+    /// One circuit, with no additional ports to let in. Its owner stops
+    /// the reactor through the mailbox when the circuit ends.
+    Link(Option<std::sync::mpsc::Sender<Stream>>),
 }
 
 struct Entry {
@@ -356,7 +365,8 @@ impl Reactor {
     fn stopped(&self) -> bool {
         let over = |accepting: &Accepting| {
             let unasked = accepting.unasked_since;
-            (accepting.stopped)() || unasked.is_some_and(|since| now() > since + UNASKED)
+            matches!(&accepting.service, Service::Session { stopped, .. } if stopped())
+                || unasked.is_some_and(|since| now() > since + UNASKED)
         };
         self.mailbox.stopped.load(Ordering::SeqCst) || self.accepting.as_ref().is_some_and(over)
     }
@@ -622,16 +632,16 @@ impl Reactor {
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
-        for (port, from) in callers {
-            if !self
-                .accepting
-                .as_ref()
-                .is_some_and(|server| (server.may_let_in)(from.address.ip()))
-            {
-                continue;
+        if let Some(Service::Session { may_let_in, .. }) =
+            self.accepting.as_ref().map(|a| &a.service)
+        {
+            for (port, from) in callers {
+                if !may_let_in(from.address.ip()) {
+                    continue;
+                }
+                let address = SocketAddr::new(from.address.ip(), port);
+                let _ = socket::let_in(socket, &Peer { address, ..from });
             }
-            let address = SocketAddr::new(from.address.ip(), port);
-            let _ = socket::let_in(socket, &Peer { address, ..from });
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
             if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -660,7 +670,13 @@ impl Reactor {
         let own = socket::beside(&listeners[listener], from.local, from.address).ok();
         self.enter(slot, shared.clone(), own, listener, Some(from));
         let accepting = self.accepting.as_mut().expect("a server");
-        if (accepting.accept)(Stream(shared)) {
+        let accepted = match &mut accepting.service {
+            Service::Session { accept, .. } => accept(Stream(shared)),
+            Service::Link(sender) => sender
+                .take()
+                .is_some_and(|tx| tx.send(Stream(shared)).is_ok()),
+        };
+        if accepted {
             self.exchange(now(), slot);
         } else {
             self.remove(slot, true);
@@ -917,9 +933,11 @@ mod tests {
         let stopped = |unasked_since| {
             let accepting = Accepting {
                 listeners: Vec::new(),
-                may_let_in: Box::new(|_| true),
-                accept: Box::new(|_| true),
-                stopped: Box::new(|| false),
+                service: Service::Session {
+                    may_let_in: Box::new(|_| true),
+                    accept: Box::new(|_| true),
+                    stopped: Box::new(|| false),
+                },
                 unasked_since,
             };
             let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);

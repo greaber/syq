@@ -722,8 +722,11 @@ An [explicit data path](copy-files.md#choose-where-the-data-travels)
 lets you name SSH hosts that carry file data. Your usual SSH host checks
 apply on login. Syq sets up encrypted links before using the path and
 encrypts the data again between the two ends of a chain with intermediate
-forwarders. A host that only forwards bytes can observe traffic timing and
-volume, interrupt a copy, and cause you to incur transfer charges.
+forwarders. Your SSH logins can set up UDP links between neighbors, including
+for a copy that the restricted receiver must approve. These links don't
+send packets to open extra firewall ports. A host that only forwards bytes
+can observe traffic timing and volume, interrupt a copy, and cause you to
+incur transfer charges.
 
 Use machines you trust at both ends of each chain. A helper making storage
 requests can read or change the data and see object names, metadata and

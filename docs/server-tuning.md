@@ -55,6 +55,12 @@ servers. With a [receiving connection](receive.md), your laptop opens the data
 connections to the server in both directions. You need no incoming port on
 the laptop. The `--tcp-ports` range applies to both TCP and UDP on the server.
 
+With [an explicit data path](remote-reference.md#data-path-connections),
+your SSH logins set up the links between neighbors. Each link can use UDP
+on a reachable port, even when it carries a restricted copy. These links
+keep the transport they start with and don't use the firewall technique
+below.
+
 ### When only SSH is open
 
 If a server's firewall lets in nothing but SSH, or SSH and syq's TCP ports, syq can
