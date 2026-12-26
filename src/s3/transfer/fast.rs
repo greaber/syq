@@ -281,17 +281,23 @@ impl Engine {
         // A short copy ends before the new connections can pay for their
         // setup. Server copies can have a check and a copy per object, and
         // often start with just the first page of a listing.
-        let rounds = match self.options.route {
-            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => 3,
-            Route::Upload | Route::Download if mix.largest >= SMALL_UPLOAD => 6,
+        let (rounds, usual) = match self.options.route {
+            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => (3, PARTS_IN_PROGRESS),
+            // Even a directory's local length can approach a MiB. Charge
+            // the extra bytes once, not once per simultaneous upload.
+            Route::Upload if mix.largest > SMALL_PAYLOAD => (
+                6,
+                tuning::small_object_room(mix.largest).max(PARTS_IN_PROGRESS),
+            ),
+            Route::Download if mix.largest >= SMALL_UPLOAD => (6, PARTS_IN_PROGRESS),
             _ => return None,
         };
-        if mix.count <= rounds * PARTS_IN_PROGRESS as u64
+        if mix.count <= rounds * usual as u64
             || !self.tuning.far()
             || self.bandwidth.is_some()
             || self.authorization.is_some()
             || self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
-            || mix.payload_room() <= PARTS_IN_PROGRESS
+            || mix.payload_room() <= usual
             // A mapping can name small objects that have since grown.
             || self.args.mapping.input.is_some()
             || self.args.transfer.tuning_options.is_some_and(|options| {
@@ -314,7 +320,7 @@ impl Engine {
             .min(self.object_limit().unwrap_or(usize::MAX))
             .min(self.request_limits().1.unwrap_or(usize::MAX));
         // There must be room for at least one full step.
-        (capacity >= PARTS_IN_PROGRESS + PARTS_IN_PROGRESS / 8).then_some(capacity)
+        (capacity >= usual + usual / 8).then_some(capacity)
     }
 
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
@@ -563,6 +569,10 @@ impl Engine {
             // TLS startup for each new request. As with tiny uploads, fill
             // the bounded window on the first trip.
             (capacity, false)
+        } else if neighbors.is_some() && small_upload {
+            // Without a measurement, grow from the old size-based limit.
+            // The extra room needn't turn into a burst of connections.
+            (tuning::small_object_room(largest), true)
         } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
@@ -591,19 +601,25 @@ impl Engine {
         // much as they do themselves.
         let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
-        let opens =
-            tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
-        self.tuning.ahead().wait_for_pool(neighbors.is_some());
+        let opens = tiny_uploads
+            && (neighbors.is_none() || largest < SMALL_UPLOAD)
+            && fixed_workers.is_none()
+            && self.tuning.far();
+        let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
             && largest <= tuning::PATH_BUFFER
         {
             self.tuning.requests.configure_signed_relay(capacity);
             self.source_requests().configure_signed_relay(capacity);
-        } else if !opens || !self.tuning.open(count as usize, average, capacity) {
+        } else if opens && self.tuning.open(count as usize, average, capacity) {
+            // Opening already accounts for the cost of new connections.
+            wait_for_pool = false;
+        } else {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }
+        self.tuning.ahead().wait_for_pool(wait_for_pool);
         self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.

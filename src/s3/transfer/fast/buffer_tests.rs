@@ -1399,6 +1399,58 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_few_larger_entries_do_not_set_the_size_of_every_small_upload() {
+    crate::raise_nofile();
+    const LARGE: u64 = 960 << 10;
+    let sizes = || std::iter::repeat_n(4096, 70_000).chain([LARGE]);
+    let (engine, _temp) = route_engine("upload", &[]);
+    let round = Duration::from_millis(150);
+    engine.tuning.observe_control(round);
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let usual = tuning::small_object_room(LARGE);
+    let room = Mix::default().room(tuning::initial_memory(), slots);
+    let expected = if room >= usual + usual / 8 {
+        room
+    } else {
+        usual.min(slots)
+    };
+    let workers = engine.object_workers(sizes()).unwrap();
+    assert_eq!(workers.objects, expected);
+    assert_eq!(engine.tuning.request_capacity(), expected);
+    // Without a measurement, grow from the ordinary size-based limit.
+    assert_eq!(engine.tuning.request_limit(), usual.min(slots));
+    if expected > usual {
+        assert!(engine.tuning.requests.gradual());
+    }
+
+    // A slow opening still sets the start below that limit.
+    let (slow, _temp) = route_engine("upload", &[]);
+    let slow_round = Duration::from_millis(100);
+    slow.tuning.observe_control(slow_round);
+    slow.tuning
+        .ahead()
+        .opened(256, slow_round, Duration::from_millis(4));
+    slow.object_workers(sizes()).unwrap();
+    assert_eq!(slow.tuning.request_limit(), 32.min(slots));
+    assert_eq!(slow.tuning.request_capacity(), expected);
+
+    let (short, _temp) = route_engine("upload", &[]);
+    short.tuning.observe_control(round);
+    let few = std::iter::repeat_n(4096, 6 * usual - 1).chain([LARGE]);
+    assert_eq!(short.object_workers(few).unwrap().objects, usual.min(slots));
+
+    // The benefit disappears when all active files could be large.
+    let (many, _temp) = route_engine("upload", &[]);
+    many.tuning.observe_control(round);
+    let workers = many.object_workers(sizes().chain([LARGE; 300])).unwrap();
+    assert_eq!(workers.objects, usual.min(slots));
+
+    let (fixed, _temp) = route_engine("upload", &["--performance-tuning=s3-objects=8"]);
+    fixed.tuning.observe_control(round);
+    assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
+}
+
 #[test]
 fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
     let mut mix = Mix::default();

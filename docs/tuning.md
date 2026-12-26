@@ -154,7 +154,10 @@ if the objects are at most 64 KiB each. It goes back to 256 if a later
 page shows a larger object. Copies from a mapping keep their usual limits.
 
 In both cases, syq adds requests gradually and cuts back if they do
-little. The room to grow depends on the open-file limit and, on Linux,
+little. For small uploads it can also use the time it took to open
+connections to choose how many requests to start with.
+
+The room to grow depends on the open-file limit and, on Linux,
 the memory available at the start. With enough descriptors and mostly
 small files, 3 GiB can allow 512 requests, 4 GiB can allow 1,024 and
 6 GiB or more can allow 2,048. Before opening a new connection, syq may
