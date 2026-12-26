@@ -575,7 +575,7 @@ impl Options {
             let allowed = match id {
                 // How this machine reaches the server.
                 "rsh" | "syq_path" | "no_bootstrap" | "pscope" => server || explicit("data_via"),
-                "no_tcp" | "tcp_ports" | "tcp_congestion" => explicit("data_via"),
+                "no_tcp" | "no_udp" | "tcp_ports" | "tcp_congestion" => explicit("data_via"),
                 "delegated_operands_b64" | "relay_results" => started_elsewhere,
                 _ => false,
             };

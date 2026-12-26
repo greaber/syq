@@ -193,8 +193,10 @@ syq cp --from hostA --srcs-in data --data-via west --data-via east \
   --link 'west->east,transport=tcp' --link 'east->dst,bwlimit=100M'
 ```
 
-- `transport=tcp` requires encrypted TCP between those two syq machines.
-  `transport=ssh` uses SSH. Syq can make the connection in either direction.
+- By default, syq chooses a transport for each link. Use `transport=tcp`
+  or `transport=udp` to require encrypted TCP or encrypted UDP between two
+  syq machines. `transport=ssh` requires SSH. Syq can make the connection
+  in either direction.
   See [Connection requirements](remote-reference.md#data-path-connections).
 - `bwlimit` takes the same units as [`--bwlimit`](commands/cp.md#connections-and-remote-execution).
   You can put both settings on a link, separated by a comma.
@@ -204,7 +206,8 @@ syq cp --from hostA --srcs-in data --data-via west --data-via east \
   so headers and network buffering can affect the rate you observe. A
   slow link can reduce simultaneous storage requests, even when you set
   a higher count, to keep requests from timing out in the queue.
-- You can also set `--link 'src->dst,transport=ssh'` without a helper.
+- You can also set `--link 'src->dst,bwlimit=100M'` without a helper.
+  A limit alone leaves syq free to choose the transport.
   If syq cannot use a link, the copy fails. It never skips a helper.
 
 The route says where file data travels. The machine you type the command

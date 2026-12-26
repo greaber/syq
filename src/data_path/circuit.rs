@@ -1,13 +1,13 @@
 //! The command machine opens a control login to each named machine, then
 //! introduces neighbours. Only the adjacent machines carry payloads. Control
-//! messages stay off the data connections, including during TCP negotiation.
+//! messages stay off the data connections, including during negotiation.
 use super::{
     pipe::{Key, Login, Pipe},
     Hop, Link, Transport,
 };
 use crate::{
     cli::{Args, Location, NativeEndpoint, SourceSelection},
-    conn::Endpoint,
+    conn::{Endpoint, PathConnection},
     destination::{read_framed, write_framed, DeadlineIo},
     private_broker::BrokerTicket,
     process::CommandExt as _,
@@ -18,6 +18,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use syq_proto::udp;
+
+type UdpSecret = [u8; udp::SECRET_LEN];
 
 const CONTROL_LIMIT: usize = 1 << 20;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -62,8 +65,10 @@ fn check_identity(input: impl BufRead) -> Result<()> {
 enum CommandMessage {
     Listen {
         ports: (u16, u16),
-        ssh: bool,
+        tcp: bool,
+        udp: Option<UdpSecret>,
     },
+    ListenSsh,
     Join(BrokerTicket),
     Dial {
         destination: Destination,
@@ -73,6 +78,7 @@ enum CommandMessage {
     Accept {
         key: Key,
         congestion: Option<String>,
+        transport: Transport,
     },
     Confirm,
     Commit(u64),
@@ -106,18 +112,22 @@ pub(crate) enum Service {
 
 #[derive(Serialize, Deserialize)]
 enum Address {
-    Tcp {
+    Network {
         candidates: Vec<(String, u32)>,
-        port: u16,
+        tcp: Option<u16>,
+        udp: Option<u16>,
     },
     Ssh(BrokerTicket),
+    Selected(Transport),
 }
 
 #[derive(Serialize, Deserialize)]
 enum Destination {
-    Tcp {
+    Network {
         candidates: Vec<crate::conn::TcpCandidate>,
-        port: u16,
+        tcp: Option<u16>,
+        udp: Option<(u16, UdpSecret)>,
+        require_udp: bool,
     },
     Ssh {
         target: NativeEndpoint,
@@ -131,59 +141,119 @@ type Answer = Result<Option<Address>, String>;
 #[derive(Default)]
 struct State {
     listeners: Vec<TcpListener>,
+    udp: Option<udp::LinkListener>,
     login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     connected: Vec<Pipe>,
 }
 
 impl State {
+    fn listen(
+        &mut self,
+        (lo, hi): (u16, u16),
+        tcp: bool,
+        udp: Option<UdpSecret>,
+    ) -> Result<Address> {
+        let mut bound = Vec::new();
+        let tcp = tcp.then(|| crate::server::bind_data_listeners(lo, hi, false));
+        let udp = udp.map(|secret| -> Result<_> {
+            let loopback =
+                cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
+            let (port, sockets) = udp::bind(lo, hi, loopback)
+                .with_context(|| format!("no free UDP port in {lo}-{hi}"))?;
+            bound.extend(sockets.iter().filter_map(|s| s.local_addr().ok()));
+            self.udp = Some(udp::LinkListener::new(sockets, &secret)?);
+            Ok(port)
+        });
+        // Either listener alone is enough for an automatic link.
+        let tcp = match tcp {
+            Some(Ok((port, listeners))) => {
+                bound.extend(listeners.iter().filter_map(|l| l.local_addr().ok()));
+                self.listeners = listeners;
+                Some(port)
+            }
+            Some(Err(error)) if self.udp.is_none() => return Err(error),
+            _ => None,
+        };
+        let udp = match udp {
+            Some(Err(_)) if tcp.is_some() => None,
+            other => other.transpose()?,
+        };
+        Ok(Address::Network {
+            candidates: crate::server::data_addresses(bound.into_iter()),
+            tcp,
+            udp,
+        })
+    }
+
     fn setup(&mut self, message: CommandMessage) -> Result<Option<Address>> {
         match message {
-            CommandMessage::Listen {
-                ports: (lo, hi),
-                ssh,
-            } => {
-                if ssh {
-                    let (login, ticket) = super::login::Waiting::start(SETUP_TIMEOUT)?;
-                    self.login = Some(login);
-                    return Ok(Some(Address::Ssh(ticket)));
-                }
-                let (port, listeners) = crate::server::bind_data_listeners(lo, hi, false)?;
-                let candidates = crate::server::return_tcp_addresses(&listeners);
-                self.listeners = listeners;
-                return Ok(Some(Address::Tcp { candidates, port }));
+            CommandMessage::Listen { ports, tcp, udp } => {
+                return self.listen(ports, tcp, udp).map(Some);
+            }
+            CommandMessage::ListenSsh => {
+                let (login, ticket) = super::login::Waiting::start(SETUP_TIMEOUT)?;
+                self.login = Some(login);
+                return Ok(Some(Address::Ssh(ticket)));
             }
             CommandMessage::Dial {
                 destination,
                 key,
                 congestion,
             } => {
-                let pipe = match destination {
+                let (mut pipe, transport) = match destination {
                     Destination::Ssh {
                         target,
                         rsh,
                         command,
                         ticket,
-                    } => ssh_login(&target, rsh, command, ticket)?,
-                    Destination::Tcp { candidates, port } => Pipe::tcp(
-                        crate::conn::path_connection(candidates, port)?,
-                        congestion.as_deref(),
-                    )?,
+                    } => (
+                        ssh_login(&target, rsh, command, ticket)?.encrypted(key, true),
+                        Transport::Ssh,
+                    ),
+                    Destination::Network {
+                        candidates,
+                        tcp,
+                        udp,
+                        require_udp,
+                    } => match crate::conn::path_connection(candidates, tcp, udp, require_udp)? {
+                        PathConnection::Tcp(stream) => (
+                            Pipe::tcp(stream, congestion.as_deref())?.encrypted(key, true),
+                            Transport::Tcp,
+                        ),
+                        PathConnection::Udp(client, stream) => {
+                            (Pipe::udp(stream, client), Transport::Udp)
+                        }
+                    },
                 };
-                let mut pipe = pipe.encrypted(key, true);
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
                 pipe.hello()?;
                 self.pending = Some(pipe);
+                return Ok(Some(Address::Selected(transport)));
             }
-            CommandMessage::Accept { key, congestion } => {
-                let pipe = match self.login.take() {
-                    Some(login) => login.accept(SETUP_TIMEOUT)?,
-                    None => Pipe::tcp(
-                        accept(std::mem::take(&mut self.listeners))?,
-                        congestion.as_deref(),
-                    )?,
+            CommandMessage::Accept {
+                key,
+                congestion,
+                transport,
+            } => {
+                let listeners = std::mem::take(&mut self.listeners);
+                let udp = self.udp.take();
+                let mut pipe = match transport {
+                    Transport::Ssh => self
+                        .login
+                        .take()
+                        .context("missing SSH login")?
+                        .accept(SETUP_TIMEOUT)?
+                        .encrypted(key, false),
+                    Transport::Tcp => {
+                        Pipe::tcp(accept(listeners)?, congestion.as_deref())?.encrypted(key, false)
+                    }
+                    Transport::Udp => {
+                        let udp = udp.context("missing UDP listener")?;
+                        Pipe::udp(udp.accept(SETUP_TIMEOUT)?, udp)
+                    }
+                    Transport::Auto => bail!("missing selected transport"),
                 };
-                let mut pipe = pipe.encrypted(key, false);
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
                 pipe.check()?;
                 pipe.hello()?;
@@ -203,6 +273,7 @@ impl State {
             }
             CommandMessage::Reset => {
                 self.listeners.clear();
+                self.udp = None;
                 self.login = None;
                 self.pending = None;
             }
@@ -327,6 +398,7 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                     && state.connected.is_empty()
                     && state.pending.is_none()
                     && state.listeners.is_empty()
+                    && state.udp.is_none()
                     && state.login.is_none(),
                 "unexpected data login"
             );
@@ -371,7 +443,7 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                     .connected
                     .insert(0, Pipe::plain(input, output).paced(rate));
             } else if !engine {
-                // A TCP-only helper has no other use for its control input.
+                // A helper with separate data links has no other use for its control input.
                 // Tear it down promptly if the machine that started it goes away.
                 std::thread::Builder::new()
                     .name("data-control".into())
@@ -586,7 +658,7 @@ impl Peer<'_> {
         let result = self.try_link(next, link, args);
         // A dot in a server-to-storage path is a local helper. It
         // cannot carry data on the engine's control channel, so use a
-        // separate local SSH login to its neighbour if TCP failed.
+        // separate local SSH login to its neighbour if direct setup failed.
         if link.transport == Transport::Auto
             && args.tcp_congestion.is_none()
             && [self.host(), next.host()]
@@ -599,7 +671,7 @@ impl Peer<'_> {
                 next.call(CommandMessage::Reset)?;
                 if !args.quiet {
                     crate::output::diagnostic!(
-                        "syq: using SSH from this machine (TCP setup failed: {error:#})"
+                        "syq: using SSH from this machine (data connection setup failed: {error:#})"
                     );
                 }
                 return self.try_link(
@@ -616,75 +688,146 @@ impl Peer<'_> {
     }
 
     fn try_link(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
-        let ssh = link.transport == Transport::Ssh;
-        let attempt = |from: &mut Self, to: &mut Self| -> Result<()> {
-            ensure!(
-                !ssh || to.host().is_some_and(|host| host.host != "."),
-                "the invoking machine must start this SSH link"
-            );
-            let ports = if ssh {
-                (0, 0)
-            } else {
-                crate::conn::parse_ports(&args.tcp_ports)?
-            };
-            let address = to
-                .call(CommandMessage::Listen { ports, ssh })?
-                .context("missing data listener")?;
-            let key = Key::fresh();
-            let congestion = args.tcp_congestion.clone();
-            let destination = match address {
-                Address::Tcp { candidates, port } if !ssh => {
-                    let server = to
-                        .host()
-                        .filter(|host| host.host != ".")
-                        .map(|host| Remote::spec(args, host))
-                        .transpose()?;
-                    Destination::Tcp {
-                        candidates: crate::conn::path_candidates(candidates, server.as_ref())?,
-                        port,
-                    }
-                }
-                Address::Ssh(ticket) if ssh => {
-                    let target = to.host().context("missing SSH neighbour")?.clone();
-                    let command = Remote::spec(args, &target)?
-                        .program_command(&["--internal-data-hop".into()]);
-                    // Never forward the command machine's SSH options to
-                    // another login. A remote dialer uses its own account.
-                    let rsh = if from.host().is_some_and(|host| host.host == ".") {
-                        crate::cli::parse_rsh(&args.rsh)?
-                    } else {
-                        vec!["ssh".to_owned()]
-                    };
-                    Destination::Ssh {
-                        target,
-                        rsh,
-                        command,
-                        ticket,
-                    }
-                }
-                _ => bail!("data listener did not offer the selected transport"),
-            };
-            from.call(CommandMessage::Dial {
-                destination,
-                key: key.clone(),
-                congestion: congestion.clone(),
-            })?;
-            to.call(CommandMessage::Accept { key, congestion })?;
-            from.call(CommandMessage::Confirm)?;
-            Ok(())
+        let transport = match link.transport {
+            Transport::Auto if args.no_udp || args.tcp_congestion.is_some() => Transport::Tcp,
+            other => other,
         };
-        if let Err(first) = attempt(self, next) {
-            self.call(CommandMessage::Reset)?;
-            next.call(CommandMessage::Reset)?;
-            attempt(next, self).with_context(|| {
-                format!(
-                    "could not establish data link in either direction (first attempt: {first:#})"
-                )
-            })?;
-        }
+        let selected = match self.attempt(next, transport, args) {
+            Ok(selected) => selected,
+            Err(first) => {
+                self.call(CommandMessage::Reset)?;
+                next.call(CommandMessage::Reset)?;
+                next.attempt(self, transport, args).with_context(|| {
+                    format!("could not establish data link in either direction (first attempt: {first:#})")
+                })?
+            }
+        };
         self.call(CommandMessage::Commit(link.bwlimit))?;
         next.call(CommandMessage::Commit(link.bwlimit))?;
+        if args.verbose >= 2 && !args.quiet {
+            let label = |peer: &Self| {
+                peer.host()
+                    .map_or_else(|| ".".to_owned(), NativeEndpoint::label)
+            };
+            let name = match selected {
+                Transport::Tcp => "encrypted TCP",
+                Transport::Udp => "encrypted UDP",
+                Transport::Ssh => "SSH",
+                Transport::Auto => unreachable!(),
+            };
+            crate::output::diagnostic!(
+                "syq: data link between {} and {}: {name}",
+                label(self),
+                label(next)
+            );
+        }
         Ok(())
+    }
+
+    fn attempt(&mut self, to: &mut Self, requested: Transport, args: &Args) -> Result<Transport> {
+        let destination = if requested == Transport::Ssh {
+            let target = to
+                .host()
+                .filter(|h| h.host != ".")
+                .context("the invoking machine must start this SSH link")?
+                .clone();
+            let Some(Address::Ssh(ticket)) = to.call(CommandMessage::ListenSsh)? else {
+                bail!("missing SSH data listener")
+            };
+            let command =
+                Remote::spec(args, &target)?.program_command(&["--internal-data-hop".into()]);
+            // Never forward the command machine's SSH options to
+            // another login. A remote dialer uses its own account.
+            let rsh = if self.host().is_some_and(|host| host.host == ".") {
+                crate::cli::parse_rsh(&args.rsh)?
+            } else {
+                vec!["ssh".to_owned()]
+            };
+            Destination::Ssh {
+                target,
+                rsh,
+                command,
+                ticket,
+            }
+        } else {
+            let ports = crate::conn::parse_ports(&args.tcp_ports)?;
+            let require_udp = requested == Transport::Udp;
+            let secret = (requested != Transport::Tcp).then(|| {
+                crate::tcp_records::random_bytes(udp::SECRET_LEN)
+                    .try_into()
+                    .unwrap()
+            });
+            let Some(Address::Network {
+                candidates,
+                tcp,
+                udp,
+            }) = to.call(CommandMessage::Listen {
+                ports,
+                tcp: !require_udp,
+                udp: secret,
+            })?
+            else {
+                bail!("missing data listener")
+            };
+            ensure!(
+                !(tcp.is_some() && require_udp || udp.is_some() && secret.is_none())
+                    && tcp
+                        .into_iter()
+                        .chain(udp)
+                        .all(|port| crate::conn::is_requested_port(port, ports)),
+                "unexpected data listener transport or port"
+            );
+            let server = to
+                .host()
+                .filter(|host| host.host != ".")
+                .map(|host| Remote::spec(args, host))
+                .transpose()?;
+            Destination::Network {
+                candidates: crate::conn::path_candidates(candidates, server.as_ref())?,
+                tcp,
+                udp: udp.zip(secret),
+                require_udp,
+            }
+        };
+        let key = Key::fresh();
+        let congestion = args.tcp_congestion.clone();
+        let Some(Address::Selected(transport)) = self.call(CommandMessage::Dial {
+            destination,
+            key: key.clone(),
+            congestion: congestion.clone(),
+        })?
+        else {
+            bail!("missing data transport")
+        };
+        ensure!(
+            requested == transport && transport != Transport::Auto
+                || requested == Transport::Auto
+                    && matches!(transport, Transport::Tcp | Transport::Udp),
+            "data link did not use the requested transport"
+        );
+        let confirmed = to
+            .call(CommandMessage::Accept {
+                key,
+                congestion,
+                transport,
+            })
+            .and_then(|_| self.call(CommandMessage::Confirm));
+        if let Err(error) = confirmed {
+            if requested != Transport::Auto || transport != Transport::Udp {
+                return Err(error);
+            }
+            // A probe got through but the stream did not. Try TCP in this
+            // direction before reversing the link, with fresh keys.
+            self.call(CommandMessage::Reset)?;
+            to.call(CommandMessage::Reset)?;
+            if !args.quiet {
+                crate::output::diagnostic!(
+                    "syq: trying TCP for this link (UDP setup failed: {error:#})"
+                );
+            }
+            return self.attempt(to, Transport::Tcp, args);
+        }
+        Ok(transport)
     }
 }
 
@@ -760,7 +903,7 @@ fn establish(
             nodes[0].call(CommandMessage::Reset)?;
             if !args.quiet {
                 crate::output::diagnostic!(
-                    "syq: using SSH for the link to {} (TCP setup failed: {error:#})",
+                    "syq: using SSH for the link to {} (data connection setup failed: {error:#})",
                     hops[0].0.label()
                 );
             }
@@ -810,6 +953,9 @@ fn establish(
         return Ok(Start::Remote(guard));
     }
     let mut pipe = if stdio {
+        if args.verbose >= 2 && !args.quiet {
+            crate::output::diagnostic!("syq: data link between . and {}: SSH", hops[0].0.label());
+        }
         let child = &mut nodes[0].login.0;
         Pipe::ssh(child).paced(first.bwlimit)
     } else {
@@ -873,7 +1019,11 @@ mod tests {
         // A probe that was not chosen can arrive before the chosen one.
         let unused = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let candidates = crate::conn::path_candidates(Vec::new(), Some(&spec)).unwrap();
-        let mut selected = crate::conn::path_connection(candidates, port).unwrap();
+        let PathConnection::Tcp(mut selected) =
+            crate::conn::path_connection(candidates, Some(port), None, false).unwrap()
+        else {
+            panic!("only TCP was offered");
+        };
         selected.write_all(b"hello").unwrap();
         let stream = accept(vec![listener]).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), selected.local_addr().unwrap());

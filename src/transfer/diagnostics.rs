@@ -151,6 +151,10 @@ pub(super) fn print_small_copy_diagnostics(args: &Args, dst_ep: &Endpoint) {
 
 pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     print_remote_control_diagnostics(spec, args);
+    if spec.file_path.is_some() {
+        crate::output::diagnostic!("  transport: explicit data path");
+        return;
+    }
     let diagnostics = spec.diagnostics();
     if let Some(probe) = &diagnostics.tcp_probe {
         for line in candidate_lines(&spec.host, probe) {

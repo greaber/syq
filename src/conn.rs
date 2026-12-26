@@ -33,6 +33,8 @@ mod blocked_port;
 mod kept_login;
 mod mark;
 mod opening;
+mod path;
+pub(crate) use path::{path_connection, PathConnection};
 mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
@@ -5559,15 +5561,6 @@ pub(crate) fn path_candidates(
     RemoteSpec::data_candidates(advertised, target.as_ref())
 }
 
-pub(crate) fn path_connection(candidates: Vec<TcpCandidate>, port: u16) -> Result<TcpStream> {
-    let probed = probe_candidates(candidates, port, TCP_PROBE_CEILING, false, None)?;
-    probed
-        .candidates
-        .iter()
-        .find_map(|candidate| probed.tested.take(&candidate.address))
-        .context("no reachable TCP address for the selected data link")
-}
-
 /// Whether each of these addresses answers on `port` within `wait`, if it is
 /// asked `again` when no answer comes (`probe_address`), and which ones answer
 /// over UDP as well if there is a listener.
@@ -6130,7 +6123,7 @@ fn collect_probe_results(
 }
 
 /// Whether a listener that may use the `requested` ports can have this one.
-fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
+pub(crate) fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
     // (0, 0) asks the operating system to allocate an ephemeral port.
     port != 0 && (requested == (0, 0) || (requested.0..=requested.1).contains(&port))
 }

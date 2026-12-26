@@ -9,6 +9,10 @@ fn command(t: &Tmp, pull: bool) -> Command {
 }
 
 pub(super) fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
+    command_with_ports(shell, t, pull, EPHEMERAL_TCP_PORTS)
+}
+
+fn command_with_ports(shell: &Path, t: &Tmp, pull: bool, ports: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_syq"));
     cmd.args(["cp", "-vv", "--stats", "--no-progress", "--rsh"])
         .arg(shell)
@@ -16,7 +20,7 @@ pub(super) fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
             "--syq-path",
             env!("CARGO_BIN_EXE_syq"),
             "--tcp-ports",
-            EPHEMERAL_TCP_PORTS,
+            ports,
         ])
         .env("SYQ_TEST_UDP", "1")
         .env("SYQ_TEST_REQUIRE_TCP", "1")
@@ -843,5 +847,128 @@ fn choosing_how_tcp_works_means_tcp() {
         assert_output_ok(&out);
         let log = stderr_of(&out);
         assert!(!log.contains("UDP"), "{log}");
+    }
+}
+
+#[test]
+fn explicit_links_use_encrypted_udp_and_pace_each_direction() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let data = prng(1 << 20, 19);
+        write(&t.path("src/file"), &data);
+        let mut copy = command(&t, pull);
+        copy.env_remove("SYQ_TEST_REQUIRE_TCP").arg("--no-compress");
+        if pull {
+            // The client connects in reverse order. Only the middle link
+            // has a limit, and the two ends require different transports.
+            copy.args([
+                "--data-via",
+                "one@127.0.0.1",
+                "--data-via",
+                "two@127.0.0.1",
+                "--link",
+                "src->one@127.0.0.1,transport=tcp",
+                "--link",
+                "one@127.0.0.1->two@127.0.0.1,bwlimit=1M",
+                "--link",
+                "two@127.0.0.1->dst,transport=ssh",
+            ]);
+        } else {
+            copy.args(["--link", "src->dst,bwlimit=1M"]);
+        }
+        let started = std::time::Instant::now();
+        let out = copy.args(paths(&t, pull)).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(800));
+        let log = stderr_of(&out);
+        let expected = if pull {
+            "data link between two@127.0.0.1 and one@127.0.0.1: encrypted UDP"
+        } else {
+            "data link between . and 127.0.0.1: encrypted UDP"
+        };
+        assert!(log.contains(expected), "{log}");
+        assert_eq!(log.matches("encrypted UDP").count(), 1, "{log}");
+        if pull {
+            assert!(
+                log.contains("data link between one@127.0.0.1 and 127.0.0.1: encrypted TCP"),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_links_respect_transport_choices() {
+    for (setting, option, expected) in [
+        ("transport=udp", None, "encrypted UDP"),
+        ("transport=tcp", None, "encrypted TCP"),
+        ("transport=auto", Some("--no-udp"), "encrypted TCP"),
+        ("transport=ssh", None, "SSH"),
+        ("bwlimit=1M", Some("--no-tcp"), "SSH"),
+    ] {
+        let t = Tmp::new();
+        write(
+            &t.path("src/file"),
+            b"small enough for the control connection",
+        );
+        let mut copy = command(&t, false);
+        if setting == "transport=udp" {
+            copy.env_remove("SYQ_TEST_UDP");
+        }
+        let out = copy
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .args(option)
+            .args(["--link", &format!("src->dst,{setting}")])
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        let log = stderr_of(&out);
+        assert!(
+            log.contains(&format!("data link between . and 127.0.0.1: {expected}")),
+            "{log}"
+        );
+        assert_eq!(
+            log.contains("encrypted UDP"),
+            expected == "encrypted UDP",
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn an_unavailable_udp_link_cannot_skip_a_helper_or_override_a_requirement() {
+    // All the peers share this machine. Occupy the only allowed UDP port
+    // in both directions. TCP is still available for an automatic link.
+    let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    for forced in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"through the helper");
+        let mut copy = command_with_ports(&fake_rsh(&t), &t, false, &port.to_string());
+        copy.env_remove("SYQ_TEST_REQUIRE_TCP").args([
+            "--data-via",
+            "relay@127.0.0.1",
+            "--link",
+            "src->relay@127.0.0.1,transport=ssh",
+        ]);
+        if forced {
+            copy.args(["--link", "relay@127.0.0.1->dst,transport=udp"]);
+        }
+        let out = copy.args(paths(&t, false)).run().unwrap();
+        if forced {
+            assert!(!out.status.success());
+            assert!(!t.path("dst").exists());
+        } else {
+            assert_output_ok(&out);
+            assert_same_tree(&t.path("src"), &t.path("dst"));
+            let log = stderr_of(&out);
+            assert!(
+                log.contains("data link between relay@127.0.0.1 and 127.0.0.1: encrypted TCP"),
+                "{log}"
+            );
+        }
     }
 }

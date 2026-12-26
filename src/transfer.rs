@@ -9631,6 +9631,9 @@ fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {
 }
 
 fn remote_data_transport(spec: &RemoteSpec) -> &'static str {
+    if spec.file_path.is_some() {
+        return "explicit data path";
+    }
     match spec.data_transport() {
         DataTransport::EncryptedTcp => "encrypted TCP",
         DataTransport::UnencryptedTcp => "unencrypted TCP",

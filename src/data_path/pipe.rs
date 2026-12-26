@@ -1,6 +1,6 @@
-//! One duplex link. SSH already provides authentication. TCP uses the same
-//! authenticated records as a native data connection, with a new key for
-//! each attempt. A forwarded connection also has an end-to-end record layer.
+//! One duplex link. UDP authenticates every packet. TCP and separate SSH
+//! logins use authenticated records. Each attempt has a fresh key, and a
+//! forwarded connection also has an end-to-end record layer.
 use crate::{
     bwlimit::BandwidthLimit,
     tcp_records::{random_bytes, Cipher, RecordReader, RecordWriter, KEY_LEN, RECORD_MAX},
@@ -13,6 +13,7 @@ use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use syq_proto::udp;
 
 pub(super) type Input = Box<dyn Read + Send>;
 pub(super) type Output = Box<dyn Write + Send>;
@@ -40,6 +41,9 @@ pub(crate) struct Lifetime {
     pub(super) logins: Vec<Login>,
     pub(super) sockets: Vec<TcpStream>,
     pub(super) handoff: Option<UnixStream>,
+    // Dropping the client or listener stops its reactor, including when
+    // the reader and writer have been handed off to the pump threads.
+    udp: Option<(udp::Stream, Box<dyn Send>)>,
 }
 impl Drop for Lifetime {
     fn drop(&mut self) {
@@ -118,6 +122,13 @@ impl Pipe {
         Ok(pipe)
     }
 
+    pub(super) fn udp(stream: udp::Stream, owner: impl Send + 'static) -> Self {
+        let (reader, writer) = stream.clone().split();
+        let mut pipe = Self::plain(reader, writer);
+        pipe.lifetime.udp = Some((stream, Box::new(owner)));
+        pipe
+    }
+
     pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
         self.input = Box::new(RecordReader::new(
             self.input,
@@ -132,6 +143,9 @@ impl Pipe {
 
     pub(super) fn paced(mut self, rate: u64) -> Self {
         if rate != 0 {
+            if let Some((stream, _)) = &self.lifetime.udp {
+                stream.send_once();
+            }
             self.output = Box::new(Paced {
                 inner: self.output,
                 budget: BandwidthLimit::new(rate),
@@ -141,6 +155,9 @@ impl Pipe {
     }
 
     pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {
+        if let Some((stream, _)) = &self.lifetime.udp {
+            stream.set_read_deadline(value.map(|after| Instant::now() + after));
+        }
         if let Some(deadline) = &self.login_deadline {
             *deadline.lock().unwrap() = value.map(|after| Instant::now() + after);
         }
