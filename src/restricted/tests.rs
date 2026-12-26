@@ -15587,7 +15587,11 @@ fn a_new_file_sent_again_under_a_grant_is_the_one_published_before() {
                 assume_lacking(&authority, true, false);
             }
             let (new, foreign) = (target.join("new"), target.join("foreign"));
-            look_up_for_planner(&authority, &mut authority.test_ops(), &[new.clone()]);
+            look_up_for_planner(
+                &authority,
+                &mut authority.test_ops(),
+                std::slice::from_ref(&new),
+            );
             fs::write(&foreign, b"new").unwrap();
             let put = |path: &Path| {
                 let mut request = small_put_with(path, proto::TargetCondition::Absent);
