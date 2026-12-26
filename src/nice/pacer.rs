@@ -91,7 +91,7 @@ const TAKEN: f64 = 0.7;
 const FURTHER: f64 = 4.0;
 /// It takes only such a part of what others leave at once. If several nice copies all took all
 /// of it, each would then give way to the others, over and over.
-const STEP: f64 = 0.2;
+const STEP: f64 = 0.15;
 /// Many take long to get faster. Once they have come or got faster by so much, it goes on
 /// leaving them that room until so many readings in a row have not shown them faster.
 const FASTER: f64 = 0.01;
@@ -364,9 +364,11 @@ impl Port {
             // What its transport still had goes out first. Until then, others have no room.
             return;
         }
+        // It can only leave them what it has.
+        let has_some = OVERHEAD * ours > PRESENT * self.speed;
         self.room = match self.room {
             Some(room) if are_faster && is_full && more > TAKEN * self.left => Some(FURTHER * room),
-            Some(_) if seem_faster || self.waited < PATIENCE => Some(ROOM),
+            Some(_) if has_some && (seem_faster || self.waited < PATIENCE) => Some(ROOM),
             // They have what they want for now.
             Some(_) => None,
             None if !is_full => None,
@@ -386,13 +388,16 @@ impl Port {
         }
         let own = f64::max(OVERHEAD * ours, OWN * self.speed);
         self.left = self.room.unwrap_or(0.0) * own;
-        let mut more = (FILLED * self.speed - all - self.left) / OVERHEAD;
-        if more > 0.0 && self.next_room > 0 {
-            more *= STEP;
+        let mut free = (FILLED * self.speed - all - self.left) / OVERHEAD;
+        if free > 0.0 {
+            // It may have sent less than it was allowed, for a moment or now and then.
+            let had = (self.most - ours).clamp(0.0, free);
+            free = had + STEP * (free - had);
         }
-        // It can have all if nobody else is there.
-        let is_alone = self.room.is_none() && others < PRESENT * self.speed;
-        self.most = if is_alone { f64::INFINITY } else { ours + more };
+        // It can have all if nobody else is there. But they may only pause.
+        let is_alone = self.room.is_none() && self.waited == PATIENCE;
+        let is_alone = is_alone && others < PRESENT * self.speed;
+        self.most = if is_alone { f64::INFINITY } else { ours + free };
     }
 }
 

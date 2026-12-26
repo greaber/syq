@@ -91,9 +91,10 @@ connection. So keep in mind:
 - If the tightest spot is the network card of the sending computer, as on many
   servers, the copy watches how much that card sends in all. This works only on
   Linux, if all of the copy goes through one card, and if that card's speed is
-  known, which it often isn't in virtual machines. Otherwise the copy takes as much
-  as any other there. Several nice copies at one card make room for each other as
-  well, and leave about a tenth of it unused.
+  known, which it often isn't in virtual machines. It doesn't work for uploads over
+  SSH with `ProxyJump` or `ProxyCommand`. Otherwise the copy takes as much as any
+  other there. Several nice copies at one card make room for each other as well, and
+  leave about a tenth of it unused.
 - Where the speed of the network changes all the time, as over some wireless
   networks, it doesn't use all that is left. On networks of several gigabits per
   second, it can also be slower than an ordinary copy, above all over SSH, since a

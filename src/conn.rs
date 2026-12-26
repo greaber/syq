@@ -5110,8 +5110,9 @@ impl RemoteSpec {
         budget: &std::sync::Arc<crate::bwlimit::transport::Budget>,
     ) {
         use std::net::ToSocketAddrs as _;
-        let (host, budget) = (self.connections.host(), budget.clone());
+        let (connections, budget) = (self.connections.clone(), budget.clone());
         let tell = move || {
+            let host = connections.host();
             let there = host.and_then(|host| (host, 0).to_socket_addrs().ok());
             budget.sends_to(there.into_iter().flatten().map(|there| there.ip()));
         };

@@ -591,11 +591,47 @@ fn others_at_the_same_interface_get_what_they_want() {
                     steady,
                     ..line.clone()
                 };
-                let (ours, others) = line.run(100, None, 60).of(20..60);
+                let parts = line.run(100, None, 60);
+                let others = parts.others(5..60);
                 assert!(others > 0.99 * steady, "{others:.3} {steady} {shown}");
-                let rest = ours / (0.97 - steady);
+                let rest = parts.ours(20..60) / (0.97 - steady);
                 assert!(rest > 0.6, "{rest:.3} {steady} {shown}");
             }
+        }
+    }
+}
+
+/// They may need only a part from the beginning. Then it does not take the rest step by step.
+#[test]
+fn a_copy_starts_fast_beside_others_at_the_same_interface() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 2)] {
+        for (steady, counts_every) in [(0.1, 1), (0.1, 1000), (0.5, 1), (0.5, 1000)] {
+            let line = Line {
+                steady,
+                counts_every,
+                connections: Some(16.0),
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let ours = line.run(100, None, 3).ours(1..3);
+            assert!(ours > 0.8 * (0.97 - steady), "{ours:.3} {line:?}");
+        }
+    }
+}
+
+/// Like downloads one after another. It does not take all back as soon as they pause.
+#[test]
+fn others_that_come_and_go_get_most_of_what_they_want() {
+    let spells: Vec<_> = (1..6).map(|n| 10.0 * f64::from(n)).collect();
+    let spells: Vec<_> = spells.iter().map(|at| (*at, at + 5.0)).collect();
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 10)] {
+        for counts_every in [1, 1000] {
+            let line = Line {
+                counts_every,
+                connections: Some(16.0),
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let others = line.beside(&spells).run(100, None, 60).others(10..60);
+            assert!(others > 0.55 * 0.5, "{others:.3} {line:?}");
         }
     }
 }
@@ -606,7 +642,7 @@ fn others_at_the_same_interface_get_what_they_want() {
 fn others_at_the_same_interface_get_faster_at_their_own_pace() {
     for (megabits, round_trip) in [(200.0, 60), (1000.0, 10), (1000.0, 60)] {
         for (connections, claims, counts_every) in
-            [(8.0, 1.0, 1), (32.0, 1.0, 1000), (32.0, 1.02, 1)]
+            [(8.0, 1.0, 1), (32.0, 1.0, 1000), (32.0, 1.035, 1)]
         {
             let line = Line {
                 connections: Some(connections),
@@ -817,9 +853,17 @@ fn a_copy_with_pauses_takes_back_what_others_leave() {
             ..Line::new(1000.0, 10, 100.0)
         };
         let ours = |line: Line| line.run(100, None, 80).ours(40..80);
-        let beside = ours(line.beside(&[(10.0, 20.0)]));
-        let alone = ours(line.clone());
-        assert!(beside > 0.95 * alone, "{beside:.2} {alone:.2} {line:?}");
+        let line = line.beside(&[(10.0, 20.0)]);
+        let light = ours(Line {
+            steady: 0.03,
+            ..line.clone()
+        });
+        let beside = ours(line.clone());
+        let alone = ours(line.beside(&[]));
+        let log = format!("{light:.2} {beside:.2} {alone:.2} {line:?}");
+        assert!(beside > 0.95 * alone, "{log}");
+        // Those that go on sending a little do not hold it up after each pause.
+        assert!(light > 0.8 * alone, "{log}");
     }
 }
 
