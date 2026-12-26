@@ -638,7 +638,7 @@ pub(super) fn lookup_prune_aliases(
             if let Some(entry) = entry {
                 let identity = (entry.dev, entry.ino);
                 if candidates.contains(&identity) {
-                    aliases.insert(identity, walk.seen[*path]);
+                    note_alias(&mut aliases, identity, walk.seen[*path]);
                 } else {
                     unexplained.push(*path);
                 }
@@ -650,17 +650,30 @@ pub(super) fn lookup_prune_aliases(
     // an inode number of its own. Then the names have to tell.
     if !unexplained.is_empty() {
         let mut alike = super::spelling::Alike::new();
-        let claims: std::collections::HashMap<_, _> = unexplained
-            .iter()
-            .map(|path| (alike.path(path), walk.seen[*path]))
-            .collect();
+        let mut claims = std::collections::HashMap::new();
+        for path in unexplained {
+            note_alias(&mut claims, alike.path(path), walk.seen[path]);
+        }
         for extra in &walk.entries {
             if let Some(claim) = claims.get(&alike.path(&extra.path)) {
-                aliases.insert((extra.dev, extra.ino), *claim);
+                note_alias(&mut aliases, (extra.dev, extra.ino), *claim);
             }
         }
     }
     Ok(aliases)
+}
+
+/// The sources can claim one entry under several names. If one of them is no
+/// directory's, that one counts: then all that is beneath the entry stays.
+fn note_alias<Key: Eq + std::hash::Hash>(
+    aliases: &mut std::collections::HashMap<Key, Claim>,
+    entry: Key,
+    claim: Claim,
+) {
+    let known = aliases.entry(entry).or_insert(claim);
+    if *known == Claim::Dir {
+        *known = claim;
+    }
 }
 
 pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
