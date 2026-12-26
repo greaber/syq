@@ -873,9 +873,11 @@ pub struct FsOps {
     /// remembered by (`stages`).
     stage_connection: u64,
     stop: Stop,
-    /// A Finalize was answered as one that already published its file,
-    /// since `take_finalize_repeated`.
-    finalize_repeated: bool,
+    /// The files of a request, by their places in it, that were answered as ones
+    /// which an earlier request already published.
+    repeated: Vec<usize>,
+    /// The grant that this receiver serves keeps existing files.
+    pub(crate) grant_keeps_files: bool,
     comparison_window: Option<ComparisonWindow>,
     /// How long the next small-file read may take (`Conn::limit_small_read`).
     pub(crate) small_read_limit: Option<std::time::Duration>,
@@ -1308,10 +1310,11 @@ impl FsOps {
         self.deletions = Some(crate::deletion::Batch::until(stop));
     }
 
-    /// Whether a Finalize was answered as one that already published its
-    /// file since this was last asked: it changed nothing.
-    pub(crate) fn take_finalize_repeated(&mut self) -> bool {
-        std::mem::take(&mut self.finalize_repeated)
+    /// Which files of the last request, by their places in it, a Finalize or a
+    /// small-file batch was answered for as already published: it changed nothing
+    /// about them.
+    pub(crate) fn take_repeated(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.repeated)
     }
 
     fn observed_payload_hash(&self, bytes: &[u8]) -> ContentDigest {
@@ -1406,7 +1409,8 @@ impl FsOps {
             whole_unit_writes: false,
             stage_connection: stages::new_connection(),
             stop: Stop::default(),
-            finalize_repeated: false,
+            repeated: Vec::new(),
+            grant_keeps_files: false,
             comparison_window: None,
             small_read_limit: None,
             read_buffer: None,

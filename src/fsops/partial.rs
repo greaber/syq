@@ -4033,7 +4033,7 @@ impl FsOps {
         let (held, finalizing) = match stages::finalize(held_for) {
             Some(stages::Found::Held(held, finalizing)) => (*held, finalizing),
             Some(stages::Found::Published(identity)) => {
-                self.finalize_repeated = true;
+                self.repeated.push(0);
                 return Ok(identity);
             }
             None => return Err(stages::not_held(&target.label)),
@@ -4441,6 +4441,7 @@ impl FsOps {
         let _handling = self
             .operation
             .span(crate::transfer_observations::Stage::Handling);
+        self.repeated.clear();
         if self.stream_ticket.is_some() {
             let result = match req {
                 Request::BindStream(Some((ticket, settings))) => self

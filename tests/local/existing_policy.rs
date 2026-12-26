@@ -732,6 +732,76 @@ fn a_protected_new_inplace_file_survives_a_lost_worker_connection() {
     }
 }
 
+/// An upload of new files loses a connection after the receiver published some of
+/// them and before its answer arrived. They are sent again, and count as copied: they
+/// are neither in the copy's way nor files that it is to keep.
+#[cfg(debug_assertions)]
+#[test]
+fn files_whose_answer_was_lost_are_not_in_the_way_when_sent_again() {
+    // In batches, and in ranges, where each file is finished by a request of its own.
+    for (request, files, size, tuning) in [
+        ("put-small-batch", 600, 20, "batch-files=200"),
+        ("finalize", 8, 3 << 20, "copy-path=ranges"),
+    ] {
+        for policy in ["error", "error-if-different", "keep"] {
+            for tcp in [false, true] {
+                let case = format!("{request} {policy} tcp={tcp}");
+                let t = Tmp::new();
+                let name = |n: usize| format!("d{}/file{n}", n % 3);
+                let contents = |n: usize| prng(size, n as u64 + 1);
+                for n in 0..files {
+                    write(&t.path("src").join(name(n)), &contents(n));
+                }
+                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+                command
+                    .args(["cp", "--no-progress", "--rsh"])
+                    .arg(fake_rsh(&t))
+                    .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+                    .arg(format!("--if-exists={policy}"))
+                    .args(["--performance-tuning", &format!("workers=2,{tuning}")])
+                    .args(["--results", &t.s("results")])
+                    .args(["--srcs-in", &t.s("src"), "--to", "127.0.0.1"])
+                    .args(["--into", &t.s("dst")])
+                    .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                    .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                    .env("XDG_CONFIG_HOME", t.path("config"))
+                    .env("XDG_CACHE_HOME", t.path("cache"))
+                    .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
+                    .env("SYQ_TEST_DROP_MARKER", t.path("dropped"));
+                if tcp {
+                    command.args(["--tcp-ports", EPHEMERAL_TCP_PORTS]);
+                } else {
+                    command.arg("--no-tcp");
+                }
+                let out = command.run().unwrap();
+                assert!(t.path("dropped").exists(), "{case}: {out:?}");
+                assert_output_ok(&out);
+                let stderr = stderr_of(&out);
+                assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
+                assert!(!stderr.contains("appeared during"), "{case}: {stderr}");
+                for n in 0..files {
+                    let copy = read(&t.path("dst").join(name(n)));
+                    assert!(copy == contents(n), "{case}: {}", name(n));
+                }
+                assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
+                let results = fs::read_to_string(t.path("results")).unwrap();
+                let records = results
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect::<Vec<_>>();
+                let copied = |record: &&serde_json::Value| {
+                    record["action"] == "transfer_file" && record["disposition"] == "succeeded"
+                };
+                assert_eq!(records.iter().filter(copied).count(), files, "{case}");
+                let summary = records.last().unwrap();
+                assert_eq!(summary["files_transferred"], files, "{case}: {summary}");
+                assert_eq!(summary["files_excluded"], 0, "{case}: {summary}");
+                assert_eq!(summary["errors"], 0, "{case}: {summary}");
+            }
+        }
+    }
+}
+
 /// A hard link is made under the conditions its name would be published
 /// under as a file: under the error policies, a name that appears after the
 /// scan is refused rather than replaced, while the default policy replaces
