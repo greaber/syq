@@ -663,6 +663,99 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_async_mapping_preserves_callback_timeout(self):
+        import asyncio
+        from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+        async def test():
+            client = syq.AsyncClient(executable=self.binary, env=self.env)
+            for timeout, failure in (
+                (None, TimeoutError("application deadline")),
+                (10, TimeoutError("application deadline")),
+                (10, FuturesTimeoutError("worker deadline")),
+            ):
+                with self.subTest(timeout=timeout, failure=failure):
+                    async def produce(out):
+                        await out.write(b"unfinished")
+                        raise failure
+
+                    entry = syq.MappingEntry(syq.StreamSource(produce), "output")
+                    with self.assertRaises(type(failure)) as caught:
+                        await client.cp(mapping=[entry], into=self.root, timeout=timeout)
+                    self.assertIs(caught.exception, failure)
+                    self.assertFalse((self.root / "output").exists())
+
+        asyncio.run(test())
+
+    def test_async_mapping_deadline_drains_the_copy_worker(self):
+        import asyncio
+        import subprocess
+
+        async def test():
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda loop, context: errors.append(context))
+            client = syq.AsyncClient(executable=self.binary, env=self.env, timeout=0)
+
+            async def produce(out):
+                await asyncio.Event().wait()
+
+            entry = syq.MappingEntry(syq.StreamSource(produce), "output")
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                await client.cp(mapping=[entry], into=self.root)
+            self.assertEqual(caught.exception.timeout, 0)
+
+        errors = []
+        asyncio.run(test())
+        self.assertEqual(errors, [])
+        self.assertFalse((self.root / "output").exists())
+
+    def test_caller_cancellation_during_mapping_deadline_cleanup(self):
+        import asyncio
+        import concurrent.futures
+        import subprocess
+        from unittest.mock import patch
+
+        async def test():
+            loop = asyncio.get_running_loop()
+            client = syq.AsyncClient(executable=self.binary, env=self.env, timeout=0)
+            entry = syq.MappingEntry(syq.StreamSource(lambda out: None), "output")
+
+            def worker(client, argv, *, callbacks, **options):
+                # Queue cancellation after the deadline fires but before
+                # the worker reports its own cancelled callback.
+                if callbacks._cancelled.wait(3) and cancel_copy:
+                    loop.call_soon_threadsafe(copy.cancel)
+                raise concurrent.futures.CancelledError()
+
+            with patch.object(syq.Client, "_typed", worker):
+                for cancel_copy in (False, True):
+                    with self.subTest(cancel_copy=cancel_copy):
+                        copy = asyncio.create_task(client.cp(mapping=[entry], into=self.root))
+                        expected = asyncio.CancelledError if cancel_copy else subprocess.TimeoutExpired
+                        with self.assertRaises(expected):
+                            await copy
+
+        asyncio.run(test())
+
+    def test_interrupted_mapping_wait_aborts_the_worker_before_close(self):
+        import asyncio
+        from unittest.mock import patch
+
+        aborted = []
+
+        def worker(client, argv, *, callbacks, **options):
+            aborted.append(callbacks._cancelled.wait(3))
+
+        async def test():
+            client = syq.AsyncClient(executable=self.binary, env=self.env)
+            entry = syq.MappingEntry(syq.StreamSource(lambda out: None), "output")
+            with patch.object(syq.Client, "_typed", worker), patch("asyncio.wait", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    await client.cp(mapping=[entry], into=self.root)
+
+        asyncio.run(test())
+        self.assertEqual(aborted, [True])
+
     def test_async_pairs_leave_the_application_executor_free(self):
         import asyncio
         from concurrent.futures import ThreadPoolExecutor

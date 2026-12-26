@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 import inspect
 import io
 import os
@@ -20,10 +21,27 @@ from .errors import SyqInvocationError, SyqProtocolError
 from .models import MappingEntry
 
 _MAX_CONCURRENCY = 256
+# These are three distinct exceptions on Python 3.10.
+_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError, FuturesTimeoutError)
 
 
 def _async(function) -> bool:
     return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(getattr(function, "__call__", None))
+
+
+async def _run_callback(function, *args):
+    try:
+        await function(*args)
+    except _TIMEOUT_ERRORS as error:
+        # asyncio can translate or copy timeouts across futures. Callback
+        # return values are unused, so carry the original as the result.
+        return error
+
+
+def _check_callback(task):
+    error = task.result()
+    if error is not None:
+        raise error
 
 
 def _capacity(entries: dict[int, MappingEntry]) -> int:
@@ -204,7 +222,7 @@ class Callbacks:
                     # The callback may have failed while its worker was
                     # blocked on a pipe. Interrupt that I/O immediately.
                     try:
-                        task.result()
+                        _check_callback(task)
                     except _TransferError:
                         pass
                     except BaseException as error:
@@ -212,7 +230,7 @@ class Callbacks:
                             self._fail(error)
                 task.add_done_callback(done)
                 payload.serve()
-            return task.result()
+            _check_callback(task)
         finally:
             with self._lock:
                 self._async_tasks.discard(task)
@@ -228,7 +246,7 @@ class Callbacks:
                 view = AsyncPayload(stream)
                 async def invoke():
                     return await function(view)
-                self.wait_async(invoke(), view)
+                self.wait_async(_run_callback(invoke), view)
             else:
                 result = function(stream)
                 if inspect.isawaitable(result):
