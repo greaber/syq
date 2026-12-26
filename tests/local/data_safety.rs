@@ -578,7 +578,7 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
 }
 
 /// As above, with one directory mounted in several places of the destination. What is
-/// extra still goes, there and elsewhere.
+/// extra still goes, but not another link of a copied file there.
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
@@ -628,7 +628,6 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                     write(&real.join("old"), b"extra");
                     write(&t.path("d/c/FOO"), b"extra");
                     if run == "second" {
-                        // Another link of what the copy put there is extra as well.
                         fs::hard_link(real.join("one"), real.join("link")).unwrap();
                     }
                     let mut args = args.clone();
@@ -639,7 +638,11 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                     let Some(out) = with_mounts(&t, &user, &mounts, &args) else {
                         return;
                     };
-                    assert!(out.status.success(), "{run} {args:?}, {mounts:?}: {out:?}");
+                    // In itself, the destination has its mount point, which cannot go.
+                    let busy = places.len() == 1 && run != "preview";
+                    let status = if busy { 23 } else { 0 };
+                    assert_eq!(out.status.code(), Some(status), "{run} {args:?}: {out:?}");
+                    assert_eq!(stderr_of(&out).contains("busy"), busy, "{out:?}");
                     if run == "preview" {
                         let text = String::from_utf8_lossy(&out.stdout);
                         let deletes = |name: &str| {
@@ -652,7 +655,7 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                         continue;
                     }
                     let left = ["one", "two", "old", "link"].map(|name| real.join(name).exists());
-                    let expected = [true, true, false, false];
+                    let expected = [true, true, false, run == "second"];
                     assert_eq!(left, expected, "{run} {args:?}, {mounts:?}: {out:?}");
                     let left = ["foo", "FOO"].map(|name| t.path("d/c").join(name).exists());
                     assert_eq!(left, [true, false], "{run} {args:?}, {mounts:?}: {out:?}");
