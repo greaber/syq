@@ -44,6 +44,12 @@ const SETTLED: i64 = 10;
 /// Seconds by which an upload's Last-Modified time may lie outside the time
 /// from just before its request to its response, by the service's clock.
 const SKEW: i64 = 2;
+/// Seconds after the last change that a file's times show for which another one
+/// may not show. A program that writes to a mapping of a file sets its times when
+/// it first changes a page, and again only once that page was written to the
+/// disk, which Linux begins after 30 seconds. This is twice that. On tmpfs, no
+/// such write ever sets them.
+const WRITTEN_BACK: i64 = 60;
 /// Days after which a record that no copy used is dropped.
 const KEEP_DAYS: u16 = 90;
 /// Fewer objects than this are not worth a listing, which costs about as
@@ -94,7 +100,8 @@ pub(super) fn can_be_md5(etag: &str) -> bool {
     let etag = etag.trim_matches('"').as_bytes();
     etag.len() == 32 && etag.iter().all(u8::is_ascii_hexdigit)
 }
-/// A local file as it is now: any change gives it another time of change.
+/// A local file as it is now: a change gives it another time of change, if it is
+/// old enough ([`WRITTEN_BACK`]).
 type FileId = [u8; 16];
 fn file_id(file: &RootMetadata) -> FileId {
     let mut hasher = blake3::Hasher::new();
@@ -105,6 +112,14 @@ fn file_id(file: &RootMetadata) -> FileId {
     hasher.update(&file.mtime_nsec.to_le_bytes());
     hasher.update(&file.ctime_nsec.to_le_bytes());
     first(hasher.finalize())
+}
+/// Seconds by which a test lets a copy take itself to start later.
+fn later() -> i64 {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var_os("SYQ_TEST_S3_LATER") {
+        return seconds.to_str().unwrap().parse().unwrap();
+    }
+    0
 }
 fn has_etag(object: &Object) -> bool {
     !object.etag.trim_matches('"').is_empty()
@@ -534,7 +549,7 @@ impl Seen {
             shown: AtomicUsize::new(0),
             opened: (
                 Instant::now(),
-                time::OffsetDateTime::now_utc().unix_timestamp(),
+                time::OffsetDateTime::now_utc().unix_timestamp() + later(),
             ),
         }
     }
@@ -660,7 +675,7 @@ impl Seen {
         let began = clock.saturating_sub(opened.elapsed().as_secs() as i64 + 1);
         if record.modified != 0
             && began >= record.modified.saturating_add(SETTLED)
-            && now >= file.ctime.max(file.mtime).saturating_add(SKEW + 1)
+            && now >= file.ctime.max(file.mtime).saturating_add(WRITTEN_BACK)
         {
             self.add(Record {
                 file: Some(file_id(file)),

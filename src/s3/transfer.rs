@@ -6620,7 +6620,7 @@ mod tests {
         seen.save();
         assert_eq!(expected("--prune").await.0, 20);
         // Another one has found that some have the contents of their objects.
-        let seen = super::super::seen::Seen::open_in(records, "bucket").later(60);
+        let seen = super::super::seen::Seen::open_in(records, "bucket").later(120);
         for source in &plan[280..290] {
             let object = Object {
                 key: source.key.clone(),

@@ -343,9 +343,15 @@ with one HEAD request for the bucket itself.
   usually have no [stored hash](integrity-checking.md).
 
   Comparing takes reading the file. On the same machine, syq reads a large file
-  again only after it changed. Elsewhere, such as in a new container, each copy
-  reads it. To avoid that, copy once with `--copy-metadata=mtime`: after that,
-  the times match.
+  again only if its size or times have changed, or if it was less than a minute
+  old when syq last compared it. Elsewhere, such as in a new container, each
+  copy reads it. To avoid that, copy once with `--copy-metadata=mtime`: after
+  that, the times match.
+
+  Some programs, such as some databases, change files through a memory mapping.
+  That can leave a file's size and times as they are, and always leaves the
+  times on tmpfs. Syq then takes the file to be unchanged. Use `--compare hash`
+  for such files.
 
   Syq doesn't need a request for each file to find this out. It goes by the
   bucket listing, and by what earlier copies on the same machine found. This
