@@ -572,10 +572,14 @@ impl FileSession {
                     "stream completion length mismatch"
                 );
                 if let Some(destination) = &stream.destination {
-                    if destination.sparse {
-                        // All workers, including separate logins, have finished.
-                        crate::sparse::finish_stream(&stream.file, *size, &check_cancelled)?;
-                    }
+                    // All workers, including separate logins, have finished.
+                    // Reclaim gaps only if this stage is going to be published.
+                    let finish_sparse = || -> Result<()> {
+                        if destination.sparse {
+                            crate::sparse::finish_stream(&stream.file, *size, &check_cancelled)?;
+                        }
+                        Ok(())
+                    };
                     let protected = matches!(
                         destination.metadata.if_exists,
                         Some(crate::cli::IfExists::ErrorIfDifferent | crate::cli::IfExists::Error)
@@ -625,6 +629,7 @@ impl FileSession {
                                 // that file, and only that one. Taking that
                                 // file's mode, it keeps the set-ID bits its
                                 // owner and group allow.
+                                finish_sparse()?;
                                 stream.file.sync_all()?;
                                 let replaced = (flags & crate::proto::flags::MODE == 0)
                                     .then(|| crate::fsops::Replaced::from(&current));
@@ -648,6 +653,7 @@ impl FileSession {
                         slot.take();
                         return Ok(Response::Ok);
                     }
+                    finish_sparse()?;
                     let base = match destination.source_meta.clone() {
                         Some(mut meta) => {
                             meta.mode = destination.mode;
@@ -894,8 +900,8 @@ pub(crate) struct FileWorker {
     write: bool,
     settings: Settings,
     /// Only the producer knows the length, and only once all input has arrived.
-    #[cfg(not(target_os = "macos"))]
-    sparse_end: std::sync::atomic::AtomicU64,
+    #[cfg(target_os = "linux")]
+    trailing: std::sync::Mutex<std::ops::Range<u64>>,
     #[cfg(target_os = "macos")]
     growth: crate::sparse::Growth,
 }
@@ -913,8 +919,8 @@ impl FileWorker {
             file: if write { opened_apart(file)? } else { file },
             write,
             settings,
-            #[cfg(not(target_os = "macos"))]
-            sparse_end: Default::default(),
+            #[cfg(target_os = "linux")]
+            trailing: Default::default(),
             #[cfg(target_os = "macos")]
             growth: Default::default(),
         })
@@ -925,14 +931,17 @@ impl FileWorker {
         if !self.write {
             return Ok(());
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         if self.settings.sparse {
             // A trailing hole must count towards the length checked at
             // Finish. Never truncate another worker's later range.
-            let end = self.sparse_end.load(std::sync::atomic::Ordering::Relaxed);
-            crate::sparse::HoleWrite::Punch
-                .writer(&self.file)
-                .reach(end)?;
+            let gap = self.trailing.lock().unwrap().clone();
+            if !gap.is_empty() && self.file.metadata()?.len() < gap.end {
+                self.file.write_all_at(&[0], gap.end - 1)?;
+                // Release the marker's block where possible. Only this
+                // worker's own skipped bytes are known to be zeros.
+                crate::sparse::make_hole(&self.file, gap.start, gap.end, gap.end)?;
+            }
         }
         crate::fsops::check_destination_writes(&self.file, std::path::Path::new("stream"))
     }
@@ -986,17 +995,22 @@ impl FileWorker {
     fn write_sparse(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
         // Each range belongs to one worker, once, in a fresh stage.
         let plan = crate::sparse::plan(&self.file, data, offset, false)?;
-        let end = offset + data.len() as u64;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             plan.apply(&self.file)?;
-            self.sparse_end
-                .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
+            let gap = plan.trailing_gap();
+            let mut last = self.trailing.lock().unwrap();
+            if last.end == offset && gap.start == offset {
+                last.end = gap.end;
+            } else if last.end < gap.end {
+                *last = gap;
+            }
         }
         #[cfg(target_os = "macos")]
         {
             // APFS can allocate a preceding hole on growth. Grow first,
             // then punch, and reclaim earlier trailing holes as we go.
+            let end = offset + data.len() as u64;
             let mut writer = crate::sparse::HoleWrite::Punch.writer(&self.file);
             self.growth.write(&mut writer, offset..end, |writer| {
                 writer.reach(end)?;
@@ -1013,8 +1027,51 @@ mod tests {
     use crate::{descriptor_broker::DescriptorSessionSlot, proto::Request};
 
     #[test]
+    fn sparse_stream_of_short_zero_pieces_keeps_length_without_allocating_the_tail() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("stage");
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let worker = FileWorker::new(
+            file.try_clone().unwrap(),
+            true,
+            Settings {
+                sparse: true,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let size = 64 << 10;
+        for offset in (0..size).step_by(512) {
+            worker.write_sparse(&[0; 512], offset).unwrap();
+        }
+        worker.check_writes().unwrap();
+        crate::sparse::finish_stream(&file, size, || Ok(())).unwrap();
+        file.sync_all().unwrap();
+        drop((worker, file));
+        let metadata = std::fs::metadata(path).unwrap();
+        assert_eq!(metadata.len(), size);
+        assert!(
+            metadata.blocks() * 512 < size / 4,
+            "{} blocks",
+            metadata.blocks()
+        );
+    }
+
+    #[test]
     fn sparse_stream_reclaims_another_workers_trailing_hole_and_short_pieces() {
-        let file = tempfile::tempfile().unwrap();
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("stage");
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         let worker = || {
             FileWorker::new(
                 file.try_clone().unwrap(),
@@ -1028,7 +1085,7 @@ mod tests {
         };
         let (first, second) = (worker(), worker());
         let hole = 4 << 20;
-        // Model XFS reserving the next extent beyond a growing file's EOF.
+        // Model an unwritten reservation entirely inside the final file.
         #[cfg(target_os = "linux")]
         if crate::fsops::file_system_of(&file).unwrap().magic()
             == syq_rooted::fs_caps::XFS_SUPER_MAGIC
@@ -1036,9 +1093,7 @@ mod tests {
             use std::os::fd::AsRawFd;
             // SAFETY: the live temporary file is writable and the range fits off_t.
             assert_eq!(
-                unsafe {
-                    libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, hole as i64)
-                },
+                unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, (hole + (1 << 20) + 3) as i64) },
                 0
             );
         }
@@ -1055,6 +1110,8 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), size);
         crate::sparse::finish_stream(&file, size, || Ok(())).unwrap();
         file.sync_all().unwrap();
+        drop((first, second, file));
+        let file = File::open(path).unwrap();
         let allocated = file.metadata().unwrap().blocks() * 512;
         assert!(allocated < size / 8, "{allocated} bytes still allocated");
         let mut contents = vec![1; size as usize];

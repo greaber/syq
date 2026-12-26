@@ -563,8 +563,7 @@ pub(crate) fn write_at(
 
 /// All workers have stopped growing this private stage. XFS can leave
 /// speculative, unwritten extents inside it when later writes extend EOF.
-/// Only XFS needs this pass on Linux. Its extent map distinguishes those
-/// gaps from data, including dirty pages that have not reached disk yet.
+/// Only XFS needs this pass on Linux.
 #[cfg(target_os = "linux")]
 pub(crate) fn finish_stream(
     file: &File,
@@ -574,6 +573,9 @@ pub(crate) fn finish_stream(
     if crate::fsops::file_system_of(file)?.magic() != syq_rooted::fs_caps::XFS_SUPER_MAGIC {
         return Ok(());
     }
+    // Finish writeback and extent conversion before relying on the map.
+    // The usual sync before publication also covers the punches below.
+    file.sync_data()?;
     let mut offset = 0;
     while offset < size {
         check()?;
@@ -715,6 +717,17 @@ pub(crate) fn plan<'a>(
 }
 
 impl Planned<'_> {
+    /// Bytes skipped at the end of a new, growing stream range.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn trailing_gap(&self) -> std::ops::Range<u64> {
+        let written = match self.requests.last() {
+            Some(Request::Write(range)) => range.end,
+            Some(Request::Punch(range)) => range.start,
+            None => 0,
+        };
+        self.offset + written as u64..self.offset + self.data.len() as u64
+    }
+
     /// Make the planned requests, in order.
     pub(crate) fn apply(&self, file: &File) -> io::Result<()> {
         self.apply_counted(file).map(|_| ())

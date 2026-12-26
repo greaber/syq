@@ -649,9 +649,12 @@ file, including downloads from S3 and copies from a pipe or descriptor. Syq
 doesn't reserve space for the whole file up front. The destination filesystem
 must support holes, or the copy can fail. Short or unaligned runs can still take
 up space, and blocks cloned from an existing file can keep their allocation.
-Files that syq skips keep their existing layout. On a Mac, syq checks written
-blocks again at the end of a descriptor copy to free space allocated as the
-file grew.
+Files that syq skips keep their existing layout.
+
+At the end of a descriptor copy, syq frees space allocated as the file grew.
+On a Mac this can mean reading the file again. On XFS, syq checks for
+unwritten gaps and frees them one by one. Older kernels can fill some of
+these gaps with zeros, which still take up space.
 
 Both options work on files here or on an SSH server. Neither applies to the
 descriptor itself, to stream mappings or to copies between buckets.
