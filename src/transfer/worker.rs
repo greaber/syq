@@ -2430,6 +2430,10 @@ impl Worker {
         }
 
         let job = self.job(idx);
+        if job.inplace {
+            // An earlier attempt can have held back another one.
+            self.sched.jobs.lock().unwrap().hold_back(idx, None);
+        }
         if job.comparison != RangeComparison::Off {
             // A source-change retry chooses its policy again from current facts.
             self.sched.jobs.lock().unwrap()[idx].comparison = RangeComparison::Off;
@@ -2469,7 +2473,8 @@ impl Worker {
             // the length that the source has now.
             let finish_match = |worker: &mut Self| {
                 if job.wrote_in_place {
-                    worker.prepare_file(idx, &job, true)?;
+                    // It may not create the file: this one is complete.
+                    worker.prepare_file(idx, &job, false)?;
                     return Ok(Plan::Send(vec![]));
                 }
                 worker.finish_matched_basis(idx, &job).map(Plan::Matched)
@@ -2659,7 +2664,7 @@ impl Worker {
                 } else {
                     full()
                 };
-                return Ok(Plan::Send(ranges));
+                return Ok(Plan::Send(self.hold_back_end(idx, &job, ranges)));
             }
             // Resume an owned output or a previous invocation's partial,
             // independently of the policy for reusing the final destination.
@@ -2819,7 +2824,9 @@ impl Worker {
                 return self.publish_with(idx, None, guard);
             }
         };
-        let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
+        let held_back = self.sched.jobs.lock().unwrap().held_back(idx);
+        let to_send = ranges.iter().map(|(o, e)| e - o).sum::<u64>()
+            + held_back.map_or(0, |from| size - from);
         job.done().store(size - to_send, Relaxed);
         // The first attempt already accounted for each byte it wrote
         // or reused. A retry can find that same data at the final name.
@@ -2855,6 +2862,30 @@ impl Worker {
             )?,
         }
         Ok(())
+    }
+
+    /// Take the end of a file written in place out of the `ranges` that are to be sent
+    /// for it. It goes with `Finalize` (`proto::last_range_start`).
+    fn hold_back_end(
+        &self,
+        idx: usize,
+        job: &WorkerJob,
+        mut ranges: Vec<(u64, u64)>,
+    ) -> Vec<(u64, u64)> {
+        let size = job.entry.size;
+        // An existing file that is long enough already keeps its length all along.
+        // `Prepare` cuts one that an earlier attempt created, so it gets its end again.
+        let existing = job.dst_entry.as_deref().filter(|_| !job.wrote_in_place);
+        if size == 0 || existing.is_some_and(|existing| existing.size() >= size) {
+            return ranges;
+        }
+        let from = crate::proto::last_range_start(size);
+        ranges.retain_mut(|(off, end)| {
+            *end = from.min(*end);
+            off < end
+        });
+        self.sched.jobs.lock().unwrap().hold_back(idx, Some(from));
+        ranges
     }
 
     fn snapshot_plan(&self, idx: usize, job: &WorkerJob, source: FileFingerprint) -> SnapshotPlan {
@@ -4765,7 +4796,73 @@ impl Worker {
         }
     }
 
-    pub(super) fn finalize_request(&self, job: &WorkerJob, earlier_partials: bool) -> Request {
+    /// Ask the source for the end of a file, from `from` on, that goes with `Finalize`.
+    pub(super) fn read_last_range(
+        &mut self,
+        job: &WorkerJob,
+        from: u64,
+    ) -> Result<crate::conn::PendingReply> {
+        let len = job.entry.size - from;
+        self.limit_read(len);
+        self.benchmark.range_requests += 1;
+        self.benchmark.max_request_bytes = self.benchmark.max_request_bytes.max(len);
+        self.src.send_pending(Request::ReadRange {
+            path: job.src(),
+            source: self.source_reference(job),
+            attempt: job.attempt,
+            off: from,
+            len: len as u32,
+        })
+    }
+
+    /// What the source answered to that.
+    pub(super) fn last_range(
+        &mut self,
+        job: &WorkerJob,
+        from: u64,
+        response: Response,
+    ) -> Result<Box<crate::proto::LastRange>> {
+        let len = job.entry.size - from;
+        let (hash, extents) = match ok(response, "read")? {
+            Response::Block { off, hash, data } => {
+                validate_range_reply(from, len, off, data.len())?;
+                let extents = vec![crate::proto::SparseExtent {
+                    off: 0,
+                    data: data.to_vec(),
+                }];
+                // The next file's ranges need a larger one.
+                if let Some(buffer) = data.into_recyclable_vec() {
+                    self.src.reuse_read_buffer(buffer);
+                }
+                (hash, extents)
+            }
+            Response::SparseBlock {
+                off,
+                len: got,
+                hash,
+                extents,
+            } => {
+                validate_sparse_reply(from, len, off, got, &extents)?;
+                (hash, extents)
+            }
+            other => bail!("unexpected response {other:?}"),
+        };
+        self.limit_local_write(len);
+        Ok(Box::new(crate::proto::LastRange {
+            attempt: job.attempt,
+            off: from,
+            len: len as u32,
+            hash,
+            extents,
+        }))
+    }
+
+    pub(super) fn finalize_request(
+        &self,
+        job: &WorkerJob,
+        earlier_partials: bool,
+        last: Option<Box<crate::proto::LastRange>>,
+    ) -> Request {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         Request::Finalize {
@@ -4787,16 +4884,18 @@ impl Worker {
             },
             condition: job.target_condition,
             earlier_partials,
+            last,
         }
     }
 
     /// Finish publishing the file at `idx` from the destination's reply to
-    /// its `Finalize`.
+    /// its `Finalize`, which had its last `with_it` bytes.
     pub(super) fn finalized(
         &mut self,
         idx: usize,
         job: WorkerJob,
         earlier_partials: bool,
+        with_it: u64,
         response: Response,
     ) -> Result<()> {
         // If the reply to an earlier Finalize was lost, the receiver answers
@@ -4812,6 +4911,11 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&idx);
+        }
+        if with_it > 0 {
+            self.sched.jobs.lock().unwrap().hold_back(idx, None);
+            self.progress.add_bytes(with_it);
+            job.done().fetch_add(with_it, Relaxed);
         }
         self.accept_hardlink_reply(idx, &job, response)?;
         #[cfg(debug_assertions)]

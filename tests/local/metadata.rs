@@ -3003,6 +3003,46 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
     }
 }
 
+/// An existing file that keeps its length is complete before `Finalize`. If only the
+/// source's metadata has changed by then, the retry finds that, and sends nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn an_in_place_retry_sends_nothing_that_is_there_already() {
+    for way in ["up", "down", "local"] {
+        let t = Tmp::new();
+        let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+        let bytes = prng(5 << 20, 35);
+        write(&src, &bytes);
+        let mut old = bytes.clone();
+        old[(5 << 20) - 10] ^= 1;
+        old[1 << 20] ^= 1;
+        write(&dst, &old);
+        let writes = t.path("writes");
+        let mut before = Vec::new();
+        let command = &[
+            "cp",
+            "--in-place=update",
+            "--transfer-strategy=aligned-block",
+            "--performance-tuning=comparison-block-size=64K",
+        ][..];
+        let out = retry_in_place(&t, (command, way), None, || {
+            assert!(read(&dst) == bytes, "{way}: not written yet");
+            before = read(&writes);
+            set_mtime(&src, 1_600_000_000);
+        });
+        assert_output_ok(&out);
+        // The first attempt wrote the two blocks that differ.
+        assert_eq!(
+            String::from_utf8(before.clone()).unwrap().lines().count(),
+            2,
+            "{way}"
+        );
+        assert_eq!(read(&writes), before, "{way}");
+        assert!(read(&dst) == bytes, "{way}");
+        assert_eq!(fs::metadata(&dst).unwrap().mtime(), 1_600_000_000, "{way}");
+    }
+}
+
 /// Run `command` from `src` to `dst`, to another machine (`up`), from one (`down`) or
 /// `local`. Make `change` once `dst/file` is written in place and before `Finalize`,
 /// so that the copy tries again. What `appears` comes to that name after the scan.
@@ -3042,6 +3082,7 @@ fn retry_in_place(
     }
     copy.env("FAKE_REMOTE_HOME", t.path("home"))
         .env("FAKE_RSH_LOG", t.path("ssh.log"))
+        .env("SYQ_TEST_DESTINATION_WRITES", t.path("writes"))
         // Files compared in groups are written and finished in one step.
         .env("SYQ_TEST_PER_FILE_COMPARISON", "1")
         .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &written)
@@ -3121,8 +3162,14 @@ fn in_place_retry_gives_a_file_its_mode_when_the_written_bytes_match() {
                 write(&dst, b"old");
                 fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).unwrap();
             }
+            // All of these files are new or grow. Sent in ranges, such a file gets its
+            // last 64 KiB with `Finalize`. Copied in one go here, it is complete.
+            let before = match way {
+                "local" => &bytes[..],
+                _ => &bytes[..bytes.len() - (64 << 10)],
+            };
             let out = retry_in_place(&t, (command, way), None, || {
-                assert!(read(&dst) == bytes, "{case}: not written yet");
+                assert!(read(&dst) == before, "{case}: not written yet");
                 set_mtime(&src, 1_600_000_000);
             });
             assert_output_ok(&out);

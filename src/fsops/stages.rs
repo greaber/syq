@@ -512,6 +512,19 @@ pub(super) enum Found {
     Published(Option<(u64, u64)>),
 }
 
+/// Whether a Finalize published the file for `target`, once any that is running ends.
+pub(super) fn is_published(target: For<'_>) -> bool {
+    let key = target.key();
+    let mut registry = registry();
+    while registry.finalizing.contains_key(&key) {
+        registry = shared()
+            .finalized
+            .wait(registry)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    !registry.held.contains_key(&key) && registry.published.contains_key(&key)
+}
+
 /// Take the file held for `target` to finalize it, after any Finalize of it
 /// already running ends, or find that one published it.
 pub(super) fn finalize(target: For<'_>) -> Option<Found> {

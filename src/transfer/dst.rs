@@ -153,6 +153,7 @@ fn copy(sim: &mut Sim) {
                 scanned: ScannedDestination::Absent,
                 condition: TargetCondition::Any,
                 earlier_partials: prepared.has_candidates,
+                last: None,
             });
             assert!(
                 matches!(

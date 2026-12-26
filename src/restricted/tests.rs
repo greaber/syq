@@ -5446,6 +5446,7 @@ fn prepare_request(path: &Path) -> Request {
 fn finalize_request(path: &Path, condition: proto::TargetCondition) -> Request {
     Request::Finalize {
         earlier_partials: false,
+        last: None,
         expected_hash: None,
         path: path_bytes(path),
         inplace: false,
@@ -8204,6 +8205,7 @@ fn unfinished_in_place_files_are_reported_failed() {
         if finished {
             let mut finalize = Request::Finalize {
                 earlier_partials: false,
+                last: None,
                 expected_hash: None,
                 path: path_bytes(&image),
                 inplace: true,
@@ -8428,6 +8430,7 @@ fn in_place_final_step_honors_the_fingerprint_the_receiver_takes_after_the_write
         );
         let finalized = run(Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path: path_bytes(&image),
             inplace: true,
@@ -9479,6 +9482,7 @@ fn preparation_and_seeding_are_charged_against_the_byte_ceiling() {
         .unwrap();
     let mut publish_empty = Request::Finalize {
         earlier_partials: false,
+        last: None,
         expected_hash: None,
         path: root.join("target/empty").as_os_str().as_bytes().to_vec(),
         inplace: false,
@@ -9499,6 +9503,7 @@ fn preparation_and_seeding_are_charged_against_the_byte_ceiling() {
     // A file this receiver does not hold for the grant cannot be published.
     let mut publish_foreign = Request::Finalize {
         earlier_partials: false,
+        last: None,
         expected_hash: None,
         path: root.join("target/foreign").as_os_str().as_bytes().to_vec(),
         inplace: false,
@@ -12126,6 +12131,7 @@ fn parity_modes(preserve: bool, inplace: bool) -> [Vec<(String, u32)>; 2] {
             });
             receiver.send(Request::Finalize {
                 earlier_partials: false,
+                last: None,
                 expected_hash: None,
                 path: path(name),
                 inplace,
@@ -12277,6 +12283,7 @@ fn only_an_ordinary_receiver_takes_a_senders_word_for_what_a_file_replaces() {
             });
             receiver.send(Request::Finalize {
                 earlier_partials: false,
+                last: None,
                 expected_hash: None,
                 path: path("large"),
                 inplace: false,
@@ -12390,6 +12397,7 @@ fn both_receivers_write_only_files_they_created() {
         assert_eq!(fs::read(target.join("existing")).unwrap(), b"old contents");
         receiver.send(Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path,
             inplace: true,
@@ -12516,6 +12524,7 @@ fn both_receivers_update_in_place_only_files_they_vouch_for() {
         };
         let finalize = |name: &str, inplace: bool| Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path: path(name),
             inplace,
@@ -13189,6 +13198,7 @@ fn both_receivers_restore_set_id_bits_after_writing_in_place() {
         });
         receiver.send(Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path,
             inplace: true,
@@ -13273,6 +13283,7 @@ fn both_receivers_limit_a_new_in_place_file_by_a_narrower_default_acl() {
         });
         receiver.send(Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path,
             inplace: true,
@@ -15334,13 +15345,15 @@ fn an_in_place_preparation_that_only_looks_changes_nothing() {
     let root = temporary.path().join("root");
     let target = root.join("target");
     fs::create_dir_all(&target).unwrap();
-    let authority = test_authority_with_policy(
+    let mut authority = test_authority_with_policy(
         &root,
         DeletionPolicy::Forbid,
         1024,
         FilterPolicy::default(),
         PublicationPolicy::InPlaceNew,
     );
+    authority.rules.copy.limits.max_file_bytes = 1 << 20;
+    authority.rules.copy.limits.max_total_bytes = 1 << 20;
     let mut ops = authority.test_ops();
     let changes = || authority.changes.load(std::sync::atomic::Ordering::Relaxed);
     let look = |path: &Path, size: u64| {
@@ -15372,17 +15385,108 @@ fn an_in_place_preparation_that_only_looks_changes_nothing() {
     );
     assert_eq!(changes(), 0);
 
-    // A file this copy holds keeps the size its creation declared.
+    // A file this copy holds keeps the length it was created with, which leaves out
+    // the end that comes with `Finalize`.
     let mut create = prepare_request(&target.join("held"));
-    if let Request::Prepare { inplace, .. } = &mut create {
-        *inplace = true;
+    if let Request::Prepare { inplace, size, .. } = &mut create {
+        (*inplace, *size) = (true, 300 << 10);
     }
     carry_out(&mut create);
-    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 4);
+    let len = proto::last_range_start(300 << 10);
+    assert_eq!(len, 192 << 10);
+    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), len);
     assert_eq!(changes(), 1);
     carry_out(&mut look(&target.join("held"), 512));
-    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 4);
+    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), len);
     assert_eq!(changes(), 1);
+}
+
+/// The end of a file written in place, which comes with `Finalize`, counts and is held
+/// to the grant like any other range.
+#[test]
+fn the_end_that_finalize_brings_is_held_to_the_grant() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let size = 200 << 10;
+    let start = proto::last_range_start(size as u64);
+    let contents = vec![5; size];
+    // What was sent before counts again if it is sent again.
+    for (case, again, file_bytes, declared, off, allowed) in [
+        ("exact", 0, size, size, start, true),
+        ("total", 64 << 10, size, size, start, false),
+        ("one file", 0, size - 1, size - 1, start, false),
+        (
+            "beyond what was declared",
+            0,
+            2 * size,
+            size,
+            start + (64 << 10),
+            false,
+        ),
+    ] {
+        let mut authority = test_authority_with_policy(
+            &root,
+            DeletionPolicy::Forbid,
+            1024,
+            FilterPolicy::default(),
+            PublicationPolicy::InPlaceNew,
+        );
+        authority.rules.copy.limits.max_total_bytes = (size + 4096) as u64;
+        authority.rules.copy.limits.max_file_bytes = file_bytes as u64;
+        let mut ops = authority.test_ops();
+        let path = target.join(case);
+        let mut carry_out = |mut request: Request| -> std::result::Result<(), String> {
+            let settlement = match authority.authorize(&mut request, false) {
+                Ok(settlement) => settlement,
+                Err(error) => return Err(format!("{error:#}")),
+            };
+            let response = ops.handle(&request);
+            authority.settle(settlement, &response);
+            match response {
+                proto::Response::Ok | proto::Response::Prepared(_) => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        let mut prepare = prepare_request(&path);
+        if let Request::Prepare { inplace, size, .. } = &mut prepare {
+            (*inplace, *size) = (true, declared as u64);
+        }
+        carry_out(prepare).unwrap();
+        for len in [start as usize, again] {
+            let data = contents[..len].to_vec();
+            if len > 0 {
+                carry_out(Request::WriteRange {
+                    path: path_bytes(&path),
+                    inplace: true,
+                    copy_id: [1; 16],
+                    attempt: 0,
+                    off: 0,
+                    hash: crate::fsops::content_digest(&data),
+                    data: data.into(),
+                })
+                .unwrap();
+            }
+        }
+        let end = contents[start as usize..].to_vec();
+        let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize { inplace, last, .. } = &mut finalize {
+            *inplace = true;
+            *last = Some(Box::new(proto::LastRange {
+                attempt: 0,
+                off,
+                len: end.len() as u32,
+                hash: crate::fsops::content_digest(&end),
+                extents: vec![proto::SparseExtent { off: 0, data: end }],
+            }));
+        }
+        let finished = carry_out(finalize);
+        assert_eq!(finished.is_ok(), allowed, "{case}: {finished:?}");
+        let left = fs::read(&path).unwrap();
+        let expected = if allowed { size } else { start as usize };
+        assert!(left == contents[..expected], "{case}: {}", left.len());
+    }
 }
 
 /// Two requests that may create the same file share its count against the

@@ -2713,7 +2713,15 @@ impl RestrictedAuthority {
             Request::Prepare { .. }
             | Request::StageBasis { .. }
             | Request::SeedBasis { .. }
-            | Request::Finalize { .. } => (u64::from(file.is_some() || own_file_change), 0),
+            | Request::Finalize { last: None, .. } => {
+                (u64::from(file.is_some() || own_file_change), 0)
+            }
+            Request::Finalize {
+                last: Some(last), ..
+            } => (
+                u64::from(file.is_some() || own_file_change),
+                u64::from(last.len),
+            ),
             // A small copy counts its files when prepared: one that needs
             // no payloads finishes in its preparation's turn.
             Request::PrepareSmallFiles(request) => (request.files.len() as u64, 0),
@@ -4026,8 +4034,13 @@ impl RestrictedAuthority {
                 flags,
                 scanned,
                 condition,
+                last,
                 ..
             } => {
+                if let Some(last) = last {
+                    proto::validate_sparse_extents(last.len, &last.extents)?;
+                    self.check_file_bytes(path, last.off, last.len as usize)?;
+                }
                 // The receiver looks for itself, and knows the in-place
                 // files it opened: all of the copy's connections are in its
                 // process.

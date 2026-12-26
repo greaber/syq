@@ -1085,8 +1085,16 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    if held.created {
-                        ensure_copy_length(&held.file, size).with_context(|| {
+                    // Without `create_if_missing` it is complete, and only its
+                    // metadata is missing.
+                    if held.created && create_if_missing {
+                        // As one that is created now, unless the name held another.
+                        let len = if held.relative == target.relative {
+                            crate::proto::last_range_start(size)
+                        } else {
+                            size
+                        };
+                        ensure_copy_length(&held.file, len).with_context(|| {
                             format!("resize confined file {}", target.label.display())
                         })?;
                     }
@@ -1110,7 +1118,9 @@ impl FsOps {
                     if stage.is_some() {
                         self.preallocate_new_partial(&file, size)?;
                     } else {
-                        self.set_copy_length(&file, size).with_context(|| {
+                        // It gets the rest with its last range.
+                        let len = crate::proto::last_range_start(size);
+                        self.set_copy_length(&file, len).with_context(|| {
                             format!("resize confined file {}", target.label.display())
                         })?;
                         #[cfg(debug_assertions)]
@@ -2236,15 +2246,17 @@ impl FsOps {
                         target_label.display()
                     );
                 }
+                old_len = metadata.len();
                 // Only shorten our own earlier creation here. A refused
                 // offload can still hand an existing file back to Prepare
-                // without ever having written to it.
-                if created_inplace && metadata.len() > size {
-                    file.set_len(size).with_context(|| {
+                // without ever having written to it. This one is written
+                // from the start, and has its full length only in the end.
+                if created_inplace && old_len > 0 {
+                    file.set_len(0).with_context(|| {
                         format!("shorten confined file {}", target_label.display())
                     })?;
+                    old_len = 0;
                 }
-                old_len = metadata.len();
             }
             file
         } else {
@@ -3769,6 +3781,52 @@ impl FsOps {
         })
     }
 
+    /// Write the end of a file that `Finalize` is to finish next, which gives it its
+    /// length. One that was sent again finds the file finished, and changes nothing.
+    fn write_last_range(
+        &mut self,
+        path: &[u8],
+        inplace: bool,
+        copy_id: &CopyId,
+        last: Option<&crate::proto::LastRange>,
+    ) -> Result<()> {
+        let Some(last) = last else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            inplace,
+            "only a file written in place has its end sent last"
+        );
+        let target = self.destination_mutation_target(path)?;
+        let written_for = stages::of(self.stage_scope, &target, copy_id, true);
+        if stages::is_published(written_for) {
+            return Ok(());
+        }
+        self.write_sparse_range(
+            PartialTarget { path, id: copy_id },
+            true,
+            last.attempt,
+            last.off,
+            last.len,
+            last.hash,
+            &last.extents,
+        )?;
+        // A hole at the end does not make the file longer.
+        let data = last.extents.last();
+        let data = data.map_or(0, |data| u64::from(data.off) + data.data.len() as u64);
+        if self.sparse || data < u64::from(last.len) {
+            let end = last.off + u64::from(last.len);
+            if let Some(held) = stages::get(written_for)? {
+                if held.file.metadata()?.len() < end {
+                    held.file
+                        .set_len(end)
+                        .with_context(|| format!("resize {}", target.label.display()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_range_bytes(
         &mut self,
         target: PartialTarget<'_>,
@@ -5183,17 +5241,21 @@ impl FsOps {
                 scanned,
                 condition,
                 earlier_partials,
+                last,
             } => self
-                .finalize_expected(
-                    expected_hash.as_ref(),
-                    path,
-                    *inplace,
-                    copy_id,
-                    meta,
-                    *flags,
-                    *scanned,
-                    *condition,
-                )
+                .write_last_range(path, *inplace, copy_id, last.as_deref())
+                .and_then(|()| {
+                    self.finalize_expected(
+                        expected_hash.as_ref(),
+                        path,
+                        *inplace,
+                        copy_id,
+                        meta,
+                        *flags,
+                        *scanned,
+                        *condition,
+                    )
+                })
                 .map(|identity| {
                     if *earlier_partials
                         && !*inplace
