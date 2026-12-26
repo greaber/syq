@@ -2263,8 +2263,16 @@ fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
 }
 
 fn remote_new_files(t: &Tmp, pull: bool, tcp: bool, attributes: &str) -> Command {
-    let source = t.s("src/");
-    let destination = t.s("dst/");
+    remote_new_files_at(t, pull, tcp, attributes, [t.s("src/"), t.s("dst/")])
+}
+
+fn remote_new_files_at(
+    t: &Tmp,
+    pull: bool,
+    tcp: bool,
+    attributes: &str,
+    [source, destination]: [String; 2],
+) -> Command {
     let mut command = compat_command();
     command
         .arg("-e")
@@ -2377,32 +2385,130 @@ fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
     }
 }
 
+/// The receiver is asked whether an earlier copy left a partial of a new file, unless
+/// this copy made the directory, or found the destination empty. In an upload over
+/// TCP it is always asked.
+#[cfg(debug_assertions)]
+#[test]
+fn new_files_are_only_looked_for_where_a_partial_can_be() {
+    // What is there before, none if that is not even the destination, and how many
+    // of the two files are asked about.
+    let cases: [(Option<&[&str]>, usize); 5] = [
+        (None, 0),
+        (Some(&[]), 0),
+        (Some(&["other"]), 1),
+        (Some(&["sub/other"]), 2),
+        (Some(&["elsewhere/other"]), 1),
+    ];
+    for (before, asked) in cases {
+        for (pull, tcp) in [(false, true), (false, false), (true, false)] {
+            let asked = if tcp { 2 } else { asked };
+            let t = Tmp::new();
+            for (n, name) in ["top", "sub/file"].into_iter().enumerate() {
+                write(&t.path(&format!("src/{name}")), &prng(2 << 20, n as u64));
+            }
+            if let Some(before) = before {
+                fs::create_dir(t.path("dst")).unwrap();
+                for name in before {
+                    write(&t.path(&format!("dst/{name}")), b"other");
+                }
+            }
+            let log = t.path("looked");
+            let out = automatic_new_files(&t, pull, tcp)
+                .env("SYQ_TEST_DESTINATION_HASHES", &log)
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            let case = format!("{before:?} {pull} {tcp}: {}", stderr_of(&out));
+            let looked = fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(looked.lines().count(), asked, "{case}{looked}");
+            assert_eq!(tuning_observed(&out)["streamed_patches"], 2, "{case}");
+            for name in ["top", "sub/file"] {
+                let [from, to] = ["src", "dst"].map(|at| read(&t.path(&format!("{at}/{name}"))));
+                assert_eq!(from, to, "{case}");
+            }
+            assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
+        }
+    }
+}
+
+/// That the target is missing says nothing about what is beside it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_file_with_its_own_name_resumes_an_earlier_partial() {
+    for tcp in [false, true] {
+        let t = Tmp::new();
+        let data = prng(4 << 20, 6756);
+        write(&t.path("src/file"), &data);
+        fs::create_dir(t.path("dst")).unwrap();
+        let (source, target) = (t.s("src/file"), t.s("dst/renamed"));
+        let args = [
+            "-a",
+            "--block-size=1M",
+            "--resource-limits=bandwidth=1G",
+            &source,
+            &target,
+        ];
+        let partial = interrupted_partial(&args, &t.path("dst"));
+        fs::write(&partial, &data).unwrap();
+        let out = remote_new_files_at(&t, false, tcp, "-a", [source, target])
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/renamed")), data);
+        assert_eq!(stats_bytes(&out, "bytes transferred"), 0);
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_file_disconnect_reuses_the_received_prefix() {
-    let t = Tmp::new();
-    let data = prng((8 << 20) + 17, 6753);
-    write(&t.path("src/file"), &data);
-    let marker = t.path("dropped");
-    let (request, count) = {
+    // The names of partials of a long one are shortened, so the receiver is not sure
+    // whose they are.
+    let long = "f".repeat(228);
+    let names = ["file", &long];
+    let routes = ["tcp", "udp", "ssh"].into_iter();
+    for (route, name) in routes.flat_map(|route| names.map(|name| (route, name))) {
+        let t = Tmp::new();
+        let data = prng((8 << 20) + 17, 6753);
+        write(&t.path(&format!("src/{name}")), &data);
+        let (marker, looked) = (t.path("dropped"), t.path("looked"));
+        let mut command = automatic_new_files(&t, false, route != "ssh");
+        if route == "udp" {
+            command
+                .env_remove("SYQ_TEST_REQUIRE_TCP")
+                .env("SYQ_TEST_UDP", "1")
+                .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+                .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
+        }
         // Four pieces leave the first default block available for reuse.
-        ("patch-data", "4")
-    };
-    let out = automatic_new_files(&t, false, true)
-        .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
-        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", count)
-        .env("SYQ_TEST_DROP_MARKER", &marker)
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert!(marker.exists(), "{}", stderr_of(&out));
-    assert_eq!(read(&t.path("dst/file")), data);
-    assert!(
-        stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
-        "{}",
-        stderr_of(&out)
-    );
-    assert!(partial_files(&t.path("dst")).is_empty());
+        let out = command
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "patch-data")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "4")
+            .env("SYQ_TEST_DROP_MARKER", &marker)
+            .env("SYQ_TEST_DESTINATION_HASHES", &looked)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let log = format!("{route}: {}", stderr_of(&out));
+        assert!(marker.exists(), "{log}");
+        // Only over TCP is the receiver asked for a partial first.
+        let looked = fs::read_to_string(&looked).unwrap_or_default();
+        assert_eq!(
+            looked.contains("existing 0"),
+            route == "tcp",
+            "{log}{looked}"
+        );
+        assert_eq!(log.contains("over UDP"), route == "udp", "{log}");
+        // What it finds later is its own.
+        assert!(!log.contains("from an earlier copy"), "{log}");
+        assert_eq!(read(&t.path(&format!("dst/{name}"))), data);
+        assert!(
+            stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
+            "{log}"
+        );
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
 }
 
 #[cfg(debug_assertions)]
