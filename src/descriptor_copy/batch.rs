@@ -324,7 +324,10 @@ fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
     });
     let crate::proto::Response::DescriptorBatch(replies) = super::file::Session::handle(
         &mut Default::default(),
-        &Operation::Batch(items.into()),
+        &Operation::Batch {
+            abort: vec![],
+            items: items.into(),
+        },
         &Default::default(),
         &mut Default::default(),
     )

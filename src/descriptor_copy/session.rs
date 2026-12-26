@@ -572,7 +572,7 @@ mod tests {
             unreachable!("stream control does not remove paths")
         }
     }
-    fn upload_to(directory: &std::path::Path) -> Arc<Session> {
+    pub(super) fn upload_to(directory: &std::path::Path) -> Arc<Session> {
         let args = Args::parse_args(&[
             "cp".into(),
             "--src-fd".into(),

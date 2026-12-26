@@ -74,7 +74,7 @@ impl Session {
             .turn
             .wait_while(self.control.lock().unwrap(), |_| waiting())
             .unwrap();
-        if let Err(error) = control.flush_aborts(self.abandoned()) {
+        if let Err(error) = control.drain() {
             control.connection.abandon();
             fail([first.answer], &error);
             return Err(error);
@@ -88,7 +88,15 @@ impl Session {
             .pipeline_depth();
         let limit = depth.min(connection.reply_queue().unwrap_or(1));
         let mut pending = VecDeque::new();
-        let result = pump(connection, first, receive, &mut pending, limit, waiting);
+        let result = pump(
+            connection,
+            first,
+            receive,
+            &mut pending,
+            limit,
+            waiting,
+            || self.abandoned(),
+        );
         if let Err(error) = &result {
             // An unaccounted-for reply must never be taken as another
             // operation's success. Never replay a possibly published put.
@@ -129,6 +137,7 @@ fn pump(
     pending: &mut VecDeque<Vec<Answer>>,
     limit: usize,
     waiting: impl Fn() -> bool,
+    abandoned: impl Fn() -> Vec<u64>,
 ) -> Result<()> {
     let mut next = Some(first);
     let mut submitted = 0;
@@ -193,7 +202,13 @@ fn pump(
             }
             submitted += items.len();
             pending.push_back(answers);
-            connection.send(Request::DescriptorCopy(Operation::Batch(items)))?;
+            // Producers can fail while this pump still owns the connection.
+            // Return their reservations in the same request as the next
+            // group, before its inspections can fill the receiver's table.
+            connection.send(Request::DescriptorCopy(Operation::Batch {
+                abort: abandoned(),
+                items,
+            }))?;
         } else if !pending.is_empty() {
             deliver(pending, connection.recv()?)?;
         }
@@ -202,6 +217,70 @@ fn pump(
         deliver(pending, connection.recv()?)?;
     }
     Ok(())
+}
+
+#[test]
+fn failed_producers_make_room_for_inspections_in_the_same_control_turn() {
+    use crate::descriptor_copy::batch::Action;
+    let tmp = crate::test_support::tempdir().unwrap();
+    let session = super::tests::upload_to(tmp.path());
+    session
+        .call(Request::CheckOperatorDirectory {
+            path: crate::fsops::path_bytes(&tmp.path().join("new")),
+            allow_missing: true,
+            symlink_policy: crate::proto::OperatorSymlinkPolicy::Refuse,
+            require_search: false,
+        })
+        .unwrap();
+    let inspect = |id: usize| {
+        let mut item = Item::read_for_test();
+        item.path = id.to_string().into_bytes();
+        item.placement.in_mapping = true;
+        item.placement.existence = crate::cli::Existence::New;
+        item.placement.admission = Some(id as u64);
+        item.action = Action::Inspect;
+        item
+    };
+    let mut control = session.control.lock().unwrap();
+    let connection = &mut *control.connection;
+    for start in (0..WINDOW).step_by(ITEMS) {
+        let reply = connection
+            .call(Request::DescriptorCopy(Operation::Batch {
+                abort: vec![],
+                items: (start..(start + ITEMS).min(WINDOW)).map(inspect).collect(),
+            }))
+            .unwrap();
+        let Response::DescriptorBatch(replies) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(replies
+            .iter()
+            .all(|r| matches!(r, Ok(Outcome::Inspected { skipped: false }))));
+    }
+
+    // Holding control keeps this abort queued until the next group is sent.
+    session.abandon(0);
+    let (_send, receive) = mpsc::channel();
+    let (answer, mut result) = oneshot::channel();
+    let first = Submission {
+        item: inspect(WINDOW),
+        cancelled: Arc::default(),
+        answer,
+    };
+    pump(
+        connection,
+        first,
+        &receive,
+        &mut VecDeque::new(),
+        1,
+        || false,
+        || session.abandoned(),
+    )
+    .unwrap();
+    assert!(matches!(
+        result.try_recv(),
+        Ok(Ok(Outcome::Inspected { skipped: false }))
+    ));
 }
 
 #[test]
@@ -222,6 +301,7 @@ fn a_buffered_entry_gets_the_error_from_an_earlier_batch() {
         &mut pending,
         2,
         || false,
+        Vec::new,
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "unresponsive helper");
@@ -241,7 +321,7 @@ fn submission_arriving_while_yielding_still_gets_an_answer() {
     }
     impl Conn for Mock {
         fn send(&mut self, req: Request) -> Result<()> {
-            let Request::DescriptorCopy(Operation::Batch(items)) = req else {
+            let Request::DescriptorCopy(Operation::Batch { items, .. }) = req else {
                 panic!("unexpected batch request")
             };
             self.replies.push_back(Response::DescriptorBatch(vec![
@@ -310,9 +390,15 @@ fn submission_arriving_while_yielding_still_gets_an_answer() {
         replies: VecDeque::from([Response::DescriptorBatch(vec![Ok(Outcome::Stream)])]),
     };
     let mut pending = VecDeque::from([vec![old.answer]]);
-    pump(&mut connection, first, &receive, &mut pending, 2, || {
-        waiting.load(Relaxed)
-    })
+    pump(
+        &mut connection,
+        first,
+        &receive,
+        &mut pending,
+        2,
+        || waiting.load(Relaxed),
+        Vec::new,
+    )
     .unwrap();
     assert!(matches!(old_answer.try_recv(), Ok(Ok(Outcome::Stream))));
     assert!(matches!(first_answer.try_recv(), Ok(Ok(Outcome::Stream))));

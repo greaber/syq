@@ -23,6 +23,13 @@ pub(crate) struct Session {
     parents: parents::Parents,
 }
 impl Session {
+    fn abort(&mut self, entries: &[u64]) {
+        for entry in entries {
+            self.parents.cancel(*entry);
+            self.entries.remove(entry);
+        }
+    }
+
     pub(crate) fn handle(
         slot: &mut Self,
         operation: &Operation,
@@ -35,11 +42,12 @@ impl Session {
             Ok(())
         };
         let entry = match operation {
-            Operation::Batch(items) => {
+            Operation::Batch { abort, items } => {
                 anyhow::ensure!(
                     !items.is_empty() && items.len() <= batch::ITEMS,
                     "invalid callback batch length"
                 );
+                slot.abort(abort);
                 let results = items
                     .iter()
                     .map(|item| {
@@ -58,10 +66,7 @@ impl Session {
             }
             Operation::Finish { entry, .. } => *entry,
             Operation::Abort(entries) => {
-                for entry in entries {
-                    slot.parents.cancel(*entry);
-                    slot.entries.remove(entry);
-                }
+                slot.abort(entries);
                 return Ok(Response::Ok);
             }
         };
@@ -435,7 +440,7 @@ impl FileSession {
         local_outcome: Option<&mut StreamWrite>,
     ) -> Result<Response> {
         let result = (|| match operation {
-            Operation::Batch(_) | Operation::Abort(_) => {
+            Operation::Batch { .. } | Operation::Abort(_) => {
                 bail!("unexpected nested stream operation")
             }
             Operation::Open {

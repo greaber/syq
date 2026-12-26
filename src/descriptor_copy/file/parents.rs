@@ -50,9 +50,7 @@ impl Parents {
 
     fn has_room(&self, id: u64) -> Result<bool> {
         anyhow::ensure!(!self.contains(id), "duplicate stream admission");
-        // A producer can fail while this control turn is still admitting
-        // others. Its cancellation travels on the next turn. Use a normal
-        // range open for overflow, as for a tight descriptor budget.
+        // Bound reservations independently of the sender's window.
         Ok(self.entries.len() < batch::WINDOW)
     }
 
@@ -203,7 +201,10 @@ fn admitted_and_later_writes_share_the_new_mapping_directory() {
         item
     };
     let mut batch = |items| {
-        let response = ops.handle(&Request::DescriptorCopy(Operation::Batch(items)));
+        let response = ops.handle(&Request::DescriptorCopy(Operation::Batch {
+            abort: vec![],
+            items,
+        }));
         let Response::DescriptorBatch(replies) = response else {
             panic!("unexpected batch response: {response:?}");
         };

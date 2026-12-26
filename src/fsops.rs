@@ -1496,7 +1496,7 @@ impl FsOps {
                 }
                 match open_operator_directory_at(&selection.directory, component) {
                     Ok(directory) => selection.directory = directory,
-                    Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+                    Err(error) if error_is_kind(&error, io::ErrorKind::NotFound) => {
                         return Ok(None);
                     }
                     Err(error) => return Err(error),
