@@ -58,8 +58,8 @@ const MUCH_LESS: f64 = 0.25;
 pub(crate) const START: u64 = 500_000;
 /// If it may keep a part of its speed, it first sees for so long how fast it can be.
 const LEARNS: Time = 3 * SECOND;
-/// How much of what the line carried to go back to.
-const BACK: f64 = 0.97;
+/// If it had so much of what the line carried, it had all of it, and goes back to that.
+const WHOLE: f64 = 0.97;
 /// To look for more than that: this much more at first, twice that after so long, or
 /// after four round trips, and so on.
 const MORE: f64 = 0.02;
@@ -185,7 +185,7 @@ impl Arrivals {
             return;
         }
         let (one, two) = (self.speed(spell), self.speed(2 * spell));
-        let steady = one.min(2.0 * two - one);
+        let steady = one.min(2.0 * two - one).max(0.0);
         self.best = self.best.max(steady);
         self.line = self.lately.add(now, steady, MEMORY, f64::max);
     }
@@ -312,7 +312,7 @@ impl Pacer {
     /// Whether it still has to see how fast it can be, although the line is full.
     fn is_learning(&mut self, now: Time) -> bool {
         let first = *self.first_full_at.get_or_insert(now);
-        self.is_fresh && self.keeps > 0.0 && now < first + LEARNS
+        self.is_fresh && self.keeps > LEAST_PART && now < first + LEARNS
     }
 
     /// Whether its connections may still be so new that packets wait for them, and not
@@ -338,7 +338,7 @@ impl Pacer {
         self.looks = None;
         self.full_at = now;
         let line = self.arrivals.line.max(share);
-        self.beside_others |= share < 0.9 * line;
+        self.beside_others |= share < WHOLE * line;
         let less = (full - 1.0).powi(2) / 32.0 * line;
         self.rate = self.rate.min((share - less).max(0.5 * share));
     }
@@ -348,7 +348,7 @@ impl Pacer {
         let round_trip = self.trips.usual();
         // What came of the last time shows only by then.
         let shows = self.is_fresh || now >= self.full_at + round_trip;
-        let back = BACK * self.arrivals.line;
+        let back = WHOLE * self.arrivals.line;
         if self.beside_others {
             if shows {
                 // It notices so much later that the line is full. By then the queue is to
@@ -371,9 +371,11 @@ impl Pacer {
             };
             let (since, from, more) = *self.looks.get_or_insert(first);
             let more = more * ((now - since) as f64 / doubling as f64).exp2();
-            // Not far beyond what it can use.
-            let most = 2.0 * self.arrivals.speed(round_trip).max(START as f64);
-            self.rate = (from.max(back) + more).min(most);
+            // Not far beyond what it can use. But it may have had nothing to send for a
+            // moment.
+            let speed = self.arrivals.speed(round_trip).max(self.arrivals.share());
+            let most = 2.0 * speed.max(START as f64);
+            self.rate = (from.max(back) + more).min(most.max(back));
         }
     }
 }

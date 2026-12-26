@@ -4156,11 +4156,15 @@ fn run_transfer(
         local_devices: Default::default(),
         doubtful: Default::default(),
     };
+    let nice = args.transfer.nice();
+    let nice = nice.filter(|_| !opts.dry_run && (opts.src_remote || opts.dst_remote));
+    // All of a paced copy's data goes over connections that share one budget (below).
+    // Nothing takes a shorter way.
+    let is_paced = bwlimit.is_some() || nice.is_some();
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
     // Prepare discovers a partial. Planning still bounds its own lookups and
     // metadata batches. Never enlarge a scan reader (source or --delete).
-    let nice = args.transfer.nice().filter(|_| !opts.dry_run);
     let may_lend_control = autotune
         && opts.dst_remote
         && !opts.src_remote
@@ -4172,9 +4176,7 @@ fn run_transfer(
         && !opts.block_explicit
         && opts.reuses_blocks()
         && args.transfer.tuning_options.is_none()
-        && bwlimit.is_none()
-        // Its budget does not pace what the control sends.
-        && nice.is_none()
+        && !is_paced
         && dst_ep.private_ssh_login().is_some();
     if may_lend_control {
         if let Endpoint::Remote(spec) = &mut dst_ep {
@@ -4262,7 +4264,7 @@ fn run_transfer(
     // The scan of a single source can be requested along with registering it.
     let single_scan = srcs.len() == 1
         && opts.can_queue_scans()
-        && args.transfer.bwlimit_bytes == 0
+        && !is_paced
         // The request that goes along has no patterns.
         && opts.takes_whole_sources()
         && !opts.snapshots.enabled()
@@ -5090,51 +5092,11 @@ fn run_transfer(
     };
     let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
     let mut requested_tcp_listeners = Vec::new();
-    // A bandwidth limit needs a reply from the source before its listener.
+    // A shared budget needs a reply from the source before its listener.
     // Otherwise that is requested along with registering the sources, and so
     // is the scan of a single one that nothing else can come before.
-    let source_goes_ahead = opts.src_remote
-        && !opts.restricted_source
-        && early_sources.is_none()
-        && args.transfer.bwlimit_bytes == 0;
-    // A nice copy's senders share a budget as well, whose rate `nice` sets once it
-    // has seen how full the line is.
-    let bandwidth = Some(args.transfer.bwlimit_bytes).filter(|rate| *rate > 0);
-    let is_paced = bandwidth.or(nice.map(|_| u64::MAX));
-    let transport_budget = is_paced
-        .filter(|_| opts.src_remote || opts.dst_remote)
-        .map(|rate| Arc::new(crate::bwlimit::transport::Budget::new(rate)));
-    // It begins slowly, unless its login takes no session that could tell.
-    let begins_slowly = |endpoint: &Endpoint| {
-        let spec = real_remote_spec(endpoint).filter(|_| nice.is_some());
-        spec.is_some_and(|spec| spec.can_share_login())
-    };
-    if let (Some(budget), true) = (&transport_budget, begins_slowly(&dst_ep)) {
-        budget.start_gently();
-    }
-    let create_source_budget = Request::CreateSendBudget {
-        rate: is_paced.unwrap_or(u64::MAX),
-        gently: begins_slowly(&src_ep),
-    };
-    let pacing = |source: bool| {
-        // Count one data leg: destination sends for pushes/relays, source
-        // receipts for pulls. A relay must not count twice, but a nice one has
-        // to know how fast each leg is.
-        let activity = if !source || !opts.dst_remote {
-            Some(progress.tuning_transport_bytes.clone())
-        } else {
-            nice.map(|_| Arc::default())
-        };
-        (transport_budget.as_ref()).map(|budget| crate::conn::TransportPacing {
-            activity,
-            budget: budget.clone(),
-            remote_sender: source,
-            remote_budget: None,
-            is_capped: bandwidth.is_some(),
-            scheduler: Arc::downgrade(&sched),
-        })
-    };
-    let mut source_budget = None;
+    let source_goes_ahead =
+        opts.src_remote && !opts.restricted_source && early_sources.is_none() && !is_paced;
     let scan_at_once =
         source_goes_ahead && single_scan && !helpers_hold_the_only_tcp_port(tcp_ports);
     let last_listing = last_listing.filter(|_| scan_at_once || uploads_whole);
@@ -5154,9 +5116,6 @@ fn run_transfer(
             )?;
             #[cfg(debug_assertions)]
             requested("register")?;
-            if source_goes_ahead && transport_budget.is_some() {
-                source_budget = Some(src_ctl.send_pending(create_source_budget.clone())?);
-            }
             // After the registration, which counts what the source has open.
             if let (true, Some(ports), Endpoint::Remote(spec)) =
                 (source_goes_ahead, tcp_ports, &src_ep)
@@ -5168,7 +5127,7 @@ fn run_transfer(
                     args.no_tcp_encryption,
                     ports,
                     args.tcp_congestion.as_deref(),
-                    pacing(true),
+                    None,
                 ) {
                     Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
                     Err(error) => {
@@ -5247,19 +5206,48 @@ fn run_transfer(
     // connections it opens, and a restricted receiver, are paced like any
     // other connection, and a source that a receiving machine or an enrolled
     // receiver approved paces its own sends at the rate its command states.
-    let is_other = |spec: &&crate::conn::RemoteSpec| !spec.local_process;
-    if let Endpoint::Remote(spec) = &src_ep {
-        if let Some(mut pacing) = pacing(true).filter(|_| is_other(&spec)) {
-            let reply = match source_budget {
-                Some(requested) => src_ctl.take_reply(requested)?,
-                None => src_ctl.call(create_source_budget)?,
-            };
-            pacing.remote_budget = Some(send_budget(reply)?);
-            *spec.pacing.lock().unwrap() = Some(pacing);
+    // For a nice copy, `nice` sets the rate once it has seen how full the line is.
+    let bandwidth = Some(args.transfer.bwlimit_bytes).filter(|rate| *rate > 0);
+    let transport_budget = bandwidth
+        .or(nice.map(|_| u64::MAX))
+        .filter(|_| opts.src_remote || opts.dst_remote)
+        .map(|rate| Arc::new(crate::bwlimit::transport::Budget::new(rate)));
+    if let Some(budget) = &transport_budget {
+        for (ep, ctl, source) in [
+            (&src_ep, &mut src_ctl, true),
+            (&dst_ep, &mut dst_ctl, false),
+        ] {
+            if let Some(spec) = real_remote_spec(ep) {
+                // Unless its login takes no session that could tell.
+                let gently = nice.is_some() && spec.can_share_login();
+                let remote_budget = if source {
+                    let rate = budget.limit();
+                    let reply = ctl.call(Request::CreateSendBudget { rate, gently })?;
+                    Some(send_budget(reply)?)
+                } else {
+                    if gently {
+                        budget.start_gently();
+                    }
+                    None
+                };
+                // Count one data leg: destination sends for pushes/relays,
+                // source receipts for pulls. A relay must not count twice, but a
+                // nice one has to know how fast each leg is.
+                let activity = if !source || !opts.dst_remote {
+                    Some(progress.tuning_transport_bytes.clone())
+                } else {
+                    nice.map(|_| Arc::default())
+                };
+                *spec.pacing.lock().unwrap() = Some(crate::conn::TransportPacing {
+                    activity,
+                    budget: budget.clone(),
+                    remote_sender: source,
+                    remote_budget,
+                    is_capped: bandwidth.is_some(),
+                    scheduler: Arc::downgrade(&sched),
+                });
+            }
         }
-    }
-    if let Endpoint::Remote(spec) = &dst_ep {
-        *spec.pacing.lock().unwrap() = pacing(false).filter(|_| is_other(&spec));
     }
     drop(planning);
     // The directory of a small copy that was not finished, and the session
@@ -5281,7 +5269,6 @@ fn run_transfer(
             small_entries,
             transport_budget
                 .as_ref()
-                .filter(|_| bandwidth.is_some())
                 .map(|budget| (budget.clone(), Arc::downgrade(&sched))),
             &progress,
             t0,
@@ -5516,7 +5503,7 @@ fn run_transfer(
             // Workers then connect in any case, and would find nothing to do.
             && !destination_path_prepared
             && args.transfer.tuning_options.is_none()
-            && args.transfer.bwlimit_bytes == 0
+            && !is_paced
             && !progress.observations.enabled.load(Relaxed)
             && !may_be_network(root.filesystem.as_ref());
         // Tests of what comes after that, or of a lack of TCP that is to stop
@@ -5753,7 +5740,7 @@ fn run_transfer(
             let pacing = spec.pacing.lock().unwrap().clone();
             let setups = sched.worker_setups().clone();
             if let Some(pacing) = pacing {
-                crate::nice::give_way(spec.clone(), pacing, nice, bandwidth, setups);
+                crate::nice::give_way(spec, pacing, nice, bandwidth, setups);
             }
         }
     }
@@ -6895,7 +6882,7 @@ fn run_transfer(
         && opts.source_removals.is_none()
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
-        && bwlimit.is_none()
+        && !is_paced
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
         && !maybe_network_destination

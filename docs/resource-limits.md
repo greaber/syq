@@ -65,11 +65,11 @@ limit off.
 syq cp data --to server --into backup --resource-limits nice=100
 ```
 
-This copy uses all the bandwidth that nobody else wants, and gives up nearly all
-of it when others do. The number is how much of its speed the copy gives up at
-most, in percent: with `nice=50` it keeps about half. By default, a copy competes
-for bandwidth like any other connection. Add `bandwidth` if the copy should also
-never go beyond a certain rate.
+This copy uses the bandwidth that nobody else wants, and makes room when others want
+more. The number is how much of its best speed the copy gives up at most, in percent.
+With `nice=50` it keeps about half. With `nice=100` it goes on at about 1%, but no
+slower than 64 KiB/s. By default, a copy competes for bandwidth like any other
+connection. Add `bandwidth` if the copy should also never go beyond a certain rate.
 
 This works in both directions, whether data goes over UDP, TCP or SSH. It is only
 about the network, so it changes nothing for local copies.
@@ -80,15 +80,16 @@ connection. So keep in mind:
 
 - It begins slowly, and takes about a second to reach its full speed.
 - It gives way step by step. Traffic that was there first keeps nearly all of its
-  speed. A download that begins later gets faster and faster, but over long
-  distances it can take ten to twenty seconds until it has nearly all of the
-  bandwidth.
+  speed. A download that begins later gets faster and faster. Over long distances
+  it can take twenty seconds or more until it has most of the bandwidth.
 - It can't tell where packets don't queue for long, or where every connection has a
   queue of its own. That is how some routers work, and also Linux in front of a
   computer's own network card. So when the tightest spot is the network card of the
   sending computer, as on many servers, a nice copy takes as much as any other.
 - Where the speed of the network changes all the time, as over some wireless
-  networks, it doesn't use all that is left.
+  networks, it doesn't use all that is left. On networks of several gigabits per
+  second, it can also be slower than an ordinary copy, above all over SSH, since a
+  busy computer delays the messages as well.
 - Sometimes it can't open that session, for example because the server allows only
   one on a connection (`MaxSessions 1`), or with a remote shell other than `ssh`.
   Then syq says so and copies as it would without `nice`.

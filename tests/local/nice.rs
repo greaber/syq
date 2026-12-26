@@ -10,13 +10,15 @@ const CANNOT_TELL: &str =
     "cannot tell when others need the line, so this copy does not give way to them";
 
 /// Arguments: WAY SINCE UNTIL END COMMAND... It passes on what the command and its caller
-/// say. What goes that way takes longer between these seconds. It ends at the last.
+/// say. What goes that way takes longer between these seconds. At the last, it kills the
+/// command, or passes on nothing more if there is a minus.
 const RELAY: &str = r#"
 import os, queue, subprocess, sys, threading, time
 way = sys.argv[1]
 since, until, end = map(float, sys.argv[2:5])
 began = time.monotonic()
-server = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+server = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+hung = threading.Event()
 def forward(source, target, is_late):
     waiting = queue.SimpleQueue()
     def receive():
@@ -24,13 +26,27 @@ def forward(source, target, is_late):
             now = time.monotonic()
             late = is_late and since <= now - began < until
             waiting.put((now + 0.05 * late, data))
+        if hung.is_set():
+            kill()
         waiting.put(None)
     threading.Thread(target=receive, daemon=True).start()
     while item := waiting.get():
         time.sleep(max(0, item[0] - time.monotonic()))
+        while hung.is_set():
+            time.sleep(1)
         os.write(target, item[1])
     os.close(target)
-threading.Timer(end, os._exit, [255]).start()
+def kill():
+    os.killpg(server.pid, 9)
+    os._exit(255)
+def finish():
+    if end < 0:
+        hung.set()
+    else:
+        kill()
+timer = threading.Timer(abs(end), finish)
+timer.daemon = True
+timer.start()
 there = 0, os.dup(server.stdin.fileno()), way == 'there'
 server.stdin.close()
 threading.Thread(target=forward, args=there, daemon=True).start()
@@ -76,14 +92,14 @@ fn each_way(test: impl Fn(&str, bool) + Sync) {
     });
 }
 
-/// 40 MiB, which take two seconds at 20 MiB/s.
+/// 20 MiB, which take two seconds at 10 MiB/s.
 fn two_seconds(t: &Tmp) -> Vec<u8> {
-    let data = prng(40 << 20, 21);
+    let data = prng(20 << 20, 21);
     write(&t.path("src/file"), &data);
     data
 }
 
-const LIMITS: [&str; 2] = ["--resource-limits", "bandwidth=20M,nice=100"];
+const LIMITS: [&str; 2] = ["--resource-limits", "bandwidth=10M,nice=100"];
 
 /// It takes nearly nothing while the line is full, and all of it before and after.
 #[test]
@@ -148,12 +164,14 @@ fn a_nice_copy_does_not_wait_for_what_goes_the_other_way() {
 fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
     each_way(|over, pull| {
         let way = if pull { "back" } else { "there" };
-        let sessions: [&dyn Fn(&Tmp) -> Command; 2] = [
+        let sessions: [&(dyn Fn(&Tmp) -> Command + Sync); 3] = [
             &|t| copy(t, over, pull, "exit 255"),
-            // It ends while the copy waits for others.
-            &|t| held_up(t, over, pull, [way, "0.5", "60", "2.5"]),
+            // The server is killed, or does not answer any more, while the copy waits for
+            // others. It can take ten seconds until that shows.
+            &|t| held_up(t, over, pull, [way, "0.5", "60", "2"]),
+            &|t| held_up(t, over, pull, [way, "0.5", "60", "-2"]),
         ];
-        for session in sessions {
+        let check = |session: &dyn Fn(&Tmp) -> Command| {
             let t = Tmp::new();
             let data = two_seconds(&t);
             let started = Instant::now();
@@ -165,7 +183,12 @@ fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
             let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
             assert_eq!(log.matches(CANNOT_TELL).count(), 1, "{log}");
             assert!(took < Duration::from_secs(40), "{log}");
-        }
+        };
+        std::thread::scope(|scope| {
+            for session in sessions {
+                scope.spawn(move || check(session));
+            }
+        });
     });
 }
 
@@ -176,14 +199,22 @@ fn a_nice_copy_does_not_wait_for_a_server_that_does_not_answer() {
     each_way(|over, pull| {
         let t = Tmp::new();
         write(&t.path("src/file"), &prng(1 << 20, 22));
+        fs::create_dir(t.runtime()).unwrap();
+        fs::set_permissions(t.runtime(), fs::Permissions::from_mode(0o700)).unwrap();
         let started = Instant::now();
         let out = copy(&t, over, pull, "exec sleep 60")
             .args(["--resource-limits", "nice=100"])
             .args(paths(&t, pull))
+            .env("XDG_RUNTIME_DIR", t.runtime())
             .run()
             .unwrap();
         assert_output_ok(&out);
         assert_same_tree(&t.path("src"), &t.path("dst"));
+        // It leaves no login behind.
+        let left = fs::read_dir(t.runtime()).unwrap().flatten();
+        let left = left.flat_map(|entry| fs::read_dir(entry.path()).into_iter().flatten());
+        let left: Vec<_> = left.flatten().map(|entry| entry.path()).collect();
+        assert!(left.is_empty(), "{left:?}");
         let log = format!("{over} {pull}: {}", stderr_of(&out));
         assert!(!log.contains(CANNOT_TELL), "{log}");
         assert!(started.elapsed() > Duration::from_secs(1), "{log}");
@@ -218,6 +249,84 @@ fn only_a_nice_copy_opens_the_session() {
         assert_eq!(logins(&t)[1], 0);
     }
     assert!(read(&t.path("dst/file")) == data);
+}
+
+/// They may go in one turn over the control connection, for which nobody asks how full the
+/// line is. That is only for as much as a nice copy may send in its first second, and at
+/// that rate. All others go over connections that ask.
+#[test]
+fn small_copies_are_nice_too() {
+    for (pull, size, sessions) in [
+        (false, 100_000, 0),
+        (false, 1 << 20, 1),
+        (true, 20_000, 1),
+        (true, 100_000, 1),
+        (true, 1 << 20, 1),
+    ] {
+        let t = Tmp::new();
+        for n in 0..4 {
+            write(&t.path(&format!("src/{n}")), &prng(size, n));
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let mut args = paths(&t, pull);
+        // Only named files can go in one turn.
+        args.splice(..2, (0..4).map(|n| t.s(&format!("src/{n}"))));
+        let out = copy(&t, "TCP", pull, "exit 255")
+            .args(["--resource-limits", "nice=100"])
+            .args(args)
+            .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let paced = fs::read_to_string(t.path("paced")).unwrap();
+        let paced = paced.lines().map(|bytes| bytes.parse::<usize>().unwrap());
+        assert!(paced.sum::<usize>() >= 4 * size, "{pull} {size}");
+        for n in 0..4 {
+            let name = format!("dst/{n}");
+            assert!(read(&t.path(&name)) == prng(size, n), "{name}");
+        }
+        let log = format!("{pull} {size}: {}", stderr_of(&out));
+        assert_eq!(logins(&t)[1], sessions, "{log}");
+        assert_eq!(log.matches(CANNOT_TELL).count(), sessions, "{log}");
+    }
+}
+
+/// The session does not hear of it. It would not know what that means.
+#[test]
+fn a_nice_copy_goes_on_giving_way_when_it_loses_another_connection() {
+    let t = Tmp::new();
+    let data = two_seconds(&t);
+    let out = held_up(&t, "TCP", false, ["", "0", "0", "60"])
+        .args(LIMITS)
+        .args(["--performance-tuning", "request-size=1M"])
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "write")
+        .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))
+        .args(paths(&t, false))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == data);
+    assert!(t.path("dropped").exists());
+    assert!(!stderr_of(&out).contains(CANNOT_TELL), "{out:?}");
+}
+
+/// Without a limit, both budgets are only there because the copy is nice.
+#[test]
+fn a_nice_relay_uses_a_line_that_nobody_else_needs() {
+    let t = Tmp::new();
+    let data = two_seconds(&t);
+    let started = Instant::now();
+    let out = held_up(&t, "TCP", true, ["", "0", "0", "60"])
+        .args(["--resource-limits", "nice=100"])
+        .args(paths(&t, false))
+        .args(["--coordinate-at", "local"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == data);
+    let log = format!("{:?}: {}", started.elapsed(), stderr_of(&out));
+    assert!(!log.contains(CANNOT_TELL), "{log}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{log}");
 }
 
 /// Both ends of a relay give way, where it is their line that is full.

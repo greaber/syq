@@ -16,8 +16,12 @@ struct Line {
     /// queue the other way.
     others: Vec<(f64, f64)>,
     elsewhere: Vec<(f64, f64)>,
+    /// What part of the line others take all the time and no more, however full it is.
+    steady: f64,
     /// When the copy begins.
     begins: f64,
+    /// Every so many milliseconds, it has nothing to send for so many.
+    gaps: Option<(usize, usize)>,
 }
 
 /// What part of the line the copy and the others had in each second.
@@ -80,7 +84,9 @@ impl Line {
             is_wireless: false,
             others: Vec::new(),
             elsewhere: Vec::new(),
+            steady: 0.0,
             begins: 0.0,
+            gaps: None,
         }
     }
 
@@ -134,8 +140,13 @@ impl Line {
             let others = if is_in(&self.others) {
                 cubic.sends(now, round_trip)
             } else {
-                cubic = Cubic::default();
-                0.0
+                let window = self.steady * speed * self.round_trip as f64 / 1500.0;
+                cubic = Cubic {
+                    window,
+                    highest: window,
+                    dropped_at: now,
+                };
+                self.steady * speed
             };
             rate = rates.remove(&now).unwrap_or(rate);
             if arrived_then.len() > self.round_trip {
@@ -144,7 +155,8 @@ impl Line {
             }
             arrived_then.push_back(arrived);
             let runs = second >= self.begins;
-            if runs {
+            let mut gaps = self.gaps.iter();
+            if runs && !gaps.any(|(every, gap)| now % every < *gap) {
                 let more = (rate as f64 / 1000.0).min(4e6 - backlog).max(0.0);
                 (sent, backlog) = (sent + more, backlog + more);
             }
@@ -438,6 +450,68 @@ fn messages_that_always_arrive_together_count_now_and_then() {
     let after = (40..80).filter_map(|number| bunch(number, 50_000)).last();
     assert!(before.unwrap() < 1000, "{before:?}");
     assert!(after.unwrap() >= 50_000, "{after:?}");
+}
+
+/// They need no more, but what is dropped of that slows them down.
+#[test]
+fn others_that_take_little_lose_nothing() {
+    for line in lines() {
+        for steady in [0.08, 0.3] {
+            let line = Line {
+                steady,
+                ..line.clone()
+            };
+            let (ours, others) = line.run(100, None, 40).of(5..40);
+            assert!(others > 0.999 * steady, "{others:.4} {line:?}");
+            assert!(ours + others > 0.96, "{ours:.3} {line:?}");
+        }
+    }
+}
+
+/// That is how a connection goes on that lost much in the beginning. It takes long to get
+/// faster, but no longer than if it had the line alone.
+#[test]
+fn others_that_begin_with_little_get_more_and_more() {
+    for line in lines() {
+        for steady in [0.05, 0.1] {
+            let others = vec![(5.0, 100.0)];
+            let line = Line {
+                steady,
+                others,
+                ..line.clone()
+            };
+            let has_half = |begins| {
+                let line = Line {
+                    begins,
+                    ..line.clone()
+                };
+                let parts = line.run(100, None, 60);
+                (5..60).find(|n| parts.others(*n..n + 1) > 0.5)
+            };
+            let (beside, alone) = (has_half(0.0), has_half(100.0).unwrap());
+            assert!(
+                beside.is_some_and(|beside| beside <= alone + 2),
+                "{beside:?} instead of {alone}: {line:?}"
+            );
+        }
+    }
+}
+
+/// Between files, for example.
+#[test]
+fn it_goes_on_as_fast_after_a_gap() {
+    for line in lines() {
+        for (every, gap) in [(500, 50), (1000, 200)] {
+            let gaps = Some((every, gap));
+            let line = Line {
+                gaps,
+                ..line.clone()
+            };
+            let ours = line.run(100, None, 20).ours(4..20);
+            let possible = 1.0 - gap as f64 / every as f64;
+            assert!(ours > 0.92 * possible, "{ours:.3} {line:?}");
+        }
+    }
 }
 
 /// They take little at first, and what is on a login that carries data waits for that.

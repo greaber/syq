@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 /// background after a login with `ControlPersist`, and logs what each ssh
 /// does. A control connection gets a byte for a session, unless the file
 /// `answers` says otherwise. With the file `stays`, a login ends by itself only
-/// two minutes later, when any test is over. The remote command runs here.
+/// two minutes later, when any test is over. With the file `ends-slowly`, it takes a
+/// moment to end when it is told to. The remote command runs here.
 const SSH: &str = r#"#!/usr/bin/env python3
 import os, signal, socket, struct, subprocess, sys, time
 # As OpenSSH does.
@@ -132,6 +133,8 @@ elif master == 'yes':
             # A hello of version 4 and a request to end, as in PROTOCOL.mux.
             if request == struct.pack('>6I', 8, 1, 4, 8, 0x10000005, 0):
                 log('is told to end')
+                if os.path.exists(root + '/ends-slowly'):
+                    time.sleep(0.3)
                 if answer != 'never':
                     os._exit(0)
             if answer == 'never':
@@ -616,8 +619,7 @@ fn an_interrupted_nice_copy_says_nothing_of_its_session() {
         fs::read_to_string(&log).is_ok_and(|log| log.contains("joins"))
     });
     std::thread::sleep(Duration::from_secs(1));
-    // The login does not end when it is told to.
-    write(&server.t.path("answers"), b"never");
+    write(&server.t.path("ends-slowly"), b"");
     unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
     let out = wait_for_child_output(syq, Duration::from_secs(30));
     assert_eq!(out.status.signal(), Some(libc::SIGINT), "{out:?}");

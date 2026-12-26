@@ -15,10 +15,9 @@ pub(super) struct State {
     magic: u64,
     /// Bytes a second that they may send together if nobody sets another rate.
     pub(super) limit: u64,
-    /// The rate now, and what part of a second's bytes may go out at once.
+    /// The rate now, whether somebody sets that, and until when it counts then.
     pub(super) rate: AtomicU64,
-    pub(super) parts: AtomicU64,
-    /// Until when it waits for somebody to set the rate, or zero.
+    pub(super) is_followed: AtomicBool,
     pub(super) waits_until: AtomicU64,
     /// When the next bytes may go out.
     pub(super) next: AtomicU64,
@@ -35,7 +34,7 @@ impl State {
             magic: MAGIC,
             limit,
             rate: AtomicU64::new(limit),
-            parts: AtomicU64::new(super::PARTS),
+            is_followed: AtomicBool::new(false),
             waits_until: AtomicU64::new(0),
             next: AtomicU64::new(0),
             sent: AtomicU64::new(0),

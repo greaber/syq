@@ -3654,6 +3654,20 @@ impl RemoteSpec {
         self.connect_once(false, SshConnection::Trial, role, false, Some(setups))
     }
 
+    /// For somebody who may go on for longer than the copy, and has nothing to do with its
+    /// other connections.
+    pub(crate) fn lent(&self) -> Self {
+        let login = self.ssh_multiplexer.as_ref();
+        Self {
+            ssh_multiplexer: login.map(|login| login.lent().into()),
+            given_up: Default::default(),
+            primed_control: Default::default(),
+            tcp: Default::default(),
+            pacing: Default::default(),
+            ..self.clone()
+        }
+    }
+
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
         // Startup workers can begin on this copy's authenticated transport.
         // The others retain independent cipher processes and TCP streams.

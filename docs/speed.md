@@ -122,8 +122,7 @@ it gets through, which it often does even if
 `--no-tcp-encryption` turns off encryption and authentication of the data; use
 it only on a trusted network.
 
-`--resource-limits nice=100` leaves bandwidth to others when they want it, and
-`--resource-limits bandwidth=RATE` never uses more than that; see
-[Resource limits](resource-limits.md). Manual connection counts and other
-[tuning options](tuning.md) are for troubleshooting; most copies don't need
-them.
+With `--resource-limits nice=100`, a copy makes room for others when it sees that
+they want bandwidth. With `--resource-limits bandwidth=RATE`, it never uses more than
+that; see [Resource limits](resource-limits.md). Manual connection counts and other
+[tuning options](tuning.md) are for troubleshooting; most copies don't need them.

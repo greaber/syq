@@ -15,6 +15,7 @@
 
 mod pacer;
 
+use crate::bwlimit::transport::COUNTS;
 use crate::conn::{Conn as _, RemoteSpec, TransportPacing, WorkerSetups};
 use crate::proto::{Request, Response};
 use anyhow::{bail, Context, Result};
@@ -40,13 +41,19 @@ pub(crate) fn clock() -> Time {
 
 /// Keep the senders of `pacing` to what others leave, until its copy ends.
 pub(crate) fn give_way(
-    spec: RemoteSpec,
+    spec: &RemoteSpec,
     pacing: TransportPacing,
     nice: u8,
     limit: Option<u64>,
     setups: Arc<WorkerSetups>,
 ) {
     let (label, quiet) = (spec.label(), spec.quiet);
+    let spec = spec.lent();
+    let budget = pacing.budget.clone();
+    if !pacing.remote_sender && spec.can_share_login() {
+        // What came before may have taken longer than that waits.
+        budget.start_gently();
+    }
     let explain = move |error: anyhow::Error| {
         if !quiet || crate::output::debug() {
             crate::output::diagnostic!(
@@ -55,10 +62,10 @@ pub(crate) fn give_way(
         }
     };
     let failed = explain.clone();
-    let scheduler = pacing.scheduler.clone();
+    let (scheduler, copy) = (pacing.scheduler.clone(), setups.clone());
     let is_over = move || {
         let scheduler = scheduler.upgrade();
-        scheduler.is_none_or(|copy| copy.is_aborted() || copy.finished())
+        copy.cancelled() || scheduler.is_none_or(|copy| copy.is_aborted() || copy.finished())
     };
     let run = move || {
         let result = pace(spec, &pacing, nice, limit, &setups, &is_over);
@@ -74,6 +81,7 @@ pub(crate) fn give_way(
     };
     let thread = std::thread::Builder::new().name("syq-nice".into());
     if let Err(error) = thread.spawn(run) {
+        budget.release();
         failed(error.into());
     }
 }
@@ -86,16 +94,16 @@ fn pace(
     setups: &Arc<WorkerSetups>,
     is_over: &impl Fn() -> bool,
 ) -> Result<()> {
-    // That holds the login beyond the end of the copy.
     let session = spec.connect_pacer(pacing, setups);
     let mut session = session.context("the server's login takes no other session")?;
-    drop(spec);
     session.detach();
     let mut pacer = Pacer::new(nice, limit);
     let mut rate = None;
     let mut asked = VecDeque::new();
     let mut asked_at = 0;
     let mut received_there = 0;
+    // How long it has waited in vain. A copy that was stopped has not waited meanwhile.
+    let mut silence = 0;
     while !is_over() {
         let now = clock();
         if now >= asked_at + pacer.interval() {
@@ -107,14 +115,18 @@ fn pace(
                 asked.push_back((now, pacing.budget.sent()));
             }
         }
-        let wait = (asked_at + pacer.interval()).saturating_sub(now);
-        let answer = session.receive_within(Duration::from_micros(wait.max(1)))?;
+        let wait = (asked_at + pacer.interval()).saturating_sub(now).max(1);
+        let answer = session.receive_within(Duration::from_micros(wait))?;
+        // In this order, it does not seem to have come sooner than it did if this thread has
+        // to pause in between. The shortest trip counts for a minute.
+        let since = answer.as_ref().map(|(_, came)| came.elapsed());
         let now = clock();
         let paced = match answer {
-            Some((Response::Paced { at, sent, received }, came)) => {
+            Some((Response::Paced { at, sent, received }, _)) => {
+                silence = 0;
                 received_there = received;
                 let (left, sent_here) = asked.pop_front().context("an answer to nothing")?;
-                let came = now - came.elapsed().as_micros() as Time;
+                let came = now.saturating_sub(since.unwrap_or_default().as_micros() as Time);
                 let (there, back) = (at as i64 - left as i64, came as i64 - at as i64);
                 let arrived = arrived(pacing, received);
                 match pacing.remote_sender {
@@ -123,9 +135,15 @@ fn pace(
                 }
             }
             Some((other, _)) => bail!("unexpected answer {other:?}"),
-            None => asked.front().and_then(|(left, _)| {
-                pacer.unanswered(now, now - left, arrived(pacing, received_there))
-            }),
+            None => {
+                silence += wait;
+                if u128::from(silence) > COUNTS.as_micros() {
+                    bail!("no answer for {} seconds", COUNTS.as_secs());
+                }
+                asked.front().and_then(|(left, _)| {
+                    pacer.unanswered(now, now - left, arrived(pacing, received_there))
+                })
+            }
         };
         if let Some(paced) = paced {
             rate = Some(paced);

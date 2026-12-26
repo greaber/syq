@@ -1194,9 +1194,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         None => "",
     };
     let sending_budget = Arc::new(std::sync::OnceLock::new());
+    let counting_budget = Arc::new(std::sync::OnceLock::new());
     let mut r = FrameReader::new(crate::bwlimit::transport::CountedReader {
         inner: r,
-        budget: sending_budget.clone(),
+        budget: counting_budget.clone(),
     });
     r.set_limit(MAX_HANDSHAKE_FRAME);
     let disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1411,7 +1412,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         } => {
             // It counts what arrives for a nice copy, which over TCP is done already.
             if !matches!(data_socket, Some(DataSocket::Tcp(_))) {
-                initial_sending_budget = descriptor_session.budget();
+                let budget = descriptor_session.budget();
+                budget.map(|budget| counting_budget.set(budget));
             }
             if let Err(error) = ops.initialize_destination(destination) {
                 w.write_msg(&Response::Err(format!(
@@ -2965,6 +2967,8 @@ fn serve_pacer<W: Write>(
     w: &mut FrameWriter<W>,
     budget: &crate::bwlimit::transport::Budget,
 ) -> Result<()> {
+    // What came before may have taken longer than that waits.
+    budget.start_gently();
     let mut answer = |request| {
         let at = crate::nice::clock();
         let Request::Pace { rate } = request else {
