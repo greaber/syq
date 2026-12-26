@@ -49,14 +49,14 @@ pub(crate) struct Session {
     source_version: SourceVersion,
 }
 impl Session {
-    /// `streams` can run at once, of so many `in_all`. If that number adapts,
-    /// it can grow to `most`.
+    /// `streams` can run at once, of so many `in_all`. Beside their requests,
+    /// the process will have so many more `files` open.
     pub(crate) async fn connect(
         mut options: Options,
         controls: &crate::descriptor_copy::controls::Controls,
         streams: usize,
-        most: usize,
         in_all: usize,
+        files: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
@@ -74,11 +74,11 @@ impl Session {
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         // Requests through a helper share its connection. The others each need
-        // one, beside the payload and the completion socket of every stream.
+        // one of their own.
         let room = options
             .gateway
             .is_none()
-            .then(|| super::tuning::connection_room(2 * most));
+            .then(|| super::tuning::connection_room(files));
         let ceiling = match controls.s3_requests {
             // A number that the user set can use all files that may be open.
             Some(_) => controls.s3_request_limit,
@@ -348,7 +348,7 @@ pub(crate) fn run(
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let session = tokio::select! {
-            value = Session::connect(options, controls, 1, 1, 1, authorization.clone()) => value?,
+            value = Session::connect(options, controls, 1, 1, 0, authorization.clone()) => value?,
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let plan = Plan {

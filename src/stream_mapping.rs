@@ -545,6 +545,17 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
     Ok(())
 }
 
+/// The most files that `live` entries hold open beside their connections, if
+/// `others` of all do not use storage. A callback has a payload and a completion
+/// socket, and other entries can have two callbacks, or a file. Streams to and
+/// from storage open theirs only once they are among its `objects` in progress.
+/// Those can be more where the number of callbacks adapts, but then
+/// `admission::capacity` has left enough room.
+fn open_files(live: usize, others: usize, objects: usize) -> usize {
+    let others = others.min(live);
+    4 * others + 2 * (live - others).min(objects)
+}
+
 #[derive(Default)]
 struct Sessions {
     object_window: usize,
@@ -618,8 +629,12 @@ impl Sessions {
                     options,
                     &controls,
                     args.streams.concurrency(),
-                    live,
                     streams,
+                    open_files(
+                        live,
+                        manifest.callbacks.len() - streams,
+                        controls.s3_objects,
+                    ),
                     args.storage.authorization.clone(),
                 )
                 .await?;
@@ -879,4 +894,19 @@ fn join(base: &[u8], path: &[u8]) -> Vec<u8> {
     }
     result.extend_from_slice(path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_hold_files_only_while_in_progress_and_pairs_hold_twice_as_many() {
+        assert_eq!(open_files(16, 0, 32), 32);
+        // More streams than objects wait for their turn without open files.
+        assert_eq!(open_files(64, 0, 32), 64);
+        assert_eq!(open_files(32, 0, 8), 16);
+        assert_eq!(open_files(16, 8, 32), 4 * 8 + 2 * 8);
+        assert_eq!(open_files(16, 100, 32), 4 * 16);
+    }
 }
