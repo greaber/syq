@@ -97,7 +97,7 @@ struct State {
     round: Option<Duration>,
     /// Hyper pools connections by scheme and authority. The source and
     /// destination buckets can have different hostnames on the same service.
-    pools: HashMap<(Scheme, Authority), pool::Wait>,
+    pools: HashMap<(Scheme, Authority), (pool::Wait, usize)>,
     wait_for_pool: bool,
     /// How many connections have been opened to there, and those among them that no
     /// request has taken yet, with the time when they were opened.
@@ -401,16 +401,27 @@ impl Ahead {
         if !state.wait_for_pool {
             return None;
         }
-        state.pools.get(&pool_key(to)?).cloned()
+        state
+            .pools
+            .get(&pool_key(to)?)
+            .map(|(wait, _)| wait.clone())
+    }
+    /// Connections made to this origin, including ones no longer in use.
+    pub(super) fn connections(&self, to: &http::Uri) -> usize {
+        let state = self.state.lock().unwrap();
+        pool_key(to)
+            .and_then(|key| state.pools.get(&key))
+            .map_or(0, |(_, count)| *count)
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
         let mut state = self.state.lock().unwrap();
         if let Some(key) = pool_key(to) {
-            state
+            let (_, count) = state
                 .pools
                 .entry(key)
-                .or_insert_with(|| pool::Wait::new(round));
+                .or_insert_with(|| (pool::Wait::new(round), 0));
+            *count = count.saturating_add(1);
         }
         if state.leads(to) && state.round.is_none() {
             state.round = Some(round);

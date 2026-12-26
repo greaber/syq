@@ -29,18 +29,21 @@ use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
+// The pool size for 4,096 requests once the protocol is known.
+const MAX_CALLBACK_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
+    static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
     static HTTP1: (Authority, Mutex<Option<Box<Stream>>>);
 }
 
 /// Whole-object reads, their comparison HEADs and buffered PutObject
-/// calls opt in. Ranges and streamed uploads stay on the ordinary path.
+/// calls opt in. Streamed uploads stay on the ordinary path.
 pub(in crate::s3) fn whole_object<F: Future>(
     size: u64,
     call: F,
@@ -50,6 +53,19 @@ pub(in crate::s3) fn whole_object<F: Future>(
 
 pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+}
+
+/// A batch can share connections for a buffered PUT or a bounded first
+/// GET, even before the callback knows the size of the whole object.
+pub(in crate::s3) fn callback_request<F: Future>(
+    batched: bool,
+    call: F,
+) -> impl Future<Output = F::Output> {
+    CALLBACK.scope(batched, call)
+}
+
+pub(super) fn callback() -> bool {
+    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::callback_retry()
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -113,9 +129,20 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     }
     let headers = request.headers();
     let small = match *request.method() {
+        Method::GET if callback() => {
+            let mut values = headers.get_all(http::header::RANGE).iter();
+            values
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes=0-"))
+                .filter(|end| end.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|end| end.parse::<usize>().ok())
+                .is_some_and(|end| end < crate::descriptor_copy::batch::BYTES)
+                && values.next().is_none()
+        }
         Method::GET | Method::HEAD => !headers.contains_key(http::header::RANGE) && small_object(),
         Method::PUT => {
-            small_object() && {
+            (small_object() || callback()) && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {
@@ -355,7 +382,6 @@ impl Pools {
         };
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
         // When the peer allows fewer streams, open enough for its limit.
-        // Try only one connection until ALPN has confirmed HTTP/2.
         let paths = state.ready.len() + state.opening;
         // The initial limit of one lets a connection send the first
         // request safely. Until SETTINGS or a reply confirms a limit,
@@ -377,9 +403,18 @@ impl Pools {
         } else {
             None
         };
+        let spread = paths.saturating_mul(paths) < state.active;
         let grow = if state.ready.is_empty() {
-            (list || state.active > INDEPENDENT) && state.opening == 0
-        } else if paths.saturating_mul(paths) < state.active {
+            // A callback batch has no initial listing. Offer HTTP/2 on the
+            // sockets the first requests need, but first reuse connections
+            // from metadata checks. Cap the estimate since some may be gone.
+            if state.active > INDEPENDENT && callback() {
+                let connected = self.connect.ahead.connections(request.uri());
+                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
+            } else {
+                (list || state.active > INDEPENDENT) && state.opening == 0
+            }
+        } else if spread {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
