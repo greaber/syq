@@ -81,7 +81,10 @@ enum CommandMessage {
         transport: Transport,
     },
     Confirm,
-    Commit(u64),
+    Commit {
+        rate: u64,
+        copy_paced: bool,
+    },
     Reset,
     Run {
         role: Role,
@@ -145,6 +148,7 @@ struct State {
     login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     connected: Vec<Pipe>,
+    control: bool,
 }
 
 impl State {
@@ -154,6 +158,10 @@ impl State {
         tcp: bool,
         udp: Option<UdpSecret>,
     ) -> Result<Address> {
+        ensure!(
+            self.listeners.is_empty() && self.udp.is_none(),
+            "already listening"
+        );
         let mut bound = Vec::new();
         let tcp = tcp.then(|| crate::server::bind_data_listeners(lo, hi, false));
         let udp = udp.map(|secret| -> Result<_> {
@@ -161,8 +169,11 @@ impl State {
                 cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
             let (port, sockets) = udp::bind(lo, hi, loopback)
                 .with_context(|| format!("no free UDP port in {lo}-{hi}"))?;
-            bound.extend(sockets.iter().filter_map(|s| s.local_addr().ok()));
+            #[cfg(debug_assertions)]
+            crate::server::protect_for_test(port);
+            let addresses: Vec<_> = sockets.iter().filter_map(|s| s.local_addr().ok()).collect();
             self.udp = Some(udp::LinkListener::new(sockets, &secret)?);
+            bound.extend(addresses);
             Ok(port)
         });
         // Either listener alone is enough for an automatic link.
@@ -250,7 +261,12 @@ impl State {
                     }
                     Transport::Udp => {
                         let udp = udp.context("missing UDP listener")?;
-                        Pipe::udp(udp.accept(SETUP_TIMEOUT)?, udp)
+                        let stream = udp.accept(SETUP_TIMEOUT)?;
+                        #[cfg(debug_assertions)]
+                        if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some() {
+                            bail!("injected UDP setup failure");
+                        }
+                        Pipe::udp(stream, udp)
                     }
                     Transport::Auto => bail!("missing selected transport"),
                 };
@@ -260,16 +276,18 @@ impl State {
                 self.pending = Some(pipe);
             }
             CommandMessage::Confirm => {
-                self.pending
+                let pipe = self
+                    .pending
                     .as_mut()
-                    .context("missing outbound connection")?
-                    .check()?;
+                    .context("missing outbound connection")?;
+                pipe.timeout(Some(SETUP_TIMEOUT))?;
+                pipe.check()?;
             }
-            CommandMessage::Commit(rate) => {
+            CommandMessage::Commit { rate, copy_paced } => {
                 let pipe = self.pending.take().context("missing data connection")?;
                 pipe.timeout(None)?;
                 ensure!(self.connected.len() < 2, "too many data connections");
-                self.connected.push(pipe.paced(rate));
+                self.connected.push(pipe.paced(rate, copy_paced));
             }
             CommandMessage::Reset => {
                 self.listeners.clear();
@@ -441,8 +459,9 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
             if let Some(rate) = stdio {
                 state
                     .connected
-                    .insert(0, Pipe::plain(input, output).paced(rate));
+                    .insert(0, Pipe::plain(input, output).paced(rate, false));
             } else if !engine {
+                state.control = true;
                 // A helper with separate data links has no other use for its control input.
                 // Tear it down promptly if the machine that started it goes away.
                 std::thread::Builder::new()
@@ -487,7 +506,19 @@ pub(crate) fn serve() -> Result<()> {
     let Some((state, role)) = setup(false)? else {
         return Ok(());
     };
-    let mut connections = state.connected.into_iter();
+    let control = state.control;
+    let result = run(state.connected, role);
+    if control && result.is_ok() {
+        // Distinguish a normal end from a lost control login on a UDP path.
+        let mut output = io::stdout();
+        output.write_all(&[super::pipe::FINISHED])?;
+        output.flush()?;
+    }
+    result
+}
+
+fn run(connected: Vec<Pipe>, role: Role) -> Result<()> {
+    let mut connections = connected.into_iter();
     let pipe = connections.next().unwrap();
     match role {
         Role::Engine { .. } => unreachable!(),
@@ -654,7 +685,7 @@ impl Peer<'_> {
             Self::Engine(_, host) => Some(host),
         }
     }
-    fn connect(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
+    fn connect(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<Transport> {
         let result = self.try_link(next, link, args);
         // A dot in a server-to-storage path is a local helper. It
         // cannot carry data on the engine's control channel, so use a
@@ -687,7 +718,7 @@ impl Peer<'_> {
         result
     }
 
-    fn try_link(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
+    fn try_link(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<Transport> {
         let transport = match link.transport {
             Transport::Auto if args.no_udp || args.tcp_congestion.is_some() => Transport::Tcp,
             other => other,
@@ -702,8 +733,17 @@ impl Peer<'_> {
                 })?
             }
         };
-        self.call(CommandMessage::Commit(link.bwlimit))?;
-        next.call(CommandMessage::Commit(link.bwlimit))?;
+        let commit = || CommandMessage::Commit {
+            rate: link.bwlimit,
+            copy_paced: args.transfer.bwlimit_bytes > 0
+                || args
+                    .route
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.links.iter().any(|link| link.bwlimit != 0)),
+        };
+        self.call(commit())?;
+        next.call(commit())?;
         if args.verbose >= 2 && !args.quiet {
             let label = |peer: &Self| {
                 peer.host()
@@ -721,7 +761,7 @@ impl Peer<'_> {
                 label(next)
             );
         }
-        Ok(())
+        Ok(selected)
     }
 
     fn attempt(&mut self, to: &mut Self, requested: Transport, args: &Args) -> Result<Transport> {
@@ -770,7 +810,8 @@ impl Peer<'_> {
                 bail!("missing data listener")
             };
             ensure!(
-                !(tcp.is_some() && require_udp || udp.is_some() && secret.is_none())
+                (tcp.is_some() || udp.is_some())
+                    && !(tcp.is_some() && require_udp || udp.is_some() && secret.is_none())
                     && tcp
                         .into_iter()
                         .chain(udp)
@@ -881,8 +922,9 @@ fn establish(
         .map(|(_, link)| link)
         .context("empty data path")?;
     let mut stdio = false;
+    let mut udp = false;
     if let Some((child, host)) = engine.as_mut() {
-        Peer::Engine(child, host)
+        udp = Peer::Engine(child, host)
             .connect(&mut Peer::Server(&mut nodes[0]), first, args)
             .with_context(|| {
                 format!(
@@ -890,11 +932,13 @@ fn establish(
                     host.label(),
                     hops[0].0.label()
                 )
-            })?;
+            })?
+            == Transport::Udp;
     } else if first.transport == Transport::Ssh {
         stdio = true;
     } else {
         let result = Peer::Here(&mut local).connect(&mut Peer::Server(&mut nodes[0]), first, args);
+        udp = matches!(result, Ok(Transport::Udp));
         if let Err(error) = result {
             if first.transport != Transport::Auto || args.tcp_congestion.is_some() {
                 return Err(error).context("establish first syq data link");
@@ -912,7 +956,7 @@ fn establish(
     }
     for i in 1..nodes.len() {
         let (left, right) = nodes.split_at_mut(i);
-        Peer::Server(&mut left[i - 1])
+        udp |= Peer::Server(&mut left[i - 1])
             .connect(&mut Peer::Server(&mut right[0]), hops[i].1, args)
             .with_context(|| {
                 format!(
@@ -920,7 +964,8 @@ fn establish(
                     hops[i - 1].0.label(),
                     hops[i].0.label()
                 )
-            })?;
+            })?
+            == Transport::Udp;
     }
     let key = (nodes.len() > 1).then(Key::fresh);
     // Both endpoints must size their frames for the slowest link,
@@ -950,6 +995,8 @@ fn establish(
         guard
             .logins
             .extend(nodes.into_iter().map(|node| node.login));
+        guard.watch_logins = udp;
+        guard.watch_remote(child)?;
         return Ok(Start::Remote(guard));
     }
     let mut pipe = if stdio {
@@ -957,13 +1004,14 @@ fn establish(
             crate::output::diagnostic!("syq: data link between . and {}: SSH", hops[0].0.label());
         }
         let child = &mut nodes[0].login.0;
-        Pipe::ssh(child).paced(first.bwlimit)
+        Pipe::ssh(child).paced(first.bwlimit, false)
     } else {
         local.connected.pop().unwrap()
     };
     pipe.lifetime
         .logins
         .extend(nodes.into_iter().map(|node| node.login));
+    pipe.lifetime.watch_logins = udp;
     pipe.path_rate = path_rate;
     if let Some(key) = key {
         pipe = pipe.encrypted(key, true);

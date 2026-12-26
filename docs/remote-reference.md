@@ -186,7 +186,7 @@ order. You can set each option once on each link.
 
 The default between syq machines is `transport=auto`. Syq tries encrypted
 TCP and UDP together. It can choose UDP when a round trip between those
-neighbors takes at least 8 ms. If it can't connect, syq tries the reverse
+neighbors takes at least 8 ms or TCP doesn't answer. If neither works, syq tries the reverse
 direction. This can open a temporary TCP or UDP listener on this machine's
 network interfaces. On a link from this machine to its neighbor, syq can
 use its existing SSH login if neither direction works.
@@ -203,7 +203,9 @@ your agent for this.
 
 Syq authenticates each link before sending file data. Use `-vv` to see
 the transport on each link. Once the copy starts, a link keeps its
-transport. If a link breaks, the copy fails without skipping a helper.
+transport. These links don't remember slow UDP routes between copies.
+If UDP is slow, rerun with `--no-udp`. If a link breaks, the copy fails
+without skipping a helper.
 
 With the default restricted copy between two SSH servers, your machine
 logs in to both and to the named helpers. The source still needs the

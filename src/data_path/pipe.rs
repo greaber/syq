@@ -9,7 +9,10 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::{fd::AsRawFd, unix::net::UnixStream};
+use std::os::{
+    fd::{AsRawFd, OwnedFd},
+    unix::net::UnixStream,
+};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,7 +47,80 @@ pub(crate) struct Lifetime {
     // Dropping the client or listener stops its reactor, including when
     // the reader and writer have been handed off to the pump threads.
     udp: Option<(udp::Stream, Box<dyn Send>)>,
+    pub(super) watch_logins: bool,
 }
+
+impl Lifetime {
+    // Killing a helper closes its SSH session, but may leave a UDP peer
+    // waiting for the network to recover. Watch the control logins for
+    // an abrupt exit. A login carrying data itself has no separate stdout.
+    fn watch(&mut self, socket: &UnixStream) -> io::Result<()> {
+        if self.watch_logins {
+            for login in &mut self.logins {
+                if let Some(output) = login.0.stdout.take() {
+                    watch(output, socket.try_clone()?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A remote engine already stops on loss of its requester's input.
+    // Interpose a local socket so a watcher can close that input even
+    // while the requester is idle or signing storage requests.
+    pub(super) fn watch_remote(&mut self, engine: &mut Child) -> io::Result<()> {
+        if self.watch_logins {
+            let (mut input, sender) = UnixStream::pair()?;
+            self.watch(&input)?;
+            let mut output = engine.stdin.replace(OwnedFd::from(sender).into()).unwrap();
+            std::thread::Builder::new()
+                .name("data-requester".into())
+                .spawn(move || {
+                    let _ = io::copy(&mut input, &mut output);
+                })?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) const FINISHED: u8 = 1;
+
+fn watch(
+    mut output: impl Read + Send + 'static,
+    socket: UnixStream,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("data-login".into())
+        .spawn(move || {
+            let mut reply = [0];
+            if output.read_exact(&mut reply).is_err() || reply != [FINISHED] {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        })
+}
+
+#[test]
+fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
+    for finished in [true, false] {
+        let (mut helper, login) = UnixStream::pair().unwrap();
+        let (mut engine, mut bridge) = UnixStream::pair().unwrap();
+        engine
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let watcher = watch(login, bridge.try_clone().unwrap()).unwrap();
+        if finished {
+            helper.write_all(&[FINISHED]).unwrap();
+        }
+        drop(helper);
+        watcher.join().unwrap();
+        if finished {
+            bridge.write_all(b"a").unwrap();
+        }
+        let mut reply = [0];
+        assert_eq!(engine.read(&mut reply).unwrap(), usize::from(finished));
+    }
+}
+
 impl Drop for Lifetime {
     fn drop(&mut self) {
         for socket in &self.sockets {
@@ -141,11 +217,15 @@ impl Pipe {
         self
     }
 
-    pub(super) fn paced(mut self, rate: u64) -> Self {
-        if rate != 0 {
+    pub(super) fn paced(mut self, rate: u64, copy_paced: bool) -> Self {
+        // The copy's budget is enforced at the endpoints. Suppress eager
+        // duplicates on the link without charging that budget again.
+        if copy_paced || rate != 0 {
             if let Some((stream, _)) = &self.lifetime.udp {
                 stream.send_once();
             }
+        }
+        if rate != 0 {
             self.output = Box::new(Paced {
                 inner: self.output,
                 budget: BandwidthLimit::new(rate),
@@ -216,8 +296,9 @@ impl Pipe {
 
     /// The rest of syq uses blocking SSH and record I/O. Bound the handoff
     /// to the asynchronous multiplexer with a socket pair in each session.
-    pub(crate) fn into_async(self) -> Result<(tokio::net::UnixStream, Lifetime)> {
+    pub(crate) fn into_async(mut self) -> Result<(tokio::net::UnixStream, Lifetime)> {
         let (client, bridge) = UnixStream::pair()?;
+        self.lifetime.watch(&bridge)?;
         client.set_nonblocking(true)?;
         let out = bridge.try_clone()?;
         // A record reader cannot see progress until it can authenticate

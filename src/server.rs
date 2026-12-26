@@ -23,6 +23,8 @@ pub(crate) use given_up::forget as forget_connections;
 mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
+#[cfg(debug_assertions)]
+pub(crate) use udp::protect_for_test;
 
 // A client can queue this many small scans without waiting for any
 // replies, even if the first scan alone fills the return pipe.

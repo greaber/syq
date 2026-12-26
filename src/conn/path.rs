@@ -1,6 +1,7 @@
 //! An explicit link has just one stream. Probe the two transports together
 //! but never start worker comparisons or make connections outside this link.
 use super::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use syq_proto::udp as datagrams;
 
@@ -28,8 +29,9 @@ pub(crate) fn path_connection(
     let since = Instant::now();
     let probes = udp.map(|(port, secret)| -> Result<_> {
         let mut addresses = Vec::new();
-        for address in resolved.iter().flatten() {
-            let at = SocketAddr::new(address.ip(), port);
+        for mut at in resolved.iter().flatten().copied() {
+            // A scoped IPv6 address also identifies the interface.
+            at.set_port(port);
             if !addresses.contains(&at) {
                 addresses.push(at);
             }
@@ -41,10 +43,25 @@ pub(crate) fn path_connection(
         // No firewall negotiation. The control login need not be from
         // this neighbour, and the listener accepts only this one stream.
         let probes = datagrams::Probes::start(addresses.clone(), &secret, wait, Vec::new())?;
-        Ok((probes, addresses, secret))
+        Ok((Arc::new(probes), addresses, secret))
     });
     let accepted = if tcp.is_some() {
-        probe_resolved(&mut candidates, &resolved, wait, false, |_| ())?.1
+        let over_udp = |tx| {
+            if let Some(Ok((probes, asked, _))) = &probes {
+                // There is no control RTT between arbitrary neighbours.
+                // Give a nearby TCP reply time to arrive. Without one,
+                // even a short UDP path can be the only way through.
+                signal_udp(
+                    tx,
+                    probes,
+                    asked,
+                    Duration::ZERO,
+                    wait,
+                    Duration::from_millis(8),
+                );
+            }
+        };
+        probe_resolved(&mut candidates, &resolved, wait, false, over_udp)?.1
     } else {
         Vec::new()
     };
@@ -53,6 +70,14 @@ pub(crate) fn path_connection(
         .iter()
         .zip(&resolved)
         .filter(|(candidate, _)| candidate.selected);
+    // Keep every accepted address on comparable NICs, including both
+    // families of a dual-stack host. Only one may answer over UDP.
+    let eligible = selected
+        .clone()
+        .flat_map(|(_, addresses)| addresses)
+        .copied()
+        .filter(|address| accepted.iter().any(|a| a.address == *address))
+        .collect::<Vec<_>>();
     let tested = tested::Tested::keep(selected, accepted);
     let stream = chosen
         .iter()
@@ -61,10 +86,12 @@ pub(crate) fn path_connection(
     if let Some(probes) = probes {
         let open = || -> Result<_> {
             let (probes, mut addresses, secret) = probes?;
-            if let Some(stream) = &stream {
-                // Keep the NIC chosen by the TCP speed and address rules.
-                let peer = stream.peer_addr()?.ip();
-                addresses.retain(|a| a.ip() == peer);
+            if let (Some(port), Some(_)) = (tcp, &stream) {
+                addresses.retain(|address| {
+                    let mut peer = *address;
+                    peer.set_port(port);
+                    eligible.contains(&peer)
+                });
             }
             // No control RTT is known between two arbitrary neighbours.
             // Never delay a nearby TCP connection waiting for UDP.
@@ -79,7 +106,7 @@ pub(crate) fn path_connection(
             };
             let route = probes
                 .first(&addresses, until)
-                .filter(|route| route.round_trip >= shortest)
+                .filter(|route| stream.is_none() || route.round_trip >= shortest)
                 .context("no eligible UDP address for the selected data link")?;
             let client = datagrams::Client::new(route, &secret, None, || false, || {})?;
             let stream = client.connect()?;

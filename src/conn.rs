@@ -5591,16 +5591,14 @@ fn probe_candidates(
         let Some((listener, udp::Choice::Open(probes), asked, _)) = &udp else {
             return;
         };
-        // TCP would have been answered as well by now, or nearly so.
-        let (probes, asked, grace) = (probes.clone(), asked.clone(), listener.grace());
-        let shortest = listener.shortest();
-        let _ = std::thread::Builder::new().spawn(move || {
-            let route = probes.first(&asked, std::time::Instant::now() + wait);
-            if route.is_some_and(|route| route.round_trip >= shortest) {
-                std::thread::sleep(grace);
-                let _ = tx.send(Found::Udp);
-            }
-        });
+        signal_udp(
+            tx,
+            probes,
+            asked,
+            listener.shortest(),
+            wait,
+            listener.grace(),
+        );
     };
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
     let chosen = select_tcp_candidates(candidates.clone());
@@ -5651,6 +5649,26 @@ fn probe_candidates(
         slow_udp,
         udp,
     })
+}
+
+/// Stop waiting for silently dropped TCP probes once an eligible UDP path
+/// answers. Allow for a TCP response already on its way.
+fn signal_udp(
+    tx: std::sync::mpsc::Sender<Found>,
+    probes: &std::sync::Arc<syq_proto::udp::Probes>,
+    asked: &[SocketAddr],
+    shortest: std::time::Duration,
+    wait: std::time::Duration,
+    grace: std::time::Duration,
+) {
+    let (probes, asked) = (probes.clone(), asked.to_vec());
+    let _ = std::thread::Builder::new().spawn(move || {
+        let route = probes.first(&asked, std::time::Instant::now() + wait);
+        if route.is_some_and(|route| route.round_trip >= shortest) {
+            std::thread::sleep(grace);
+            let _ = tx.send(Found::Udp);
+        }
+    });
 }
 
 /// This copy sends its data over SSH, after a short wait. Find out meanwhile
