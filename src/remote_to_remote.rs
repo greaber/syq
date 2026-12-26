@@ -2912,15 +2912,22 @@ fn run_remote(
         // constrained-authentication context here, and the caller settles
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
-        Some(255) if spec.connections.watched.has_lost_any() => {
-            // A copy with storage stops there without this machine's signatures.
-            let goes_on = if storage.is_some() {
-                ""
+        // That is how ssh says that itself, and not the copy, has failed.
+        Some(255) => {
+            let is_lost = spec.connections.watched.has_lost_any();
+            let (kind, what) = if is_lost {
+                ("", "was lost")
             } else {
-                " It may still finish there, so give it some time."
+                ("SSH ", "failed")
+            };
+            // A copy with storage stops there without this machine's signatures.
+            let goes_on = match (storage.is_some(), is_lost) {
+                (true, _) => "",
+                (false, true) => " It may still finish there, so give it some time.",
+                _ => " If the copy had begun, it may still finish there, so give it some time.",
             };
             bail!(
-                "the connection to {coordinator_host}, which runs the copy, was lost.{goes_on} {}",
+                "the {kind}connection to {coordinator_host}, which runs the copy, {what}.{goes_on} {}",
                 crate::transfer::rerun_advice(args)
             )
         }
@@ -2930,10 +2937,6 @@ fn run_remote(
             }
             if storage.is_some() {
                 bail!("the copy on {coordinator_host} failed (exit {c})")
-            }
-            // That is how ssh says that itself, and not the copy, has failed.
-            if c == 255 {
-                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there, so give it some time. {}", crate::transfer::rerun_advice(args))
             }
             bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); {coordinator_host} may not be able to reach the peer endpoint")
         }

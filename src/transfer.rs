@@ -3367,9 +3367,10 @@ pub fn run(mut args: Args) -> Result<i32> {
     let error = outcome.as_ref().err();
     if let Some((error, lost)) = error.and_then(|e| Some((e, e.downcast_ref::<ControlLost>()?))) {
         // What ssh says can have another reason.
-        error.chain().skip(1).for_each(|cause| {
-            progress.eprintln(&format!("syq: {cause}"));
-        });
+        let causes = error.chain().map(|cause| cause.to_string());
+        causes
+            .filter(|cause| *cause != lost.to_string())
+            .for_each(|cause| progress.eprintln(&format!("syq: {cause}")));
         outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
     } else if let Some(server) = progress.lost_server.get() {
         // It has said what went wrong.

@@ -38,7 +38,7 @@ const LOST: (Duration, u32, u32) = (Duration::from_secs(60), 6, 2);
 /// this often until then.
 const HIDDEN: (Duration, Duration, Duration) = (
     Duration::from_secs(30),
-    Duration::from_secs(20),
+    Duration::from_secs(30),
     Duration::from_secs(5),
 );
 /// How long a new login may take, and an answer over it. A later one may have waited
@@ -480,6 +480,7 @@ pub(crate) struct Watch {
 
 #[derive(Default)]
 struct Shared {
+    watched: Arc<Watched>,
     is_over: Mutex<bool>,
     wake: Condvar,
     /// Knows the ssh of a login that is being made.
@@ -511,7 +512,7 @@ impl Shared {
             .name("syq-new-login".into())
             .spawn(move || {
                 let (login, role) = (SshConnection::Separate, ConnectionRole::Control);
-                let connection = spec.connect_once(true, login, role, false, Some(&setups));
+                let connection = spec.connect_once(false, login, role, false, Some(&setups));
                 let _ = tell.send(connection.map(|connection| Login {
                     connection,
                     answered: None,
@@ -534,6 +535,8 @@ impl Shared {
         self.end_setup();
         let ssh = self.ssh.lock().unwrap().upgrade();
         ssh.iter().for_each(|id| end_ssh(id, true));
+        // The next command may take over the login.
+        self.watched.nobody_gets_answers();
     }
 
     /// End the ssh of a login that is not ready yet, and start none.
@@ -577,11 +580,19 @@ impl RemoteSpec {
         ];
         new_login.rsh.splice(1..1, options.map(String::from));
         let (watched, server) = (self.connections.watched.clone(), self.label());
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            watched: watched.clone(),
+            ..Shared::default()
+        });
         let watch = Watch::new(&shared);
         std::thread::Builder::new()
             .name("syq-lost".into())
             .spawn(move || {
+                let tell = |lost| {
+                    if lost > 0 {
+                        tell(&server, lost);
+                    }
+                };
                 let mut login = None;
                 let (mut looked, mut next_login) = (Instant::now(), None);
                 let mut pause = LOGIN_AGAIN.0;
@@ -591,10 +602,7 @@ impl RemoteSpec {
                         watched.forget(now);
                     }
                     let is_doubtful = watched.look(now);
-                    let lost = watched.untold.swap(0, Ordering::Relaxed);
-                    if lost > 0 {
-                        tell(&server, lost);
-                    }
+                    tell(watched.untold.swap(0, Ordering::Relaxed));
                     if !is_doubtful {
                         (login, next_login, pause) = (None, None, LOGIN_AGAIN.0);
                         continue;
@@ -605,9 +613,13 @@ impl RemoteSpec {
                             next_login = Some(Instant::now() + pause);
                             pause = (pause * 2).min(LOGIN_AGAIN.1);
                         }
-                        looked = Instant::now();
-                        // What was asked until now may have been in vain for everybody.
-                        watched.look(looked);
+                        let then = Instant::now();
+                        // Otherwise the next look tells that this process was stopped.
+                        if then - now <= LOGIN + LATE_LOOK {
+                            looked = then;
+                            // What was asked may have been in vain for everybody.
+                            watched.look(looked);
+                        }
                         watched.nobody_gets_answers();
                         continue;
                     };
@@ -617,7 +629,11 @@ impl RemoteSpec {
                     if shared.is_over_within(Duration::ZERO) {
                         return;
                     }
-                    looked = Instant::now();
+                    let then = Instant::now();
+                    if then - asked > ANSWER + LATE_LOOK {
+                        continue;
+                    }
+                    looked = then;
                     // An answer to one of the others can have come as well.
                     watched.look(looked);
                     let Some(answered) = answered else {
@@ -627,6 +643,8 @@ impl RemoteSpec {
                     };
                     watched.others_get_answers(asked);
                     watched.end_lost(looked, answered);
+                    // Who used them can end the copy at once.
+                    tell(watched.untold.swap(0, Ordering::Relaxed));
                 }
             })
             .ok()?;
@@ -807,7 +825,7 @@ mod tests {
         };
         ask_for_signs_of_life(tcp);
         let usual = gives_up();
-        let watched = Watched::default();
+        let watched = Arc::new(Watched::default());
         watched.add(&socket);
         let start = Instant::now();
         let after = |seconds| start + Duration::from_secs(seconds);
@@ -827,9 +845,9 @@ mod tests {
         ask_for_signs_of_life(tcp);
         doubt(29, 0);
         assert_eq!(gives_up(), usual, "not silent for long");
-        doubt(40, 21);
+        doubt(40, 11);
         assert_eq!(gives_up(), usual, "it can still get an answer");
-        doubt(40, 20);
+        doubt(40, 10);
         assert_eq!(gives_up(), LOST.0);
         assert!(watched.look(after(41)));
         assert_eq!(gives_up(), LOST.0);
@@ -837,10 +855,16 @@ mod tests {
         (&**tcp).read_exact(&mut [0; 4]).unwrap();
         watched.look(after(42));
         assert_eq!(gives_up(), usual, "after an answer");
-        doubt(40, 20);
+        doubt(40, 10);
         watched.nobody_gets_answers();
         assert_eq!(gives_up(), usual, "without a network");
-        doubt(40, 20);
+        doubt(40, 10);
+        drop(Watch::new(&Arc::new(Shared {
+            watched: watched.clone(),
+            ..Shared::default()
+        })));
+        assert_eq!(gives_up(), usual, "at the end of the copy");
+        doubt(40, 10);
         watched.forget(after(41));
         assert_eq!(gives_up(), usual, "after a stop");
     }
