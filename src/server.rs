@@ -1097,7 +1097,7 @@ pub(crate) fn run_named_tcp(
     .on_socket();
     let result = serve(
         RecordReader::new(reader, Some(Cipher::new(key, 0, 1))),
-        RecordWriter::new(stream.try_clone()?, Some(Cipher::new(key, 0, 2))),
+        RecordWriter::tcp(stream.try_clone()?, Some(Cipher::new(key, 0, 2))),
         ServeSession {
             expect_token: Some(Vec::new()),
             data_socket: Some(stream.into()),
@@ -2908,7 +2908,7 @@ fn serve_tcp(
     } else {
         Box::new(stream.try_clone()?)
     };
-    let writer = RecordWriter::new(output, wc);
+    let writer = RecordWriter::tcp(output, wc);
     let served = serve(
         reader,
         writer,

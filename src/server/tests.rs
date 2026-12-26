@@ -1964,7 +1964,7 @@ fn a_refused_tcp_connection_ends_in_order() {
     let conn_id = 7u32;
     let mut writer = &client;
     writer.write_all(&conn_id.to_be_bytes()).unwrap();
-    let records = RecordWriter::new(
+    let records = RecordWriter::tcp(
         client.try_clone().unwrap(),
         Some(Cipher::new(&key, conn_id, 1)),
     );
@@ -2004,6 +2004,11 @@ fn a_refused_tcp_connection_ends_in_order() {
     client.shutdown(std::net::Shutdown::Write).unwrap();
     let error = serving.join().unwrap().unwrap_err();
     assert!(error.to_string().contains("control role"), "{error:#}");
+    // Even the server's first record (the build preamble) gets padding.
+    assert_ne!(
+        u32::from_le_bytes(replies[..4].try_into().unwrap()) & (1 << 31),
+        0
+    );
     let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
     let reply: Response = FrameReader::new(records).read_msg().unwrap();
     assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));

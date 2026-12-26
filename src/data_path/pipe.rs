@@ -26,6 +26,13 @@ impl Key {
     pub fn fresh() -> Self {
         Self(random_bytes(KEY_LEN).try_into().unwrap())
     }
+
+    fn ciphers(&self, initiator: bool) -> (Cipher, Cipher) {
+        (
+            Cipher::new(&self.0, 0, u8::from(!initiator)),
+            Cipher::new(&self.0, 0, u8::from(initiator)),
+        )
+    }
 }
 
 pub(super) struct Login(pub Child);
@@ -251,10 +258,19 @@ impl Pipe {
         pipe
     }
 
-    pub(super) fn tcp(stream: TcpStream, congestion: Option<&str>) -> Result<Self> {
+    pub(super) fn tcp(
+        stream: TcpStream,
+        congestion: Option<&str>,
+        key: Key,
+        initiator: bool,
+    ) -> Result<Self> {
         crate::conn::set_up_data_connection(&stream)?;
         crate::conn::configure_tcp_congestion(&stream, congestion)?;
-        let mut pipe = Self::plain(stream.try_clone()?, stream.try_clone()?);
+        let (receive, send) = key.ciphers(initiator);
+        let mut pipe = Self::plain(
+            RecordReader::new(stream.try_clone()?, Some(receive)),
+            RecordWriter::tcp(stream.try_clone()?, Some(send)),
+        );
         pipe.lifetime.sockets.push(stream);
         Ok(pipe)
     }
@@ -267,14 +283,9 @@ impl Pipe {
     }
 
     pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
-        self.input = Box::new(RecordReader::new(
-            self.input,
-            Some(Cipher::new(&key.0, 0, u8::from(!initiator))),
-        ));
-        self.output = Box::new(RecordWriter::new(
-            self.output,
-            Some(Cipher::new(&key.0, 0, u8::from(initiator))),
-        ));
+        let (receive, send) = key.ciphers(initiator);
+        self.input = Box::new(RecordReader::new(self.input, Some(receive)));
+        self.output = Box::new(RecordWriter::new(self.output, Some(send)));
         self
     }
 
