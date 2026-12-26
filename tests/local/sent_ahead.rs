@@ -245,6 +245,44 @@ fn a_first_upload_of_little_goes_along() {
     assert_same(&t, "src", "larger", true);
 }
 
+/// Whether the directory has to be there makes no difference if it is. If it is not,
+/// or something else is, nothing is written or created.
+#[test]
+fn an_upload_into_an_existing_directory_sends_changes_ahead() {
+    let t = Tmp::new();
+    for i in 0..5 {
+        change(&t, &format!("src/f{i}"), &prng(1000, i), 1_600_000_000);
+    }
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let args = ["cp", "--srcs-in", &*src, "--into-existing", &*dst];
+    for blocked in [false, true] {
+        if blocked {
+            write(&t.path("dst"), b"mine");
+        }
+        let (output, log) = push(&t, &args, &[]);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(log, "");
+        let left = fs::read(t.path("dst")).ok();
+        assert_eq!(left, blocked.then(|| b"mine".to_vec()));
+        assert_eq!(t.path("dst").exists(), blocked);
+    }
+    fs::remove_file(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    for (changed, expected) in [(5, "wrote 5"), (1, "wrote 1"), (0, "wrote 0")] {
+        if changed == 1 {
+            change(&t, "src/f1", b"new", 1_600_000_001);
+        }
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert!(log.starts_with(expected), "{changed}: {log}");
+        assert_asked_once(&t);
+        assert_same(&t, "src", "dst", false);
+        let files = if changed == 1 { "file" } else { "files" };
+        let expected = format!("syq: transferred {changed} {files}");
+        assert_eq!(summary(&output), expected);
+    }
+}
+
 /// Other rules about which files are replaced are for the plan, and so is what
 /// takes more than one connection or step.
 #[test]
