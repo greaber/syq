@@ -126,9 +126,10 @@ When it finishes, syq says how many of these it came across and names the first
 syq looks at each file once more right before it removes it, and goes by the inode
 number, the size and the modification time. It misses a change that leaves these
 as they were: new permissions or extended attributes, a program that sets the old
-time again or that writes through a memory map, another write of the same size
-before a coarse clock has moved on, and what another computer wrote if a network
-mount does not show it yet. It also misses what happens in the
+time again or that writes through a memory map, and what another computer wrote
+if a network mount does not show it yet. Some clocks are coarse: SSHFS shows whole
+seconds, and FAT steps of two. There, syq also misses a file that is written once
+more at the same size within the same step. It also misses what happens in the
 instant between that look and the removal, a directory or symlink whose
 replacement got the same inode number, and something that takes the place of a
 file, a symlink, or what a directory holds just for the moment in which syq reads

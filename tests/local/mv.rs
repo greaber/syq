@@ -910,6 +910,7 @@ fn mv_keeps_files_that_are_written_to_meanwhile() {
         }
         assert!(!source("untouched").exists(), "{way}: {stderr}");
         assert!(stderr.contains("kept 5 entries"), "{way}: {stderr}");
+        assert!(stderr.contains("run syq mv again"), "{way}: {stderr}");
         for file in after.iter().chain(&before) {
             assert!(stderr.contains(&format!("tree/{file}")), "{way}: {stderr}");
         }

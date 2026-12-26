@@ -74,6 +74,7 @@ impl Kept {
                 commas(self.count - self.paths.len() as u64)
             ));
         }
+        message.push_str("\nsyq mv: to move these too, run syq mv again with what is still there");
         crate::output::diagnostic!("{message}");
     }
 }
