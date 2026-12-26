@@ -253,14 +253,16 @@ impl Line {
                 waiting.retain(|other| *other != left);
                 if self.connections.is_some() {
                     let speed = (1046.0 * speed / 0.984 * self.claims) as u64;
+                    // It has sent much before, and only the first connection tells which it is.
                     let look = Look {
                         at,
-                        sent: shown as u64,
+                        sent: 5_000_000_000_000 + shown as u64,
                         arrived_at: time,
                         arrived: arrived as u64,
                     };
+                    let is_known = second > self.begins + 0.3;
                     let is_there = second < self.counts_until || !self.vanishes;
-                    pacer.port_shows(is_there.then_some((speed, look)));
+                    pacer.port_shows((is_known && is_there).then_some((speed, look)));
                 }
                 next = pacer.answered(time, time, back, there, sent as u64, arrived as u64);
             }
@@ -784,12 +786,16 @@ fn a_reading_begins_when_the_interface_counts() {
     port.speed = 1e6;
     let mut readings = (5..40).filter_map(|n| {
         let at = n * 100 * MILLISECOND;
-        port.look = look(at, 1_000_000 * (7 + n / 10), 0);
+        port.look = Some(look(at, 1_000_000 * (7 + n / 10), 0));
         port.read().map(|reading| (n, reading))
     });
     for n in [10, 20, 30] {
         assert_eq!(readings.next(), Some((n, (1e6, 0.0))));
     }
+    // What it showed before it was gone does not count any more.
+    port.look = Some(look(5 * SECOND, 11_000_000, 0));
+    port.forget();
+    assert_eq!(port.read(), None);
 }
 
 /// Some tunnels and virtual machines do not know how fast they are.
@@ -835,7 +841,7 @@ fn an_interface_that_stops_counting_does_not_hold_it_up() {
     (port.speed, port.most) = (1e6, 0.0);
     let mut shows = |n: u64, all, ours| {
         let at = n * 100 * MILLISECOND;
-        port.look = look(at, n * all, n * ours);
+        port.look = Some(look(at, n * all, n * ours));
         port.read();
         port.most
     };
@@ -879,6 +885,16 @@ fn a_copy_that_is_half_nice_keeps_half_of_an_interface() {
             let ours = beside_who_was_first(&line, (nice, late), Parts::ours, 10..20);
             let expected = keeps - 0.1..keeps + 0.05;
             assert!(expected.contains(&ours), "{nice} {late} {ours:.2} {line:?}");
+        }
+        // Others that only take a part at first do not make it think that it is slower.
+        for (nice, steady, keeps) in [(1, 0.7, 0.9), (50, 0.7, 0.4), (50, 0.9, 0.4)] {
+            let line = Line {
+                steady,
+                ..line.clone()
+            };
+            let ours = line.beside(&[(12.0, 60.0)]).run(nice, None, 40);
+            let ours = ours.ours(20..40);
+            assert!(ours > keeps, "{nice} {steady} {ours:.2} {line:?}");
         }
     }
 }

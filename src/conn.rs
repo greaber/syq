@@ -5112,9 +5112,12 @@ impl RemoteSpec {
         use std::net::ToSocketAddrs as _;
         let (connections, budget) = (self.connections.clone(), budget.clone());
         let tell = move || {
-            let host = connections.host();
-            let there = host.and_then(|host| (host, 0).to_socket_addrs().ok());
-            budget.sends_to(there.into_iter().flatten().map(|there| there.ip()));
+            let (host, mut there) = connections.destination().unwrap_or_default();
+            if there.is_empty() && !host.is_empty() {
+                let found = (host, 0).to_socket_addrs().into_iter().flatten();
+                there = found.map(|there| there.ip()).collect();
+            }
+            budget.sends_to(there);
         };
         let thread = std::thread::Builder::new().name("syq-nice-way".into());
         let _ = thread.spawn(tell);

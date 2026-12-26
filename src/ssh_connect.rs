@@ -209,10 +209,12 @@ impl Connections {
         offered
     }
 
-    /// The host to which a login goes straight, if one does.
-    pub(crate) fn host(&self) -> Option<String> {
+    /// The host to which a login goes straight, if one does, and its addresses, if syq has
+    /// looked them up.
+    pub(crate) fn destination(&self) -> Option<(String, Vec<IpAddr>)> {
         let known = self.known();
-        known.recent.last().map(|login| login.route.host.clone())
+        let route = &known.recent.last()?.route;
+        Some((route.host.clone(), route.addresses.clone()))
     }
 
     /// ssh connects by itself from now on.

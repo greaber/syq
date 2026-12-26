@@ -2907,6 +2907,7 @@ fn a_login_knows_where_it_goes_if_it_goes_straight_there() {
     assert_eq!(interface("", false), None);
     assert_eq!(interface("echo 'proxyjump bastion'", true), None);
     assert_eq!(interface("echo 'bindaddress 10.0.0.2'", true), None);
+    std::env::remove_var("SYQ_TEST_PORT");
 }
 
 #[cfg(debug_assertions)]

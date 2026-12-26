@@ -246,7 +246,7 @@ impl Arrivals {
 
 /// How many bytes a network interface had sent in all at some time, and how many of the copy's
 /// had arrived. Each end tells the time by its own clock.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Look {
     pub(super) at: Time,
     pub(super) sent: u64,
@@ -261,9 +261,9 @@ pub(super) struct Look {
 struct Port {
     /// How much the copy may send, in bytes per second.
     most: f64,
-    /// What the interface can send in a second, and what it shows now.
+    /// What the interface can send in a second, and what it shows now, if that is known.
     speed: f64,
-    look: Look,
+    look: Option<Look>,
     /// What it showed when it counted last.
     counted: Option<Look>,
     /// What it showed when this reading began.
@@ -289,7 +289,7 @@ impl Port {
         Self {
             most: f64::INFINITY,
             speed: 0.0,
-            look: Look::default(),
+            look: None,
             counted: None,
             began: None,
             wrong: 0,
@@ -304,7 +304,7 @@ impl Port {
 
     /// How fast it has sent since the last reading, and how fast the copy's bytes arrived.
     fn read(&mut self) -> Option<(f64, f64)> {
-        let look = self.look;
+        let look = self.look?;
         let counted = *self.counted.get_or_insert(look);
         if look.sent == counted.sent {
             if look.at > counted.at + STOPPED {
@@ -344,6 +344,7 @@ impl Port {
 
     /// What it shows says nothing of others any more.
     fn forget(&mut self) {
+        self.look = None;
         (self.most, self.room) = (f64::INFINITY, None);
     }
 
@@ -455,7 +456,7 @@ impl Pacer {
     /// this, if it shows anything.
     pub(super) fn port_shows(&mut self, shown: Option<(u64, Look)>) {
         match shown {
-            Some((speed, look)) => (self.port.speed, self.port.look) = (speed as f64, look),
+            Some((speed, look)) => (self.port.speed, self.port.look) = (speed as f64, Some(look)),
             None => self.port.forget(),
         }
     }
@@ -505,13 +506,15 @@ impl Pacer {
                 *since += now - self.steered_at;
             }
         }
-        if let Some((all, ours)) = self.port.read() {
-            if !self.port.is_full(all) || !self.is_learning(now) {
-                self.port.steer(now, all, ours, self.rate);
-            }
-        }
         // How many times as long as means that the line is full.
         let full = queue as f64 / self.trips.full_queue();
+        let reading = self.port.read();
+        if full >= 1.0 || reading.is_some_and(|(all, _)| self.port.is_full(all)) {
+            self.first_full_at.get_or_insert(now);
+        }
+        if let Some((all, ours)) = reading.filter(|_| !self.is_learning(now)) {
+            self.port.steer(now, all, ours, self.rate);
+        }
         if full < 1.0 {
             self.full_since = None;
             self.speed_up(now, is_idle);
@@ -534,12 +537,15 @@ impl Pacer {
         self.rate as u64
     }
 
-    /// Whether it still has to see how fast it can be, although there is no room for more.
-    fn is_learning(&mut self, now: Time) -> bool {
-        let first = *self.first_full_at.get_or_insert(now);
+    /// Whether it still has to see how fast it can be. That goes on for some time after there
+    /// was no room for more.
+    fn is_learning(&self, now: Time) -> bool {
         let learns = LEARNS.max(LEARNING_TRIPS * self.trips.usual());
         let learns = (self.keeps * learns as f64) as Time;
-        self.is_fresh && self.keeps > LEAST_PART && now < first + learns
+        let has_learned = self
+            .first_full_at
+            .is_some_and(|first| now >= first + learns);
+        self.is_fresh && self.keeps > LEAST_PART && !has_learned
     }
 
     /// Whether its connections may still be so new that packets wait for them, and not
