@@ -755,6 +755,12 @@ impl Worker {
     /// Leave the source checks of kept files to the per-file path.
     fn requeue_kept(&self, group: Vec<(usize, WorkerJob, KeptFile)>) {
         for (i, job, file) in group {
+            // That path only looks at the source. Other names are linked to
+            // the file that was kept here.
+            if let Err(error) = self.record_hardlink_identity(i, &job, file.identity) {
+                self.record_file_failure(i, &error);
+                continue;
+            }
             self.count_kept(&job);
             self.sched.requeue_finish(i, Some(file.metadata));
         }

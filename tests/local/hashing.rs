@@ -1542,6 +1542,45 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
     }
 }
 
+/// The second look at the sources of kept files fails for all if one that was
+/// named by itself is gone. Then each is looked at on its own, and the other
+/// names of a file are still linked to it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_vanished_source_does_not_cost_its_neighbours_their_hard_links() {
+    let t = Tmp::new();
+    for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+        for name in ["a", "b", "vanishes"] {
+            write(&t.path(&format!("{side}/{name}")), b"the same");
+            set_mtime(&t.path(&format!("{side}/{name}")), time);
+        }
+    }
+    fs::remove_file(t.path("src/b")).unwrap();
+    fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+    let (ready, go_on) = (t.path("compared"), t.path("continue"));
+    let mut child = compat_command()
+        .args(["-acH", "--performance-tuning=workers=1", "--no-progress"])
+        .args(["a", "b", "vanishes"].map(|name| t.path("src").join(name)))
+        .arg(t.path("dst"))
+        .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &go_on)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "a comparison that matched");
+    fs::remove_file(t.path("src/vanishes")).unwrap();
+    release_confinement_barrier(&go_on);
+    let out = child.wait_with_output().unwrap();
+    let errors = stderr_of(&out);
+    let of = |name: &str| fs::metadata(t.path(&format!("dst/{name}"))).unwrap();
+    assert_eq!(of("a").ino(), of("b").ino(), "{errors}");
+    assert_eq!(of("a").mtime(), 1_600_000_000);
+    assert!(!out.status.success());
+    let failed = errors.lines().filter(|line| line.contains("vanish"));
+    assert_eq!(failed.count(), 1, "{errors}");
+    assert!(!errors.contains("hardlink"), "{errors}");
+}
+
 /// Between two network mounts a group would wait for one side after the other.
 /// With `--existing`, nothing tells what the destination is on.
 #[cfg(all(debug_assertions, target_os = "linux"))]
