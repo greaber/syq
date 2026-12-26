@@ -747,11 +747,10 @@ impl Engine {
 // Missing ancestors are expected for dry runs and --only-existing copies.
 /// What a claim leads to, if anything: it can be beneath what is no directory here.
 fn claimed_entry(root: &Root, path: &[u8]) -> Result<Option<RootMetadata>> {
-    let found = metadata_optional(root, &RelativePath::new(path)?);
-    found.or_else(|error| match error.downcast_ref::<std::io::Error>() {
-        Some(cause) if cause.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
-        _ => Err(error),
-    })
+    match root.metadata_optional(&RelativePath::new(path)?) {
+        Err(error) if crate::sys::absent_or_nondirectory(&error) => Ok(None),
+        found => found,
+    }
 }
 
 pub(super) fn metadata_optional(root: &Root, path: &RelativePath) -> Result<Option<RootMetadata>> {
