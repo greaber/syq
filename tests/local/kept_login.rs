@@ -595,6 +595,36 @@ fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
     assert_eq!(log.lines().last().unwrap().trim(), "is told to end");
 }
 
+/// So does the one over which a nice copy asks for the time. That is not worth a message,
+/// however long it takes syq to end its login.
+#[cfg(debug_assertions)]
+#[test]
+fn an_interrupted_nice_copy_says_nothing_of_its_session() {
+    let server = Server::new();
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    write(&server.t.path("source"), &[42; 4 << 20]);
+    let mut syq = server.syq(&["cp", "--no-tcp", "--no-compress", "--no-progress"]);
+    syq.args(["--resource-limits", "bandwidth=1M,nice=100", "source"])
+        .args(["--to", "server", "--as", "copy"])
+        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let syq = ends_on_signals(&mut syq).spawn_guarded().unwrap();
+    let log = server.t.path("ssh.log");
+    wait_for("a session", Duration::from_secs(30), || {
+        fs::read_to_string(&log).is_ok_and(|log| log.contains("joins"))
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    // The login does not end when it is told to.
+    write(&server.t.path("answers"), b"never");
+    unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
+    let out = wait_for_child_output(syq, Duration::from_secs(30));
+    assert_eq!(out.status.signal(), Some(libc::SIGINT), "{out:?}");
+    let said = stderr_of(&out);
+    assert!(!said.contains("cannot tell when others need"), "{said}");
+}
+
 /// That a session answered once does not mean that the server can still be
 /// reached. The next command does not wait for long, and the one after it makes
 /// its own login.

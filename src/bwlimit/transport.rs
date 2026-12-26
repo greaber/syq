@@ -1,6 +1,6 @@
 //! Sender-side byte pacing, independent of file and request boundaries.
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 #[path = "shared.rs"]
 mod shared;
 use std::time::{Duration, Instant};
@@ -10,16 +10,21 @@ use std::time::{Duration, Instant};
 const MAX_CHUNK: u64 = 1024 * 1024;
 const CANCEL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// What part of a second's bytes may go out at once.
+const PARTS: u64 = 100;
+/// The same for a rate that follows how much a line carries (`crate::nice`), but at
+/// least two packets. More at once would queue there and look as if others sent as well.
+const SMALL_PARTS: u64 = 400;
+const TWO_PACKETS: u64 = 2800;
+/// How long to wait for somebody who sets such a rate.
+const WAITS: Duration = Duration::from_secs(3);
+
 /// One budget for all sending connections in a copy. Idle credit is bounded,
 /// so a long scan does not buy an unbounded burst when payload starts.
-pub(crate) struct Budget {
-    rate: u64,
-    burst: u64,
-    state: Counter,
-}
+pub(crate) struct Budget(Holder);
 
-enum Counter {
-    Local(AtomicU64),
+enum Holder {
+    Local(shared::State),
     Shared(shared::Shared),
 }
 
@@ -41,28 +46,19 @@ fn clock_ns() -> u64 {
 impl Budget {
     pub(crate) fn new(rate: u64) -> Self {
         assert!(rate > 0);
-        let burst = (rate / 100).clamp(1, MAX_CHUNK);
-        Self {
-            rate,
-            burst,
-            state: Counter::Local(AtomicU64::new(0)),
-        }
+        Self(Holder::Local(shared::State::new(rate)))
     }
 
     pub(crate) fn shared(rate: u64) -> io::Result<(Self, std::fs::File)> {
         assert!(rate > 0);
         let (state, file) = shared::Shared::create(rate)?;
-        let mut budget = Self::new(rate);
-        budget.state = Counter::Shared(state);
-        Ok((budget, file))
+        Ok((Self(Holder::Shared(state)), file))
     }
 
     pub(crate) fn shared_in(file: std::fs::File, rate: u64) -> io::Result<(Self, std::fs::File)> {
         assert!(rate > 0);
         let (state, file) = shared::Shared::create_in(file, rate)?;
-        let mut budget = Self::new(rate);
-        budget.state = Counter::Shared(state);
-        Ok((budget, file))
+        Ok((Self(Holder::Shared(state)), file))
     }
 
     #[cfg(target_os = "linux")]
@@ -71,43 +67,91 @@ impl Budget {
     }
 
     pub(crate) fn from_shared(file: &std::fs::File) -> io::Result<Self> {
-        let state = shared::Shared::open(file)?;
-        let mut budget = Self::new(state.rate());
-        budget.state = Counter::Shared(state);
-        Ok(budget)
+        Ok(Self(Holder::Shared(shared::Shared::open(file)?)))
     }
 
-    pub(crate) fn close(&self) {
-        if let Counter::Shared(state) = &self.state {
-            state.closed().store(true, Ordering::Release);
+    fn state(&self) -> &shared::State {
+        match &self.0 {
+            Holder::Local(state) => state,
+            Holder::Shared(state) => state,
         }
     }
 
+    pub(crate) fn close(&self) {
+        self.state().closed.store(true, Ordering::Release);
+    }
+
     fn is_closed(&self) -> bool {
-        matches!(&self.state, Counter::Shared(state) if state.closed().load(Ordering::Acquire))
+        self.state().closed.load(Ordering::Acquire)
+    }
+
+    /// The rate that it was made for.
+    pub(crate) fn limit(&self) -> u64 {
+        self.state().limit
     }
 
     pub(crate) fn rate(&self) -> u64 {
-        self.rate
+        let state = self.state();
+        let waits_until = state.waits_until.load(Ordering::Relaxed);
+        if waits_until > 0 && clock_ns() >= waits_until {
+            self.release();
+        }
+        state.rate.load(Ordering::Relaxed)
+    }
+
+    /// A nice copy begins slowly, until it sees how full the line is and follows that.
+    /// If nobody tells before long, it goes on as others do.
+    pub(crate) fn start_gently(&self) {
+        self.follow(self.limit().min(crate::nice::START));
+        let until = clock_ns() + WAITS.as_nanos() as u64;
+        self.state().waits_until.store(until, Ordering::Relaxed);
+    }
+
+    /// Send so many bytes a second from now on. Who waits for a time that is reserved
+    /// already goes on waiting for it.
+    pub(crate) fn follow(&self, rate: u64) {
+        let state = self.state();
+        state.waits_until.store(0, Ordering::Relaxed);
+        state.parts.store(SMALL_PARTS, Ordering::Relaxed);
+        state.rate.store(rate.max(1), Ordering::Relaxed);
+    }
+
+    /// Nobody sets the rate any more.
+    pub(crate) fn release(&self) {
+        self.follow(self.limit());
+    }
+
+    /// How many bytes were given to the copy's connections.
+    pub(crate) fn sent(&self) -> u64 {
+        self.state().sent.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes have arrived over the copy's connections.
+    pub(crate) fn received(&self) -> u64 {
+        self.state().received.load(Ordering::Relaxed)
     }
 
     pub(crate) fn chunk(&self) -> usize {
-        self.burst as usize
+        self.burst(self.rate()) as usize
+    }
+
+    fn burst(&self, rate: u64) -> u64 {
+        let parts = self.state().parts.load(Ordering::Relaxed);
+        let least = if parts == SMALL_PARTS { TWO_PACKETS } else { 1 };
+        (rate / parts).clamp(least, MAX_CHUNK)
     }
 
     /// Debit before writing. Concurrent callers reserve successive time slots;
     /// neither the number of workers nor their request sizes enlarge credit.
     fn reserve(&self, now: u64, bytes: usize) -> Duration {
-        assert!(bytes <= self.chunk());
-        let nanos = |bytes: u64| {
-            ((u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(self.rate))) as u64
-        };
+        // The rate may have become lower since the caller asked how much may go out.
+        assert!(bytes as u64 <= MAX_CHUNK);
+        let rate = self.rate();
+        let nanos =
+            |bytes: u64| ((u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(rate))) as u64;
         let cost = nanos(bytes as u64);
-        let floor = now.saturating_sub(nanos(self.burst));
-        let counter = match &self.state {
-            Counter::Local(next) => next,
-            Counter::Shared(state) => state.next(),
-        };
+        let floor = now.saturating_sub(nanos(self.burst(rate)));
+        let counter = &self.state().next;
         let mut old = counter.load(Ordering::Relaxed);
         loop {
             let next = old.max(floor).saturating_add(cost);
@@ -126,20 +170,18 @@ impl Budget {
         let delay = self.reserve(clock_ns(), bytes);
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_PACED_BYTES", format_args!("{bytes}"))?;
-        if delay.is_zero() {
-            return Ok(());
-        }
         while now.elapsed() < delay {
             if stopped() || self.is_closed() {
                 return Err(cancelled());
             }
             std::thread::sleep(delay.saturating_sub(now.elapsed()).min(CANCEL_INTERVAL));
         }
-        if stopped() || self.is_closed() {
-            Err(cancelled())
-        } else {
-            Ok(())
+        if !delay.is_zero() && (stopped() || self.is_closed()) {
+            return Err(cancelled());
         }
+        let sent = &self.state().sent;
+        sent.fetch_add(bytes as u64, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -219,6 +261,8 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
         let n = bytes.len().min(self.budget.borrow().chunk());
         self.budget.borrow().wait(n, &self.stopped)?;
         self.inner.write_all(&bytes[..n])?;
+        // It has waited for its time, so it goes now.
+        self.inner.flush()?;
         Ok(n)
     }
 
@@ -235,12 +279,13 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
         let mut slices = [io::IoSlice::new(&[]); 2];
         let mut count = 0;
         let mut bytes = 0;
+        let most = self.budget.borrow().chunk();
         for buffer in buffers.iter().filter(|buffer| !buffer.is_empty()) {
-            let n = buffer.len().min(self.budget.borrow().chunk() - bytes);
+            let n = buffer.len().min(most - bytes);
             slices[count] = io::IoSlice::new(&buffer[..n]);
             count += 1;
             bytes += n;
-            if count == slices.len() || bytes == self.budget.borrow().chunk() {
+            if count == slices.len() || bytes == most {
                 break;
             }
         }
@@ -257,11 +302,29 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
                 Err(e) => return Err(e),
             }
         }
+        self.inner.flush()?;
         Ok(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// Counts for its budget what arrives.
+pub(crate) struct CountedReader<R> {
+    pub(crate) inner: R,
+    pub(crate) budget: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<Budget>>>,
+}
+
+impl<R: io::Read> io::Read for CountedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.inner.read(buffer)?;
+        if let Some(budget) = self.budget.get() {
+            let received = &budget.state().received;
+            received.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        Ok(bytes)
     }
 }
 
@@ -486,6 +549,74 @@ mod tests {
         let (_, valid) = Budget::shared(1024).unwrap();
         file.set_len(valid.metadata().unwrap().len()).unwrap();
         assert!(Budget::from_shared(&file).is_err());
+    }
+
+    /// As for a nice copy, whose senders and the one who sets the rate are different
+    /// processes.
+    #[test]
+    fn a_rate_that_somebody_sets_holds_for_all_senders() {
+        let (setter, file) = Budget::shared(10_000_000).unwrap();
+        let sender = Budget::from_shared(&file).unwrap();
+        assert_eq!((sender.rate(), sender.chunk()), (10_000_000, 100_000));
+        setter.follow(4_000_000);
+        // Less goes out at once than with a limit.
+        assert_eq!((sender.rate(), sender.chunk()), (4_000_000, 10_000));
+        let now = 1_000_000_000;
+        assert_eq!(sender.reserve(now, 10_000), Duration::ZERO);
+        // What somebody was told before may still go, and takes as long as it needs.
+        setter.follow(1_000_000);
+        assert_eq!(sender.chunk(), 2800);
+        assert_eq!(sender.reserve(now, 10_000), Duration::from_millis(10));
+        assert_eq!(sender.reserve(now, 1000), Duration::from_millis(11));
+        assert_eq!(sender.limit(), 10_000_000);
+        setter.release();
+        assert_eq!(sender.rate(), 10_000_000);
+        setter.follow(0);
+        assert_eq!(sender.rate(), 1);
+    }
+
+    #[test]
+    fn a_gentle_start_ends_when_nobody_sets_a_rate() {
+        for limit in [100_000, u64::MAX] {
+            let budget = Budget::new(limit);
+            budget.start_gently();
+            assert_eq!(budget.rate(), limit.min(crate::nice::START));
+            let waits_until = &budget.state().waits_until;
+            let time = waits_until.load(Ordering::Relaxed) - clock_ns();
+            assert!(time <= WAITS.as_nanos() as u64 && time > 0);
+            waits_until.store(clock_ns(), Ordering::Relaxed);
+            assert_eq!(budget.rate(), limit);
+            // It does not wait any more once somebody has.
+            budget.start_gently();
+            budget.follow(50_000);
+            assert_eq!(waits_until.load(Ordering::Relaxed), 0);
+            assert_eq!(budget.rate(), 50_000);
+        }
+    }
+
+    #[test]
+    fn both_ends_count_what_a_copy_sends() {
+        let sender = std::sync::Arc::new(Budget::new(u64::MAX));
+        let mut writer = PacedWriter {
+            unpaced: None,
+            inner: Vec::new(),
+            budget: sender.clone(),
+            stopped: || false,
+        };
+        writer.write_all(&[42; 5000]).unwrap();
+        assert_eq!((sender.sent(), sender.received()), (5000, 0));
+        let budget = std::sync::Arc::<std::sync::OnceLock<_>>::default();
+        let mut reader = CountedReader {
+            inner: &writer.inner[..],
+            budget: budget.clone(),
+        };
+        let mut read = |bytes| io::Read::read_exact(&mut reader, &mut vec![0; bytes]).unwrap();
+        // That is before it knows which copy it belongs to.
+        read(1000);
+        let receiver = std::sync::Arc::new(Budget::new(u64::MAX));
+        assert!(budget.set(receiver.clone()).is_ok());
+        read(4000);
+        assert_eq!((receiver.sent(), receiver.received()), (0, 4000));
     }
 
     #[test]

@@ -1018,15 +1018,16 @@ fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
         Response::Err(_)
     ));
     assert!(matches!(
-        server
-            .control
-            .request(Request::CreateSendBudget { rate: 2 << 30 }),
+        server.control.request(Request::CreateSendBudget {
+            rate: 2 << 30,
+            gently: false
+        }),
         Response::Err(_)
     ));
-    let Response::SendBudget(budget) = server
-        .control
-        .request(Request::CreateSendBudget { rate: 1 << 30 })
-    else {
+    let Response::SendBudget(budget) = server.control.request(Request::CreateSendBudget {
+        rate: 1 << 30,
+        gently: false,
+    }) else {
         panic!("approved sender budget was not issued")
     };
     let Response::TcpListening { port, .. } = server

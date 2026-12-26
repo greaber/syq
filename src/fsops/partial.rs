@@ -5240,6 +5240,7 @@ impl FsOps {
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
+            | Request::Pace { .. }
             | Request::ApplyAfterFiles { .. }
             | Request::Applies(_)
             | Request::StopReadStream => Err(anyhow!("unexpected request")),

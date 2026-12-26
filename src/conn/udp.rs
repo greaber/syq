@@ -969,7 +969,7 @@ impl RemoteSpec {
     }
 
     /// Whether the copy has a login that can take one session more.
-    pub(super) fn can_share_login(&self) -> bool {
+    pub(crate) fn can_share_login(&self) -> bool {
         self.ssh_multiplexer.as_ref().is_some_and(|multiplexer| {
             !multiplexer.existing_only && !multiplexer.workers_rejected.load(Ordering::Relaxed)
         })

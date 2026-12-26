@@ -3459,7 +3459,7 @@ impl RestrictedAuthority {
         self.check_deadline()?;
         let bounded_basis = matches!(request, Request::StageBasis { .. });
         match request {
-            Request::CreateSendBudget { .. } => {
+            Request::CreateSendBudget { .. } | Request::Pace { .. } => {
                 bail!("signed copies retain their authorized bandwidth policy");
             }
             Request::ConfigureHashing(policy) | Request::ConfigureTransferHashing(policy) => {

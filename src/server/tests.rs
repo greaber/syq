@@ -1681,6 +1681,80 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// The session with which a nice copy sees how full the line is.
+#[test]
+fn a_session_that_paces_a_copy_does_nothing_else() {
+    let copy = DescriptorSessionSlot::default();
+    let (budget, ticket) = copy.send_budget(u64::MAX).unwrap();
+    budget.start_gently();
+    let connect = |budget: &crate::descriptor_broker::DescriptorTicket, over_ssh| {
+        let (socket, served) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let session = ServeSession {
+                over_ssh,
+                ..ServeSession::new(DescriptorSessionSlot::default())
+            };
+            serve(served.try_clone().unwrap(), served, session)
+        });
+        let mut writer = FrameWriter::new(socket.try_clone().unwrap(), false);
+        let mut reader = FrameReader::new(socket);
+        let mut ask = move |request: Request| {
+            writer.write_msg(&request).unwrap();
+            reader.read_msg::<Response>()
+        };
+        let hello = ask(Request::Hello {
+            compress: false,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Pacer {
+                budget: budget.clone(),
+            },
+            number: None,
+        });
+        (hello, ask, server)
+    };
+    let (hello, mut ask, server) = connect(&ticket, true);
+    assert!(matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+    let before = crate::nice::clock();
+    let answer = ask(Request::Pace { rate: None }).unwrap();
+    let Response::Paced { at, sent, received } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!((before..=crate::nice::clock()).contains(&at));
+    assert_eq!((sent, received), (0, 0));
+    assert_eq!(budget.rate(), crate::nice::START);
+    let answer = ask(Request::Pace { rate: Some(1234) });
+    assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
+    assert_eq!(budget.rate(), 1234);
+    let directory = crate::test_support::tempdir().unwrap();
+    let path = directory.path().join("file");
+    std::fs::write(&path, b"stays").unwrap();
+    for other in [
+        removals(&[&[&path]]),
+        Request::CreateSendBudget {
+            rate: 1,
+            gently: false,
+        },
+    ] {
+        let answer = ask(other);
+        assert!(matches!(answer, Ok(Response::Err(_))), "{answer:?}");
+    }
+    assert!(path.exists());
+    // Nobody sets the rate any more.
+    drop(ask);
+    server.join().unwrap().unwrap();
+    assert_eq!(budget.rate(), u64::MAX);
+
+    let root = std::fs::File::open(directory.path()).unwrap();
+    let root = copy.register(root).unwrap();
+    for (ticket, over_ssh) in [(&root, true), (&ticket, false)] {
+        let (hello, ask, server) = connect(ticket, over_ssh);
+        assert!(!matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+        drop(ask);
+        assert!(server.join().unwrap().is_err());
+    }
+}
+
 /// Only a missing helper can be at home on another machine. A source that has
 /// gone, as a named pipe that is opened by its path can, is missing there too.
 #[test]

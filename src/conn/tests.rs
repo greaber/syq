@@ -4502,7 +4502,10 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
     let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
     connection.rx = Some(receiver.into());
     let scheduler = std::sync::Arc::new(crate::sched::Sched::new(4 << 20, 32 << 20));
-    connection.transport_stop = Some(std::sync::Arc::downgrade(&scheduler));
+    connection.transport_stop = Some(PacedCopy {
+        scheduler: std::sync::Arc::downgrade(&scheduler),
+        is_capped: true,
+    });
     let receiving = std::thread::spawn(move || connection.recv());
     std::thread::sleep(std::time::Duration::from_millis(20));
     scheduler.abort();
