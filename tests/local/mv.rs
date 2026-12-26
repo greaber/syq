@@ -3360,9 +3360,10 @@ fn mv_results_leave_removal_unstarted_when_the_copy_omits_a_source() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mv_results_report_sources_added_after_the_copy_even_when_quiet() {
+fn mv_results_report_sources_added_or_changed_after_the_copy_even_when_quiet() {
     let t = Tmp::new();
     write(&t.path("remote-home/tree/a"), b"copied");
+    write(&t.path("remote-home/tree/changed"), b"before");
     let ready = t.path("ready");
     let continuation = t.path("continue");
     let mut child = remote_verb(
@@ -3391,18 +3392,32 @@ fn mv_results_report_sources_added_after_the_copy_even_when_quiet() {
     .unwrap();
     wait_for_confinement_marker(&mut child, &ready, "removal");
     write(&t.path("remote-home/tree/added"), b"added");
+    write(
+        &t.path("remote-home/tree/changed"),
+        b"written after the copy",
+    );
     release_confinement_barrier(&continuation);
     let out = child.wait_with_output().unwrap();
     assert_output_ok(&out);
     let records = move_records(&read(&t.path("log")), 0);
-    assert_eq!(records.last().unwrap()["entries_kept"], 1);
-    assert!(
-        records
-            .iter()
-            .any(|r| r["type"] == "source_kept" && r["path"]["value"] == "tree/added"),
-        "{records:?}"
-    );
+    let result = records.last().unwrap();
+    assert_eq!(result["copy_status"], "success");
+    assert_eq!(result["removal_status"], "success");
+    assert_eq!(result["entries_kept"], 2);
+    for path in ["tree/added", "tree/changed"] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "source_kept" && r["path"]["value"] == path),
+            "{records:?}"
+        );
+    }
     assert!(!t.path("remote-home/tree/a").exists());
+    assert_eq!(
+        read(&t.path("remote-home/tree/changed")),
+        b"written after the copy"
+    );
+    assert_eq!(read(&t.path("dest/tree/changed")), b"before");
     assert_eq!(read(&t.path("remote-home/tree/added")), b"added");
     assert!(!t.path("dest/tree/added").exists());
 }

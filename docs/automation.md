@@ -303,7 +303,7 @@ removal.
 | `rename_result` | One source and its destination, including a directory moved as a unit |
 | `trace`, `operation_result` | Planned or completed copy work, as for `cp` |
 | `selection_result`, `removal_trace`, `removal_result` | Source removal after copying, as for `rm` |
-| `source_kept` | The tagged `path` of an entry left in place because it was added, replaced or away while the move ran |
+| `source_kept` | The tagged `path` of an entry kept because it was added, changed, replaced or away while the move ran |
 
 A `rename_result` has tagged `src` and `dst` paths, a `kind`, and a
 `disposition` of `would_rename`, `renamed`, `failed`, or `not_attempted`.
@@ -324,10 +324,13 @@ leaves both steps at `not_started`.
   Check the rename records before retrying.
 - If the copy succeeds and removal is `partial` or `failed`, the copies
   are complete. Check `removal_result` for individual outcomes. A fatal
-  failure can leave some outcomes unknown.
+  failure can leave some outcomes unknown. A remaining source may be
+  newer than its copy. [Move what is left](commands/mv.md#moving-what-is-left)
+  instead of deleting it.
 - A successful removal can keep entries added or replaced while the
-  move ran, or away when the copy looked. `entries_kept` counts the
-  `source_kept` records. Directories kept only because they contain those
+  move ran, or away when the copy looked. On a filesystem it also keeps
+  files it detects were written to during the move. `entries_kept` counts
+  the `source_kept` records. Directories kept only because they contain those
   entries do not count separately. A failure to remove an entry counts
   toward `entries_failed` instead.
 
