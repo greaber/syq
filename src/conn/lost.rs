@@ -665,7 +665,7 @@ impl RemoteSpec {
                 };
                 let mut login = None;
                 let (mut looked, mut next_login) = (Instant::now(), None);
-                let (mut pause, mut tried) = (LOGIN_AGAIN.0, None);
+                let (mut pause, mut tried) = (LOGIN_AGAIN.0, Vec::new());
                 while !shared.is_over_within(LOOK) {
                     let now = Instant::now();
                     if now - std::mem::replace(&mut looked, now) > LATE_LOOK {
@@ -675,20 +675,22 @@ impl RemoteSpec {
                     tell(watched.untold.swap(0, Ordering::Relaxed));
                     if !is_doubtful {
                         (login, next_login, pause) = (None, None, LOGIN_AGAIN.0);
-                        tried = None;
+                        tried.clear();
                         continue;
                     }
                     let Some(open) = &mut login else {
                         // Once there is another way to the server, a new one is worth it.
+                        // Only once for each: the system can change its mind all the time.
                         let way = watched.way();
-                        let is_new = tried.is_some_and(|(before, at): (_, Instant)| {
-                            way.is_some() && way != before && now - at >= LOGIN_SOONEST
-                        });
-                        if is_new || tried.is_none() && watched.lacks_address() {
+                        let last = tried.last().map(|&(_, at): &(_, Instant)| at);
+                        let is_new = way.is_some()
+                            && tried.iter().all(|&(before, _)| before != way)
+                            && last.is_some_and(|last| now - last >= LOGIN_SOONEST);
+                        if is_new || last.is_none() && watched.lacks_address() {
                             pause = LOGIN_SOONEST;
                         }
                         if is_new || next_login.is_none_or(|next| now >= next) {
-                            tried = Some((way, now));
+                            tried.push((way, now));
                             login = shared.login(&new_login);
                             next_login = Some(Instant::now() + pause);
                             pause = (pause * 2).min(LOGIN_AGAIN.1);
