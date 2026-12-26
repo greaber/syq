@@ -1971,7 +1971,15 @@ impl Worker {
                         continue;
                     };
                     if self.opts.source_changed(&job.entry, source.as_ref()) {
-                        outcomes[i] = Some(Compared::SourceChanged(source));
+                        // Once the batch is through, this can be out of date, and
+                        // waste an attempt. So on the same host it is compared on
+                        // its own, unless it has another size, which fails there.
+                        let same_size = source.as_ref().is_some_and(|now| {
+                            now.kind == Kind::File && now.size == job.entry.size
+                        });
+                        if !(same_size && self.compares_whole_here()) {
+                            outcomes[i] = Some(Compared::SourceChanged(source));
+                        }
                         continue;
                     }
                     if self.opts.protects_existing_contents() && matching.contains(&false) {

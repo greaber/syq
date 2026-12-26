@@ -1542,6 +1542,59 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
     }
 }
 
+/// A small local source that changes while its group is compared, and again
+/// before the group is through, takes one more attempt, not two. One that has
+/// another size is copied as well.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
+    for contents in [&b"rewritten"[..], b"written longer"] {
+        let t = Tmp::new();
+        for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+            for name in ["changes", "stays"] {
+                write(&t.path(&format!("{side}/{name}")), b"unchanged");
+                set_mtime(&t.path(&format!("{side}/{name}")), time);
+            }
+        }
+        let barriers = ["SOURCE_RECHECK", "SMALL_COMPARED"];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--compare", "hash"])
+            .args(["--performance-tuning=workers=1", "--results"])
+            .arg(t.path("results"))
+            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")]);
+        for barrier in barriers {
+            for (end, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
+                command.env(
+                    format!("SYQ_TEST_{barrier}_{end}_FILE"),
+                    t.path(&format!("{barrier}-{file}")),
+                );
+            }
+        }
+        let mut child = command.stderr(Stdio::piped()).start().unwrap();
+        // Both have been read, and then one of them is being kept.
+        for (barrier, time) in barriers.into_iter().zip([1_600_000_001, 1_600_000_002]) {
+            let ready = t.path(&format!("{barrier}-ready"));
+            wait_for_confinement_marker(&mut child, &ready, barrier);
+            write(&t.path("src/changes"), contents);
+            set_mtime(&t.path("src/changes"), time);
+            release_confinement_barrier(&t.path(&format!("{barrier}-continue")));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(read(&t.path("dst/changes")), contents);
+        let results = fs::read_to_string(t.path("results")).unwrap();
+        let attempts: Vec<_> = results
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "operation_result")
+            .map(|record| record["attempts"].as_u64().unwrap())
+            .collect();
+        let resized = contents.len() != b"unchanged".len();
+        assert_eq!(attempts, [if resized { 3 } else { 2 }], "{results}");
+    }
+}
+
 /// The second look at the sources of kept files fails for all if one that was
 /// named by itself is gone. Then each is looked at on its own, and the other
 /// names of a file are still linked to it.
