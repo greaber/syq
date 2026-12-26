@@ -57,9 +57,8 @@ hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
 whole copy succeeded: a failed file, a refused file, or an entry the copy
 left out, such as a named pipe without `--copy-metadata=specials`, keeps
-every source where it was, and the command fails. Fix the problem and run the
-same command again; files that already reached the destination are not copied
-again if their contents match, as described below.
+every source where it was, and the command fails. Fix the problem and
+[move the sources again](#moving-what-is-left).
 `--dry-run` previews the copy and the source removal separately.
 It can still [install syq on a server](../install.md#automatic-installation-on-ssh-servers).
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
@@ -69,7 +68,8 @@ Many filesystems, such as those of most Macs and Windows shares, take two names
 for the same if they differ only in case, like `Report.txt` and `report.txt`, or
 in how an accented letter is stored. A copy of both files there leaves only one.
 `syq mv` notices that after the copy: it names the two, leaves every source where
-it was, and fails. Rename one and run the same command again. Directories with
+it was, and fails. Rename one and
+[move them again](#moving-what-is-left). Directories with
 such names are merged unless what they hold clashes. An rclone mount of a service
 that ignores case, such as OneDrive or Dropbox, hides this from syq: for a while
 it shows both files, though the service has only one. Don't move such names there.
@@ -84,8 +84,9 @@ If you move the file onto itself in that time, you can lose it. Many SMB, SSHFS,
 and other FUSE mounts always show other numbers or times for the same file. Don't
 move files onto their own storage through one of those: syq finds each of them at
 the destination already and removes the only copy. Between two SSHFS or rclone
-mounts, a finished copy can also look like the source itself. If so, check the
-copy, and remove the source with [`syq rm`](rm.md).
+mounts, a finished copy can also look like the source itself. Only if you are sure
+that the two are separate files, and their contents match, remove the source with
+[`syq rm`](rm.md). Two mounts can also show one and the same file.
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike a rename, it leaves out owners, extended
@@ -111,24 +112,53 @@ it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
 A renamed directory takes along whatever it holds at that moment. In the
-sources that syq copies, files and directories stay where they are if they are
-added while the move runs or replaced on a filesystem with a different file type
-or inode. They also stay if they were away, or another file was in their place,
-when syq copied the sources. So does every directory that holds one. When it
-finishes, syq says how many of them it came across and names the first 20. The
-copy may or may not have taken them. A file changed in place during the copy, a
-same-kind filesystem replacement that reuses the same inode, one that takes a
-file's place in the instant before it is removed, or an S3 object overwritten at
-the same key is still removed. So is a file, a symlink, or what a directory
-holds, if something else takes its place just for the moment in which syq reads
-it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as
-SSHFS can give a file another inode number at any time. There, syq goes by the
-name, size and modification time of a file and by the name of a directory, and
-misses that another one like it has taken its place. Don't change files while a
-move runs.
+sources that syq copies, files stay where they are if they are added, written to
+or replaced while the move runs, and directories and symlinks if they are added
+or replaced. They also stay if they were away, or another file was in their
+place, when syq copied the sources. So does every directory that holds one. The
+copy may have taken them as they were before, as they are now, or not at all.
+Through an SMB mount, a file that was written just before the move can stay as
+well, because the server can still change its time for a moment.
+
+When it finishes, syq says how many of these it came across and names the first
+20, but not with `--quiet`. The exit status is still 0. You can
+[move what is left](#moving-what-is-left) then.
+
+syq looks at each file once more right before it removes it, and goes by the inode
+number, the size and the modification time. It misses a change that leaves these
+as they were: new permissions or extended attributes, a program that sets the old
+time again or that writes through a memory map, and what another computer wrote
+if a network mount does not show it yet. Some clocks are coarse: SSHFS shows whole
+seconds, and FAT steps of two. There, syq also misses a file that is written once
+more at the same size within the same step. It also misses what happens in the
+instant between that look and the removal, a directory or symlink whose
+replacement got the same inode number, and something that takes the place of a
+file, a symlink, or what a directory holds just for the moment in which syq reads
+it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as SSHFS
+can give a file another inode number at any time. There, syq goes without that,
+and by the name of a directory, and misses that another one like it has taken its
+place. An S3 object overwritten at the same key is still removed. So don't change
+files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.
+
+### Moving what is left
+
+After a failure, or if some files stayed, move the sources that are still there
+once more. Name only those: syq refuses a source that is gone.
+
+`--into-new`, `--as-new` and `--if-exists=error` refuse what the first move left
+at the destination, and `--if-exists=error-if-different` refuses a file there
+unless syq can tell that its contents match. Look at the destination first. Only
+if what is in the way came from the first move, use `--into` or `--as` without
+these options. Otherwise you would replace files that have nothing to do with this
+move.
+
+Files that reached the destination already are not copied again if syq can tell
+that their contents match, as described above. With `--hash-or-copy`, it can copy
+them again all the same. Don't remove what stayed with `syq rm` instead: it can be
+newer than its copy.
 
 <!-- CLI: mv -->
 ```text
@@ -179,8 +209,8 @@ syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--follow-dst` | Follow symlinks in the destination paths you give |
 | `--copy-metadata <FEATURE>` | Match selected source metadata, including on unchanged files (repeatable/comma-separated)<br><br>Possible values:<br>- mtime: Match source modification times<br>- permissions: Preserve permission bits<br>- ownership: Preserve owner and group IDs<br>- specials: Copy device nodes and special files<br>- hardlinks: Preserve hard links between selected regular files<br>- acls: Preserve native Linux or macOS ACLs and permission bits<br>- xattrs: Preserve Linux or macOS extended attributes<br>- atimes: Preserve access times captured before reading<br>- crtimes: Preserve birth times; requires a macOS destination<br>- content-type: Content-Type (S3-to-S3 only)<br>- content-encoding: Content-Encoding (S3-to-S3 only)<br>- content-language: Content-Language (S3-to-S3 only)<br>- content-disposition: Content-Disposition (S3-to-S3 only)<br>- cache-control: Cache-Control (S3-to-S3 only)<br>- expires: Expires (S3-to-S3 only)<br>- website-redirect: Website redirect (S3-to-S3 only)<br>- user-metadata: User metadata, except syq-* keys (S3-to-S3 only)<br>- tags: The complete tag set (S3-to-S3 only)<br>- storage-class: Storage class (S3-to-S3 only) |
 | `--widen-dirs <MODE>` | Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards<br><br>Possible values:<br>- none: Never change directory permissions<br>- rsync: Directories the copy includes, as rsync does, but not the directory it copies into<br>- all: Also the directory the copy goes into and the directories above it<br><br>[default: none] |
-| `--open-noatime` | Request reads without access-time updates; warn and continue if unavailable |
-| `--sparse` | Turn written zero ranges into sparse holes; most holes of the source stay holes without this |
+| `--open-noatime` | Read named source files without updating access times; warn and continue if unavailable |
+| `--sparse` | Turn zero ranges written to named destination files into sparse holes |
 
 ## Verification
 

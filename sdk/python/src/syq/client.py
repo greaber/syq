@@ -284,10 +284,15 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
             # for PID 1 to reap it. Wait briefly to reap our leader, then
             # retry until the group vanishes or a live descendant is
             # signalled. A live leader or persistent EPERM stays visible.
+            cause = None
             try:
                 process.wait(timeout=_REAP_WAIT_TIMEOUT)
             except subprocess.TimeoutExpired as timeout:
-                raise error from timeout
+                cause = _timeout_error(timeout.cmd, timeout.timeout)
+            # Raise outside the handler so the unredacted command cannot
+            # survive in the permission error's exception context.
+            if cause is not None:
+                raise error from cause
             deadline = time.monotonic() + _REAP_RETRY_TIMEOUT
             while True:
                 try:
@@ -310,6 +315,17 @@ def _remaining(deadline: float | None) -> float | None:
 
 def _http_source(value: str) -> bool:
     return value[:8].lower().startswith(("http://", "https://"))
+
+
+def _timeout_error(argv: Sequence[Argument], timeout: float | None) -> subprocess.TimeoutExpired:
+    # TimeoutExpired includes the command in both its message and .cmd.
+    # Positional URLs use --src=URL. Named selectors and --from use URL.
+    if len(argv) > 1 and argv[1] == "cp":
+        argv = tuple(
+            "<URL>" if _http_source(os.fsdecode(arg).removeprefix("--src=")) else arg
+            for arg in argv
+        )
+    return subprocess.TimeoutExpired(argv, timeout)
 
 
 class _LineProcess:
@@ -395,17 +411,6 @@ class _LineProcess:
         finally:
             os.close(write_fd)
 
-    def _timeout_error(self) -> subprocess.TimeoutExpired:
-        # TimeoutExpired includes the command in both its message and .cmd.
-        # Positional URLs use --src=URL. Named selectors and --from use URL.
-        argv = self.argv
-        if argv[1] == "cp":
-            argv = tuple(
-                "<URL>" if _http_source(os.fsdecode(arg).removeprefix("--src=")) else arg
-                for arg in argv
-            )
-        return subprocess.TimeoutExpired(argv, self.timeout)
-
     def next_line(self) -> bytes | None:
         while True:
             newline = self._buffer.find(b"\n")
@@ -429,7 +434,7 @@ class _LineProcess:
                 return None
             wait = _remaining(self._deadline)
             if wait == 0 or not self._selector.select(wait):
-                raise self._timeout_error()
+                raise _timeout_error(self.argv, self.timeout)
             chunk = os.read(self._output.fileno(), 64 * 1024)
             if chunk:
                 self._buffer.extend(chunk)
@@ -453,7 +458,7 @@ class _LineProcess:
             # survive in the redacted timeout's exception context.
             pass
         if self.returncode is None:
-            raise self._timeout_error()
+            raise _timeout_error(self.argv, self.timeout)
         self._capture_stderr(timeout=_remaining(self._deadline))
         self._close_files()
         return self.returncode
@@ -472,7 +477,7 @@ class _LineProcess:
     def _capture_stderr(self, *, timeout: float | None = None) -> None:
         self._stderr_thread.join(timeout)
         if self._stderr_thread.is_alive():
-            raise self._timeout_error()
+            raise _timeout_error(self.argv, self.timeout)
         self.stderr = bytes(self._stderr_tail)
 
     def _drain_stderr(self) -> None:

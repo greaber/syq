@@ -56,6 +56,104 @@ fn assert_sparse_copy(path: &Path, expected: &[u8]) {
 }
 
 #[test]
+fn descriptor_ranges_keep_sparse_files_and_only_replace_after_success() {
+    use std::time::Duration;
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let mut data = sparse_data();
+    data[65532..65540].fill(42);
+    let input = t.path("input");
+    write(&input, &data);
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o640)).unwrap();
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    File::open(&input).unwrap().set_modified(modified).unwrap();
+    let cp = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .env("HOME", &t.0)
+            .env("FAKE_REMOTE_HOME", &t.0)
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .args(["cp", "--no-tcp", "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args([
+                "--performance-tuning=workers=3,request-size=64K",
+                "--integrity-checking=transfer=sha256",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    for remote in [false, true] {
+        let target = t.path(if remote { "remote" } else { "local" });
+        write(&target, b"old");
+        let old = File::open(&target).unwrap();
+        let save = |policy: &str| {
+            let mut command = cp();
+            command.args([
+                "--src-fd=0",
+                "--sparse",
+                "--copy-metadata=permissions,mtime",
+                policy,
+            ]);
+            if remote {
+                command.args(["--to", "server"]);
+            }
+            command
+                .arg("--as")
+                .arg(&target)
+                .stdin(File::open(&input).unwrap())
+                .start()
+                .unwrap()
+                .wait_with_output()
+                .unwrap()
+        };
+        assert!(!save("--if-exists=error-if-different").status.success());
+        assert_eq!(read(&target), b"old");
+        assert_output_ok(&save("--if-exists=update"));
+        let m = fs::metadata(&target).unwrap();
+        assert_ne!(m.ino(), old.metadata().unwrap().ino());
+        assert_eq!(m.mode() & 0o777, 0o640);
+        assert_eq!(m.modified().unwrap(), modified);
+        assert_sparse_copy(&target, &data);
+
+        // The comparison reads the whole stage. A metadata change to a
+        // multiply linked file then requires publishing that same stage.
+        let alias = target.with_extension("alias");
+        fs::hard_link(&target, &alias).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_output_ok(&save("--if-exists=error-if-different"));
+        assert_ne!(fs::metadata(&target).unwrap().ino(), m.ino());
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o600);
+        assert_sparse_copy(&target, &data);
+
+        let accessed = std::time::UNIX_EPOCH + Duration::from_secs(900_000_000);
+        File::open(&target)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(accessed))
+            .unwrap();
+        let mut command = cp();
+        if remote {
+            command.args(["--from", "server"]);
+        }
+        let output = command
+            .arg("--open-noatime")
+            .arg(&target)
+            .arg("--as-fd=1")
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert!(output.stdout == data);
+        if cfg!(target_os = "linux") {
+            assert_eq!(fs::metadata(&target).unwrap().accessed().unwrap(), accessed);
+        } else {
+            assert!(stderr_of(&output).contains("--open-noatime unavailable"));
+        }
+    }
+}
+
+#[test]
 fn sparse_small_batches_local_copies_and_ranges_preserve_contents_and_hardlinks() {
     let t = Tmp::new();
     let data = sparse_data();

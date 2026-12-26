@@ -260,6 +260,7 @@ mod tests {
             token: Vec::new(),
             role,
             number: None,
+            retire_udp: false,
         })?;
         let mut reader = FrameReader::new(output);
         match reader.read_msg::<Response>()? {

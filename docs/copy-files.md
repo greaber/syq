@@ -353,18 +353,34 @@ from the earlier version, as when it
 [replaces a file](#choose-a-transfer-strategy). It sends files under 1 MiB
 whole.
 
-Relative `--link-dest` directories start at your current working directory.
-Supply up to 20, in the order syq should try them; a missing one stops the
-copy. A matching file whose permissions or other metadata must differ is
-copied instead of linked; on Linux, add `--dedupe` to let a filesystem such
-as XFS or Btrfs share identical ranges of such a copy with the earlier file.
+Give the path to the earlier snapshot **on the destination machine**. A
+relative path starts in your current working directory for a local copy or
+download, and in the SSH login's working directory (usually its home
+directory) for an upload. For example, both snapshots here are on `backup`.
+
+```sh
+syq cp --srcs-in project --to backup --into snapshots/today --link-dest=snapshots/yesterday
+```
+
+Supply up to 20 directories in the order syq should try them. A missing
+one stops the copy. A matching file whose permissions or other metadata
+must differ gets a separate copy. If the destination runs Linux, add
+`--dedupe` to let a filesystem such as XFS or Btrfs share identical ranges
+with the earlier file.
 Where linking or sharing is unavailable, for example because the earlier
 snapshot is on another filesystem, the copy still finishes and says why it
 used more space.
 
-These options apply to named filesystem copies into a local destination,
-including copies from an SSH server. S3 copies, descriptor streams, remote
-destinations and `--in-place` do not support them. See
+These options work with named filesystem sources and a local destination
+or an ordinary SSH login. Between two servers, the default
+[restricted receiver](remote-reference.md#limits-and-unsupported-options)
+has no permission to use an earlier snapshot. Use `--coordinate-at local`
+to relay the copy through your machine with your own logins. Direct copies
+also work when the server running the copy has an
+[ordinary login to the other server](remote-reference.md#other-authentication-modes),
+for example with `--peer-auth own-credentials`.
+
+S3 copies, descriptor streams and `--in-place` do not support these options. See
 [Snapshot links](commands/cp.md#snapshot-links) for which files are linked
 and how symlinks in these paths are treated.
 
@@ -655,7 +671,11 @@ syq cp --copy-metadata=permissions,ownership project --into backup
 | `--copy-metadata=xattrs` | `-X` (extended attributes) |
 | `--copy-metadata=atimes` | `-U` (access times; on Linux, kernel 5.8 or later) |
 | `--copy-metadata=crtimes` | `-N` (birth times; macOS destination) |
-| `--open-noatime` | `--open-noatime` (reading doesn't update source access times); rsync's `-UU` selects both this and `-U` |
+| `--open-noatime` | `--open-noatime` (ask to read without updating source access times); rsync's `-UU` selects both this and `-U` |
+
+`--open-noatime` works on named source files, including uploads to S3 and
+copies to an output descriptor. Syq warns and continues with ordinary reads
+if the system or your permissions prevent this.
 
 Setting ownership needs suitable privileges on the destination. Hard links,
 ACLs, xattrs, access times and birth times are not part of `syq rsync -a`, and
@@ -675,10 +695,20 @@ machine, for files that it writes in place on a Mac, and for short holes on NFS.
 new file on another filesystem or machine still needs room for its whole length at
 first.
 
-`--sparse` also turns runs of zeros in the data into holes, and needs room only for
-the rest. Then the destination filesystem must support holes, or the copy fails.
-Blocks that syq reuses or clones from an old copy with filled holes keep their room.
-`--sparse` usually frees it.
+`--sparse` turns runs of zeros into holes when syq writes a named destination
+file, including downloads from S3 and copies from a pipe or descriptor. Syq
+doesn't reserve space for the whole file up front. The destination filesystem
+must support holes, or the copy can fail. Short or unaligned runs can still take
+up space, and blocks cloned from an existing file can keep their allocation.
+Files that syq skips keep their existing layout.
+
+At the end of a sparse descriptor copy, syq frees space allocated as the file
+grew. On a Mac, syq reads the whole staged file again. On XFS, syq checks for
+unwritten gaps and frees them one by one. Older kernels can fill some of
+these gaps with zeros, which still take up space.
+
+Both options work on files here or on an SSH server. Neither applies to the
+descriptor itself, to stream mappings or to copies between buckets.
 
 ### Hard links, ACLs, and extended attributes
 

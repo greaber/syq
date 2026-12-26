@@ -85,6 +85,8 @@ impl Controls {
                 as usize,
             algorithm: args.hashing.transfer_hash_type.unwrap_or_default(),
             verify: args.hashing.transfer_integrity,
+            open_noatime: args.open_noatime,
+            sparse: args.sparse,
         };
         let mut progress = Progress::new(!args.quiet && !args.no_progress, args.progress, None);
         Arc::get_mut(&mut progress).unwrap().stream = true;

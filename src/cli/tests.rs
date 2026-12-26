@@ -50,6 +50,28 @@ fn environment_options_follow_the_command_name_and_precede_argv() {
 }
 
 #[test]
+fn coordinator_keeps_snapshot_directories_from_its_environment_literal() {
+    let options = EnvironmentOptions(vec![(
+        "cp",
+        "--link-dest=c3Jj --link-dest='old files'".into(),
+    )]);
+    let mut cp = argv(&[
+        "syq",
+        "cp",
+        "--delegated-operands-b64",
+        "--src=c3Jj",
+        "--into=ZHN0",
+        "--delegated-link-dest=b2xk",
+    ]);
+    options.insert(&mut cp).unwrap();
+    let parsed = parse_native_copy(&cp[2..]).unwrap();
+    assert_eq!(
+        parsed.copy_policy.snapshots.link_dest,
+        ["c3Jj", "old files", "old"].map(std::path::PathBuf::from)
+    );
+}
+
+#[test]
 fn environment_options_keep_quoting_and_reject_unbalanced_quotes() {
     let options = EnvironmentOptions(vec![("rm", OsString::from("--cwd 'my dir'"))]);
     let mut rm = argv(&["syq", "rm", "old"]);
@@ -1242,25 +1264,84 @@ fn inode_preservation_is_explicit_and_rejects_nonfilesystem_routes() {
             && native.sparse
     );
     for option in [
+        "--copy-metadata=hardlinks",
         "--copy-metadata=acls",
         "--copy-metadata=xattrs",
         "--copy-metadata=atimes",
         "--copy-metadata=crtimes",
-        "--open-noatime",
-        "--sparse",
     ] {
         for route in [
             vec![option, "--src-fd=0", "--as", "destination"],
             vec![option, "source", "--to", "s3://bucket", "--into", "prefix"],
         ] {
             let error = parse_native_copy(&argv(&route)).expect_err("route must be refused");
-            let message = error.to_string();
-            assert!(
-                message.contains("named filesystem")
-                    || (matches!(option, "--open-noatime" | "--sparse")
-                        && message.contains("not supported")),
-                "{error:#}"
-            );
+            assert!(error.to_string().contains("named filesystem"), "{error:#}");
+        }
+    }
+}
+
+#[test]
+fn noatime_and_sparse_require_the_corresponding_named_file_endpoint() {
+    for (route, source, destination) in [
+        (&["file", "--as", "copy"][..], true, true),
+        (&["file", "--to", "s3://bucket", "--as", "key"], true, false),
+        (
+            &["--from", "s3://bucket", "key", "--as", "file"],
+            false,
+            true,
+        ),
+        (&["file", "--as-fd=1"], true, false),
+        (&["--src-fd=0", "--as", "file"], false, true),
+        (&["--src-fd=0", "--as-fd=1"], false, false),
+        (
+            &["--src-fd=0", "--to", "s3://bucket", "--as", "key"],
+            false,
+            false,
+        ),
+        (&["--from", "s3://bucket", "key", "--as-fd=1"], false, false),
+        (
+            &[
+                "--from",
+                "s3://a-bucket",
+                "key",
+                "--to",
+                "s3://b-bucket",
+                "--as",
+                "other",
+            ],
+            false,
+            false,
+        ),
+        (
+            &[
+                "--mapping=entries",
+                "--stream-mapping-fd=4",
+                "--into",
+                "out",
+            ],
+            false,
+            false,
+        ),
+    ] {
+        for (flag, valid, endpoint) in [
+            ("--open-noatime", source, "source"),
+            ("--sparse", destination, "destination"),
+        ] {
+            let args = [&[flag][..], route].concat();
+            let parsed = parse_native_copy(&argv(&args));
+            if valid {
+                let parsed = parsed.unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+                assert_eq!(
+                    (parsed.open_noatime, parsed.sparse),
+                    (flag == "--open-noatime", flag == "--sparse")
+                );
+            } else {
+                assert_eq!(
+                    parsed.unwrap_err().to_string(),
+                    format!("{flag} requires a named filesystem {endpoint}"),
+                    "{args:?}"
+                );
+            }
         }
     }
 }
@@ -2641,9 +2722,17 @@ mod coordinator_argv_roundtrip {
         );
         assert_eq!(*crtimes, original.crtimes, "{}", ctx());
         assert_eq!(*atimes, u8::from(original.atimes > 0), "{}", ctx());
-        assert!(
-            !snapshots.enabled(),
-            "snapshot directories stay on the invoking machine"
+        assert_eq!(
+            snapshots.link_dest,
+            original.copy_policy.snapshots.link_dest,
+            "{}",
+            ctx()
+        );
+        assert_eq!(
+            snapshots.dedupe,
+            original.copy_policy.snapshots.dedupe,
+            "{}",
+            ctx()
         );
         assert_eq!(*hardlinks, original.hardlinks, "{}", ctx());
         assert_eq!(*perms, original.perms, "{}", ctx());
@@ -2959,7 +3048,10 @@ mod coordinator_argv_roundtrip {
         let ignore_input = std::fs::File::open(&ignore_file).unwrap();
         case1.push(ignore_file.into_os_string());
         case1.push(format!("--ignore-from-fd={}", ignore_input.as_raw_fd()).into());
+        case1.push(OsString::from_vec(b"--link-dest=-raw-\xff".to_vec()));
         case1.extend(os(&[
+            "--link-dest=previous copy",
+            "--dedupe",
             "--copy-metadata=mtime,permissions,ownership,specials,hardlinks,acls,xattrs,atimes,crtimes",
             "--sparse",
             "--open-noatime",
@@ -3255,6 +3347,10 @@ mod coordinator_argv_roundtrip {
         // Verify short flags emitted for dry-run / quiet / verbose.
         assert_eq!(saw_short_flags, BTreeSet::from(['n', 'q', 'v']));
 
+        // Only use the spelling that older coordinators will refuse.
+        assert!(emitted_longs.remove("delegated-link-dest"));
+        assert!(emitted_longs.insert("link-dest".to_owned()));
+
         // Verify every long option on `NativeCopyCommand` is accounted for:
         // either emitted by `coordinator_arguments` above, or explicitly
         // classified as handled outside coordinator argv.
@@ -3298,10 +3394,6 @@ mod coordinator_argv_roundtrip {
             "stream-commit-fd",
             "stream-mapping-fd",
             "stream-concurrency",
-            // Snapshot bases need a local destination, which remote-to-remote
-            // copies never have.
-            "dedupe",
-            "link-dest",
             // Kept on the invoking machine's S3 signer, never sent to the server.
             "s3-endpoint",
             "s3-region",

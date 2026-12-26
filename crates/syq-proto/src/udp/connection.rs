@@ -146,6 +146,9 @@ pub(super) struct Connection {
     reorder_eighths: u64,
     /// When a packet that asks for an acknowledgement was last sent.
     asked_at: Time,
+    /// A client keeps its port open. A coordinator also needs to know
+    /// whether its replies get through, even as the peer keeps sending.
+    probe_while_receiving: bool,
     /// Consecutive probes without an answer, and since when this end waits
     /// for one.
     backoff: u32,
@@ -215,7 +218,7 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new(id: u32, side: Side, now: Time) -> Self {
+    pub(super) fn new(id: u32, side: Side, now: Time, coordinator: bool) -> Self {
         Self {
             id,
             side,
@@ -230,6 +233,7 @@ impl Connection {
             burst_arrived: (u64::MAX, 0, 0),
             reorder_eighths: 1,
             asked_at: now,
+            probe_while_receiving: side == Side::Client || coordinator,
             backoff: 0,
             asking_since: None,
             probes: 0,
@@ -815,9 +819,10 @@ impl Connection {
     /// When to send something if there is no other reason to.
     fn keepalive(&self) -> Time {
         let again = self.asked_at + KEEPALIVE;
-        match self.side {
-            Side::Client => again,
-            Side::Server => again.max(self.heard_at + UNHEARD),
+        if self.probe_while_receiving {
+            again
+        } else {
+            again.max(self.heard_at + UNHEARD)
         }
     }
 

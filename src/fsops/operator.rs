@@ -626,7 +626,7 @@ impl AncestrySource {
 
 /// Identities from `parent`, the opened parent of the directory `child`, up to
 /// the root, and the error that stopped the walk below the root.
-fn ancestors_from(
+pub(super) fn ancestors_from(
     mut parent: Result<File>,
     mut child: Identity,
 ) -> (Vec<Identity>, Option<anyhow::Error>) {

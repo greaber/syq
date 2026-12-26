@@ -84,8 +84,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--follow-dst` | Follow symlinks in the destination paths you give |
 | `--copy-metadata <FEATURE>` | Match selected source metadata, including on unchanged files (repeatable/comma-separated)<br><br>Possible values:<br>- mtime: Match source modification times<br>- permissions: Preserve permission bits<br>- ownership: Preserve owner and group IDs<br>- specials: Copy device nodes and special files<br>- hardlinks: Preserve hard links between selected regular files<br>- acls: Preserve native Linux or macOS ACLs and permission bits<br>- xattrs: Preserve Linux or macOS extended attributes<br>- atimes: Preserve access times captured before reading<br>- crtimes: Preserve birth times; requires a macOS destination<br>- content-type: Content-Type (S3-to-S3 only)<br>- content-encoding: Content-Encoding (S3-to-S3 only)<br>- content-language: Content-Language (S3-to-S3 only)<br>- content-disposition: Content-Disposition (S3-to-S3 only)<br>- cache-control: Cache-Control (S3-to-S3 only)<br>- expires: Expires (S3-to-S3 only)<br>- website-redirect: Website redirect (S3-to-S3 only)<br>- user-metadata: User metadata, except syq-* keys (S3-to-S3 only)<br>- tags: The complete tag set (S3-to-S3 only)<br>- storage-class: Storage class (S3-to-S3 only) |
 | `--widen-dirs <MODE>` | Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards<br><br>Possible values:<br>- none: Never change directory permissions<br>- rsync: Directories the copy includes, as rsync does, but not the directory it copies into<br>- all: Also the directory the copy goes into and the directories above it<br><br>[default: none] |
-| `--open-noatime` | Request reads without access-time updates; warn and continue if unavailable |
-| `--sparse` | Turn written zero ranges into sparse holes; most holes of the source stay holes without this |
+| `--open-noatime` | Read named source files without updating access times; warn and continue if unavailable |
+| `--sparse` | Turn zero ranges written to named destination files into sparse holes |
 
 <a id="integrity-checking"></a>
 
@@ -146,8 +146,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--performance-tuning <KEY=VALUE,...>` | [Workers, request sizes, and copy methods](../tuning.md) |
-| `--link-dest <DIR>` | Link matching files from an earlier snapshot (repeatable, up to 20 directories) |
-| `--dedupe` | Share identical extents with a link-dest file when it cannot be hardlinked (Linux) |
+| `--link-dest <DIR>` | Link matching files from an earlier snapshot on the destination (up to 20 directories) |
+| `--dedupe` | Share identical extents when a snapshot file cannot be hardlinked (Linux destination) |
 | `--transfer-strategy <STRATEGY>` | Choose whether filesystem copies reuse matching blocks of the destination file they replace (default: locality; mounted network filesystems count as local).<br><br>Possible values:<br>- whole-file: Copy selected files without comparing blocks in the final destination<br>- aligned-block: Reuse matching blocks at the same offsets in the corresponding destination file<br>- locality: Whole-file when source and destination are on the same machine, aligned-block when they are on different machines |
 | `--resource-limits <KEY=VALUE,...>` | [Bandwidth and concurrency ceilings](../resource-limits.md) |
 
@@ -341,8 +341,21 @@ source. Syq copies the file instead when the snapshot file needs different
 permissions or other requested metadata, has extended attributes or macOS
 file flags that a new copy wouldn't get, or lacks a security label a new copy
 would get. Attributes your account can't read, such as `trusted.*` attributes
-without root, aren't compared. With a local source, syq also copies a
-snapshot file that is the source file itself rather than linking it.
+without root, aren't compared. When both paths are local or use the same
+SSH login and host, syq makes a separate copy if the snapshot file is the
+source file itself.
+If the same files are accessible through different logins or mounts, keep
+your source separate from the earlier snapshot. Syq cannot always tell
+that two paths on different hosts name the same file.
+
+Each `--link-dest` directory is on the destination machine. Over SSH,
+quote `'~/snapshots/yesterday'` to use the remote account's home directory.
+The destination must run Linux for `--dedupe`. If you select a coordinator
+with `--syq-path` or `--no-bootstrap` for a copy between servers, use a
+version that supports SSH snapshots.
+With `--dedupe`, syq finishes files that have earlier versions individually
+so it can try sharing their contents. This can slow down copies of many
+small changed files over SSH.
 
 A symlink in a `--link-dest` path is followed only with `--follow-dst` or
 `--follow`, as in the destination path, and symlinks inside the earlier
@@ -370,6 +383,10 @@ or `--as-fd`. The second example waits for a writer and saves its bytes as the
 regular file `saved/incoming.fifo`. Syq reads or writes from a descriptor's
 current position and never truncates it. Progress and `-v` output go to
 standard error, so descriptor 2 cannot carry a payload.
+
+Use `--open-noatime` when reading a named file into a descriptor, or
+`--sparse` when saving a descriptor's contents to a named file. Both work
+with a file on an SSH server. See [times and sparse files](../copy-files.md#times-and-sparse-files).
 
 Some files have contents although their size is shown as 0, such as those in
 `/proc` and documents on some rclone mounts. Syq refuses to copy or move them by

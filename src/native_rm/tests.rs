@@ -303,17 +303,20 @@ fn failed_attached_emit_cancels_pending_mutation() {
 
     process_task(
         &pool,
-        Task::Leaf(PinnedLeaf {
-            selector: 0,
-            name: PinnedName {
-                parent: PinnedParent::File(directory.into()),
-                name: component_cstring(b"victim").unwrap(),
-                identity,
-                looks: Looks::default(),
+        Task::Leaf(
+            PinnedLeaf {
+                selector: 0,
+                name: PinnedName {
+                    parent: PinnedParent::File(directory.into()),
+                    name: component_cstring(b"victim").unwrap(),
+                    identity,
+                    looks: Looks::default(),
+                },
+                _object: None,
+                label: b"victim".to_vec(),
             },
-            _object: None,
-            label: b"victim".to_vec(),
-        }),
+            false,
+        ),
     );
     assert_eq!(fs::read(temp.path().join("victim")).unwrap(), b"data");
 }
@@ -1034,7 +1037,7 @@ fn a_listed_removal_keeps_entries_created_since_the_listing() {
 /// An entry that another took the place of after the listing is not the
 /// one listed, even when its name and kind match: a symlink replaced by a
 /// file, a directory by a new directory, a file by a new file, and a named
-/// symlink or directory. A file edited in place is the same entry, and goes.
+/// symlink or directory. Nor is a file that was edited in place.
 #[test]
 fn a_listed_removal_keeps_entries_replaced_since_the_listing() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -1079,12 +1082,16 @@ fn a_listed_removal_keeps_entries_replaced_since_the_listing() {
         [
             "named-dir",
             "named-link",
+            "tree/edited",
             "tree/link",
             "tree/redone",
             "tree/renewed"
         ]
     );
-    assert!(!base.join("tree/edited").exists());
+    assert_eq!(
+        fs::read(base.join("tree/edited")).unwrap(),
+        b"edited in place"
+    );
     assert!(!base.join("tree/plain").exists());
     assert_eq!(fs::read(base.join("tree/link")).unwrap(), b"a file now");
     assert_eq!(fs::read(base.join("tree/renewed")).unwrap(), b"new");
@@ -1192,7 +1199,7 @@ fn a_directory_replaced_before_its_turn_is_taken_as_it_is_then() {
         if moves {
             let identity = metadata_at(job.directory.as_raw_fd(), b"sub").unwrap();
             let mut listed = Listed::default();
-            listed.insert(listed_key(identity, b"sub"));
+            listed.insert(listed_key(identity, Looks::default(), b"sub"));
             Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
                 listed: Some(Arc::new(listed)),
                 ..Shared::default()
@@ -1326,7 +1333,9 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
                 let metadata = fs::symlink_metadata(tree.join(relative)).unwrap();
                 let identity = (metadata.dev(), metadata.ino(), metadata.mode());
                 let (source, relative) = (source.as_bytes(), relative.as_bytes());
-                found.push((source_key(source, relative, identity), false));
+                let modified = (metadata.mtime(), metadata.mtime_nsec() as u32);
+                let looks = (metadata.len(), modified);
+                found.push((source_key(source, relative, identity, looks), false));
             }
             listed.sort();
             found.sort();
@@ -1352,13 +1361,16 @@ fn what_can_get_another_inode_number_has_a_key_without_it() {
         let found = key(identity, looks, b"file").unwrap();
         assert_eq!(found == known, same, "{identity:?}");
     }
-    for looks in [(9, (4, 5)), (3, (9, 5)), (3, (4, 9))] {
+    let numbered = |looks| source_key(b"tree", b"file", file, looks);
+    for other in [(9, (4, 5)), (3, (9, 5)), (3, (4, 9))] {
+        assert_ne!(numbered(other), numbered(looks), "{other:?}");
+        let looks = other;
         assert_ne!(key(file, looks, b"file"), Some(known), "{looks:?}");
         let directory = |looks| key((1, 2, MODE_DIRECTORY), looks, b"file");
         assert_eq!(directory(looks), directory(Looks::default()), "{looks:?}");
     }
     assert_ne!(key(file, looks, b"other"), Some(known));
-    assert_ne!(source_key(b"tree", b"file", file), known);
+    assert_ne!(numbered(looks), known);
     let named = source_lookalike_key(b"tree/file", b"", file, looks);
     assert_eq!(named, Some(known));
     for file_type in [MODE_SYMLINK, crate::sys::MODE_FIFO] {
@@ -1393,6 +1405,52 @@ fn a_listed_removal_keeps_entries_replaced_while_it_removes_others() {
     }
     let paths: Vec<_> = replaced.iter().map(|name| format!("tree/{name}")).collect();
     assert_eq!(kept(&outcomes), paths);
+}
+
+/// So is a file that is written to meanwhile, also if it was named itself, and if its
+/// size stays the same. A removal that is no move takes it.
+#[test]
+fn a_listed_removal_keeps_files_written_to_while_it_removes_others() {
+    for (named, moves) in [(false, true), (true, true), (false, false), (true, false)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let tree = tree_of_200_files(temp.path());
+        for name in names_left(&tree) {
+            let file = File::options().write(true).open(tree.join(name)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        // Those that are written to are not among the first to go.
+        let paths: Vec<_> = (1..=200).map(|i| format!("tree/f{}", i % 200)).collect();
+        let files = paths.iter().map(|path| path.as_bytes());
+        let selections: Vec<_> = if named {
+            files
+                .map(|path| selector(path, NativeRemoveKind::File))
+                .collect()
+        } else {
+            vec![selector(b"tree", NativeRemoveKind::Directory)]
+        };
+        let write = |file: &std::path::Path| fs::write(file, b"wrote").unwrap();
+        if !moves {
+            let (_hook, written) = replace_during_removal(&tree, write);
+            let outcomes = remove_selectors(temp.path(), &selections);
+            assert!(written.lock().unwrap().len() >= 19);
+            assert_eq!(kept(&outcomes), [""; 0]);
+            assert!(!tree.exists() || names_left(&tree).is_empty());
+            continue;
+        }
+        let mut during = None;
+        let outcomes = list_then_remove(temp.path(), &selections, || {
+            during = Some(replace_during_removal(&tree, write));
+        });
+        let (_hook, written) = during.unwrap();
+        let written = written.lock().unwrap();
+        assert!(written.len() >= 19);
+        assert_eq!(names_left(&tree), *written, "{named}");
+        for name in written.iter() {
+            assert_eq!(fs::read(tree.join(name)).unwrap(), b"wrote");
+        }
+        let paths: Vec<_> = written.iter().map(|name| format!("tree/{name}")).collect();
+        assert_eq!(kept(&outcomes), paths);
+    }
 }
 
 /// To find out whether it has copied a file takes a move longer than to look at
@@ -1887,8 +1945,9 @@ fn a_huge_file_is_checked_again_after_asking_others_to_join() {
             // It has copied both.
             let mut listed = Listed::default();
             for name in [&b"large"[..], b"small"] {
-                let identity = metadata_at(job.directory.as_raw_fd(), name).unwrap();
-                listed.insert(listed_key(identity, name));
+                let found = look_at(&job.directory, &CString::new(name).unwrap()).unwrap();
+                let (identity, looks) = (identity_from_root(found), looks_from_root(found));
+                listed.insert(listed_key(identity, looks, name));
             }
             Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
                 listed: Some(Arc::new(listed)),
@@ -2384,7 +2443,8 @@ fn names_in_one_directory_share_it_and_keep_their_own_identity() {
             panic!("a file was named");
         };
         parents.push(leaf.name.parent.file().as_raw_fd());
-        let removed = unlink_pinned(&leaf.name, false);
+        // Another file is an error, also if it looks different.
+        let removed = unlink_pinned(&leaf.name, false, Some(leaf.name.looks));
         assert_eq!(removed.is_ok(), index != 1, "{index}: {removed:?}");
     }
     assert!(parents.iter().all(|parent| *parent == parents[0]));
