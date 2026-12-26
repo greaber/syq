@@ -4411,6 +4411,40 @@ fn small_files_on_one_machine_are_compared_in_groups_unless_both_sides_are_slow(
     }
 }
 
+/// The first worker can take files before the others have started. It leaves
+/// them most, and has the destination go on while it reads the source.
+#[test]
+fn a_worker_on_one_machine_compares_few_files_at_a_time_in_several_groups() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let names: Vec<String> = (0..200).map(|n| format!("file{n}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&name[..], 100, 0..0)).collect();
+    let sched = differing_jobs(temp.path(), &files);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    (opts.same_host, opts.checksum) = (true, true);
+    worker.fast_batch_files = FAST_BATCH_FILES;
+    worker.gate = Gate::new(1);
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: true,
+        most: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&temp.path().join("target"));
+    let (sent, groups) = std::sync::mpsc::channel();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if let Request::HashExistingBatch { files, .. } = &request {
+                sent.send(files.len()).unwrap();
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(groups.try_iter().collect::<Vec<_>>(), [16; 4]);
+}
+
 #[test]
 fn shared_ssh_upload_needs_time_and_room_for_three_senders() {
     use crate::resources::Capacity;

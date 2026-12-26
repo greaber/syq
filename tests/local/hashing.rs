@@ -1503,6 +1503,82 @@ fn a_small_local_file_written_after_its_comparison_is_copied() {
     }
 }
 
+/// The source of a small local file is looked at again once the receiver has
+/// kept the file. One that was written until then is copied, and a move does
+/// not remove it before that.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
+    for verb in ["cp", "mv"] {
+        let t = Tmp::new();
+        for name in ["file", "other"] {
+            for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+                write(&t.path(&format!("{side}/{name}")), b"the same");
+                set_mtime(&t.path(&format!("{side}/{name}")), time);
+            }
+        }
+        let (ready, go_on) = (t.path("compared"), t.path("continue"));
+        // Both directories exist, so a move copies the files.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([verb, "--no-progress", "--compare", "hash"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &go_on)
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "a comparison that matched");
+        for name in ["file", "other"] {
+            write(&t.path(&format!("src/{name}")), b"written since");
+        }
+        release_confinement_barrier(&go_on);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{verb}: {out:?}");
+        for name in ["file", "other"] {
+            let copy = read(&t.path(&format!("dst/{name}")));
+            assert_eq!(copy, b"written since", "{verb} {name}");
+            assert_eq!(t.path(&format!("src/{name}")).exists(), verb == "cp");
+        }
+    }
+}
+
+/// Only what was found to differ is replaced without another look.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_match_that_cannot_be_opened_again_is_not_replaced() {
+    let t = Tmp::new();
+    for side in ["src", "dst"] {
+        write(&t.path(&format!("{side}/file")), b"the same");
+    }
+    let file = t.path("dst/file");
+    set_mtime(&file, 1);
+    let (ready, go_on) = (t.path("hashed"), t.path("continue"));
+    let mut child = copy_tree_command(&t, false, "-ac", &[])
+        .env("SYQ_TEST_SMALL_HASHED_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &go_on)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the comparison");
+    let inode = fs::metadata(&file).unwrap().ino();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // Whoever may read everything keeps the file.
+    let readable = File::open(&file).is_ok();
+    release_confinement_barrier(&go_on);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.success(), readable, "{out:?}");
+    let now = fs::metadata(&file).unwrap();
+    assert_eq!(now.ino(), inode);
+    assert_eq!(now.mode() & 0o777 == 0, !readable);
+    if !readable {
+        let errors = stderr_of(&out);
+        assert!(
+            errors.contains("file: hash retained equality window: "),
+            "{errors}"
+        );
+    }
+}
+
 #[test]
 fn hash_or_copy_compares_where_the_transfer_strategy_compares() {
     for (remote, extra) in [(false, &[][..]), (true, &[]), (false, &["--no-W"])] {

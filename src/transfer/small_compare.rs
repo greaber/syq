@@ -223,6 +223,9 @@ const PROTECTED_MAX_FILE: u64 = 512 << 10;
 /// forth. From about four times this size on it is as fast, as it hashes both
 /// files at once.
 const LOCAL_MAX_FILE: u64 = 64 << 10;
+/// Files per group there. A batch of `LOCAL_GROUP_FILES` has several, so that the
+/// source is read while the destination goes on with the next one.
+const LOCAL_COMPARE_FILES: usize = LOCAL_GROUP_FILES / 4;
 /// Comparison block of the grouped path unless one is configured. A small
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
@@ -537,6 +540,10 @@ impl Worker {
             self.overlaps_source_hashes() && !first.inplace && first.entry.size > inline;
         let max_n = if hash_only {
             self.fast_batch_files.min(COMPARE_WINDOW)
+        } else if self.compares_whole_here() {
+            // One that takes many before the others have started leaves them
+            // nothing to do.
+            self.fast_batch_files.min(LOCAL_GROUP_FILES)
         } else {
             self.fast_batch_files
         };
@@ -639,9 +646,9 @@ impl Worker {
 
     /// Whether a kept file's source is checked once more before the file is
     /// complete. The per-file path does so for every file. The groups do for
-    /// a protected file and for one with an expected hash.
+    /// those they only keep and for one with an expected hash.
     fn rechecks_kept(&self, idx: usize) -> bool {
-        self.opts.protects_existing_contents()
+        self.only_keeps()
             || (!self.opts.mapping_expected_hashes.is_empty()
                 && self
                     .opts
@@ -811,6 +818,11 @@ impl Worker {
         if self.compact_reads() && jobs.iter().any(|job| self.opts.has_expected_for(job)) {
             group_bytes = group_bytes.min(COMPACT_PATCH_BYTES);
         }
+        let group_files = if self.compares_whole_here() {
+            LOCAL_COMPARE_FILES
+        } else {
+            COMPARE_GROUP_FILES
+        };
         // A group also ends before its files' failures, each naming its
         // destination, could overfill a reply.
         let (mut start, mut bytes) = (0, 0u64);
@@ -827,7 +839,7 @@ impl Worker {
                 0
             };
             if i > start
-                && (i - start >= COMPARE_GROUP_FILES
+                && (i - start >= group_files
                     || bytes.saturating_add(compared) > group_bytes
                     || !replies.fits(
                         job.paths.dst_len(),
@@ -2120,13 +2132,12 @@ impl Worker {
                     streamed: false,
                     replaced,
                 },
-                Err(error) if error.retried() => {
-                    if error.stale_condition {
-                        Compared::StaleCondition
-                    } else {
-                        Compared::Differs
-                    }
-                }
+                Err(error) if error.retried() => match outcomes[i] {
+                    // It was not found to differ (`Worker::only_keeps`).
+                    Some(Compared::ComparePerFile) => Compared::ComparePerFile,
+                    _ if error.stale_condition => Compared::StaleCondition,
+                    _ => Compared::Differs,
+                },
                 Err(SmallPatchError {
                     error,
                     matched: true,
