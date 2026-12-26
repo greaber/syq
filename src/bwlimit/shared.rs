@@ -21,6 +21,9 @@ pub(super) struct State {
     pub(super) waits_until: AtomicU64,
     /// When the next bytes may go out.
     pub(super) next: AtomicU64,
+    /// How late the last sender woke up that waited for that, and when it did, in nanoseconds.
+    pub(super) late: AtomicU64,
+    pub(super) woke: AtomicU64,
     /// How many bytes were given to the copy's connections, and how many have arrived
     /// over them.
     pub(super) sent: AtomicU64,
@@ -37,6 +40,8 @@ impl State {
             is_followed: AtomicBool::new(false),
             waits_until: AtomicU64::new(0),
             next: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            woke: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             closed: AtomicBool::new(false),
