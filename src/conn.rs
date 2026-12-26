@@ -744,14 +744,15 @@ impl std::fmt::Display for ControlLost {
 impl std::error::Error for ControlLost {}
 
 /// Whether `error`, from reading or writing, says that the connection has ended, and not
-/// that something is wrong with what came over it.
+/// that something is wrong with what came over it. A transfer that syq cancels is
+/// `ConnectionAborted`.
 fn says_it_ended(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
     let error = error.downcast_ref::<std::io::Error>();
     error.is_some_and(|error| {
         matches!(
             error.kind(),
-            UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | TimedOut
+            UnexpectedEof | BrokenPipe | ConnectionReset | TimedOut
         )
     })
 }
