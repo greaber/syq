@@ -3107,7 +3107,7 @@ enum TcpListenReply {
 /// reachability window without weakening route selection.
 pub(crate) struct PendingTcpSetup {
     pacing: Option<TransportPacing>,
-    reverse: Option<ReverseTcp>,
+    reverse: Option<std::sync::Arc<ReverseTcp>>,
     port: u16,
     key: Option<Vec<u8>>,
     token: Vec<u8>,
