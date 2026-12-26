@@ -223,7 +223,13 @@ impl<'a> Approver<'a> {
         receiver.serve_under_token(
             crate::restricted::Checker::Destination(authority),
             self.cancelled,
-            |token| Reply::Approved(Approved { token, ..approved }),
+            |token, udp| {
+                Reply::Approved(Approved {
+                    token,
+                    udp,
+                    ..approved
+                })
+            },
         )
     }
 
@@ -274,7 +280,11 @@ impl<'a> Approver<'a> {
         receiver.serve_under_token(
             crate::restricted::Checker::source(authority),
             self.cancelled,
-            |token| Reply::SendApproved(Box::new(send::SendApproved::new(token, base, selections))),
+            |token, udp| {
+                Reply::SendApproved(Box::new(send::SendApproved::new(
+                    token, udp, base, selections,
+                )))
+            },
         )
     }
 
@@ -605,7 +615,7 @@ impl Receiver {
             || options.xattrs
             || options.hardlinks
             || options.widen_dirs == crate::delegation::DirectoryWidening::All
-            || request.rules.tcp == crate::delegation::TcpPermission::Unencrypted)
+            || request.rules.transport == crate::delegation::DataPermission::Unencrypted)
             && self.auto_approve_root.as_ref().is_some_and(|root| {
                 destination.starts_with(root)
                     && !(destination == *root
@@ -644,6 +654,7 @@ impl Receiver {
             authority,
             Approved {
                 token: String::new(),
+                udp: None,
                 destination: request.rules.copy.destination,
                 max_delete: Some(max_delete),
             },
@@ -657,17 +668,22 @@ impl Receiver {
         &self,
         authority: crate::restricted::Checker,
         cancelled: &dyn Fn() -> bool,
-        reply: impl FnOnce(String) -> Reply,
+        reply: impl FnOnce(String, Option<tcp::UdpOffer>) -> Reply,
     ) -> Result<Reply> {
         let mut sessions = self.sessions.lock().unwrap();
         if cancelled() {
             bail!("copy disconnected before approval could be used");
         }
         let token = random_token()?;
+        let udp = authority
+            .allows_udp()
+            .then(|| tcp::UdpProbe::new(authority.source_authority().is_some()));
+        let offer = udp.as_ref().map(|probe| probe.offer.clone());
         sessions.insert(
             token.clone(),
             Session {
                 tcp: None,
+                udp,
                 authority,
                 issued: Instant::now(),
                 opened: false,
@@ -676,6 +692,6 @@ impl Receiver {
                 )),
             },
         );
-        Ok(reply(token))
+        Ok(reply(token, offer))
     }
 }

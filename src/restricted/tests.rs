@@ -1530,13 +1530,13 @@ fn a_source_directive_is_admitted_only_for_what_its_command_reads() {
     assert!(reads.preview);
 }
 
-/// An enrolled receiver admits a copy's TCP listener only when the command
-/// it verified lets the data go over TCP, at either end of every route that
+/// An enrolled receiver admits a copy's data listeners only when the command
+/// it verified allows them, at either end of every route that
 /// reaches it: the destination of an upload (route 3), of a copy between
 /// two servers from this machine (route 5) or from a third (route 6), and
 /// the source of a download (route 4).
 #[test]
-fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
+fn an_enrolled_receiver_admits_data_listeners_only_as_its_verified_command_allows() {
     use crate::directive::{Binding, Role};
     let temporary = crate::test_support::tempdir().unwrap();
     let state = temporary.path().join("state");
@@ -1606,11 +1606,17 @@ fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
         ),
     ];
     for (route, role, command) in routes {
-        for no_tcp in [false, true] {
+        for option in [
+            None,
+            Some("--no-tcp"),
+            Some("--no-udp"),
+            Some("--no-tcp-encryption"),
+            Some("--tcp-congestion=cubic"),
+        ] {
             let command: Vec<Vec<u8>> = command
                 .iter()
                 .chain(&["--tcp-ports", "47600-47699"])
-                .chain(no_tcp.then_some(&"--no-tcp"))
+                .chain(option.as_ref())
                 .map(|arg| arg.as_bytes().to_vec())
                 .collect();
             let directive = crate::directive::issue(
@@ -1632,25 +1638,37 @@ fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
             let signed = sign_test_directive(&directive, &login, crate::directive::NAMESPACE);
             let (rules, verified) =
                 verify_rules(&state, &config, (2, build), &signed, (&home, &home)).unwrap();
-            let mut listener = Request::TcpListen {
+            let listener = Request::TcpListen {
                 key: Some(vec![7; crate::tcp_records::KEY_LEN]),
                 token: vec![8; 16],
                 port_lo: 47_600,
                 port_hi: 47_699,
-                congestion_control: None,
+                congestion_control: (option == Some("--tcp-congestion=cubic"))
+                    .then(|| "cubic".into()),
                 send_rate: None,
             };
-            let admitted = match checker_for(rules, &verified, &state, (&home, &home), &[]).unwrap()
-            {
-                Checker::Destination(authority) => {
-                    authority.authorize(&mut listener, true).map(drop)
-                }
-                Checker::Source { authority, .. } => authority
+            let udp = Request::UdpListen {
+                secret: vec![7; syq_proto::udp::SECRET_LEN],
+                token: vec![8; 16],
+                port_lo: 47_600,
+                port_hi: 47_699,
+                client_port: Some(50_000),
+                send_rate: None,
+            };
+            let checker = checker_for(rules, &verified, &state, (&home, &home), &[]).unwrap();
+            let control = checker.source_authority().map(|authority| {
+                authority
                     .acquire(&proto::ConnectionRole::Control, compressed)
                     .unwrap()
-                    .authorize(&listener),
+            });
+            let admit = |mut request| match &checker {
+                Checker::Destination(authority) => {
+                    authority.authorize(&mut request, true).map(drop)
+                }
+                Checker::Source { .. } => control.as_ref().unwrap().authorize(&request),
             };
-            if no_tcp {
+            let admitted = admit(listener);
+            if option == Some("--no-tcp") {
                 let error = admitted.expect_err(route);
                 assert!(
                     format!("{error:#}").contains("passes --no-tcp,"),
@@ -1659,8 +1677,46 @@ fn an_enrolled_receiver_admits_tcp_only_when_its_verified_command_does() {
             } else {
                 admitted.unwrap_or_else(|error| panic!("{route}: {error:#}"));
             }
+            assert_eq!(
+                admit(udp.clone()).is_ok(),
+                option.is_none(),
+                "{route} {option:?}"
+            );
+            assert!(admit(udp).is_err(), "{route} repeated UDP listener");
         }
     }
+}
+
+#[test]
+fn signed_udp_listener_requires_control_and_the_approved_settings() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let authority = tcp_test_authority(temporary.path());
+    let listen = |secret_len, token_len, lo, send_rate| Request::UdpListen {
+        secret: vec![1; secret_len],
+        token: vec![2; token_len],
+        port_lo: lo,
+        port_hi: 47_699,
+        send_rate,
+        client_port: None,
+    };
+    let len = syq_proto::udp::SECRET_LEN;
+    let mut valid = listen(len, 16, 47_600, None);
+    assert!(authority.authorize(&mut valid, false).is_err());
+    let mut invalid_port = valid.clone();
+    if let Request::UdpListen { client_port, .. } = &mut invalid_port {
+        *client_port = Some(0);
+    }
+    for mut bad in [
+        invalid_port,
+        listen(len - 1, 16, 47_600, None),
+        listen(len, 15, 47_600, None),
+        listen(len, 16, 47_599, None),
+        listen(len, 16, 47_600, Some(1)),
+    ] {
+        assert!(authority.authorize(&mut bad, true).is_err());
+    }
+    authority.authorize(&mut valid, true).unwrap();
+    assert!(authority.authorize(&mut valid, true).is_err());
 }
 
 /// A receiver records a directive as used only after the build, the
@@ -9038,11 +9094,11 @@ fn authority_accepts_an_unencrypted_listener_only_when_signed() {
         "{error:#}"
     );
     let mut plain = test_authority(&root, DeletionPolicy::Forbid, 1024);
-    plain.rules.tcp = crate::delegation::TcpPermission::Unencrypted;
+    plain.rules.transport = crate::delegation::DataPermission::Unencrypted;
     plain.authorize(&mut listener(), true).unwrap();
     // An encrypted listener is still fine, and the token is still checked.
     let mut plain = test_authority(&root, DeletionPolicy::Forbid, 1024);
-    plain.rules.tcp = crate::delegation::TcpPermission::Unencrypted;
+    plain.rules.transport = crate::delegation::DataPermission::Unencrypted;
     let mut short_token = listener();
     if let Request::TcpListen { token, .. } = &mut short_token {
         token.pop();

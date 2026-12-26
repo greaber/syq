@@ -4186,6 +4186,27 @@ impl RemoteSpec {
         let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
             .then(|| self.pacing.lock().unwrap().clone())
             .flatten();
+        if crate::destination::is_named(&self.restricted_grant)
+            && matches!(
+                role,
+                ConnectionRole::SourceWorker { .. } | ConnectionRole::DestinationWorker { .. }
+            )
+        {
+            // A receiving laptop's SSH worker has a forwarded Unix stream in
+            // place of ssh's pipes. Count both directions for the UDP comparison.
+            let carried = std::sync::Arc::new(AtomicU64::new(0));
+            let transport = Transport {
+                carried: carried.clone(),
+                named_socket: Some(stream.try_clone()?),
+                ..Transport::new(
+                    counted(stream.try_clone()?, &carried),
+                    counted(stream, &carried),
+                    self.label(),
+                    pacing,
+                )
+            };
+            return self.open(transport, compress, role, |conn| conn);
+        }
         let transport = Transport {
             named_socket: Some(stream.try_clone()?),
             ..Transport::new(stream.try_clone()?, stream, self.label(), pacing)
@@ -4917,8 +4938,10 @@ impl RemoteSpec {
         advertised: Vec<(String, u32)>,
         port: u16,
         wait: std::time::Duration,
+        udp: Option<udp::UdpListener>,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?.0, port, wait, true, None)
+        let (candidates, _) = self.route_candidates(advertised)?;
+        probe_candidates(candidates, port, wait, true, udp)
     }
 
     /// The addresses to probe, best first, and where SSH connects, which is one
@@ -5048,6 +5071,7 @@ impl RemoteSpec {
         if congestion_control.is_some() {
             tested.clear();
         }
+        let reverse = reverse.map(|listener| listener.finish(udp.as_ref(), !addrs.is_empty()));
         let udp = udp.map(|mut udp| {
             udp.remote_congestion_control = remote_congestion_control;
             std::sync::Arc::new(udp)
@@ -5158,14 +5182,11 @@ impl RemoteSpec {
                 bail!("injected TCP worker connection failure");
             }
         }
-        if let Some(reverse) = &info.reverse {
-            let pacing = info.pacing.as_ref();
-            return self
-                .connect_reverse_tcp(reverse, pacing, wanted.compress, wanted.role)
-                .map(Some);
-        }
         if let Some(conn) = self.try_tcp_instead_of_udp(info, &wanted)? {
             return Ok(Some(conn));
+        }
+        if let Some(reverse) = &info.reverse {
+            return self.connect_reverse(reverse, info, wanted);
         }
         let over_udp = self.try_udp(info, false, &wanted)?;
         if over_udp.is_some() || info.lacks_tcp() {
@@ -5455,6 +5476,24 @@ impl RemoteSpec {
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let mut given_up = given_up::Membership::new(&self.given_up);
+        // The listener cannot distinguish a UDP-only failure from an outage
+        // until a replacement has reached it on this copy's other route.
+        if self.restricted_grant.is_some()
+            && transport.named_socket.is_none()
+            && !matches!(transport.data_socket, Some(DataSocket::Udp(_)))
+            && matches!(
+                role,
+                ConnectionRole::SourceWorker { .. } | ConnectionRole::DestinationWorker { .. }
+            )
+        {
+            given_up.retire_udp = self
+                .tcp
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|info| info.udp.as_ref())
+                .is_some_and(|route| route.gave_up());
+        }
         if matches!(role, ConnectionRole::DestinationWorker { .. }) {
             given_up.set_number(Some(given_up::next_number()));
         }
@@ -5656,7 +5695,7 @@ fn probe_candidates(
         };
         let shortest = listener.shortest();
         let route = UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh);
-        tried_udp = Some(udp::Awaited {
+        tried_udp = Some(udp::Awaited::Here {
             probes,
             addresses: asked,
             since,
@@ -6223,7 +6262,7 @@ pub struct TcpInfo {
 impl TcpInfo {
     /// Whether data goes over SSH if it does not go over UDP.
     fn lacks_tcp(&self) -> bool {
-        self.addrs.is_empty() && self.reverse.is_none()
+        self.addrs.is_empty()
     }
 
     /// Whether data takes a UDP path instead.
@@ -6318,6 +6357,7 @@ pub(crate) fn hello_request(
         token,
         role,
         number,
+        retire_udp: false,
     }
 }
 
@@ -6359,7 +6399,14 @@ impl RemoteConn {
     fn send_hello(&mut self, compress: bool, token: Vec<u8>, role: ConnectionRole) -> Result<()> {
         let number = self.given_up.number();
         let debug = crate::output::debug();
-        self.send(hello_request(compress, debug, token, role, number))
+        self.send(Request::Hello {
+            compress,
+            debug,
+            token,
+            role,
+            number,
+            retire_udp: self.given_up.retire_udp,
+        })
     }
 
     /// The `answer` to the Hello.
