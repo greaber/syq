@@ -2477,7 +2477,13 @@ fn attempt_small_copy(
             // destination's copy goes on over it if the payload fails, and
             // still finishes its results once a failure cancels the copy.
             let paced = pacing
-                .map(|(budget, scheduler)| dst_ctl.pace_outgoing(budget, scheduler))
+                .map(|(budget, scheduler)| {
+                    if args.transfer.nice().is_some() {
+                        // Reading the files may have taken longer than that waits.
+                        budget.start_gently();
+                    }
+                    dst_ctl.pace_outgoing(budget, scheduler)
+                })
                 .transpose()?;
             let response = dst_ctl.call(Request::CopySmallFiles(payloads));
             if let Some(paced) = paced {

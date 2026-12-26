@@ -57,8 +57,10 @@ const MUCH_LESS: f64 = 0.25;
 /// off the line before it can see them.
 pub(crate) const START: u64 = 500_000;
 /// If it may keep a part of its speed, it first sees how fast it can be. That takes so long,
-/// or less the less it may keep, since it pushes others aside meanwhile.
+/// or so many round trips. It takes less the less it may keep, since it pushes others aside
+/// meanwhile.
 const LEARNS: Time = 3 * SECOND;
+const LEARNING_TRIPS: Time = 30;
 /// If it had so much of what the line carried, it had all of it, and goes back to that.
 const WHOLE: f64 = 0.97;
 /// To look for more than that: this much more at first, twice that after so long, or
@@ -288,8 +290,19 @@ impl Pacer {
     }
 
     fn steer(&mut self, now: Time, queue: Time, arrived: u64) -> u64 {
-        self.arrivals.add(now, arrived, self.trips.usual());
+        let round_trip = self.trips.usual();
+        self.arrivals.add(now, arrived, round_trip);
         let share = self.arrivals.share();
+        // What a lost connection had never arrives.
+        let under_way = self.held - self.held_lately.add(now, self.held, MEMORY, u64::min);
+        if under_way == 0 && self.arrivals.speed(round_trip) == 0.0 {
+            // It has nothing to send, so nothing shows how fast it can be, or whether it
+            // would be too fast.
+            let looks = self.looks.as_mut().map(|(since, ..)| since);
+            for since in [self.first_full_at.as_mut(), looks].into_iter().flatten() {
+                *since += now - self.steered_at;
+            }
+        }
         // How many times as long as means that the line is full.
         let full = queue as f64 / self.trips.full_queue();
         if full < 1.0 {
@@ -300,8 +313,11 @@ impl Pacer {
         } else if !self.is_new(now, share) {
             self.slow_down(now, full, share);
         }
-        if self.holds_much(now, share) {
-            // All of that has to go before sending less has an effect.
+        // After a loss, one round trip's data waits in any case.
+        let bearable = (round_trip + RECENT) as f64 / SECOND as f64;
+        if under_way as f64 > share.max(START as f64) * bearable {
+            // The transport has much that it could not send yet. All of that has to go before
+            // sending less has an effect.
             self.rate = self.rate.min(share.max(START as f64));
         }
         self.steered_at = now;
@@ -313,7 +329,8 @@ impl Pacer {
     /// Whether it still has to see how fast it can be, although the line is full.
     fn is_learning(&mut self, now: Time) -> bool {
         let first = *self.first_full_at.get_or_insert(now);
-        let learns = (self.keeps * LEARNS as f64) as Time;
+        let learns = LEARNS.max(LEARNING_TRIPS * self.trips.usual());
+        let learns = (self.keeps * learns as f64) as Time;
         self.is_fresh && self.keeps > LEAST_PART && now < first + learns
     }
 
@@ -323,15 +340,6 @@ impl Pacer {
         let since = *self.full_since.get_or_insert(now);
         let until = since + NO_SIGN.max(3 * self.trips.usual());
         self.is_fresh && share < 4.0 * START as f64 && now < until
-    }
-
-    /// Whether the transport has much data that it could not send yet.
-    fn holds_much(&mut self, now: Time, share: f64) -> bool {
-        // What a lost connection had never arrives.
-        let usual = self.held_lately.add(now, self.held, MEMORY, u64::min);
-        // After a loss, one round trip's data waits in any case.
-        let bearable = (self.trips.usual() + RECENT) as f64 / SECOND as f64;
-        (self.held - usual) as f64 > share.max(START as f64) * bearable
     }
 
     /// The line is full.
@@ -364,12 +372,7 @@ impl Pacer {
             return;
         }
         self.rate = self.rate.max(back);
-        if self.held == 0 && self.arrivals.speed(round_trip) == 0.0 {
-            // There is nothing to send, so nothing would show that it is too much.
-            if let Some((since, ..)) = &mut self.looks {
-                *since += now - self.steered_at;
-            }
-        } else if shows {
+        if shows {
             let (doubling, first) = if self.is_fresh {
                 (round_trip + RECENT, (now, 0.0, START as f64))
             } else {

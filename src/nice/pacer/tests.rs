@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// A line on which a nice copy and others download, in steps of a millisecond.
 #[derive(Clone, Debug)]
@@ -18,8 +19,9 @@ struct Line {
     elsewhere: Vec<(f64, f64)>,
     /// What part of the line others take all the time and no more, however full it is.
     steady: f64,
-    /// When the copy begins.
+    /// When the copy begins, and how much later it has something to send.
     begins: f64,
+    late: f64,
     /// Every so many milliseconds, it has nothing to send for so many.
     gaps: Option<(usize, usize)>,
 }
@@ -28,18 +30,18 @@ struct Line {
 struct Parts(Vec<(f64, f64)>);
 
 impl Parts {
-    fn of(&self, seconds: std::ops::Range<usize>) -> (f64, f64) {
+    fn of(&self, seconds: Range<usize>) -> (f64, f64) {
         let count = seconds.len() as f64;
         let parts = &self.0[seconds];
         let sum = parts.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
         (sum.0 / count, sum.1 / count)
     }
 
-    fn ours(&self, seconds: std::ops::Range<usize>) -> f64 {
+    fn ours(&self, seconds: Range<usize>) -> f64 {
         self.of(seconds).0
     }
 
-    fn others(&self, seconds: std::ops::Range<usize>) -> f64 {
+    fn others(&self, seconds: Range<usize>) -> f64 {
         self.of(seconds).1
     }
 }
@@ -86,6 +88,7 @@ impl Line {
             elsewhere: Vec::new(),
             steady: 0.0,
             begins: 0.0,
+            late: 0.0,
             gaps: None,
         }
     }
@@ -155,8 +158,9 @@ impl Line {
             }
             arrived_then.push_back(arrived);
             let runs = second >= self.begins;
+            let has_data = second >= self.begins + self.late;
             let mut gaps = self.gaps.iter();
-            if runs && !gaps.any(|(every, gap)| now % every < *gap) {
+            if has_data && !gaps.any(|(every, gap)| now % every < *gap) {
                 let more = (rate as f64 / 1000.0).min(4e6 - backlog).max(0.0);
                 (sent, backlog) = (sent + more, backlog + more);
             }
@@ -268,7 +272,7 @@ fn a_nice_copy_uses_a_line_that_nobody_else_needs() {
 fn who_was_there_first_keeps_nearly_all() {
     for line in lines() {
         let line = line.beside(&[(0.0, 40.0)]);
-        let others = |seconds: std::ops::Range<usize>| {
+        let others = |seconds: Range<usize>| {
             mean(|shift| {
                 let begins = 12.0 + 10.0 * shift;
                 let line = Line {
@@ -290,7 +294,7 @@ fn who_was_there_first_keeps_nearly_all() {
 #[test]
 fn who_comes_later_gets_more_and_more() {
     for line in lines() {
-        let others = |seconds: std::ops::Range<usize>| {
+        let others = |seconds: Range<usize>| {
             mean(|shift| {
                 let line = line.beside(&[(5.5 + shift, 60.0)]);
                 line.run(100, None, seconds.end).others(seconds.clone())
@@ -308,7 +312,7 @@ fn who_comes_later_gets_more_and_more() {
 #[test]
 fn it_takes_back_what_others_leave() {
     for line in lines() {
-        let ours = |seconds: std::ops::Range<usize>| {
+        let ours = |seconds: Range<usize>| {
             mean(|shift| {
                 let line = line.beside(&[(5.0, 25.0 + shift)]);
                 line.run(100, None, seconds.end).ours(seconds.clone())
@@ -344,53 +348,56 @@ fn a_copy_that_is_half_nice_keeps_half_of_its_speed() {
     }
 }
 
+/// What part of the line the copy or others have in these seconds after the copy has something
+/// to send, if the others were there first.
+fn beside_who_was_first(
+    line: &Line,
+    (nice, late): (u8, f64),
+    whose: fn(&Parts, Range<usize>) -> f64,
+    seconds: Range<usize>,
+) -> f64 {
+    let line = line.beside(&[(0.0, 60.0)]);
+    mean(|shift| {
+        let begins = 10.0 + 10.0 * shift;
+        let line = Line {
+            begins,
+            late,
+            ..line.clone()
+        };
+        let from = (begins + late).ceil() as usize;
+        let seconds = from + seconds.start..from + seconds.end;
+        whose(&line.run(nice, None, seconds.end), seconds)
+    })
+}
+
 /// It pushes others aside while it sees how fast it can be, so the less it may keep, the
 /// less time it takes for that.
 #[test]
 fn a_nicer_copy_pushes_others_aside_for_less_time() {
-    for line in lines() {
-        let line = line.beside(&[(0.0, 40.0)]);
-        let others = |nice| {
-            mean(|shift| {
-                let begins = 10.0 + 10.0 * shift;
-                let line = Line {
-                    begins,
-                    ..line.clone()
-                };
-                let begins = begins.ceil() as usize;
-                line.run(nice, None, begins + 10)
-                    .others(begins..begins + 10)
-            })
-        };
-        let others = [50, 90, 98, 99, 100].map(others);
-        println!(
-            "{others:.2?} {} {} {}",
-            line.speeds[0].1, line.round_trip, line.is_wireless
-        );
-        // It has to go on with this much in any case.
-        assert_eq!(others[3], others[4], "{line:?}");
-    }
+    let levels = [50, 80, 90, 99, 100];
+    let others = lines().into_iter().map(|line| {
+        levels.map(|nice| beside_who_was_first(&line, (nice, 0.0), Parts::others, 0..10))
+    });
+    let others: Vec<_> = others.collect();
+    let all = levels.iter().enumerate();
+    let all = all.map(|(n, _)| others.iter().map(|others| others[n]).sum::<f64>());
+    let all: Vec<_> = all.map(|sum| sum / others.len() as f64).collect();
+    // It has to go on with one hundredth in any case.
+    let is_same = others.iter().all(|others| others[3] == others[4]);
+    let is_less = all[..4].is_sorted_by(|one, next| one + 0.1 < *next);
+    assert!(is_same && is_less, "{all:.2?} {others:.2?}");
 }
 
 /// If others are there first, it does not know what the line carries. It sees how much it
-/// can get, and keeps a part of that.
+/// can get, and keeps a part of that. Until it has something to send, it can not see that.
 #[test]
 fn a_copy_that_is_half_nice_first_sees_how_much_it_can_get() {
-    let line = Line::new(200.0, 60, 30.0).beside(&[(0.0, 60.0)]);
-    let ours = |nice| {
-        mean(|shift| {
-            let begins = 12.0 + 10.0 * shift;
-            let line = Line {
-                begins,
-                ..line.clone()
-            };
-            let begins = begins.ceil() as usize;
-            line.run(nice, None, begins + 15)
-                .ours(begins + 5..begins + 15)
-        })
-    };
-    let (half, all) = (ours(50), ours(100));
-    assert!(half > 0.1 && half > 3.0 * all, "{half:.2} {all:.2}");
+    for line in lines() {
+        for late in [0.0, 5.0] {
+            let ours = beside_who_was_first(&line, (50, late), Parts::ours, 10..20);
+            assert!(ours > 0.35, "{late} {ours:.2} {line:?}");
+        }
+    }
 }
 
 #[test]

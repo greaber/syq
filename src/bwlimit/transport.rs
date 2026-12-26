@@ -700,7 +700,8 @@ mod tests {
     fn a_sender_sends_only_as_much_as_it_may_then() {
         let budget = std::sync::Arc::new(Budget::new(u64::MAX));
         budget.follow(100_000);
-        while budget.is_far_ahead().is_none() {
+        let longer = Some(Duration::from_millis(200));
+        while budget.is_far_ahead() < longer {
             budget.reserve(clock_ns(), budget.chunk());
         }
         budget.follow(100_000_000);

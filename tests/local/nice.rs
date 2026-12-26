@@ -292,7 +292,12 @@ fn small_copies_are_nice_too() {
         assert_output_ok(&out);
         let paced = fs::read_to_string(t.path("paced")).unwrap();
         let paced = paced.lines().map(|bytes| bytes.parse::<usize>().unwrap());
-        assert!(paced.sum::<usize>() >= 4 * size, "{pull} {size}");
+        let paced: Vec<_> = paced.collect();
+        assert!(paced.iter().sum::<usize>() >= 4 * size, "{pull} {size}");
+        if sessions == 0 {
+            // Nobody sets the rate, so all of it goes as slowly as it may begin.
+            assert!(paced.iter().all(|bytes| *bytes <= 2800), "{paced:?}");
+        }
         for n in 0..4 {
             let name = format!("dst/{n}");
             assert!(read(&t.path(&name)) == prng(size, n), "{name}");
