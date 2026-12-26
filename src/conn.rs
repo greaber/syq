@@ -6472,6 +6472,14 @@ impl Endpoint {
         };
         (!spec.local_process && spec.given_up.has_lost_control()).then(|| spec.label())
     }
+
+    /// The server, if the network has lost a connection to it before the copy began.
+    pub(crate) fn lost_while_connecting(&self) -> Option<String> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        (spec.connections.watched.has_lost_any()).then(|| spec.label())
+    }
 }
 
 impl RemoteSpec {

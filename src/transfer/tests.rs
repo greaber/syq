@@ -34,6 +34,10 @@ fn an_unfinished_copy_says_how_to_finish_it() {
             "again with --compare hash",
         ),
         ("rsync -a --inplace src box:dst", "again with --checksum"),
+        (
+            "cp src --to box --into dst --results r",
+            "another file for --results",
+        ),
     ] {
         let advice = advice(command);
         assert!(advice.contains(expected), "{command}: {advice}");

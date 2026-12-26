@@ -321,6 +321,7 @@ impl Watched {
                 return;
             };
             let silence = silence.get_or_insert_with(|| Silence::new(now, traffic));
+            let ends_soon = silence.ends_by.is_some();
             silence.look(now, traffic, || {
                 let Ok(own) = connection.local_addr() else {
                     return true;
@@ -330,6 +331,8 @@ impl Watched {
             if silence.ends_by.is_some_and(|by| now > by) {
                 // The system did not end it, so there were answers.
                 *silence = Silence::new(now, traffic);
+            }
+            if ends_soon && silence.ends_by.is_none() {
                 ask_for_signs_of_life(connection);
             }
             doubtful |= silence.is_doubtful(now);
@@ -339,11 +342,23 @@ impl Watched {
         doubtful || hidden && heard.is_some_and(|heard| now - heard >= HIDDEN.0)
     }
 
-    fn note(&self, note: impl Fn(&mut Silence)) {
-        self.for_each(|_, silence| silence.iter_mut().for_each(&note));
+    fn others_get_answers(&self) {
+        self.for_each(|_, silence| silence.iter_mut().for_each(Silence::others_get_answers));
+    }
+
+    /// The network may be away. So the system is to be as patient as usual again.
+    fn nobody_gets_answers(&self) {
+        self.for_each(|connection, silence| {
+            let Some(silence) = silence else { return };
+            silence.nobody_gets_answers();
+            if silence.ends_by.take().is_some() {
+                ask_for_signs_of_life(connection);
+            }
+        });
     }
 
     fn forget(&self, now: Instant) {
+        self.nobody_gets_answers();
         self.for_each(|_, silence| *silence = None);
         self.own
             .lock()
@@ -389,20 +404,6 @@ impl Connection {
 struct Login(RemoteConn);
 
 impl Login {
-    /// It must not hold up the end of the copy, and ssh limits the time for some of
-    /// its steps only.
-    fn new(spec: &RemoteSpec) -> Option<Self> {
-        let (spec, (tell, told)) = (spec.clone(), std::sync::mpsc::channel());
-        std::thread::Builder::new()
-            .name("syq-new-login".into())
-            .spawn(move || {
-                let (login, role) = (SshConnection::Separate, ConnectionRole::Control);
-                let _ = tell.send(spec.connect_once(true, login, role, false, None).map(Self));
-            })
-            .ok()?;
-        told.recv_timeout(LOGIN).ok()?.ok()
-    }
-
     /// Whether the server answers. It needs neither its storage nor any rights.
     fn is_answered(&mut self) -> bool {
         self.0.send(Request::ReceiverUser).is_ok()
@@ -419,12 +420,60 @@ impl Drop for Login {
 }
 
 /// Watches the connections of a copy to one server until it is dropped.
-pub(crate) struct Watch(Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct Watch(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    is_over: Mutex<bool>,
+    wake: Condvar,
+    /// Knows the ssh of a login that is being made.
+    setups: Mutex<Arc<WorkerSetups>>,
+}
+
+impl Shared {
+    /// Wait for so `long`, or until it is over.
+    fn is_over_within(&self, long: Duration) -> bool {
+        let over = self.is_over.lock().unwrap();
+        *(self
+            .wake
+            .wait_timeout_while(over, long, |over| !*over)
+            .unwrap())
+        .0
+    }
+
+    /// ssh limits the time for some of the steps of a login only.
+    fn login(&self, spec: &RemoteSpec) -> Option<Login> {
+        let setups = Arc::new(WorkerSetups::default());
+        *self.setups.lock().unwrap() = setups.clone();
+        if *self.is_over.lock().unwrap() {
+            return None;
+        }
+        let (spec, (tell, told)) = (spec.clone(), std::sync::mpsc::channel());
+        std::thread::Builder::new()
+            .name("syq-new-login".into())
+            .spawn(move || {
+                let (login, role) = (SshConnection::Separate, ConnectionRole::Control);
+                let _ = tell.send(spec.connect_once(true, login, role, false, Some(&setups)));
+            })
+            .ok()?;
+        let login = told.recv_timeout(LOGIN).ok();
+        self.end_login();
+        login?.ok().map(Login)
+    }
+
+    /// End the ssh of a login that is not ready yet.
+    fn end_login(&self) {
+        let setups = self.setups.lock().unwrap().clone();
+        setups.cancel();
+        setups.state.lock().unwrap().end_logins();
+    }
+}
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        *self.0 .0.lock().unwrap() = true;
-        self.0 .1.notify_all();
+        *self.0.is_over.lock().unwrap() = true;
+        self.0.wake.notify_all();
+        self.0.end_login();
     }
 }
 
@@ -434,23 +483,15 @@ impl RemoteSpec {
     pub(crate) fn watch(&self, tell: impl Fn(&str, usize) + Send + 'static) -> Option<Watch> {
         let new_login = self.for_separate_logins()?;
         let (connections, server) = (self.connections.clone(), self.label());
-        let over = Arc::new((Mutex::new(false), Condvar::new()));
-        let watch = Watch(over.clone());
-        let wait = move || {
-            let over = (over.0.lock().unwrap(), &over.1);
-            *over
-                .1
-                .wait_timeout_while(over.0, LOOK, |over| !*over)
-                .unwrap()
-                .0
-        };
+        let shared = Arc::new(Shared::default());
+        let watch = Watch(shared.clone());
         std::thread::Builder::new()
             .name("syq-lost".into())
             .spawn(move || {
                 let watched = &connections.watched;
                 let mut login = None;
                 let (mut looked, mut next_login) = (Instant::now(), None);
-                while !wait() {
+                while !shared.is_over_within(LOOK) {
                     let now = Instant::now();
                     if now - std::mem::replace(&mut looked, now) > LATE_LOOK {
                         watched.forget(now);
@@ -461,11 +502,11 @@ impl RemoteSpec {
                     }
                     let Some(open) = &mut login else {
                         if next_login.is_none_or(|next| now >= next) {
-                            login = Login::new(&new_login);
+                            login = shared.login(&new_login);
                             next_login = Some(Instant::now() + LOGIN_AGAIN);
                         }
                         looked = Instant::now();
-                        watched.note(Silence::nobody_gets_answers);
+                        watched.nobody_gets_answers();
                         continue;
                     };
                     let answered = open.is_answered();
@@ -474,10 +515,10 @@ impl RemoteSpec {
                     watched.look(looked);
                     if !answered {
                         login = None;
-                        watched.note(Silence::nobody_gets_answers);
+                        watched.nobody_gets_answers();
                         continue;
                     }
-                    watched.note(Silence::others_get_answers);
+                    watched.others_get_answers();
                     let lost = watched.end_lost(looked);
                     if lost > 0 {
                         tell(&server, lost);

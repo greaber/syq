@@ -495,6 +495,8 @@ over new connections. An upload still sends its files, but stops before the
 end and asks you to run the command again, which takes a moment. The same holds
 for a copy between two servers that goes through your laptop. If the servers
 copy directly, the copy can go on without you; the command stops and says so.
+Any copy stops and says so if syq was still looking for the files to copy, or
+installing itself on the server.
 
 A short interruption or a slow connection doesn't count as lost. To tell the
 difference, syq logs in to the server again. As long as that fails, the copy

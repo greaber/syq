@@ -10,7 +10,6 @@ out by itself: downloads finish over new connections, and uploads bring everythi
 over and then say how to finish the copy.
 """
 import os
-import re
 import subprocess
 import tempfile
 import time
@@ -91,6 +90,8 @@ class Copy:
         if self.is_upload:
             assert status == 1, (self.name, status)
             assert text.rstrip().endswith(ADVICE), self.name
+            # Everything is there. What is missing is the end.
+            assert self.digest() == expected, self.name
             started = time.monotonic()
             print(lab.run(*self.command, timeout=60, env=ENVIRONMENT), flush=True)
             print(f"The second run took {time.monotonic() - started:.1f} s", flush=True)
@@ -122,10 +123,11 @@ def main():
         print("The network loses every connection", flush=True)
         lost = int(as_root("python3", "-", stdin=LOSE))
         assert lost >= len(copies), lost
+        lab.wait_for("each copy to notice", lambda: [
+            copy.name for copy in copies if "the network has lost" not in copy.text()],
+            timeout=100, done=lambda missing: not missing)
         for copy in copies:
             copy.finish(expected)
-        said = [copy.name for copy in copies if re.search("the network has lost", copy.text())]
-        assert said, "no copy said that the network has lost its connections"
     finally:
         for copy in copies:
             lab.stop(copy.process)

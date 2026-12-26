@@ -2902,7 +2902,8 @@ fn run_remote(
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
         Some(255) if spec.connections.watched.has_lost_any() => bail!(
-            "the connection to {coordinator_host}, which runs the copy, was lost. It may still finish there. Run the same command again to see: it goes on where this one stopped."
+            "the connection to {coordinator_host}, which runs the copy, was lost. It may still finish there. {}",
+            crate::transfer::rerun_advice(args)
         ),
         Some(c) => {
             if args.rsh.is_none() && args.route.peer_auth == PeerAuth::Broker && !same_host {
@@ -2913,7 +2914,7 @@ fn run_remote(
             }
             // That is how ssh says that itself, and not the copy, has failed.
             if c == 255 {
-                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there. Run the same command again to see: it goes on where this one stopped.")
+                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there. {}", crate::transfer::rerun_advice(args))
             }
             bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); {coordinator_host} may not be able to reach the peer endpoint")
         }
