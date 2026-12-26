@@ -17,6 +17,7 @@ pub(super) const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 #[serde(deny_unknown_fields)]
 pub(crate) struct SendApproved {
     token: String,
+    udp: Option<tcp::UdpOffer>,
     base: SourceRootBase,
     selections: Vec<SourceRootSelection>,
 }
@@ -24,11 +25,13 @@ pub(crate) struct SendApproved {
 impl SendApproved {
     pub(super) fn new(
         token: String,
+        udp: Option<tcp::UdpOffer>,
         base: SourceRootBase,
         selections: Vec<SourceRootSelection>,
     ) -> Self {
         Self {
             token,
+            udp,
             base,
             selections,
         }
@@ -176,6 +179,7 @@ pub(super) fn apply(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Route {
             registration,
             token: approved.token,
+            udp: approved.udp,
         })?)
     ));
     Ok(())
@@ -418,6 +422,7 @@ mod tests {
                 token: Vec::new(),
                 role,
                 number: None,
+                retire_udp: false,
             })?;
             Ok((channel, hello))
         }
@@ -831,6 +836,7 @@ mod tests {
                     serde_json::to_vec(&Route {
                         registration,
                         token: token.clone(),
+                        udp: None,
                     })
                     .unwrap()
                 )
@@ -843,6 +849,7 @@ mod tests {
                 vec![("127.0.0.1".into(), 0)],
                 None,
                 crate::conn::TCP_PROBE_FLOOR,
+                None,
             );
             let set_up = receiver.sessions.lock().unwrap()[&token].tcp.is_some();
             receiver.revoke_all();
@@ -854,7 +861,7 @@ mod tests {
                 );
                 assert!(!set_up);
             } else {
-                let candidates = probed.unwrap();
+                let candidates = probed.unwrap().candidates;
                 assert!(
                     candidates.iter().any(|candidate| candidate.selected),
                     "{candidates:?}"

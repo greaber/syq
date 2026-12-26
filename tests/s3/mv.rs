@@ -31,6 +31,12 @@ fn mv_keeps_what_was_away_when_the_upload_looked() {
     scenario("away");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_what_was_written_to_after_the_upload() {
+    scenario("written");
+}
+
 /// Not only for moves: every command that copies or removes what it lists.
 #[test]
 fn a_listing_that_does_not_say_whether_it_goes_on_loses_nothing() {

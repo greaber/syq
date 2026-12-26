@@ -17,6 +17,10 @@ from support import resolved_temporary_directory
 from test_native import FAKE_NATIVE
 
 
+URL_MARKER = "syq-url-secret"
+SIGNED_URL = f"https://{URL_MARKER}.example/file?sig={URL_MARKER}"
+
+
 class ErrorAndTimeoutTests(unittest.TestCase):
     def setUp(self):
         self.temporary = resolved_temporary_directory()
@@ -56,26 +60,48 @@ class ErrorAndTimeoutTests(unittest.TestCase):
 
     def test_copy_timeout_omits_signed_urls(self):
         client = syq.Client(executable=self.executable, env=self.env, timeout=0)
-        url = "https://private.example/file?sig=private"
+        url = SIGNED_URL
         for sources, options in (((url,), {}), ((url.encode(),), {}), ((), {"src": url}), ((), {"from_": url})):
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
-                client.cp(*sources, into="out", **options)
-            self.assertNotIn("private", str(caught.exception))
-            self.assertNotIn("private", repr(caught.exception.cmd))
+                client.cp(*sources, into="private-output", **options)
+            self.assertNotIn(URL_MARKER, str(caught.exception))
+            self.assertNotIn(URL_MARKER, repr(caught.exception.cmd))
+            self.assertIn("private-output", caught.exception.cmd)
 
     def test_copy_timeout_after_results_drops_original_exception(self):
         client = syq.Client(executable=self.executable, env=self.env, timeout=5)
         wait = subprocess.Popen.wait
+        expired = False
 
-        def expire(process, timeout=None):
-            if timeout is not None:
+        def expire_once(process, timeout=None):
+            nonlocal expired
+            # Only expire the operation. Darwin may also wait to reap the leader.
+            if timeout is not None and not expired:
+                expired = True
                 raise subprocess.TimeoutExpired(process.args, timeout)
-            return wait(process)
+            return wait(process, timeout=timeout)
 
-        with mock.patch.object(subprocess.Popen, "wait", expire):
+        with mock.patch.object(subprocess.Popen, "wait", expire_once):
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
-                client.cp("https://private.example/file?sig=private", into="out")
-        self.assertNotIn("private", repr(caught.exception.cmd))
+                client.cp(SIGNED_URL, into="out")
+        self.assertTrue(expired)
+        self.assertNotIn(URL_MARKER, repr(caught.exception.cmd))
+        self.assertIsNone(caught.exception.__context__)
+
+    def test_copy_cleanup_permission_error_omits_signed_url(self):
+        from syq.client import _kill_process_group
+
+        argv = ("syq", "cp", "--src=" + SIGNED_URL, "--into", "out")
+        process = mock.Mock(pid=123)
+        process.wait.side_effect = subprocess.TimeoutExpired(argv, 0.5)
+        with mock.patch("syq.client.os.killpg", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(PermissionError, "denied") as caught:
+                _kill_process_group(process)
+        cause = caught.exception.__cause__
+        self.assertIsInstance(cause, subprocess.TimeoutExpired)
+        self.assertNotIn(URL_MARKER, str(cause))
+        self.assertNotIn(URL_MARKER, repr(cause.args))
+        self.assertIsNone(cause.__context__)
         self.assertIsNone(caught.exception.__context__)
 
     def test_common_error_base_preserves_specific_error_types(self):

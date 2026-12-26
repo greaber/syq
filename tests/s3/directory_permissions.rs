@@ -95,6 +95,27 @@ fn download_named_files_widen_their_parent_only_for_all() {
     }
 }
 
+/// Directories the download has yet to create need no widening, at any depth.
+#[test]
+fn download_widening_leaves_new_directories_to_the_copy() {
+    let server = Server::start("prefix-ok");
+    for widen in ["--widen-dirs=rsync", "--widen-dirs=all"] {
+        for pruning in [None, Some("--prune"), Some("--prune-before")] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let mut args = vec!["--from", "s3://bucket", "--src-dir", "data"];
+            args.extend(["--into", "new", widen]);
+            args.extend(pruning);
+            let output = server.cp(temp.path(), &args);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                output_text(&output)
+            );
+            assert!(temp.path().join("new/data/file").exists(), "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn download_dry_runs_never_change_directory_permissions() {
     if unsafe { libc::geteuid() } == 0 {

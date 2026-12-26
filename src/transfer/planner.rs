@@ -170,9 +170,8 @@ pub(super) struct Planner<'a> {
     pub(super) delete_roots: Vec<PathBytes>,
     /// Kept when this copy prunes on the machine it reads from.
     pub(super) source_directories: Option<SourceDirectories>,
-    /// The `--link-dest` directories, which are on this machine. Taken before
-    /// the copy, which can replace a symlink their paths follow.
-    pub(super) snapshot_directories: SourceDirectories,
+    /// The snapshot directories held by the receiver, in option order.
+    pub(super) snapshot_directories: Vec<SnapshotDirectory>,
     pub(super) deletes: Deletes,
     pub(super) dry_run_changes: DryRunChanges,
     /// Descriptor-session capability for the source currently feeding
@@ -1459,7 +1458,7 @@ impl Planner<'_> {
                         let other = (!pl.opts.numbers_files(entry.dev)).then(|| {
                             source_lookalike_key(src_root, path, identity, Default::default())
                         });
-                        let key = source_key(src_root, path, identity);
+                        let key = source_key(src_root, path, identity, Default::default());
                         std::iter::once(key).chain(other.flatten())
                     }));
                 }
@@ -5961,30 +5960,25 @@ impl Planner<'_> {
         false
     }
 
-    /// Refuse to prune a destination directory that holds a `--link-dest`
-    /// directory: the copy would delete the snapshot it links from. Both
-    /// are on this machine, as snapshot directories need a local
-    /// destination. Directories are compared by identity, but one mounted
-    /// inside the other has other parents: `plan_deletes` looks for that,
-    /// and finds the directory itself but not a mounted part of it.
-    fn refuse_pruning_snapshots(&self, root: &[u8]) -> Result<()> {
-        if !self.opts.delete || self.opts.snapshots.link_dest.is_empty() {
+    /// Compare the actual destination directory with the opened snapshots.
+    /// A second mount can give a directory other parents, so `plan_deletes`
+    /// also checks each directory it walks against the snapshot roots.
+    fn refuse_pruning_snapshots(&mut self, root: &[u8]) -> Result<()> {
+        if !self.opts.delete || self.snapshot_directories.is_empty() {
             return Ok(());
         }
-        use std::os::unix::fs::MetadataExt;
-        use std::path::Path;
-        let identity = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
-        let Ok(pruned) = identity(Path::new(OsStr::from_bytes(root))) else {
+        let Some(entry) = inspect_placement_target(&mut *self.dst, root)? else {
             return Ok(());
         };
-        for directory in &self.opts.snapshots.link_dest {
-            let Ok(snapshot) = std::fs::canonicalize(directory) else {
-                continue;
-            };
-            if snapshot
-                .ancestors()
-                .any(|ancestor| identity(ancestor).is_ok_and(|found| found == pruned))
-            {
+        let pruned = (entry.dev, entry.ino);
+        for (directory, snapshot) in self
+            .opts
+            .snapshots
+            .link_dest
+            .iter()
+            .zip(&self.snapshot_directories)
+        {
+            if snapshot.identity == pruned || snapshot.ancestors.contains(&pruned) {
                 bail!(
                     "--prune would remove --link-dest directory {} inside {}",
                     directory.display(),
@@ -6237,7 +6231,7 @@ impl Planner<'_> {
             paths
         });
         let mut directories_read = self.source_directories.take().unwrap_or_default();
-        directories_read.extend(std::mem::take(&mut self.snapshot_directories));
+        directories_read.extend(self.snapshot_directories.iter().map(|root| root.identity));
         // Destination paths of these directories.
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.

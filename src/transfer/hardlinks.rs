@@ -1,4 +1,6 @@
+use super::source_removal::looks_of;
 use super::*;
+use crate::native_rm::Looks;
 
 /// The most links in one request, and the most whose sources are asked about in
 /// one. Several requests are on their way at once (`requests_in_flight`), so
@@ -138,11 +140,11 @@ impl Linked {
         Entry::FIXED_SIZE + metadata.map_or(0, |metadata| metadata.size_hint())
     }
 
-    /// Its source's device, inode and change time.
-    fn source_identity(&self) -> (u64, u64, i64, u32) {
+    /// Its source's device, inode and change time, and its looks.
+    fn source_identity(&self) -> ((u64, u64, i64, u32), Looks) {
         match self {
-            Self::Job(job) => job.entry.identity(),
-            Self::Kept(kept) => kept.leaf.e.identity(),
+            Self::Job(job) => (job.entry.identity(), looks_of(&job.entry)),
+            Self::Kept(kept) => (kept.leaf.e.identity(), looks_of(&kept.leaf.e)),
         }
     }
 
@@ -1207,12 +1209,12 @@ impl Planner<'_> {
         for (&(group, follower), error) in links.iter().zip(errors) {
             if self.opts.moving && error.is_none() {
                 // Its source was just the representative's (`same_source`).
-                let source = group.representative.source_identity();
+                let (source, looks) = group.representative.source_identity();
                 let (path, found) = (follower.src.clone(), follower.destination);
                 let ends = || (follower.source.clone(), follower.dst.clone());
                 // Where inode numbers don't last, there is no telling its links.
                 self.opts
-                    .moved_file(self.progress, path, ends, source, None, found);
+                    .moved_file(self.progress, path, ends, source, (looks, false), found);
             }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);

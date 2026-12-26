@@ -1787,10 +1787,10 @@ struct NativeCopyOperationalArgs {
     /// Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards
     #[arg(long, value_enum, value_name = "MODE", default_value_t = NATIVE_WIDEN_DIRS)]
     widen_dirs: WidenDirs,
-    /// Request reads without access-time updates; warn and continue if unavailable
+    /// Read named source files without updating access times; warn and continue if unavailable
     #[arg(long)]
     open_noatime: bool,
-    /// Turn written zero ranges into sparse holes; most holes of the source stay holes without this
+    /// Turn zero ranges written to named destination files into sparse holes
     #[arg(long)]
     sparse: bool,
     /// Write files directly at their final names, with no staging file; interruption can leave them incomplete
@@ -2383,7 +2383,10 @@ fn reject_detached_dash(option: &[u8]) -> Result<()> {
 
 /// Decode the base64 path operands of a delegated remote-to-remote argv
 /// back into raw bytes (see --delegated-operands-b64).
-fn decode_delegated_operands(copy: &mut NativeCopyFields) -> Result<()> {
+fn decode_delegated_operands(
+    copy: &mut NativeCopyFields,
+    matches: &clap::ArgMatches,
+) -> Result<()> {
     fn decode_one(value: &mut OsString) -> Result<()> {
         use anyhow::Context as _;
         use base64::Engine as _;
@@ -2408,6 +2411,16 @@ fn decode_delegated_operands(copy: &mut NativeCopyFields) -> Result<()> {
     }
     for value in copy.placements_mut().into_iter().flatten() {
         decode_one(value)?;
+    }
+    // SYQ_CP_OPTIONS on the coordinator can supply literal --link-dest
+    // paths. They precede the marker that starts the delegated arguments.
+    let marker = matches.index_of("delegated_operands_b64").unwrap();
+    if let Some(indices) = matches.indices_of("link_dest") {
+        for (index, directory) in indices.zip(&mut copy.operational.snapshots.link_dest) {
+            if index > marker {
+                decode_one(directory.as_mut_os_string())?;
+            }
+        }
     }
     Ok(())
 }
@@ -2538,6 +2551,8 @@ fn parse_descriptor_copy(
                 | "link"
                 | "if_exists"
                 | "copy_metadata"
+                | "open_noatime"
+                | "sparse"
                 | "dry_run"
                 | "existing"
                 | "results"
@@ -3066,7 +3081,7 @@ fn parse_native_copy_with_env(
                 && parsed.copy.operational.ignore_from_fd.is_empty(),
             "a delegated copy takes mapping input only on --mapping-fd 0 and ignore rules as --ignore"
         );
-        decode_delegated_operands(&mut parsed.copy)?;
+        decode_delegated_operands(&mut parsed.copy, &matches)?;
     }
     // Copy selectors drop a trailing slash, which would turn the marker key
     // `reports/` into the object `reports` under the pinned version.
@@ -4117,19 +4132,11 @@ fn apply_native_copy_operational(
             "--link-dest accepts at most 20 directories"
         );
         anyhow::ensure!(
-            !args.copy_policy.snapshots.dedupe || cfg!(target_os = "linux"),
-            "--dedupe requires Linux"
-        );
-        anyhow::ensure!(
             args.storage.options.is_none()
                 && args.streams.plan.is_none()
                 && args.streams.mapping_fd.is_none()
-                && args
-                    .native
-                    .locations
-                    .last()
-                    .is_some_and(|location| !location.is_remote()),
-            "--link-dest and --dedupe require a named filesystem source and a local filesystem destination"
+                && !args.native.locations.is_empty(),
+            "--link-dest and --dedupe require named filesystem sources and a filesystem destination"
         );
     }
     args.copy_policy.compare = compare;
@@ -4211,18 +4218,33 @@ fn apply_native_copy_operational(
     {
         bail!("S3 content headers, user-metadata, tags and storage-class selections require named S3-to-S3 copies");
     }
-    if (args.hardlinks
-        || args.acls
-        || args.xattrs
-        || args.atimes > 0
-        || args.crtimes
-        || args.open_noatime
-        || args.sparse)
-        && (args.streams.plan.is_some()
-            || args.streams.mapping_fd.is_some()
-            || args.storage.options.is_some())
+    // A descriptor plan has at most one named file. A stream mapping can
+    // supply callbacks on either side, with no fixed file endpoint.
+    let (file_source, file_destination) = if args.streams.mapping_fd.is_some() {
+        (false, false)
+    } else if let Some(plan) = &args.streams.plan {
+        (
+            plan.location.is_some() && plan.source.is_none(),
+            plan.location.is_some() && plan.as_fd.is_none(),
+        )
+    } else if let Some(storage) = &args.storage.options {
+        (
+            storage.route == crate::s3::Route::Upload,
+            storage.route == crate::s3::Route::Download,
+        )
+    } else {
+        (true, true)
+    };
+    if args.open_noatime && !file_source {
+        bail!("--open-noatime requires a named filesystem source");
+    }
+    if args.sparse && !file_destination {
+        bail!("--sparse requires a named filesystem destination");
+    }
+    if (args.hardlinks || args.acls || args.xattrs || args.atimes > 0 || args.crtimes)
+        && !(file_source && file_destination)
     {
-        bail!("hardlink, ACL, xattr, access-time and birth-time preservation, no-atime reads and sparse allocation require named filesystem sources and destinations; descriptors, streams, and S3 are unsupported");
+        bail!("hardlink, ACL, xattr, access-time and birth-time preservation require named filesystem sources and destinations; descriptors, streams, and S3 are unsupported");
     }
     apply_native_operational(args, common);
     args.apply_advanced()?;

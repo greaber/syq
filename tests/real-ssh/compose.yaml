@@ -5,6 +5,10 @@ x-node: &node
   image: ${SYQ_REAL_SSH_IMAGE:?set SYQ_REAL_SSH_IMAGE}
   networks:
     - lab
+  # Any node can listen when a link reverses. Keep the firewall test ports
+  # out of automatic allocation so an outgoing SSH login cannot take one.
+  sysctls:
+    net.ipv4.ip_local_reserved_ports: "47800,47810-47819"
 
 services:
   source:

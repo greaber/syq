@@ -5,6 +5,7 @@ use super::{Destination, Download, ObjectKind};
 use crate::cli::WidenDirs;
 use crate::proto::{DirectoryMode, TargetCondition};
 use crate::rooted::RelativePath;
+use crate::sys::absent_or_nondirectory;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
@@ -79,7 +80,13 @@ impl TemporaryAccess {
                 continue;
             }
             let relative = RelativePath::new(&path)?;
-            if let Some(metadata) = destination.root.metadata_optional(&relative)? {
+            let found = match destination.root.metadata_optional(&relative) {
+                // Beneath what is not there yet, or no directory, there is
+                // nothing to widen. The download creates it or fails.
+                Err(error) if absent_or_nondirectory(&error) => None,
+                found => found?,
+            };
+            if let Some(metadata) = found {
                 if metadata.is_dir() {
                     let condition = TargetCondition::MatchesFingerprint {
                         dev: metadata.dev,
@@ -226,6 +233,25 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn nothing_is_widened_beneath_what_is_no_directory() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        fs::write(temporary.path().join("file"), b"keep").unwrap();
+        std::os::unix::fs::symlink("file", temporary.path().join("link")).unwrap();
+        let destination = Destination {
+            root: Arc::new(Root::open(temporary.path()).unwrap()),
+            prefix: String::new(),
+        };
+        for mode in [WidenDirs::Rsync, WidenDirs::All] {
+            let mut access = TemporaryAccess::new(mode, true, false);
+            for path in ["missing/deep/one", "file/deep/one", "link/deep/one"] {
+                access.prepare(&destination, &[job(path)]).unwrap();
+            }
+            assert!(access.widened.is_empty());
+        }
+        assert!(!temporary.path().join("missing").exists());
     }
 
     #[test]
