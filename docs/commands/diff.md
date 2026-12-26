@@ -92,25 +92,30 @@ A prefix in a bucket URL supplies the corresponding base.
 Both endpoints must allow listing.
 
 Syq reads the whole mapping locally before connecting. Use `--mapping-fd 0`
-for standard input. The mapping takes the place of path arguments,
+for standard input. An empty mapping still checks the bases but verifies
+no entries. [Check that the generator succeeded](../mappings.md#check-the-producer-before-copying)
+before relying on the result. The mapping takes the place of path arguments,
 `--srcs-in` and `--as`. Leave out unwanted rows or use `--where` on the
 source instead of ignore patterns. As in `cp`, directories always remain.
 Exclude special files such as FIFOs, which `diff` can't compare.
 
 Differences use the **destination** path, including the `path` field in
 `--json`. For example, `only-left` with `cover.jpg` means the source exists
-and the expected copy is missing. `only-right` means the source is missing.
-If both names are missing or the source disagrees with a row's `kind`,
-the comparison fails with exit status 2.
+and the expected copy is missing. `only-right` means the source is missing,
+even with `--where`, since there is no source to filter. Both filesystem
+bases must exist. If both names are missing or the source disagrees with a
+row's `kind`, the comparison stops with exit status 2.
 
 `--compare` checks the two entries as they are now. Copy instructions such as
 `metadata` and `expected_hash` don't change that comparison. If the copy set
 a new modification time, use `--compare hash` to check the contents.
 To compare against saved hashes, use [syq manifest](manifest.md).
 
-On S3, syq lists the common directory prefix of the mapped names, which
-can include many other objects. A declared source `kind` can require a
-metadata request even when comparing two buckets by size or ETag.
+On S3, syq starts with a listing under the common directory of the mapped
+names. For a few names in a large directory, it can finish by looking up
+their individual prefixes. If the bucket allows only the exact prefix you
+gave, syq can list all the objects under that prefix. A declared source
+`kind` can require a metadata request even when comparing by size or ETag.
 
 <!-- CLI: diff -->
 ```text

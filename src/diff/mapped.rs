@@ -185,6 +185,16 @@ impl Endpoint {
         }
         let location = &args.native.locations[0];
         let (ctl, root) = filesystem::register(operand)?;
+        if root
+            .expected_leaf
+            .as_ref()
+            .is_some_and(|leaf| leaf.symlink_target.is_some())
+        {
+            bail!(
+                "{} is a symlink; pass --follow to compare its directory",
+                display(&location.path)
+            );
+        }
         ensure!(
             root.expected_leaf.is_none(),
             "expected a mapping directory at {}",
@@ -216,6 +226,19 @@ impl Endpoint {
     }
 }
 
+// Neither the connection nor the digest requests depend on the other
+// endpoint's reply. As in a tree comparison both can be in flight together.
+fn both<T: Send, U>(
+    left: impl FnOnce() -> Result<T> + Send,
+    right: impl FnOnce() -> Result<U>,
+) -> Result<(T, U)> {
+    std::thread::scope(|scope| {
+        let first = std::thread::Builder::new().spawn_scoped(scope, left)?;
+        let second = right();
+        Ok((first.join().unwrap()?, second?))
+    })
+}
+
 pub(super) fn compare(
     left: &Operand,
     right: &Operand,
@@ -227,20 +250,23 @@ pub(super) fn compare(
     let input = crate::mapping::read_input(&left.args)?;
     let mut pairs = crate::mapping::read_mapping_manifest(input)?.entries;
     pairs.sort_unstable_by(|(_, a), (_, b)| a.dst.cmp(&b.dst));
-    if pairs.is_empty() {
-        return Ok(false);
-    }
-    let mut a = Endpoint::open(
-        left,
-        pairs.iter().map(|(_, m)| m.src.as_slice()),
-        algorithm,
-        rehash,
-    )?;
-    let mut b = Endpoint::open(
-        right,
-        pairs.iter().map(|(_, m)| m.dst.as_slice()),
-        algorithm,
-        rehash,
+    let (mut a, mut b) = both(
+        || {
+            Endpoint::open(
+                left,
+                pairs.iter().map(|(_, m)| m.src.as_slice()),
+                algorithm,
+                rehash,
+            )
+        },
+        || {
+            Endpoint::open(
+                right,
+                pairs.iter().map(|(_, m)| m.dst.as_slice()),
+                algorithm,
+                rehash,
+            )
+        },
     )?;
     let mut different = false;
     // Bound both the number of lookups and the encoded paths in each
@@ -294,12 +320,7 @@ pub(super) fn compare(
             a.complete(first)?;
             b.complete(second)?;
         } else {
-            std::thread::scope(|scope| -> Result<()> {
-                let read = std::thread::Builder::new().spawn_scoped(scope, || a.complete(first))?;
-                let other = b.complete(second);
-                read.join().unwrap()?;
-                other
-            })?;
+            both(|| a.complete(first), || b.complete(second))?;
         }
         for (((line, pair), source), target) in selected.into_iter().zip(targets) {
             let change = match (source, target) {

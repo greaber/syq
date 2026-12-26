@@ -835,6 +835,46 @@ fn mapping_is_checked_before_connecting_and_names_cannot_escape() {
         &t,
         &[
             "diff",
+            "-C",
+            "absent",
+            "--mapping",
+            "mapping",
+            "--into",
+            "dst",
+        ],
+        2,
+    );
+    run(
+        &t,
+        &[
+            "diff",
+            "-C",
+            "src",
+            "--mapping",
+            "mapping",
+            "--into",
+            "absent",
+        ],
+        2,
+    );
+    let error = run(
+        &t,
+        &[
+            "diff",
+            "-C",
+            "src",
+            "--mapping",
+            "mapping",
+            "--into",
+            "base",
+        ],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&error.stderr).contains("--follow"));
+    run(
+        &t,
+        &[
+            "diff",
             "--root",
             "src",
             "file",

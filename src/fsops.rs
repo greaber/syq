@@ -1070,20 +1070,22 @@ impl SourceScanRoot {
     /// As in a tree scan, errors inspecting an entry must reach the reader.
     /// A mapping can also ask for a name that is absent.
     pub(crate) fn mapped_entries(&self, paths: &[PathBytes]) -> Result<Vec<Entry>> {
-        let mut entries = Vec::with_capacity(paths.len());
-        let mut parent = None;
-        for path in paths {
+        let look = |parent: &mut _, path: &PathBytes| -> Result<Option<Entry>> {
             validate_relative_path(path)?;
             anyhow::ensure!(!path.is_empty(), "empty mapping path");
             let relative = join(&self.relative, path);
-            if let Some(mut entry) = strict_stat_with_parent(&self.root, &mut parent, &relative)
-                .with_context(|| format!("inspect {}", crate::output::display_name(path)))?
-            {
+            let found = strict_stat_with_parent(&self.root, parent, &relative)
+                .with_context(|| format!("inspect {}", crate::output::display_name(path)))?;
+            Ok(found.map(|mut entry| {
                 entry.path = path.clone();
-                entries.push(entry);
-            }
-        }
-        Ok(entries)
+                entry
+            }))
+        };
+        let minimum = parallel_minimum(self.root.on_network_file_system());
+        parallel_map_init_in(Parallelism::PoolForLookups, minimum, paths, || None, look)
+            .into_iter()
+            .filter_map(Result::transpose)
+            .collect()
     }
 }
 
