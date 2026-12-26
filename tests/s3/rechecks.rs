@@ -1096,12 +1096,15 @@ fn a_file_that_a_program_has_mapped_is_compared_again() {
         assert_ne!(start, libc::MAP_FAILED);
         std::slice::from_raw_parts_mut(start.cast::<u8>(), length)
     };
+    drop(file);
     mapped.copy_from_slice(b"contents 3");
     thread::sleep(SETTLES);
-    for _ in 0..2 {
-        store.compared();
+    store.compared();
+    // The others are remembered where that filesystem allows it.
+    for reads in [&[20][..], &[1, 20]] {
         assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
-        assert!(store.compared() > 0);
+        let read = store.compared();
+        assert!(reads.contains(&read), "{read}");
     }
     mapped.copy_from_slice(b"CONTENTS 3");
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
