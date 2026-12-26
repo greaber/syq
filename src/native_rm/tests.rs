@@ -2443,7 +2443,8 @@ fn names_in_one_directory_share_it_and_keep_their_own_identity() {
             panic!("a file was named");
         };
         parents.push(leaf.name.parent.file().as_raw_fd());
-        let removed = unlink_pinned(&leaf.name, false, None);
+        // Another file is an error, also if it looks different.
+        let removed = unlink_pinned(&leaf.name, false, Some(leaf.name.looks));
         assert_eq!(removed.is_ok(), index != 1, "{index}: {removed:?}");
     }
     assert!(parents.iter().all(|parent| *parent == parents[0]));

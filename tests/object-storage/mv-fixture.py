@@ -490,6 +490,52 @@ def away_during_upload(s3):
         assert name.encode() in result.stderr, result.stderr
 
 
+def written_to_after_upload(s3):
+    """Write to files that have been uploaded and wait to be removed: they stay,
+    also if they are as large as before. Only a debug build waits for this."""
+    stand_in_for_ssh()
+    tree = Path(TEMP, 'written')
+    ready, go_on = Path(TEMP, 'ready'), Path(TEMP, 'go-on')
+    held = dict(SYQ_TEST_HOLD_MOVE_REMOVAL='removal', SYQ_TEST_MOVE_REMOVAL_READY_FILE=str(ready),
+                SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE=str(go_on))
+
+    def write():
+        for _ in range(3000):
+            if ready.exists():
+                break
+            time.sleep(0.01)
+        (tree / 'same').write_bytes(b'SAME')
+        (tree / 'grows').write_bytes(b'grows more')
+        go_on.touch()
+
+    for source in [], ['--from', 'server', '--syq-path', SYQ]:
+        tree.mkdir(exist_ok=True)
+        for name in 'same', 'grows', 'untouched':
+            (tree / name).write_bytes(name.encode())
+            os.utime(tree / name, (10, 10))
+        ENV.update(held)
+        writing = threading.Thread(target=write, daemon=True)
+        writing.start()
+        move = ['mv', *source, '--src-dir', 'written', '--to', 's3://bucket', *s3, '--into', 'moved']
+        result = run(move)
+        writing.join()
+        for name in 'same', 'grows', 'untouched':
+            assert OBJECTS[f'moved/written/{name}'] == name.encode(), OBJECTS
+        assert sorted(os.listdir(tree)) == ['grows', 'same'], result.stderr
+        assert (tree / 'same').read_bytes() == b'SAME'
+        assert (tree / 'grows').read_bytes() == b'grows more'
+        assert b'kept 2 entries' in result.stderr, result.stderr
+        # Another move takes them.
+        for name in held:
+            del ENV[name]
+        run(move)
+        assert not tree.exists()
+        assert OBJECTS['moved/written/same'] == b'SAME'
+        assert OBJECTS['moved/written/grows'] == b'grows more'
+        ready.unlink()
+        go_on.unlink()
+
+
 def undecided(s3):
     """Leave out whether a listing goes on, once in each page that a command
     asks for and then in all. The command must still do all it says, or fail
@@ -658,6 +704,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
+    {'mv': mv_case, 'away': away_during_upload, 'written': written_to_after_upload,
+     'changed': changed_during_comparison,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

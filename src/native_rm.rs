@@ -1791,11 +1791,11 @@ fn unlink_pinned(
     let parent = name.parent.file();
     match look_at(parent, &name.name) {
         Ok(current) => {
+            let identity = identity_from_root(current);
+            require_same_identity(name.identity, identity, "removal target")?;
             if looks.is_some_and(|looks| looks != looks_from_root(current)) {
                 return Ok(RemovePinnedOutcome::Changed);
             }
-            let current = identity_from_root(current);
-            require_same_identity(name.identity, current, "removal target")?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(RemovePinnedOutcome::AlreadyAbsent)

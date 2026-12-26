@@ -57,9 +57,8 @@ hold, and afterwards it removes only those entries; if it cannot read part of
 the sources, it stops before copying anything. It removes nothing unless the
 whole copy succeeded: a failed file, a refused file, or an entry the copy
 left out, such as a named pipe without `--copy-metadata=specials`, keeps
-every source where it was, and the command fails. Fix the problem and run the
-same command again; files that already reached the destination are not copied
-again if their contents match, as described below.
+every source where it was, and the command fails. Fix the problem and
+[move the sources again](#moving-what-is-left).
 `--dry-run` previews the copy and the source removal separately.
 It can still [install syq on a server](../install.md#automatic-installation-on-ssh-servers).
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
@@ -69,7 +68,8 @@ Many filesystems, such as those of most Macs and Windows shares, take two names
 for the same if they differ only in case, like `Report.txt` and `report.txt`, or
 in how an accented letter is stored. A copy of both files there leaves only one.
 `syq mv` notices that after the copy: it names the two, leaves every source where
-it was, and fails. Rename one and run the same command again. Directories with
+it was, and fails. Rename one and
+[move them again](#moving-what-is-left). Directories with
 such names are merged unless what they hold clashes. An rclone mount of a service
 that ignores case, such as OneDrive or Dropbox, hides this from syq: for a while
 it shows both files, though the service has only one. Don't move such names there.
@@ -84,8 +84,8 @@ If you move the file onto itself in that time, you can lose it. Many SMB, SSHFS,
 and other FUSE mounts always show other numbers or times for the same file. Don't
 move files onto their own storage through one of those: syq finds each of them at
 the destination already and removes the only copy. Between two SSHFS or rclone
-mounts, a finished copy can also look like the source itself. If so, check the
-copy, and remove the source with [`syq rm`](rm.md).
+mounts, a finished copy can also look like the source itself. If so, compare the
+two, and if they are the same, remove the source with [`syq rm`](rm.md).
 
 The copy keeps what `syq cp` keeps: contents, modification times, and the
 permission bits of new files. Unlike a rename, it leaves out owners, extended
@@ -114,18 +114,21 @@ A renamed directory takes along whatever it holds at that moment. In the
 sources that syq copies, files stay where they are if they are added, written to
 or replaced while the move runs, and directories and symlinks if they are added
 or replaced. They also stay if they were away, or another file was in their
-place, when syq copied the sources. So does every directory that holds one. When
-it finishes, syq says how many of them it came across and names the first 20. The
+place, when syq copied the sources. So does every directory that holds one. The
 copy may have taken them as they were before, as they are now, or not at all.
 Through an SMB mount, a file that was written just before the move can stay as
-well, because the server can still change its time for a moment. Run the same
-command again to move it.
+well, because the server can still change its time for a moment.
+
+When it finishes, syq says how many of these it came across and names the first
+20, but not with `--quiet`. The exit status is still 0. You can
+[move what is left](#moving-what-is-left) then.
 
 syq looks at each file once more right before it removes it, and goes by the inode
 number, the size and the modification time. It misses a change that leaves these
 as they were: new permissions or extended attributes, a program that sets the old
-time again or that writes through a memory map, and what another computer wrote
-if a network mount does not show it yet. It also misses what happens in the
+time again or that writes through a memory map, another write of the same size
+before a coarse clock has moved on, and what another computer wrote if a network
+mount does not show it yet. It also misses what happens in the
 instant between that look and the removal, a directory or symlink whose
 replacement got the same inode number, and something that takes the place of a
 file, a symlink, or what a directory holds just for the moment in which syq reads
@@ -137,6 +140,20 @@ files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.
+
+### Moving what is left
+
+After a failure, or if some files stayed, move the sources that are still there
+once more:
+
+- Name only those. syq refuses a source that is gone.
+- Use `--into` or `--as`. The first move may have created the destination, which
+  `--into-new` and `--as-new` refuse, or some of its files, which
+  `--if-exists=error` and `--if-exists=error-if-different` refuse.
+
+Files that reached the destination already are not copied again if their contents
+match. Don't remove what stayed with `syq rm` instead: it can be newer than its
+copy.
 
 <!-- CLI: mv -->
 ```text
