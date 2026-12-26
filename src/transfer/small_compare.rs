@@ -38,7 +38,12 @@
 //! New remote files use the same pipeline. Their first request checks for
 //! an earlier partial without reading any blocks. A confirmed fresh file
 //! streams directly from the source, with no comparison read. A partial
-//! or an inconclusive lookup goes to the ordinary resume path instead.
+//! or an inconclusive lookup goes to the ordinary resume path instead. There
+//! is no such request, and no wait for its reply, if no partial can be there
+//! (`FileJobData::no_partials`), except for uploads over TCP
+//! (`Worker::asks_for_partial`).
+//! One that this copy leaves there, as when a connection is lost, goes to the
+//! resume path as well (`stream_patches`).
 //!
 //! A worker streams the first of its batch's patches itself and leaves the
 //! others in the queue (`Sched::share_patches`), for workers that have
@@ -504,6 +509,16 @@ impl Worker {
         (file, group)
     }
 
+    /// Whether to ask the receiver for an earlier partial of `job` before it is sent.
+    fn asks_for_partial(&self, job: &WorkerJob) -> bool {
+        // A direct TCP connection sends no more than ten packets before the first is
+        // acknowledged, and then more each round trip. The small ones up to this
+        // question make a start with that. If a few connections begin with contents
+        // instead, that can take longer than it saves, probably as they meet earlier
+        // in a queue on the way and slow down for it.
+        !job.no_partials || self.dst.tcp_socket().is_some()
+    }
+
     /// Claim files near `idx` whose destinations can be compared, and
     /// compare them. Kept and published files are complete, most as soon as
     /// their replies arrive; the others return to the queue, those that
@@ -930,6 +945,27 @@ impl Worker {
                         known.push_back((groups.len(), Stage::Hash, reply));
                         groups.push(Group {
                             files: hashed,
+                            ..Default::default()
+                        });
+                        in_flight += 1;
+                        if !files.is_empty() {
+                            unissued.push_front(files);
+                        }
+                        continue;
+                    }
+                    let new;
+                    (new, files) =
+                        (files.into_iter()).partition(|&i| !self.asks_for_partial(&jobs[i]));
+                    if !new.is_empty() {
+                        let nothing = ExistingHashes {
+                            fingerprint: None,
+                            hashes: Vec::new(),
+                            partials: false,
+                        };
+                        let reply = Response::ExistingHashes(vec![Ok(nothing); new.len()]);
+                        known.push_back((groups.len(), Stage::Hash, reply));
+                        groups.push(Group {
+                            files: new,
                             ..Default::default()
                         });
                         in_flight += 1;
@@ -1633,6 +1669,8 @@ impl Worker {
         }
         let stream = &mut streams[index];
         let patch = stream.patch.take().expect("a patch begins once");
+        // Even if this fails, the receiver may have got it.
+        states[index].begun = true;
         self.dst.send(Request::PatchBegin {
             patch: Box::new(patch),
             data_len: stream.sent,
@@ -1643,7 +1681,6 @@ impl Worker {
             },
         })?;
         destination.push_back((StreamStep::Begin(index), std::time::Instant::now()));
-        states[index].begun = true;
         Ok(())
     }
 

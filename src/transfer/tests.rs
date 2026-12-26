@@ -1636,7 +1636,8 @@ fn prune_index_timing() {
 fn prune_pipeline_timing() {
     let directory = crate::test_support::tempdir().unwrap();
     let candidate = crate::fsops::lstat_entry(b"extra".to_vec(), directory.path()).unwrap();
-    let seen = (0..4096)
+    let paths = 8 * ALIAS_LOOKUPS_PER_REQUEST;
+    let seen = (0..paths)
         .map(|i| (format!("dst/file-{i}").into_bytes(), Claim::Leaf))
         .collect();
     let mut walk = PruneWalk::new(&seen, b"dst", None);
@@ -1644,6 +1645,7 @@ fn prune_pipeline_timing() {
     for synchronous in [true, false] {
         let state = Arc::new(Mutex::new(PipelineState {
             synchronous,
+            defers: !synchronous,
             latency: Some(std::time::Duration::from_millis(20)),
             ..Default::default()
         }));
@@ -1651,11 +1653,11 @@ fn prune_pipeline_timing() {
             .lock()
             .unwrap()
             .replies
-            .extend((0..8).map(|_| Response::Stats(vec![None; 512])));
+            .extend((0..8).map(|_| Response::Stats(vec![None; ALIAS_LOOKUPS_PER_REQUEST])));
         let start = std::time::Instant::now();
         lookup_prune_aliases(&mut PipelineConn(state.clone()), &walk).unwrap();
         eprintln!(
-            "simulated RTT=20ms paths=4096 sequential={synchronous} elapsed={:?}",
+            "simulated RTT=20ms paths={paths} sequential={synchronous} elapsed={:?}",
             start.elapsed()
         );
         assert_eq!(
@@ -1740,21 +1742,28 @@ fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     std::fs::write(&file, b"contents").unwrap();
     let mut candidate = crate::fsops::lstat_entry(b"stored-name".to_vec(), &file).unwrap();
     candidate.ino = 42;
-    let seen: std::collections::HashMap<_, _> = (0..3_073)
+    let seen: std::collections::HashMap<_, _> = (0..6 * ALIAS_LOOKUPS_PER_REQUEST + 1)
         .map(|index| (format!("dst/claim-{index}").into_bytes(), Claim::Leaf))
         .collect();
     let mut walk = PruneWalk::new(&seen, b"dst", None);
     walk.push(candidate.clone(), b"dst", &[]);
     let mut unrelated = candidate.clone();
     unrelated.ino = 43;
-    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let connection = || {
+        Arc::new(Mutex::new(PipelineState {
+            defers: true,
+            ..Default::default()
+        }))
+    };
+    let absent = || Response::Stats(vec![None; ALIAS_LOOKUPS_PER_REQUEST]);
+    let state = connection();
     state.lock().unwrap().replies.extend([
-        Response::Stats(vec![Some(unrelated); 512]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
+        Response::Stats(vec![Some(unrelated); ALIAS_LOOKUPS_PER_REQUEST]),
+        absent(),
+        absent(),
+        absent(),
+        absent(),
+        absent(),
         Response::Stats(vec![Some(candidate.clone())]),
     ]);
     let aliases = lookup_prune_aliases(&mut PipelineConn(state.clone()), &walk).unwrap();
@@ -1764,15 +1773,47 @@ fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     assert_eq!(state.lock().unwrap().max_pending, 4);
     assert!(state.lock().unwrap().replies.is_empty());
 
-    let malformed = Arc::new(Mutex::new(PipelineState::default()));
-    malformed.lock().unwrap().replies.extend([
-        Response::Stats(vec![]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
-        Response::Stats(vec![None; 512]),
-    ]);
-    assert!(lookup_prune_aliases(&mut PipelineConn(malformed.clone()), &walk).is_err());
-    assert!(malformed.lock().unwrap().replies.is_empty());
+    // Whatever is wrong with a reply, those to the other requests on their way
+    // are taken, and the first failure is the one that is reported.
+    let refused = |why: &str| Response::Err(why.into());
+    for wrong in [Response::Stats(vec![]), refused("first")] {
+        let malformed = connection();
+        let first = matches!(wrong, Response::Err(_));
+        let replies = [wrong, absent(), refused("second"), absent()];
+        malformed.lock().unwrap().replies.extend(replies);
+        let error = lookup_prune_aliases(&mut PipelineConn(malformed.clone()), &walk).unwrap_err();
+        assert!(!first || format!("{error:#}") == "inspect prune aliases: first");
+        assert_eq!(malformed.lock().unwrap().requests.len(), 4);
+        assert!(malformed.lock().unwrap().replies.is_empty());
+    }
+}
+
+/// Long paths fill a request before their number does.
+#[test]
+fn prune_alias_lookups_fit_their_requests() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let candidate = crate::fsops::lstat_entry(b"extra".to_vec(), directory.path()).unwrap();
+    let long = "directory/".repeat(400);
+    let seen = (0..3_000)
+        .map(|index| (format!("dst/{long}{index}").into_bytes(), Claim::Leaf))
+        .collect();
+    let mut walk = PruneWalk::new(&seen, b"dst", None);
+    walk.push(candidate, b"dst", &[]);
+    let mut conn = AnsweringConn {
+        answer: |request: Request| {
+            let Request::PruneLookup { paths } = request else {
+                panic!("{request:?}");
+            };
+            let bytes = paths.iter().map(|path| source_request_bytes(path, None));
+            assert!(bytes.sum::<usize>() <= SOURCE_BATCH_PATH_BYTES);
+            assert!(
+                paths.len() > 900 || paths.last() == Some(&format!("dst/{long}999").into_bytes())
+            );
+            Response::Stats(vec![None; paths.len()])
+        },
+        replies: Default::default(),
+    };
+    assert!(lookup_prune_aliases(&mut conn, &walk).unwrap().is_empty());
 }
 
 /// SSHFS and other FUSE filesystems give each spelling of a name an inode number
@@ -1811,7 +1852,9 @@ fn prune_keeps_a_copied_entry_that_is_listed_in_another_spelling() {
     }
     walk.finish_scan(b"dst");
     let state = Arc::new(Mutex::new(PipelineState::default()));
-    let found = walk.unmatched.iter().map(|path| match path.as_slice() {
+    let mut asked: Vec<_> = walk.unmatched.iter().collect();
+    asked.sort_unstable();
+    let found = asked.into_iter().map(|path| match path.as_slice() {
         b"dst/away" => None,
         b"dst/Docs" => Some(entry("", 11, Kind::Dir)),
         _ => Some(entry("", 12, Kind::File)),
@@ -1822,6 +1865,33 @@ fn prune_keeps_a_copied_entry_that_is_listed_in_another_spelling() {
     let dev = template.dev;
     let expected = [((dev, 1), Claim::Dir), ((dev, 2), Claim::Leaf)];
     assert_eq!(aliases, expected.into_iter().collect());
+}
+
+/// A file and a directory of the source can have names that are one at the
+/// destination. Which of them comes first must not decide what is removed.
+#[test]
+fn prune_keeps_what_is_beneath_an_entry_that_a_file_claims_as_well() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let mut listed = crate::fsops::lstat_entry(b"Docs".to_vec(), directory.path()).unwrap();
+    listed.ino = 1;
+    for (file, folder) in [("dst/docs", "dst/dOCS"), ("dst/dOCS", "dst/docs")] {
+        // The number tells it, or if each spelling has its own, the name.
+        for ino in [1, 2] {
+            let claims = [(file, Claim::Leaf), (folder, Claim::Dir)];
+            let seen = claims.map(|(path, claim)| (path.as_bytes().to_vec(), claim));
+            let seen = seen.into_iter().collect();
+            let mut walk = PruneWalk::new(&seen, b"dst", None);
+            walk.push(listed.clone(), b"dst", &[]);
+            let mut found = listed.clone();
+            found.ino = ino;
+            let state = Arc::new(Mutex::new(PipelineState::default()));
+            let reply = Response::Stats(vec![Some(found); 2]);
+            state.lock().unwrap().replies.push_back(reply);
+            let aliases = lookup_prune_aliases(&mut PipelineConn(state), &walk).unwrap();
+            let expected = [((listed.dev, 1), Claim::Leaf)].into_iter().collect();
+            assert_eq!(aliases, expected, "{file} {folder} {ino}");
+        }
+    }
 }
 
 /// Attach a results stream to `worker`, returning the file it writes.

@@ -319,6 +319,9 @@ pub struct FileJobData {
     /// Compare this file individually to resume an earlier partial or to
     /// write an in-place edit too large for the grouped reply.
     pub compare_per_file: bool,
+    /// No earlier copy can have left a partial of this file, as the directory it
+    /// goes into was not there, or was empty, when this copy began.
+    pub no_partials: bool,
     /// The existing destination must be replaced even if its contents
     /// match: the receiver will not change its metadata in place
     /// (`fsops::vouch`). It is copied as a changed file is, with the old
