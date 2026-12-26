@@ -6758,7 +6758,7 @@ impl OpenedPartial {
     }
 }
 
-fn identity_of(metadata: &fs::Metadata) -> (u64, u64) {
+pub(super) fn identity_of(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 

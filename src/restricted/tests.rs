@@ -15563,6 +15563,73 @@ fn small_put_with(path: &Path, condition: proto::TargetCondition) -> Request {
     request
 }
 
+/// A new file whose answer was lost is sent again over another connection. A
+/// restricted receiver finds that it is its own, too, whether the grant or only the
+/// copy keeps it from replacing files. Another file at such a name stays refused.
+#[test]
+fn a_new_file_sent_again_under_a_grant_is_the_one_published_before() {
+    for policy in [
+        ExistingDestinationPolicy::Replace,
+        ExistingDestinationPolicy::Skip,
+    ] {
+        // Without a no-replace rename the receiver relies on its own lookups.
+        for lacking in [false, true] {
+            let case = format!("{policy:?} {lacking}");
+            let temporary = crate::test_support::tempdir().unwrap();
+            let root = temporary.path().join("root");
+            let target = root.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let placement = DestinationPlacement::DirectoryContents;
+            let mut authority =
+                existence_authority(&root, policy, placement, RootExistence::Any).unwrap();
+            authority.rules.copy.limits.max_entries = 64;
+            if lacking {
+                assume_lacking(&authority, true, false);
+            }
+            let (new, foreign) = (target.join("new"), target.join("foreign"));
+            look_up_for_planner(&authority, &mut authority.test_ops(), &[new.clone()]);
+            fs::write(&foreign, b"new").unwrap();
+            let put = |path: &Path| {
+                let mut request = small_put_with(path, proto::TargetCondition::Absent);
+                let mut ops = authority.test_ops();
+                let configured = ops.handle(&Request::ConfigurePreservation {
+                    selection: Default::default(),
+                    sparse: false,
+                    destination: true,
+                    follows_rsync: false,
+                    own_links: false,
+                    skips_unmet_conditions: policy == ExistingDestinationPolicy::Skip,
+                    unchecked_keep: false,
+                });
+                assert!(matches!(configured, proto::Response::Ok), "{configured:?}");
+                let settlement = match authority.authorize(&mut request, false) {
+                    Ok(settlement) => settlement,
+                    Err(error) => return Err(format!("{error:#}")),
+                };
+                let response = ops.handle(&request);
+                authority.settle(settlement, &response);
+                match response {
+                    proto::Response::Applied(mut results)
+                    | proto::Response::AppliedInTurns(mut results, _) => {
+                        results.pop().unwrap().map(drop).map_err(|e| e.message)
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+            };
+            put(&new).unwrap();
+            let published = fs::metadata(&new).unwrap().ino();
+            for _ in 0..2 {
+                put(&new).unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert!(put(&foreign).is_err(), "{case}");
+            }
+            assert_eq!(fs::read(&new).unwrap(), b"new", "{case}");
+            // It was looked at, and not published again.
+            assert_eq!(fs::metadata(&new).unwrap().ino(), published, "{case}");
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 2, "{case}");
+        }
+    }
+}
+
 /// Under a grant that creates nothing (`MustExist`), on a filesystem
 /// without an exchange, a file the receiver's own lookup for the planner
 /// found is replaced with no look of its own; one it did not look up is

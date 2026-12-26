@@ -476,6 +476,9 @@ impl FsOps {
                         if let Some(owned) = &this.owned {
                             owned.record(created);
                         }
+                        if let Some(new) = this.new_file(&puts[index], &target, created) {
+                            new.remember(this.stage_connection);
+                        }
                         results[index] = Ok(known_identity(created, puts[index].flags));
                     }
                     _ => left.push((index, target)),
