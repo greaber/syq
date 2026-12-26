@@ -4,6 +4,7 @@ use super::connection::{Broken, Connection, STUCK};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
 use super::packet::Side;
+use super::peers::Peers;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
 use super::{Coordinator, Time, MILLISECOND, SECOND};
@@ -63,7 +64,7 @@ pub(super) struct Accepting {
 pub(super) enum Service {
     Session {
         /// Only sessions can request additional ports at the client's address.
-        may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
+        peers: Peers,
         accept: Box<dyn FnMut(Stream) -> bool + Send>,
         stopped: Box<dyn Fn() -> bool + Send>,
     },
@@ -327,6 +328,7 @@ impl Reactor {
                 continue;
             }
             if now >= outside.since + shut_out {
+                doorbell.refresh(now);
                 // A router at this end can have given this port another number,
                 // and then the server had the wrong one let in. Try a new one.
                 if let Ok(new) = own.peer_addr().and_then(socket::connected) {
@@ -551,7 +553,7 @@ impl Reactor {
 
     fn receive(&mut self, ready: &[libc::pollfd]) {
         for watched in ready.iter().filter(|watched| watched.revents != 0) {
-            if let Some(doorbell) = &self.doorbell {
+            if let Some(doorbell) = &mut self.doorbell {
                 if doorbell.socket.as_raw_fd() == watched.fd {
                     doorbell.empty(&mut self.receiver);
                     continue;
@@ -585,9 +587,19 @@ impl Reactor {
     fn receive_from(&mut self, listener: Option<usize>, slot: Option<usize>) {
         // A new socket for one peer gets what others send as well until it is
         // connected. Its listener is of the same address family as those.
+        let (listeners, mut policy) = match self.accepting.as_mut() {
+            Some(accepting) => {
+                let policy = match &mut accepting.service {
+                    Service::Session { peers, .. } => Some(peers),
+                    Service::Link(_) => None,
+                };
+                (Some(&accepting.listeners), policy)
+            }
+            None => (None, None),
+        };
         let (socket, listener) = match (listener, slot) {
             (Some(index), _) => {
-                let listeners = &self.accepting.as_ref().expect("a server").listeners;
+                let listeners = listeners.expect("a server");
                 (&listeners[index], index)
             }
             (None, Some(slot)) => match &self.entries[slot] {
@@ -629,14 +641,17 @@ impl Reactor {
             })
             .map(|_| ());
         let asked = !(replies.is_empty() && opened.is_empty());
-        for (reply, from) in replies {
+        for ((sent, length), from) in replies {
+            let challenge = policy
+                .as_mut()
+                .filter(|_| length >= super::packet::CHALLENGE_SIZE)
+                .and_then(|peers| peers.challenge(from.address));
+            let reply = engine.probe_reply(sent, length, challenge);
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
-        if let Some(Service::Session { may_let_in, .. }) =
-            self.accepting.as_ref().map(|a| &a.service)
-        {
-            for (port, from) in callers {
-                if !may_let_in(from.address.ip()) {
+        if let Some(peers) = policy {
+            for ((port, proof), from) in callers {
+                if !peers.allow(from.address, proof) {
                     continue;
                 }
                 let address = SocketAddr::new(from.address.ip(), port);
@@ -935,7 +950,7 @@ mod tests {
             let accepting = Accepting {
                 listeners: Vec::new(),
                 service: Service::Session {
-                    may_let_in: Box::new(|_| true),
+                    peers: Peers::copy(None),
                     accept: Box::new(|_| true),
                     stopped: Box::new(|| false),
                 },

@@ -67,17 +67,22 @@ If a server's firewall lets in nothing but SSH, or SSH and syq's TCP ports, syq 
 often still send data over UDP. Such a firewall lets in answers to what the server
 sends, so syq has the server send first. Your machine tells syq on the server which
 UDP ports it will use, starting with one over SSH. The server sends a few tiny
-packets to each of them, at the address your SSH connection comes from. They get no
-further than five routers, but past the server's firewall, which then takes the
-copy's data for the answer. It lets in nothing from other addresses or ports, and
-usually forgets this a few minutes after the copy. Syq on the server ignores packets
-that aren't encrypted with the copy's own keys.
+packets toward those ports at the address your SSH connection comes from.
+They travel at most five hops, usually far enough to pass the server's
+firewall. It then takes the copy's data for the answer. Syq on the server
+ignores packets that aren't encrypted with the copy's own keys.
+
+If SSH and UDP take different routes, as with an SSH jump host, the first
+UDP port must already get through. Syq can then
+[check the new address](security.md#network-security)
+and ask the server to send to more ports there. This can take one extra
+round trip while syq chooses how to send the data, even if the check fails.
+Later connections in the same copy can use the address right away.
 
 Where that doesn't work, data goes over TCP if it gets through, and else over SSH.
-Syq finds out before it sends any data, while it tries TCP, so this adds at most
-about one round trip to the wait. It doesn't work if your network sends UDP from
-other ports than your machine does, as some mobile and company networks do, if a
-firewall on either side blocks outgoing UDP, or if SSH goes through a jump host.
+Syq tries UDP and TCP at the same time. This technique can fail if your network
+changes the ports your machine sends from, as some mobile and company networks
+do, or if a firewall on either side blocks outgoing UDP.
 
 To turn this off, use `--no-udp`, or set `SYQ_CP_OPTIONS=--no-udp` to turn it off
 for [every `syq cp`](environment.md#add-options-through-the-environment). An

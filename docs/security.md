@@ -235,13 +235,18 @@ server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
 
-If a server's firewall lets in only SSH, syq can still use UDP. Syq on the server
-first sends tiny packets towards the address your SSH connection comes from, so
-the firewall lets in what comes back from there, for the copy's own ports only.
-For a restricted copy, syq sends these packets only toward the address seen
-on the copy's SSH login. For a receiving connection, it uses the laptop's
-address on that connection, even if you start the copy in another shell.
-If syq doesn't know that address, it can still use a reachable UDP port.
+To get UDP through a firewall, syq on the server can send a byte toward
+ports the client requests at the IP address its SSH login comes from.
+For a receiving connection, that's the laptop's address on that connection,
+even if you start the copy in another shell.
+
+If UDP arrives from a different IP address, or syq doesn't know the SSH
+address, the client must first reach the server over UDP and return a random
+value from the server's encrypted reply. The server can then send a byte
+toward other ports at that IP address for this copy. This check applies to
+ordinary and restricted copies alike. It shows the client can receive replies
+there. On a shared address, another port can belong to a different machine.
+Every data connection still needs the copy's keys and permissions.
 [When only SSH is open](server-tuning.md#when-only-ssh-is-open) says how to turn
 this off or prevent it.
 

@@ -41,6 +41,7 @@ pub(super) struct Doorbell {
     keys: Keys,
     number: u64,
     rung_at: Time,
+    proof: Option<packet::Challenge>,
 }
 
 impl Doorbell {
@@ -57,13 +58,14 @@ impl Doorbell {
             keys: Keys::new(secret, Side::Client),
             number: FIRST_NUMBER,
             rung_at: now,
+            proof: None,
         })
     }
 
     /// Ask the server to let in what comes from this `port`.
     pub(super) fn ring(&mut self, port: u16, now: Time) {
         self.number += 1;
-        let packet = packet::let_in(&self.keys, self.number, port);
+        let packet = packet::let_in(&self.keys, self.number, port, self.proof);
         self.send(&packet, now);
     }
 
@@ -71,15 +73,39 @@ impl Doorbell {
     pub(super) fn keep(&mut self, now: Time) -> Time {
         if now >= self.rung_at + KEEPALIVE {
             self.number += 1;
-            let packet = packet::probe(&self.keys, self.number, now, false, 0);
+            let packet = packet::probe(&self.keys, self.number, now, packet::Probe::Ask, 0);
             self.send(&packet, now);
         }
         self.rung_at + KEEPALIVE
     }
 
-    /// Drop the answers to that.
-    pub(super) fn empty(&self, receiver: &mut Receiver) {
-        let _ = receiver.receive(&self.socket, |_, _| {});
+    /// If this socket now reaches the server from another address, leave
+    /// room for a challenge in the reply.
+    pub(super) fn refresh(&mut self, now: Time) {
+        self.number += 1;
+        let probe = packet::probe(
+            &self.keys,
+            self.number,
+            now,
+            packet::Probe::Ask,
+            packet::CHALLENGE_SIZE,
+        );
+        self.send(&probe, now);
+    }
+
+    /// Ignore ordinary keepalive answers.
+    pub(super) fn empty(&mut self, receiver: &mut Receiver) {
+        let _ = receiver.receive(&self.socket, |data, _| {
+            if packet::header(data).is_some_and(|(id, _)| id == packet::NO_CONNECTION) {
+                if let Some(packet::Packet::ProbeReply {
+                    challenge: Some(proof),
+                    ..
+                }) = self.keys.open(data).and_then(packet::parse)
+                {
+                    self.proof = Some(proof);
+                }
+            }
+        });
     }
 
     fn send(&mut self, packet: &[u8], now: Time) {

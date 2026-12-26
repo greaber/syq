@@ -47,6 +47,8 @@ pub struct Probes {
 #[derive(Default)]
 struct Found {
     routes: Vec<Route>,
+    /// One measured round trip for each address that asked for proof.
+    validating: Vec<(SocketAddr, Duration)>,
     /// Nobody asks any more.
     over: bool,
     /// Nobody wants to know any more.
@@ -54,8 +56,9 @@ struct Found {
 }
 
 impl Probes {
-    /// Ask at every address for at most `wait`. Use a secret for one call
-    /// only: a second one would repeat its packet numbers.
+    /// Ask at every address for `wait`, plus one round trip if verifying a
+    /// new return address. Use a secret for one call only: a second one
+    /// would repeat its packet numbers.
     ///
     /// `let_in` are sockets from [`super::bind`] whose port the server was
     /// asked to have let in ([`super::let_in`]), if there are any.
@@ -107,6 +110,19 @@ impl Probes {
             }
             found = changed.wait_timeout(found, left).unwrap().0;
         }
+    }
+
+    /// How much extra time to allow at the final transport decision. All
+    /// candidates run concurrently. A retry never starts a fresh deadline.
+    pub fn validation_time(&self, addresses: &[SocketAddr], shortest: Duration) -> Duration {
+        let found = self.found.0.lock().unwrap();
+        found
+            .validating
+            .iter()
+            .filter(|(at, rtt)| *rtt >= shortest && addresses.contains(at))
+            .map(|(_, rtt)| *rtt)
+            .max()
+            .unwrap_or_default()
     }
 
     /// The socket that a [`super::Client`] for a guarded `route` needs.
@@ -168,6 +184,8 @@ struct Candidate {
     next_at: Option<Time>,
     /// It answers a port that it does not know.
     open: bool,
+    proof: Option<packet::Challenge>,
+    tries: Attempts,
 }
 
 impl Candidate {
@@ -179,6 +197,8 @@ impl Candidate {
             segment: 0,
             next_at: None,
             open: false,
+            proof: None,
+            tries: Attempts::default(),
         }
     }
 
@@ -194,6 +214,70 @@ impl Candidate {
             return Some(answered);
         }
         self.next_at.map(|next| next.max(answered + GRACE))
+    }
+
+    fn answered(
+        &mut self,
+        port: Port,
+        size: usize,
+        at: Time,
+        sent: Time,
+        challenge: Option<packet::Challenge>,
+    ) {
+        // Time each probe on its own, even when reaching the next port took
+        // two round trips. This estimate also sets the initial sending rate.
+        self.round_trip = self.round_trip.min(at.saturating_sub(sent).max(1));
+        if port == Port::Next {
+            self.next_at.get_or_insert(at);
+            return;
+        }
+        self.answered_at.get_or_insert(at);
+        self.open |= port == Port::Other;
+        if size >= SMALL_SEGMENT {
+            self.segment = self.segment.max(size);
+            if let Some(proof) =
+                challenge.filter(|_| port == Port::LetIn && !self.open && self.next_at.is_none())
+            {
+                if self.proof.is_none() {
+                    // Send the proof now, even if the original retries are
+                    // over. Give it the same head start as the first request.
+                    self.tries = Attempts::default();
+                }
+                self.proof = Some(proof);
+            }
+        }
+    }
+
+    fn validating(&self) -> bool {
+        self.proof.is_some() && !self.open && self.next_at.is_none()
+    }
+}
+
+/// One schedule per address so a challenge on one path cannot delay another.
+#[derive(Default)]
+struct Attempts {
+    began: Time,
+    asked: usize,
+    next: usize,
+}
+
+impl Attempts {
+    fn due(&mut self, time: Time) -> (bool, bool, Time) {
+        // A challenge may already have waited in the receive buffer. Give
+        // the proof a head start from when we can actually send it.
+        if self.asked == 0 {
+            self.began = time;
+        }
+        let due = |index: usize, after| {
+            REPEATS
+                .get(index)
+                .map_or(Time::MAX, |at| self.began + at + after)
+        };
+        let ask = time >= due(self.asked, 0);
+        let next = time >= due(self.next, AHEAD);
+        self.asked += usize::from(ask);
+        self.next += usize::from(next);
+        (ask, next, due(self.asked, 0).min(due(self.next, AHEAD)))
     }
 }
 
@@ -220,7 +304,7 @@ impl Asker<'_> {
 
     fn probe(&mut self, socket: Option<&UdpSocket>, to: SocketAddr, size: usize) {
         let Some(socket) = socket else { return };
-        let probe = packet::probe(self.keys, self.number(), now(), false, size);
+        let probe = packet::probe(self.keys, self.number(), now(), packet::Probe::Ask, size);
         Self::send(socket, to, &probe);
     }
 
@@ -238,7 +322,7 @@ impl Asker<'_> {
             self.probe(other, to, 0);
             let next = of(&sockets.next).map(UdpSocket::local_addr);
             if let (Some(Ok(next)), None) = (next, candidate.next_at) {
-                let packet = packet::let_in(self.keys, self.number(), next.port());
+                let packet = packet::let_in(self.keys, self.number(), next.port(), candidate.proof);
                 Self::send(let_in, to, &packet);
             }
         }
@@ -262,24 +346,24 @@ fn run(
     wait: Duration,
     result: &(Mutex<Found>, Condvar),
 ) {
-    let candidates = addresses.iter().map(|address| Candidate::new(*address));
+    let began = now();
+    let candidates = addresses.iter().copied().map(Candidate::new);
     let mut candidates: Vec<Candidate> = candidates.collect();
     let mut asker = Asker {
         sockets,
         keys,
         number: 0,
     };
-    let began = now();
-    let deadline = began + wait.as_nanos() as Time;
-    // How often they were asked, and then from the next port.
-    let (mut asked, mut asked_next) = (0, 0);
-    let due = |asked: usize, after| REPEATS.get(asked).map(|at| began + at + after);
+    let ordinary = began + wait.as_nanos() as Time;
     let mut receiver = Receiver::new();
     loop {
         let time = now();
-        let is_wanted = publish(&candidates, time, result);
+        let Some(extra) = publish(&candidates, time, result) else {
+            break;
+        };
+        // Keep listening for the extra turn only if one is in progress.
+        let deadline = ordinary.saturating_add(extra.min(wait.as_nanos() as Time));
         if time >= deadline
-            || !is_wanted
             || candidates.iter().all(|candidate| {
                 candidate.segment == candidate.largest()
                     && candidate.known_from().is_some_and(|at| at <= time)
@@ -287,19 +371,20 @@ fn run(
         {
             break;
         }
-        if due(asked, 0).is_some_and(|at| time >= at) {
-            asked += 1;
-            candidates.iter().for_each(|one| asker.ask(one));
+        let mut next = deadline;
+        for candidate in &mut candidates {
+            let (ask, test, due) = candidate.tries.due(time);
+            if ask {
+                asker.ask(candidate);
+            }
+            if test {
+                asker.ask_next(candidate);
+            }
+            next = next.min(due);
+            if let Some(at) = candidate.known_from().filter(|at| *at > time) {
+                next = next.min(at);
+            }
         }
-        if due(asked_next, AHEAD).is_some_and(|at| time >= at) {
-            asked_next += 1;
-            candidates.iter().for_each(|one| asker.ask_next(one));
-        }
-        let known = candidates.iter().filter_map(Candidate::known_from);
-        let next = (known.filter(|at| *at > time))
-            .chain(due(asked, 0))
-            .chain(due(asked_next, AHEAD))
-            .fold(deadline, Time::min);
         let mut watched: Vec<_> = (sockets.all())
             .map(|(socket, _)| libc::pollfd {
                 fd: socket.as_raw_fd(),
@@ -320,20 +405,12 @@ fn run(
                 if packet::header(datagram).is_none_or(|(id, _)| id != packet::NO_CONNECTION) {
                     return;
                 }
-                let Some(Packet::ProbeReply { sent }) = keys.open(datagram).and_then(packet::parse)
+                let Some(Packet::ProbeReply { sent, challenge }) =
+                    keys.open(datagram).and_then(packet::parse)
                 else {
                     return;
                 };
-                candidate.round_trip = candidate.round_trip.min(at.saturating_sub(sent).max(1));
-                if port == Port::Next {
-                    candidate.next_at.get_or_insert(at);
-                    return;
-                }
-                candidate.answered_at.get_or_insert(at);
-                candidate.open |= port == Port::Other;
-                if size >= SMALL_SEGMENT {
-                    candidate.segment = candidate.segment.max(size);
-                }
+                candidate.answered(port, size, at, sent, challenge);
             });
         }
     }
@@ -364,12 +441,12 @@ fn same(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() && a.port() == b.port()
 }
 
-/// Returns whether anybody still wants to know.
+/// How much longer to listen, or None if nobody wants to know.
 fn publish(
     candidates: &[Candidate],
     time: Time,
     (found, changed): &(Mutex<Found>, Condvar),
-) -> bool {
+) -> Option<Time> {
     let known = |candidate: &&Candidate| candidate.known_from().is_some_and(|at| at <= time);
     let routes = candidates.iter().filter(known).map(|candidate| Route {
         address: candidate.address,
@@ -379,6 +456,107 @@ fn publish(
     });
     let mut found = found.lock().unwrap();
     found.routes = routes.collect();
+    found.validating.clear();
+    found.validating.extend(
+        candidates
+            .iter()
+            .filter(|c| c.validating())
+            .map(|c| (c.address, Duration::from_nanos(c.round_trip))),
+    );
     changed.notify_all();
-    !found.dropped
+    let extra = found
+        .validating
+        .iter()
+        .map(|(_, rtt)| rtt.as_nanos() as Time)
+        .max()
+        .unwrap_or_default();
+    (!found.dropped).then_some(extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probes() -> Probes {
+        Probes {
+            found: Arc::default(),
+            let_in: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_new_return_address_takes_one_extra_turn_even_with_reordered_probes() {
+        let address = SocketAddr::from(([192, 0, 2, 1], 47600));
+        let other = SocketAddr::from(([192, 0, 2, 2], 47600));
+        let mut path = Candidate::new(address);
+        assert_eq!(path.tries.due(0), (true, false, AHEAD));
+        assert_eq!(path.tries.due(AHEAD), (false, true, REPEATS[1]));
+        let probes = probes();
+        let rtt = 80 * MILLISECOND;
+        let minimum = Duration::from_millis(8);
+        let proof = Some([5; 16]);
+        path.answered(Port::LetIn, SMALL_SEGMENT, rtt, 0, proof);
+        assert_eq!(path.tries.due(rtt), (true, false, rtt + AHEAD));
+        assert_eq!(path.proof, proof);
+        // The second port's packet arrives first and is dropped. A delayed
+        // duplicate challenge must not start another round of retries.
+        assert_eq!(path.tries.due(rtt + AHEAD), (false, true, rtt + REPEATS[1]));
+        path.answered(Port::LetIn, SMALL_SEGMENT, rtt + 4 * MILLISECOND, 0, proof);
+        let retry = rtt + REPEATS[1];
+        assert_eq!(path.tries.due(retry), (true, false, retry + AHEAD));
+        assert_eq!(
+            path.tries.due(retry + AHEAD),
+            (false, true, rtt + REPEATS[2])
+        );
+        assert_eq!(
+            publish(std::slice::from_ref(&path), retry, &probes.found),
+            Some(rtt)
+        );
+        assert_eq!(
+            probes.validation_time(&[address], minimum),
+            Duration::from_nanos(rtt)
+        );
+        assert_eq!(probes.validation_time(&[other], minimum), Duration::ZERO);
+        assert_eq!(
+            probes.validation_time(&[address], Duration::from_millis(81)),
+            Duration::ZERO
+        );
+        assert!(probes.first(&[address], Instant::now()).is_none());
+        let arrived = retry + AHEAD + rtt;
+        path.answered(Port::Next, 37, arrived, retry + AHEAD, None);
+        assert_eq!(publish(&[path], arrived, &probes.found), Some(0));
+        let route = probes.first(&[address], Instant::now()).unwrap();
+        assert!(route.guarded);
+        assert_eq!(route.round_trip, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn silence_the_login_address_and_an_open_firewall_need_no_extra_time() {
+        let address = SocketAddr::from(([192, 0, 2, 1], 47600));
+        for other_first in [true, false] {
+            let probes = probes();
+            let mut path = Candidate::new(address);
+            let extra = |path: &Candidate| {
+                publish(std::slice::from_ref(path), 100 * MILLISECOND, &probes.found)
+            };
+            assert_eq!(extra(&path), Some(0));
+            path.answered(Port::LetIn, SMALL_SEGMENT, 80 * MILLISECOND, 0, None);
+            assert_eq!(extra(&path), Some(0));
+            if other_first {
+                path.answered(Port::Other, 37, 81 * MILLISECOND, 0, None);
+            }
+            path.answered(
+                Port::LetIn,
+                SMALL_SEGMENT,
+                82 * MILLISECOND,
+                0,
+                Some([5; 16]),
+            );
+            if !other_first {
+                path.answered(Port::Other, 37, 83 * MILLISECOND, 0, None);
+            }
+            assert_eq!(extra(&path), Some(0));
+            assert!(!probes.first(&[address], Instant::now()).unwrap().guarded);
+        }
+    }
 }

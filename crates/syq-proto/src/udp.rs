@@ -18,6 +18,7 @@ mod engine;
 #[cfg(any(test, debug_assertions))]
 mod firewall;
 mod packet;
+mod peers;
 mod probe;
 mod ranges;
 mod rate;
@@ -219,12 +220,10 @@ pub fn serve(
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
-    serve_with_policy(listeners, secret, |_| true, None, accept, stopped)
+    serve_with_ssh_peer(listeners, secret, None, None, accept, stopped)
 }
 
-/// As [`serve`], but ask `may_let_in` before sending to another port of an
-/// authenticated client. A restricted copy can tie that permission to its
-/// SSH peer without restricting ordinary replies on reachable paths.
+/// Ask `may_let_in` before sending to another port of an authenticated client.
 /// For reverse connections the listener also coordinates the copy. Give
 /// it the client's slowdown notifications and give up on a silent path
 /// so workers can reconnect over the existing SSH channel.
@@ -237,7 +236,25 @@ pub fn serve_with_policy(
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
     let service = reactor::Service::Session {
-        may_let_in: Box::new(may_let_in),
+        peers: peers::Peers::Policy(Box::new(may_let_in)),
+        accept: Box::new(accept),
+        stopped: Box::new(stopped),
+    };
+    listen(listeners, secret, service, coordinator).map(drop)
+}
+
+/// Serve a copy set up over SSH. Before letting in extra ports, verify that
+/// the client can receive replies at any address other than its SSH address.
+pub fn serve_with_ssh_peer(
+    listeners: Vec<UdpSocket>,
+    secret: &[u8],
+    ssh: Option<IpAddr>,
+    coordinator: Option<Coordinator>,
+    accept: impl FnMut(Stream) -> bool + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> io::Result<()> {
+    let service = reactor::Service::Session {
+        peers: peers::Peers::copy(ssh),
         accept: Box::new(accept),
         stopped: Box::new(stopped),
     };
@@ -448,6 +465,59 @@ mod tests {
         let doorbell = probes.doorbell(&route);
         assert!(doorbell.is_some());
         Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+    }
+
+    #[test]
+    fn a_different_udp_address_can_let_in_more_ports_for_this_copy() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        protect_for_test(port, Duration::from_secs(60), 0);
+        let (known, sockets) = bind(0, 0, true).unwrap();
+        // UDP comes directly. Only the first port can reach the listener,
+        // and the SSH connection came through another machine.
+        let_in(&listeners, (Ipv4Addr::LOCALHOST, known).into(), None).unwrap();
+        let server = Echo {
+            address: (Ipv4Addr::LOCALHOST, port).into(),
+            stop: Arc::default(),
+        };
+        let stop = server.stop.clone();
+        let (accepted, incoming) = std::sync::mpsc::channel();
+        serve_with_ssh_peer(
+            listeners,
+            &SECRET,
+            Some(IpAddr::from([192, 0, 2, 1])),
+            None,
+            move |stream| accepted.send(stream).is_ok(),
+            move || stop.load(Ordering::SeqCst),
+        )
+        .unwrap();
+        let client = let_in_at(&server, sockets);
+        for data in [b"first", b"again"] {
+            let (_, mut send) = client.connect().unwrap().split();
+            send.write_all(data).unwrap();
+            send.flush().unwrap();
+            let stream = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
+            stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
+            let mut received = [0; 5];
+            stream.split().0.read_exact(&mut received).unwrap();
+            assert_eq!(&received, data);
+        }
+    }
+
+    #[test]
+    fn a_new_worker_can_verify_an_address_that_was_unknown_during_setup() {
+        // The doorbell can still get through but the listener has no
+        // verified address, as after a change of network.
+        let (server, mut sockets) = guarded(Duration::from_secs(60));
+        let route = Route {
+            address: server.address,
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+            guarded: true,
+        };
+        let client = Client::new(route, &SECRET, sockets.pop(), || false, || ()).unwrap();
+        let stream = client.connect().unwrap();
+        stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
+        exchange(&mut stream.split(), b"hello");
     }
 
     #[test]

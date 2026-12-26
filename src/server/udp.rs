@@ -39,8 +39,6 @@ pub(super) fn listen(
         let _ = udp::let_in(&listeners, (client, client_port).into(), Some(here));
     }
     let live = Arc::new(AtomicU32::new(0));
-    let restricted = checker.is_some();
-    let may_let_in = move |ip| !restricted || ssh.is_some_and(|(client, _)| client == ip);
     let control = descriptor_session.clone();
     let rules = checker.clone();
     let ended =
@@ -67,8 +65,15 @@ pub(super) fn listen(
         }
         started.is_ok()
     };
-    udp::serve_with_policy(listeners, secret, may_let_in, None, accept, ended)
-        .context("start the UDP listener")?;
+    udp::serve_with_ssh_peer(
+        listeners,
+        secret,
+        ssh.map(|(client, _)| client),
+        None,
+        accept,
+        ended,
+    )
+    .context("start the UDP listener")?;
     Ok(port)
 }
 

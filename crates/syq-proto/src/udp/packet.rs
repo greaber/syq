@@ -112,8 +112,15 @@ const KIND_RESET: u8 = 6;
 const KIND_PROBE: u8 = 7;
 const KIND_PROBE_REPLY: u8 = 8;
 const KIND_LET_IN: u8 = 9;
+const KIND_CHALLENGE: u8 = 10;
+const KIND_PROOF: u8 = 11;
+
 /// Added to a kind of data packet: something seems to hold the sender back.
 const HELD_BACK: u8 = 0x80;
+
+pub(super) type Challenge = [u8; 16];
+/// The shortest probe whose reply can carry a challenge without growing.
+pub(super) const CHALLENGE_SIZE: usize = HEADER + 1 + 8 + size_of::<Challenge>() + TAG;
 
 /// What follows the stream bytes of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,11 +174,13 @@ pub(super) enum Packet<'a> {
     },
     ProbeReply {
         sent: Time,
+        challenge: Option<Challenge>,
     },
     /// The client is going to send from this port too, and asks the server to
     /// have its firewall let that in.
     LetIn {
         port: u16,
+        proof: Option<Challenge>,
     },
 }
 
@@ -222,12 +231,24 @@ pub(super) fn push_reset(out: &mut Vec<u8>) {
 /// The connection id of packets that belong to none.
 pub(super) const NO_CONNECTION: u32 = 0;
 
-/// A sealed probe, or the reply to one sent at `sent`, of `length` bytes.
-pub(super) fn probe(keys: &Keys, number: u64, sent: Time, reply: bool, length: usize) -> Vec<u8> {
+pub(super) enum Probe {
+    Ask,
+    Reply(Option<Challenge>),
+}
+
+/// A sealed probe or its reply. A challenge fits in the reply's padding.
+pub(super) fn probe(keys: &Keys, number: u64, sent: Time, kind: Probe, length: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(length);
     push_header(&mut out, NO_CONNECTION, number);
-    out.push(if reply { KIND_PROBE_REPLY } else { KIND_PROBE });
+    out.push(match kind {
+        Probe::Ask => KIND_PROBE,
+        Probe::Reply(None) => KIND_PROBE_REPLY,
+        Probe::Reply(Some(_)) => KIND_CHALLENGE,
+    });
     out.extend_from_slice(&sent.to_be_bytes());
+    if let Probe::Reply(Some(challenge)) = kind {
+        out.extend_from_slice(&challenge);
+    }
     // Only packets of this length show that the path takes them.
     out.resize(out.len().max(length.saturating_sub(TAG)), 0);
     keys.seal(&mut out, 0);
@@ -235,11 +256,18 @@ pub(super) fn probe(keys: &Keys, number: u64, sent: Time, reply: bool, length: u
 }
 
 /// A sealed request to let in what comes from `port`.
-pub(super) fn let_in(keys: &Keys, number: u64, port: u16) -> Vec<u8> {
+pub(super) fn let_in(keys: &Keys, number: u64, port: u16, proof: Option<Challenge>) -> Vec<u8> {
     let mut out = Vec::new();
     push_header(&mut out, NO_CONNECTION, number);
-    out.push(KIND_LET_IN);
+    out.push(if proof.is_some() {
+        KIND_PROOF
+    } else {
+        KIND_LET_IN
+    });
     out.extend_from_slice(&port.to_be_bytes());
+    if let Some(proof) = proof {
+        out.extend_from_slice(&proof);
+    }
     keys.seal(&mut out, 0);
     out
 }
@@ -320,11 +348,21 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
         KIND_PROBE => Packet::Probe {
             sent: take_u64(&mut rest)?,
         },
-        KIND_PROBE_REPLY => Packet::ProbeReply {
+        KIND_PROBE_REPLY | KIND_CHALLENGE => Packet::ProbeReply {
             sent: take_u64(&mut rest)?,
+            challenge: if kind == KIND_CHALLENGE {
+                Some(take(&mut rest)?)
+            } else {
+                None
+            },
         },
-        KIND_LET_IN => Packet::LetIn {
+        KIND_LET_IN | KIND_PROOF => Packet::LetIn {
             port: u16::from_be_bytes(take(&mut rest)?),
+            proof: if kind == KIND_PROOF {
+                Some(take(&mut rest)?)
+            } else {
+                None
+            },
         },
         _ => return None,
     })

@@ -24,10 +24,10 @@ pub(super) enum Received {
     Known(usize, bool),
     /// It opened a new connection, now in this slot.
     Opened(usize),
-    /// It asks whether this server can be reached. This is the answer.
-    Probe(Vec<u8>),
+    /// When the client sent the probe and how large a reply it wants.
+    Probe((Time, usize)),
     /// It asks to let in what its sender sends from this port.
-    LetIn(u16),
+    LetIn((u16, Option<packet::Challenge>)),
 }
 
 /// The most threads that share one end's connections.
@@ -334,13 +334,26 @@ impl Engine {
         let length = datagram.len();
         let keys = &self.common.keys;
         match keys.open(datagram).and_then(packet::parse) {
-            Some(Packet::Probe { sent }) => {
-                self.probes += 1;
-                Received::Probe(packet::probe(keys, self.probes, sent, true, length))
-            }
-            Some(Packet::LetIn { port }) => Received::LetIn(port),
+            Some(Packet::Probe { sent }) => Received::Probe((sent, length)),
+            Some(Packet::LetIn { port, proof }) => Received::LetIn((port, proof)),
             _ => Received::Ignored,
         }
+    }
+
+    pub(super) fn probe_reply(
+        &mut self,
+        sent: Time,
+        length: usize,
+        challenge: Option<packet::Challenge>,
+    ) -> Vec<u8> {
+        self.probes += 1;
+        packet::probe(
+            &self.common.keys,
+            self.probes,
+            sent,
+            packet::Probe::Reply(challenge),
+            length,
+        )
     }
 
     /// Fill `out` with the next packets to send, all for the connection whose
@@ -541,7 +554,7 @@ mod tests {
         client.connection(0).write(b"hello".to_vec());
         let mut packet = Vec::new();
         client.transmit(0, &mut packet);
-        let probe = packet::probe(&client.common.keys, 1, 5, false, 200);
+        let probe = packet::probe(&client.common.keys, 1, 5, packet::Probe::Ask, 200);
         // They get there when an address that a helper serves is used again.
         for stray in [&packet, &probe] {
             assert_eq!(helper.receive(1, 1, &mut stray.clone()), Received::Ignored);
