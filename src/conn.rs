@@ -25,6 +25,7 @@ mod data_socket;
 mod given_up;
 pub(crate) use given_up::Replaced;
 mod local;
+mod lost;
 mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
@@ -47,6 +48,7 @@ pub(crate) use reverse_tcp::ReverseTcp;
 use bootstrap::*;
 pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
+pub(crate) use lost::{Watch, Watched};
 pub(crate) use opening::Unopened;
 use opening::{begin, may_be_unanswered, Wanted, UNANSWERED_FOR};
 pub(crate) use ssh_multiplexer::*;
@@ -722,6 +724,30 @@ pub(crate) fn tcp_congestion_fallback_note(requested: Option<&str>) -> String {
             format!("; requested congestion control {algorithm} is not used by the SSH fallback")
         })
         .unwrap_or_default()
+}
+
+/// The connection to `server` that a command started with has ended, and with it the
+/// helper there and what that knew.
+#[derive(Debug)]
+pub(crate) struct ControlLost {
+    pub(crate) server: String,
+}
+
+impl std::fmt::Display for ControlLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the connection to {} was lost", self.server)
+    }
+}
+
+impl std::error::Error for ControlLost {}
+
+const CLOSED: &str = "connection closed by remote";
+
+/// Whether `error`, from a connection that worked, says that it ended, and not that
+/// something is wrong with what came over it. ssh reports that as 255.
+fn is_lost_connection(error: &anyhow::Error) -> bool {
+    ConnectFailure::of(error) == Some(ConnectFailure::Exited(Some(255)))
+        || error.to_string().ends_with(CLOSED)
 }
 
 /// A worker reached the receiver, but its destination anchor was rejected.
@@ -1533,6 +1559,16 @@ impl RemoteConn {
     }
 
     fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+        let error = self.failure(e);
+        // Without its Hello, there was none yet.
+        if !self.given_up.is_control() || self.peer.is_none() || !is_lost_connection(&error) {
+            return error;
+        }
+        let server = self.label.clone();
+        error.context(ControlLost { server })
+    }
+
+    fn failure(&mut self, e: anyhow::Error) -> anyhow::Error {
         self.lost(&e);
         // The watchers may signal this child. Stop them before try_wait can
         // reap the process and allow the kernel to reuse its PID.
@@ -1626,7 +1662,7 @@ impl RemoteConn {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
         {
-            "connection closed by remote".to_string()
+            CLOSED.to_string()
         } else {
             detail
         };
@@ -4498,15 +4534,16 @@ impl RemoteSpec {
         }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
+        let mut ssh_socket = None;
         if let Some(offer) = offer {
             let mut over = false;
-            let served = offer.serve(&output, &cancelled, || {
+            ssh_socket = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
                 // These may signal the child until the child is reaped.
                 drop((worker_setup.take(), approved_login.take()));
                 over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
-            if !served && !over {
+            if ssh_socket.is_none() && !over {
                 // A signal may be ending syq that ended what ssh had started.
                 crate::process::termination::wait_if_terminating();
                 self.connections.leave_to_ssh();
@@ -4518,6 +4555,10 @@ impl RemoteSpec {
                     setups,
                 );
             }
+        }
+        let ssh_socket = ssh_socket.map(DataSocket::from);
+        if let Some(socket) = &ssh_socket {
+            self.connections.watched.add(socket);
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
         let opening = setups
@@ -4544,10 +4585,13 @@ impl RemoteSpec {
             admission,
             ..Transport::new(
                 counted(
-                    kept_login::Answer {
-                        output,
-                        by: answer_by,
-                        opening: opening.clone(),
+                    lost::OutputOf {
+                        ssh: kept_login::Answer {
+                            output,
+                            by: answer_by,
+                            opening: opening.clone(),
+                        },
+                        _connection: ssh_socket,
                     },
                     &carried,
                 ),
@@ -5422,11 +5466,18 @@ impl RemoteSpec {
                 return Err(error);
             }
         };
+        if let Some(socket) = &transport.data_socket {
+            self.connections.watched.add(socket);
+        }
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let mut given_up = given_up::Membership::new(&self.given_up);
-        if matches!(role, ConnectionRole::DestinationWorker { .. }) {
-            given_up.set_number(Some(given_up::next_number()));
+        match role {
+            ConnectionRole::DestinationWorker { .. } => {
+                given_up.set_number(Some(given_up::next_number()));
+            }
+            ConnectionRole::Control => given_up.set_control(),
+            _ => {}
         }
         let conn = RemoteConn {
             batch_receipts,
@@ -6389,6 +6440,55 @@ impl RemoteConn {
     }
 }
 
+impl Endpoint {
+    /// Watch the connections of a copy to this server (`RemoteSpec::watch`).
+    pub(crate) fn watch(&self, tell: impl Fn(&str, usize) + Send + 'static) -> Option<Watch> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        spec.watch(tell)
+    }
+
+    /// The server, if the connection that the copy started with is gone.
+    pub(crate) fn lost_server(&self) -> Option<String> {
+        let Endpoint::Remote(spec) = self else {
+            return None;
+        };
+        (!spec.local_process && spec.given_up.has_lost_control()).then(|| spec.label())
+    }
+}
+
+impl RemoteSpec {
+    /// For logins that have nothing to do with the copy's own
+    /// (`SshConnection::Separate`). None if there are none with plain ssh, or only
+    /// with options that must not outlast the command.
+    fn for_separate_logins(&self) -> Option<Self> {
+        let mux = self.ssh_multiplexer.as_ref();
+        if self.local_process
+            || self.file_path.is_some()
+            || self.restricted_grant.is_some()
+            || mux.is_some_and(|mux| mux.existing_only || mux.approved_workers.is_some())
+            || !shareable_ssh_options(&self.rsh).is_some_and(|ssh| ssh.persist && ssh.keep)
+        {
+            return None;
+        }
+        Some(Self {
+            // The copy's own of these have files to remove at its end, which must
+            // not wait for such a login.
+            ssh_multiplexer: None,
+            // And these say what holds for the copy's connections.
+            connections: Default::default(),
+            given_up: Default::default(),
+            diagnostics: Default::default(),
+            link: Default::default(),
+            tcp: Default::default(),
+            pacing: Default::default(),
+            primed_control: Default::default(),
+            ..self.clone()
+        })
+    }
+}
+
 /// Makes logins that hold nothing of the copy that they are for.
 #[derive(Clone)]
 pub(crate) struct SeparateLogins(RemoteSpec);
@@ -6585,22 +6685,11 @@ impl Endpoint {
         let Endpoint::Remote(spec) = self else {
             return None;
         };
-        let mux = spec.ssh_multiplexer.as_ref()?;
-        if spec.local_process
-            || spec.data_transport() != DataTransport::Ssh
-            || spec.restricted_grant.is_some()
-            || mux.existing_only
-            || mux.approved_workers.is_some()
-            || !shareable_ssh_options(&spec.rsh).is_some_and(|ssh| ssh.persist && ssh.keep)
-        {
+        let _ = spec.ssh_multiplexer.as_ref()?;
+        if spec.data_transport() != DataTransport::Ssh {
             return None;
         }
-        let mut spec = spec.clone();
-        // The copy's own of these have files to remove at its end, which must
-        // not wait for such a login.
-        spec.ssh_multiplexer = None;
-        spec.connections = Default::default();
-        Some(SeparateLogins(spec))
+        spec.for_separate_logins().map(SeparateLogins)
     }
 
     /// Another session on the copy's own login for a stream's worker. None if

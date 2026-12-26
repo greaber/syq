@@ -24,6 +24,12 @@ pub(crate) struct GivenUp {
 }
 
 impl GivenUp {
+    /// Whether there was a control connection to that server, and it has ended.
+    pub(super) fn has_lost_control(&self) -> bool {
+        let control = self.control.lock().unwrap();
+        control.strong_count() == 0 && !control.ptr_eq(&Weak::new())
+    }
+
     /// `input` of the control connection. Its reader drops it as that ends.
     pub(super) fn control_input(&self, input: impl Read + Send + 'static) -> Box<dyn Read + Send> {
         let open = Arc::new(());
@@ -67,6 +73,8 @@ pub(super) struct Membership {
     itself: Option<Replaced>,
     /// The one to the receiver that is of no use without this one.
     partner: Option<Replaced>,
+    /// This is the connection that the copy started with, so nothing replaces it.
+    is_control: bool,
 }
 
 impl Membership {
@@ -83,6 +91,14 @@ impl Membership {
             given_up: given_up.clone(),
             number,
         });
+    }
+
+    pub(super) fn set_control(&mut self) {
+        self.is_control = true;
+    }
+
+    pub(super) fn is_control(&self) -> bool {
+        self.is_control
     }
 
     pub(super) fn number(&self) -> Option<u64> {

@@ -143,6 +143,7 @@ COPY tests/real-ssh/test-root-security.py /usr/local/libexec/syq-test-root-secur
 
 COPY tests/real-ssh/test-receiver-revoke.py /usr/local/libexec/syq-test-receiver-revoke.py
 COPY tests/real-ssh/test-requester-loss.py /usr/local/libexec/syq-test-requester-loss.py
+COPY tests/real-ssh/test-lost-network.py /usr/local/libexec/syq-test-lost-network.py
 
 COPY tests/real-ssh/test-restricted-mapping.py /usr/local/libexec/syq-test-restricted-mapping.py
 COPY tests/real-ssh/test-results-stream.py /usr/local/libexec/syq-test-results-stream.py

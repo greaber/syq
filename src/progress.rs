@@ -21,6 +21,8 @@ pub struct Progress {
     /// Explicit --progress retains the final frame even for very short jobs.
     forced: bool,
     pub(crate) retry_hint: bool,
+    /// The server that the copy lost the connection to that it needs until the end.
+    pub(crate) lost_server: std::sync::OnceLock<String>,
     pub(crate) local_copy: bool,
     /// Human-only breakdowns. The v1 results count matched file contents
     /// independently of metadata, and exclude the destination container.
@@ -257,6 +259,7 @@ impl Progress {
                         && std::env::var_os("TERM").is_none_or(|term| term != "dumb"))),
             forced: force,
             retry_hint: false,
+            lost_server: Default::default(),
             local_copy: false,
             metadata_updates: AtomicU64::new(0),
             owners_kept: AtomicU64::new(0),

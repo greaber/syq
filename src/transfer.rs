@@ -3357,8 +3357,21 @@ pub fn run(mut args: Args) -> Result<i32> {
     // A caller that lends this copy its stream, as a stream mapping does for
     // its pathname phase, records a fatal failure there itself.
     let records_failure = args.output.results_override.is_none();
-    let outcome =
+    let advice = rerun_advice(&args);
+    let mut outcome =
         handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
+    let unfinished = |server: &str| {
+        format!("the connection to {server} was lost before the copy was finished. {advice}")
+    };
+    if let Some(server) = progress.lost_server.get() {
+        // It has said what went wrong.
+        progress.eprintln(&format!("syq: {}", unfinished(server)));
+    }
+    if let Err(error) = &outcome {
+        if let Some(lost) = error.downcast_ref::<crate::conn::ControlLost>() {
+            outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
+        }
+    }
     // Keep early failures inspectable even if the worker path never started.
     if !matches!(outcome, Ok(0)) {
         start_tuning_history(&progress, &mut history_details);
@@ -3384,6 +3397,30 @@ pub fn run(mut args: Args) -> Result<i32> {
         );
     }
     outcome
+}
+
+/// How to finish a copy that stopped before its end.
+fn rerun_advice(args: &Args) -> String {
+    const GOES_ON: &str = "it goes on where this one stopped";
+    let native = args.native.interface == Interface::NativeCp;
+    if args.native.target_existence == Existence::New {
+        let place = match args.native.placement {
+            Placement::As => "as",
+            _ => "into",
+        };
+        format!("Run the command again with --{place} instead of --{place}-new: {GOES_ON}.")
+    } else if args.copy_policy.if_exists == Some(crate::cli::IfExists::Error) {
+        "Run again with --if-exists=error, it refuses the files that are there already. https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says how to finish such a copy.".into()
+    } else if args.inplace {
+        let compare = if native {
+            "--compare hash"
+        } else {
+            "--checksum"
+        };
+        format!("Run the command again with {compare}, which finds files that are only half written: {GOES_ON}.")
+    } else {
+        format!("Run the same command again: {GOES_ON}.")
+    }
 }
 
 /// Settle a copy's results stream after a fatal `error`, which the stream
@@ -4392,6 +4429,18 @@ fn run_transfer(
             }
         }
     };
+    let _watches = [&src_ep, &dst_ep].map(|endpoint| {
+        let (progress, quiet) = (progress.clone(), args.quiet);
+        endpoint.watch(move |server, lost| {
+            if !quiet {
+                progress.eprintln(&format!(
+                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
+                    count_label(lost as u64, "connection", "connections"),
+                    if lost == 1 { "it" } else { "them" }
+                ));
+            }
+        })
+    });
     // A restricted destination between two servers reports its own results
     // to the syq that started this coordinator, from before any change.
     let destination_results = crate::destination::reports_results(&args);
@@ -7994,6 +8043,12 @@ fn run_transfer(
         "copy finalization",
     )?;
     let aborted = sched.is_aborted();
+    if aborted {
+        let lost = [&src_ep, &dst_ep]
+            .into_iter()
+            .find_map(Endpoint::lost_server);
+        lost.map(|server| progress.lost_server.set(server));
+    }
     if opts.dry_run {
         st.flush_dry_directory_traces();
     }

@@ -1,6 +1,46 @@
 use super::*;
 use crate::sched::tests::test_job as pipeline_job;
 
+/// Not every command finishes its copy when it runs again.
+#[test]
+fn an_unfinished_copy_says_how_to_finish_it() {
+    let advice = |command: &str| {
+        let argv: Vec<_> = command.split(' ').map(std::ffi::OsString::from).collect();
+        rerun_advice(&Args::parse_args(&argv).unwrap())
+    };
+    for command in [
+        "cp --srcs-in src --to box --into dst",
+        "cp --from box src --as dst --if-exists=error-if-different --prune",
+        "rsync -a src box:dst",
+    ] {
+        let expected = "Run the same command again: it goes on where this one stopped.";
+        assert_eq!(advice(command), expected, "{command}");
+    }
+    for (command, expected) in [
+        (
+            "cp src --to box --as-new dst",
+            "again with --as instead of --as-new",
+        ),
+        (
+            "cp src --to box --into-new dst",
+            "again with --into instead of --into-new",
+        ),
+        (
+            "cp src --to box --into dst --if-exists=error",
+            "#resume-an-interrupted-copy",
+        ),
+        (
+            "cp src --to box --into dst --in-place=new",
+            "again with --compare hash",
+        ),
+        ("rsync -a --inplace src box:dst", "again with --checksum"),
+    ] {
+        let advice = advice(command);
+        assert!(advice.contains(expected), "{command}: {advice}");
+        assert!(!advice.contains("the same command"), "{command}: {advice}");
+    }
+}
+
 #[test]
 fn command_hints_only_supply_exact_operands() {
     for name in [

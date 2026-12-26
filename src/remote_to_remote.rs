@@ -2870,6 +2870,8 @@ fn run_remote(
         }
         Ok::<_, anyhow::Error>((status, relayed?))
     };
+    // The copy itself does not need this connection to go on.
+    let _watch = spec.watch(|_, _| {});
     let mut relay = relay;
     let status = spec.with_helper(
         |_| {
@@ -2899,6 +2901,9 @@ fn run_remote(
         // constrained-authentication context here, and the caller settles
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
+        Some(255) if spec.connections.watched.has_lost_any() => bail!(
+            "the connection to {coordinator_host}, which runs the copy, was lost. It may still finish there. Run the same command again to see: it goes on where this one stopped."
+        ),
         Some(c) => {
             if args.rsh.is_none() && args.route.peer_auth == PeerAuth::Broker && !same_host {
                 bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); constrained authentication permits only {}@{} and requires OpenSSH session-bind/host-bound authentication. Use --peer-auth own-credentials with coordinator-host credentials, or explicitly accept full agent exposure with --peer-auth full-agent", peer_login_user.as_deref().unwrap_or("the peer user"), peer.host.as_deref().unwrap_or("the peer"))

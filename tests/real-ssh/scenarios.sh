@@ -2441,6 +2441,10 @@ continue_after_receiving
 python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
 # The cases from here on run in another lab.
+printf 'case: copies outlast an interruption and notice a lost network\n'
+python3 /usr/local/libexec/syq-test-lost-network.py
+
+# The cases from here on run in another lab.
 printf 'case: source coordinator with constrained agent and restricted destination\n'
 continue_after_receiving
 make_tree source /tmp/syq-real-ssh/direct-source direct

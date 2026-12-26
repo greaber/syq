@@ -489,11 +489,23 @@ at least 1 MiB. Smaller files may start over. If the source is missing at
 the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
-If connections die without notice, for example because your laptop joined
-another network, syq can take a quarter of an hour to find out, and in rare
-cases half an hour. If you don't want to wait, interrupt the copy and rerun the
-command. If the files travel over SSH, `ServerAliveInterval 15` in your SSH
-configuration makes it about a minute.
+If your laptop joins another network during a copy, its connections die
+without notice. Syq finds out within about a minute. A download then finishes
+over new connections. An upload still sends its files, but then stops and asks you
+to run the command again, which takes a moment. So does a copy between two
+servers that goes through your laptop. If the servers copy directly, the copy can
+go on without you: the command stops and says so.
+
+An interruption or a slow connection doesn't count as lost. To tell the
+difference, syq logs in to the server again, and as long as that fails, the
+copy waits for the network, for up to a quarter of an hour.
+
+In some cases syq can't tell, and takes that quarter of an hour, or rarely half an
+hour, also for a lost connection: when a new login would ask you for something, when
+SSH goes through a jump host, when a server's [receiver](remote-to-remote.md)
+or your laptop approved the copy, and for an upload that started within seconds
+of another command and shares its login. If you don't want to wait, interrupt the
+copy and rerun the command.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and

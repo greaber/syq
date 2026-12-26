@@ -3111,7 +3111,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     }
     let mut ended = false;
     let served = offer.serve(&output, &|| cancelled, || ended = true);
-    assert_eq!(served, !ended);
+    assert_eq!(served.is_some(), !ended);
     (ssh.join().unwrap(), ended)
 }
 
@@ -3932,9 +3932,21 @@ fn data_connections_ask_for_signs_of_life() {
     assert!(stream.nodelay().unwrap());
     let socket = socket2::SockRef::from(&stream);
     assert!(socket.keepalive().unwrap());
-    assert_eq!(socket.tcp_keepalive_time().unwrap(), ASKS_EVERY);
-    assert_eq!(socket.tcp_keepalive_interval().unwrap(), ASKS_EVERY);
-    assert_eq!(socket.tcp_keepalive_retries().unwrap(), ASKS);
+    let (first, then) = (
+        socket.tcp_keepalive_time().unwrap(),
+        socket.tcp_keepalive_interval().unwrap(),
+    );
+    assert_eq!(
+        (first, then),
+        (QUIET_FOR, std::time::Duration::from_secs(7))
+    );
+    // It may take as long as before until the system gives up.
+    let gives_up = first + then * socket.tcp_keepalive_retries().unwrap();
+    let quarter = std::time::Duration::from_secs(15 * 60);
+    assert!(
+        gives_up >= quarter && gives_up < quarter + then,
+        "{gives_up:?}"
+    );
 }
 
 #[test]
