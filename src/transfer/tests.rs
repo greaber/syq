@@ -32,6 +32,10 @@ fn an_unfinished_copy_says_how_to_finish_it() {
             &["#resume-an-interrupted-copy"],
         ),
         (
+            "cp src --to box --into dst --compare-contents --move-results --results-fd 9",
+            &["a new file if you used --results"],
+        ),
+        (
             "cp src --to box --into dst --in-place=new",
             &["--compare hash"],
         ),
