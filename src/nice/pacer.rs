@@ -67,6 +67,38 @@ const WHOLE: f64 = 0.97;
 /// after four round trips, and so on.
 const MORE: f64 = 0.02;
 const DOUBLING: Time = 250 * MILLISECOND;
+/// How fast the network interface sends from which the data comes is seen over so long. Some
+/// only count once a second.
+const READING: Time = 700 * MILLISECOND;
+/// If it does not count for so long, the data goes another way.
+const STOPPED: Time = 4 * SECOND;
+/// So often in a row it has to show something that cannot be until it is not looked at again.
+const WRONG: u32 = 3;
+/// How much it sends for each byte of the copy, about. The rest is what others send. They are
+/// there if that is more than this part of what it can send.
+const OVERHEAD: f64 = 1.05;
+const PRESENT: f64 = 0.02;
+/// It is full if it sends so much of what it can. The copy fills it up to the second part.
+/// The rest is what Ethernet itself needs.
+const FULL: f64 = 0.93;
+const FILLED: f64 = 0.97;
+/// To see whether others want more, the copy leaves them such a part of what it sends itself,
+/// or of so much of what the interface can send if that is more. While they take so much of
+/// that at once, it leaves them so many times as much again and again.
+const ROOM: f64 = 0.2;
+const OWN: f64 = 0.3;
+const TAKEN: f64 = 0.7;
+const FURTHER: f64 = 4.0;
+/// It takes only such a part of what others leave at once. If several nice copies all took all
+/// of it, each would then give way to the others, over and over.
+const STEP: f64 = 0.15;
+/// Many take long to get faster. Once they have come or got faster by so much, it goes on
+/// leaving them that room until so many readings in a row have not shown them faster.
+const FASTER: f64 = 0.01;
+const PATIENCE: u32 = 12;
+/// It also leaves them room for a moment after so long, since they may have too little to be
+/// seen.
+const PAUSE: Time = 10 * SECOND;
 /// The least that it sends, as a part of its best speed and in bytes per second. It has
 /// to go on, however long others take.
 const LEAST_PART: f64 = 0.01;
@@ -212,6 +244,169 @@ impl Arrivals {
     }
 }
 
+/// How many bytes a network interface had sent in all at some time, and how many of the copy's
+/// had arrived. Each end tells the time by its own clock.
+#[derive(Clone, Copy)]
+pub(super) struct Look {
+    pub(super) at: Time,
+    pub(super) sent: u64,
+    pub(super) arrived_at: Time,
+    pub(super) arrived: u64,
+}
+
+/// What goes out through the network interface from which the data comes. If that is the
+/// tightest spot, no queue shows others, since the system keeps one for each connection
+/// there. But the interface counts what it sends for all, so what others send is known. When
+/// it is full, the copy leaves them some room. If they take that, they want more.
+struct Port {
+    /// How much the copy may send, in bytes per second.
+    most: f64,
+    /// What the interface can send in a second, and what it shows now, if that is known.
+    speed: f64,
+    look: Option<Look>,
+    /// What it showed when it counted last.
+    counted: Option<Look>,
+    /// What it showed when this reading began.
+    began: Option<Look>,
+    /// How many times in a row it sent more than it is said to be able to, or less than the
+    /// copy did. One look can be late. But some virtual machines have interfaces that do the
+    /// former all the time, and after the latter the data goes another way.
+    wrong: u32,
+    /// How fast others were at least since they last got faster, or since the copy did
+    /// something about them.
+    others: f64,
+    seem_faster: bool,
+    /// What part it leaves them to see whether they take it, how much that is, and for how many
+    /// readings they have not.
+    room: Option<f64>,
+    left: f64,
+    waited: u32,
+    next_room: Time,
+}
+
+impl Port {
+    fn new() -> Self {
+        Self {
+            most: f64::INFINITY,
+            speed: 0.0,
+            look: None,
+            counted: None,
+            began: None,
+            wrong: 0,
+            others: 0.0,
+            seem_faster: false,
+            room: None,
+            left: 0.0,
+            waited: PATIENCE,
+            next_room: 0,
+        }
+    }
+
+    /// How fast it has sent since the last reading, and how fast the copy's bytes arrived.
+    fn read(&mut self) -> Option<(f64, f64)> {
+        let look = self.look?;
+        let counted = *self.counted.get_or_insert(look);
+        if look.sent == counted.sent {
+            if look.at > counted.at + STOPPED {
+                self.forget();
+            }
+            return None;
+        }
+        self.counted = Some(look);
+        // If it counts once a second, this is what it sent in the last one. If it does all the
+        // time, it seems to send little at first.
+        let then = *self.began.get_or_insert(Look {
+            at: look.at.saturating_sub(SECOND),
+            arrived_at: look.arrived_at.saturating_sub(SECOND),
+            ..counted
+        });
+        if look.at < then.at + READING || self.wrong == WRONG {
+            return None;
+        }
+        self.began = Some(look);
+        let per_second = |now: u64, then: u64, end: Time, start: Time| {
+            // An interface that starts anew counts from zero.
+            let bytes = now.saturating_sub(then) as f64;
+            bytes * SECOND as f64 / end.saturating_sub(start).max(1) as f64
+        };
+        let all = per_second(look.sent, then.sent, look.at, then.at);
+        let ours = per_second(look.arrived, then.arrived, look.arrived_at, then.arrived_at);
+        if all <= 1.1 * self.speed && ours <= 1.1 * all {
+            self.wrong = 0;
+            return Some((all, ours));
+        }
+        self.wrong += 1;
+        if self.wrong == WRONG {
+            self.forget();
+        }
+        None
+    }
+
+    /// What it shows says nothing of others any more.
+    fn forget(&mut self) {
+        self.look = None;
+        (self.most, self.room) = (f64::INFINITY, None);
+    }
+
+    fn is_full(&self, all: f64) -> bool {
+        all >= FULL * self.speed
+    }
+
+    /// Decides what the copy may send after such a reading, if it was `told` to send so much.
+    fn steer(&mut self, now: Time, all: f64, ours: f64, told: f64) {
+        let others = (all - OVERHEAD * ours).max(0.0);
+        let more = others - self.others;
+        self.others = self.others.min(others);
+        // What is lost holds up all behind it for a while, so one reading can be wrong.
+        let seem_faster = more > FASTER * self.speed;
+        let are_faster = std::mem::replace(&mut self.seem_faster, seem_faster) && seem_faster;
+        let is_full = self.is_full(all);
+        if !are_faster && self.room.is_some() && ours > told + 0.5 * self.left {
+            // What its transport still had goes out first. Until then, others have no room.
+            return;
+        }
+        // It can only leave them what it has.
+        let has_some = OVERHEAD * ours > PRESENT * self.speed;
+        self.room = match self.room {
+            Some(room) if are_faster && is_full && more > TAKEN * self.left => Some(FURTHER * room),
+            Some(_) if has_some && (seem_faster || self.waited < PATIENCE) => Some(ROOM),
+            // They have what they want for now.
+            Some(_) => None,
+            None if !is_full => None,
+            None if are_faster || now >= self.next_room => Some(ROOM),
+            None => return,
+        };
+        if self.room.is_some() {
+            self.next_room = now + PAUSE;
+        }
+        self.waited = if are_faster {
+            0
+        } else {
+            PATIENCE.min(self.waited + 1)
+        };
+        if are_faster || self.room.is_none() {
+            self.others = others;
+        }
+        let own = f64::max(OVERHEAD * ours, OWN * self.speed);
+        self.left = self.room.unwrap_or(0.0) * own;
+        let mut free = (FILLED * self.speed - all - self.left) / OVERHEAD;
+        if free > 0.0 {
+            // It may have sent less than it was allowed, for a moment or now and then. But while
+            // others get faster, that is theirs.
+            let had = if self.seem_faster && self.most.is_finite() {
+                0.0
+            } else {
+                (self.most - ours).clamp(0.0, free)
+            };
+            free = had + STEP * (free - had);
+        }
+        // It can have all if nobody else is there. But they may only pause.
+        let is_alone = self.room.is_none() && self.waited == PATIENCE;
+        let is_alone = is_alone && others < PRESENT * self.speed;
+        self.most = if is_alone { f64::INFINITY } else { ours + free };
+    }
+}
+
 /// Decides how fast a nice copy may send.
 pub(super) struct Pacer {
     /// The part of its best speed that it keeps, however much others want.
@@ -227,7 +422,8 @@ pub(super) struct Pacer {
     held_lately: Lately<u64>,
     /// It has not slowed down yet.
     is_fresh: bool,
-    /// When the line seemed to be full for the first time, and since when it does now.
+    /// When the line or the interface seemed to be full for the first time, and since when the
+    /// line does now.
     first_full_at: Option<Time>,
     full_since: Option<Time>,
     /// When it was full last, and whether others have had a part of it since the copy had
@@ -237,6 +433,7 @@ pub(super) struct Pacer {
     /// Since when it looks for more, from which rate, and how much more that was at first.
     looks: Option<(Time, f64, f64)>,
     steered_at: Time,
+    port: Port,
 }
 
 impl Pacer {
@@ -256,6 +453,16 @@ impl Pacer {
             beside_others: false,
             looks: None,
             steered_at: 0,
+            port: Port::new(),
+        }
+    }
+
+    /// The interface from which the data comes can send so many bytes a second and shows
+    /// this, if it shows anything.
+    pub(super) fn port_shows(&mut self, shown: Option<(u64, Look)>) {
+        match shown {
+            Some((speed, look)) => (self.port.speed, self.port.look) = (speed as f64, Some(look)),
+            None => self.port.forget(),
         }
     }
 
@@ -306,6 +513,13 @@ impl Pacer {
         }
         // How many times as long as means that the line is full.
         let full = queue as f64 / self.trips.full_queue();
+        let reading = self.port.read();
+        if full >= 1.0 || reading.is_some_and(|(all, _)| self.port.is_full(all)) {
+            self.first_full_at.get_or_insert(now);
+        }
+        if let Some((all, ours)) = reading.filter(|_| !self.is_learning(now)) {
+            self.port.steer(now, all, ours, self.rate);
+        }
         if full < 1.0 {
             self.full_since = None;
             self.speed_up(now, is_idle);
@@ -323,16 +537,20 @@ impl Pacer {
         }
         self.steered_at = now;
         let least = self.arrivals.best * self.keeps.max(LEAST_PART);
+        self.rate = self.rate.min(self.port.most);
         self.rate = self.rate.max(least.max(LEAST)).min(self.limit);
         self.rate as u64
     }
 
-    /// Whether it still has to see how fast it can be, although the line is full.
-    fn is_learning(&mut self, now: Time) -> bool {
-        let first = *self.first_full_at.get_or_insert(now);
+    /// Whether it still has to see how fast it can be. That goes on for some time after there
+    /// was no room for more.
+    fn is_learning(&self, now: Time) -> bool {
         let learns = LEARNS.max(LEARNING_TRIPS * self.trips.usual());
         let learns = (self.keeps * learns as f64) as Time;
-        self.is_fresh && self.keeps > LEAST_PART && now < first + learns
+        let has_learned = self
+            .first_full_at
+            .is_some_and(|first| now >= first + learns);
+        self.is_fresh && self.keeps > LEAST_PART && !has_learned
     }
 
     /// Whether its connections may still be so new that packets wait for them, and not
