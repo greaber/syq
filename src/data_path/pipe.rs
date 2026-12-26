@@ -116,6 +116,43 @@ fn watch(
 }
 
 #[test]
+fn losing_the_login_or_the_writer_closes_the_remote_engines_input() {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    for lose_login in [true, false] {
+        let echo = |stdout: Stdio| {
+            Login(
+                Command::new("cat")
+                    .stdin(Stdio::piped())
+                    .stdout(stdout)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let (output, mut echoed) = UnixStream::pair().unwrap();
+        echoed
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut engine = echo(OwnedFd::from(output).into());
+        let mut guard = Lifetime::default();
+        guard.logins.push(echo(Stdio::piped()));
+        guard.watch_logins = true;
+        guard.watch_remote(&mut engine.0).unwrap();
+        let mut writer = guard.requester.take().unwrap();
+        writer.write_all(b"manifest").unwrap();
+        if lose_login {
+            guard.logins.clear();
+        } else {
+            drop(writer);
+        }
+        let mut bytes = Vec::new();
+        echoed.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"manifest");
+    }
+}
+
+#[test]
 fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
     for finished in [true, false] {
         let (mut helper, login) = UnixStream::pair().unwrap();

@@ -2764,8 +2764,8 @@ fn run_remote(
                 if !follow_requester {
                     return Ok(None);
                 }
-                // Without the marker the coordinator only stops following;
-                // failing to write it must not fail the copy.
+                // Ordinary SSH can have stdin disabled. An engine that
+                // already set up a path on stdin recognizes EOF itself.
                 let _ = stdin.write_all(&[REQUESTER_MARKER]);
                 let Some((signer, ended, requests, headers, write_headers, source_headers, rates)) = signing else {
                     return Ok::<_, std::io::Error>(Some(stdin));
@@ -3347,10 +3347,18 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
             "the requesting syq sent a manifest without --mapping-fd 0"
         );
     }
+    // The engine received its data path on this very input before it
+    // read the manifest. A helper can exit between that and the marker.
+    let attached = !args.route.file_paths.is_empty()
+        || args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|s| s.gateway.is_some());
     std::thread::Builder::new()
         .name("requester".into())
         .spawn(move || {
-            let lost = wait_for_requester_loss(&mut input, session.as_ref());
+            let lost = wait_for_requester_loss(&mut input, session.as_ref(), attached);
             if lost {
                 unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
             }
@@ -3368,21 +3376,22 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
     Ok(())
 }
 
-/// Wait for the end of the requester's input. Returns whether it ended after
-/// the marker: input that ends first never came from the requester, as with
-/// `ssh -n` or `StdinNull`, so it says nothing about the requester.
+/// Wait for the end of the requester's input. Unless route setup already
+/// confirmed attachment, input that ends before the marker can mean
+/// `ssh -n` or `StdinNull` and says nothing about the requester.
 ///
 /// With `session`, the bytes after the marker are the requester's side of a
 /// storage signing session and are passed on to it.
 fn wait_for_requester_loss(
     input: &mut impl Read,
     mut session: Option<&std::os::unix::net::UnixStream>,
+    attached: bool,
 ) -> bool {
     let mut marked = false;
     let mut buffer = vec![0u8; if session.is_some() { 64 * 1024 } else { 64 }];
     loop {
         match input.read(&mut buffer) {
-            Ok(0) => return marked,
+            Ok(0) => return attached || marked,
             Ok(length) => {
                 let replies = &buffer[usize::from(!marked)..length];
                 marked = true;
@@ -3394,7 +3403,7 @@ fn wait_for_requester_loss(
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return marked,
+            Err(_) => return attached || marked,
         }
     }
 }
