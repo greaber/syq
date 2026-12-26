@@ -151,6 +151,11 @@ async fn a_selection_failure_leaves_signing_available_for_cleanup() {
             ));
             write_message(&mut peer, &SigningReply::Finished).unwrap();
         });
+        if failed_input {
+            // The plan must learn about the failure even while it has
+            // not taken a single entry from the queue.
+            relay.mapping_failure().unwrap().notified().await;
+        }
         let reader = relay.clone();
         let result = tokio::task::spawn_blocking(move || {
             reader.read_mapping(|_| {

@@ -2966,7 +2966,16 @@ fn run_remote(
         )),
     };
     let mut code = outcome?;
-    if let Some(relay) = relay {
+    if let Some(mut relay) = relay {
+        // The helper reports the stopped copy. Only this machine can
+        // report the input error that stopped it, including a local path.
+        if remote_mapping {
+            let errors = relay.errors();
+            if let Some(terminal) = &mut relay.coordinator_terminal {
+                terminal.errors = errors;
+                terminal.settle(&["errors"]);
+            }
+        }
         code = settle(
             relay,
             Settlement {

@@ -1071,6 +1071,9 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
+    pub(super) fn mapping_failure(&self) -> Option<&tokio::sync::Notify> {
+        self.pair.as_ref()?.0.mapping_failure()
+    }
     pub(super) fn read_mapping(
         &self,
         send: impl FnMut(super::MappingRecord) -> Result<()>,

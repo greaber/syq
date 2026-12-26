@@ -183,6 +183,7 @@ def data_paths(root, prefix):
     assert missing.returncode == 1, missing
     records = [json.loads(row) for row in missing.stdout.splitlines()]
     assert any(r['type'] == 'error' and str(manifest) in r['message'] for r in records), records
+    assert records[-1]['errors'] == sum(r['type'] == 'error' for r in records), records
     assert records[-1]['exit_code'] == 1, records[-1]
     line = json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n'
     manifest.write_text(line + 'broken\n')
@@ -190,6 +191,7 @@ def data_paths(root, prefix):
     assert malformed.returncode == 1, malformed
     records = [json.loads(row) for row in malformed.stdout.splitlines()]
     assert any(r['type'] == 'error' and '--mapping line 2' in r['message'] for r in records), records
+    assert records[-1]['errors'] == sum(r['type'] == 'error' for r in records), records
     assert records[-1]['exit_code'] == 1, records[-1]
     assert not checks.listing(target)
     manifest.write_text(line)

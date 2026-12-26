@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, Notify},
 };
 
 #[cfg(test)]
@@ -26,12 +26,15 @@ enum Job {
     Finish,
 }
 
-type Selection = Arc<Mutex<Option<mpsc::Receiver<MappingRecord>>>>;
+struct Selection {
+    records: Mutex<Option<mpsc::Receiver<MappingRecord>>>,
+    failed: Notify,
+}
 
 #[derive(Clone)]
 pub(crate) struct Relay {
     requests: mpsc::Sender<Job>,
-    selection: Option<Selection>,
+    selection: Option<Arc<Selection>>,
     done: watch::Receiver<Option<Result<(), String>>>,
 }
 
@@ -42,7 +45,11 @@ impl Relay {
         let (requests, incoming) = mpsc::channel(128);
         let (records, selection) = if mapped {
             let (send, receive) = mpsc::channel(mapping::CAPACITY);
-            (Some(send), Some(Arc::new(Mutex::new(Some(receive)))))
+            let selection = Arc::new(Selection {
+                records: Mutex::new(Some(receive)),
+                failed: Notify::new(),
+            });
+            (Some((send, selection.clone())), Some(selection))
         } else {
             (None, None)
         };
@@ -71,6 +78,10 @@ impl Relay {
         })
     }
 
+    pub(crate) fn mapping_failure(&self) -> Option<&Notify> {
+        Some(&self.selection.as_ref()?.failed)
+    }
+
     /// Called by the mapping reader, outside the async runtime. The
     /// receiver belongs to the plan, even when both signers share it.
     pub(crate) fn read_mapping(
@@ -81,6 +92,7 @@ impl Relay {
             .selection
             .as_ref()
             .context("missing storage mapping")?
+            .records
             .lock()
             .unwrap()
             .take()
@@ -230,7 +242,7 @@ async fn send(
 async fn receive(
     mut socket: tokio::net::unix::ReadHalf<'_>,
     mut pending: mpsc::Receiver<Vec<Reply>>,
-    mut records: Option<mpsc::Sender<MappingRecord>>,
+    mut records: Option<(mpsc::Sender<MappingRecord>, Arc<Selection>)>,
 ) -> Result<()> {
     let mut wire = Vec::new();
     let mut replies = Vec::<Reply>::new().into_iter();
@@ -250,11 +262,13 @@ async fn receive(
             .context("storage signer disconnected")?;
         match serde_json::from_slice(&wire)? {
             SigningReply::MappingFailed => {
-                // Closing without End fails the plan. Let workers drain
-                // and sign cleanup on this same connection.
-                records
+                // Wake the planner ahead of buffered entries. Closing
+                // without End also fails a whole-plan reader. Workers
+                // can still sign cleanup on this same connection.
+                let (_sender, selection) = records
                     .take()
                     .context("unexpected storage mapping failure")?;
+                selection.failed.notify_one();
             }
             SigningReply::Mapping(batch) => {
                 ensure!(
@@ -265,7 +279,7 @@ async fn receive(
                     let end = matches!(record, MappingRecord::End);
                     // Never block signing behind the plan. Only the
                     // reader can release credits for the next group.
-                    let sender = records.as_ref().context("unexpected storage mapping")?;
+                    let (sender, _) = records.as_ref().context("unexpected storage mapping")?;
                     // A cancelled plan may leave entries in flight.
                     if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(record) {
                         bail!("storage mapping exceeded its window");

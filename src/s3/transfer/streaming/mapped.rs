@@ -531,7 +531,21 @@ impl Engine {
             held: None,
         };
         let planned = async {
-            let result = mapping.plan(&mut planner, entries).await;
+            let plan = mapping.plan(&mut planner, entries);
+            let result = match self
+                .args
+                .storage
+                .source_authorization
+                .as_ref()
+                .and_then(|a| a.mapping_failure())
+            {
+                Some(failed) => tokio::select! {
+                    biased;
+                    () = failed.notified() => Err(anyhow::anyhow!("could not read the mapping on the initiating machine")),
+                    result = plan => result,
+                },
+                None => plan.await,
+            };
             // After a failed plan, the jobs still queued do not begin.
             let begun = result.is_err() && started.close();
             // Closing the queue lets the workers finish.

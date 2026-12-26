@@ -149,7 +149,10 @@ impl Inputs {
                         // Diagnostics may name a local file.
                         crate::output::diagnostic!("syq: {error:#}");
                         if let Some(writer) = &self.results {
-                            writer.emit_error_classified(&format!("syq: {error:#}"), None, None);
+                            writer.emit_value(serde_json::json!({
+                                "type": "error",
+                                "message": format!("syq: {error:#}"),
+                            }));
                         }
                         // Earlier work may still need signatures, for
                         // instance to abort a multipart upload.
