@@ -4456,7 +4456,7 @@ fn run_transfer(
         endpoint.watch(move |server, lost| {
             if !quiet {
                 progress.eprintln(&format!(
-                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
+                    "syq: {server}: {} got no answers any more, while a new login did; the network has lost {}",
                     count_label(lost, "connection", "connections"),
                     if lost == 1 { "it" } else { "them" }
                 ));
