@@ -9,13 +9,134 @@ use super::*;
 pub(crate) const ASKS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const ASKS: u32 = 30;
 
+/// The same for syq's own connections to a server. It asks more often, so that
+/// `lost` can tell sooner what the network has lost, and gives up as late.
+pub(crate) const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+const THEN_EVERY: std::time::Duration = std::time::Duration::from_secs(7);
+const AT_LEAST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Have the system find out if the connection has died. It is good without that.
 pub(crate) fn ask_for_signs_of_life(stream: &TcpStream) {
+    ask_for_signs_of_life_until(stream, AT_LEAST, THEN_EVERY);
+    #[cfg(target_os = "macos")]
+    outlast_interruptions(stream);
+}
+
+/// Whether it does.
+pub(super) fn asks_for_signs_of_life(stream: &TcpStream) -> bool {
+    let socket = socket2::SockRef::from(stream);
+    socket.keepalive().is_ok_and(|asks| asks)
+        && socket
+            .tcp_keepalive_time()
+            .is_ok_and(|time| time == QUIET_FOR)
+}
+
+/// macOS ends a connection once it has sent something twelve times in vain. If the server
+/// is near, that takes only 20 seconds. This has it go on for five minutes, which is as
+/// much as it allows. The connection is good without that, too.
+#[cfg(target_os = "macos")]
+fn outlast_interruptions(stream: &TcpStream) {
+    let seconds: libc::c_int = 5 * 60;
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_RXT_MINIMUM_TIMEOUT,
+            &seconds as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&seconds) as libc::socklen_t,
+        )
+    };
+}
+
+/// From Apple's `tcp_private.h`.
+#[cfg(target_os = "macos")]
+pub(super) const TCP_RXT_MINIMUM_TIMEOUT: libc::c_int = 0x215;
+
+/// The same, but end the connection once the other end has been silent for `long`, and
+/// ask `every` so often until then. False if the system does not take that.
+pub(super) fn ask_for_signs_of_life_until(
+    stream: &TcpStream,
+    long: std::time::Duration,
+    every: std::time::Duration,
+) -> bool {
+    let times = long
+        .saturating_sub(QUIET_FOR)
+        .as_secs()
+        .div_ceil(every.as_secs());
+    // Linux takes no more.
+    let times = times.clamp(1, 127) as u32;
     let asks = socket2::TcpKeepalive::new()
-        .with_time(ASKS_EVERY)
-        .with_interval(ASKS_EVERY)
-        .with_retries(ASKS);
-    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&asks);
+        .with_time(QUIET_FOR)
+        .with_interval(every)
+        .with_retries(times);
+    let asked = socket2::SockRef::from(stream).set_tcp_keepalive(&asks);
+    asked.is_ok()
+}
+
+/// End both directions, which also ends reads and writes that wait.
+pub(super) fn shut_down(stream: &TcpStream) {
+    // Once the peer has ended its side, macOS refuses `Both`.
+    if stream.shutdown(std::net::Shutdown::Both).is_err() {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// What the system tells about the packets of a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Traffic {
+    /// How many packets came. macOS leaves out those that only acknowledge others.
+    pub(super) received: u64,
+    /// How many bytes were sent for the first time. The system sends no more of them
+    /// while the other end acknowledges none. Only macOS needs this.
+    pub(super) sent: u64,
+    /// How many bytes wait to be acknowledged, or to be sent. Only macOS needs this.
+    pub(super) queued: u64,
+    /// Rises whenever the system asks for an answer.
+    pub(super) asked: u64,
+    /// macOS asks for signs of life without telling.
+    pub(super) tells_what_it_asks: bool,
+}
+
+impl Traffic {
+    /// Whether something must have come from the other end since `before`.
+    pub(super) fn is_answered_since(&self, before: &Self) -> bool {
+        self.received != before.received || self.sent != before.sent || self.queued < before.queued
+    }
+}
+
+/// None once either end has closed it, too.
+#[cfg(target_os = "linux")]
+pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
+    let (info, len) = linux_info(stream)?;
+    let has_counts = len >= std::mem::offset_of!(libc::tcp_info, tcpi_segs_in) + 4;
+    let is_open = info.tcpi_state == 1; // TCP_ESTABLISHED
+    (has_counts && is_open).then(|| Traffic {
+        received: info.tcpi_segs_in.into(),
+        asked: info.tcpi_segs_out.into(),
+        tells_what_it_asks: true,
+        ..Traffic::default()
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
+    let is_open = |info: &DarwinTcpConnectionInfo| info.tcpi_state == 4; // TCPS_ESTABLISHED
+    let info = tcp_connection_info(stream).filter(is_open)?;
+    let queued = info.tcpi_snd_sbbytes.into();
+    Some(Traffic {
+        received: info.tcpi_rxpackets,
+        sent: info
+            .tcpi_txbytes
+            .saturating_sub(info.tcpi_txretransmitbytes),
+        queued,
+        asked: info.tcpi_txretransmitpackets,
+        tells_what_it_asks: queued > 0,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn tcp_traffic(_stream: &TcpStream) -> Option<Traffic> {
+    None
 }
 
 /// What every data connection needs, at both ends.
@@ -160,7 +281,7 @@ pub(super) fn connect_tcp_stream(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+fn linux_info(stream: &TcpStream) -> Option<(libc::tcp_info, usize)> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
@@ -172,13 +293,16 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
             &mut len,
         )
     };
-    if result != 0 {
-        return None;
-    }
+    (result == 0).then_some((info, len as usize))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+    let (info, len) = linux_info(stream)?;
     macro_rules! field {
         ($name:ident, $value:expr) => {
-            ((len as usize)
-                >= std::mem::offset_of!(libc::tcp_info, $name) + std::mem::size_of_val(&info.$name))
+            (len >= std::mem::offset_of!(libc::tcp_info, $name)
+                + std::mem::size_of_val(&info.$name))
             .then(|| $value)
         };
     }
@@ -255,7 +379,7 @@ pub(super) struct DarwinTcpConnectionInfo {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
+fn darwin_info(stream: &TcpStream) -> Option<(DarwinTcpConnectionInfo, usize)> {
     let mut info: DarwinTcpConnectionInfo = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<DarwinTcpConnectionInfo>() as libc::socklen_t;
     let result = unsafe {
@@ -267,14 +391,23 @@ pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
             &mut len,
         )
     };
-    if result != 0 {
-        return None;
-    }
+    (result == 0).then_some((info, len as usize))
+}
+
+/// All of it, or none.
+#[cfg(target_os = "macos")]
+fn tcp_connection_info(stream: &TcpStream) -> Option<DarwinTcpConnectionInfo> {
+    let (info, len) = darwin_info(stream)?;
+    (len == std::mem::size_of_val(&info)).then_some(info)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tcp_socket_stats(stream: &TcpStream) -> Option<TcpSocketStats> {
+    let (info, len) = darwin_info(stream)?;
     macro_rules! field {
         ($name:ident, $value:expr) => {
-            ((len as usize)
-                >= std::mem::offset_of!(DarwinTcpConnectionInfo, $name)
-                    + std::mem::size_of_val(&info.$name))
+            (len >= std::mem::offset_of!(DarwinTcpConnectionInfo, $name)
+                + std::mem::size_of_val(&info.$name))
             .then(|| $value)
         };
     }

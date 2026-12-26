@@ -6,7 +6,7 @@ use crate::cli::{
     Location, Placement, SourceSelection, WidenDirs,
 };
 use crate::conn::{
-    change_ok, data_address, endpoint_error, ok, parse_ports, ChangeFailed, Conn,
+    change_ok, data_address, endpoint_error, ok, parse_ports, ChangeFailed, Conn, ControlLost,
     DataAddressSource, DataTransport, Endpoint, RemoteSpec, SshMultiplexer, TcpCandidate,
     TcpPairStats,
 };
@@ -2753,6 +2753,7 @@ fn attempt_small_copy(
             .call(Request::FinishDestinationResults)
             .and_then(|response| ok(response, "end the destination's results"));
         if let Err(error) = finished {
+            progress.note_lost_server(&error);
             progress.error(&format!("syq: destination results: {error:#}"));
         }
     }
@@ -3362,8 +3363,24 @@ pub fn run(mut args: Args) -> Result<i32> {
     // A caller that lends this copy its stream, as a stream mapping does for
     // its pathname phase, records a fatal failure there itself.
     let records_failure = args.output.results_override.is_none();
-    let outcome =
+    let advice = rerun_advice(&args);
+    let mut outcome =
         handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
+    let unfinished = |server: &str| {
+        format!("the connection to {server} was lost before the copy was finished. {advice}")
+    };
+    let error = outcome.as_ref().err();
+    if let Some((error, lost)) = error.and_then(|e| Some((e, e.downcast_ref::<ControlLost>()?))) {
+        // What ssh says can have another reason.
+        let causes = error.chain().map(|cause| cause.to_string());
+        causes
+            .filter(|cause| *cause != lost.to_string())
+            .for_each(|cause| progress.eprintln(&format!("syq: {cause}")));
+        outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
+    } else if let Some(server) = progress.lost_server.get() {
+        // It has said what went wrong.
+        progress.eprintln(&format!("syq: {}", unfinished(server)));
+    }
     // Keep early failures inspectable even if the worker path never started.
     if !matches!(outcome, Ok(0)) {
         start_tuning_history(&progress, &mut history_details);
@@ -3389,6 +3406,47 @@ pub fn run(mut args: Args) -> Result<i32> {
         );
     }
     outcome
+}
+
+/// How to finish a copy that stopped before its end.
+pub(crate) fn rerun_advice(args: &Args) -> String {
+    let native = args.native.interface == Interface::NativeCp;
+    let mut changes = Vec::new();
+    if args.native.target_existence == Existence::New {
+        changes.push(match args.native.placement {
+            Placement::As => "--as instead of --as-new if it has created the target",
+            _ => "--into instead of --into-new if it has created the target",
+        });
+    }
+    // Under these, a new file gets its name once it is complete (`in_place_allowed`).
+    use crate::cli::{
+        CopyCompare,
+        IfExists::{Error, ErrorIfDifferent},
+        ResultsTarget,
+    };
+    let if_exists = args.copy_policy.if_exists;
+    let in_place = args.inplace && !matches!(if_exists, Some(Error | ErrorIfDifferent));
+    if in_place && !args.checksum && !args.hash_or_copy {
+        // Such a file can have its size and time already.
+        changes.push(match args.copy_policy.compare {
+            _ if !native => "--checksum to find files that are half written",
+            CopyCompare::Size => {
+                "--compare hash instead of --compare size to find files that are half written"
+            }
+            _ => "--compare hash to find files that are half written",
+        });
+    }
+    if matches!(args.output.results, Some(ResultsTarget::File(_))) {
+        changes.push("another file for --results");
+    }
+    if if_exists == Some(Error) {
+        changes.push("another --if-exists, as https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says");
+    }
+    if changes.is_empty() {
+        return "Run the same command again: it goes on where this one stopped.".into();
+    }
+    let changes = changes.join(", and ");
+    format!("Run the command again with {changes}. It goes on where this one stopped.")
 }
 
 /// Settle a copy's results stream after a fatal `error`, which the stream
@@ -4390,6 +4448,18 @@ fn run_transfer(
             }
         }
     };
+    let _watches = [&src_ep, &dst_ep].map(|endpoint| {
+        let (progress, quiet) = (progress.clone(), args.quiet);
+        endpoint.watch(move |server, lost| {
+            if !quiet {
+                progress.eprintln(&format!(
+                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
+                    count_label(lost, "connection", "connections"),
+                    if lost == 1 { "it" } else { "them" }
+                ));
+            }
+        })
+    });
     let snapshot_directories = if opts.snapshots.enabled() {
         let request = Request::RegisterSnapshots(SnapshotRegistration {
             directories: opts
@@ -8024,11 +8094,18 @@ fn run_transfer(
         "copy finalization",
     )?;
     let aborted = sched.is_aborted();
+    if aborted {
+        let lost = [&src_ep, &dst_ep]
+            .into_iter()
+            .find_map(Endpoint::lost_server);
+        lost.map(|server| progress.lost_server.set(server));
+    }
     if opts.dry_run {
         st.flush_dry_directory_traces();
     }
     if !aborted && scan_err.is_none() && !collision {
         if let Err(error) = st.complete_hardlinks(&mut *src_ctl) {
+            progress.note_lost_server(&error);
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
         }
         if opts.moving {
@@ -8036,6 +8113,7 @@ fn run_transfer(
                 .tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
                 .and_then(|()| st.refuse_lookalikes())
             {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: look at the moved files again: {error:#}"));
             }
         }
@@ -8090,6 +8168,7 @@ fn run_transfer(
                 .call(Request::FinishDestinationResults)
                 .and_then(|response| ok(response, "end the destination's results"));
             if let Err(error) = finished {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: destination results: {error:#}"));
             }
         }
@@ -8104,6 +8183,7 @@ fn run_transfer(
                 .call(Request::RestoreDestinationPath)
                 .and_then(|response| ok(response, "restore destination ancestors"));
             if let Err(error) = restored {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: restore directory permissions: {error:#}"));
             }
         }
