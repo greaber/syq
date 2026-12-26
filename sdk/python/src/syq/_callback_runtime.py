@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 import inspect
 import io
 import os
@@ -20,6 +21,8 @@ from .errors import SyqInvocationError, SyqProtocolError
 from .models import MappingEntry
 
 _MAX_CONCURRENCY = 256
+# These are three distinct exceptions on Python 3.10.
+_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError, FuturesTimeoutError)
 
 
 def _async(function) -> bool:
@@ -29,8 +32,8 @@ def _async(function) -> bool:
 async def _run_callback(function, *args):
     try:
         await function(*args)
-    except TimeoutError as error:
-        # Python 3.11 and 3.12 copy TimeoutError across futures. Callback
+    except _TIMEOUT_ERRORS as error:
+        # asyncio can translate or copy timeouts across futures. Callback
         # return values are unused, so carry the original as the result.
         return error
 

@@ -24,7 +24,7 @@ from collections.abc import (
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
-from ._callback_runtime import Callbacks, _run_callback
+from ._callback_runtime import Callbacks, _TIMEOUT_ERRORS, _run_callback
 from ._stream_endpoints import StreamSource, StreamDestination
 from ._streams import AsyncStreamReader, AsyncStreamWriter
 from ._defaults import CLIENT_DEFAULT, Timeout, resolve_timeout
@@ -844,14 +844,13 @@ class AsyncClient:
                     raise subprocess.TimeoutExpired(argv, seconds)
             except (asyncio.CancelledError, subprocess.TimeoutExpired):
                 callbacks.request_abort()
-                try:
-                    await _complete_task(task)
-                except BaseException:
-                    pass
+                # Consume the worker's failure, including a cancelled callback.
+                # A cancellation from our caller during cleanup still wins.
+                await _complete_task(asyncio.gather(task, return_exceptions=True))
                 raise
             else:
-                # wrap_future copies TimeoutError on Python 3.11 and 3.12.
-                if isinstance(task.exception(), TimeoutError):
+                # wrap_future may have translated the worker's timeout.
+                if isinstance(task.exception(), _TIMEOUT_ERRORS):
                     return worker.result()
                 return task.result()
             finally:
