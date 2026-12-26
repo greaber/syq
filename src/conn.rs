@@ -1407,6 +1407,8 @@ impl RemoteConn {
         given_up: &std::sync::Arc<given_up::GivenUp>,
         link: &crate::compression::Link,
     ) -> Result<Self> {
+        let mut membership = given_up::Membership::new(given_up);
+        membership.set_control();
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(read_ahead, &ConnectionRole::Control);
@@ -1435,7 +1437,7 @@ impl RemoteConn {
             reader: Some(reader),
             label,
             dead: false,
-            given_up: given_up::Membership::new(given_up),
+            given_up: membership,
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -1614,8 +1616,11 @@ impl RemoteConn {
                             }
                             .into();
                         }
-                        return ConnectFailure::Exited(status.code())
-                            .error(format!("{}: remote syq exited ({status})", self.label));
+                        // Also if a signal ended the remote syq.
+                        return ConnectFailure::Exited(status.code()).error(format!(
+                            "{}: the SSH session has ended ({status})",
+                            self.label
+                        ));
                     }
                     // An enrolled receiver whose slots for starting
                     // sessions are all taken refuses before its preamble;
@@ -4529,7 +4534,9 @@ impl RemoteSpec {
             if ssh_connection == SshConnection::Trial {
                 setup.started_session(child.id());
             } else {
-                setup.started(child.id(), independent_approved);
+                // Each of these leads a process group.
+                let group = independent_approved || ssh_connection == SshConnection::Separate;
+                setup.started(child.id(), group);
             }
         }
         let output = child.stdout.take().unwrap();
@@ -6458,7 +6465,7 @@ impl RemoteConn {
 
 impl Endpoint {
     /// Watch the connections of a copy to this server (`RemoteSpec::watch`).
-    pub(crate) fn watch(&self, tell: impl Fn(&str, usize) + Send + 'static) -> Option<Watch> {
+    pub(crate) fn watch(&self, tell: impl Fn(&str, u64) + Send + 'static) -> Option<Watch> {
         let Endpoint::Remote(spec) = self else {
             return None;
         };
@@ -6471,14 +6478,6 @@ impl Endpoint {
             return None;
         };
         (!spec.local_process && spec.given_up.has_lost_control()).then(|| spec.label())
-    }
-
-    /// The server, if the network has lost a connection to it before the copy began.
-    pub(crate) fn lost_while_connecting(&self) -> Option<String> {
-        let Endpoint::Remote(spec) = self else {
-            return None;
-        };
-        (spec.connections.watched.has_lost_any()).then(|| spec.label())
     }
 }
 

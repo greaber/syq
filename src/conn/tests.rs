@@ -3940,7 +3940,7 @@ fn data_connections_ask_for_signs_of_life() {
         (first, then),
         (QUIET_FOR, std::time::Duration::from_secs(7))
     );
-    // It may take as long as before until the system gives up.
+    // The system gives up after a quarter of an hour.
     let gives_up = first + then * socket.tcp_keepalive_retries().unwrap();
     let quarter = std::time::Duration::from_secs(15 * 60);
     assert!(

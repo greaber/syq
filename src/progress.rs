@@ -533,6 +533,14 @@ impl Progress {
     }
 
     /// Print diagnostics through the same output lock as the live bar.
+    /// Note it if `error` says that a connection was lost that the copy needs until its
+    /// end.
+    pub(crate) fn note_lost_server(&self, error: &anyhow::Error) {
+        if let Some(lost) = error.downcast_ref::<crate::conn::ControlLost>() {
+            let _ = self.lost_server.set(lost.server.clone());
+        }
+    }
+
     pub fn eprintln(&self, line: &str) {
         crate::output::diagnostic!("{line}");
     }

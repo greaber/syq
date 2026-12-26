@@ -72,12 +72,15 @@ impl Traffic {
     }
 }
 
+/// None once either end has closed it, too.
 #[cfg(target_os = "linux")]
 pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
-    let stats = tcp_socket_info(stream)?;
-    Some(Traffic {
-        received: stats.segments_received?,
-        asked: stats.segments_sent?,
+    let (info, len) = linux_info(stream)?;
+    let has_counts = len >= std::mem::offset_of!(libc::tcp_info, tcpi_segs_in) + 4;
+    let is_open = info.tcpi_state == 1; // TCP_ESTABLISHED
+    (has_counts && is_open).then(|| Traffic {
+        received: info.tcpi_segs_in.into(),
+        asked: info.tcpi_segs_out.into(),
         tells_what_it_asks: true,
         ..Traffic::default()
     })
@@ -85,7 +88,8 @@ pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn tcp_traffic(stream: &TcpStream) -> Option<Traffic> {
-    let info = tcp_connection_info(stream)?;
+    let is_open = |info: &DarwinTcpConnectionInfo| info.tcpi_state == 4; // TCPS_ESTABLISHED
+    let info = tcp_connection_info(stream).filter(is_open)?;
     let queued = info.tcpi_snd_sbbytes.into();
     Some(Traffic {
         received: info.tcpi_rxpackets,
@@ -236,7 +240,7 @@ pub(super) fn connect_tcp_stream(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+fn linux_info(stream: &TcpStream) -> Option<(libc::tcp_info, usize)> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
@@ -248,13 +252,16 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
             &mut len,
         )
     };
-    if result != 0 {
-        return None;
-    }
+    (result == 0).then_some((info, len as usize))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+    let (info, len) = linux_info(stream)?;
     macro_rules! field {
         ($name:ident, $value:expr) => {
-            ((len as usize)
-                >= std::mem::offset_of!(libc::tcp_info, $name) + std::mem::size_of_val(&info.$name))
+            (len >= std::mem::offset_of!(libc::tcp_info, $name)
+                + std::mem::size_of_val(&info.$name))
             .then(|| $value)
         };
     }

@@ -83,7 +83,7 @@ const ROUTE: Duration = Duration::from_secs(1);
 pub(crate) struct Connections {
     known: Mutex<Known>,
     /// Those that syq has made to the server, and the ones for its data.
-    pub(crate) watched: crate::conn::Watched,
+    pub(crate) watched: std::sync::Arc<crate::conn::Watched>,
 }
 
 #[derive(Debug, Default)]

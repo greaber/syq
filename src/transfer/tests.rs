@@ -19,28 +19,36 @@ fn an_unfinished_copy_says_how_to_finish_it() {
     for (command, expected) in [
         (
             "cp src --to box --as-new dst",
-            "again with --as instead of --as-new",
-        ),
-        (
-            "cp src --to box --into-new dst",
-            "again with --into instead of --into-new",
+            &["--as instead of --as-new"][..],
         ),
         (
             "cp src --to box --into dst --if-exists=error",
-            "#resume-an-interrupted-copy",
+            &["#resume-an-interrupted-copy"],
         ),
         (
             "cp src --to box --into dst --in-place=new",
-            "again with --compare hash",
+            &["--compare hash"],
         ),
-        ("rsync -a --inplace src box:dst", "again with --checksum"),
+        ("rsync -a --inplace src box:dst", &["--checksum"]),
+        // It would refuse a half-written file.
         (
-            "cp src --to box --into dst --results r",
-            "another file for --results",
+            "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
+            &["--compare hash", "#resume-an-interrupted-copy"],
+        ),
+        // By its size alone, a half-written file would be taken for a complete one.
+        (
+            "cp src --to box --into-new dst --in-place=new --compare=size --results r",
+            &[
+                "--into instead of --into-new",
+                "--compare hash",
+                "another file for --results",
+            ],
         ),
     ] {
         let advice = advice(command);
-        assert!(advice.contains(expected), "{command}: {advice}");
+        for expected in expected {
+            assert!(advice.contains(expected), "{command}: {advice}");
+        }
         assert!(!advice.contains("the same command"), "{command}: {advice}");
     }
 }

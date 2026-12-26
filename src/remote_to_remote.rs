@@ -2901,10 +2901,18 @@ fn run_remote(
         // constrained-authentication context here, and the caller settles
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
-        Some(255) if spec.connections.watched.has_lost_any() => bail!(
-            "the connection to {coordinator_host}, which runs the copy, was lost. It may still finish there. {}",
-            crate::transfer::rerun_advice(args)
-        ),
+        Some(255) if spec.connections.watched.has_lost_any() => {
+            // A copy with storage stops there without this machine's signatures.
+            let goes_on = if storage.is_some() {
+                ""
+            } else {
+                " It may still finish there, so give it some time."
+            };
+            bail!(
+                "the connection to {coordinator_host}, which runs the copy, was lost.{goes_on} {}",
+                crate::transfer::rerun_advice(args)
+            )
+        }
         Some(c) => {
             if args.rsh.is_none() && args.route.peer_auth == PeerAuth::Broker && !same_host {
                 bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); constrained authentication permits only {}@{} and requires OpenSSH session-bind/host-bound authentication. Use --peer-auth own-credentials with coordinator-host credentials, or explicitly accept full agent exposure with --peer-auth full-agent", peer_login_user.as_deref().unwrap_or("the peer user"), peer.host.as_deref().unwrap_or("the peer"))
@@ -2914,7 +2922,7 @@ fn run_remote(
             }
             // That is how ssh says that itself, and not the copy, has failed.
             if c == 255 {
-                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there. {}", crate::transfer::rerun_advice(args))
+                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there, so give it some time. {}", crate::transfer::rerun_advice(args))
             }
             bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); {coordinator_host} may not be able to reach the peer endpoint")
         }

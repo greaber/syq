@@ -2748,6 +2748,7 @@ fn attempt_small_copy(
             .call(Request::FinishDestinationResults)
             .and_then(|response| ok(response, "end the destination's results"));
         if let Err(error) = finished {
+            progress.note_lost_server(&error);
             progress.error(&format!("syq: destination results: {error:#}"));
         }
     }
@@ -3369,6 +3370,10 @@ pub fn run(mut args: Args) -> Result<i32> {
     }
     if let Err(error) = &outcome {
         if let Some(lost) = error.downcast_ref::<crate::conn::ControlLost>() {
+            // What ssh says can have another reason.
+            error.chain().skip(1).for_each(|cause| {
+                progress.eprintln(&format!("syq: {cause}"));
+            });
             outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
         }
     }
@@ -3402,23 +3407,35 @@ pub fn run(mut args: Args) -> Result<i32> {
 /// How to finish a copy that stopped before its end.
 pub(crate) fn rerun_advice(args: &Args) -> String {
     let native = args.native.interface == Interface::NativeCp;
-    let command = if args.native.target_existence == Existence::New {
-        match args.native.placement {
-            Placement::As => "the command again with --as instead of --as-new",
-            _ => "the command again with --into instead of --into-new",
-        }
-    } else if args.copy_policy.if_exists == Some(crate::cli::IfExists::Error) {
-        return "Run again with --if-exists=error, it refuses the files that are there already. https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says how to finish such a copy.".into();
-    } else if args.inplace && native {
-        "the command again with --compare hash, which finds files that are only half written"
-    } else if args.inplace {
-        "the command again with --checksum, which finds files that are only half written"
-    } else if args.output.results.is_some() {
-        "the command again with another file for --results"
-    } else {
-        "the same command again"
-    };
-    format!("Run {command}: it goes on where this one stopped.")
+    let mut changes = Vec::new();
+    if args.native.target_existence == Existence::New {
+        changes.push(match args.native.placement {
+            Placement::As => "--as instead of --as-new if it has created the target",
+            _ => "--into instead of --into-new if it has created the target",
+        });
+    }
+    if args.inplace {
+        // Such a file can have its size and time already.
+        changes.push(if native {
+            "--compare hash to find files that are half written"
+        } else {
+            "--checksum to find files that are half written"
+        });
+    }
+    if args.output.results.is_some() {
+        changes.push("another file for --results");
+    }
+    let if_exists = args.copy_policy.if_exists;
+    let refuses = if_exists == Some(crate::cli::IfExists::Error)
+        || args.inplace && if_exists == Some(crate::cli::IfExists::ErrorIfDifferent);
+    if refuses {
+        changes.push("another --if-exists, as https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says");
+    }
+    if changes.is_empty() {
+        return "Run the same command again: it goes on where this one stopped.".into();
+    }
+    let changes = changes.join(", and ");
+    format!("Run the command again with {changes}. It goes on where this one stopped.")
 }
 
 /// Settle a copy's results stream after a fatal `error`, which the stream
@@ -4341,19 +4358,6 @@ fn run_transfer(
         && args.native.placement != Placement::As;
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
-    // Logging in and installing the helper can take long, too.
-    let _watches = [&src_ep, &dst_ep].map(|endpoint| {
-        let (progress, quiet) = (progress.clone(), args.quiet);
-        endpoint.watch(move |server, lost| {
-            if !quiet {
-                progress.eprintln(&format!(
-                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
-                    count_label(lost as u64, "connection", "connections"),
-                    if lost == 1 { "it" } else { "them" }
-                ));
-            }
-        })
-    });
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
         let (a, b) = (src_ep.clone(), args.clone());
         // The local receiver inherits our limits. On a local copy sample
@@ -4436,16 +4440,22 @@ fn run_transfer(
             (Ok(((a, sources), capacity)), Ok(b)) => (a, sources, b, capacity),
             (Err(e), _) | (_, Err(e)) => {
                 progress.stop();
-                let lost = [&src_ep, &dst_ep]
-                    .into_iter()
-                    .find_map(Endpoint::lost_while_connecting);
-                return Err(match lost {
-                    Some(server) => crate::conn::ControlLost { server }.into(),
-                    None => e,
-                });
+                return Err(e);
             }
         }
     };
+    let _watches = [&src_ep, &dst_ep].map(|endpoint| {
+        let (progress, quiet) = (progress.clone(), args.quiet);
+        endpoint.watch(move |server, lost| {
+            if !quiet {
+                progress.eprintln(&format!(
+                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
+                    count_label(lost, "connection", "connections"),
+                    if lost == 1 { "it" } else { "them" }
+                ));
+            }
+        })
+    });
     // A restricted destination between two servers reports its own results
     // to the syq that started this coordinator, from before any change.
     let destination_results = crate::destination::reports_results(&args);
@@ -8059,6 +8069,7 @@ fn run_transfer(
     }
     if !aborted && scan_err.is_none() && !collision {
         if let Err(error) = st.complete_hardlinks(&mut *src_ctl) {
+            progress.note_lost_server(&error);
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
         }
         if opts.moving {
@@ -8066,6 +8077,7 @@ fn run_transfer(
                 .tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
                 .and_then(|()| st.refuse_lookalikes())
             {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: look at the moved files again: {error:#}"));
             }
         }
@@ -8120,6 +8132,7 @@ fn run_transfer(
                 .call(Request::FinishDestinationResults)
                 .and_then(|response| ok(response, "end the destination's results"));
             if let Err(error) = finished {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: destination results: {error:#}"));
             }
         }
@@ -8134,6 +8147,7 @@ fn run_transfer(
                 .call(Request::RestoreDestinationPath)
                 .and_then(|response| ok(response, "restore destination ancestors"));
             if let Err(error) = restored {
+                progress.note_lost_server(&error);
                 progress.error(&format!("syq: restore directory permissions: {error:#}"));
             }
         }
