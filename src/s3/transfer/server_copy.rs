@@ -464,6 +464,21 @@ impl Engine {
         );
     }
 
+    /// A mapping's file may now be a directory marker under another key,
+    /// or a symlink that cannot satisfy its expected hash. Neither can
+    /// resume the old file's upload.
+    async fn check_copy_kind(&self, job: &Download, source: &Object) -> Result<()> {
+        let checked = check_expected_kind(job.expected_hash(), source.kind());
+        if self.source.is_some()
+            && job.declares_size()
+            && (source.key != job.key || checked.is_err())
+        {
+            self.forget_relay(&job.key, &copy_destination_key(job))
+                .await;
+        }
+        checked
+    }
+
     async fn prepare_copy(
         self: &Arc<Self>,
         job: &mut Download,
@@ -576,7 +591,7 @@ impl Engine {
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
         let (source, source_head) = source.ok_or(Disappeared)?;
-        check_expected_kind(job.expected_hash(), source.kind())?;
+        self.check_copy_kind(job, &source).await?;
         if self.args.selection.expressions.active() {
             let source_file = source.expression_file();
             if !self
@@ -1002,12 +1017,6 @@ impl Engine {
                 // The path may be a directory now, which a marker holds.
                 None => match self.source_head(&format!("{}/", job.key), false).await? {
                     Some(marker) => {
-                        // Any unfinished upload recorded under the old file
-                        // key will never be resumed once the marker replaces it.
-                        if self.source.is_some() {
-                            self.forget_relay(&job.key, &copy_destination_key(job))
-                                .await;
-                        }
                         // The plan asked about the key of a file.
                         listed = Listed::Unknown;
                         marker
@@ -1016,7 +1025,7 @@ impl Engine {
                 },
             },
         };
-        check_expected_kind(job.expected_hash(), source.0.kind())?;
+        self.check_copy_kind(job, &source.0).await?;
         // What the copy counted for this object was the mapping's size.
         self.progress
             .bytes_total

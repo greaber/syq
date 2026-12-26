@@ -1875,10 +1875,82 @@ fn multipart_relay_checks_stored_and_expected_hashes_after_retries_before_comple
     }
 }
 
+fn relay_one_part_at_a_time(ends: &Ends, mapping: &str) -> Output {
+    std::fs::write(ends.temp.join("mapping.ndjson"), mapping).unwrap();
+    ends.copy(
+        Some("mapping.ndjson"),
+        &["--performance-tuning=s3-part-size=5M"],
+    )
+    .env("SYQ_TEST_S3_RELAY_MEMORY", resume::PART.to_string())
+    .capture_output()
+    .unwrap()
+}
+
+fn save_first_relay_part(ends: &Ends, mapping: &str) {
+    ends.destination.faults.lock().unwrap().throttle_part = Some(2);
+    let output = relay_one_part_at_a_time(ends, mapping);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+    ends.destination.faults.lock().unwrap().throttle_part = None;
+    ends.clear_logs();
+}
+
+#[test]
+fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() {
+    let big = big();
+    // The source's new kind can turn up in a HEAD before copying or
+    // when an absent destination leads straight to resuming the upload.
+    for extra in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[
+                ("data", "tree/big", &big, &[]),
+                ("data", "tree/a", b"a", &[]),
+            ],
+            &[],
+        );
+        let mut mapping = line(
+            "big",
+            serde_json::json!({"size": BIG, "expected_hash": expected(&big)}),
+        );
+        if extra {
+            mapping.push_str(&sized("a", 1));
+        }
+        save_first_relay_part(&ends, &mapping);
+        ends.source.put("data", "tree/big", b"target");
+        {
+            let mut state = ends.source.state.lock().unwrap();
+            let link = state
+                .objects
+                .get_mut(&("data".into(), "tree/big".into()))
+                .unwrap();
+            link.headers = LINK.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        }
+        let output = relay_one_part_at_a_time(&ends, &mapping);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert!(ends.destination.object("backup", "tree/big").is_none());
+        let state = ends.destination.state.lock().unwrap();
+        assert_eq!(state.aborted, ["tree/big"], "extra={extra}");
+        assert!(state.uploads.is_empty());
+        assert!(databases(temp.path()).is_empty());
+    }
+}
+
 #[test]
 fn resumed_relay_checks_expected_hash_over_the_parts_it_will_publish() {
+    #[derive(PartialEq)]
+    enum Case {
+        Unchanged,
+        Changed,
+        Mismatch,
+        AddedHash,
+    }
+    use Case::*;
     let big = big();
-    for (changed, mismatch) in [(false, false), (true, false), (false, true)] {
+    for case in [Unchanged, Changed, Mismatch, AddedHash] {
+        let mismatch = case == Mismatch;
         let temp = crate::test_support::tempdir().unwrap();
         let ends = Ends::new(
             Route::Relay,
@@ -1892,35 +1964,25 @@ fn resumed_relay_checks_expected_hash_over_the_parts_it_will_publish() {
                 "size": BIG, "expected_hash": expected(if mismatch { b"wrong" } else { &big })
             }),
         );
-        std::fs::write(temp.path().join("mapping.ndjson"), mapping).unwrap();
-        let copy = || {
-            ends.copy(
-                Some("mapping.ndjson"),
-                &["--performance-tuning=s3-part-size=5M"],
-            )
-            .env("SYQ_TEST_S3_RELAY_MEMORY", resume::PART.to_string())
-            .capture_output()
-            .unwrap()
-        };
         // Simulate a bad first read with the same ETag. A later correct
         // read must not vouch for the wrong bytes in the unfinished upload.
         let change_first = || {
             let mut state = ends.source.state.lock().unwrap();
             state.objects.values_mut().next().unwrap().body[0] ^= 1;
         };
-        if changed {
+        if case == Changed {
             change_first();
         }
-        ends.destination.faults.lock().unwrap().throttle_part = Some(2);
-        let output = copy();
-        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
-        assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
-        if changed {
+        if case == AddedHash {
+            // No checksum was saved for the earlier, unchecked part.
+            save_first_relay_part(&ends, &sized("big", BIG as u64));
+        } else {
+            save_first_relay_part(&ends, &mapping);
+        }
+        if case == Changed {
             change_first();
         }
-        ends.destination.faults.lock().unwrap().throttle_part = None;
-        ends.clear_logs();
-        let output = copy();
+        let output = relay_one_part_at_a_time(&ends, &mapping);
         let text = output_text(&output);
         assert_eq!(
             output.status.code(),
@@ -1932,7 +1994,14 @@ fn resumed_relay_checks_expected_hash_over_the_parts_it_will_publish() {
             [0, resume::PART, 2 * resume::PART]
         );
         let parts = resume::parts_written(&ends.destination.log());
-        assert_eq!(parts, if changed { vec![1, 2, 3] } else { vec![2, 3] });
+        assert_eq!(
+            parts,
+            if matches!(case, Changed | AddedHash) {
+                vec![1, 2, 3]
+            } else {
+                vec![2, 3]
+            }
+        );
         assert!(databases(temp.path()).is_empty());
         if mismatch {
             assert!(ends.copied().is_empty());
