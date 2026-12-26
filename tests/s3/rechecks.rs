@@ -436,6 +436,11 @@ impl Store {
                         workers.push(thread::spawn(move || answer(socket, &state)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        // One store can serve many successive copies. Collect threads
+                        // from earlier connections without waiting for live ones.
+                        for worker in workers.extract_if(.., |worker| worker.is_finished()) {
+                            worker.join().unwrap();
+                        }
                         thread::sleep(Duration::from_millis(1))
                     }
                     Err(e) => panic!("{e}"),
@@ -523,14 +528,10 @@ impl Store {
         self.cp(&[&args[..], &markers, options].concat())
     }
     fn download(&self) -> BTreeMap<String, usize> {
-        self.cp(&[
-            "--from",
-            "s3://bucket",
-            "--src-dir",
-            "backup/tree",
-            "--as",
-            "out",
-        ])
+        self.cp(&DOWNLOAD)
+    }
+    fn setup_copy(&self, args: &[&str]) {
+        self.cp(&[args, &[BULK_LIMIT]].concat());
     }
     /// Copy objects of the bucket to `copy` in it.
     fn between(&self, sources: &[&str]) -> BTreeMap<String, usize> {
@@ -579,13 +580,27 @@ fn asked(counts: &BTreeMap<String, usize>, kind: &str) -> usize {
     counts.get(kind).copied().unwrap_or(0)
 }
 
+const DOWNLOAD: [&str; 6] = [
+    "--from",
+    "s3://bucket",
+    "--src-dir",
+    "backup/tree",
+    "--as",
+    "out",
+];
 const TIMES: [&str; 1] = ["--copy-metadata=mtime"];
+
+// Each connection has its own server thread. If the first listing is slow,
+// even a local upload of tiny files can open thousands of connections at once.
+// Leave local ports for other tests on macOS. Limit setup copies and the two
+// reruns that need a HEAD for nearly every file.
+const BULK_LIMIT: &str = "--resource-limits=s3-requests=16";
 
 /// Upload `count` files.
 fn uploaded(count: usize) -> Store {
     let store = Store::new();
     store.files(count);
-    assert_eq!(asked(&store.upload(&[]), "PUT"), count);
+    assert_eq!(asked(&store.upload(&[BULK_LIMIT]), "PUT"), count);
     store
 }
 fn only_lists(counts: &BTreeMap<String, usize>) {
@@ -708,10 +723,10 @@ fn new_files_beside_remembered_ones_need_no_request_each() {
 fn an_unordered_listing_costs_requests_and_nothing_else() {
     let store = Store::listing(true);
     store.files(2100);
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     std::fs::write(store.path("tree/00500"), "changed").unwrap();
     std::fs::write(store.path("tree/99999"), "new").unwrap();
-    let again = store.upload(&[]);
+    let again = store.upload(&[BULK_LIMIT]);
     assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
     // Every page shows the same last keys.
     assert!(asked(&again, "HEAD") < 2000, "{again:?}");
@@ -722,7 +737,7 @@ fn an_unordered_listing_costs_requests_and_nothing_else() {
 fn a_service_that_refuses_the_shortcut_gets_a_request_for_each_file() {
     let store = uploaded(1000);
     store.state.from_start_only.store(true, Ordering::Relaxed);
-    let again = store.upload(&[]);
+    let again = store.upload(&[BULK_LIMIT]);
     assert_eq!(asked(&again, "HEAD"), 1000, "{again:?}");
     assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
 }
@@ -813,9 +828,9 @@ fn another_machine_recognizes_small_files_by_their_contents() {
     for i in 0..1000 {
         std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
-    store.download();
+    store.setup_copy(&DOWNLOAD);
     let elsewhere = || {
         store.forget();
         for tree in ["tree", "out"] {
@@ -1128,9 +1143,9 @@ fn another_machine_asks_about_no_directory() {
         std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
     }
     let upload = ["tree", "--to", "s3://bucket", "--into", "backup"];
-    store.cp(&upload);
+    store.setup_copy(&upload);
     store.wait(10);
-    store.download();
+    store.setup_copy(&DOWNLOAD);
     store.forget();
     only_lists(&store.cp(&upload));
     store.forget();
@@ -1284,7 +1299,7 @@ fn a_request_limit_holds_for_the_first_listing_too() {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(i.to_string()), "contents").unwrap();
     }
-    store.upload(&["--prune"]);
+    store.upload(&["--prune", BULK_LIMIT]);
     store.upload(&["--prune"]);
     store.state.most.store(0, Ordering::Relaxed);
     only_lists(&store.upload(&["--prune", "--resource-limits", "s3-requests=1"]));
@@ -1480,9 +1495,9 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
             std::fs::write(directory.join(format!("{i:05}")), "contents").unwrap();
         }
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
-    store.download();
+    store.setup_copy(&DOWNLOAD);
     store.state.slow.store(400, Ordering::Relaxed);
     store.state.most.store(0, Ordering::Relaxed);
     let again = store.download();
@@ -1496,14 +1511,6 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     std::fs::write(store.path("out/private/file"), "mine").unwrap();
     store.state.most.store(0, Ordering::Relaxed);
     store.state.slow.store(50, Ordering::Relaxed);
-    let download = [
-        "--from",
-        "s3://bucket",
-        "--src-dir",
-        "backup/tree",
-        "--as",
-        "out",
-    ];
     let kept = || {
         use std::os::unix::fs::MetadataExt as _;
         let entry = std::fs::read_dir(store.path("cache/syq/s3-seen")).unwrap();
@@ -1516,20 +1523,20 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     let before = kept();
     for limit in [2, 4] {
         let limits = format!("s3-requests={limit}");
-        let limited = [&download[..], &["--resource-limits", &limits]].concat();
+        let limited = [&DOWNLOAD[..], &["--resource-limits", &limits]].concat();
         assert_eq!(asked(&store.cp(&limited), "GET"), 0);
         let most = store.state.most.swap(0, Ordering::Relaxed);
         assert!(most <= limit, "{most} of {limit}");
         assert_eq!(kept(), before, "nothing new was worth writing");
     }
-    store.cp(&download);
+    store.download();
     let log = store.state.log.lock().unwrap().join("\n");
     assert!(!log.contains("private"), "{log}");
     store.state.slow.store(0, Ordering::Relaxed);
     // A refusal is reported once.
     store.state.unlisted.store(true, Ordering::Relaxed);
     store.state.log.lock().unwrap().clear();
-    assert!(!store.run(&download).status.success());
+    assert!(!store.run(&DOWNLOAD).status.success());
     let log = std::mem::take(&mut *store.state.log.lock().unwrap());
     let whole = log.iter().filter(|line| *line == "LIST backup/tree/*");
     assert_eq!(whole.count(), 1, "{log:?}");
@@ -1577,7 +1584,7 @@ fn a_rerun_for_several_names_lists_their_directories_at_once() {
     }
     std::fs::create_dir(store.path("tree/small")).unwrap();
     std::fs::write(store.path("tree/small/file"), "contents").unwrap();
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
     for names in [
         &["one", "two", "small"][..],
@@ -1586,7 +1593,7 @@ fn a_rerun_for_several_names_lists_their_directories_at_once() {
         let from = ["--from", "s3://bucket", "-C", "backup/tree"];
         let args = [&from[..], names, &["--into", "copies"]].concat();
         // The second name's note is written beside the first's.
-        store.cp(&args);
+        store.setup_copy(&args);
         let again = store.cp(&args);
         assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (3, 0));
         // For each large name its own page and one for each directory below it,
@@ -1620,7 +1627,7 @@ fn three_directories() -> Store {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(format!("{i:03}")), "contents").unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store
 }
 
@@ -1632,7 +1639,7 @@ fn a_service_that_lists_only_whole_directories_is_asked_for_that() {
     store.wait(10);
     for status in [400, 403] {
         store.state.undivided.store(0, Ordering::Relaxed);
-        store.download();
+        store.setup_copy(&DOWNLOAD);
         store.state.undivided.store(status, Ordering::Relaxed);
         for _ in 0..2 {
             let again = store.download();
@@ -1766,7 +1773,7 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
             store.cp(&[&args[..], &into, options].concat())
         };
         store.wait(10);
-        let first = copy(&[]);
+        let first = copy(&[BULK_LIMIT]);
         assert_eq!(
             (asked(&first, "HEAD"), asked(&first, "COPY")),
             (1 + count, count)
@@ -1892,10 +1899,10 @@ fn the_order_in_which_sources_are_named_does_not_matter() {
             std::fs::write(directory.join(format!("{i:05}")), format!("line {i}")).unwrap();
         }
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
     let names = ["backup/tree/small", "backup/tree/large"];
-    store.between(&names);
+    store.between(&[&names[..], &[BULK_LIMIT]].concat());
     for policy in ["--if-exists=keep", "--only-existing"] {
         let counts = store.between(&[&names[..], &[policy]].concat());
         // One about each name.
@@ -1991,9 +1998,9 @@ fn a_first_rerun_between_buckets_lists_both_by_directory() {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
-    store.between(&["--srcs-in", "backup/tree"]);
+    store.between(&["--srcs-in", "backup/tree", BULK_LIMIT]);
     store.forget();
     let again = store.between(&["--srcs-in", "backup/tree"]);
     assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
@@ -2019,7 +2026,7 @@ fn another_destination_is_not_asked_about_names_it_does_not_get() {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
     let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
     let copy = |into, options: &[&str]| {
@@ -2027,7 +2034,7 @@ fn another_destination_is_not_asked_about_names_it_does_not_get() {
         let counts = store.cp(&[&from[..], &into, options].concat());
         (counts, store.state.log.lock().unwrap().join("\n"))
     };
-    copy("copy", &[]);
+    copy("copy", &[BULK_LIMIT]);
     // The second copy to one place finds its directories at once.
     let (again, log) = copy("copy", &[]);
     assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
@@ -2172,7 +2179,7 @@ fn a_far_larger_destination_is_not_listed_while_the_source_is() {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.wait(10);
     let mut objects = store.state.objects.lock().unwrap();
     let other = objects["backup/tree/000/00000"].clone();
@@ -2202,7 +2209,7 @@ fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
     for i in 0..300 {
         std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
     }
-    store.upload(&[]);
+    store.upload(&[BULK_LIMIT]);
     store.forget();
     for i in 0..300 {
         set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
@@ -2219,7 +2226,7 @@ fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
     // The copies that a service makes of them have other ETags. A question
     // about each side then finds the same hash, stored by syq.
     store.wait(10);
-    store.between(&["--srcs-in", "backup/tree"]);
+    store.between(&["--srcs-in", "backup/tree", BULK_LIMIT]);
     for _ in 0..2 {
         let again = store.between(&["--srcs-in", "backup/tree"]);
         let counts = (asked(&again, "HEAD"), asked(&again, "COPY"));
