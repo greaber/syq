@@ -725,7 +725,20 @@ fn prune_removes_another_link_of_files_that_are_in_the_way_of_directories() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_mounted_source_is_noticed_even_if_a_directory_of_the_copy_cannot_be_looked_up() {
-    for place in ["dst/one/m", "dst/two/m"] {
+    // With `all`, the walks come one after another. Then only a directory of another
+    // account stays closed.
+    let foreign = fs::read_dir("/root").is_err() && Path::new("/root").is_dir();
+    for (place, widen) in [
+        ("dst/one/m", "--widen-dirs=none"),
+        ("dst/two/m", "--widen-dirs=none"),
+        ("dst/one/m", "--widen-dirs=all"),
+        ("dst/two/m", "--widen-dirs=all"),
+    ] {
+        let all = widen == "--widen-dirs=all";
+        if all && !foreign {
+            eprintln!("skipping {widen}: /root is not closed here");
+            continue;
+        }
         let t = Tmp::new();
         let sources = [
             "src/one/file",
@@ -741,18 +754,15 @@ fn a_mounted_source_is_noticed_even_if_a_directory_of_the_copy_cannot_be_looked_
         fs::create_dir_all(t.path(place)).unwrap();
         fs::create_dir_all(t.path("dst/zero/closed/sub")).unwrap();
         let closed = t.path("dst/zero/closed");
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
-        let args = [
-            "cp",
-            "--prune-before",
-            "--widen-dirs=none",
-            "src/one",
-            "src/two",
-            "src/zero",
-            "--into",
-            "dst",
-        ];
-        let out = plain_syq_with_mounts(&t, &[("src/two/inner", place)], &args);
+        let mut mounts = vec![("src/two/inner", place)];
+        if all {
+            mounts.push(("/root", "dst/zero/closed"));
+        } else {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let args = ["cp", "--prune-before", widen, "src/one", "src/two"];
+        let args = [&args[..], &["src/zero", "--into", "dst"]].concat();
+        let out = plain_syq_with_mounts(&t, &mounts, &args);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
         let Some(out) = out else {
             return;

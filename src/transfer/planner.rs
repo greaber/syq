@@ -6367,6 +6367,7 @@ impl Planner<'_> {
         let mut groups = roots.chunks(if enter { 1 } else { roots.len().max(1) });
         let mut walks = std::collections::VecDeque::new();
         let mut failure = None;
+        let mut incomplete = None;
         loop {
             let Some(mut found_beneath) = walks.pop_front() else {
                 if let Some(error) = failure {
@@ -6579,8 +6580,8 @@ impl Planner<'_> {
                 }
             }
             if let Err(error) = completed {
-                // Nor may that hide what the other walks found of a source.
-                failure.get_or_insert(error);
+                // Nor may that hide what the other walks find of a source.
+                incomplete.get_or_insert(error);
                 continue;
             }
             if self.opts.may_suggest_directory_access() {
@@ -6726,6 +6727,9 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
+        }
+        if let Some(error) = incomplete {
+            return Err(error);
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as
