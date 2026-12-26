@@ -195,7 +195,7 @@ impl<'a> DonorCopy<'a> {
         {
             let input = self.input;
             let output = self.output;
-            let settle = || crate::local_copy::settle(input, output);
+            let settle = || crate::local_copy::settle(input, output).is_ok();
             if !*self.settled.get_or_insert_with(settle) {
                 return self.buffered(start, end);
             }
