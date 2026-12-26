@@ -1179,6 +1179,8 @@ impl Worker {
         }
         let inspects_destination = self.inspects_destination(job, Some(existing))
             || self.opts.protects_existing_contents()
+            // It differs, and the per-file path copies it in the kernel.
+            || (job.compared && self.compares_whole_here())
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
@@ -1239,20 +1241,25 @@ impl Worker {
                 || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
 
-    /// Whether --compare hash compares a file on the per-file path: on the same
-    /// host without block reuse, that path reads both files a window at a
-    /// time, stops at the first difference and copies a differing file in
-    /// the kernel. A grouped comparison would first hash the whole
-    /// destination and read the whole source into memory, to save round
-    /// trips that cost nothing on the same host. Under
-    /// --if-exists=error-if-different that path compares every file on the
-    /// same host, hashing both at once, and every file from an approved
-    /// source, whose limit on bytes read charges a grouped comparison but
-    /// not hashes.
-    fn probes_per_file(&self) -> bool {
+    /// Whether files are compared on the per-file path, although a group could
+    /// hold them. Under --if-exists=error-if-different that is every file on the
+    /// same host, where that path hashes both at once, and every file from an
+    /// approved source, whose limit on bytes read charges a grouped comparison
+    /// but not hashes. Without it, on the same host, those to be replaced
+    /// whatever they hold, which are not compared at all, and those between two
+    /// network mounts: a group would wait for one side after the other.
+    fn probes_per_file(&self, job: &FileJobData) -> bool {
         if self.opts.protects_existing_contents() {
             return self.opts.same_host || self.opts.restricted_source;
         }
+        self.compares_whole_here() && (job.replace || self.sched.between_mounts.load(Relaxed))
+    }
+
+    /// Whether --compare hash only decides whether to keep a file on the same
+    /// host, where one that differs is then copied whole, in the kernel. The
+    /// per-file path does all that for larger files (`LOCAL_MAX_FILE`): it reads
+    /// both a window at a time and stops at the first difference.
+    pub(super) fn compares_whole_here(&self) -> bool {
         self.opts.same_host && !self.opts.reuses_blocks()
     }
 
@@ -1305,7 +1312,8 @@ impl Worker {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
-                (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
+                (j.inplace && !self.compares_whole_here() || self.compares_first(j, existing))
+                    && !self.probes_per_file(j)
             })
     }
 
