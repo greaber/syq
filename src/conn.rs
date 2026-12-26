@@ -4556,14 +4556,24 @@ impl RemoteSpec {
                 );
             }
         }
-        let ssh_socket = ssh_socket.map(DataSocket::from);
+        let is_control = matches!(role, ConnectionRole::Control);
+        let is_ours = ssh_socket.is_some();
+        // The login can outlast its first session, as when that finds no helper there.
+        // Others then join it.
+        let ssh_socket = match ssh_socket {
+            Some(connection) if is_control => {
+                self.connections.watched.hold(connection);
+                None
+            }
+            other => other.map(DataSocket::from),
+        };
         if let Some(socket) = &ssh_socket {
             self.connections.watched.add(socket);
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
         let received = std::sync::Arc::new(AtomicU64::new(0));
         let child = lost::Ssh::from(child);
-        if ssh_socket.is_none() && !matches!(role, ConnectionRole::Control) {
+        if !is_ours && !is_control {
             self.connections.watched.add_ssh(&child, &received);
         }
         let opening = setups

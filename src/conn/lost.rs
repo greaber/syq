@@ -215,7 +215,7 @@ enum Connection {
 #[derive(Default)]
 pub(crate) struct Watched {
     connections: Mutex<Vec<Connection>>,
-    /// Those of an ssh that nobody here reads from.
+    /// Those of a login that others can join, and of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
     own: Mutex<Vec<OwnConnection>>,
     /// When the last one was lost.
