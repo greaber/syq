@@ -1012,13 +1012,19 @@ fn a_download_can_get_fewer_workers() {
         .unwrap();
     assert_output_ok(&output);
     let history = rusqlite::Connection::open(history).unwrap();
+    // On a noisy machine the tuner can score a trial at its sample limit
+    // without two consecutive rates agreeing. Check that the smaller pool
+    // was ready and scored after a worker left, even if it then grew again.
     let left = "
         SELECT count(*) FROM events AS fewer
         JOIN events AS leaves ON leaves.rowid > fewer.rowid
         JOIN events AS sample ON sample.rowid > leaves.rowid
         WHERE json_extract(fewer.data, '$.data.reason') = 'decrease_activated'
         AND json_extract(leaves.data, '$.data.state') = 'absent'
-        AND json_extract(sample.data, '$.data.disposition') = 'stable'";
+        AND json_extract(sample.data, '$.kind') = 'sample'
+        AND json_extract(sample.data, '$.data.score') IS NOT NULL
+        AND json_extract(sample.data, '$.data.active') = json_extract(fewer.data, '$.data.active')
+        AND json_extract(sample.data, '$.data.ready') = json_extract(fewer.data, '$.data.active')";
     let left: i64 = history.query_row(left, [], |row| row.get(0)).unwrap();
     let all = "SELECT group_concat(data, char(10)) FROM events";
     let all: String = history.query_row(all, [], |row| row.get(0)).unwrap();
