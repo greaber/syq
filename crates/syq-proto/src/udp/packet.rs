@@ -89,13 +89,13 @@ impl Keys {
     }
 
     pub(super) fn reply(&self, datagram: &mut [u8]) -> Option<(Time, Option<Proof>)> {
-        let (NO_CONNECTION, number) = header(datagram)? else {
+        let (NO_CONNECTION, _) = header(datagram)? else {
             return None;
         };
         let Packet::ProbeReply { sent, challenge } = parse(self.open(datagram)?)? else {
             return None;
         };
-        Some((sent, challenge.map(|value| Proof { number, value })))
+        Some((sent, challenge))
     }
 }
 
@@ -130,12 +130,14 @@ const HELD_BACK: u8 = 0x80;
 
 pub(super) type Challenge = [u8; 16];
 /// The shortest probe whose reply can carry a challenge without growing.
-pub(super) const CHALLENGE_SIZE: usize = HEADER + 1 + 8 + size_of::<Challenge>() + TAG;
+pub(super) const CHALLENGE_SIZE: usize = HEADER + 1 + 8 + 8 + size_of::<Challenge>() + TAG;
 
 /// Keep the newest challenge when replies arrive out of order, including
 /// when a router has changed our source port during setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Proof {
+    /// The client's request number. A delayed request from an old
+    /// address can have a newer server reply number.
     pub(super) number: u64,
     pub(super) value: Challenge,
 }
@@ -204,7 +206,7 @@ pub(super) enum Packet<'a> {
     },
     ProbeReply {
         sent: Time,
-        challenge: Option<Challenge>,
+        challenge: Option<Proof>,
     },
     /// The client is going to send from this port too, and asks the server to
     /// have its firewall let that in.
@@ -263,7 +265,7 @@ pub(super) const NO_CONNECTION: u32 = 0;
 
 pub(super) enum Probe {
     Ask,
-    Reply(Option<Challenge>),
+    Reply(Option<Proof>),
 }
 
 /// A sealed probe or its reply. A challenge fits in the reply's padding.
@@ -276,8 +278,9 @@ pub(super) fn probe(keys: &Keys, number: u64, sent: Time, kind: Probe, length: u
         Probe::Reply(Some(_)) => KIND_CHALLENGE,
     });
     out.extend_from_slice(&sent.to_be_bytes());
-    if let Probe::Reply(Some(challenge)) = kind {
-        out.extend_from_slice(&challenge);
+    if let Probe::Reply(Some(proof)) = kind {
+        out.extend_from_slice(&proof.number.to_be_bytes());
+        out.extend_from_slice(&proof.value);
     }
     // Only packets of this length show that the path takes them.
     out.resize(out.len().max(length.saturating_sub(TAG)), 0);
@@ -392,7 +395,10 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
         KIND_PROBE_REPLY | KIND_CHALLENGE => Packet::ProbeReply {
             sent: take_u64(&mut rest)?,
             challenge: if kind == KIND_CHALLENGE {
-                Some(take(&mut rest)?)
+                Some(Proof {
+                    number: take_u64(&mut rest)?,
+                    value: take(&mut rest)?,
+                })
             } else {
                 None
             },

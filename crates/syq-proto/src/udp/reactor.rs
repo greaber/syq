@@ -647,12 +647,12 @@ impl Reactor {
             })
             .map(|_| ());
         let asked = !(replies.is_empty() && opened.is_empty());
-        for ((sent, length), from) in replies {
+        for ((number, sent, length), from) in replies {
             let challenge = policy
                 .as_mut()
                 .filter(|_| length >= CHALLENGE_SIZE)
                 .and_then(|peers| peers.challenge(from.address));
-            let reply = engine.probe_reply(sent, length, challenge);
+            let reply = engine.probe_reply(number, sent, length, challenge);
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
         if let Some(peers) = policy {
@@ -663,7 +663,8 @@ impl Reactor {
                 } else if request.can_challenge {
                     // This request has no probe timestamp to echo.
                     if let Some(challenge) = peers.challenge(from.address) {
-                        let reply = engine.probe_reply(0, CHALLENGE_SIZE, Some(challenge));
+                        let reply =
+                            engine.probe_reply(request.number, 0, CHALLENGE_SIZE, Some(challenge));
                         let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
                     }
                 }
@@ -988,7 +989,11 @@ mod tests {
         let keys = Keys::new(secret, Side::Server);
         let mut watched = Vec::new();
         reactor.watch(&mut watched);
-        let challenge = packet::probe(&keys, 1, 0, Probe::Reply(Some([7; 16])), CHALLENGE_SIZE);
+        let proof = packet::Proof {
+            number: 5,
+            value: [7; 16],
+        };
+        let challenge = packet::probe(&keys, 1, 0, Probe::Reply(Some(proof)), CHALLENGE_SIZE);
         server.send_to(&challenge, peer).unwrap();
         socket::wait(&mut watched, 5 * SECOND);
         reactor.receive(&watched);
