@@ -2990,7 +2990,9 @@ fn in_place_retry_applies_mtime_when_the_written_bytes_match() {
             let result = records.last().unwrap();
             assert_eq!(result["files_transferred"], 1, "{stdout}");
             assert_eq!(result["files_unchanged"], 0, "{stdout}");
-            assert_eq!(result["bytes_transferred"], bytes.len(), "{stdout}");
+            // The retry sends the last block again, as the file lacks its last byte.
+            let sent = bytes.len() + (64 << 10);
+            assert_eq!(result["bytes_transferred"], sent, "{stdout}");
             assert_eq!(result["bytes_unchanged"], 0, "{stdout}");
             assert_eq!(result["metadata_updates"], 0, "{stdout}");
             assert!(
@@ -3122,7 +3124,11 @@ fn in_place_retry_gives_a_file_its_mode_when_the_written_bytes_match() {
                 fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).unwrap();
             }
             let out = retry_in_place(&t, (command, way), None, || {
-                assert!(read(&dst) == bytes, "{case}: not written yet");
+                // A file that is new or grows gets its last byte with its metadata.
+                let written = read(&dst);
+                let has = bytes.len() - 1;
+                assert!(written.len() >= has, "{case}: not written yet");
+                assert!(written[..has] == bytes[..has], "{case}: not written yet");
                 set_mtime(&src, 1_600_000_000);
             });
             assert_output_ok(&out);

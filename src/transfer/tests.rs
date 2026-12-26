@@ -15,6 +15,10 @@ fn an_unfinished_copy_says_how_to_finish_it() {
         // These find half-written files.
         "cp src --to box --into dst --in-place=new --hash-or-copy",
         "cp src --to box --into dst --in-place=new --compare hash",
+        // An unfinished new file has another size.
+        "cp src --to box --into dst --in-place=new",
+        "cp src --to box --into dst --in-place=new --compare=size",
+        "cp src --to box --into dst --in-place=update --compare=size",
         // This has new files get their names only when they are complete.
         "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
         "cp src --to box --into dst --results-fd 9",
@@ -36,16 +40,15 @@ fn an_unfinished_copy_says_how_to_finish_it() {
             &["a new file if you used --results"],
         ),
         (
-            "cp src --to box --into dst --in-place=new",
+            "cp src --to box --into dst --in-place=update",
             &["--compare hash"],
         ),
         ("rsync -a --inplace src box:dst", &["--checksum"]),
-        // By its size alone, a half-written file would be taken for a complete one.
         (
-            "cp src --to box --into-new dst --in-place=new --compare=size --results r",
+            "cp src --to box --into-new dst --in-place=update --results r",
             &[
                 "--into instead of --into-new",
-                "--compare hash instead of --compare size",
+                "--compare hash to find",
                 "another file for --results",
             ],
         ),

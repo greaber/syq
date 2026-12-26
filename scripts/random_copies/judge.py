@@ -181,7 +181,7 @@ class Judge:
             wrong += self.lost_versions(model, fault, after_src, after_dst)
             return "moved" if code == 0 else "failure", wrong
         kind = "ok" if code == 0 else "failure"
-        trusts_time = op.compare == "size" or (op.in_place and op.compare == "metadata")
+        trusts_time = op.compare == "size" or (op.in_place == "update" and op.compare == "metadata")
         if op.exists != "update" or op.new or trusts_time:
             return kind, wrong
         named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]

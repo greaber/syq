@@ -15378,10 +15378,11 @@ fn an_in_place_preparation_that_only_looks_changes_nothing() {
         *inplace = true;
     }
     carry_out(&mut create);
-    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 4);
+    // `Finalize` adds the last of its 4 bytes.
+    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 3);
     assert_eq!(changes(), 1);
     carry_out(&mut look(&target.join("held"), 512));
-    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 4);
+    assert_eq!(fs::metadata(target.join("held")).unwrap().len(), 3);
     assert_eq!(changes(), 1);
 }
 
@@ -17515,7 +17516,11 @@ fn a_write_sent_again_takes_nothing_back() {
                 let read = if finished { &path } else { &written }.clone();
                 BEFORE_REQUEST.set(Some(Box::new(move || {
                     counted.set(counted.get() + 1);
-                    assert!(fs::read(&read).unwrap()[..right.len()] == right);
+                    let now = fs::read(&read).unwrap();
+                    // One that grows in place gets its last byte with `Finalize`.
+                    let lacks = usize::from(!finished && in_place && now.len() < right.len());
+                    let has = right.len() - lacks;
+                    assert!(now[..has] == right[..has]);
                 })));
                 run(&authority, &mut lost, write.clone());
                 if !finished && route < 2 {

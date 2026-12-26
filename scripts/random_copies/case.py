@@ -369,8 +369,8 @@ class Case(Judge):
     def check_again(self, model, kind, after):
         """The same command, now undisturbed, has to finish the job."""
         op, (src, dst, _) = self.op, self.before
-        if op.in_place and op.compare in ("metadata", "size") and not op.hash_or_copy:
-            # An interrupted write in place can leave a file with the right size and time.
+        if op.in_place == "update" and op.compare == "metadata" and not op.hash_or_copy:
+            # An interrupted update in place can leave a file with the right size and time.
             op.compare = "hash"
             rest = [a for n, a in enumerate(self.cmd[2:], 2) if "--compare" not in (a, self.cmd[n - 1])]
             self.cmd = self.cmd[:2] + (["-c"] if op.verb == "rsync" else ["--compare", "hash"]) + rest

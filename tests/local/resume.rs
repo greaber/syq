@@ -934,6 +934,83 @@ fn inplace_leaves_no_partial() {
     assert_same_tree(&t.path("src"), &t.path("dst"));
 }
 
+/// A file written in place has its final name before its contents. A copy that
+/// is killed then must not leave it looking complete: the same command again
+/// finishes it, whether that goes by sizes or by times too, which can match.
+#[cfg(debug_assertions)]
+#[test]
+fn a_rerun_finishes_a_file_that_a_killed_copy_wrote_in_place() {
+    const LEN: usize = 8 << 20;
+    let mut wrong = Vec::new();
+    // A new file, and one that grows, whose end arrives before its start.
+    for (mode, old) in [("new", 0), ("update", 1 << 20)] {
+        for compare in ["size", "metadata"] {
+            let case = format!("{mode} {compare}");
+            let t = Tmp::new();
+            let (src, dst) = (t.path("src/file"), t.path("dst/file"));
+            let data = prng(LEN, 71);
+            write(&src, &data);
+            fs::create_dir(t.path("dst")).unwrap();
+            if old > 0 {
+                write(&dst, &vec![7; old]);
+            }
+            let copy = || {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+                command
+                    .args(["cp", "--no-progress", "--no-tcp", "--rsh"])
+                    .arg(fake_rsh(&t))
+                    .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+                    .arg(format!("--in-place={mode}"))
+                    .arg(format!("--compare={compare}"))
+                    .args([
+                        "--performance-tuning",
+                        "workers=2,copy-path=ranges,comparison-block-size=64K,split-min-size=256K,request-size=256K",
+                    ])
+                    .args(["--srcs-in", &t.s("src"), "--to", "fake"])
+                    .args(["--into", &t.s("dst")])
+                    .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                    .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                    .env("XDG_CONFIG_HOME", t.path("config"))
+                    .env("XDG_CACHE_HOME", t.path("cache"));
+                command
+            };
+            let (held, resume) = (t.path("held"), t.path("resume"));
+            // The first write waits while the other worker writes the end.
+            let mut child = copy()
+                .env("SYQ_TEST_HOLD_REQUEST", "write")
+                .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+                .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &resume)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &held, "the first write");
+            let end = &data[LEN - 4096..LEN - 1];
+            wait_for("the end", std::time::Duration::from_secs(30), || {
+                let written = read(&dst);
+                written.len() >= LEN - 1 && &written[LEN - 4096..LEN - 1] == end
+            });
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let left = read(&dst);
+            assert!(
+                left[..LEN - 1] != data[..LEN - 1],
+                "{case}: all was written"
+            );
+            // Force the time that a quick copy of a new source can meet.
+            set_mtime(&src, 1_700_000_000);
+            set_mtime(&dst, 1_700_000_000);
+
+            assert_output_ok(&copy().run().unwrap());
+            if read(&dst) != data {
+                wrong.push(case);
+            }
+            release_confinement_barrier(&resume);
+        }
+    }
+    assert!(wrong.is_empty(), "these passed as complete: {wrong:?}");
+}
+
 #[test]
 fn inplace_self_copy_preserves_source() {
     let t = Tmp::new();

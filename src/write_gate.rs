@@ -170,6 +170,19 @@ pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::R
         .gate(key))
 }
 
+/// The last byte of a file written in place at its final name. Its range is written
+/// without it, and only `Finalize` adds it. Until then the file is too short, so a
+/// later copy can't take what an interrupted one leaves for complete, not even by its
+/// size alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LastByte {
+    /// The range that ends with it has not been written.
+    Awaited,
+    Data(u8),
+    /// It is in a hole.
+    Hole,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
     /// The held file's length, which stays the one others find by its inode
@@ -178,6 +191,8 @@ pub(crate) struct FileWrites {
     /// The first error that a write to the file or closing one of its descriptors
     /// reported.
     error: Mutex<Option<i32>>,
+    /// Set while the file lacks its last byte.
+    last_byte: Mutex<Option<LastByte>>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
@@ -228,6 +243,20 @@ impl FileWrites {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         first.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
+    }
+
+    pub(crate) fn last_byte(&self) -> Option<LastByte> {
+        *self
+            .last_byte
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn set_last_byte(&self, last: Option<LastByte>) {
+        *self
+            .last_byte
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = last;
     }
 
     pub(crate) fn redeclare_length(&self, size: u64) {

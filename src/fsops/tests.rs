@@ -10478,7 +10478,10 @@ fn written_files_are_checked_at_close_only_where_a_close_reports() {
                 )
                 .unwrap();
             }
-            assert_eq!(closes(), expected, "{context}");
+            // The last byte of a file written in place comes after the others are
+            // known to be there, and is checked as well.
+            let again = usize::from(!quiet && !small && inplace);
+            assert_eq!(closes(), expected + again, "{context}");
             assert_eq!(
                 fs::read(directory.path().join("target")).unwrap(),
                 data,
@@ -11272,7 +11275,84 @@ fn an_inplace_retry_writes_the_file_it_holds_without_opening_the_name() {
     other
         .write_range(target, true, 1, 0, content_digest(b"new"), b"new")
         .unwrap();
-    assert_eq!(fs::read(&path).unwrap(), b"new");
+    // `Finalize` adds the last byte.
+    assert_eq!(fs::read(&path).unwrap(), b"ne");
+}
+
+/// A file written in place lacks its last byte until `Finalize`. A retry can find
+/// that the file holds all that the source has now, and then sends nothing.
+#[test]
+fn an_inplace_retry_keeps_the_last_byte_of_what_the_file_holds() {
+    let meta = Meta {
+        inode_metadata: None,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+    };
+    // Each attempt's size, and what is left. The end of one that grew is to be sent.
+    for (sizes, finished_between, expected) in [
+        (&[4][..], false, Some(&b"data"[..])),
+        (&[4, 4], false, Some(b"data")),
+        (&[4, 3], false, Some(b"dat")),
+        (&[4, 1], false, Some(b"d")),
+        (&[4, 0], false, Some(b"")),
+        (&[4, 5], false, None),
+        (&[4, 5, 4], false, Some(b"data")),
+        (&[4, 4], true, Some(b"data")),
+        (&[4, 3], true, Some(b"dat")),
+    ] {
+        let case = format!("{sizes:?} {finished_between}");
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = temporary.path().join("file");
+        let id = [225; 16];
+        let mut ops = destination_ops(temporary.path());
+        let target = || PartialTarget {
+            path: b"file",
+            id: &id,
+        };
+        let finalize = |ops: &mut FsOps, meta: &Meta, flags| {
+            let any = TargetCondition::Any;
+            ops.finalize(b"file", true, &id, meta, flags, any)
+        };
+        for (attempt, &size) in sizes.iter().enumerate() {
+            let attempt = attempt as u32;
+            prepare_inplace(&mut ops, &id, attempt, size).unwrap();
+            assert_ne!(fs::read(&path).unwrap().len() as u64, size.max(1), "{case}");
+            if attempt == 0 {
+                ops.write_range(target(), true, 0, 0, content_digest(b"data"), b"data")
+                    .unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"dat", "{case}");
+            }
+            if attempt == 0 && finished_between {
+                // This fails after the last byte is written, as nobody may do that.
+                let foreign = Meta {
+                    uid: 12345,
+                    ..meta.clone()
+                };
+                let required = flags::OWNER | flags::REQUIRE_OWNER;
+                if finalize(&mut ops, &foreign, required).is_ok() {
+                    return;
+                }
+                assert_eq!(fs::read(&path).unwrap(), b"data", "{case}");
+            }
+        }
+        let finished = finalize(&mut ops, &meta, flags::TIMES);
+        match expected {
+            Some(expected) => {
+                finished.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), expected, "{case}");
+            }
+            None => {
+                let error = format!("{:#}", finished.unwrap_err());
+                assert!(
+                    error.contains("incomplete in-place write"),
+                    "{case}: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

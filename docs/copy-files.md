@@ -620,9 +620,14 @@ Even a shrinking file can need free space. If syq has to write data into a
 hole in a sparse file, it may need to allocate blocks before it can safely
 shorten the file.
 
-After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
-or `syq rsync --checksum`. An incomplete file can already have the source's
-size and modification time. By default, `syq cp` can skip such a file.
+If a copy with `--in-place=new` fails or is interrupted, run the same command
+again. Until such a file is complete, its size differs from the source's, often
+by a single byte, so syq doesn't take it for finished.
+
+After a failed or interrupted `--in-place=update` or `syq rsync --inplace`, retry
+with `syq cp --compare hash` or `syq rsync --checksum`. An existing file that was
+only partly updated can have the source's size, and also its modification time if
+the source changed moments before. By default, `syq cp` can skip such a file.
 So can `syq rsync` with `-t` or `-a`, and with
 [`--remove-source-files`](rsync-compat.md#remove-source-files) it can then
 delete the source.

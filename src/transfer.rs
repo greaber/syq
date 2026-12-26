@@ -3418,22 +3418,24 @@ pub(crate) fn rerun_advice(args: &Args) -> String {
             _ => "--into instead of --into-new if it has created the target",
         });
     }
-    // Under these, a new file gets its name once it is complete (`in_place_allowed`).
     use crate::cli::{
         CopyCompare,
         IfExists::{Error, ErrorIfDifferent},
         ResultsTarget,
     };
     let if_exists = args.copy_policy.if_exists;
-    let in_place = args.inplace && !matches!(if_exists, Some(Error | ErrorIfDifferent));
-    if in_place && !args.checksum && !args.hash_or_copy {
-        // Such a file can have its size and time already.
-        changes.push(match args.copy_policy.compare {
-            _ if !native => "--checksum to find files that are half written",
-            CopyCompare::Size => {
-                "--compare hash instead of --compare size to find files that are half written"
-            }
-            _ => "--compare hash to find files that are half written",
+    // Under these, no existing file is updated (`in_place_allowed`).
+    let updates =
+        args.copy_policy.in_place_update && !matches!(if_exists, Some(Error | ErrorIfDifferent));
+    // One that keeps its size can already have the source's time, too. A comparison by
+    // size alone updates only files that get another size, and a file gets that, as a
+    // new one does, with its last byte (`write_gate::LastByte`).
+    let by_size = args.copy_policy.compare == CopyCompare::Size;
+    if updates && !by_size && !args.checksum && !args.hash_or_copy {
+        changes.push(if native {
+            "--compare hash to find files that are half written"
+        } else {
+            "--checksum to find files that are half written"
         });
     }
     if matches!(args.output.results, Some(ResultsTarget::File(_))) {
