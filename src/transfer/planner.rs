@@ -386,9 +386,15 @@ impl<'a> PruneWalk<'a> {
         };
     }
 
-    pub(super) fn push(&mut self, mut entry: Entry, root: &[u8], nested: &[PathBytes]) {
+    /// Returns how a source claims this, if both are directories.
+    pub(super) fn push(
+        &mut self,
+        mut entry: Entry,
+        root: &[u8],
+        nested: &[PathBytes],
+    ) -> Option<&'a PathBytes> {
         if entry.path.is_empty() {
-            return;
+            return self.seen.get_key_value(root).map(|(path, _)| path);
         }
         let full = join(root, &entry.path);
         if entry
@@ -398,20 +404,20 @@ impl<'a> PruneWalk<'a> {
         {
             self.recovery_parents
                 .extend(ancestor_prefixes(&full).map(<[u8]>::to_vec));
-            return;
+            return None;
         }
         self.unmatched.remove(&full);
         if nested
             .iter()
             .any(|n| *n == full || path_is_inside(&full, n))
         {
-            return;
+            return None;
         }
-        if let Some(claim) = self.seen.get(&full) {
+        if let Some((path, claim)) = self.seen.get_key_value(&full) {
             if *claim != Claim::Dir && entry.kind == Kind::Dir {
                 self.shielded.insert(full);
             }
-            return;
+            return (*claim == Claim::Dir && entry.kind == Kind::Dir).then_some(path);
         }
         self.entries.push(Extra {
             path: full,
@@ -424,6 +430,7 @@ impl<'a> PruneWalk<'a> {
                 Box::new(entry)
             }),
         });
+        None
     }
 
     pub(super) fn finish_scan(&mut self, root: &[u8]) {
@@ -647,22 +654,18 @@ impl<'a> DeleteWalk<'a> {
                         }
                         entry.path = join(&prefix, &entry.path);
                     }
-                    if entry.kind == Kind::Dir {
-                        let (path, identity) = (join(root, &entry.path), (entry.dev, entry.ino));
-                        let claimed = walk.seen.get_key_value(&path);
-                        if let Some((name, Claim::Dir)) = claimed {
-                            directories.note(identity, name);
-                            if let Some(times) = &mut times {
-                                let (dev, ino) = identity;
-                                let mtime = entry.mtime();
-                                times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
-                            }
-                        }
-                        if directories_read.contains(&identity) {
-                            source_paths.insert(path);
+                    let identity = (entry.dev, entry.ino);
+                    if entry.kind == Kind::Dir && directories_read.contains(&identity) {
+                        source_paths.insert(join(root, &entry.path));
+                    }
+                    let mtime = entry.mtime();
+                    if let Some(name) = walk.push(entry, root, nested) {
+                        directories.note(identity, name);
+                        if let Some(times) = &mut times {
+                            let (dev, ino) = identity;
+                            times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
                         }
                     }
-                    walk.push(entry, root, nested);
                 }
                 Ok(())
             },
