@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import syq
 from support import resolved_temporary_directory
+from syq._callback_io import TransferState
 from syq._callback_runtime import Callbacks
 from syq._stream_batches import Batch, _Transfer
 from syq._stream_channel import receive, send
@@ -104,6 +105,32 @@ class BatchFraming(unittest.TestCase):
                 finally:
                     batch.close()
         asyncio.run(run())
+
+    def test_interrupt_between_scheduling_and_running_a_pipe_callback(self):
+        called = []
+        async def produce(out):
+            called.append(out)
+        endpoint = syq.StreamSource(produce)
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        callbacks = Callbacks({0: syq.MappingEntry(endpoint, "file")}, None, loop=loop)
+        self.addCleanup(callbacks.close, abort=False)
+        state = TransferState()
+        def delayed(coroutine, view):
+            # The control thread receives end while the event loop is busy.
+            callbacks._interrupted = True
+            state.settle("interrupted")
+            return loop.run_until_complete(coroutine)
+        callbacks.wait_async = delayed
+        data, payload = os.pipe()
+        done, commit = os.pipe()
+        os.set_blocking(done, False)
+        with os.fdopen(data, "rb"), os.fdopen(done, "rb") as acknowledgements:
+            callbacks._invoke(endpoint, state, payload, commit)
+            callbacks.raise_error()
+            self.assertTrue(callbacks._interrupted)
+            self.assertEqual(called, [])
+            self.assertEqual(acknowledgements.read(1), b"")
 
     def test_bad_requests_never_invoke_the_callback(self):
         for index, length in [(0, 16385), (1, 0), (0, 0xffffffff)]:

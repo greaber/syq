@@ -190,7 +190,7 @@ class Callbacks:
                         fds = []
                         continue
                     endpoint = self._claim(index, direction)
-                    self._submit(self._descriptor, endpoint, state, *fds)
+                    self._submit(self._invoke, endpoint, state, *fds)
                     fds = []  # Ownership belongs to the callback workers now.
                 finally:
                     for fd in fds:
@@ -223,12 +223,8 @@ class Callbacks:
                 self._threads.append(thread)
             self._work.put((function, args))
 
-    def _descriptor(self, endpoint, state, payload, commit):
-        if self._interrupted or self._cancelled.is_set():
-            os.close(payload)
-            os.close(commit)
-        else:
-            self._invoke(endpoint, state, payload, commit)
+    def accepting(self):
+        return not self._interrupted and not self._cancelled.is_set()
 
     def _worker(self) -> None:
         # A daemon pool scoped to this copy. An uncooperative application
@@ -287,9 +283,14 @@ class Callbacks:
             payload = OwnedPayload(io.FileIO(payload_fd, "wb" if writer else "rb", closefd=True))
             stream = Writer(payload, state) if writer else Reader(payload, state)
             function = endpoint.produce if writer else endpoint.consume
+            if not self.accepting():
+                return
             if _async(function):
                 view = AsyncPayload(stream)
                 async def invoke():
+                    # The worker may have queued this before an interrupt.
+                    if not self.accepting():
+                        raise _TransferError("stream mapping session ended")
                     return await function(view)
                 self.wait_async(invoke(), view)
             else:
@@ -298,7 +299,7 @@ class Callbacks:
                 stream.close()
             else:
                 stream.finish()
-            if not self._cancelled.is_set():
+            if self.accepting():
                 try:
                     os.write(commit_fd, b"C")
                 except BrokenPipeError:

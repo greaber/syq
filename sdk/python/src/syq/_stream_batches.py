@@ -124,8 +124,7 @@ class Batch:
     def accepting(self):
         # Check again when a queued worker or task actually starts. The
         # control thread can receive an interrupted end in the meantime.
-        return not (self._stopping or self._closed or self.owner._interrupted
-                    or self.owner._cancelled.is_set())
+        return not self._stopping and not self._closed and self.owner.accepting()
 
     async def _receive(self, reader):
         while True:
