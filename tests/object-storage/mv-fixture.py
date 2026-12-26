@@ -350,7 +350,7 @@ def mv_case(s3):
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
-    assert b'kept 1 entry added, replaced or moved in the sources during the move' in result.stderr, result.stderr
+    assert b'kept 1 entry added, changed, replaced or moved in the sources during the move' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
     # An object that the listing of the copy leaves out is not copied, and stays.
     # So does the marker of a prefix, although the copy also lists what that

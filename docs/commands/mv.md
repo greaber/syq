@@ -111,21 +111,26 @@ it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
 A renamed directory takes along whatever it holds at that moment. In the
-sources that syq copies, files and directories stay where they are if they are
-added while the move runs or replaced on a filesystem with a different file type
-or inode. They also stay if they were away, or another file was in their place,
-when syq copied the sources. So does every directory that holds one. When it
-finishes, syq says how many of them it came across and names the first 20. The
-copy may or may not have taken them. A file changed in place during the copy, a
-same-kind filesystem replacement that reuses the same inode, one that takes a
-file's place in the instant before it is removed, or an S3 object overwritten at
-the same key is still removed. So is a file, a symlink, or what a directory
-holds, if something else takes its place just for the moment in which syq reads
-it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as
-SSHFS can give a file another inode number at any time. There, syq goes by the
-name, size and modification time of a file and by the name of a directory, and
-misses that another one like it has taken its place. Don't change files while a
-move runs.
+sources that syq copies, files stay where they are if they are added, written to
+or replaced while the move runs, and directories and symlinks if they are added
+or replaced. They also stay if they were away, or another file was in their
+place, when syq copied the sources. So does every directory that holds one. When
+it finishes, syq says how many of them it came across and names the first 20. The
+copy may have taken them as they were before, as they are now, or not at all.
+
+syq looks at each file once more right before it removes it, and goes by the inode
+number, the size and the modification time. It misses a change that leaves these
+as they were: new permissions or extended attributes, a program that sets the old
+time again or that writes through a memory map, and what another computer wrote
+if a network mount does not show it yet. It also misses what happens in the
+instant between that look and the removal, a directory or symlink whose
+replacement got the same inode number, and something that takes the place of a
+file, a symlink, or what a directory holds just for the moment in which syq reads
+it. USB sticks and memory cards (FAT and exFAT) and FUSE filesystems such as SSHFS
+can give a file another inode number at any time. There, syq goes without that,
+and by the name of a directory, and misses that another one like it has taken its
+place. An S3 object overwritten at the same key is still removed. So don't change
+files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.
