@@ -9,6 +9,7 @@ as if the runner had joined another network. Nobody tells either end. syq finds
 out by itself: downloads finish over new connections, and uploads bring everything
 over and then say how to finish the copy.
 """
+import os
 import re
 import subprocess
 import tempfile
@@ -23,6 +24,8 @@ LIMITS = ["--resource-limits", "bandwidth=256"]
 AWAY_SECONDS = 25
 ADVICE = ("syq: the connection to destination was lost before the copy was finished. "
           "Run the same command again: it goes on where this one stopped.")
+# syq makes the connections for OpenSSH itself, for which the lab's script stands in.
+ENVIRONMENT = {**os.environ, "SYQ_TEST_SSH_SCRIPT": "1"}
 ROUTES = {"udp": [], "tcp": ["--no-udp"], "ssh": ["--no-tcp"]}
 
 # Both run as root on the destination.
@@ -67,7 +70,7 @@ class Copy:
         self.output = tempfile.TemporaryFile()
         self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
                                         stdout=self.output, stderr=self.output,
-                                        start_new_session=True)
+                                        env=ENVIRONMENT, start_new_session=True)
 
     def text(self):
         self.output.seek(0)
@@ -89,7 +92,7 @@ class Copy:
             assert status == 1, (self.name, status)
             assert text.rstrip().endswith(ADVICE), self.name
             started = time.monotonic()
-            print(lab.run(*self.command, timeout=60), flush=True)
+            print(lab.run(*self.command, timeout=60, env=ENVIRONMENT), flush=True)
             print(f"The second run took {time.monotonic() - started:.1f} s", flush=True)
         else:
             assert status == 0, (self.name, status)
