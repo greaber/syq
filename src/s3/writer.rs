@@ -44,8 +44,17 @@ pub(super) struct Writer {
     file: Arc<File>,
     size: u64,
     parallel_ranges: bool,
+    sparse: bool,
 }
 impl Writer {
+    /// Direct writes require aligned buffers and lengths. Keep sparse writes
+    /// on the buffered queue so that retries also clear earlier data in order.
+    pub fn sparse(file: Arc<File>, size: u64) -> Result<Self> {
+        let mut writer = Self::with_readback(file, size, true)?;
+        writer.sparse = true;
+        Ok(writer)
+    }
+
     pub fn with_readback(file: Arc<File>, size: u64, readback: bool) -> Result<Self> {
         let direct = if readback {
             None
@@ -69,6 +78,7 @@ impl Writer {
             file,
             size,
             parallel_ranges: false,
+            sparse: false,
         })
     }
     /// As on a disk that stays behind, with this much room for a copy.
@@ -126,6 +136,7 @@ impl Writer {
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
             let file = self.file.clone();
+            let sparse = self.sparse;
             #[cfg(target_os = "linux")]
             let early = self.early.clone();
             // Queue at most 1 MiB per destination, including when parallel
@@ -146,7 +157,12 @@ impl Writer {
                                 Message::Write(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
                                     let length = bytes.len() as u64;
-                                    if let Err(e) = file.write_all_at(&bytes, offset) {
+                                    let written = if sparse {
+                                        crate::sparse::write_at(&file, &bytes, offset, true)
+                                    } else {
+                                        file.write_all_at(&bytes, offset)
+                                    };
+                                    if let Err(e) = written {
                                         error = Some(e);
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
@@ -220,6 +236,11 @@ impl Writer {
     pub async fn write_batch(&self, mut bytes: Vec<bytes::Bytes>, offset: u64) -> Result<()> {
         if bytes.len() == 1 {
             return self.write(bytes.pop().unwrap(), offset).await;
+        }
+        if self.sparse {
+            // A filesystem block can span many response fragments. Scan
+            // them together, bounded by the same batch size as dense writes.
+            return self.write(bytes.concat().into(), offset).await;
         }
         self.sender()
             .send(Message::WriteBatch(bytes, offset))
@@ -1097,6 +1118,25 @@ impl Drop for Aligned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sparse_writes_keep_unaligned_neighbors_even_above_the_direct_io_threshold() {
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let size = 1 << 30;
+        file.set_len(size).unwrap();
+        let writer = Writer::sparse(file.clone(), size).unwrap();
+        assert!(!writer.direct());
+        let start = size - 32768;
+        writer.write(vec![9; 16384].into(), start).await.unwrap();
+        let fragments = vec![vec![0; 3011].into(), vec![0; 13371].into()];
+        writer.write_batch(fragments, start + 1).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut bytes = [0; 16384];
+        file.read_exact_at(&mut bytes, start).unwrap();
+        assert_eq!((bytes[0], bytes[16383]), (9, 9));
+        assert!(bytes[1..16383].iter().all(|&b| b == 0));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_alignment_probe_leaves_the_file_as_it_was() {

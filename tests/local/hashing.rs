@@ -1373,9 +1373,7 @@ fn copy_tree_command(t: &Tmp, remote: bool, flags: &str, extra: &[&str]) -> Comm
 
 #[test]
 fn hash_keeps_matching_files_and_rewrites_only_those_that_differ() {
-    // Remote copies, and same-machine ones that reuse blocks, compare files
-    // in groups. Same-machine copies without block reuse compare each file
-    // on its own, stopping at its first difference.
+    // All compare small files in groups.
     for (remote, extra) in [(false, &[][..]), (false, &["--no-W"]), (true, &[])] {
         let t = Tmp::new();
         let inodes = equal_metadata_tree(&t, 4);
@@ -1387,19 +1385,380 @@ fn hash_keeps_matching_files_and_rewrites_only_those_that_differ() {
             let now = fs::metadata(t.path(&format!("dst/same{n}"))).unwrap().ino();
             assert_eq!(now, *inode, "{case} same{n}");
         }
-        let grouped = remote || !extra.is_empty();
         let observed = tuning_observed(&out);
-        assert_eq!(
-            observed["compared_files"],
-            if grouped { 8 } else { 0 },
-            "{case}"
-        );
-        assert_eq!(
-            observed["kept_files"],
-            if grouped { 4 } else { 0 },
-            "{case}"
-        );
+        assert_eq!(observed["compared_files"], 8, "{case}");
+        assert_eq!(observed["kept_files"], 4, "{case}");
         assert_eq!(observed["range_requests"], 0, "{case}");
+    }
+}
+
+/// On the same machine a group only finds the files to keep. Whatever else
+/// becomes of a file is as if it had been compared on its own.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_local_files_fare_in_groups_as_they_do_alone() {
+    let copy = |alone: bool, extra: &[&str]| {
+        let t = Tmp::new();
+        let both = |name: &str, source: &[u8], destination: &[u8], mode: u32| {
+            for (side, data, mode, time) in [
+                ("src", source, 0o644, 1_600_000_000),
+                ("dst", destination, mode, 1_500_000_000),
+            ] {
+                let path = t.path(&format!("{side}/{name}"));
+                write(&path, data);
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                set_mtime(&path, time);
+            }
+        };
+        let limit = 64 << 10;
+        both("same", &prng(limit, 1), &prng(limit, 1), 0o600);
+        both("larger", &prng(limit + 1, 2), &prng(limit + 1, 2), 0o600);
+        both("differs", &prng(3000, 3), &prng(3000, 4), 0o600);
+        both("empty", b"", b"", 0o600);
+        both("linked", b"linked", b"linked", 0o600);
+        fs::hard_link(t.path("dst/linked"), t.path("other-name")).unwrap();
+        both("unreadable", b"the same", b"the same", 0);
+        both("unreadable-differs", b"one", b"two", 0);
+        both("no-source", b"the same", b"the same", 0o600);
+        let no_source = t.path("src/no-source");
+        fs::set_permissions(&no_source, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let inode = |name: &str| fs::metadata(t.path(&format!("dst/{name}"))).unwrap().ino();
+        let names = ["same", "larger", "differs", "empty", "linked"];
+        let before = names.map(inode);
+        let mut command = copy_tree_command(&t, false, "-rtc", extra);
+        command.args(["-p", "-v"]);
+        if alone {
+            command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
+        }
+        let out = command.run().unwrap();
+        let observed = tuning_observed(&out);
+        let kept: Vec<_> = std::iter::zip(names, before)
+            .filter(|&(name, before)| inode(name) == before)
+            .map(|(name, _)| name)
+            .collect();
+        let files = names.map(|name| {
+            let path = t.path(&format!("dst/{name}"));
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(read(&path), read(&t.path(&format!("src/{name}"))), "{name}");
+            (metadata.mode(), metadata.mtime())
+        });
+        assert_eq!(read(&t.path("other-name")), b"linked");
+        assert!(partial_files(&t.path("dst")).is_empty());
+        let mut messages: Vec<_> = stderr_of(&out)
+            .lines()
+            .filter(|line| line.contains("readable") || line.contains("no-source"))
+            .map(str::to_owned)
+            .collect();
+        messages.sort();
+        let mut listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| names.contains(line))
+            .map(str::to_owned)
+            .collect();
+        listed.sort();
+        // All but the larger one, and the one with another name, which is
+        // replaced whatever it holds.
+        let grouped = if alone { 0 } else { 6 };
+        assert_eq!(observed["compared_files"], grouped, "{observed}");
+        assert_eq!(observed["small_batches"], 0, "{observed}");
+        (
+            out.status.code(),
+            observed["local_whole_files"].clone(),
+            (kept, files, messages, listed),
+        )
+    };
+    for extra in [&[][..], &["--inplace"], &["-H"]] {
+        let grouped = copy(false, extra);
+        assert_eq!(grouped, copy(true, extra), "{extra:?}");
+        let (kept, ..) = &grouped.2;
+        assert!(kept.starts_with(&["same", "larger"]), "{kept:?}");
+    }
+}
+
+/// A file that changes between its comparison and its being kept is compared
+/// again.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_file_written_after_its_comparison_is_copied() {
+    for side in ["src", "dst"] {
+        let t = Tmp::new();
+        for n in 0..3 {
+            for side in ["src", "dst"] {
+                write(&t.path(&format!("{side}/file{n}")), &prng(5000, n));
+            }
+            set_mtime(&t.path(&format!("dst/file{n}")), 1);
+        }
+        let (ready, go_on) = (t.path("hashed"), t.path("continue"));
+        let mut child = copy_tree_command(&t, false, "-ac", &["--performance-tuning=workers=1"])
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &go_on)
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the comparison");
+        write(&t.path(&format!("{side}/file1")), &prng(5000, 10));
+        release_confinement_barrier(&go_on);
+        assert!(child.wait().unwrap().success(), "{side}");
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+    }
+}
+
+/// The source of a small local file is looked at again once the receiver has
+/// kept the file. One that was written until then is copied, and a move leaves
+/// it where it is and says so.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
+    for verb in ["cp", "mv"] {
+        let t = Tmp::new();
+        for name in ["file", "other"] {
+            for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+                write(&t.path(&format!("{side}/{name}")), b"the same");
+                set_mtime(&t.path(&format!("{side}/{name}")), time);
+            }
+        }
+        let (ready, go_on) = (t.path("compared"), t.path("continue"));
+        // Both directories exist, so a move copies the files.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args([verb, "--no-progress", "--compare", "hash"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &go_on)
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "a comparison that matched");
+        for name in ["file", "other"] {
+            write(&t.path(&format!("src/{name}")), b"written since");
+        }
+        release_confinement_barrier(&go_on);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{verb}: {out:?}");
+        for name in ["file", "other"] {
+            for side in ["src", "dst"] {
+                let contents = read(&t.path(&format!("{side}/{name}")));
+                assert_eq!(contents, b"written since", "{verb}: {side}/{name}");
+            }
+        }
+        let kept = stderr_of(&out).contains("syq mv: kept 2 entries added, changed,");
+        assert_eq!(kept, verb == "mv", "{out:?}");
+    }
+}
+
+/// Compare `src/changes` and `src/stays`, which have the contents of the files
+/// they would replace, in a group. Call `change` once the group has read both,
+/// and again while `stays` is being kept.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn compare_group_while(t: &Tmp, args: &[&str], change: impl Fn(&str)) {
+    for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+        for name in ["changes", "stays"] {
+            write(&t.path(&format!("{side}/{name}")), b"unchanged");
+            set_mtime(&t.path(&format!("{side}/{name}")), time);
+        }
+    }
+    let barriers = ["SOURCE_RECHECK", "SMALL_COMPARED"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["cp", "--no-progress", "--compare", "hash"])
+        .arg("--performance-tuning=workers=1")
+        .args(args)
+        .args(["--into", &t.s("dst")]);
+    for barrier in barriers {
+        for (end, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
+            command.env(
+                format!("SYQ_TEST_{barrier}_{end}_FILE"),
+                t.path(&format!("{barrier}-{file}")),
+            );
+        }
+    }
+    let mut child = command.stderr(Stdio::piped()).start().unwrap();
+    for barrier in barriers {
+        let ready = t.path(&format!("{barrier}-ready"));
+        wait_for_confinement_marker(&mut child, &ready, barrier);
+        change(barrier);
+        release_confinement_barrier(&t.path(&format!("{barrier}-continue")));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// A small local source that changes while its group is compared, and again
+/// before the group is through, takes one more attempt, not two. One that has
+/// another size is copied as well.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
+    for contents in [&b"rewritten"[..], b"written longer"] {
+        let t = Tmp::new();
+        let args = ["--srcs-in", &t.s("src"), "--results", &t.s("results")];
+        compare_group_while(&t, &args, |barrier| {
+            let time = 1_600_000_001 + i64::from(barrier == "SMALL_COMPARED");
+            write(&t.path("src/changes"), contents);
+            set_mtime(&t.path("src/changes"), time);
+        });
+        assert_eq!(read(&t.path("dst/changes")), contents);
+        let results = fs::read_to_string(t.path("results")).unwrap();
+        let attempts: Vec<_> = results
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "operation_result")
+            .map(|record| record["attempts"].as_u64().unwrap())
+            .collect();
+        let resized = contents.len() != b"unchanged".len();
+        assert_eq!(attempts, [if resized { 3 } else { 2 }], "{results}");
+    }
+}
+
+/// A group that finds another file at a source's name leaves it to a comparison
+/// and copy of its own. They read the new file, though it has the old one's size
+/// and time by then, and never the old one the group had open.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_replaced_after_its_group_read_it_is_copied() {
+    let t = Tmp::new();
+    // With a limit the copy reads the source, and is not left to the kernel.
+    let limit = "--resource-limits=bandwidth=1G";
+    compare_group_while(&t, &["--srcs-in", &t.s("src"), limit], |barrier| {
+        let mut time = 1_600_000_000;
+        if barrier == "SOURCE_RECHECK" {
+            write(&t.path("new"), b"the other");
+            fs::rename(t.path("new"), t.path("src/changes")).unwrap();
+            time += 1;
+        }
+        set_mtime(&t.path("src/changes"), time);
+    });
+    assert_eq!(read(&t.path("dst/changes")), b"the other");
+}
+
+/// A source that goes to more places than one group takes is replaced between
+/// two groups. The second one compares the file that has the name by then.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_replaced_between_its_groups_is_copied() {
+    let t = Tmp::new();
+    let mut pairs = String::new();
+    for i in 0..17 {
+        write(&t.path(&format!("dst/{i}")), b"unchanged");
+        set_mtime(&t.path(&format!("dst/{i}")), 1_500_000_000);
+        pairs += &entry_line("changes", &i.to_string(), None);
+    }
+    write(&t.path("pairs"), pairs.as_bytes());
+    let args = ["-C", &t.s("src"), "--mapping", &t.s("pairs")];
+    compare_group_while(&t, &args, |barrier| {
+        if barrier == "SOURCE_RECHECK" {
+            write(&t.path("new"), b"the other");
+            set_mtime(&t.path("new"), 1_600_000_000);
+            fs::rename(t.path("new"), t.path("src/changes")).unwrap();
+        }
+    });
+    let copied = (0..17).filter(|i| read(&t.path(&format!("dst/{i}"))) == b"the other");
+    assert_eq!(copied.count(), 1);
+}
+
+/// The second look at the sources of kept files fails for all if one that was
+/// named by itself is gone. Then each is looked at on its own, and the other
+/// names of a file are still linked to it.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_vanished_source_does_not_cost_its_neighbours_their_hard_links() {
+    let t = Tmp::new();
+    for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+        for name in ["a", "b", "vanishes"] {
+            write(&t.path(&format!("{side}/{name}")), b"the same");
+            set_mtime(&t.path(&format!("{side}/{name}")), time);
+        }
+    }
+    fs::remove_file(t.path("src/b")).unwrap();
+    fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+    let (ready, go_on) = (t.path("compared"), t.path("continue"));
+    let mut child = compat_command()
+        .args(["-acH", "--performance-tuning=workers=1", "--no-progress"])
+        .args(["a", "b", "vanishes"].map(|name| t.path("src").join(name)))
+        .arg(t.path("dst"))
+        .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &go_on)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "a comparison that matched");
+    fs::remove_file(t.path("src/vanishes")).unwrap();
+    release_confinement_barrier(&go_on);
+    let out = child.wait_with_output().unwrap();
+    let errors = stderr_of(&out);
+    let of = |name: &str| fs::metadata(t.path(&format!("dst/{name}"))).unwrap();
+    assert_eq!(of("a").ino(), of("b").ino(), "{errors}");
+    assert_eq!(of("a").mtime(), 1_600_000_000);
+    assert!(!out.status.success());
+    let failed = errors.lines().filter(|line| line.contains("vanish"));
+    assert_eq!(failed.count(), 1, "{errors}");
+    assert!(!errors.contains("hardlink"), "{errors}");
+}
+
+/// Between two network mounts a group would wait for one side after the other.
+/// With `--existing`, nothing tells what the destination is on.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_files_between_two_network_mounts_are_compared_alone() {
+    let grouped = |options: &[&str], mounts: &[&str]| {
+        let t = Tmp::new();
+        equal_metadata_tree(&t, 2);
+        let mut command = copy_tree_command(&t, false, "-ac", options);
+        command.envs(mounts.iter().map(|mount| (mount, "1")));
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        match tuning_observed(&out)["compared_files"].as_u64() {
+            Some(0) => false,
+            Some(4) => true,
+            other => panic!("{options:?} {mounts:?}: {other:?}"),
+        }
+    };
+    let (source, destination) = ("SYQ_TEST_NETWORK_SOURCE", "SYQ_TEST_NETWORK_FILESYSTEM");
+    for options in [&[][..], &["--existing"], &["--inplace"]] {
+        assert!(!grouped(options, &[source, destination]), "{options:?}");
+        assert_eq!(grouped(options, &[source]), options != ["--existing"]);
+        // Nothing tells which tmpfs or overlayfs this is, as with some mounts.
+        let unknown = [libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32];
+        if !unknown.contains(&file_system_magic(&Tmp::new().0)) {
+            assert!(grouped(options, &[destination]), "{options:?}");
+        }
+    }
+}
+
+/// Only what was found to differ is replaced without another look.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_match_that_cannot_be_opened_again_is_not_replaced() {
+    let t = Tmp::new();
+    for side in ["src", "dst"] {
+        write(&t.path(&format!("{side}/file")), b"the same");
+    }
+    let file = t.path("dst/file");
+    set_mtime(&file, 1);
+    let (ready, go_on) = (t.path("hashed"), t.path("continue"));
+    let mut child = copy_tree_command(&t, false, "-ac", &[])
+        .env("SYQ_TEST_SMALL_HASHED_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &go_on)
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the comparison");
+    let inode = fs::metadata(&file).unwrap().ino();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // Whoever may read everything keeps the file.
+    let readable = File::open(&file).is_ok();
+    release_confinement_barrier(&go_on);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.success(), readable, "{out:?}");
+    let now = fs::metadata(&file).unwrap();
+    assert_eq!(now.ino(), inode);
+    assert_eq!(now.mode() & 0o777 == 0, !readable);
+    if !readable {
+        let errors = stderr_of(&out);
+        assert!(
+            errors.contains("file: hash retained equality window: "),
+            "{errors}"
+        );
     }
 }
 

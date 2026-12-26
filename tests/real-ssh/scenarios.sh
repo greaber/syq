@@ -2466,6 +2466,10 @@ continue_after_receiving
 python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
 # The cases from here on run in another lab.
+printf 'case: copies outlast an interruption and notice a lost network\n'
+python3 /usr/local/libexec/syq-test-lost-network.py
+
+# The cases from here on run in another lab.
 printf 'case: source coordinator with constrained agent and restricted destination\n'
 continue_after_receiving
 make_tree source /tmp/syq-real-ssh/direct-source direct
@@ -3112,6 +3116,47 @@ test "$route_status" -ne 0
 ssh destination 'test ! -e /tmp/syq-real-ssh/no-route-destination'
 
 # The cases from here on run in another lab.
+printf 'case: snapshot references belong to the SSH destination\n'
+continue_after_receiving
+snapshot_source=/tmp/syq-snapshot-source
+mkdir -p "$snapshot_source"
+printf 'unchanged\n' >"$snapshot_source/match"
+printf 'private\n' >"$snapshot_source/private"
+chmod 0644 "$snapshot_source/match"
+chmod 0600 "$snapshot_source/private"
+syq cp --copy-metadata=permissions,mtime --srcs-in "$snapshot_source" --to source --into snapshot-source
+syq cp --copy-metadata=permissions,mtime --srcs-in "$snapshot_source" --to destination --into 'previous copy'
+ssh destination 'chmod 0644 "previous copy/private"'
+syq cp --copy-metadata=permissions,mtime --srcs-in "$snapshot_source" --to destination \
+    --link-dest 'previous copy' --dedupe --into snapshot-push
+syq cp --no-tcp --from destination --srcs-in snapshot-push --into /tmp/syq-snapshot-pull \
+    --link-dest "$snapshot_source" --copy-metadata=permissions,mtime
+test "$snapshot_source/match" -ef /tmp/syq-snapshot-pull/match
+
+# The default direct copy has no approval to use the other directory.
+if syq cp --from source --srcs-in snapshot-source --to destination \
+    --link-dest 'previous copy' --into snapshot-restricted; then
+    echo 'a restricted destination accepted a snapshot directory' >&2
+    exit 1
+fi
+for coordinator in src dst local; do
+    if [ "$coordinator" = local ]; then set --; else set -- --peer-auth broker; fi
+    syq cp --no-tcp --coordinate-at "$coordinator" "$@" --copy-metadata=permissions,mtime \
+        --from source --srcs-in snapshot-source --to destination --into "snapshot-$coordinator" \
+        --link-dest='~/previous copy' --dedupe
+done
+ssh destination sh -s <<'CHECK_SNAPSHOTS'
+set -eu
+test ! -e snapshot-restricted
+test "$(stat -c %a 'previous copy/private')" = 644
+for directory in snapshot-push snapshot-src snapshot-dst snapshot-local; do
+    test "$directory/match" -ef 'previous copy/match'
+    test ! "$directory/private" -ef 'previous copy/private'
+    cmp "$directory/private" 'previous copy/private'
+    test "$(stat -c %a "$directory/private")" = 600
+done
+CHECK_SNAPSHOTS
+
 printf 'case: destination coordinator with the reversed constrained-agent edge\n'
 continue_after_receiving
 make_tree source /tmp/syq-real-ssh/pull-source pull

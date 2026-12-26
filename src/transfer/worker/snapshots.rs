@@ -1,5 +1,5 @@
 //! Few requests for a copy with `--link-dest`. A worker looks up many files
-//! at once in the earlier snapshots, which are on its own machine, and holds
+//! at once in the earlier snapshots on the receiver, and holds
 //! the ones that match open. Then it checks all their sources again with one
 //! request, which for a download is one round trip, and links them. The files
 //! without a match are copied as they would be without `--link-dest`.
@@ -16,9 +16,9 @@ use crate::transfer::publication::{source_recheck_reply, source_recheck_request}
 /// the others waiting for seconds.
 const LOCAL_GROUP_FILES: usize = 64;
 
-/// How often to look again after a snapshot file changed just before the link.
-/// The contents are compared then, whatever the copy goes by otherwise: that the
-/// file got or lost a name can hide another change. After that it is copied.
+/// How often to look again after the source or snapshot file changed just
+/// before the link. A change to the snapshot itself also requires comparing
+/// contents. After that the file is copied.
 pub(super) const SNAPSHOT_RETRIES: usize = 3;
 
 /// Wait while matching snapshot files are held, for a test to change them.
@@ -50,11 +50,13 @@ enum Probe {
 struct Claimed {
     idx: usize,
     probe: Probe,
+    /// The source fingerprint used for the most recent lookup.
+    source: FileFingerprint,
     /// Earlier copies may have left partials of it.
     partials: bool,
     /// Snapshot files that were reserved for it and did not match after all.
     ruled_out: Vec<(u64, u64)>,
-    /// How often its snapshot file changed just before the link.
+    /// How often either file changed just before the link.
     changes: usize,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
@@ -66,7 +68,6 @@ impl Worker {
     /// replaced for its metadata, keeps the per-file path.
     pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
-            || self.opts.dst_remote
             || self.opts.restricted_receiver
             || self.opts.dry_run
             || self.opts.src_remote && !self.src.supports_request_pipelining()
@@ -93,12 +94,13 @@ impl Worker {
     }
 
     /// Whether an earlier snapshot no longer matters to how the file is
-    /// copied: there is none, or it has nothing to link. `--dedupe` still
-    /// has to share the finished file's contents with a snapshot file, which
-    /// only the per-file path does.
+    /// copied. Only the per-file path can share extents with an older
+    /// version, but a lookup that found no blocks leaves nothing to share.
     pub(super) fn past_snapshots(&self, jobs: &crate::sched::Jobs, idx: usize) -> bool {
         !self.opts.snapshots.enabled()
-            || (jobs.has_looked_up_snapshot(idx) && !self.opts.snapshots.dedupe)
+            || (jobs.has_looked_up_snapshot(idx)
+                && (!self.opts.snapshots.dedupe
+                    || !(jobs.has_older_snapshot(idx) || jobs.has_changed_snapshot(idx))))
     }
 
     /// Claim files near `idx`, link those with a match in a snapshot, and
@@ -132,21 +134,22 @@ impl Worker {
         self.sched.return_comparison_peers(&others);
         // The receiver opens the directory of files that follow each other once.
         let mut files: Vec<_> = std::iter::once(idx).chain(siblings).collect();
-        {
+        let mut files: Vec<_> = {
             let jobs = self.sched.jobs.lock().unwrap();
             files.sort_by_cached_key(|&idx| jobs[idx].dst());
-        }
-        let mut files: Vec<_> = files
-            .into_iter()
-            .map(|idx| Claimed {
-                idx,
-                probe: Probe::Lookup,
-                partials: false,
-                ruled_out: Vec::new(),
-                changes: 0,
-                hash: None,
-            })
-            .collect();
+            files
+                .into_iter()
+                .map(|idx| Claimed {
+                    idx,
+                    source: jobs[idx].entry.fingerprint(),
+                    probe: Probe::Lookup,
+                    partials: false,
+                    ruled_out: Vec::new(),
+                    changes: 0,
+                    hash: None,
+                })
+                .collect()
+        };
         // No later request on these connections may come between holding a
         // snapshot file and linking it.
         let mut result = self.settle_publications(true);
@@ -321,7 +324,7 @@ impl Worker {
             let mut bytes = 0usize;
             for (file, reserved) in &files {
                 let job = self.job(file.idx);
-                let mut plan = self.snapshot_plan(file.idx, &job);
+                let mut plan = self.snapshot_plan(file.idx, &job, file.source);
                 plan.hash = file.hash.clone();
                 let lookup = SnapshotLookup {
                     path: job.dst(),
@@ -530,13 +533,20 @@ impl Worker {
             }
             let mut unchanged = Vec::new();
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
-                match found {
-                    // Copying it finds the change again, and retries.
-                    Ok(now) if self.opts.source_changed(&job.entry, now.as_ref()) => {
+                match found.map(|now| self.snapshot_source(&job, now, &mut file.source)) {
+                    Ok(SnapshotSource::Unchanged) => unchanged.push((file, job)),
+                    Ok(SnapshotSource::LookAgain) if file.changes < SNAPSHOT_RETRIES => {
+                        file.changes += 1;
+                        file.hash = None;
+                        file.ruled_out.clear();
+                        file.probe = Probe::Lookup;
+                    }
+                    // Copy it separately. The held file can still supply blocks.
+                    Ok(_) => {
+                        self.note_older_snapshot(file.idx, true);
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
-                    Ok(_) => unchanged.push((file, job)),
                     Err(error) => {
                         self.file_error(file.idx, error)?;
                         file.probe = Probe::Settled;

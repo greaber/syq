@@ -3494,6 +3494,7 @@ impl FsOps {
             | Request::PrepareDestinationPath { .. }
             | Request::RestoreDestinationPath
             | Request::RegisterSourceRoots { .. }
+            | Request::RegisterSnapshots(_)
             | Request::CreateOperatorDirectory { .. }
             | Request::AnchorDestination { .. }
             | Request::PrepareDestination { .. }

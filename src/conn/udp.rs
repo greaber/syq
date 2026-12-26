@@ -782,7 +782,7 @@ impl Replaceable {
     fn over_ssh(route: Arc<UdpRoute>, conn: &RemoteConn) -> Result<Self> {
         let carried = conn.observation.carried.clone();
         let carried = move || Some(carried.load(Ordering::Relaxed));
-        let ssh = conn.child.as_ref().map(std::process::Child::id);
+        let ssh = conn.child.as_ref().map(|ssh| ssh.id());
         // A receiving connection has no child process per worker. End just
         // this channel on its shared login when the trial goes back to UDP.
         let channel = conn

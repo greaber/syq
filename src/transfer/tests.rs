@@ -1,6 +1,59 @@
 use super::*;
 use crate::sched::tests::test_job as pipeline_job;
 
+/// Not every command finishes its copy when it runs again.
+#[test]
+fn an_unfinished_copy_says_how_to_finish_it() {
+    let advice = |command: &str| {
+        let argv: Vec<_> = command.split(' ').map(std::ffi::OsString::from).collect();
+        rerun_advice(&Args::parse_args(&argv).unwrap())
+    };
+    for command in [
+        "cp --srcs-in src --to box --into dst",
+        "cp --from box src --as dst --if-exists=error-if-different --prune",
+        "rsync -a src box:dst",
+        // These find half-written files.
+        "cp src --to box --into dst --in-place=new --hash-or-copy",
+        "cp src --to box --into dst --in-place=new --compare hash",
+        // This has new files get their names only when they are complete.
+        "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
+        "cp src --to box --into dst --results-fd 9",
+    ] {
+        let expected = "Run the same command again: it goes on where this one stopped.";
+        assert_eq!(advice(command), expected, "{command}");
+    }
+    for (command, expected) in [
+        (
+            "cp src --to box --as-new dst",
+            &["--as instead of --as-new"][..],
+        ),
+        (
+            "cp src --to box --into dst --if-exists=error",
+            &["#resume-an-interrupted-copy"],
+        ),
+        (
+            "cp src --to box --into dst --in-place=new",
+            &["--compare hash"],
+        ),
+        ("rsync -a --inplace src box:dst", &["--checksum"]),
+        // By its size alone, a half-written file would be taken for a complete one.
+        (
+            "cp src --to box --into-new dst --in-place=new --compare=size --results r",
+            &[
+                "--into instead of --into-new",
+                "--compare hash instead of --compare size",
+                "another file for --results",
+            ],
+        ),
+    ] {
+        let advice = advice(command);
+        for expected in expected {
+            assert!(advice.contains(expected), "{command}: {advice}");
+        }
+        assert!(!advice.contains("the same command"), "{command}: {advice}");
+    }
+}
+
 #[test]
 fn command_hints_only_supply_exact_operands() {
     for name in [
@@ -689,6 +742,7 @@ fn pipeline_worker(
         symlink_times: std::sync::atomic::AtomicBool::new(true),
         inplace: false,
         same_host: false,
+        same_machine: false,
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
@@ -801,7 +855,8 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
         worker.in_place_group_limit(),
         compact.0.min(MAX_DIFFERING_FILE_BYTES)
     );
-    Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
+    Arc::get_mut(&mut worker.opts).unwrap().transfer_strategy =
+        crate::cli::TransferStrategy::WholeFile;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
     // Compact windows change the group budget but keep the per-file limit.
@@ -4382,6 +4437,66 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     sched.jobs.lock().unwrap()[idx].compare_per_file = true;
     assert!(!worker.fast_eligible(idx));
     assert!(!worker.compare_candidate(idx));
+}
+
+#[test]
+fn small_files_on_one_machine_are_compared_in_groups_unless_both_sides_are_slow() {
+    let limit = 64 << 10;
+    for (size, between_mounts, grouped) in [
+        (limit, false, true),
+        (limit + 1, false, false),
+        (limit, true, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let sched = differing_jobs(temp.path(), &[("file", size, 0..1)]);
+        assert!(matches!(sched.next(), Item::File(0)));
+        sched.between_mounts.store(between_mounts, Relaxed);
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.checksum) = (true, true);
+        assert_eq!(
+            worker.compare_candidate(0),
+            grouped,
+            "{size} {between_mounts}"
+        );
+        // One that differs is copied in the kernel, and not in a batch.
+        sched.jobs.lock().unwrap()[0].compared = true;
+        assert!(!worker.compare_candidate(0) && !worker.fast_eligible(0));
+    }
+}
+
+/// The first worker can take files before the others have started. It leaves
+/// them most, and has the destination go on while it reads the source.
+#[test]
+fn a_worker_on_one_machine_compares_few_files_at_a_time_in_several_groups() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let names: Vec<String> = (0..200).map(|n| format!("file{n}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&name[..], 100, 0..0)).collect();
+    let sched = differing_jobs(temp.path(), &files);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    (opts.same_host, opts.checksum) = (true, true);
+    worker.fast_batch_files = FAST_BATCH_FILES;
+    worker.gate = Gate::new(1);
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: true,
+        most: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&temp.path().join("target"));
+    let (sent, groups) = std::sync::mpsc::channel();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if let Request::HashExistingBatch { files, .. } = &request {
+                sent.send(files.len()).unwrap();
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(groups.try_iter().collect::<Vec<_>>(), [16; 4]);
 }
 
 #[test]
@@ -15072,6 +15187,21 @@ fn snapshot_pull_checks_matches_together_and_copies_the_others_together() {
 }
 
 #[test]
+fn snapshot_dedupe_batches_uploads_with_nothing_to_share() {
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(5);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = false;
+    opts.dst_remote = true;
+    opts.snapshots.dedupe = true;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcde", "link ab", "write cde"]
+    );
+}
+
+#[test]
 fn snapshot_pull_links_what_the_receiver_can_hold_before_looking_further() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(5);
     let mut held = 0;
@@ -15517,6 +15647,7 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.restricted_source = true,
         |o| o.hardlinks = true,
         |o| o.sparse = true,
+        |o| o.dst_remote = true,
         // A local copy.
         |o| {
             o.src_remote = false;
@@ -15525,13 +15656,8 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
     ] {
         assert!(candidate(set));
     }
-    for set in [
-        (|o| o.restricted_receiver = true) as fn(&mut Opts),
-        |o| o.dst_remote = true,
-        |o| o.dry_run = true,
-    ] {
-        assert!(!candidate(set));
-    }
+    assert!(!candidate(|o| o.restricted_receiver = true));
+    assert!(!candidate(|o| o.dry_run = true));
     // An existing file that is kept for its size and time, or may be once it
     // has been compared, is not looked up first.
     for (set, expected) in [
@@ -15559,15 +15685,20 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         set(opts);
         assert_eq!(worker.snapshot_candidate(0), expected);
     }
-    // A file is copied with others once it has been looked up, except that
-    // `--dedupe` still has to share its contents when it is finished.
+    // A file is copied with others once it has been looked up. Even with
+    // `--dedupe`, only files with a possible donor need their own request.
     let (sched, _, _, mut worker) = snapshot_pull_fixture(4);
     assert!(!worker.fast_eligible(0));
     sched.jobs.lock().unwrap().looked_up_snapshot(0);
     assert!(worker.fast_eligible(0) && !worker.snapshot_candidate(0));
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.snapshots.dedupe = true;
+    assert!(worker.fast_eligible(0));
+    sched.jobs.lock().unwrap().found_older_snapshot(0);
     assert!(!worker.fast_eligible(0));
+    sched.jobs.lock().unwrap().looked_up_snapshot(1);
+    sched.jobs.lock().unwrap().snapshot_changed(1);
+    assert!(!worker.fast_eligible(1));
 }
 
 #[test]

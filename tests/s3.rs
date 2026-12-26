@@ -10,6 +10,9 @@ mod test_support;
 #[path = "s3/streams.rs"]
 mod streams;
 
+#[path = "s3/file_options.rs"]
+mod file_options;
+
 #[path = "s3/mv.rs"]
 mod mv;
 
@@ -2449,7 +2452,7 @@ fn serve(
     }
     let size = if matches!(fault, "prefix-recovery-balanced" | "denied-get") {
         65 << 20
-    } else if fault == "single-swap" {
+    } else if matches!(fault, "single-swap" | "single-sparse-streamed") {
         // Above the 128 KiB inline single-GET buffer so `.partial` exists while streaming.
         256 * 1024
     } else if fault.starts_with("single")
@@ -2461,7 +2464,9 @@ fn serve(
     } else {
         SIZE
     };
-    let data = if fault == "patterned" {
+    let data = if fault.ends_with("-sparse") || fault == "single-sparse-streamed" {
+        file_options::payload(size)
+    } else if fault == "patterned" {
         (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>()
     } else {
         vec![b'x'; size]
@@ -2702,7 +2707,12 @@ fn serve(
     if fault == "corrupt" {
         body[0] = b'!';
     }
-    if fault == "truncated" {
+    if fault == "retry-sparse" && start == 0 && !gate.0.swap(true, Ordering::SeqCst) {
+        // The retry returns holes where the first attempt already wrote data.
+        fields.push(("Content-Length".into(), body.len().to_string()));
+        body.truncate(body.len() / 2);
+        body.fill(17);
+    } else if fault == "truncated" {
         fields.push(("Content-Length".into(), body.len().to_string()));
         body.truncate(body.len() / 2);
     }

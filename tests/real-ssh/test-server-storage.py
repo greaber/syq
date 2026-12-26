@@ -139,6 +139,20 @@ def data_paths(root, prefix):
          '--to', 'source', '--as', REMOTE + '/through-ssh'])
     assert lab.remote('source', f'cat {REMOTE}/through-ssh') == 'small\n'
 
+    print('case: no-atime source and sparse destination on the SSH server', flush=True)
+    original = REMOTE + '/image'
+    lab.remote('source', f"printf head > {original} && truncate -s 12582913 {original}")
+    for route, options in [('direct', []), ('relay', ['--data-via', '.', '--no-tcp'])]:
+        target = original + '-' + route
+        key = prefix + '/image-' + route
+        common = [*options, '--performance-tuning=s3-part-size=5M', '--integrity-checking=transfer=blake3']
+        lab.remote('source', f'touch -a -d @900000000 {original}')
+        syq(['--from', 'source', original, '--open-noatime', *common, '--to', 's3://' + BUCKET, '--as', key])
+        assert lab.remote('source', f'stat -c %X {original}').strip() == '900000000'
+        syq(['--from', 's3://' + BUCKET, key, '--sparse', *common, '--to', 'source', '--as', target])
+        lab.remote('source', f'cmp {original} {target} && sync {target}')
+        assert int(lab.remote('source', f'stat -c %b {target}')) * 512 < 2 << 20
+
     print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
     command = ['syq', 'cp', '--from', 'left://' + BUCKET, *via, '--no-progress']
     for service in ('left', 'right'):

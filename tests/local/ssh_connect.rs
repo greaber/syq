@@ -256,7 +256,7 @@ fn a_login_whose_ssh_does_not_ask_starts_again_without_a_connection() {
 /// well, since ssh makes a connection of its own if the server refuses it.
 #[test]
 fn every_login_of_a_copy_asks_for_signs_of_life() {
-    let system = "the system asks after 30";
+    let system = "the system asks after 15";
     let ssh_asks = "ssh asks ServerAliveInterval=30 ServerAliveCountMax=30";
     let nobody = "ssh asks";
     let unknown = "stricthostkeychecking ask\nuserknownhostsfile no-such-file";

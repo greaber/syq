@@ -3,6 +3,13 @@ use crate::tune::Meter;
 
 mod snapshots;
 
+/// Whether the source is still the file used for snapshot lookup.
+enum SnapshotSource {
+    Unchanged,
+    LookAgain,
+    Copy,
+}
+
 /// State of the final name when rechecking the source.
 pub(super) enum DestinationAtRecheck {
     Unpublished,
@@ -1172,6 +1179,8 @@ impl Worker {
         }
         let inspects_destination = self.inspects_destination(job, Some(existing))
             || self.opts.protects_existing_contents()
+            // It differs, and the per-file path copies it in the kernel.
+            || (job.compared && self.compares_whole_here())
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
@@ -1232,20 +1241,25 @@ impl Worker {
                 || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
 
-    /// Whether --compare hash compares a file on the per-file path: on the same
-    /// host without block reuse, that path reads both files a window at a
-    /// time, stops at the first difference and copies a differing file in
-    /// the kernel. A grouped comparison would first hash the whole
-    /// destination and read the whole source into memory, to save round
-    /// trips that cost nothing on the same host. Under
-    /// --if-exists=error-if-different that path compares every file on the
-    /// same host, hashing both at once, and every file from an approved
-    /// source, whose limit on bytes read charges a grouped comparison but
-    /// not hashes.
-    fn probes_per_file(&self) -> bool {
+    /// Whether files are compared on the per-file path, although a group could
+    /// hold them. Under --if-exists=error-if-different that is every file on the
+    /// same host, where that path hashes both at once, and every file from an
+    /// approved source, whose limit on bytes read charges a grouped comparison
+    /// but not hashes. Without it, on the same host, those to be replaced
+    /// whatever they hold, which are not compared at all, and those between two
+    /// network mounts: a group would wait for one side after the other.
+    fn probes_per_file(&self, job: &FileJobData) -> bool {
         if self.opts.protects_existing_contents() {
             return self.opts.same_host || self.opts.restricted_source;
         }
+        self.compares_whole_here() && (job.replace || self.sched.between_mounts.load(Relaxed))
+    }
+
+    /// Whether --compare hash only decides whether to keep a file on the same
+    /// host, where one that differs is then copied whole, in the kernel. The
+    /// per-file path does all that for larger files (`LOCAL_MAX_FILE`): it reads
+    /// both a window at a time and stops at the first difference.
+    pub(super) fn compares_whole_here(&self) -> bool {
         self.opts.same_host && !self.opts.reuses_blocks()
     }
 
@@ -1298,7 +1312,8 @@ impl Worker {
                 // An in-place file is written whether or not it is worth
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
-                (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
+                (j.inplace && !self.compares_whole_here() || self.compares_first(j, existing))
+                    && !self.probes_per_file(j)
             })
     }
 
@@ -2842,11 +2857,12 @@ impl Worker {
         Ok(())
     }
 
-    fn snapshot_plan(&self, idx: usize, job: &WorkerJob) -> SnapshotPlan {
+    fn snapshot_plan(&self, idx: usize, job: &WorkerJob, source: FileFingerprint) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         SnapshotPlan {
-            size: job.entry.size,
+            source,
+            same_machine: self.opts.same_machine,
             source_time: (job.entry.mtime, job.entry.mtime_nsec),
             meta,
             flags: self.publication_flags(job),
@@ -2860,7 +2876,6 @@ impl Worker {
                 || (self.opts.protects_existing_contents() && job.dst_entry.is_some())
                 || self.sched.jobs.lock().unwrap().has_changed_snapshot(idx),
             hash: None,
-            source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
         }
     }
 
@@ -2891,7 +2906,7 @@ impl Worker {
     fn try_snapshot(&mut self, idx: usize, job: &WorkerJob) -> Result<SnapshotReply> {
         let mut file = SnapshotLookup {
             path: job.dst(),
-            plan: self.snapshot_plan(idx, job),
+            plan: self.snapshot_plan(idx, job, job.entry.fingerprint()),
             reserved: None,
             ruled_out: Vec::new(),
         };
@@ -2907,8 +2922,37 @@ impl Worker {
             let mut replies = self.snapshot_requests(request, 1)?;
             let mut reply = replies.pop().expect("one reply")?;
             let ready = matches!(reply, SnapshotReply::Ready { .. });
-            if ready {
-                reply = self.link_ready_snapshot(job)?;
+            if let SnapshotReply::Ready { partials } = reply {
+                #[cfg(debug_assertions)]
+                snapshots::hold_with_snapshot_files_for_test()?;
+                let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+                let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
+                if self.sched.is_aborted() {
+                    return Ok(UNUSED);
+                }
+                match self.snapshot_source(job, now, &mut file.plan.source) {
+                    SnapshotSource::Unchanged => {
+                        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
+                        reply = self
+                            .snapshot_requests(request, 1)?
+                            .pop()
+                            .expect("one reply")?;
+                    }
+                    SnapshotSource::LookAgain if changes < snapshots::SNAPSHOT_RETRIES => {
+                        changes += 1;
+                        file.plan.hash = None;
+                        file.ruled_out.clear();
+                        file.reserved = None;
+                        turn = None;
+                        continue;
+                    }
+                    _ => {
+                        return Ok(SnapshotReply::Unused {
+                            partials,
+                            older: true,
+                        })
+                    }
+                }
             }
             let key = match reply {
                 SnapshotReply::NeedsHash if file.plan.hash.is_none() => {
@@ -2951,19 +2995,28 @@ impl Worker {
         }
     }
 
-    /// Link the snapshot file that is held for `job` if the source has not
-    /// changed.
-    fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
-        #[cfg(debug_assertions)]
-        snapshots::hold_with_snapshot_files_for_test()?;
-        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
-        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() || self.opts.source_changed(&job.entry, now.as_ref()) {
-            return Ok(UNUSED);
+    /// Giving the source another name, or a filesystem renumbering it, can
+    /// invalidate the check for a link to the source itself. Look through
+    /// all the directories again with the current identity. The file may
+    /// also have been replaced, so discard any hash read before the change.
+    fn snapshot_source(
+        &self,
+        job: &WorkerJob,
+        now: Option<Entry>,
+        source: &mut FileFingerprint,
+    ) -> SnapshotSource {
+        let Some(now) = now else {
+            return SnapshotSource::Copy;
+        };
+        if self.opts.source_changed(&job.entry, Some(&now)) {
+            return SnapshotSource::Copy;
         }
-        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
-        let mut replies = self.snapshot_requests(request, 1)?;
-        replies.pop().expect("one reply")
+        let current = crate::sched::SourceFile::from(now).fingerprint();
+        if *source != current {
+            *source = current;
+            return SnapshotSource::LookAgain;
+        }
+        SnapshotSource::Unchanged
     }
 
     fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {

@@ -1542,6 +1542,8 @@ pub struct Sched {
     by_inode: AtomicBool,
     /// And whether the source of those files is read in no time.
     reads_fast: AtomicBool,
+    /// Both sides may be network mounts, so that comparing a file waits for each.
+    pub between_mounts: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
     /// Configured before scanning begins so probes and queues classify files
     /// consistently; the scheduler mutex and `scan_done` order readers.
@@ -2005,6 +2007,7 @@ impl Sched {
             spreads: AtomicBool::new(false),
             by_inode: AtomicBool::new(false),
             reads_fast: AtomicBool::new(false),
+            between_mounts: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),
             slow_reads: SlowReadWindow::default(),

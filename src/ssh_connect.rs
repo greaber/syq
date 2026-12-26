@@ -82,6 +82,8 @@ const ROUTE: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub(crate) struct Connections {
     known: Mutex<Known>,
+    /// Those that syq has made to the server, and the ones for its data.
+    pub(crate) watched: std::sync::Arc<crate::conn::Watched>,
 }
 
 #[derive(Debug, Default)]
@@ -121,6 +123,7 @@ impl Connections {
         };
         Self {
             known: Mutex::new(known),
+            ..Self::default()
         }
     }
 
@@ -278,19 +281,20 @@ impl Drop for Offer {
 
 impl Offer {
     /// Wait until the ssh whose standard output is `output` asks for its
-    /// connection, connect, and hand it over. If this is false, that ssh has
-    /// ended or `end` has ended it, and there is no connection.
+    /// connection, connect, and hand it over. Returns it as well, for the caller to
+    /// drop when that ssh ends. If this is None, that ssh has ended or `end` has
+    /// ended it, and there is no connection.
     pub(crate) fn serve(
         self,
         output: &impl AsFd,
         cancelled: &dyn Fn() -> bool,
         end: impl FnOnce(),
-    ) -> bool {
+    ) -> Option<TcpStream> {
         // ssh sends no output before it has logged in, only its end.
         let mut ended = || cancelled() || wait(output.as_fd().as_raw_fd(), libc::POLLIN, 0);
         let asking = self.request(&mut ended);
         let served = self.hand_over(asking.as_ref(), &mut ended);
-        if !served {
+        if served.is_none() {
             // Before `asking` closes, on which ssh would complain.
             end();
         }
@@ -309,12 +313,14 @@ impl Offer {
     }
 
     /// Connect for the process that asks, unless ssh has `ended`.
-    fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
-        asking.is_some_and(|asking| {
-            self.route
-                .connect(ended)
-                .is_some_and(|connection| hand_to(asking.as_raw_fd(), &[0], &connection, ended))
-        })
+    fn hand_over(
+        &self,
+        asking: Option<&UnixStream>,
+        ended: &mut dyn FnMut() -> bool,
+    ) -> Option<TcpStream> {
+        let asking = asking?;
+        let connection = self.route.connect(ended)?;
+        hand_to(asking.as_raw_fd(), &[0], &connection, ended).then_some(connection)
     }
 }
 
@@ -447,7 +453,8 @@ impl Connections {
             let deadline = Instant::now() + REQUEST;
             let mut ended = || cancelled() || ssh.has_ended();
             let asking = offer.request(&mut || ended() || Instant::now() >= deadline);
-            if offer.hand_over(asking.as_ref(), &mut ended) {
+            if let Some(connection) = offer.hand_over(asking.as_ref(), &mut ended) {
+                self.watched.hold(connection);
                 return Ok(ssh);
             }
             let status = ssh.end();
@@ -1285,7 +1292,7 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             let asks = socket.keepalive().unwrap();
             asks.then(|| socket.tcp_keepalive_time().unwrap())
         };
-        assert_eq!(asks_after(&connection), Some(crate::conn::ASKS_EVERY));
+        assert_eq!(asks_after(&connection), Some(crate::conn::QUIET_FOR));
         route.as_patient_as_ssh = true;
         let connection = route.connect(&mut || false).unwrap();
         let untouched = TcpStream::connect(connection.peer_addr().unwrap()).unwrap();

@@ -1258,7 +1258,6 @@ fn rejected_tcp_congestion_is_classified_separately() {
 fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "remote.example".into(),
@@ -1616,7 +1615,7 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         deferred: Default::default(),
         transport_stop: None,
         observation: Default::default(),
-        child: Some(child),
+        child: Some(child.into()),
         approved_login: None,
         worker_setup: None,
         w: FrameWriter::new(Box::new(std::io::sink()), false),
@@ -1675,7 +1674,7 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         deferred: Default::default(),
         transport_stop: None,
         observation: Default::default(),
-        child: Some(child),
+        child: Some(child.into()),
         approved_login: None,
         worker_setup: None,
         w: FrameWriter::new(Box::new(stdin), false),
@@ -2411,7 +2410,6 @@ fn remote_download_report_rejects_data_after_the_digest() {
 fn ssh_inherits_host_key_policy() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".to_string(),
@@ -2462,7 +2460,6 @@ fn worker_tcp_fallback_survives_broken_stderr() {
     let marker = temporary.path().join("ssh-attempted");
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "unused".into(),
@@ -2529,7 +2526,6 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
     let control_path = multiplexer.path.to_string_lossy().into_owned();
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".into(),
@@ -2628,7 +2624,6 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
     );
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "receiver.example".into(),
@@ -3142,7 +3137,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     }
     let mut ended = false;
     let served = offer.serve(&output, &|| cancelled, || ended = true);
-    assert_eq!(served, !ended);
+    assert_eq!(served.is_some(), !ended);
     (ssh.join().unwrap(), ended)
 }
 
@@ -3431,7 +3426,6 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
     let control_path = multiplexer.path.to_string_lossy().into_owned();
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: Some("u".into()),
         host: "example".into(),
@@ -3646,7 +3640,6 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
     };
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".into(),
@@ -3963,9 +3956,37 @@ fn data_connections_ask_for_signs_of_life() {
     assert!(stream.nodelay().unwrap());
     let socket = socket2::SockRef::from(&stream);
     assert!(socket.keepalive().unwrap());
-    assert_eq!(socket.tcp_keepalive_time().unwrap(), ASKS_EVERY);
-    assert_eq!(socket.tcp_keepalive_interval().unwrap(), ASKS_EVERY);
-    assert_eq!(socket.tcp_keepalive_retries().unwrap(), ASKS);
+    let (first, then) = (
+        socket.tcp_keepalive_time().unwrap(),
+        socket.tcp_keepalive_interval().unwrap(),
+    );
+    assert_eq!(
+        (first, then),
+        (QUIET_FOR, std::time::Duration::from_secs(7))
+    );
+    // The system gives up after a quarter of an hour.
+    let gives_up = first + then * socket.tcp_keepalive_retries().unwrap();
+    let quarter = std::time::Duration::from_secs(15 * 60);
+    assert!(
+        gives_up >= quarter && gives_up < quarter + then,
+        "{gives_up:?}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut seconds: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&seconds) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                tcp_socket::TCP_RXT_MINIMUM_TIMEOUT,
+                &mut seconds as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!((result, seconds), (0, 300));
+    }
 }
 
 #[test]
@@ -4473,7 +4494,6 @@ fn pending_replies_are_kept_while_later_replies_are_returned() {
 fn only_sessions_within_a_run_use_the_handshake_platform() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "remote.example".into(),
@@ -4525,7 +4545,8 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn_guarded()
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
 
     // Leave the channel open without completing a frame: a throttled source
