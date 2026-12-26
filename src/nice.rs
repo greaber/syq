@@ -15,7 +15,7 @@
 
 mod pacer;
 
-use crate::bwlimit::transport::counts;
+use crate::bwlimit::transport::{counts, MOST_LATE};
 use crate::conn::{Conn as _, RemoteSpec, TransportPacing, WorkerSetups};
 use crate::proto::{Request, Response};
 use anyhow::{bail, Context, Result};
@@ -115,6 +115,7 @@ fn pace(
                 asked.push_back((now, pacing.budget.sent()));
             }
         }
+        let before = now;
         let wait = (asked_at + pacer.interval()).saturating_sub(now).max(1);
         let answer = session.receive_within(Duration::from_micros(wait))?;
         // In this order, it does not seem to have come sooner than it did if this thread has
@@ -136,7 +137,7 @@ fn pace(
             }
             Some((other, _)) => bail!("unexpected answer {other:?}"),
             None => {
-                silence += wait;
+                silence += (now - before).min(wait + MOST_LATE.as_micros() as Time);
                 if u128::from(silence) > counts().as_micros() {
                     bail!("no answer for {} seconds", counts().as_secs());
                 }

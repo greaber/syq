@@ -46,7 +46,7 @@ is an error. A filename of `-` is literal in native syq commands.
 
 ## Writing results
 
-Choose one output. HTTP downloads do not support result streams.
+Choose one output.
 
 - `--results FILE` creates a new file, even for previews. Choose a fresh
   name outside the trees being copied, moved or removed. Syq follows symlinks in
@@ -121,6 +121,19 @@ plus `prune` and `mapping` for copies. Each endpoint has a role and kind
 `host: "s3://BUCKET"`; none include credentials, headers, ports, or command
 arguments. Removal has one source endpoint however many selectors it has.
 
+For a [URL download](copy-files.md#download-a-url), only the local destination
+appears in `endpoints`. Syq leaves the URL and redirect addresses out of the
+results. The `dst` in a `trace` or `operation_result` is the local filename for
+`--into` or the empty path for `--as`. A skipped download counts as one
+excluded file and has neither record.
+
+On a resumed download, a successful operation gives the full file size.
+Progress and the terminal result count only newly downloaded data toward
+the transfer and put reused data in `bytes_unchanged`. If
+`--if-exists=error-if-different` finds identical contents and keeps the
+existing file, the result counts it as unchanged. There is no operation
+record. `--stats` includes the download used to compare contents.
+
 When `prune` is true, `prune_before` tells you when syq can delete extras.
 With `true`, it can delete them before copying, even if a later copy fails.
 With `false`, syq waits for transfers to finish without errors. On a
@@ -159,6 +172,11 @@ has to try an ownership change to find out whether it can apply it. For
 example, a `create_symlink` trace with `metadata_differs` can describe a
 link that syq will replace only if it can set the requested group. The
 preview lists the path without counting that possible replacement.
+
+A URL preview plans a transfer without comparing file contents. For an
+existing regular file it reports `content_differs`. If the server doesn't
+give the size, the trace omits `bytes` and the terminal result reports
+`bytes_total_known: false` and zero planned bytes.
 
 A separate access-time repair on a matching link can use the same action
 and reason. An in-place repair counts toward `metadata_updates` and leaves

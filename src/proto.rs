@@ -3264,6 +3264,12 @@ impl SizeHint for Request {
             Request::ReadTree(tree) => {
                 tree.path.len()
                     + tree.source.relative().len()
+                    + tree
+                        .mapped
+                        .iter()
+                        .flat_map(|paths| &paths.0)
+                        .map(|p| p.len() + 8)
+                        .sum::<usize>()
                     + tree.ignore.iter().map(|l| l.len() + 8).sum::<usize>()
                     + tree.where_expression.as_ref().map_or(0, String::len)
                     + 128

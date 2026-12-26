@@ -2396,6 +2396,11 @@ fn http_source_atomic_download_and_redirects() {
 }
 
 #[test]
+fn http_source_reports_downloads_and_limits_body_reads() {
+    loopback_download("http-results");
+}
+
+#[test]
 fn http_source_downloads_over_several_connections() {
     run_loopback("ranged-download.py", &[]);
 }

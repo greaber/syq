@@ -1,8 +1,10 @@
 """Loopback HTTP and S3 downloads through the installed command-line entry point."""
 from http.server import ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,12 @@ class Source(Handler):
             return self.unsized(b'')
         if name == '/start':
             return self.reply(307, headers={'Location': '/plain'})
+        if name == '/signed':
+            return self.reply(307, headers={'Location': '/redirected-private?sig=private'})
+        if name == '/redirected-private':
+            return self.reply(200, PAYLOAD, {**headers, 'ETag': '"private"'})
+        if name == '/capped':
+            return self.reply(200, b'x' * (512 << 10))
         if name == '/fragments':
             return self.reply(302, headers={'Location': '/fragment-target#' + self.command})
         if name == '/fragment-target' and self.command == 'GET':
@@ -165,8 +173,12 @@ def check(binary, directory, server, case):
     if case == 'http-close':
         env['SYQ_TEST_FAIL_WRITER_CLOSE'] = str(target)
         target.write_bytes(b'original')
-        cp(url + '/plain', '--as', target, error='check destination writes')
+        failed = cp(url + '/plain', '--as', target, '--results-fd=1', error='check destination writes')
+        check_failure(failed, len(PAYLOAD), 'io', 'no_space')
         assert target.read_bytes() == b'original' and not list(directory.glob('.*syq-tmp*'))
+        return
+    if case == 'http-results':
+        check_results(cp, url, directory, server)
         return
     if case == 'http':
         private = url + '/start?signature=never-print#private-fragment'
@@ -298,6 +310,105 @@ def check(binary, directory, server, case):
         assert (directory / 'readable').read_bytes() == PAYLOAD
         cp('--from', 's3://bucket', 'thawed', '--as', 'thawed')
         assert (directory / 'thawed').read_bytes() == PAYLOAD
+
+
+def records(text):
+    events = [json.loads(line) for line in text.splitlines()]
+    assert [r['seq'] for r in events] == list(range(len(events))), events
+    assert all(r['schema'] == 'syq.automation' and r['schema_version'] == 4 for r in events)
+    assert events[0]['type'] == 'run' and events[0]['mode'] == 'cp'
+    assert events[0]['endpoints'] == [{'role': 'destination', 'kind': 'local'}]
+    assert events[-2]['type'] == 'progress' and events[-1]['type'] == 'result'
+    assert events[-1]['files_transferred'] == events[-2]['files_done']
+    assert events[-1]['bytes_transferred'] == events[-2]['bytes_done']
+    assert all('src' not in r for r in events)
+    return events
+
+
+def check_failure(failed, size, error_class, os_kind=None):
+    events = records(failed.stdout)
+    assert failed.returncode == events[-1]['exit_code'] == 1
+    assert events[-1]['status'] == 'failed' and events[-1]['errors'] == 1
+    assert events[-1]['files_transferred'] == 0 and events[-1]['bytes_transferred'] == size, events
+    [operation] = [r for r in events if r['type'] == 'operation_result']
+    assert operation['disposition'] == 'failed' and operation['bytes'] == size
+    [error] = [r for r in events if r['type'] == 'error']
+    for event in (operation, error):
+        assert event['class'] == error_class, event
+        if os_kind is not None:
+            assert event['os_kind'] == os_kind, event
+
+
+def check_results(cp, url, directory, server):
+    target = directory / 'out'
+    signed = url + '/signed?token=private#private'
+    for option in ('--results-fd=2', '--resource-limits=bandwidth=1M,workers=2',
+                   '--resource-limits=nice=1', '--resource-limits=bandwidth=bad'):
+        invalid = cp(signed, '--as', target, option, error='--')
+        assert invalid.returncode == 2 and 'private' not in invalid.stderr
+    log = directory / 'results'
+    log.write_bytes(b'old')
+    cp(signed, '--as', target, '--results', log, error='already exists')
+    assert log.read_bytes() == b'old' and not target.exists() and not server.requests
+    log.unlink()
+    # Reserve the port without listening so no other test can take it.
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        refused = cp(f'http://127.0.0.1:{reserved.getsockname()[1]}/file?signature=private',
+                     '--as', target, '--results-fd=1', error='HTTP source request failed')
+    check_failure(refused, 0, 'transport', 'other')
+    assert 'private' not in refused.stdout + refused.stderr and not target.exists()
+    preview = cp('--from', signed, '--into', 'new', '-nv', '--results', log)
+    assert not preview.stdout and not (directory / 'new').exists()
+    assert 'private' not in log.read_text() + preview.stderr
+    events = records(log.read_text())
+    [trace] = [r for r in events if r['type'] == 'trace']
+    assert trace['dst']['value'] == 'signed' and trace['reason'] == 'destination_missing'
+    assert trace['bytes'] == len(PAYLOAD) and events[-1]['bytes_total_known']
+    assert events[-1]['dry_run'] and events[-1]['files_transferred'] == 1
+    unknown = cp(url + '/unsized', '--as', target, '--results-fd=1', '-nq')
+    events = records(unknown.stdout)
+    [trace] = [r for r in events if r['type'] == 'trace']
+    assert 'bytes' not in trace and not events[-1]['bytes_total_known']
+    assert events[-1]['bytes_transferred'] == 0 and not target.exists()
+    unsized = cp(url + '/get-only-unsized', '--as', target, '--results-fd=1')
+    result = records(unsized.stdout)[-1]
+    assert result['bytes_total_known'] and result['bytes_transferred'] == len(PAYLOAD)
+    refused = cp(signed, '--as', target, '--if-exists=error', '--results-fd=1', '-n', error='already exists')
+    events = records(refused.stdout)
+    assert events[-1]['exit_code'] == 1 and events[-1]['errors'] == 1
+    assert not any(r['type'] in ('operation_result', 'trace') for r in events)
+    live = cp(signed, '--as', target, '--results-fd=1', '--stats', '-v')
+    assert 'private' not in live.stdout + live.stderr and '18 bytes in' in live.stderr
+    assert target.read_bytes() == PAYLOAD
+    events = records(live.stdout)
+    [operation] = [r for r in events if r['type'] == 'operation_result']
+    assert operation['disposition'] == 'succeeded' and operation['dst']['value'] == ''
+    assert events[-1]['status'] == 'success' and events[-1]['bytes_transferred'] == len(PAYLOAD)
+    inode = target.stat().st_ino
+    for source in (signed, url + '/split'):
+        matched = cp(source, '--as', target, '--results-fd=1', '--stats', '--if-exists=error-if-different')
+        events = records(matched.stdout)
+        assert target.stat().st_ino == inode and '18 bytes in' in matched.stderr
+        assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
+        assert events[-1]['files_unchanged'] == 1 and events[-1]['bytes_unchanged'] == len(PAYLOAD)
+        assert events[-2]['files_total'] == events[-2]['files_done'] == 0
+        assert not any(r['type'] == 'operation_result' for r in events)
+    for options in ([], ['-n']):
+        skipped = cp(signed, '--as', target, '--results-fd=1', '--stats', '-q', '--if-exists=keep', *options)
+        events = records(skipped.stdout)
+        assert not skipped.stderr and events[-1]['files_excluded'] == 1
+        assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
+        assert events[-2]['files_total'] == events[-2]['files_done'] == 0
+        assert not any(r['type'] in ('operation_result', 'trace') for r in events)
+    failed = cp(url + '/truncated?sig=private', '--as', target, '--results-fd=1', error='HTTP download')
+    assert 'private' not in failed.stdout + failed.stderr and target.read_bytes() == PAYLOAD
+    check_failure(failed, len(PAYLOAD) - 2, 'transport')
+    began = time.monotonic()
+    capped = cp(url + '/capped', '--as', target, '--resource-limits=bandwidth=512K', '--results-fd=1')
+    assert time.monotonic() - began >= 0.85  # one second, less at most 125 ms of credit
+    assert records(capped.stdout)[-1]['bytes_transferred'] == 512 << 10
+    assert target.read_bytes() == b'x' * (512 << 10)
 
 
 def interrupt(binary, env, directory, url, server):

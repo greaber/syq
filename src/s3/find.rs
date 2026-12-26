@@ -232,7 +232,7 @@ pub(super) async fn holds_keys(store: &listing::S3, prefix: &str) -> Result<bool
 }
 
 /// Whether a request failed because a policy refused it.
-fn denied(error: &anyhow::Error) -> bool {
+pub(super) fn denied(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<client::RequestFailure>()
         .is_some_and(client::RequestFailure::denied)

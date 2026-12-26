@@ -363,3 +363,50 @@ fn explicit_streams_require_inherited_standard_descriptors() {
     assert_output_ok(&output);
     assert_eq!(fs::read(t.path("dst/file")).unwrap(), b"data");
 }
+
+#[test]
+fn diff_reads_mapping_once_after_validating_options() {
+    let t = copy_inputs();
+    write(&t.path("dst/copy"), b"data");
+    let args = ["diff", "-C", "src", "--into", "dst", "--compare", "hash"];
+    let mut command = syq_in(&t, &args);
+    let input = File::open(t.path("mapping")).unwrap();
+    command.args(["--mapping-fd", "0"]);
+    assert_output_ok(&with_stdin(&mut command, &input));
+    write(
+        &t.path("offset"),
+        format!("junk{}", entry_line("file", "copy", None)).as_bytes(),
+    );
+    let mut input = File::open(t.path("offset")).unwrap();
+    input.seek(SeekFrom::Start(4)).unwrap();
+    for invalid in [
+        &["--mapping", "mapping"][..],
+        &["--srcs-in", "."],
+        &["path"],
+        &["--ignore", "a"],
+        &["--ignore-from", "rules"],
+        &["--ignore-from-fd", "0"],
+        &["--where", "("],
+        &["--to", "@desk"],
+        &["--root", "."],
+        &["--as", "file"],
+        &["--to", "s3://bucket/other"],
+    ] {
+        let mut command = syq_in(&t, &args);
+        let fd = inherit::file(&mut command, &input);
+        let output = command
+            .args(["--mapping-fd", &fd])
+            .args(invalid)
+            .run()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{invalid:?}");
+        assert_eq!(input.stream_position().unwrap(), 4, "{invalid:?}");
+    }
+    let mut command = syq_in(&t, &args);
+    let fd = inherit::file(&mut command, &input);
+    assert_output_ok(&command.args(["--mapping-fd", &fd]).run().unwrap());
+    assert_eq!(
+        input.stream_position().unwrap(),
+        input.metadata().unwrap().len()
+    );
+}

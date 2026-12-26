@@ -311,7 +311,7 @@ pub struct ResultRecord {
     /// Creation of the --into container is separate from selected entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container_created: Option<bool>,
-    /// Stream copies only: whether the source's size was known.
+    /// Stream copies and HTTP downloads: whether the source's size was known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_total_known: Option<bool>,
     /// `--prune` runs only; None keeps the fields out of the record.
@@ -700,6 +700,14 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
 }
 
 fn run_endpoints(args: &Args, include_destination: bool) -> Vec<EndpointRecord> {
+    // Neither a signed URL nor a redirect belongs in the run record.
+    if args.streams.http_source.is_some() {
+        return vec![EndpointRecord {
+            role: "destination",
+            host: None,
+            user: None,
+        }];
+    }
     if let Some(plan) = &args.streams.plan {
         let upload = plan.source.is_some();
         return ["source", "destination"]

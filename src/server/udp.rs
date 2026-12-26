@@ -75,7 +75,7 @@ pub(super) fn listen(
 /// and optionally how many ports it does not let in, as if a router at the
 /// client's end had changed them.
 #[cfg(debug_assertions)]
-fn protect_for_test(port: u16) {
+pub(crate) fn protect_for_test(port: u16) {
     let Ok(firewall) = std::env::var("SYQ_TEST_UDP_FIREWALL") else {
         return;
     };

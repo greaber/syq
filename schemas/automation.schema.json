@@ -921,7 +921,7 @@
         },
         "bytes_total_known": {
           "type": "boolean",
-          "description": "For descriptor copies, false when the source length is unknown. Dry-run byte totals then count only known bytes."
+          "description": "For descriptor copies and URL downloads, false when the source length is unknown. Dry-run byte totals then count only known bytes."
         },
         "replaced_not_in_place": {
           "type": "object",

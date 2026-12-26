@@ -1,6 +1,6 @@
-//! One duplex link. SSH already provides authentication. TCP uses the same
-//! authenticated records as a native data connection, with a new key for
-//! each attempt. A forwarded connection also has an end-to-end record layer.
+//! One duplex link. UDP authenticates every packet. TCP and separate SSH
+//! logins use authenticated records. Each attempt has a fresh key, and a
+//! forwarded connection also has an end-to-end record layer.
 use crate::{
     bwlimit::BandwidthLimit,
     tcp_records::{random_bytes, Cipher, RecordReader, RecordWriter, KEY_LEN, RECORD_MAX},
@@ -13,6 +13,7 @@ use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use syq_proto::udp;
 
 pub(super) type Input = Box<dyn Read + Send>;
 pub(super) type Output = Box<dyn Write + Send>;
@@ -40,7 +41,147 @@ pub(crate) struct Lifetime {
     pub(super) logins: Vec<Login>,
     pub(super) sockets: Vec<TcpStream>,
     pub(super) handoff: Option<UnixStream>,
+    // Dropping the client or listener stops its reactor, including when
+    // the reader and writer have been handed off to the pump threads.
+    udp: Option<(udp::Stream, Box<dyn Send>)>,
+    pub(super) watch_logins: bool,
+    pub(crate) requester: Option<Output>,
 }
+
+impl Lifetime {
+    // Killing a helper closes its SSH session, but may leave a UDP peer
+    // waiting for the network to recover. Watch the control logins for
+    // an abrupt exit. A login carrying data itself has no separate stdout.
+    fn watch(&mut self, lost: impl FnOnce() + Clone + Send + 'static) -> io::Result<()> {
+        if self.watch_logins {
+            for login in &mut self.logins {
+                if let Some(output) = login.0.stdout.take() {
+                    watch(output, lost.clone())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A remote engine already stops on loss of its requester's input.
+    // Let the watchers close the existing input between writes. They must
+    // never keep it open when the writer itself has finished or failed.
+    pub(super) fn watch_remote(&mut self, engine: &mut Child) -> io::Result<()> {
+        if self.watch_logins {
+            let input = Arc::new(Mutex::new(engine.stdin.take()));
+            let weak = Arc::downgrade(&input);
+            self.watch(move || {
+                if let Some(input) = weak.upgrade() {
+                    input.lock().unwrap().take();
+                }
+            })?;
+            self.requester = Some(Box::new(Requester(input)));
+        }
+        Ok(())
+    }
+}
+
+struct Requester(Arc<Mutex<Option<std::process::ChildStdin>>>);
+
+impl Write for Requester {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // ChildStdin is unbuffered.
+        Ok(())
+    }
+}
+
+pub(super) const FINISHED: u8 = 1;
+
+pub(super) fn peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
+fn watch(
+    mut output: impl Read + Send + 'static,
+    lost: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("data-login".into())
+        .spawn(move || {
+            let mut reply = [0];
+            if output.read_exact(&mut reply).is_err() || reply != [FINISHED] {
+                lost();
+            }
+        })
+}
+
+#[test]
+fn losing_the_login_or_the_writer_closes_the_remote_engines_input() {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    for lose_login in [true, false] {
+        let echo = |stdout: Stdio| {
+            Login(
+                Command::new("cat")
+                    .stdin(Stdio::piped())
+                    .stdout(stdout)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let (output, mut echoed) = UnixStream::pair().unwrap();
+        echoed
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut engine = echo(OwnedFd::from(output).into());
+        let mut guard = Lifetime::default();
+        guard.logins.push(echo(Stdio::piped()));
+        guard.watch_logins = true;
+        guard.watch_remote(&mut engine.0).unwrap();
+        let mut writer = guard.requester.take().unwrap();
+        writer.write_all(b"manifest").unwrap();
+        if lose_login {
+            guard.logins.clear();
+        } else {
+            drop(writer);
+        }
+        let mut bytes = Vec::new();
+        echoed.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"manifest");
+    }
+}
+
+#[test]
+fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
+    for finished in [true, false] {
+        let (mut helper, login) = UnixStream::pair().unwrap();
+        let (mut engine, mut bridge) = UnixStream::pair().unwrap();
+        engine
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let socket = bridge.try_clone().unwrap();
+        let watcher = watch(login, move || socket.shutdown(Shutdown::Both).unwrap()).unwrap();
+        if finished {
+            helper.write_all(&[FINISHED]).unwrap();
+        }
+        drop(helper);
+        watcher.join().unwrap();
+        if finished {
+            bridge.write_all(b"a").unwrap();
+        }
+        let mut reply = [0];
+        assert_eq!(engine.read(&mut reply).unwrap(), usize::from(finished));
+    }
+}
+
 impl Drop for Lifetime {
     fn drop(&mut self) {
         for socket in &self.sockets {
@@ -118,6 +259,13 @@ impl Pipe {
         Ok(pipe)
     }
 
+    pub(super) fn udp(stream: udp::Stream, owner: impl Send + 'static) -> Self {
+        let (reader, writer) = stream.clone().split();
+        let mut pipe = Self::plain(reader, writer);
+        pipe.lifetime.udp = Some((stream, Box::new(owner)));
+        pipe
+    }
+
     pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
         self.input = Box::new(RecordReader::new(
             self.input,
@@ -130,7 +278,14 @@ impl Pipe {
         self
     }
 
-    pub(super) fn paced(mut self, rate: u64) -> Self {
+    pub(super) fn paced(mut self, rate: u64, copy_paced: bool) -> Self {
+        // The copy's budget is enforced at the endpoints. Suppress eager
+        // duplicates on the link without charging that budget again.
+        if copy_paced || rate != 0 {
+            if let Some((stream, _)) = &self.lifetime.udp {
+                stream.send_once();
+            }
+        }
         if rate != 0 {
             self.output = Box::new(Paced {
                 inner: self.output,
@@ -141,6 +296,9 @@ impl Pipe {
     }
 
     pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {
+        if let Some((stream, _)) = &self.lifetime.udp {
+            stream.set_read_deadline(value.map(|after| Instant::now() + after));
+        }
         if let Some(deadline) = &self.login_deadline {
             *deadline.lock().unwrap() = value.map(|after| Instant::now() + after);
         }
@@ -185,13 +343,7 @@ impl Pipe {
         // A record reader sees EOF when a neighbour closes its connection.
         // The two ends must still verify every stream and its completion.
         match ended.recv()? {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                ) => {}
+            Err(error) if peer_closed(&error) => {}
             other => other?,
         }
         Ok(())
@@ -199,8 +351,14 @@ impl Pipe {
 
     /// The rest of syq uses blocking SSH and record I/O. Bound the handoff
     /// to the asynchronous multiplexer with a socket pair in each session.
-    pub(crate) fn into_async(self) -> Result<(tokio::net::UnixStream, Lifetime)> {
+    pub(crate) fn into_async(mut self) -> Result<(tokio::net::UnixStream, Lifetime)> {
         let (client, bridge) = UnixStream::pair()?;
+        if self.lifetime.watch_logins {
+            let socket = Arc::new(bridge.try_clone()?);
+            self.lifetime.watch(move || {
+                let _ = socket.shutdown(Shutdown::Both);
+            })?;
+        }
         client.set_nonblocking(true)?;
         let out = bridge.try_clone()?;
         // A record reader cannot see progress until it can authenticate
