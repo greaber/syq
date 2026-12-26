@@ -5333,6 +5333,7 @@ fn a_connection_that_changes_a_file_for_good_cannot_be_ended() {
             scanned: Default::default(),
             condition,
             earlier_partials: false,
+            last: None,
         },
         Request::PublishSnapshots(Vec::new()),
         Request::PutSmallBatch(Vec::new()),

@@ -1288,6 +1288,26 @@ pub(crate) fn whole_unit_extents(len: u64, extents: &[SparseExtent]) -> Vec<Spar
 }
 
 /// Validate sparse extents against their declared logical length `len`.
+/// Where the last range of a file starts that is written in place, `size` bytes long.
+/// The receiver gets it only with `Finalize`, once everything before it is written, so
+/// what an interrupted copy leaves is too short for a later one to take it for
+/// complete. It is at least 64 KiB, as the source can have become a bit shorter by
+/// then, or else the whole file.
+pub(crate) fn last_range_start(size: u64) -> u64 {
+    const LEAST: u64 = 64 << 10;
+    size.saturating_sub(LEAST) / LEAST * LEAST
+}
+
+/// The end of a file written in place (`last_range_start`), as in `WriteSparseRange`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct LastRange {
+    pub(crate) attempt: u32,
+    pub(crate) off: u64,
+    pub(crate) len: u32,
+    pub(crate) hash: ContentDigest,
+    pub(crate) extents: Vec<SparseExtent>,
+}
+
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
     if u64::from(len) > MAX_READ_BYTES {
         return Err(io::Error::new(
@@ -1565,6 +1585,9 @@ pub(crate) enum WireRequest<Data> {
     /// `--inplace` file and a sidecar from them, the sidecar private while
     /// `acl` says an ACL will follow.
     /// `scanned` is what the sender's scan found at `path`.
+    /// A new `--inplace` file lacks its end, which comes with `Finalize`
+    /// (`last_range_start`). Without `create_if_missing`, one that the copy
+    /// has written stays as long as it is.
     Prepare {
         path: PathBytes,
         size: u64,
@@ -1701,6 +1724,8 @@ pub(crate) enum WireRequest<Data> {
         /// Preparing the file found partials earlier copies left for it:
         /// once it is published, remove those nothing is writing.
         earlier_partials: bool,
+        /// For a file written in place, its end, which is written first.
+        last: Option<Box<LastRange>>,
     },
     /// Verify and atomically publish a complete small-file batch in one frame.
     PutSmallBatch(Vec<SmallPut>),
@@ -3162,6 +3187,9 @@ impl SizeHint for Request {
         match self {
             Request::WriteRange { .. } | Request::PatchData { .. } => true,
             Request::WriteSparseRange { extents, .. } => direct_sparse_payload(extents),
+            Request::Finalize { last, .. } => last
+                .as_ref()
+                .is_some_and(|last| direct_sparse_payload(&last.extents)),
             // Patches whose data dwarfs their metadata: a second pass over
             // the metadata costs less than copying the data into a buffer.
             Request::PatchSmallBatch(patches) => {
@@ -3176,6 +3204,7 @@ impl SizeHint for Request {
         match self {
             Request::WriteRange { .. }
             | Request::WriteSparseRange { .. }
+            | Request::Finalize { last: Some(_), .. }
             | Request::PatchData { .. } => Content::PartOfFile,
             _ => Content::Other,
         }
@@ -3204,6 +3233,18 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + path.len()
                     + 80
+            }
+            Request::Finalize {
+                path,
+                meta,
+                last: Some(last),
+                ..
+            } => {
+                let extents = last.extents.iter();
+                extents.map(|extent| extent.data.len() + 12).sum::<usize>()
+                    + path.len()
+                    + meta.size_hint()
+                    + 256
             }
             Request::PatchData { data, .. } => data.len() + 48,
             Request::PatchBegin { patch, .. } => {

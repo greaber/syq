@@ -492,6 +492,9 @@ pub struct Jobs {
     /// One bit for each job whose first preparation found partials earlier
     /// copies left for it (`found_earlier_partials`).
     earlier_partials: Vec<u64>,
+    /// Where the last range starts of each file written in place that waits for it
+    /// (`hold_back`).
+    held_back: HashMap<usize, u64>,
     /// One bit for each job that has no snapshot file to link
     /// (`looked_up_snapshot`).
     snapshots_looked_up: Vec<u64>,
@@ -623,6 +626,21 @@ impl Jobs {
     /// left for it.
     pub fn has_earlier_partials(&self, idx: usize) -> bool {
         is_marked(&self.earlier_partials, idx)
+    }
+
+    /// Record that job `idx`, a file written in place, gets what follows `from` only
+    /// when it is published (`proto::last_range_start`), or that nothing of it waits
+    /// for that.
+    pub fn hold_back(&mut self, idx: usize, from: Option<u64>) {
+        match from {
+            Some(from) => self.held_back.insert(idx, from),
+            None => self.held_back.remove(&idx),
+        };
+    }
+
+    /// Where the range starts that job `idx` gets when it is published.
+    pub fn held_back(&self, idx: usize) -> Option<u64> {
+        self.held_back.get(&idx).copied()
     }
 
     /// Record that job `idx` has no snapshot file to link: none matched, or

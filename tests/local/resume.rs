@@ -941,8 +941,10 @@ fn inplace_leaves_no_partial() {
 #[test]
 fn a_rerun_finishes_a_file_that_a_killed_copy_wrote_in_place() {
     const LEN: usize = 8 << 20;
+    // The last 64 KiB come only once all the rest is written.
+    const LAST: usize = LEN - (64 << 10);
     let mut wrong = Vec::new();
-    // A new file, and one that grows, whose end arrives before its start.
+    // A new file, and one that grows.
     for (mode, old) in [("new", 0), ("update", 1 << 20)] {
         for compare in ["size", "metadata"] {
             let case = format!("{mode} {compare}");
@@ -975,7 +977,7 @@ fn a_rerun_finishes_a_file_that_a_killed_copy_wrote_in_place() {
                 command
             };
             let (held, resume) = (t.path("held"), t.path("resume"));
-            // The first write waits while the other worker writes the end.
+            // The first write waits while the other worker writes what is after it.
             let mut child = copy()
                 .env("SYQ_TEST_HOLD_REQUEST", "write")
                 .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
@@ -985,18 +987,16 @@ fn a_rerun_finishes_a_file_that_a_killed_copy_wrote_in_place() {
                 .start()
                 .unwrap();
             wait_for_confinement_marker(&mut child, &held, "the first write");
-            let end = &data[LEN - 4096..LEN - 1];
+            let end = &data[LAST - 4096..LAST];
             wait_for("the end", std::time::Duration::from_secs(30), || {
                 let written = read(&dst);
-                written.len() >= LEN - 1 && &written[LEN - 4096..LEN - 1] == end
+                written.len() >= LAST && &written[LAST - 4096..LAST] == end
             });
             child.kill().unwrap();
             child.wait().unwrap();
             let left = read(&dst);
-            assert!(
-                left[..LEN - 1] != data[..LEN - 1],
-                "{case}: all was written"
-            );
+            assert_eq!(left.len(), LAST, "{case}");
+            assert!(left != data[..LAST], "{case}: all was written");
             // Force the time that a quick copy of a new source can meet.
             set_mtime(&src, 1_700_000_000);
             set_mtime(&dst, 1_700_000_000);

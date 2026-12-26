@@ -1,5 +1,5 @@
 use super::*;
-use crate::write_gate::{HeldFile, LastByte};
+use crate::write_gate::HeldFile;
 use std::borrow::Cow;
 
 /// Bytes of a source a grouped comparison reads at once, rounded down to
@@ -476,7 +476,7 @@ impl FsOps {
             if let Some(file) =
                 self.open_inplace_update(target, copy_id, update, compared, declared)?
             {
-                return Ok(Some(file));
+                return Ok(Some(InplaceOutput::Updated(file)));
             }
             if update.only.is_some() {
                 return Err(condition_not_met(format!(
@@ -570,7 +570,7 @@ impl FsOps {
         update: &InPlaceUpdate,
         compared: Option<&HeldBasis>,
         declared: u64,
-    ) -> Result<Option<InplaceOutput>> {
+    ) -> Result<Option<HeldFile>> {
         let Some((file, opened)) = self.open_to_update(target, &update.meta, update.flags)? else {
             return Ok(None);
         };
@@ -615,9 +615,8 @@ impl FsOps {
                 refused,
             ));
         }
-        let len = opened.len();
         #[cfg(target_os = "macos")]
-        let sparse_growth = self.sparse && len < declared;
+        let sparse_growth = self.sparse && opened.len() < declared;
         let file = stages::hold(
             stages::of(self.stage_scope, target, copy_id, true),
             &target.relative,
@@ -630,7 +629,7 @@ impl FsOps {
         if let Some(writes) = file.writes().filter(|_| sparse_growth) {
             writes.growing();
         }
-        Ok(Some(InplaceOutput::Updated { file, len }))
+        Ok(Some(file))
     }
 
     /// For `--in-place=update`: open the existing regular file at `target`
@@ -1086,12 +1085,19 @@ impl FsOps {
                     if looks_only {
                         return Ok(Preparation::default());
                     }
-                    if held.relative == target.relative {
-                        withhold_last_byte_again(&held, size)
-                    } else {
-                        ensure_copy_length(&held.file, size)
+                    // Without `create_if_missing` it is complete, and only its
+                    // metadata is missing.
+                    if held.created && create_if_missing {
+                        // As one that is created now, unless the name held another.
+                        let len = if held.relative == target.relative {
+                            crate::proto::last_range_start(size)
+                        } else {
+                            size
+                        };
+                        ensure_copy_length(&held.file, len).with_context(|| {
+                            format!("resize confined file {}", target.label.display())
+                        })?;
                     }
-                    .with_context(|| format!("resize confined file {}", target.label.display()))?;
                     #[cfg(target_os = "macos")]
                     if let Some(writes) = held.file.writes().filter(|_| !held.created) {
                         if self.sparse && held.file.metadata()?.len() < size {
@@ -1107,23 +1113,16 @@ impl FsOps {
                 // Prepare can run ahead of another file's failure. Keep the
                 // old bytes and length until writes arrive. The declared
                 // size still bounds every range, including on a retry.
-                Some(InplaceOutput::Updated { file, len }) => {
-                    if len < size {
-                        withhold_last_byte(&file);
-                    }
-                    file
-                }
+                Some(InplaceOutput::Updated(file)) => file,
                 Some(InplaceOutput::Created { file, stage }) => {
                     if stage.is_some() {
                         self.preallocate_new_partial(&file, size)?;
                     } else {
-                        if size > 0 {
-                            withhold_last_byte(&file);
-                        }
-                        self.set_copy_length(&file, size.saturating_sub(1))
-                            .with_context(|| {
-                                format!("resize confined file {}", target.label.display())
-                            })?;
+                        // It gets the rest with its last range.
+                        let len = crate::proto::last_range_start(size);
+                        self.set_copy_length(&file, len).with_context(|| {
+                            format!("resize confined file {}", target.label.display())
+                        })?;
                         #[cfg(debug_assertions)]
                         test_race_barrier(
                             "SYQ_TEST_INPLACE_CREATED_READY_FILE",
@@ -2227,7 +2226,7 @@ impl FsOps {
                     let stage = (held.relative != target.relative).then_some(held.relative);
                     (held.file, false, stage)
                 }
-                InplaceOutput::Updated { file, .. } => {
+                InplaceOutput::Updated(file) => {
                     created_inplace = false;
                     (file, false, None)
                 }
@@ -2247,19 +2246,17 @@ impl FsOps {
                         target_label.display()
                     );
                 }
+                old_len = metadata.len();
                 // Only shorten our own earlier creation here. A refused
                 // offload can still hand an existing file back to Prepare
-                // without ever having written to it. It gets its length back
-                // with its last byte, as this writes from the start.
-                if created_inplace && metadata.len() >= size {
-                    file.set_len(size.saturating_sub(1)).with_context(|| {
+                // without ever having written to it. This one is written
+                // from the start, and has its full length only in the end.
+                if created_inplace && old_len > 0 {
+                    file.set_len(0).with_context(|| {
                         format!("shorten confined file {}", target_label.display())
                     })?;
+                    old_len = 0;
                 }
-                if let Some(writes) = file.writes() {
-                    writes.set_last_byte(None);
-                }
-                old_len = metadata.len();
             }
             file
         } else {
@@ -3775,35 +3772,59 @@ impl FsOps {
         let units = self.writes_units_at_once();
         // APFS fills holes when a file grows, as one can that is written in place.
         let fills_holes = self.fills_holes || inplace && cfg!(target_os = "macos");
-        let last = match extents.last() {
-            Some(last) if u64::from(last.off) + last.data.len() as u64 == len => last
-                .data
-                .last()
-                .map_or(LastByte::Hole, |&byte| LastByte::Data(byte)),
-            _ => LastByte::Hole,
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            if !fills_holes {
+                file.keep_holes();
+            }
+            let len = len + padding as u64;
+            file.write_sparse_range_at(off, len, extents, sparse, inplace, units)
+        })
+    }
+
+    /// Write the end of a file that `Finalize` is to finish next, which gives it its
+    /// length. One that was sent again finds the file finished, and changes nothing.
+    fn write_last_range(
+        &mut self,
+        path: &[u8],
+        inplace: bool,
+        copy_id: &CopyId,
+        last: Option<&crate::proto::LastRange>,
+    ) -> Result<()> {
+        let Some(last) = last else {
+            return Ok(());
         };
-        self.write_held_range(
-            target,
+        anyhow::ensure!(
             inplace,
-            attempt,
-            (off, len, last),
-            |file, now, padding| {
-                if !fills_holes {
-                    file.keep_holes();
+            "only a file written in place has its end sent last"
+        );
+        let target = self.destination_mutation_target(path)?;
+        let written_for = stages::of(self.stage_scope, &target, copy_id, true);
+        if stages::is_published(written_for) {
+            return Ok(());
+        }
+        self.write_sparse_range(
+            PartialTarget { path, id: copy_id },
+            true,
+            last.attempt,
+            last.off,
+            last.len,
+            last.hash,
+            &last.extents,
+        )?;
+        // A hole at the end does not make the file longer.
+        let data = last.extents.last();
+        let data = data.map_or(0, |data| u64::from(data.off) + data.data.len() as u64);
+        if self.sparse || data < u64::from(last.len) {
+            let end = last.off + u64::from(last.len);
+            if let Some(held) = stages::get(written_for)? {
+                if held.file.metadata()?.len() < end {
+                    held.file
+                        .set_len(end)
+                        .with_context(|| format!("resize {}", target.label.display()))?;
                 }
-                let mut extents = Cow::Borrowed(extents);
-                if now < len && last != LastByte::Hole {
-                    let extents = extents.to_mut();
-                    let end = extents.last_mut().expect("it has the last byte");
-                    end.data.pop();
-                    if end.data.is_empty() {
-                        extents.pop();
-                    }
-                }
-                let len = now + padding as u64;
-                file.write_sparse_range_at(off, len, &extents, sparse, inplace, units)
-            },
-        )
+            }
+        }
+        Ok(())
     }
 
     fn write_range_bytes(
@@ -3816,32 +3837,22 @@ impl FsOps {
         sparse: bool,
     ) -> Result<()> {
         let len = data.len() as u64;
-        let last = data
-            .last()
-            .map_or(LastByte::Hole, |&byte| LastByte::Data(byte));
-        self.write_held_range(
-            target,
-            inplace,
-            attempt,
-            (off, len, last),
-            |file, now, padding| {
-                write_padded(&data[..now as usize], off, padding, |data, off| {
-                    file.write_range_at(data, off, sparse)
-                })?;
-                Ok(now)
-            },
-        )
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            write_padded(data, off, padding, |data, off| {
+                file.write_range_at(data, off, sparse)
+            })?;
+            Ok(len)
+        })
     }
 
-    /// Write `len` bytes at `off`, of which the last is `last`, to the file held for
-    /// `target`: `apply` writes the first so many of them, and so many zeros after them.
     fn write_held_range(
         &mut self,
         target: PartialTarget<'_>,
         inplace: bool,
         attempt: u32,
-        (off, len, last): (u64, u64, LastByte),
-        apply: impl Fn(&CachedFile, u64, usize) -> io::Result<u64>,
+        off: u64,
+        len: u64,
+        apply: impl Fn(&CachedFile, usize) -> io::Result<u64>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -3915,17 +3926,9 @@ impl FsOps {
                 "SYQ_TEST_DESTINATION_WRITES",
                 format_args!("write {off} {len}"),
             )?;
-            let ends = len > 0 && file.declared() == off.checked_add(len);
-            let withholds = file
-                .file()
-                .writes()
-                .filter(|writes| ends && writes.last_byte().is_some());
-            let result = apply(file, len - u64::from(withholds.is_some()), padding);
+            let result = apply(file, padding);
             #[cfg(debug_assertions)]
             let result = crate::write_gate::write_error_for_test(off).and(result);
-            if let (Ok(_), Some(writes)) = (&result, withholds) {
-                writes.set_last_byte(Some(last));
-            }
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
@@ -4150,34 +4153,6 @@ impl FsOps {
         result
     }
 
-    /// Add the `last` byte of a file written in place, `size` bytes long
-    /// (`LastByte`), once all others are known to be there.
-    fn add_last_byte(
-        &self,
-        target: &RootedTarget,
-        file: &HeldFile,
-        current: &fs::Metadata,
-        size: u64,
-        last: LastByte,
-    ) -> Result<()> {
-        let length = self.guarded_length(file, Some(current))?;
-        let declared = length.as_ref().map(|length| length.alone());
-        if let Some(declared) = &declared {
-            anyhow::ensure!(
-                declared.size == size,
-                "another copy writes {} now",
-                target.label.display()
-            );
-        }
-        match last {
-            LastByte::Awaited => bail!("incomplete in-place write to {}", target.label.display()),
-            LastByte::Data(byte) => file.write_all_at(&[byte], size - 1),
-            LastByte::Hole => file.set_len(size),
-        }
-        .with_context(|| format!("write the end of {}", target.label.display()))?;
-        check_written_file(&target.root, Some(current.dev()), file, &target.label)
-    }
-
     /// Finish an existing in-place update after checking its writes. A
     /// sparse write can leave a trailing hole beyond EOF. Keep an old
     /// suffix until now, then trim it before checking hashes or applying
@@ -4248,12 +4223,6 @@ impl FsOps {
             };
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
-            if let Some(last) = file.writes().and_then(|writes| writes.last_byte()) {
-                self.add_last_byte(target, &file, &current, held.declared, last)?;
-                if !created {
-                    current = file.metadata()?;
-                }
-            }
             if !created {
                 let length = self.guarded_length(&file, Some(&current))?;
                 let declared = length.as_ref().map(|length| length.alone());
@@ -5272,17 +5241,21 @@ impl FsOps {
                 scanned,
                 condition,
                 earlier_partials,
+                last,
             } => self
-                .finalize_expected(
-                    expected_hash.as_ref(),
-                    path,
-                    *inplace,
-                    copy_id,
-                    meta,
-                    *flags,
-                    *scanned,
-                    *condition,
-                )
+                .write_last_range(path, *inplace, copy_id, last.as_deref())
+                .and_then(|()| {
+                    self.finalize_expected(
+                        expected_hash.as_ref(),
+                        path,
+                        *inplace,
+                        copy_id,
+                        meta,
+                        *flags,
+                        *scanned,
+                        *condition,
+                    )
+                })
                 .map(|identity| {
                     if *earlier_partials
                         && !*inplace
@@ -6787,50 +6760,12 @@ pub(super) enum HeldStage {
     NotHeld,
 }
 
-/// Have the last byte of `file`, which is written in place, wait for `Finalize`.
-fn withhold_last_byte(file: &HeldFile) {
-    if let Some(writes) = file.writes() {
-        writes.set_last_byte(Some(LastByte::Awaited));
-    }
-}
-
-/// `withhold_last_byte` where another attempt writes a file that this copy holds,
-/// `size` bytes long now. What the file has of it, the attempt may not send again.
-fn withhold_last_byte_again(held: &stages::Got, size: u64) -> io::Result<()> {
-    let Some(writes) = held.file.writes() else {
-        return Ok(());
-    };
-    let sent = writes.last_byte();
-    if let (Some(LastByte::Data(byte)), true) = (sent, held.declared != size) {
-        // It is not the last one any more.
-        held.file.write_all_at(&[byte], held.declared - 1)?;
-    }
-    let len = held.file.metadata()?.len();
-    let short = size.saturating_sub(1);
-    let last = if len < size {
-        let sent = sent.filter(|_| held.declared == size);
-        Some(sent.unwrap_or(LastByte::Awaited))
-    } else if held.created && size > 0 {
-        let mut byte = [0];
-        held.file.read_exact_at(&mut byte, short)?;
-        Some(LastByte::Data(byte[0]))
-    } else {
-        None
-    };
-    writes.set_last_byte(last);
-    if held.created && len != short {
-        held.file.set_len(short)?;
-    }
-    Ok(())
-}
-
 /// What `FsOps::open_inplace_output` settled on.
 pub(super) enum InplaceOutput {
     /// The file this copy already holds for the request.
     Held(stages::Got),
-    /// The existing file, updated where it is (`--in-place=update`), and
-    /// how long it was.
-    Updated { file: HeldFile, len: u64 },
+    /// The existing file, updated where it is (`--in-place=update`).
+    Updated(HeldFile),
     /// A new file at the target's name, or, when the name held a file, a
     /// new stage beside it at `stage`.
     Created {

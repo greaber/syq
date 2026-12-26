@@ -10478,10 +10478,7 @@ fn written_files_are_checked_at_close_only_where_a_close_reports() {
                 )
                 .unwrap();
             }
-            // The last byte of a file written in place comes after the others are
-            // known to be there, and is checked as well.
-            let again = usize::from(!quiet && !small && inplace);
-            assert_eq!(closes(), expected + again, "{context}");
+            assert_eq!(closes(), expected, "{context}");
             assert_eq!(
                 fs::read(directory.path().join("target")).unwrap(),
                 data,
@@ -11275,83 +11272,158 @@ fn an_inplace_retry_writes_the_file_it_holds_without_opening_the_name() {
     other
         .write_range(target, true, 1, 0, content_digest(b"new"), b"new")
         .unwrap();
-    // `Finalize` adds the last byte.
-    assert_eq!(fs::read(&path).unwrap(), b"ne");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
 }
 
-/// A file written in place lacks its last byte until `Finalize`. A retry can find
-/// that the file holds all that the source has now, and then sends nothing.
+/// A new file written in place is too short until `Finalize` brings its end. That can
+/// fail and be tried again, and be repeated by a worker that got no answer.
 #[test]
-fn an_inplace_retry_keeps_the_last_byte_of_what_the_file_holds() {
-    let meta = Meta {
-        inode_metadata: None,
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        mtime: 0,
-        mtime_nsec: 0,
-    };
-    // Each attempt's size, and what is left. The end of one that grew is to be sent.
-    for (sizes, finished_between, expected) in [
-        (&[4][..], false, Some(&b"data"[..])),
-        (&[4, 4], false, Some(b"data")),
-        (&[4, 3], false, Some(b"dat")),
-        (&[4, 1], false, Some(b"d")),
-        (&[4, 0], false, Some(b"")),
-        (&[4, 5], false, None),
-        (&[4, 5, 4], false, Some(b"data")),
-        (&[4, 4], true, Some(b"data")),
-        (&[4, 3], true, Some(b"dat")),
+fn a_new_inplace_file_gets_its_end_with_finalize() {
+    let size = 200 << 10;
+    let start = crate::proto::last_range_start(size as u64) as usize;
+    assert_eq!(start, 128 << 10);
+    let mut contents: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+    for (case, sparse, hole_from) in [
+        ("data", false, size),
+        ("a hole", false, 160 << 10),
+        ("only a hole", false, start),
+        ("a hole, sparse", true, 160 << 10),
+        ("only a hole, sparse", true, start),
+        ("zeros as data, sparse", true, size),
     ] {
-        let case = format!("{sizes:?} {finished_between}");
+        contents[start..].fill(if case.starts_with("zeros") { 0 } else { 7 });
+        contents[hole_from..].fill(0);
         let temporary = crate::test_support::tempdir().unwrap();
         let path = temporary.path().join("file");
-        let id = [225; 16];
         let mut ops = destination_ops(temporary.path());
-        let target = || PartialTarget {
+        ops.sparse = sparse;
+        ops.hash_policy.transfer_integrity = true;
+        let id = [226; 16];
+        prepare_inplace(&mut ops, &id, 0, size as u64).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), start as u64, "{case}");
+        let (first, end) = contents.split_at(start);
+        let hash = |data| {
+            crate::hashing::HashPolicy::default()
+                .payload_algorithm()
+                .hash(data)
+        };
+        let target = PartialTarget {
             path: b"file",
             id: &id,
         };
-        let finalize = |ops: &mut FsOps, meta: &Meta, flags| {
-            let any = TargetCondition::Any;
-            ops.finalize(b"file", true, &id, meta, flags, any)
+        ops.write_range(target, true, 0, 0, hash(first), first)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), start as u64, "{case}");
+        let data = &end[..hole_from - start];
+        let extents = if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![crate::proto::SparseExtent {
+                off: 0,
+                data: data.to_vec(),
+            }]
         };
-        for (attempt, &size) in sizes.iter().enumerate() {
-            let attempt = attempt as u32;
-            prepare_inplace(&mut ops, &id, attempt, size).unwrap();
-            assert_ne!(fs::read(&path).unwrap().len() as u64, size.max(1), "{case}");
-            if attempt == 0 {
-                ops.write_range(target(), true, 0, 0, content_digest(b"data"), b"data")
-                    .unwrap();
-                assert_eq!(fs::read(&path).unwrap(), b"dat", "{case}");
-            }
-            if attempt == 0 && finished_between {
-                // This fails after the last byte is written, as nobody may do that.
-                let foreign = Meta {
-                    uid: 12345,
-                    ..meta.clone()
-                };
-                let required = flags::OWNER | flags::REQUIRE_OWNER;
-                if finalize(&mut ops, &foreign, required).is_ok() {
-                    return;
-                }
-                assert_eq!(fs::read(&path).unwrap(), b"data", "{case}");
-            }
+        let finalize = |hash, extents: &[crate::proto::SparseExtent]| Request::Finalize {
+            expected_hash: None,
+            path: path_bytes(&path),
+            inplace: true,
+            copy_id: id,
+            meta: Meta {
+                inode_metadata: None,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1_600_000_000,
+                mtime_nsec: 0,
+            },
+            flags: flags::TIMES,
+            scanned: crate::proto::ScannedDestination::Unknown,
+            condition: TargetCondition::Any,
+            earlier_partials: false,
+            last: Some(Box::new(crate::proto::LastRange {
+                attempt: 0,
+                off: start as u64,
+                len: (size - start) as u32,
+                hash,
+                extents: extents.to_vec(),
+            })),
+        };
+        // Damaged on its way, it is refused, and the file stays unfinished.
+        let refused = ops.handle(&finalize([1; 32], &extents));
+        assert!(matches!(refused, Response::EndpointError(_)), "{refused:?}");
+        let left = fs::metadata(&path).unwrap();
+        assert_eq!(left.len(), start as u64, "{case}");
+        assert_ne!(left.mtime(), 1_600_000_000, "{case}");
+        // Sent again over another connection, it finds the file finished, and writes
+        // nothing, whatever it brings.
+        let mut other = destination_ops(temporary.path());
+        other.set_stage_scope(ops.stage_scope());
+        let stale = vec![crate::proto::SparseExtent {
+            off: 0,
+            data: vec![9; size - start],
+        }];
+        let stale_hash = hash(&stale[0].data);
+        for (ops, request) in [
+            (&mut ops, finalize(hash(end), &extents)),
+            (&mut other, finalize(stale_hash, &stale)),
+        ] {
+            let done = ops.handle(&request);
+            assert!(matches!(done, Response::Ok), "{case}: {done:?}");
+            assert!(fs::read(&path).unwrap() == contents, "{case}");
+            assert_eq!(fs::metadata(&path).unwrap().mtime(), 1_600_000_000);
         }
-        let finished = finalize(&mut ops, &meta, flags::TIMES);
-        match expected {
-            Some(expected) => {
-                finished.unwrap();
-                assert_eq!(fs::read(&path).unwrap(), expected, "{case}");
-            }
-            None => {
-                let error = format!("{:#}", finished.unwrap_err());
-                assert!(
-                    error.contains("incomplete in-place write"),
-                    "{case}: {error}"
-                );
-            }
+        // Some filesystems only have holes of 128 KiB.
+        #[cfg(target_os = "linux")]
+        if sparse && !case.starts_with("a hole") {
+            let file = File::open(&path).unwrap();
+            let hole = crate::sparse::seek_extent(&file, 0, libc::SEEK_HOLE);
+            assert_eq!(hole.unwrap(), start as u64, "{case}");
         }
+        crate::fsops::release_stages(ops.stage_scope());
+    }
+}
+
+/// Another attempt cuts the end off that an earlier one can have written, unless it
+/// has nothing to send.
+#[test]
+fn an_inplace_retry_cuts_the_end_only_if_it_sends_it() {
+    for (sizes, complete, expected) in [
+        ([200 << 10, 200 << 10], false, 128 << 10),
+        ([200 << 10, 128 << 10], false, 64 << 10),
+        ([200 << 10, 10], false, 0),
+        ([200 << 10, 900 << 10], false, 832 << 10),
+        ([200 << 10, 200 << 10], true, 200 << 10),
+    ] {
+        let case = format!("{sizes:?} {complete}");
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = temporary.path().join("file");
+        let mut ops = destination_ops(temporary.path());
+        let id = [227; 16];
+        prepare_inplace(&mut ops, &id, 0, sizes[0]).unwrap();
+        let data = vec![7; sizes[0] as usize];
+        let target = PartialTarget {
+            path: b"file",
+            id: &id,
+        };
+        ops.write_range(target, true, 0, 0, content_digest(&data), &data)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), sizes[0]);
+        let options = PrepareOptions {
+            size: sizes[1],
+            inplace: true,
+            mode: 0o644,
+            attempt: 1,
+            create_if_missing: !complete,
+            group: None,
+            update: None,
+        };
+        let target = PartialTarget {
+            path: b"file",
+            id: &id,
+        };
+        ops.prepare(target, options).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), expected, "{case}");
+        crate::fsops::release_stages(ops.stage_scope());
     }
 }
 
@@ -11671,6 +11743,7 @@ fn writes_past_the_size_declared_for_a_file_are_refused() {
         assert!(matches!(ops.handle(&write(0, b"four")), Response::Ok));
         let finalized = ops.handle(&Request::Finalize {
             earlier_partials: false,
+            last: None,
             expected_hash: None,
             path: path.clone(),
             inplace,

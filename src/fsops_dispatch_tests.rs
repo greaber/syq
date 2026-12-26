@@ -289,6 +289,7 @@ fn a_sidecar_with_a_short_name_serves_every_worker() {
     let mut publisher = setup();
     let reply = publisher.handle_in_place(&mut Request::Finalize {
         earlier_partials: false,
+        last: None,
         path,
         inplace: false,
         copy_id: [9; 16],

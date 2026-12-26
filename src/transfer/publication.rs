@@ -11,6 +11,9 @@
 //! reply has arrived: after the next file's `Prepare` reply, which follows
 //! it, between items, and before it waits for work, is parked, or leaves.
 //!
+//! The end of a file written in place goes the same way (`proto::last_range_start`): it
+//! is read with the check, before it, and sent with `Finalize`.
+//!
 //! Nothing a publication guarantees changes. Its source is still checked
 //! after every read of the file has completed, and the destination publishes
 //! it only after that check, which a change still sends back to be copied
@@ -48,10 +51,12 @@ pub(super) struct Publication {
 }
 
 enum Stage {
-    /// Waiting for the source's attributes after its last read.
-    Rechecking(PendingReply),
-    /// Waiting for the destination's reply to `Finalize`.
-    Finalizing(PendingReply),
+    /// Waiting for the source's attributes after its last read, and first for what
+    /// follows the offset where the end of a file written in place was held back.
+    Rechecking(PendingReply, Option<(u64, PendingReply)>),
+    /// Waiting for the destination's reply to `Finalize`, which had so many bytes of
+    /// the file with it.
+    Finalizing(PendingReply, u64),
 }
 
 /// The request that checks the sources of `jobs` again before publication.
@@ -126,21 +131,24 @@ impl Worker {
         let begun = self
             .publication_checks(idx, matched.is_some())
             .and_then(|checked| {
-                let Some((job, earlier_partials)) = checked else {
+                let Some((job, earlier_partials, held_back)) = checked else {
                     return Ok(None);
                 };
+                let last = held_back
+                    .map(|from| Ok::<_, anyhow::Error>((from, self.read_last_range(&job, from)?)))
+                    .transpose()?;
                 let stat = self
                     .src
                     .send_pending(source_recheck_request(std::slice::from_ref(&job)))?;
-                Ok(Some((job, earlier_partials, stat)))
+                Ok(Some((job, earlier_partials, Stage::Rechecking(stat, last))))
             });
         match begun {
-            Ok(Some((job, earlier_partials, stat))) => self.publications.push_back(Publication {
+            Ok(Some((job, earlier_partials, stage))) => self.publications.push_back(Publication {
                 idx,
                 job,
                 matched,
                 earlier_partials,
-                stage: Stage::Rechecking(stat),
+                stage,
                 _guard: guard,
             }),
             Ok(None) => return Ok(()),
@@ -155,29 +163,30 @@ impl Worker {
         self.settle_publications(false)
     }
 
-    /// The file at `idx` and whether earlier copies left partials of it,
-    /// when it is still to be published.
+    /// The file at `idx`, whether earlier copies left partials of it, and where its end
+    /// starts if that is held back, when it is still to be published.
     pub(super) fn publication_checks(
         &mut self,
         idx: usize,
         matched: bool,
-    ) -> Result<Option<(WorkerJob, bool)>> {
+    ) -> Result<Option<(WorkerJob, bool, Option<u64>)>> {
         if matched {
             if self.sched.is_failed(idx) {
                 return Ok(None);
             }
-            return Ok(Some((self.job(idx), false)));
+            return Ok(Some((self.job(idx), false, None)));
         }
         if self.sched.is_failed(idx) || self.sched.is_aborted() {
             return Ok(None);
         }
-        let (job, earlier_partials) = {
+        let (job, earlier_partials, held_back) = {
             let jobs = self.sched.jobs.lock().unwrap();
-            (jobs.snapshot(idx), jobs.has_earlier_partials(idx))
+            let (earlier, held_back) = (jobs.has_earlier_partials(idx), jobs.held_back(idx));
+            (jobs.snapshot(idx), earlier, held_back)
         };
         let earlier_partials =
             earlier_partials && !self.progress.partials_may_be_payload.load(Relaxed);
-        if job.done().load(Relaxed) != job.entry.size {
+        if job.done().load(Relaxed) != held_back.unwrap_or(job.entry.size) {
             if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
                 let now = single_recheck_reply(
                     self.src
@@ -207,7 +216,7 @@ impl Worker {
             "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
             "source recheck before publication",
         )?;
-        Ok(Some((job, earlier_partials)))
+        Ok(Some((job, earlier_partials, held_back)))
     }
 
     /// Settle publications in the order they began: each whose reply has
@@ -215,8 +224,8 @@ impl Worker {
     pub(super) fn settle_publications(&mut self, wait: bool) -> Result<()> {
         while let Some(oldest) = self.publications.front() {
             let arrived = match &oldest.stage {
-                Stage::Rechecking(reply) => self.src.reply_arrived(reply),
-                Stage::Finalizing(reply) => self.dst.reply_arrived(reply),
+                Stage::Rechecking(reply, _) => self.src.reply_arrived(reply),
+                Stage::Finalizing(reply, _) => self.dst.reply_arrived(reply),
             };
             if !(arrived || wait) {
                 break;
@@ -282,7 +291,10 @@ impl Worker {
         stage: Stage,
     ) -> Result<Option<(WorkerJob, bool, Stage)>> {
         match stage {
-            Stage::Rechecking(reply) => {
+            Stage::Rechecking(reply, last) => {
+                let last = last
+                    .map(|(from, read)| Ok::<_, anyhow::Error>((from, self.src.take_reply(read)?)))
+                    .transpose()?;
                 let response = self.src.take_reply(reply)?;
                 // A copy that failed or was cancelled meanwhile publishes
                 // nothing more, as one that ended before the check.
@@ -297,21 +309,30 @@ impl Worker {
                 } else {
                     DestinationAtRecheck::Unpublished
                 };
+                let with_it = last.as_ref().map_or(0, |(from, _)| job.entry.size - from);
                 if !self.source_unchanged(idx, &job, destination, now)? {
+                    // The next attempt counts the whole file again.
+                    self.progress.bytes_total.fetch_sub(with_it, Relaxed);
                     return Ok(None);
                 }
                 if matched.is_some() {
                     self.complete_file(job, matched)?;
                     return Ok(None);
                 }
-                let reply = self
-                    .dst
-                    .send_pending(self.finalize_request(&job, earlier_partials))?;
-                Ok(Some((job, earlier_partials, Stage::Finalizing(reply))))
+                let last = last
+                    .map(|(from, read)| self.last_range(&job, from, read))
+                    .transpose()?;
+                let request = self.finalize_request(&job, earlier_partials, last);
+                let reply = self.dst.send_pending(request)?;
+                Ok(Some((
+                    job,
+                    earlier_partials,
+                    Stage::Finalizing(reply, with_it),
+                )))
             }
-            Stage::Finalizing(reply) => {
+            Stage::Finalizing(reply, with_it) => {
                 let response = self.dst.take_reply(reply)?;
-                self.finalized(idx, job, earlier_partials, response)?;
+                self.finalized(idx, job, earlier_partials, with_it, response)?;
                 Ok(None)
             }
         }
@@ -356,7 +377,7 @@ impl Worker {
             // A reply already read needs no connection. A publication still
             // checking its source is never ahead of one being finalized.
             while self.publications.front().is_some_and(|oldest| {
-                matches!(&oldest.stage, Stage::Finalizing(reply) if self.dst.reply_arrived(reply))
+                matches!(&oldest.stage, Stage::Finalizing(reply, _) if self.dst.reply_arrived(reply))
             }) {
                 // A failure queues the publication it concerns again.
                 if self.settle_oldest_publication().is_err() {
