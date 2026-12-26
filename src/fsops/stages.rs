@@ -168,6 +168,10 @@ pub(super) struct Got {
     pub(super) declared: u64,
 }
 
+/// A small file published at a name that was free: what it is remembered by
+/// (`new_file`), and its inode.
+type NewFile = (u64, (u64, u64));
+
 #[derive(Default)]
 struct Registry {
     held: HashMap<Key, Held>,
@@ -187,7 +191,7 @@ struct Registry {
     /// The inodes of the small files published at new names (`new_file`).
     created: HashMap<u64, (u64, u64)>,
     /// The files in `created`, oldest first, by copy scope and connection.
-    created_by: HashMap<(u64, u64), VecDeque<(u64, (u64, u64))>>,
+    created_by: HashMap<(u64, u64), VecDeque<NewFile>>,
     /// The scopes from `new_scope` whose copy has not ended (`release`).
     running: HashSet<u64>,
     clock: u64,
@@ -563,7 +567,7 @@ pub(super) fn new_file(scope: u64, copy_id: &CopyId, path: &[u8]) -> u64 {
 
 /// `connection` published these `files` of the copy `scope` at names that were free.
 /// Nothing is remembered for a copy that has ended.
-pub(super) fn remember_new(scope: u64, connection: u64, files: Vec<(u64, (u64, u64))>) {
+pub(super) fn remember_new(scope: u64, connection: u64, files: Vec<NewFile>) {
     let mut guard = registry();
     let registry = &mut *guard;
     if files.is_empty() || !registry.running(scope) {
