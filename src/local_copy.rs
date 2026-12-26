@@ -152,8 +152,8 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     }
     // OCFS2 shares whole clusters, even if the range that the kernel compared
     // ends inside one. The rest of that cluster would be replaced unseen. An
-    // overlay cannot hide this: Linux does not take OCFS2 as its upper layer,
-    // and it shares only files in that layer.
+    // overlay cannot hide this: what syq has written is in its upper layer,
+    // and Linux does not take OCFS2 as one.
     let filesystem = file_system_of(destination)?.magic();
     if filesystem == libc::OCFS2_SUPER_MAGIC as u32 {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
