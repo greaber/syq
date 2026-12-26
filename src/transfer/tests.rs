@@ -894,7 +894,7 @@ fn a_move_judges_what_can_be_its_own_destination() {
         mtime_nsec: 5,
         ..pipeline_job(b"source", 4096).entry.to_entry()
     };
-    let looks = Some((source.size, (source.mtime, source.mtime_nsec)));
+    let looks = ((source.size, (source.mtime, source.mtime_nsec)), true);
     let another = Entry {
         dev: 8,
         ctime: source.ctime + 1,
@@ -954,8 +954,8 @@ fn a_move_judges_what_can_be_its_own_destination() {
             copied: ScannedFile::identity(&source),
             looks,
         };
-        let known = Verdict::Another(looks.filter(|_| card));
-        let by_number = Verdict::Another(None);
+        let known = Verdict::Another((looks.0, card));
+        let by_number = Verdict::Another((looks.0, false));
         for (now, there, verdict) in [
             (&source, &on_another_device(&source), &Verdict::Itself),
             (&source, &another, &known),

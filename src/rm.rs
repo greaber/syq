@@ -35,8 +35,8 @@ struct RemovalSummary {
     kept: Kept,
 }
 
-/// Entries that a `--move-fd` removal kept: created or replaced in the sources
-/// during the move, or away when the copy looked, so that it may not have taken
+/// Entries that a `--move-fd` removal kept: created, changed or replaced in the
+/// sources during the move, or away when the copy looked, so that it may not have taken
 /// them.
 #[derive(Default)]
 pub(crate) struct Kept {
@@ -61,7 +61,7 @@ impl Kept {
             return;
         }
         let mut message = format!(
-            "syq mv: kept {} added, replaced or moved in the sources during the move, and the directories holding them:",
+            "syq mv: kept {} added, changed, replaced or moved in the sources during the move, and the directories holding them:",
             entry_count(self.count)
         );
         for path in &self.paths {
@@ -74,6 +74,7 @@ impl Kept {
                 commas(self.count - self.paths.len() as u64)
             ));
         }
+        message.push_str("\nsyq mv: to move these too, run syq mv again with what is still there");
         crate::output::diagnostic!("{message}");
     }
 }
