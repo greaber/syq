@@ -113,6 +113,47 @@ assert result.returncode == 0 and "past a firewall that lets in only answers" in
 assert "udp packets sent again:" in result.stdout, result.stdout
 assert (receive_root / "returned-udp").read_bytes() == large
 
+def return_file(name, env, extra=(), multiple=False):
+    source = server + "/parts" if multiple else arguments[4]
+    command = ["env", "SYQ_DEBUG=1", "SYQ_TEST_UDP=1", *env, *arguments[:4], source,
+               "--to", "@laptop", "--as", name, *extra]
+    result = subprocess.run(["ssh", "source", shlex.join(command)], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout
+    if multiple:
+        for i in range(96):
+            assert (receive_root / name / str(i)).read_bytes() == large[i * 65536:(i + 1) * 65536]
+    else:
+        assert (receive_root / name).read_bytes() == large
+    return result.stdout
+
+
+print("case: a named copy reports unanswered UDP and uses TCP or SSH", flush=True)
+blocked = ["SYQ_TEST_UDP_FIREWALL=5000,100"]
+text = return_file("returned-tcp", blocked)
+assert "no answer over UDP" in text and "transport: encrypted TCP" in text, text
+text = return_file("returned-ssh", [*blocked, "SYQ_TEST_TCP_BLOCKED=1"])
+assert "TCP and UDP did not get through" in text and "transport: SSH" in text, text
+
+print("case: named workers compare UDP and SSH where TCP is blocked", flush=True)
+run("ssh", "source", shlex.join(["python3", "-c", """
+import sys, pathlib
+data = pathlib.Path(sys.argv[1]).read_bytes()
+root = pathlib.Path(sys.argv[2])
+root.mkdir()
+for i in range(96):
+    (root / str(i)).write_bytes(data[i * 65536:(i + 1) * 65536])
+""", arguments[4], server + "/parts"]))
+for faster in ("udp", "tcp"):
+    text = return_file("trial-" + faster, ["SYQ_TEST_TCP_BLOCKED=1", "SYQ_TEST_UDP_HELD_BACK=" + faster],
+                       ["--no-compress", "--resource-limits", "bandwidth=1M,workers=3",
+                        "--performance-tuning", "workers=3,request-size=64K"], multiple=True)
+    comparison = next((line for line in text.splitlines() if "UDP reached" in line), "")
+    assert comparison and " 0 B/s" not in comparison, text
+    assert ("sending file data over SSH now" in comparison) == (faster == "tcp"), text
+text = return_file("slow-udp", [])
+assert "UDP: not tried, since it was slower" in text, text
+
 print("case: the laptop paces a capped copy on the bytes it sends", flush=True)
 paced = receive_root / "send-paced"
 paced.mkdir()

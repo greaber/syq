@@ -309,6 +309,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
                 copy_sources: Vec::new(),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -889,6 +890,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
                     copy_sources: Vec::new(),
                 },
                 number: None,
+                retire_udp: false,
             })
             .unwrap();
         (socket, reader, writer)
@@ -1287,6 +1289,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
                 send_budget: None,
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -1428,6 +1431,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
                 send_budget: None,
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -1672,6 +1676,7 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
                 copy_sources: Vec::new(),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -1711,6 +1716,7 @@ fn a_session_that_paces_a_copy_does_nothing_else() {
                 budget: budget.clone(),
             },
             number: None,
+            retire_udp: false,
         });
         (hello, ask, server)
     };
@@ -1844,6 +1850,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
                 send_budget: None,
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -1865,6 +1872,7 @@ fn tcp_test_hello(token: &[u8]) -> Request {
             copy_sources: Vec::new(),
         },
         number: None,
+        retire_udp: false,
     }
 }
 
@@ -1962,6 +1970,7 @@ fn a_refused_tcp_connection_ends_in_order() {
         token: b"refused".to_vec(),
         role: ConnectionRole::Control,
         number: None,
+        retire_udp: false,
     };
     requests.write_msg(&hello).unwrap();
     let serving = {
@@ -2253,6 +2262,7 @@ fn authenticated_worker(port: u16, token: &[u8]) -> std::result::Result<TcpStrea
             copy_sources: Vec::new(),
         },
         number: None,
+        retire_udp: false,
     })?;
     match reader.read_msg::<Response>()? {
         Response::HelloOk { .. } => Ok(socket),
@@ -2399,6 +2409,7 @@ fn stream_worker_rebinds_only_live_files_from_its_original_session() {
                 settings: Settings::default(),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -2593,6 +2604,7 @@ fn a_receiver_ends_after_the_workers_handed_to_it_report_their_end() {
                 copy_sources: Vec::new(),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -2682,6 +2694,7 @@ fn a_scan_without_a_registered_source_or_destination_root_is_refused() {
             token: Vec::new(),
             role: ConnectionRole::Control,
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -2811,6 +2824,7 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
         token: Vec::new(),
         role: ConnectionRole::Control,
         number: None,
+        retire_udp: false,
     });
     assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
     let selected = ask(Request::CheckOperatorDirectory {
@@ -2968,6 +2982,7 @@ impl TestControl {
             token: Vec::new(),
             role: ConnectionRole::Control,
             number: None,
+            retire_udp: false,
         });
         assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
         control
@@ -3217,6 +3232,7 @@ fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
             token: Vec::new(),
             role: ConnectionRole::Control,
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();

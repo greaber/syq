@@ -684,6 +684,8 @@ pub(crate) struct RestrictedAuthority {
     /// Deletions authorized so far, against the signed deletion limit.
     pub(super) deletions: std::sync::atomic::AtomicU64,
     pub(super) state: Mutex<AuthorityState>,
+    worker_changed: std::sync::Condvar,
+    pub(super) udp_retired: AtomicBool,
     /// Signalled whenever an in-flight request settles.
     pub(super) settled: std::sync::Condvar,
     /// What the copy's mapping file has admitted so far, when the rules
@@ -1013,6 +1015,8 @@ impl RestrictedAuthority {
             results_started: AtomicBool::new(false),
             deadline,
             control_open: AtomicBool::new(true),
+            worker_changed: std::sync::Condvar::new(),
+            udp_retired: AtomicBool::new(false),
             settled: std::sync::Condvar::new(),
             changes: Default::default(),
             transferred_bytes: Default::default(),
@@ -1197,11 +1201,17 @@ impl RestrictedAuthority {
         // settle, but no new request can enter after this returns.
         let _state = self.state.lock().unwrap();
         self.control_open.store(false, Ordering::Release);
+        self.worker_changed.notify_all();
     }
 
     pub(crate) fn acquire_connection(&self) -> Result<()> {
         self.check_deadline()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state =
+            super::wait_for_slot(&self.worker_changed, self.state.lock().unwrap(), |state| {
+                state.udp_listener_started
+                    && self.control_is_open()
+                    && state.live_connections >= self.rules.copy.limits.max_connections
+            });
         if !self.control_is_open() {
             bail!("transfer control is closed or expired");
         }
@@ -1221,6 +1231,7 @@ impl RestrictedAuthority {
     pub(crate) fn release_connection(&self) {
         let mut state = self.state.lock().unwrap();
         state.live_connections = state.live_connections.saturating_sub(1);
+        self.worker_changed.notify_one();
     }
 
     pub(super) fn check_deadline(&self) -> Result<()> {

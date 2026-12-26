@@ -98,6 +98,8 @@ pub(crate) struct SourceAuthority {
     /// When the reads end.
     deadline: Instant,
     state: Mutex<State>,
+    worker_changed: std::sync::Condvar,
+    pub(super) udp_retired: std::sync::atomic::AtomicBool,
     /// The approved selections, resolved before the receiver confined itself
     /// (`pin_selections`), for the control connection's registration.
     pinned: Mutex<Pins>,
@@ -138,6 +140,7 @@ pub(crate) struct ChannelPermit(Arc<SourceAuthority>);
 impl Drop for ChannelPermit {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().open_channels -= 1;
+        self.0.worker_changed.notify_all();
     }
 }
 
@@ -192,6 +195,8 @@ impl SourceAuthority {
             policy,
             path_key,
             deadline,
+            worker_changed: std::sync::Condvar::new(),
+            udp_retired: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 open: true,
                 control_admitted: false,
@@ -211,6 +216,11 @@ impl SourceAuthority {
 
     pub(crate) fn close(&self) {
         self.state.lock().unwrap().open = false;
+        self.worker_changed.notify_all();
+    }
+
+    pub(super) fn reverse_udp_started(&self) {
+        self.state.lock().unwrap().udp_listener_started = true;
     }
 
     /// Resolve the approved selections as registration will and keep them
@@ -279,7 +289,12 @@ impl SourceAuthority {
     /// Admit one channel before its hello, so that channels waiting to say
     /// hello count against the approved connections too.
     pub(crate) fn open_channel(self: &Arc<Self>) -> Result<ChannelPermit> {
-        let mut state = self.state.lock().unwrap();
+        let mut state =
+            super::wait_for_slot(&self.worker_changed, self.state.lock().unwrap(), |state| {
+                state.udp_listener_started
+                    && state.open
+                    && state.open_channels >= self.policy.limits.max_connections
+            });
         self.check_open(&state)?;
         ensure!(
             state.open_channels < self.policy.limits.max_connections,
@@ -363,7 +378,12 @@ impl SourceAuthority {
         role: &ConnectionRole,
         compressed: bool,
     ) -> Result<SourceConnection> {
-        let mut state = self.state.lock().unwrap();
+        let mut state =
+            super::wait_for_slot(&self.worker_changed, self.state.lock().unwrap(), |state| {
+                state.udp_listener_started
+                    && state.open
+                    && state.live_connections >= self.policy.limits.max_connections
+            });
         self.check_open(&state)?;
         ensure!(
             compressed == self.policy.compressed,
@@ -948,6 +968,7 @@ impl Drop for SourceConnection {
         if self.control {
             state.open = false;
         }
+        self.authority.worker_changed.notify_all();
     }
 }
 

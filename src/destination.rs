@@ -1394,7 +1394,7 @@ impl Receiver {
     /// Open a channel of an approved copy: its control once, within
     /// `START_TIMEOUT` of its approval, then its workers.
     fn open(&self, token: String, control: bool, mut stream: TrackedStream) -> Result<()> {
-        let (authority, channels, _permit, _channel) = {
+        let (authority, channels, mut permit, _channel) = {
             let mut sessions = self.sessions.lock().unwrap();
             let session = sessions
                 .get_mut(&token)
@@ -1408,7 +1408,11 @@ impl Receiver {
             }
             // Channels waiting to say hello count against the
             // approved connections, as later workers do.
-            let permit = session.authority.permit(control)?;
+            let permit = if control {
+                session.authority.permit(true)?
+            } else {
+                None
+            };
             let channel = session.channels.track(stream.try_clone()?)?;
             if control {
                 session.opened = true;
@@ -1420,6 +1424,11 @@ impl Receiver {
                 channel,
             )
         };
+        if !control {
+            // Acquiring a retiring worker's slot must not block revocation.
+            permit = authority.permit(false)?;
+        }
+        let _permit = permit;
         let result = (|| {
             write_message(&mut stream, &Reply::Ready)?;
             let writer = stream.try_clone()?;
@@ -2254,7 +2263,7 @@ fn register_inner(
     // none). Keep this login's addresses with the live registration, apart
     // from the registration format shared with other builds. A missing
     // record costs only the attempt to get past a firewall.
-    guard.peer = tcp::record_peer(&directory, &registration).ok();
+    guard.peer = tcp::record_peer(&directory, name, &registration).ok();
     let path = directory.join(format!("{name}.json"));
     crate::state_file::write_atomic(
         &path,

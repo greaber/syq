@@ -27,17 +27,22 @@ struct ReverseUdp {
 }
 
 impl ReverseUdp {
-    fn listen(grant: &str, label: &str, ports: (u16, u16)) -> Result<(Arc<Self>, u16, SlowUdp)> {
+    fn listen(
+        grant: &str,
+        spec: &RemoteSpec,
+        ports: (u16, u16),
+        slow: &mut SlowUdp,
+    ) -> Result<(Arc<Self>, u16)> {
         let offer = crate::destination::tcp::udp_offer(grant)?.context("UDP not approved")?;
-        let ssh = crate::destination::tcp::ssh_peer(grant);
-        let slow = ssh
+        let ssh = crate::destination::tcp::ssh_peer(grant, &spec.host);
+        *slow = ssh
             .map(|(client, here)| {
                 let way = if offer.sending {
                     Way::ToServer
                 } else {
                     Way::FromServer
                 };
-                SlowUdp::look_up(label, ports, &[(here, 0).into()], client, way)
+                SlowUdp::look_up(&spec.label(), ports, &[(here, 0).into()], client, way)
             })
             .unwrap_or_default();
         anyhow::ensure!(!slow.is_remembered(), "UDP was slower recently");
@@ -65,7 +70,7 @@ impl ReverseUdp {
             move |stream| pending.upgrade().is_some_and(|owner| owner.receive(stream)),
             move || stopped.strong_count() == 0,
         )?;
-        Ok((owner, port, slow))
+        Ok((owner, port))
     }
 
     fn receive(self: Arc<Self>, stream: datagrams::Stream) -> bool {
@@ -125,6 +130,14 @@ impl RemoteSpec {
             listener.set_nonblocking(true)?;
         }
         let advertised = crate::server::return_tcp_addresses(&listeners);
+        // In the loopback lab, simulate a blocked TCP port without asking
+        // the receiving machine to probe outside the approved port range.
+        let listeners = if udp::tcp_blocked() {
+            drop(listeners);
+            Vec::new()
+        } else {
+            listeners
+        };
         let grant = self
             .restricted_grant
             .clone()
@@ -132,14 +145,12 @@ impl RemoteSpec {
         let round_trip = self.diagnostics.lock().unwrap().route_round_trip;
         let wait = self.route_probe_wait(round_trip);
         let round_trip = round_trip.unwrap_or(wait);
+        let mut slow = SlowUdp::default();
         let udp = (self.try_reverse_udp(round_trip) && congestion_control.is_none())
-            .then(|| ReverseUdp::listen(&grant, &self.label(), ports).ok())
+            .then(|| ReverseUdp::listen(&grant, self, ports, &mut slow).ok())
             .flatten();
-        let udp_probe = udp.as_ref().map(|(_, port, _)| (*port, round_trip));
-        let slow = udp
-            .as_ref()
-            .map(|(_, _, slow)| slow.clone())
-            .unwrap_or_default();
+        let udp_probe = udp.as_ref().map(|(_, port)| (*port, round_trip));
+        let slow_udp = slow.is_remembered();
         let reverse = Arc::new(ReverseTcp {
             udp: udp.map(|(listener, ..)| listener),
             listeners,
@@ -161,24 +172,28 @@ impl RemoteSpec {
                 // which answered.
                 result.and_then(|probed| {
                     let candidates = probed.candidates;
-                    let udp = if let Some(route) = probed.udp {
-                        anyhow::ensure!(
-                            Some(route.address.port()) == udp_probe.map(|(port, _)| port),
-                            "unexpected receiving UDP port"
-                        );
-                        let listener = spec.udp_listener_at(
-                            route.address.port(),
-                            ports,
-                            Vec::new(),
-                            Vec::new(),
-                            round_trip,
-                        );
-                        Some(UdpRoute::reverse(
-                            listener,
-                            route,
-                            candidates.iter().any(|c| c.selected),
-                            slow,
-                        ))
+                    let tcp = candidates.iter().any(|c| c.selected);
+                    let mut tried_udp = None;
+                    let udp = if let Some(answer) = probed.udp {
+                        let (udp_port, _) = udp_probe.context("unexpected receiving UDP probe")?;
+                        if !tcp && matches!(answer, crate::destination::tcp::UdpAnswer::Unanswered)
+                        {
+                            tried_udp = Some(udp::Awaited::UnansweredThere);
+                            None
+                        } else {
+                            let listener = spec.udp_listener_at(
+                                udp_port,
+                                ports,
+                                Vec::new(),
+                                Vec::new(),
+                                round_trip,
+                            );
+                            Some(UdpRoute::reverse(listener, answer, tcp, slow)?)
+                        }
+                    } else if slow_udp && tcp {
+                        let listener =
+                            spec.udp_listener_at(port, ports, Vec::new(), Vec::new(), round_trip);
+                        Some(UdpRoute::slower(listener))
                     } else {
                         None
                     };
@@ -186,8 +201,8 @@ impl RemoteSpec {
                         candidates,
                         tested: Default::default(),
                         unanswered_after: None,
-                        tried_udp: None,
-                        slow_udp: false,
+                        tried_udp,
+                        slow_udp,
                         udp,
                     })
                 })

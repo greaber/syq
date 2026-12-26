@@ -947,6 +947,7 @@ fn worker_stream(registration: &Registration, approved: &Approved) -> UnixStream
                 copy_sources: Vec::new(),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     let mut reader = crate::proto::FrameReader::new(stream.try_clone().unwrap());

@@ -422,6 +422,7 @@ mod tests {
                 token: Vec::new(),
                 role,
                 number: None,
+                retire_udp: false,
             })?;
             Ok((channel, hello))
         }

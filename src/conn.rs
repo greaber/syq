@@ -4184,6 +4184,27 @@ impl RemoteSpec {
         let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
             .then(|| self.pacing.lock().unwrap().clone())
             .flatten();
+        if crate::destination::is_named(&self.restricted_grant)
+            && matches!(
+                role,
+                ConnectionRole::SourceWorker { .. } | ConnectionRole::DestinationWorker { .. }
+            )
+        {
+            // A receiving laptop's SSH worker has a forwarded Unix stream in
+            // place of ssh's pipes. Count both directions for the UDP comparison.
+            let carried = std::sync::Arc::new(AtomicU64::new(0));
+            let transport = Transport {
+                carried: carried.clone(),
+                named_socket: Some(stream.try_clone()?),
+                ..Transport::new(
+                    counted(stream.try_clone()?, &carried),
+                    counted(stream, &carried),
+                    self.label(),
+                    pacing,
+                )
+            };
+            return self.open(transport, compress, role, |conn| conn);
+        }
         let transport = Transport {
             named_socket: Some(stream.try_clone()?),
             ..Transport::new(stream.try_clone()?, stream, self.label(), pacing)
@@ -4858,12 +4879,7 @@ impl RemoteSpec {
                 let candidates = spec.route_candidates(advertised);
                 let (candidates, udp) = match candidates {
                     Ok((candidates, ssh)) => {
-                        let udp = udp.map(|mut udp| {
-                            udp.ssh = ssh
-                                .filter(|ssh| ssh.direct)
-                                .map(|ssh| (ssh.hostname, ssh.port));
-                            udp
-                        });
+                        let udp = udp.map(|listener| listener.with_ssh(ssh));
                         (Ok(candidates), udp)
                     }
                     Err(error) => (Err(error), None),
@@ -4917,7 +4933,9 @@ impl RemoteSpec {
         wait: std::time::Duration,
         udp: Option<udp::UdpListener>,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?.0, port, wait, true, udp)
+        let (candidates, ssh) = self.route_candidates(advertised)?;
+        let udp = udp.map(|listener| listener.with_ssh(ssh));
+        probe_candidates(candidates, port, wait, true, udp)
     }
 
     /// The addresses to probe, best first, and where SSH connects, which is one
@@ -5423,6 +5441,24 @@ impl RemoteSpec {
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
         let mut given_up = given_up::Membership::new(&self.given_up);
+        // The listener cannot distinguish a UDP-only failure from an outage
+        // until a replacement has reached it on this copy's other route.
+        if self.restricted_grant.is_some()
+            && transport.named_socket.is_none()
+            && !matches!(transport.data_socket, Some(DataSocket::Udp(_)))
+            && matches!(
+                role,
+                ConnectionRole::SourceWorker { .. } | ConnectionRole::DestinationWorker { .. }
+            )
+        {
+            given_up.retire_udp = self
+                .tcp
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|info| info.udp.as_ref())
+                .is_some_and(|route| route.gave_up());
+        }
         if matches!(role, ConnectionRole::DestinationWorker { .. }) {
             given_up.set_number(Some(given_up::next_number()));
         }
@@ -5635,7 +5671,7 @@ fn probe_candidates(
         };
         let shortest = listener.shortest();
         let route = UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh);
-        tried_udp = Some(udp::Awaited {
+        tried_udp = Some(udp::Awaited::Here {
             probes,
             addresses: asked,
             since,
@@ -6277,6 +6313,7 @@ pub(crate) fn hello_request(
         token,
         role,
         number,
+        retire_udp: false,
     }
 }
 
@@ -6318,7 +6355,14 @@ impl RemoteConn {
     fn send_hello(&mut self, compress: bool, token: Vec<u8>, role: ConnectionRole) -> Result<()> {
         let number = self.given_up.number();
         let debug = crate::output::debug();
-        self.send(hello_request(compress, debug, token, role, number))
+        self.send(Request::Hello {
+            compress,
+            debug,
+            token,
+            role,
+            number,
+            retire_udp: self.given_up.retire_udp,
+        })
     }
 
     /// The `answer` to the Hello.

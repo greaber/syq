@@ -1361,6 +1361,9 @@ pub(crate) enum WireRequest<Data> {
         /// What the client calls this connection if it gives it up (`GaveUp`), which
         /// can be before the server has answered.
         number: Option<u64>,
+        /// A replacement on the same restricted copy has a working route.
+        /// The old UDP workers can no longer hear a shutdown.
+        retire_udp: bool,
     },
     /// Ask the server to accept data connections over TCP (see crypto.rs).
     /// `key` is None for plaintext; `token` authenticates plaintext connections.

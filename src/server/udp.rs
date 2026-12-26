@@ -43,7 +43,8 @@ pub(super) fn listen(
     let may_let_in = move |ip| !restricted || ssh.is_some_and(|(client, _)| client == ip);
     let control = descriptor_session.clone();
     let rules = checker.clone();
-    let ended = move || control.is_closed() || rules.as_ref().is_some_and(|rules| !rules.is_open());
+    let ended =
+        move || control.is_closed() || rules.as_ref().is_some_and(|rules| !rules.udp_is_open());
     let accept = move |stream: udp::Stream| {
         // Only a peer that knows the secret gets this far.
         if live.fetch_add(1, Relaxed) >= MAX_LIVE_TCP_CONNECTIONS {

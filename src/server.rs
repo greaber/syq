@@ -1118,11 +1118,11 @@ pub(crate) fn run_named_udp(
     proof: &[u8],
     checker: Checker,
 ) -> Result<()> {
-    let descriptors = checker.connection_session();
     stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
     let (reader, mut writer) = stream.clone().split();
     writer.write_all(proof)?;
     writer.flush()?;
+    let descriptors = checker.connection_session();
     let result = serve(
         reader,
         writer,
@@ -1270,6 +1270,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             token,
             role: requested_role,
             number: its_number,
+            retire_udp,
         } => {
             debug = d;
             number = its_number;
@@ -1284,6 +1285,19 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             // can't make the id available to a replay.
             if let Some(id) = connection_id {
                 id.claim()?;
+            }
+            if retire_udp {
+                anyhow::ensure!(
+                    !matches!(data_socket, Some(DataSocket::Udp(_)))
+                        && named_socket.is_none()
+                        && matches!(
+                            requested_role,
+                            ConnectionRole::SourceWorker { .. }
+                                | ConnectionRole::DestinationWorker { .. }
+                        ),
+                    "only a replacement worker can retire UDP"
+                );
+                checker.as_ref().context("no restricted copy")?.retire_udp();
             }
             // Only an authenticated data connection counts against the signed
             // grant's worker allowance. The control connection arrives over

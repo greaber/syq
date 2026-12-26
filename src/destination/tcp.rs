@@ -7,20 +7,18 @@ use syq_proto::udp;
 
 type SshAddresses = (std::net::IpAddr, std::net::IpAddr);
 
-fn peer_path(directory: &Path, registration: &Registration) -> Result<PathBuf> {
-    let binding = ssh_auth::registration_binding(registration)?;
-    Ok(directory.join(format!("{binding}.udp")))
-}
-
 pub(super) fn record_peer(
     directory: &Path,
+    name: &str,
     registration: &Registration,
 ) -> Result<(PathBuf, (u64, u64))> {
     let ssh = crate::server::ssh_addresses().context("no SSH addresses")?;
-    let path = peer_path(directory, registration)?;
+    let binding = ssh_auth::registration_binding(registration)?;
+    // Replace even a crashed registration's record on the next login.
+    let path = directory.join(format!("{name}.udp"));
     crate::state_file::write_atomic(
         &path,
-        &serde_json::to_vec(&ssh)?,
+        &serde_json::to_vec(&(binding, ssh))?,
         0o600,
         crate::state_file::Publish::Replace,
         crate::state_file::Durability::RenameOnly,
@@ -29,12 +27,15 @@ pub(super) fn record_peer(
     Ok((path, (meta.dev(), meta.ino())))
 }
 
-pub(crate) fn ssh_peer(grant: &str) -> Option<SshAddresses> {
+pub(crate) fn ssh_peer(grant: &str, host: &str) -> Option<SshAddresses> {
+    let name = host.strip_prefix('@')?;
+    validate_name(name).ok()?;
     let registration = decode_route(grant).ok()?.registration;
-    let path = peer_path(&existing_registry()?, &registration).ok()?;
+    let path = existing_registry()?.join(format!("{name}.udp"));
     let bytes =
-        crate::delegation::read_private_regular(&path, "receiving SSH addresses", 128).ok()?;
-    serde_json::from_slice(&bytes).ok()
+        crate::delegation::read_private_regular(&path, "receiving SSH addresses", 256).ok()?;
+    let (binding, addresses): (String, SshAddresses) = serde_json::from_slice(&bytes).ok()?;
+    (binding == ssh_auth::registration_binding(&registration).ok()?).then_some(addresses)
 }
 
 /// Sent back over the already authenticated approval channel. The laptop
@@ -80,9 +81,16 @@ pub(crate) fn udp_offer(grant: &str) -> Result<Option<UdpOffer>> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum UdpAnswer {
+    Selected(udp::Route),
+    Near(udp::Route),
+    Unanswered,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Probed {
     pub(crate) candidates: Vec<TcpCandidate>,
-    pub(crate) udp: Option<udp::Route>,
+    pub(crate) udp: Option<UdpAnswer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -218,6 +226,7 @@ impl Receiver {
             .udp
             .take();
         let udp = request.udp.zip(probe).map(|((port, round_trip), probe)| {
+            authority.reverse_udp_started();
             let listener = self.tcp_peer.udp_listener_at(
                 port,
                 request.ports,
@@ -235,7 +244,13 @@ impl Receiver {
             self.tcp_peer
                 .probe_tcp_addresses(request.advertised, request.port, wait, udp)?;
         let selected = crate::conn::select_tcp_candidates(probed.candidates);
-        let udp = probed.udp.and_then(|route| route.reverse_client());
+        let (udp, answer) = match probed.udp {
+            Some(route) => route.reverse_client(),
+            None if probed.tried_udp.is_some_and(|probe| !probe.is_answered()) => {
+                (None, Some(UdpAnswer::Unanswered))
+            }
+            None => (None, None),
+        };
         let addrs = selected
             .iter()
             .filter(|c| c.selected)
@@ -243,7 +258,7 @@ impl Receiver {
             .collect::<Vec<_>>();
         let reply = Reply::TcpProbed(Probed {
             candidates: selected,
-            udp: udp.as_ref().map(|(_, route)| *route),
+            udp: answer,
         });
         if addrs.is_empty() && udp.is_none() {
             // Nothing reached: say so as an ordinary result, so that the
@@ -262,7 +277,7 @@ impl Receiver {
             failure: None,
             next: Default::default(),
             tested: Default::default(),
-            udp: udp.map(|(client, _)| client),
+            udp,
         };
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions
@@ -280,7 +295,7 @@ impl Receiver {
         if request.key.len() != crate::tcp_records::KEY_LEN {
             bail!("invalid reverse TCP key");
         }
-        let (authority, info, _permit, _tracked) = {
+        let (authority, info, _tracked) = {
             let sessions = self.sessions.lock().unwrap();
             let session = sessions
                 .get(&request.token)
@@ -293,10 +308,12 @@ impl Receiver {
                 .as_ref()
                 .context("reverse TCP was not set up")?
                 .clone();
-            let permit = session.authority.permit(false)?;
             let tracked = session.channels.track(channel.try_clone()?)?;
-            (session.authority.clone(), info, permit, tracked)
+            (session.authority.clone(), info, tracked)
         };
+        // A retiring worker may still hold the slot. Never wait with the
+        // sessions locked, as revocation needs them too.
+        let _permit = authority.permit(false)?;
         if request.udp {
             let client = info.udp.as_ref().context("reverse UDP was not set up")?;
             let stream = client.dial_reverse()?;

@@ -49,6 +49,7 @@ pub const SECRET_LEN: usize = 32;
 pub struct Client {
     address: SocketAddr,
     mailbox: Arc<stream::Mailbox>,
+    gave_up: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Client {
@@ -73,6 +74,7 @@ impl Client {
         let doorbell = doorbell
             .map(|socket| doorbell::Doorbell::new(socket, route.address, secret, socket::now()))
             .transpose()?;
+        let gave_up = Arc::default();
         let mailbox = reactor::start(
             Side::Client,
             secret,
@@ -80,7 +82,10 @@ impl Client {
             route.segment,
             None,
             Some(reactor::Doubts {
-                give_up: Arc::new(give_up),
+                give_up: Some(reactor::GiveUp {
+                    check: Arc::new(give_up),
+                    decided: Arc::clone(&gave_up),
+                }),
                 held_back: Arc::new(held_back),
             }),
             doorbell,
@@ -88,7 +93,14 @@ impl Client {
         Ok(Self {
             address: route.address,
             mailbox,
+            gave_up,
         })
+    }
+
+    /// UDP went silent and a different route answered. A replacement can
+    /// tell the server, which may no longer hear this client's shutdown.
+    pub fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Acquire)
     }
 
     /// Open a connection. The server learns of it with the first data, so
@@ -199,8 +211,8 @@ pub fn serve(
 /// authenticated client. A restricted copy can tie that permission to its
 /// SSH peer without restricting ordinary replies on reachable paths.
 /// For reverse connections the listener also coordinates the copy. Give
-/// it the client's slowdown notifications and give up on a silent path
-/// so workers can reconnect over the existing SSH channel.
+/// it slowdown notifications. Only the dialing end can tell a blocked
+/// UDP path from an interruption of the whole network.
 pub fn serve_with_policy(
     listeners: Vec<UdpSocket>,
     secret: &[u8],
@@ -224,7 +236,7 @@ pub fn serve_with_policy(
         engine::SMALL_SEGMENT,
         Some(accepting),
         coordinator.map(|held_back| reactor::Doubts {
-            give_up: Arc::new(|| true),
+            give_up: None,
             held_back,
         }),
         None,
@@ -732,12 +744,14 @@ mod tests {
         });
         exchange(b"across the interruption").unwrap();
         restoring.join().unwrap();
+        assert!(!client.gave_up());
         // Now only this way to the server is closed.
         open.store(false, Ordering::SeqCst);
         better.store(true, Ordering::SeqCst);
         let error = exchange(b"never").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(error.to_string().contains("one over TCP"), "{error}");
+        assert!(client.gave_up());
     }
 
     #[test]
