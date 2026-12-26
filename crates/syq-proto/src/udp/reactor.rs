@@ -3,7 +3,8 @@
 use super::connection::{Broken, Connection, STUCK};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
-use super::packet::Side;
+use super::packet::{Side, CHALLENGE_SIZE};
+use super::peers::Peers;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
 use super::{Coordinator, Time, MILLISECOND, SECOND};
@@ -63,7 +64,7 @@ pub(super) struct Accepting {
 pub(super) enum Service {
     Session {
         /// Only sessions can request additional ports at the client's address.
-        may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
+        peers: Peers,
         accept: Box<dyn FnMut(Stream) -> bool + Send>,
         stopped: Box<dyn Fn() -> bool + Send>,
     },
@@ -193,7 +194,9 @@ impl Reactor {
         let mut watched = Vec::new();
         while !self.stopped() {
             self.read_messages();
-            self.ring();
+            if self.doorbell.is_some() {
+                self.ring(now(), false);
+            }
             self.receive(&watched);
             self.send();
             self.drop_failed();
@@ -307,11 +310,10 @@ impl Reactor {
 
     /// Have the server's firewall let in the connections that it has not
     /// answered yet.
-    fn ring(&mut self) {
+    fn ring(&mut self, now: Time, challenged: bool) {
         let Some(doorbell) = &mut self.doorbell else {
             return;
         };
-        let now = now();
         let mut next = doorbell.keep(now);
         let shut_out = SHUT_OUT.max(4 * self.engine.path().round_trip());
         let mut ready = Vec::new();
@@ -326,7 +328,11 @@ impl Reactor {
                 entry.outside = None;
                 continue;
             }
-            if now >= outside.since + shut_out {
+            if challenged {
+                // A fresh challenge can arrive after all the retries.
+                // Answer now on behalf of every pending connection.
+                *outside = Outside::new(now);
+            } else if now >= outside.since + shut_out {
                 // A router at this end can have given this port another number,
                 // and then the server had the wrong one let in. Try a new one.
                 if let Ok(new) = own.peer_addr().and_then(socket::connected) {
@@ -337,7 +343,7 @@ impl Reactor {
             let due = REPEATS.get(outside.asked);
             if due.is_some_and(|after| now >= outside.since + after) {
                 if let Ok(own) = own.local_addr() {
-                    doorbell.ring(own.port(), now);
+                    doorbell.ring(own.port(), now, outside.asked > 0);
                 }
                 outside.asked += 1;
             }
@@ -551,9 +557,11 @@ impl Reactor {
 
     fn receive(&mut self, ready: &[libc::pollfd]) {
         for watched in ready.iter().filter(|watched| watched.revents != 0) {
-            if let Some(doorbell) = &self.doorbell {
+            if let Some(doorbell) = &mut self.doorbell {
                 if doorbell.socket.as_raw_fd() == watched.fd {
-                    doorbell.empty(&mut self.receiver);
+                    if doorbell.receive(&mut self.receiver) {
+                        self.ring(now(), true);
+                    }
                     continue;
                 }
             }
@@ -585,9 +593,19 @@ impl Reactor {
     fn receive_from(&mut self, listener: Option<usize>, slot: Option<usize>) {
         // A new socket for one peer gets what others send as well until it is
         // connected. Its listener is of the same address family as those.
+        let (listeners, mut policy) = match self.accepting.as_mut() {
+            Some(accepting) => {
+                let policy = match &mut accepting.service {
+                    Service::Session { peers, .. } => Some(peers),
+                    Service::Link(_) => None,
+                };
+                (Some(&accepting.listeners), policy)
+            }
+            None => (None, None),
+        };
         let (socket, listener) = match (listener, slot) {
             (Some(index), _) => {
-                let listeners = &self.accepting.as_ref().expect("a server").listeners;
+                let listeners = listeners.expect("a server");
                 (&listeners[index], index)
             }
             (None, Some(slot)) => match &self.entries[slot] {
@@ -615,7 +633,7 @@ impl Reactor {
                 match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
                     Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
-                    Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
+                    Received::LetIn(request) => callers.extend(from.map(|from| (request, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
                     Received::Known(slot, from_peer) => {
                         if from_peer {
@@ -629,18 +647,27 @@ impl Reactor {
             })
             .map(|_| ());
         let asked = !(replies.is_empty() && opened.is_empty());
-        for (reply, from) in replies {
+        for ((number, sent, length), from) in replies {
+            let challenge = policy
+                .as_mut()
+                .filter(|_| length >= CHALLENGE_SIZE)
+                .and_then(|peers| peers.challenge(from.address));
+            let reply = engine.probe_reply(number, sent, length, challenge);
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
-        if let Some(Service::Session { may_let_in, .. }) =
-            self.accepting.as_ref().map(|a| &a.service)
-        {
-            for (port, from) in callers {
-                if !may_let_in(from.address.ip()) {
-                    continue;
+        if let Some(peers) = policy {
+            for (request, from) in callers {
+                if peers.allow(from.address, request.proof) {
+                    let address = SocketAddr::new(from.address.ip(), request.port);
+                    let _ = socket::let_in(socket, &Peer { address, ..from });
+                } else if request.can_challenge {
+                    // This request has no probe timestamp to echo.
+                    if let Some(challenge) = peers.challenge(from.address) {
+                        let reply =
+                            engine.probe_reply(request.number, 0, CHALLENGE_SIZE, Some(challenge));
+                        let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
+                    }
                 }
-                let address = SocketAddr::new(from.address.ip(), port);
-                let _ = socket::let_in(socket, &Peer { address, ..from });
             }
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
@@ -930,12 +957,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_worker_answers_a_challenge_even_after_the_last_retry() {
+        use super::super::packet::{self, Keys, Probe};
+        let server = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        let secret = &[1; 32];
+        let initial = now() - 610 * MILLISECOND;
+        let engine = Engine::new(Side::Client, secret, initial, Some(600 * MILLISECOND), 1200);
+        let mailbox = Mailbox::new().unwrap();
+        let bell = Doorbell::new(
+            socket::unconnected(address).unwrap(),
+            address,
+            secret,
+            now(),
+        )
+        .unwrap();
+        let peer = bell.socket.local_addr().unwrap();
+        let mut reactor = Reactor::new(engine, mailbox.clone(), None, None, Some(bell));
+        let worker = socket::connected(address).unwrap();
+        let shared = Shared::new(1, address, mailbox.clone());
+        mailbox.post(Message::Open(shared, worker));
+        reactor.read_messages();
+        let pending = |reactor: &Reactor| reactor.entries[0].as_ref().unwrap().outside.unwrap();
+        // At 600 ms RTT even the first challenge arrives long after the
+        // last 300 ms retry, but before a change of port at 2400 ms.
+        reactor.entries[0].as_mut().unwrap().outside = Some(Outside {
+            since: initial,
+            asked: REPEATS.len(),
+            sends: true,
+        });
+        let keys = Keys::new(secret, Side::Server);
+        let mut watched = Vec::new();
+        reactor.watch(&mut watched);
+        let proof = packet::Proof {
+            number: 5,
+            value: [7; 16],
+        };
+        let challenge = packet::probe(&keys, 1, 0, Probe::Reply(Some(proof)), CHALLENGE_SIZE);
+        server.send_to(&challenge, peer).unwrap();
+        socket::wait(&mut watched, 5 * SECOND);
+        reactor.receive(&watched);
+        let answered = pending(&reactor);
+        assert_eq!(answered.asked, 1);
+        assert!(!answered.sends);
+        assert_eq!(reactor.ring_at, answered.since + AHEAD);
+        reactor.ring(reactor.ring_at, false);
+        assert!(pending(&reactor).sends);
+    }
+
+    #[test]
     fn a_server_that_nobody_asks_stops() {
         let stopped = |unasked_since| {
             let accepting = Accepting {
                 listeners: Vec::new(),
                 service: Service::Session {
-                    may_let_in: Box::new(|_| true),
+                    peers: Peers::copy(None),
                     accept: Box::new(|_| true),
                     stopped: Box::new(|| false),
                 },
