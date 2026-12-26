@@ -87,9 +87,13 @@ connection. So keep in mind:
 - To what begins later, it gives way step by step. Over long distances it can take
   twenty seconds or more until that has most of the bandwidth.
 - It can't tell where packets don't queue for long, or where every connection has a
-  queue of its own. That is how some routers work, and also Linux in front of a
-  computer's own network card. So when the tightest spot is the network card of the
-  sending computer, as on many servers, a nice copy takes as much as any other.
+  queue of its own, as with some routers. There it takes as much as any other copy.
+- If the tightest spot is the network card of the sending computer, as on many
+  servers, the copy watches how much that card sends in all. This works only on
+  Linux, if all of the copy goes through one card, and if that card's speed is
+  known, which it often isn't in virtual machines. Otherwise the copy takes as much
+  as any other there. Several nice copies at one card make room for each other as
+  well, and leave about a tenth of it unused.
 - Where the speed of the network changes all the time, as over some wireless
   networks, it doesn't use all that is left. On networks of several gigabits per
   second, it can also be slower than an ordinary copy, above all over SSH, since a

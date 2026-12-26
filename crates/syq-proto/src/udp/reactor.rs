@@ -659,7 +659,8 @@ impl Reactor {
     }
 
     fn accept(&mut self, slot: usize, listener: usize, from: Peer) {
-        let shared = Shared::new(self.engine.connection(slot).id(), self.mailbox.clone());
+        let id = self.engine.connection(slot).id();
+        let shared = Shared::new(id, from.address, self.mailbox.clone());
         let listeners = &self.accepting.as_ref().expect("a server").listeners;
         let own = socket::beside(&listeners[listener], from.local, from.address).ok();
         self.enter(slot, shared.clone(), own, listener, Some(from));

@@ -4,6 +4,7 @@
 
 use super::udp::{command_over, logins, paths, ssh_whose_other_session_is};
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const CANNOT_TELL: &str =
@@ -92,6 +93,36 @@ fn each_way(test: impl Fn(&str, bool) + Sync) {
     });
 }
 
+/// Have the ssh of such a copy say that it goes straight to the server. It has to ask the user
+/// about that first, so syq does not connect for it.
+fn goes_straight(t: &Tmp, command: &mut Command) {
+    let (ssh, otherwise) = (t.path("one-session/ssh"), t.path("one-session/otherwise"));
+    fs::rename(&ssh, &otherwise).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1" = -G ] || exec '{}' "$@"
+case "$*" in *ProxyCommand=*)
+    echo 'proxycommand syq --ssh-connect'
+    echo 'proxyusefdpass yes'
+esac
+echo 'hostname 127.0.0.1
+port 22
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking ask
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none'
+"#,
+        otherwise.display()
+    );
+    executable(&ssh, script.as_bytes());
+    command.env("SYQ_TEST_SSH_SCRIPT", "1");
+}
+
 /// 20 MiB, which take two seconds at 10 MiB/s.
 fn two_seconds(t: &Tmp) -> Vec<u8> {
     let data = prng(20 << 20, 21);
@@ -135,6 +166,53 @@ fn over_name(over: &str) -> String {
         "SSH" => over.into(),
         _ => format!("encrypted {over}"),
     }
+}
+
+/// No queue shows others that send through the same network card. But the card counts what
+/// it sends. For six seconds here, others keep it full, however little the copy sends.
+#[test]
+fn a_nice_copy_waits_while_others_fill_the_network_card() {
+    use std::os::unix::fs::FileExt;
+    const SPEED: u64 = 10 << 20;
+    each_way(|over, pull| {
+        let t = Tmp::new();
+        let data = prng(32 << 20, 24);
+        write(&t.path("src/file"), &data);
+        let counter = File::create(t.path("counter")).unwrap();
+        let show = |sent: u64| counter.write_all_at(format!("{sent:020}\n").as_bytes(), 0);
+        show(0).unwrap();
+        let (started, is_over) = (Instant::now(), AtomicBool::new(false));
+        let out = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Relaxed) {
+                    let time = started.elapsed().as_secs_f64();
+                    let full = time.min(6.0) + 0.1 * (time - 6.0).max(0.0);
+                    show((full * SPEED as f64) as u64).unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let mut copy = held_up(&t, over, pull, ["", "0", "0", "60"]);
+            if (over, pull) == ("SSH", false) {
+                // Only the login knows where this data goes.
+                goes_straight(&t, &mut copy);
+            }
+            let out = copy
+                .args(LIMITS)
+                .args(paths(&t, pull))
+                .env("SYQ_TEST_PORT", t.path("counter"))
+                .env("SYQ_TEST_PORT_SPEED", SPEED.to_string())
+                .env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")
+                .run();
+            is_over.store(true, Relaxed);
+            out.unwrap()
+        });
+        let took = started.elapsed();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
+        assert!(took > Duration::from_secs(6), "{log}");
+        assert!(took < Duration::from_secs(40), "{log}");
+    });
 }
 
 /// What is full the other way is no reason to send less.

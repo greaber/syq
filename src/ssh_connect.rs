@@ -209,6 +209,12 @@ impl Connections {
         offered
     }
 
+    /// The host to which a login goes straight, if one does.
+    pub(crate) fn host(&self) -> Option<String> {
+        let known = self.known();
+        known.recent.last().map(|login| login.route.host.clone())
+    }
+
     /// ssh connects by itself from now on.
     pub(crate) fn leave_to_ssh(&self) {
         self.known().left_to_ssh = true;

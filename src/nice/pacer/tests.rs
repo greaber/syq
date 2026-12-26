@@ -24,6 +24,20 @@ struct Line {
     late: f64,
     /// Every so many milliseconds, it has nothing to send for so many.
     gaps: Option<(usize, usize)>,
+    /// The tightest spot is the interface from which the data comes. The copy has so many
+    /// connections there, others have one, and each gets as much as the others.
+    connections: Option<f64>,
+    /// What waits there for long is dropped, so others only get faster as Cubic does.
+    drops: bool,
+    /// The interface claims to be so many times as fast as it is, and counts what it sends
+    /// until then, when it may also vanish.
+    claims: f64,
+    counts_until: f64,
+    vanishes: bool,
+    /// It does so every so many milliseconds.
+    counts_every: usize,
+    /// The copy's transport takes so many bytes that it cannot send yet.
+    holds: f64,
 }
 
 /// What part of the line the copy and the others had in each second.
@@ -90,6 +104,13 @@ impl Line {
             begins: 0.0,
             late: 0.0,
             gaps: None,
+            connections: None,
+            drops: false,
+            claims: 1.0,
+            counts_until: f64::INFINITY,
+            vanishes: false,
+            counts_every: 1000,
+            holds: 4e6,
         }
     }
 
@@ -122,9 +143,10 @@ impl Line {
         let mut rate = START;
         let mut rates = BTreeMap::<usize, u64>::new();
         let mut questions = VecDeque::<(usize, usize)>::new();
-        let mut answers = BTreeMap::<usize, Vec<(usize, i64, i64, f64)>>::new();
+        let mut answers = BTreeMap::<usize, Vec<(usize, i64, i64, f64, u64, f64)>>::new();
         let (mut asked_at, mut last_answer, mut waiting) = (0, 0, VecDeque::new());
         let mut cubic = Cubic::default();
+        let (mut counted, mut shown, mut waited) = (0.0, 0.0, 0);
         let mut parts = vec![(0.0, 0.0); seconds];
         let after_pause = |at: usize| match at % 430 {
             since @ 0..100 if self.is_wireless => at - since + 100,
@@ -161,11 +183,31 @@ impl Line {
             let has_data = second >= self.begins + self.late;
             let mut gaps = self.gaps.iter();
             if has_data && !gaps.any(|(every, gap)| now % every < *gap) {
-                let more = (rate as f64 / 1000.0).min(4e6 - backlog).max(0.0);
+                let more = (rate as f64 / 1000.0).min(self.holds - backlog).max(0.0);
                 (sent, backlog) = (sent + more, backlog + more);
             }
             backlog += again.remove(&now).unwrap_or(0.0);
-            let ours = f64::min(backlog, carries);
+            let mut ours = f64::min(backlog, carries);
+            let mut others = others;
+            if let Some(connections) = self.connections {
+                let wanted = if is_in(&self.others) && !self.drops {
+                    speed
+                } else {
+                    others
+                };
+                let fair = speed / (connections + 1.0);
+                others = wanted.min(fair.max(speed - ours));
+                waited = if wanted > others { waited + 1 } else { 0 };
+                if waited > 100 {
+                    cubic.dropped(now, round_trip);
+                    waited = 0;
+                }
+                ours = ours.min(speed - others);
+                counted += 1.046 * (ours + others);
+                if now % self.counts_every == 0 && second < self.counts_until {
+                    shown = counted;
+                }
+            }
             backlog -= ours;
             // The router drops what it has no room for.
             let room = self.room * speed;
@@ -186,7 +228,8 @@ impl Line {
                 let there = (at - left) as i64 * 1000 + 3_600_000_000;
                 let back = (last_answer - now) as i64 * 1000 - 3_600_000_000;
                 let answers = answers.entry(last_answer).or_default();
-                answers.push((left, there, back, sent));
+                let at = now as Time * MILLISECOND + 3_600_000_000;
+                answers.push((left, there, back, sent, at, shown));
             }
             let mut room = speed;
             while let Some((ours, others)) = queue.pop_front() {
@@ -206,8 +249,19 @@ impl Line {
             arrived += arriving.remove(&now).unwrap_or(0.0);
             let time = now as Time * MILLISECOND;
             let mut next = None;
-            for (left, there, back, sent) in answers.remove(&now).unwrap_or_default() {
+            for (left, there, back, sent, at, shown) in answers.remove(&now).unwrap_or_default() {
                 waiting.retain(|other| *other != left);
+                if self.connections.is_some() {
+                    let speed = (1046.0 * speed / 0.984 * self.claims) as u64;
+                    let look = Look {
+                        at,
+                        sent: shown as u64,
+                        arrived_at: time,
+                        arrived: arrived as u64,
+                    };
+                    let is_there = second < self.counts_until || !self.vanishes;
+                    pacer.port_shows(is_there.then_some((speed, look)));
+                }
                 next = pacer.answered(time, time, back, there, sent as u64, arrived as u64);
             }
             if let (None, Some(left)) = (next, waiting.front()) {
@@ -485,6 +539,304 @@ fn messages_that_always_arrive_together_count_now_and_then() {
     let after = (40..80).filter_map(|number| bunch(number, 50_000)).last();
     assert!(before.unwrap() < 1000, "{before:?}");
     assert!(after.unwrap() >= 50_000, "{after:?}");
+}
+
+/// No queue shows others there, but the interface counts what it sends, all the time or once a
+/// second.
+#[test]
+fn others_at_the_same_interface_get_what_they_want() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 10), (1000.0, 250)] {
+        for (connections, counts_every) in [(4.0, 1000), (16.0, 1), (16.0, 1000), (64.0, 1)] {
+            let line = Line {
+                connections: Some(connections),
+                counts_every,
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let shown = format!("{line:?}");
+            for is_wireless in [false, true] {
+                let line = Line {
+                    is_wireless,
+                    ..line.clone()
+                };
+                let alone = line.run(100, None, 60).ours(5..60);
+                assert!(alone > 0.95, "{alone:.3} {line:?}");
+            }
+            let first = line.beside(&[(0.0, 90.0)]).run(100, None, 90);
+            let first = [first.others(5..10), first.others(10..90)];
+            assert!(first[0] > 0.9 && first[1] > 0.98, "{first:?} {shown}");
+            // It does not wait for the next time if they take enough to be seen.
+            let later = |seconds: Range<usize>| {
+                mean(|shift| {
+                    let line = line.beside(&[(26.1 + shift, 90.0)]);
+                    line.run(100, None, seconds.end).others(seconds.clone())
+                })
+            };
+            let (soon, later) = (later(33..37), later(47..60));
+            assert!(connections > 16.0 || soon > 0.9, "{soon:.3} {shown}");
+            assert!(later > 0.95, "{later:.3} {shown}");
+            let back = line.beside(&[(0.0, 30.0)]).run(100, None, 60);
+            let back = back.ours(37..60);
+            assert!(back > 0.9, "{back:.3} {shown}");
+            // When they need less than before, it takes most of the rest within seconds.
+            let line = Line {
+                steady: 0.3,
+                ..line
+            };
+            let less = line.beside(&[(10.0, 14.0)]).run(100, None, 26);
+            let less = less.ours(20..26);
+            assert!(less > 0.45, "{less:.3} {shown}");
+            // They may need only a part.
+            for steady in [0.1, 0.4, 0.7, 0.9] {
+                let line = Line {
+                    steady,
+                    ..line.clone()
+                };
+                let (ours, others) = line.run(100, None, 60).of(20..60);
+                assert!(others > 0.99 * steady, "{others:.3} {steady} {shown}");
+                let rest = ours / (0.97 - steady);
+                assert!(rest > 0.6, "{rest:.3} {steady} {shown}");
+            }
+        }
+    }
+}
+
+/// They may take long for more than they have. The copy leaves them room for that, but not
+/// much more than they take.
+#[test]
+fn others_at_the_same_interface_get_faster_at_their_own_pace() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 10), (1000.0, 60)] {
+        for (connections, claims, counts_every) in
+            [(8.0, 1.0, 1), (32.0, 1.0, 1000), (32.0, 1.02, 1)]
+        {
+            let line = Line {
+                connections: Some(connections),
+                claims,
+                counts_every,
+                drops: true,
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let parts = |seconds: Range<usize>, what: fn(f64, f64) -> f64| {
+                mean(|shift| {
+                    let line = line.beside(&[(20.1 + shift, 120.0)]);
+                    let parts = line.run(100, None, seconds.end);
+                    let (ours, others) = parts.of(seconds.clone());
+                    what(ours, others)
+                })
+            };
+            let theirs = |_, others| others;
+            let (soon, later) = (parts(41..51, theirs), parts(61..81, theirs));
+            assert!(soon > 0.25 && later > 0.55, "{soon:.2} {later:.2} {line:?}");
+            let used = parts(21..51, |ours, others| ours + others);
+            assert!(used > 0.8, "{used:.2} {line:?}");
+        }
+    }
+}
+
+/// Then others have next to nothing, and it takes long until the copy really sends less. The
+/// interface may also send a little less than it says that it can.
+#[test]
+fn others_are_seen_beside_a_hundred_connections() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 2), (1000.0, 60)] {
+        for (claims, counts_every) in [(1.0, 1), (1.0, 1000), (1.04, 1), (1.04, 1000)] {
+            let line = Line {
+                claims,
+                counts_every,
+                connections: Some(150.0),
+                holds: 0.2 * megabits * 125_000.0,
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let first = line.beside(&[(0.0, 90.0)]).run(100, None, 10);
+            let first = first.others(3..10);
+            let later = mean(|shift| {
+                let line = line.beside(&[(20.1 + shift, 90.0)]);
+                line.run(100, None, 60).others(45..60)
+            });
+            let log = format!("{first:.2} {later:.2} {line:?}");
+            assert!(first > 0.95 && later > 0.95, "{log}");
+        }
+    }
+}
+
+/// What part of an interface each of several copies had in the last of 90 seconds. Each begins
+/// three seconds after the one before.
+fn parts_of_copies(count: usize, claims: f64, counts_every: usize) -> Vec<f64> {
+    const SPEED: f64 = 125_000.0;
+    struct Copy {
+        pacer: Pacer,
+        rate: u64,
+        waits: f64,
+        arrived: f64,
+        had: f64,
+    }
+    let copies = (0..count).map(|_| Copy {
+        pacer: Pacer::new(100, None),
+        rate: START,
+        waits: 0.0,
+        arrived: 0.0,
+        had: 0.0,
+    });
+    let mut copies: Vec<_> = copies.collect();
+    let (mut counted, mut shown) = (0.0, 0.0);
+    for now in 0..90_000 {
+        // Each gets as much as the others, but no more than it has to send.
+        let mut left = SPEED;
+        let mut others = count;
+        let mut order: Vec<_> = copies.iter_mut().collect();
+        order.sort_by(|one, other| one.waits.total_cmp(&other.waits));
+        for copy in order {
+            let sends = copy.waits.min(left / others as f64);
+            (left, others) = (left - sends, others - 1);
+            (copy.waits, copy.arrived) = (copy.waits - sends, copy.arrived + sends);
+            counted += 1.046 * sends;
+            if now >= 30_000 {
+                copy.had += sends / SPEED / 60_000.0;
+            }
+        }
+        if now % counts_every == 0 {
+            shown = counted;
+        }
+        for (n, copy) in copies.iter_mut().enumerate() {
+            if now < 3000 * n {
+                continue;
+            }
+            copy.waits = (copy.waits + copy.rate as f64 / 1000.0).min(4.0 * SPEED);
+            if now % 10 == n % 10 {
+                let time = now as Time * MILLISECOND;
+                let speed = (1046.0 * SPEED / 0.984 * claims) as u64;
+                let look = look(time, shown as u64, copy.arrived as u64);
+                copy.pacer.port_shows(Some((speed, look)));
+                let arrived = copy.arrived as u64;
+                let rate = copy
+                    .pacer
+                    .answered(time, time, 1000, 1000, arrived, arrived);
+                copy.rate = rate.unwrap_or(copy.rate);
+            }
+        }
+    }
+    copies.iter().map(|copy| copy.had).collect()
+}
+
+/// To each of them, the others look like any others.
+#[test]
+fn several_nice_copies_use_an_interface_together() {
+    for count in [2, 3, 5] {
+        for (claims, counts_every) in [(1.0, 1), (1.0, 1000), (1.035, 1), (1.035, 1000)] {
+            let parts = parts_of_copies(count, claims, counts_every);
+            let log = format!("{parts:.2?} {claims} {counts_every}");
+            assert!(parts.iter().sum::<f64>() > 0.88, "{log}");
+            assert!(parts.iter().all(|part| *part > 0.02), "{log}");
+        }
+    }
+}
+
+/// The interface has sent so much by a time, and so much of the copy has arrived.
+fn look(at: Time, sent: u64, arrived: u64) -> Look {
+    let (at, arrived_at) = (at + 9 * SECOND, at);
+    Look {
+        at,
+        sent,
+        arrived_at,
+        arrived,
+    }
+}
+
+/// If it counts once a second, the first look comes at some time in between. But then it
+/// tells of a whole second.
+#[test]
+fn a_reading_begins_when_the_interface_counts() {
+    let mut port = Port::new();
+    port.speed = 1e6;
+    let mut readings = (5..40).filter_map(|n| {
+        let at = n * 100 * MILLISECOND;
+        port.look = look(at, 1_000_000 * (7 + n / 10), 0);
+        port.read().map(|reading| (n, reading))
+    });
+    for n in [10, 20, 30] {
+        assert_eq!(readings.next(), Some((n, (1e6, 0.0))));
+    }
+}
+
+/// Some tunnels and virtual machines do not know how fast they are.
+#[test]
+fn an_interface_that_claims_another_speed_does_not_hold_it_up() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 10), (1000.0, 150)] {
+        for (claims, late) in [
+            (0.05, 0.0),
+            (0.05, 1.0),
+            (0.5, 1.0),
+            (0.9, 0.0),
+            (20.0, 0.0),
+        ] {
+            let line = Line {
+                claims,
+                late,
+                connections: Some(16.0),
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let ours = line.run(100, None, 40).ours(10..40);
+            assert!(ours > 0.95, "{ours:.3} {line:?}");
+        }
+    }
+}
+
+/// It may be gone, or the data may take another one. Here it is not seen that others leave.
+#[test]
+fn an_interface_that_stops_counting_does_not_hold_it_up() {
+    for vanishes in [false, true] {
+        let line = Line {
+            counts_until: 12.0,
+            vanishes,
+            connections: Some(16.0),
+            ..Line::new(1000.0, 10, 100.0)
+        };
+        let ours = line.beside(&[(6.0, 12.0)]).run(100, None, 40);
+        let (before, after) = (ours.ours(10..12), ours.ours(20..40));
+        let log = format!("{vanishes} {before:.2} {after:.2}");
+        assert!(before < 0.5 && after > 0.95, "{log}");
+    }
+    // If more of the copy arrives than it sends in all, it does not send that.
+    let mut port = Port::new();
+    (port.speed, port.most) = (1e6, 0.0);
+    let mut shows = |n: u64, all, ours| {
+        let at = n * 100 * MILLISECOND;
+        port.look = look(at, n * all, n * ours);
+        port.read();
+        port.most
+    };
+    assert!((1..50).all(|n| shows(n, 50_000, 40_000) == 0.0));
+    assert!((50..100).any(|n| shows(n, 50_000, 60_000) == f64::INFINITY));
+}
+
+/// It never fills the interface for long, so nothing shows that others are gone.
+#[test]
+fn a_copy_with_pauses_takes_back_what_others_leave() {
+    for gaps in [(500, 50), (1000, 500), (5000, 2000)] {
+        let line = Line {
+            gaps: Some(gaps),
+            connections: Some(16.0),
+            ..Line::new(1000.0, 10, 100.0)
+        };
+        let ours = |line: Line| line.run(100, None, 80).ours(40..80);
+        let beside = ours(line.beside(&[(10.0, 20.0)]));
+        let alone = ours(line.clone());
+        assert!(beside > 0.95 * alone, "{beside:.2} {alone:.2} {line:?}");
+    }
+}
+
+/// There it also first sees how fast it can be, however late it has something to send.
+#[test]
+fn a_copy_that_is_half_nice_keeps_half_of_an_interface() {
+    for (megabits, round_trip) in [(200.0, 60), (1000.0, 150)] {
+        let line = Line {
+            connections: Some(16.0),
+            ..Line::new(megabits, round_trip, 100.0)
+        };
+        for (nice, late, keeps) in [(20, 0.0, 0.8), (50, 0.0, 0.5), (50, 5.0, 0.5)] {
+            let ours = beside_who_was_first(&line, (nice, late), Parts::ours, 10..20);
+            let expected = keeps - 0.1..keeps + 0.05;
+            assert!(expected.contains(&ours), "{nice} {late} {ours:.2} {line:?}");
+        }
+    }
 }
 
 /// They need no more, but what is dropped of that slows them down.
