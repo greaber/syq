@@ -1094,7 +1094,7 @@ pub struct RemoteConn {
     transport_stop: Option<PacedCopy>,
     rpc_observation: Option<RpcObservation>,
     observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
-    child: Option<Child>,
+    child: Option<lost::Ssh>,
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     /// Lets the copy end this worker's login while it is still being set up.
     worker_setup: Option<SetupWatch>,
@@ -4561,6 +4561,11 @@ impl RemoteSpec {
             self.connections.watched.add(socket);
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
+        let received = std::sync::Arc::new(AtomicU64::new(0));
+        let child = lost::Ssh::from(child);
+        if ssh_socket.is_none() && !matches!(role, ConnectionRole::Control) {
+            self.connections.watched.add_ssh(&child, &received);
+        }
         let opening = setups
             .filter(|_| ssh_connection == SshConnection::Trial)
             .map(|copy| kept_login::Opening {
@@ -4592,6 +4597,7 @@ impl RemoteSpec {
                             opening: opening.clone(),
                         },
                         _connection: ssh_socket,
+                        received,
                     },
                     &carried,
                 ),
@@ -5331,7 +5337,7 @@ struct Transport<R, W> {
     label: String,
     /// How this machine paces the connection, if it does.
     pacing: Option<TransportPacing>,
-    child: Option<Child>,
+    child: Option<lost::Ssh>,
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,

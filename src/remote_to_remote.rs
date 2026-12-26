@@ -2911,6 +2911,10 @@ fn run_remote(
             if storage.is_some() {
                 bail!("the copy on {coordinator_host} failed (exit {c})")
             }
+            // That is how ssh says that itself, and not the copy, has failed.
+            if c == 255 {
+                bail!("the SSH connection to {coordinator_host}, which runs the copy, failed. If the copy had begun, it may still finish there. Run the same command again to see: it goes on where this one stopped.")
+            }
             bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); {coordinator_host} may not be able to reach the peer endpoint")
         }
         None => Err(anyhow::anyhow!(

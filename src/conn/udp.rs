@@ -643,7 +643,7 @@ impl Replaceable {
     fn over_ssh(route: Arc<UdpRoute>, conn: &RemoteConn) -> Self {
         let carried = conn.observation.carried.clone();
         let carried = move || Some(carried.load(Ordering::Relaxed));
-        let ssh = conn.child.as_ref().map(std::process::Child::id);
+        let ssh = conn.child.as_ref().map(|ssh| ssh.id());
         let label = route.listener.label.clone();
         let end = move || {
             note_end(&label, format_args!("SSH"));

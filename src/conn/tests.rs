@@ -1616,7 +1616,7 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         deferred: Default::default(),
         transport_stop: None,
         observation: Default::default(),
-        child: Some(child),
+        child: Some(child.into()),
         approved_login: None,
         worker_setup: None,
         w: FrameWriter::new(Box::new(std::io::sink()), false),
@@ -1675,7 +1675,7 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         deferred: Default::default(),
         transport_stop: None,
         observation: Default::default(),
-        child: Some(child),
+        child: Some(child.into()),
         approved_login: None,
         worker_setup: None,
         w: FrameWriter::new(Box::new(stdin), false),
@@ -4506,7 +4506,8 @@ fn transport_paced_receive_stops_when_scheduler_aborts() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn_guarded()
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
 
     // Leave the channel open without completing a frame: a throttled source

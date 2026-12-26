@@ -117,6 +117,92 @@ impl Silence {
     }
 }
 
+/// An ssh that syq has started. Until somebody has waited for it, others can end it.
+#[derive(Debug)]
+pub(super) struct Ssh {
+    child: Child,
+    /// None once its number can be another process's.
+    id: Arc<Mutex<Option<libc::pid_t>>>,
+}
+
+impl From<Child> for Ssh {
+    fn from(child: Child) -> Self {
+        let id = Arc::new(Mutex::new(Some(child.id() as libc::pid_t)));
+        Self { child, id }
+    }
+}
+
+impl std::ops::Deref for Ssh {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Ssh {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Ssh {
+    pub(super) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // As `Child::wait` does, or ssh would wait as well.
+        drop(self.child.stdin.take());
+        let id = self.id.lock().unwrap().map(|id| id as libc::id_t);
+        while let Some(id) = id {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wait = libc::WEXITED | libc::WNOWAIT;
+            let result = unsafe { libc::waitid(libc::P_PID, id, &mut info, wait) };
+            let error = std::io::Error::last_os_error();
+            if result == 0 || error.kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        *self.id.lock().unwrap() = None;
+        self.child.wait()
+    }
+
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut id = self.id.lock().unwrap();
+        let status = self.child.try_wait();
+        if !matches!(status, Ok(None)) {
+            *id = None;
+        }
+        status
+    }
+}
+
+/// An ssh that may have made a connection of its own, as it does if a server allows no
+/// more sessions on a login. What the network does to that shows only in what comes
+/// from ssh. What goes to it can wait in between.
+struct OwnConnection {
+    ssh: Weak<Mutex<Option<libc::pid_t>>>,
+    counter: Arc<AtomicU64>,
+    received: u64,
+    since: Instant,
+}
+
+impl OwnConnection {
+    /// End ssh if nothing came from it for as long as it takes to lose a connection, and
+    /// another one to the same server was `lost` meanwhile. False once it has ended.
+    fn look(&mut self, now: Instant, lost: Option<Instant>) -> bool {
+        let Some(ssh) = self.ssh.upgrade() else {
+            return false;
+        };
+        let received = self.counter.load(Ordering::Relaxed);
+        if std::mem::replace(&mut self.received, received) != received {
+            self.since = now;
+        }
+        let is_lost = now - self.since >= LOST.0 && lost.is_some_and(|lost| lost >= self.since);
+        if let Some(id) = ssh.lock().unwrap().filter(|_| is_lost) {
+            end_login(id, false);
+        }
+        !is_lost
+    }
+}
+
 /// A connection that syq has made to a server. It ends when its user drops it.
 enum Connection {
     Tcp(Weak<TcpStream>, Option<Silence>),
@@ -131,7 +217,9 @@ pub(crate) struct Watched {
     connections: Mutex<Vec<Connection>>,
     /// Those of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
-    lost: AtomicBool,
+    own: Mutex<Vec<OwnConnection>>,
+    /// When the last one was lost.
+    lost: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for Watched {
@@ -145,11 +233,15 @@ impl std::fmt::Debug for Watched {
 pub(super) struct OutputOf<R> {
     pub(super) ssh: R,
     pub(super) _connection: Option<DataSocket>,
+    /// How many bytes that were.
+    pub(super) received: Arc<AtomicU64>,
 }
 
 impl<R: Read> Read for OutputOf<R> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        self.ssh.read(bytes)
+        let read = self.ssh.read(bytes)?;
+        self.received.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
     }
 }
 
@@ -172,9 +264,19 @@ impl Watched {
         self.held.lock().unwrap().extend(connection);
     }
 
+    /// The same for an `ssh` that may make its own, and that a copy can replace.
+    pub(super) fn add_ssh(&self, ssh: &Ssh, counter: &Arc<AtomicU64>) {
+        self.own.lock().unwrap().push(OwnConnection {
+            ssh: Arc::downgrade(&ssh.id),
+            counter: counter.clone(),
+            received: 0,
+            since: Instant::now(),
+        });
+    }
+
     /// Whether one of them was lost.
     pub(crate) fn has_lost_any(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.lost.lock().unwrap().is_some()
     }
 
     /// For each over TCP.
@@ -196,6 +298,11 @@ impl Watched {
     /// Whether the other end of any of them has been silent for so long that it is
     /// worth a login.
     fn look(&self, now: Instant) -> bool {
+        let lost = *self.lost.lock().unwrap();
+        self.own
+            .lock()
+            .unwrap()
+            .retain_mut(|own| own.look(now, lost));
         let (mut doubtful, mut hidden, mut heard) = (false, false, None);
         // Most connections have the same one.
         let mut addresses = std::collections::HashMap::new();
@@ -236,8 +343,13 @@ impl Watched {
         self.for_each(|_, silence| silence.iter_mut().for_each(&note));
     }
 
-    fn forget(&self) {
+    fn forget(&self, now: Instant) {
         self.for_each(|_, silence| *silence = None);
+        self.own
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .for_each(|own| own.since = now);
     }
 
     /// The new login gets answers. End those connections that are lost, so that whoever
@@ -246,7 +358,7 @@ impl Watched {
         let mut lost = 0;
         self.for_each(|connection, silence| {
             if silence.take_if(|silence| silence.is_lost(now)).is_some() {
-                self.lost.store(true, Ordering::Relaxed);
+                *self.lost.lock().unwrap() = Some(now);
                 shut_down(connection);
                 lost += 1;
             }
@@ -341,7 +453,7 @@ impl RemoteSpec {
                 while !wait() {
                     let now = Instant::now();
                     if now - std::mem::replace(&mut looked, now) > LATE_LOOK {
-                        watched.forget();
+                        watched.forget(now);
                     }
                     if !watched.look(now) {
                         (login, next_login) = (None, None);
@@ -499,6 +611,46 @@ mod tests {
         assert!(is_ours("127.0.0.1:80".parse().unwrap()));
         // Nobody has this one (RFC 5737).
         assert!(!is_ours("192.0.2.1:80".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_ssh_can_be_ended_while_somebody_waits_for_it_and_not_afterwards() {
+        let start = || {
+            let mut command = Command::new("sleep");
+            Ssh::from(command.arg("60").spawn_guarded().unwrap())
+        };
+        let mut ssh = start();
+        let (id, counter) = (ssh.id.clone(), Arc::new(AtomicU64::new(7)));
+        let watched = Watched::default();
+        watched.add_ssh(&ssh, &counter);
+        let begun = Instant::now();
+        let after = |seconds| begun + Duration::from_secs(seconds);
+        let waits = std::thread::spawn(move || ssh.wait().unwrap());
+        // Something came from it, then nothing for a minute, and another one was lost.
+        for (second, received, lost) in [
+            (5, 9, None),
+            (64, 9, None),
+            (64, 9, Some(4)),
+            (64, 9, Some(5)),
+        ] {
+            assert!(!waits.is_finished() && id.lock().unwrap().is_some());
+            counter.store(received, Ordering::Relaxed);
+            *watched.lost.lock().unwrap() = lost.map(after);
+            watched.look(after(second));
+        }
+        assert_eq!(watched.own.lock().unwrap().len(), 1);
+        watched.look(after(65));
+        assert!(!waits.join().unwrap().success());
+        assert!(id.lock().unwrap().is_none() && watched.own.lock().unwrap().is_empty());
+
+        let mut ssh = start();
+        assert!(ssh.try_wait().unwrap().is_none() && ssh.id.lock().unwrap().is_some());
+        ssh.kill().unwrap();
+        while ssh.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ssh.id.lock().unwrap().is_none());
+        assert!(!ssh.wait().unwrap().success());
     }
 
     /// However long an interruption was, its end is followed by a question that gets

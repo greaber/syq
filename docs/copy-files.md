@@ -491,21 +491,22 @@ under a temporary name.
 
 If your laptop joins another network during a copy, its connections die
 without notice. Syq finds out within about a minute. A download then finishes
-over new connections. An upload still sends its files, but then stops and asks you
-to run the command again, which takes a moment. So does a copy between two
-servers that goes through your laptop. If the servers copy directly, the copy can
-go on without you: the command stops and says so.
+over new connections. An upload still sends its files, but stops before the
+end and asks you to run the command again, which takes a moment. The same holds
+for a copy between two servers that goes through your laptop. If the servers
+copy directly, the copy can go on without you; the command stops and says so.
 
-An interruption or a slow connection doesn't count as lost. To tell the
-difference, syq logs in to the server again, and as long as that fails, the
-copy waits for the network, for up to a quarter of an hour.
+A short interruption or a slow connection doesn't count as lost. To tell the
+difference, syq logs in to the server again. As long as that fails, the copy
+waits for the network, for up to a quarter of an hour.
 
-In some cases syq can't tell, and takes that quarter of an hour, or rarely half an
-hour, also for a lost connection: when a new login would ask you for something, when
-SSH goes through a jump host, when a server's [receiver](remote-to-remote.md)
-or your laptop approved the copy, and for an upload that started within seconds
-of another command and shares its login. If you don't want to wait, interrupt the
-copy and rerun the command.
+In some cases syq can't tell, and a copy whose connection is lost waits just as
+long, or rarely for half an hour. If you don't want to wait, interrupt it and
+rerun the command. This happens when:
+
+- logging in again needs a password, a jump host or other special SSH options;
+- an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy;
+- an upload started within seconds of another command, whose login it shares.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
