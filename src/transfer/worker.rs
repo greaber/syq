@@ -2922,7 +2922,7 @@ impl Worker {
                 if self.sched.is_aborted() {
                     return Ok(UNUSED);
                 }
-                match self.snapshot_source(job, now.as_ref(), &mut file.plan.source) {
+                match self.snapshot_source(job, now, &mut file.plan.source) {
                     SnapshotSource::Unchanged => {
                         let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
                         reply = self
@@ -2987,25 +2987,25 @@ impl Worker {
         }
     }
 
-    /// Giving the source another name can invalidate a lookup's check for
-    /// a link to the source itself. With its new change time, look through
-    /// all the directories again. Any hash needs to be read again too.
+    /// Giving the source another name, or a filesystem renumbering it, can
+    /// invalidate the check for a link to the source itself. Look through
+    /// all the directories again with the current identity. The file may
+    /// also have been replaced, so discard any hash read before the change.
     fn snapshot_source(
         &self,
         job: &WorkerJob,
-        now: Option<&Entry>,
+        now: Option<Entry>,
         source: &mut FileFingerprint,
     ) -> SnapshotSource {
         let Some(now) = now else {
             return SnapshotSource::Copy;
         };
-        if self.opts.source_changed(&job.entry, Some(now))
-            || (source.dev, source.ino) != (now.dev, now.ino)
-        {
+        if self.opts.source_changed(&job.entry, Some(&now)) {
             return SnapshotSource::Copy;
         }
-        if (source.ctime, source.ctime_nsec) != (now.ctime, now.ctime_nsec) {
-            (source.ctime, source.ctime_nsec) = (now.ctime, now.ctime_nsec);
+        let current = crate::sched::SourceFile::from(now).fingerprint();
+        if *source != current {
+            *source = current;
             return SnapshotSource::LookAgain;
         }
         SnapshotSource::Unchanged

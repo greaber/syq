@@ -533,7 +533,7 @@ impl Worker {
             }
             let mut unchanged = Vec::new();
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
-                match found.map(|now| self.snapshot_source(&job, now.as_ref(), &mut file.source)) {
+                match found.map(|now| self.snapshot_source(&job, now, &mut file.source)) {
                     Ok(SnapshotSource::Unchanged) => unchanged.push((file, job)),
                     Ok(SnapshotSource::LookAgain) if file.changes < SNAPSHOT_RETRIES => {
                         file.changes += 1;

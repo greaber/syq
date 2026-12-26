@@ -505,15 +505,21 @@ fn snapshot_rechecks_source_aliases_after_the_sources_gain_links() {
 }
 
 /// A checked hash belongs to one source file, even if a replacement has the
-/// same length and modification time.
+/// same length and modification time. A new inode number alone, as on
+/// some memory cards, should still allow a link after comparing again.
 #[cfg(debug_assertions)]
 #[test]
 fn snapshot_hash_is_discarded_when_the_source_is_replaced_before_linking() {
-    for existing in [false, true] {
+    for (existing, replacement) in [
+        (false, b"latest"),
+        (true, b"latest"),
+        (false, b"before"),
+        (true, b"before"),
+    ] {
         let tree = Tmp::new();
         fixture(&tree, "src/file", b"before");
         fixture(&tree, "old/file", b"before");
-        fixture(&tree, "replacement", b"latest");
+        fixture(&tree, "replacement", replacement);
         if existing {
             fixture(&tree, "dst/file", b"oldest");
         }
@@ -537,10 +543,15 @@ fn snapshot_hash_is_discarded_when_the_source_is_replaced_before_linking() {
         assert_output_ok(&child.wait_with_output().unwrap());
         assert_eq!(
             read(&tree.path("dst/file")),
-            b"latest",
+            replacement,
             "existing={existing}"
         );
         assert_eq!(read(&tree.path("old/file")), b"before");
+        assert_eq!(
+            inode(&tree, "dst/file") == inode(&tree, "old/file"),
+            replacement == b"before",
+            "existing={existing}"
+        );
     }
 }
 
