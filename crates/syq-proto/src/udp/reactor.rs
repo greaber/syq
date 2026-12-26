@@ -889,7 +889,8 @@ pub(super) fn start(
     doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
-    let engine = Engine::new(side, secret, now(), round_trip, segment);
+    let mut engine = Engine::new(side, secret, now(), round_trip, segment);
+    engine.coordinator = doubts.is_some();
     spawn(engine, accepting, doubts, doorbell)
 }
 

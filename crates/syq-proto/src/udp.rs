@@ -685,6 +685,14 @@ mod tests {
 
     /// Passes datagrams between a server and one client while it is open.
     fn relay(server: SocketAddr, open: &Arc<AtomicBool>) -> SocketAddr {
+        relay_directions(server, open, open)
+    }
+
+    fn relay_directions(
+        server: SocketAddr,
+        to_server: &Arc<AtomicBool>,
+        from_server: &Arc<AtomicBool>,
+    ) -> SocketAddr {
         let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = front.local_addr().unwrap();
         let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -693,7 +701,7 @@ mod tests {
         let (sockets, known, passes) = (
             (front.try_clone().unwrap(), back.try_clone().unwrap()),
             client.clone(),
-            open.clone(),
+            to_server.clone(),
         );
         std::thread::spawn(move || {
             let mut packet = [0; 2000];
@@ -704,7 +712,7 @@ mod tests {
                 }
             }
         });
-        let passes = open.clone();
+        let passes = from_server.clone();
         std::thread::spawn(move || {
             let mut packet = [0; 2000];
             while let Ok(length) = back.recv(&mut packet) {
@@ -721,12 +729,13 @@ mod tests {
     /// for a reply. Even the peer's reset would be lost on the blocked path.
     #[test]
     fn a_reverse_worker_leaves_silent_udp_only_when_ssh_answers() {
-        for sending in [true, false] {
+        for (sending, one_way) in [(true, false), (false, false), (false, true)] {
             let (port, listeners) = bind(0, 0, true).unwrap();
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let passing = Arc::new(AtomicBool::new(true));
+            let incoming = Arc::new(AtomicBool::new(true));
+            let outgoing = Arc::new(AtomicBool::new(true));
             let route = Route {
-                address: relay(address, &passing),
+                address: relay_directions(address, &incoming, &outgoing),
                 round_trip: Duration::from_millis(1),
                 segment: engine::SMALL_SEGMENT,
                 guarded: false,
@@ -762,13 +771,23 @@ mod tests {
             stream.set_read_deadline(Some(Instant::now() + wait));
             let (mut reader, mut writer) = stream.clone().split();
             reader.read_exact(&mut [0; 5]).unwrap();
-            writer.write_all(b"working").unwrap();
-            writer.flush().unwrap();
-            receive.read_exact(&mut [0; 7]).unwrap();
-            passing.store(false, Ordering::SeqCst);
-            let output = if sending { &mut writer } else { &mut send };
-            output.write_all(b"lost").unwrap();
-            output.flush().unwrap();
+            if one_way {
+                // Retransmissions reach the coordinator. Only a request for
+                // an acknowledgement can tell it that its replies do not.
+                outgoing.store(false, Ordering::SeqCst);
+                send.write_all(b"arrives").unwrap();
+                send.flush().unwrap();
+                reader.read_exact(&mut [0; 7]).unwrap();
+            } else {
+                writer.write_all(b"working").unwrap();
+                writer.flush().unwrap();
+                receive.read_exact(&mut [0; 7]).unwrap();
+                incoming.store(false, Ordering::SeqCst);
+                outgoing.store(false, Ordering::SeqCst);
+                let output = if sending { &mut writer } else { &mut send };
+                output.write_all(b"lost").unwrap();
+                output.flush().unwrap();
+            }
             asks.recv_timeout(wait).unwrap();
             assert!(!stream.is_closed());
             ssh.store(true, Ordering::SeqCst);

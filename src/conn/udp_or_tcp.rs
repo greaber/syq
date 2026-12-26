@@ -442,12 +442,6 @@ impl Comparison {
         matches!(stage, Stage::Settled(Kind::Tcp) | Stage::UdpFailed)
     }
 
-    /// A failed handshake or lost path also loses the worker's shutdown.
-    /// A speed comparison alone never abandons existing workers.
-    pub(super) fn udp_failed(&self) -> bool {
-        matches!(self.state.lock().unwrap().stage, Stage::UdpFailed)
-    }
-
     /// Have later connections use TCP. Returns whether they did not already.
     pub(super) fn rule_out_udp(&self) -> bool {
         let stage = &mut self.state.lock().unwrap().stage;
@@ -802,8 +796,8 @@ mod tests {
     const ENDLESS: f64 = 1e15;
 
     impl Comparison {
-        pub(in crate::conn) fn settle_on_udp_for_test(&self) {
-            self.state.lock().unwrap().stage = Stage::Settled(Kind::Udp);
+        pub(in crate::conn) fn settle_for_test(&self, kind: Kind) {
+            self.state.lock().unwrap().stage = Stage::Settled(kind);
             self.end_overdue(SETTLING);
         }
     }

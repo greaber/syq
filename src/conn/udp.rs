@@ -201,6 +201,9 @@ pub(crate) struct UdpRoute {
     choice: Mutex<Choice>,
     /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
+    /// An actual failure may leave workers open at the signed receiver.
+    /// It can happen even after TCP has won the comparison.
+    failed: AtomicBool,
     /// How to try SSH where TCP does not get through. None once the copy is over.
     login: OnceLock<Mutex<Option<Login>>>,
     /// The connection of the worker that is to try it.
@@ -399,6 +402,7 @@ impl UdpRoute {
             probed: (Instant::now(), Duration::ZERO),
             choice: Mutex::new(choice),
             comparison,
+            failed: AtomicBool::new(false),
             login: OnceLock::new(),
             over_ssh: Mutex::new(None),
             unsaid: Mutex::new(None),
@@ -463,7 +467,7 @@ impl UdpRoute {
     }
 
     pub(super) fn gave_up(&self) -> bool {
-        self.comparison.udp_failed()
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Something seems to hold back what goes over UDP since `opened`. See
@@ -687,6 +691,7 @@ impl UdpRoute {
 
     /// Go the other way from now on after `error` ended a connection.
     pub(super) fn connection_failed(&self, error: &anyhow::Error) {
+        self.failed.store(true, Ordering::Release);
         if self.comparison.rule_out_udp() {
             *self.unsaid.lock().unwrap() = Some(Trouble::Lost(format!("{error:#}")));
         }
@@ -1346,6 +1351,15 @@ mod tests {
 
     #[test]
     fn a_lost_udp_hello_retires_the_signed_listener_on_the_replacement() {
+        signed_replacement(false);
+    }
+
+    #[test]
+    fn a_udp_failure_after_tcp_wins_still_retires_the_signed_listener() {
+        signed_replacement(true);
+    }
+
+    fn signed_replacement(tcp_won: bool) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut info = crate::conn::tested::tests::found(listener.local_addr().unwrap().port());
         info.udp = Some(Replaceable::new_for_test().route);
@@ -1359,7 +1373,11 @@ mod tests {
         spec.restricted_grant = Some("approved".into());
         *spec.tcp.lock().unwrap() = Some(info.clone());
         let endpoint = Endpoint::Remote(spec.clone());
-        assert!(!info.udp.as_ref().unwrap().gave_up());
+        let route = info.udp.as_ref().unwrap();
+        if tcp_won {
+            route.comparison.settle_for_test(Kind::Tcp);
+        }
+        assert!(!route.gave_up());
         endpoint
             .failed_to_open(
                 Unopened::Udp,
@@ -1395,7 +1413,7 @@ mod tests {
         let route = Replaceable::new_for_test().route;
         let trial = Replaceable::over_ssh(route.clone(), &conn).unwrap();
         trial.can_end(true);
-        route.comparison.settle_on_udp_for_test();
+        route.comparison.settle_for_test(Kind::Udp);
         assert!(trial.was_ended());
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
