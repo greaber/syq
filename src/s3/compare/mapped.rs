@@ -20,6 +20,7 @@ fn record(entries: &mut Entries, path: &[u8], object: Option<Object>, invalid_ma
         None => {
             entries.insert(path.to_vec(), Ok(object));
         }
+        Some(Err(_)) => {}
         Some(Ok(None)) if object.is_none() => {}
         Some(slot) => *slot = Err("duplicate object or key is both an object and a directory"),
     }
@@ -134,10 +135,14 @@ impl Mapped {
         // asking for everything that any of its comparisons needs.
         let mut groups = HashMap::new();
         for (entry, details) in wanted {
-            let stored = entry.storage.take().context("missing S3 listing entry")?;
-            let (_, asks, copies) = groups
+            let mut stored = entry.storage.take().context("missing S3 listing entry")?;
+            let known = stored.known.take();
+            let (listed, asks, copies) = groups
                 .entry(entry.path.clone())
                 .or_insert_with(|| (stored, Details::default(), Vec::new()));
+            if listed.known.is_none() {
+                listed.known = known;
+            }
             asks.digest |= details.digest;
             asks.target |= details.target;
             copies.push(entry);
@@ -163,12 +168,8 @@ impl Mapped {
 
 async fn list(store: &listing::S3, base: &str, wanted: &BTreeSet<&[u8]>) -> Result<Entries> {
     let Some((&first, &last)) = wanted.first().zip(wanted.last()) else {
-        // Check the base even when a generator produced an empty mapping.
-        let exists = find::holds_keys(store, base).await?;
-        ensure!(
-            exists || base.is_empty(),
-            "no objects in S3 base directory {base:?}"
-        );
+        // Check listing access. An empty copy creates no key at the prefix.
+        store.first_keys(base).await?.ensure_decided()?;
         return Ok(Entries::new());
     };
     let shared = first.iter().zip(last).take_while(|(a, b)| a == b).count();

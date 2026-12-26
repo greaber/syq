@@ -895,9 +895,6 @@ fn mapped_names_are_lossless_between_helpers() {
         b"#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
     );
     let name = |dir: &str, path: &[u8]| t.path(dir).join(std::ffi::OsStr::from_bytes(path));
-    write(&name("one", b"\xff"), b"old");
-    write(&name("two", b"\xfe"), b"new");
-    write(&t.path("-"), br#"{"src":{"encoding":"base64","value":"/w=="},"dst":{"encoding":"base64","value":"/g=="}}"#);
     let args = [
         "diff",
         "--from",
@@ -919,10 +916,20 @@ fn mapped_names_are_lossless_between_helpers() {
         "--syq-path",
         env!("CARGO_BIN_EXE_syq"),
     ];
-    let row: serde_json::Value = serde_json::from_slice(&run(&t, &args, 1).stdout).unwrap();
-    assert_eq!(row["status"], "modified");
-    assert_eq!(row["path"]["encoding"], "base64");
-    assert_eq!(row["path"]["value"], "/g==");
-    write(&name("two", b"\xfe"), b"old");
-    assert!(run(&t, &args, 0).stdout.is_empty());
+    let check = |src: &[u8], dst: &[u8], encoding: &str, from: &str, to: &str| {
+        write(&name("one", src), b"old");
+        write(&name("two", dst), b"new");
+        let path = |value: &str| serde_json::json!({"encoding": encoding, "value": value});
+        let pair = serde_json::json!({"src": path(from), "dst": path(to)});
+        write(&t.path("-"), pair.to_string().as_bytes());
+        let row: serde_json::Value = serde_json::from_slice(&run(&t, &args, 1).stdout).unwrap();
+        assert_eq!(row["status"], "modified");
+        assert_eq!(row["path"], path(to));
+        write(&name("two", dst), b"old");
+        assert!(run(&t, &args, 0).stdout.is_empty());
+    };
+    check(b"a\tb", b"c\nd", "utf-8", "a\tb", "c\nd");
+    if filesystem_accepts_non_utf8_names() {
+        check(b"\xff", b"\xfe", "base64", "/w==", "/g==");
+    }
 }

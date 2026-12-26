@@ -32,6 +32,7 @@ pub(super) fn serve(
         let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
         let prefix = url.query_pairs().find(|(k, _)| k == "prefix").unwrap().1;
         let keys: &[&str] = match (fault, prefix.as_ref()) {
+            ("compare-mapping", "empty/") => &[],
             ("compare-mapping", "base/") => {
                 &["base/sub/clash", "base/sub/clash/child", "base/sub/file"]
             }
@@ -1161,7 +1162,10 @@ fn repeated_mapped_s3_sources_share_content_reads() {
     for dst in ["first", "second", "third"] {
         std::os::unix::fs::symlink("target", dir.path().join(dst)).unwrap();
         let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
-        let row = serde_json::json!({"src":path("dir/blob"),"dst":path(dst),"kind":"symlink"});
+        let mut row = serde_json::json!({"src":path("dir/blob"),"dst":path(dst)});
+        if dst != "first" {
+            row["kind"] = "symlink".into();
+        }
         pairs.push_str(&format!("{row}\n"));
     }
     std::fs::write(dir.path().join("pairs"), pairs).unwrap();
@@ -1179,8 +1183,25 @@ fn repeated_mapped_s3_sources_share_content_reads() {
         ],
         0,
     );
-    // One listing, one HEAD and one GET for the link target.
+    // Both typed rows share a HEAD. Its metadata also serves the untyped
+    // row that sorts first. One listing, one HEAD and one GET in all.
     assert_eq!(service.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn empty_mapping_checks_s3_access_without_requiring_a_directory_marker() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-mapping");
+    std::fs::write(dir.path().join("pairs"), b"").unwrap();
+    for (url, code) in [("s3://bucket/empty", 0), ("s3://bucket/denied", 2)] {
+        invoke(
+            &service,
+            dir.path(),
+            &["diff", "--to", url, "--mapping", "pairs"],
+            code,
+        );
+    }
+    assert_eq!(service.requests.load(Ordering::SeqCst), 2);
 }
 
 #[test]

@@ -92,9 +92,9 @@ A prefix in a bucket URL supplies the corresponding base.
 Both endpoints must allow listing.
 
 Syq reads the whole mapping locally before connecting. Use `--mapping-fd 0`
-for standard input. An empty mapping still checks the bases but verifies
-no entries. For that check a nonempty S3 prefix needs at least one key,
-which can be a directory marker.
+for standard input. An empty mapping verifies no entries. Syq still checks
+the filesystem directories and access to list each S3 prefix, which can be
+empty.
 [Check that the generator succeeded](../mappings.md#check-the-producer-before-copying)
 before relying on the result. The mapping takes the place of path arguments,
 `--srcs-in` and `--as`. Leave out unwanted rows or use `--where` on the
