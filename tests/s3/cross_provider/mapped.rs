@@ -1165,19 +1165,10 @@ fn a_mapping_is_checked_before_anything_is_copied_as_far_as_it_can_be() {
         "{{\"src\":{{\"encoding\":\"utf-8\",\"value\":\"a\"}},\"dst\":{{\"encoding\":\"utf-8\",\"value\":\"long\"}},\"size\":4{}}}\n",
         " ".repeat(1024 * 1024)
     );
-    let hashed = line(
-        "a",
-        serde_json::json!({"expected_hash": {"algorithm": "md5", "value": "900150983cd24fb0d6963f7d28e17f72"}}),
-    );
     for (bad, error, far) in [
         ("{\"src\":\n".to_owned(), "--mapping line 31: ", false),
         (sized("../a", 4), "--mapping line 31: ", false),
         (long, "--mapping line 31: line exceeds 1 MiB", false),
-        (
-            hashed,
-            "mapping expected hashes require reading object contents",
-            false,
-        ),
         (
             many(30).lines().nth(29).unwrap().to_owned() + "\n",
             "--mapping line 31: duplicate destination copies/0029",
@@ -1218,6 +1209,280 @@ fn a_mapping_is_checked_before_anything_is_copied_as_far_as_it_can_be() {
             }
         }
     }
+}
+
+fn expected(body: &[u8]) -> serde_json::Value {
+    serde_json::json!({"algorithm": "md5", "value": md5_hex(body)})
+}
+
+#[test]
+fn server_copies_refuse_expected_hashes_before_reading_any_object() {
+    for (stdin, window, list_first) in [
+        (false, "8", false),
+        (false, "65536", false),
+        (true, "65536", false),
+        (false, "65536", true),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(Route::Server, temp.path(), FILES, &[]);
+        let mapping =
+            many(30) + &line("a", serde_json::json!({"expected_hash": expected(b"aaaa")}));
+        let file = temp.path().join("mapping.ndjson");
+        std::fs::write(&file, mapping).unwrap();
+        let mut command = ends.copy((!stdin).then_some("mapping.ndjson"), &[]);
+        command.env(WINDOW, window);
+        if list_first {
+            command.env(LIST_FIRST.0, LIST_FIRST.1);
+        }
+        let output = if stdin {
+            from_stdin(&mut command, &file)
+        } else {
+            command.capture_output().unwrap()
+        };
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(
+            text.contains("server-side S3 copies do not support mapping expected hashes"),
+            "{text}"
+        );
+        assert!(!text.contains("the copy had begun"), "{text}");
+        assert_eq!(planned_as_it_read(&output), !list_first);
+        assert!(ends.asked_of_source().is_empty());
+        assert!(ends.copied().is_empty());
+    }
+}
+
+#[test]
+fn relay_checks_expected_hashes_before_put_and_reports_them_in_both_plans() {
+    for (stdin, list_first) in [(false, false), (true, false), (false, true)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            FILES,
+            &[("backup", "tree/z", b"old", &[])],
+        );
+        let mapping = line("a", serde_json::json!({"size": 4, "expected_hash": expected(b"aaaa")}))
+            + &line("a.txt", serde_json::json!({"expected_hash": expected(b"alpha"), "metadata": {"mode": 416}}))
+            // Stale size forces the streaming plan to look up this entry again.
+            + &line("z", serde_json::json!({"size": 1, "expected_hash": expected(b"xx")}))
+            + &line("d/file", serde_json::json!({"size": 4, "expected_hash": expected(b"bad")}));
+        let mut options = vec!["--results", "results.jsonl"];
+        if list_first {
+            options.push("--s3-directory-markers=empty");
+        }
+        let output = ends.cp(&mapping, stdin, &options);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert_eq!(planned_as_it_read(&output), !list_first);
+        let copied = ends.copied();
+        assert_eq!(copied.len(), 3);
+        assert_eq!(copied["tree/a"].0, b"aaaa");
+        assert_eq!(copied["tree/a.txt"].0, b"alpha");
+        assert_eq!(copied["tree/z"].0, b"old");
+        assert!(!ends
+            .destination
+            .log()
+            .iter()
+            .any(|r| r.writes() && matches!(r.key.as_str(), "tree/z" | "tree/d/file")));
+        let records = parsed_results(temp.path());
+        for (key, body, disposition) in [
+            ("tree/a", &b"aaaa"[..], "succeeded"),
+            ("tree/a.txt", b"alpha", "succeeded"),
+            ("tree/z", b"xx", "failed"),
+            ("tree/d/file", b"bad", "failed"),
+        ] {
+            let record = records.iter().find(|r| r["dst"]["value"] == key).unwrap();
+            assert_eq!(record["disposition"], disposition, "{record}");
+            assert_eq!(record["expected_hash"], expected(body), "{record}");
+            if disposition == "failed" {
+                assert_eq!(record["class"], "conflict", "{record}");
+                assert_eq!(record["retryable"], "no");
+            }
+        }
+    }
+}
+
+#[test]
+fn expected_hash_requires_a_file_and_survives_relay_lookup_failures() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Relay, temp.path(), TREE, &[]);
+    let checked = |src: &str, dst: &str, size: Option<u64>| {
+        entry(
+            src,
+            dst,
+            serde_json::json!({"size": size, "expected_hash": expected(b"target")}),
+        )
+    };
+    let mapping = checked("absent", "missing", None)
+        + &checked("c", "dir", None)
+        + &checked("c", "was-file", Some(6))
+        + &checked("link", "link", Some(6))
+        + &checked("link", "named", None);
+    let output = ends.cp(&mapping, false, &["--results", "results.jsonl"]);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert!(ends.copied().is_empty());
+    let records = parsed_results(temp.path());
+    assert_eq!(records.last().unwrap()["errors"], 5, "{records:?}");
+    for record in records.iter().filter(|r| r["disposition"] == "failed") {
+        assert_eq!(record["expected_hash"], expected(b"target"));
+        if record["dst"]["value"] != "tree/missing" {
+            assert_eq!(record["class"], "conflict", "{record}");
+        }
+    }
+}
+
+#[test]
+fn a_relay_checks_the_current_destination_but_reads_the_planned_source_version() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(
+        Route::Relay,
+        temp.path(),
+        FILES,
+        &[("backup", "tree/a", b"xxxx", &[])],
+    );
+    // Both buckets tell the version but refuse requests that name it.
+    ends.source.faults.lock().unwrap().unreadable_version = Some(1);
+    ends.destination.faults.lock().unwrap().unreadable_version = Some(2);
+    let mapping = line("a", serde_json::json!({"expected_hash": expected(b"aaaa")}));
+    let output = ends.cp(&mapping, false, &["--compare=size"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(ends.copied()["tree/a"].0, b"aaaa");
+    let versions = |store: &Store| {
+        let log = store.log();
+        log.iter()
+            .filter(|r| r.reads_object())
+            .map(|r| r.query.get("versionId").cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&ends.destination), [None]);
+    assert_eq!(versions(&ends.source), [Some("1".to_owned()), None]);
+}
+
+#[test]
+fn a_match_cannot_rely_on_a_previous_destination_version() {
+    let big = big();
+    for body in [&b"small"[..], &big] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/a", body, &[])],
+            &[("backup", "tree/a", body, &[])],
+        );
+        // A rewrite with identical contents changes only the version. The
+        // old version can still be fetched and would pass every check.
+        {
+            let mut faults = ends.destination.faults.lock().unwrap();
+            faults.unreadable_version = Some(2);
+            faults.read_previous_versions = true;
+            faults.rewrite_after = Some(("HEAD", "tree/a"));
+        }
+        let hash = blake3::hash(body).to_hex().to_string();
+        let mapping = line(
+            "a",
+            serde_json::json!({"expected_hash": {"algorithm": "blake3", "value": hash}}),
+        );
+        let output = ends.cp(
+            &mapping,
+            false,
+            &[
+                "--compare=size",
+                "--if-exists=error-if-different",
+                "--performance-tuning=s3-part-size=5M,s3-requests=2,s3-parts-per-object=2",
+            ],
+        );
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(23), "{text}");
+        assert!(text.contains("changed during the copy"), "{text}");
+        let log = ends.destination.log();
+        assert!(!log.iter().any(Request::writes));
+        assert!(!log.iter().any(Request::names_version));
+        assert!(log
+            .iter()
+            .any(|r| r.reads_object()
+                && r.headers.contains_key("range") == (body.len() > resume::PART)));
+    }
+}
+
+#[test]
+fn relay_verifies_a_match_before_skipping_or_changing_metadata() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
+    ends.destination.put("backup", "tree/a", b"xxxx");
+    let mapping = line(
+        "a",
+        serde_json::json!({"size": 4, "expected_hash": expected(b"aaaa")}),
+    );
+    let reads_from = |store: &Store| store.log().iter().filter(|r| r.reads_object()).count();
+    for policy in [
+        "--dry-run",
+        "--if-exists=keep",
+        "--if-exists=update-if-older",
+    ] {
+        ends.clear_logs();
+        let output = ends.cp(&mapping, false, &[policy, "--compare=size"]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(
+            (reads_from(&ends.source), reads_from(&ends.destination)),
+            (0, 0),
+            "{policy}"
+        );
+        assert!(!ends.destination.log().iter().any(Request::writes));
+    }
+    let protected = ends.cp(
+        &mapping,
+        false,
+        &["--compare=size", "--if-exists=error-if-different"],
+    );
+    assert_eq!(
+        protected.status.code(),
+        Some(23),
+        "{}",
+        output_text(&protected)
+    );
+    assert_eq!(
+        (reads_from(&ends.source), reads_from(&ends.destination)),
+        (0, 1)
+    );
+    assert!(!ends.destination.log().iter().any(Request::writes));
+
+    ends.clear_logs();
+    let output = ends.cp(&mapping, false, &["--compare=size"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        (reads_from(&ends.source), reads_from(&ends.destination)),
+        (1, 1)
+    );
+    assert_eq!(ends.copied()["tree/a"].0, b"aaaa");
+
+    ends.clear_logs();
+    let output = ends.cp(&mapping, false, &["--compare=size", "-vv"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        output_text(&output).contains("hash match"),
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(
+        (reads_from(&ends.source), reads_from(&ends.destination)),
+        (0, 1)
+    );
+    assert!(!ends.destination.log().iter().any(Request::writes));
+
+    // Both sides match by size and time. A bad expectation must also
+    // prevent the provider-side rewrite that would apply this mode.
+    ends.clear_logs();
+    let wrong = line(
+        "a",
+        serde_json::json!({"expected_hash": expected(b"xxxx"), "metadata": {"mode": 416}}),
+    );
+    let output = ends.cp(&wrong, false, &[]);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert_eq!(
+        (reads_from(&ends.source), reads_from(&ends.destination)),
+        (1, 1)
+    );
+    assert!(!ends.destination.log().iter().any(Request::writes));
 }
 
 #[test]
@@ -1462,6 +1727,304 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
     };
     assert!(!status.success());
     writer.join().unwrap();
+}
+
+#[test]
+fn a_protected_destination_that_cannot_be_checked_reports_the_read_failure() {
+    let big = big();
+    let hash = blake3::hash(&big).to_hex().to_string();
+    let mapping = line(
+        "big",
+        serde_json::json!({"expected_hash": {"algorithm": "blake3", "value": hash}}),
+    );
+    for list_first in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/big", &big, &[])],
+            &[("backup", "tree/big", &big, &[])],
+        );
+        ends.destination.faults.lock().unwrap().refuse_range_once = Some(resume::PART);
+        let mut options = vec![
+            "--compare=size",
+            "--if-exists=error-if-different",
+            "--performance-tuning=s3-part-size=5M,s3-requests=2,s3-parts-per-object=2",
+            "--results",
+            "results.jsonl",
+        ];
+        if list_first {
+            options.push("--s3-directory-markers=empty");
+        }
+        let output = ends.cp(&mapping, false, &options);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert_eq!(planned_as_it_read(&output), !list_first);
+        assert!(!ends.source.log().iter().any(Request::reads_object));
+        assert!(!ends.destination.log().iter().any(Request::writes));
+        let records = parsed_results(temp.path());
+        let failure = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failure["class"], "transport", "{failure}");
+        assert_eq!(failure["retryable"], "yes", "{failure}");
+    }
+}
+
+#[test]
+fn matching_stored_hashes_do_not_replace_the_mappings_check_of_destination_bytes() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let hash = blake3::hash(&big).to_hex().to_string();
+    let mut metadata = LINK.to_vec();
+    metadata[1] = ("x-amz-meta-syq-kind", "file");
+    metadata.push(("x-amz-meta-syq-blake3", &hash));
+    let mut corrupt = big.clone();
+    corrupt[resume::PART] ^= 1;
+    let ends = Ends::new(
+        Route::Relay,
+        temp.path(),
+        &[("data", "tree/big", &big, &metadata)],
+        &[("backup", "tree/big", &corrupt, &metadata)],
+    );
+    let mapping = line(
+        "big",
+        serde_json::json!({"expected_hash": {"algorithm": "blake3", "value": hash}}),
+    );
+    let options = ["--compare=hash", "--performance-tuning=s3-part-size=5M"];
+    let output = ends.cp(&mapping, false, &options);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(ends.copied()["tree/big"].0 == big);
+    assert!(ends.destination.log().iter().any(Request::reads_object));
+    ends.clear_logs();
+    let output = ends.cp(&mapping, false, &options);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(!ends.source.log().iter().any(Request::reads_object));
+    assert!(ends.destination.log().iter().any(Request::reads_object));
+    assert!(!ends.destination.log().iter().any(Request::writes));
+}
+
+#[test]
+fn multipart_relay_checks_stored_and_expected_hashes_after_retries_before_completion() {
+    let big = big();
+    let hash = blake3::hash(&big).to_hex().to_string();
+    let wrong = blake3::hash(b"wrong").to_hex().to_string();
+    for (stored, expected, succeeds) in [
+        (&hash, expected(&big), true),
+        (&wrong, expected(&big), false),
+        (
+            &hash,
+            serde_json::json!({"algorithm":"blake3", "value":wrong}),
+            false,
+        ),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut metadata = LINK.to_vec();
+        metadata[1] = ("x-amz-meta-syq-kind", "file");
+        metadata.push(("x-amz-meta-syq-blake3", stored));
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/big", &big, &metadata)],
+            &[("backup", "tree/big", b"old", &[])],
+        );
+        let mapping = line("big", serde_json::json!({"expected_hash": expected}));
+        std::fs::write(temp.path().join("mapping.ndjson"), mapping).unwrap();
+        if succeeds {
+            ends.source.faults.lock().unwrap().wrong_get_once =
+                Some((resume::PART, WrongGet::FailsItsChecksum));
+            ends.destination.faults.lock().unwrap().fail_part_once = Some(1);
+        }
+        let output = ends
+            .copy(
+                Some("mapping.ndjson"),
+                &[
+                    "--s3-directory-markers=empty",
+                    "--integrity-checking=transfer=sha256",
+                    "--performance-tuning=s3-part-size=5M",
+                ],
+            )
+            .env("SYQ_S3_RETRIES", "src=1|dst=1")
+            .capture_output()
+            .unwrap();
+        let text = output_text(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if succeeds { 0 } else { 23 }),
+            "{text}"
+        );
+        let copy = ends.destination.object("backup", "tree/big").unwrap();
+        let state = ends.destination.state.lock().unwrap();
+        assert!(state.uploads.is_empty());
+        if succeeds {
+            assert!(copy.body == big);
+            assert_eq!(syq_metadata(&copy)["blake3"], hash);
+            assert_eq!(
+                resume::offsets_read(&ends.source.log()),
+                [0, resume::PART, resume::PART, 2 * resume::PART]
+            );
+            assert_eq!(resume::parts_written(&state.log), [1, 1, 2, 3]);
+            assert_eq!(state.completions.len(), 1);
+            assert!(state.completions[0].contains(&base64_sha256(&big[..resume::PART])));
+        } else {
+            assert_eq!(copy.body, b"old");
+            assert!(state.completions.is_empty());
+            assert_eq!(state.aborted, ["tree/big"]);
+            assert!(databases(temp.path()).is_empty());
+        }
+    }
+}
+
+fn relay_one_part_at_a_time(ends: &Ends, mapping: &str) -> Output {
+    std::fs::write(ends.temp.join("mapping.ndjson"), mapping).unwrap();
+    ends.copy(
+        Some("mapping.ndjson"),
+        &["--performance-tuning=s3-part-size=5M"],
+    )
+    .env("SYQ_TEST_S3_RELAY_MEMORY", resume::PART.to_string())
+    .capture_output()
+    .unwrap()
+}
+
+fn save_first_relay_part(ends: &Ends, mapping: &str) {
+    ends.destination.faults.lock().unwrap().throttle_part = Some(2);
+    let output = relay_one_part_at_a_time(ends, mapping);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+    ends.destination.faults.lock().unwrap().throttle_part = None;
+    ends.clear_logs();
+}
+
+#[test]
+fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() {
+    let big = big();
+    // The new kind can turn up while planning, in a HEAD before copying,
+    // or when an absent destination leads straight to resuming the upload.
+    for (size, extra) in [(None, false), (Some(BIG), false), (Some(BIG), true)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[
+                ("data", "tree/big", &big, &[]),
+                ("data", "tree/a", b"a", &[]),
+            ],
+            &[],
+        );
+        let mut mapping = line(
+            "big",
+            serde_json::json!({"size": size, "expected_hash": expected(&big)}),
+        );
+        if extra {
+            mapping.push_str(&sized("a", 1));
+        }
+        save_first_relay_part(&ends, &mapping);
+        ends.source.put("data", "tree/big", b"target");
+        {
+            let mut state = ends.source.state.lock().unwrap();
+            let link = state
+                .objects
+                .get_mut(&("data".into(), "tree/big".into()))
+                .unwrap();
+            link.headers = LINK.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        }
+        if size.is_none() {
+            // A later placement conflict fails the whole plan. Nothing
+            // may change, including the parts the destination still holds.
+            let invalid = mapping.clone()
+                + &sized("a", 1)
+                + &entry("a", "a/under", serde_json::json!({"size": 1}));
+            let output = relay_one_part_at_a_time(&ends, &invalid);
+            assert!(!output.status.success());
+            assert!(!ends.destination.log().iter().any(Request::writes));
+            assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+        }
+        let output = relay_one_part_at_a_time(&ends, &mapping);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert!(ends.destination.object("backup", "tree/big").is_none());
+        let state = ends.destination.state.lock().unwrap();
+        assert_eq!(state.aborted, ["tree/big"], "size={size:?} extra={extra}");
+        assert!(state.uploads.is_empty());
+        assert!(databases(temp.path()).is_empty());
+    }
+}
+
+#[test]
+fn resumed_relay_checks_expected_hash_over_the_parts_it_will_publish() {
+    #[derive(PartialEq)]
+    enum Case {
+        Unchanged,
+        Changed,
+        Mismatch,
+        AddedHash,
+    }
+    use Case::*;
+    let big = big();
+    for case in [Unchanged, Changed, Mismatch, AddedHash] {
+        let mismatch = case == Mismatch;
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/big", &big, &[])],
+            &[],
+        );
+        let mapping = line(
+            "big",
+            serde_json::json!({
+                "size": BIG, "expected_hash": expected(if mismatch { b"wrong" } else { &big })
+            }),
+        );
+        // Simulate a bad first read with the same ETag. A later correct
+        // read must not vouch for the wrong bytes in the unfinished upload.
+        let change_first = || {
+            let mut state = ends.source.state.lock().unwrap();
+            state.objects.values_mut().next().unwrap().body[0] ^= 1;
+        };
+        if case == Changed {
+            change_first();
+        }
+        if case == AddedHash {
+            // No checksum was saved for the earlier, unchecked part.
+            save_first_relay_part(&ends, &sized("big", BIG as u64));
+        } else {
+            save_first_relay_part(&ends, &mapping);
+        }
+        if case == Changed {
+            change_first();
+        }
+        let output = relay_one_part_at_a_time(&ends, &mapping);
+        let text = output_text(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if mismatch { 23 } else { 0 }),
+            "{text}"
+        );
+        assert_eq!(
+            resume::offsets_read(&ends.source.log()),
+            [0, resume::PART, 2 * resume::PART]
+        );
+        let parts = resume::parts_written(&ends.destination.log());
+        assert_eq!(
+            parts,
+            if matches!(case, Changed | AddedHash) {
+                vec![1, 2, 3]
+            } else {
+                vec![2, 3]
+            }
+        );
+        assert!(databases(temp.path()).is_empty());
+        if mismatch {
+            assert!(ends.copied().is_empty());
+            let state = ends.destination.state.lock().unwrap();
+            assert_eq!(state.aborted, ["tree/big"]);
+            assert!(state.completions.is_empty());
+        } else {
+            assert!(ends.copied()["tree/big"].0 == big);
+            let state = ends.destination.state.lock().unwrap();
+            assert!(!state.completions[0].contains("ChecksumSHA256"));
+        }
+    }
 }
 
 #[test]
