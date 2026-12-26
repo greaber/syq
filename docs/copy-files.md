@@ -501,8 +501,9 @@ under a temporary name.
 If your laptop joins another network during a copy, its connections die
 without notice. Syq finds out within about a minute:
 
-- A download finishes over new connections. But if syq was still looking for the
-  files to copy, or if it moves files or copies hard links, it stops like an upload.
+- A download finishes over new connections. But it stops like an upload if syq was
+  still looking for the files to copy, if it moves files or copies hard links, or if
+  the server is a Mac and sends the data over SSH.
 - An upload still sends its files, but stops before the end and asks you to run the
   command again, which takes a moment. So does a copy between two servers that goes
   through your laptop.
