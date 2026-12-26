@@ -23,10 +23,10 @@
 //! then gets the same answer: the file was published, with the identity the
 //! first one reported.
 //!
-//! The same goes for small files that a connection published at new names, which
-//! they must not replace anything at (`created`): sent again, such a file would
-//! find itself there. Of these only the inode is remembered, and the receiver
-//! looks at the file before it says that it is there (`FsOps::published_before`).
+//! The same goes for small files that a connection published at names that had to be
+//! free (`remember_new`): sent again, such a file would find itself there. Of these
+//! only the inode is remembered, and the receiver looks at the file before it says
+//! that it is there (`FsOps::published_before`).
 //!
 //! Each held file keeps the size the request that created or opened it
 //! declared, and no write goes past it: what a copy writes is bounded by
@@ -184,13 +184,10 @@ struct Registry {
     published: HashMap<Key, (u64, Option<(u64, u64)>)>,
     /// The files in `published`, oldest first, by copy scope and connection.
     published_by: HashMap<(u64, u64), VecDeque<Key>>,
-    /// The inodes of the small files published at new names, by the hashes of
-    /// their keys, which take less room than the names. Whoever asks for one looks
-    /// at the file.
+    /// The inodes of the small files published at new names (`new_file`).
     created: HashMap<u64, (u64, u64)>,
     /// The files in `created`, oldest first, by copy scope and connection.
-    created_by: HashMap<(u64, u64), VecDeque<u64>>,
-    hasher: std::hash::RandomState,
+    created_by: HashMap<(u64, u64), VecDeque<(u64, (u64, u64))>>,
     /// The scopes from `new_scope` whose copy has not ended (`release`).
     running: HashSet<u64>,
     clock: u64,
@@ -554,41 +551,42 @@ pub(super) fn finalize(target: For<'_>) -> Option<Found> {
     Some(Found::Held(Box::new(held), Finalizing(key)))
 }
 
-/// A small file that goes to a name which has to be free, as the inode it has.
-pub(super) struct Created(Key, (u64, u64));
-
-pub(super) fn created(target: For<'_>, identity: (u64, u64)) -> Created {
-    Created(target.key(), identity)
+/// What the inode of the small file is remembered by that the copy `scope` puts at
+/// `path` for `copy_id`. It takes less room than the path. Whoever asks for an inode
+/// looks at the file.
+pub(super) fn new_file(scope: u64, copy_id: &CopyId, path: &[u8]) -> u64 {
+    static HASHER: OnceLock<std::hash::RandomState> = OnceLock::new();
+    HASHER
+        .get_or_init(Default::default)
+        .hash_one((scope, copy_id, path))
 }
 
-impl Created {
-    /// `connection` published it. Nothing is remembered for a copy that has ended.
-    pub(super) fn remember(self, connection: u64) {
-        let Self(key, identity) = self;
-        let mut guard = registry();
-        let registry = &mut *guard;
-        if !registry.running(key.scope) {
-            return;
-        }
-        let hash = registry.hasher.hash_one(&key);
-        let by = (key.scope, connection);
-        let hashes = registry.created_by.entry(by).or_default();
-        hashes.push_back(hash);
-        if hashes.len() > REMEMBERED_NEW {
-            if let Some(oldest) = hashes.pop_front() {
+/// `connection` published these `files` of the copy `scope` at names that were free.
+/// Nothing is remembered for a copy that has ended.
+pub(super) fn remember_new(scope: u64, connection: u64, files: Vec<(u64, (u64, u64))>) {
+    let mut guard = registry();
+    let registry = &mut *guard;
+    if files.is_empty() || !registry.running(scope) {
+        return;
+    }
+    let last = registry.created_by.entry((scope, connection)).or_default();
+    for file in files {
+        if last.len() == REMEMBERED_NEW {
+            let (oldest, identity) = last.pop_front().expect("it is full");
+            // It can have been published again since, as another inode.
+            if registry.created.get(&oldest) == Some(&identity) {
                 registry.created.remove(&oldest);
             }
         }
-        registry.created.insert(hash, identity);
+        last.push_back(file);
+        registry.created.insert(file.0, file.1);
     }
 }
 
-/// The inode as which this copy published a small file for `target`, if it is
-/// remembered. Another file can be at the name now.
-pub(super) fn created_as(target: For<'_>) -> Option<(u64, u64)> {
-    let registry = registry();
-    let hash = registry.hasher.hash_one(target.key());
-    registry.created.get(&hash).copied()
+/// The inode as which this copy published `new_file`, if it is remembered. Another
+/// file can be at the name now.
+pub(super) fn remembered_new(new_file: u64) -> Option<(u64, u64)> {
+    registry().created.get(&new_file).copied()
 }
 
 /// Let go of every file held for the copy `scope`, and forget those it
@@ -607,12 +605,12 @@ pub(crate) fn release(scope: u64) {
             .published_by
             .retain(|&(published, _), _| published != scope);
         let created = &mut registry.created;
-        registry.created_by.retain(|&(published, _), hashes| {
+        registry.created_by.retain(|&(published, _), files| {
             if published != scope {
                 return true;
             }
-            for hash in hashes.iter() {
-                created.remove(hash);
+            for (file, _) in files.iter() {
+                created.remove(file);
             }
             false
         });
@@ -687,36 +685,34 @@ mod tests {
 
     #[test]
     fn each_connection_remembers_its_last_new_files_until_the_copy_ends() {
-        let temporary = crate::test_support::tempdir().unwrap();
-        let root = Root::open(temporary.path()).unwrap();
-        let (scope, other, copy_id) = (new_scope(), new_scope(), [9; 16]);
-        let names = names(REMEMBERED_NEW + 2);
-        let of = |scope, target| For {
-            scope,
-            root: &root,
-            target,
-            copy_id: &copy_id,
-            inplace: false,
+        let (scope, other, id) = (new_scope(), new_scope(), [9; 16]);
+        let key = |scope, n: usize| new_file(scope, &id, format!("f{n}").as_bytes());
+        let publish = |scope, connection, files: &[(usize, u64)]| {
+            let files = files.iter().map(|&(n, inode)| (key(scope, n), (1, inode)));
+            remember_new(scope, connection, files.collect());
         };
-        let publish = |scope, connection, n: usize| {
-            created(of(scope, &names[n]), (1, n as u64)).remember(connection);
+        let known = |scope| -> Vec<(usize, u64)> {
+            let known = |n| remembered_new(key(scope, n)).map(|(_, inode)| (n, inode));
+            (0..REMEMBERED_NEW + 3).filter_map(known).collect()
         };
-        // Another connection's files make no room for it.
-        publish(scope, 1, 0);
-        (1..names.len()).for_each(|n| publish(scope, 2, n));
-        publish(other, 3, 0);
-        let known = |scope| -> Vec<usize> {
-            let known = |&n: &usize| created_as(of(scope, &names[n])) == Some((1, n as u64));
-            (0..names.len()).filter(known).collect()
-        };
-        let expected: Vec<_> = (0..names.len()).filter(|&n| n != 1).collect();
+        // Another connection's files make no room for these. The second is published
+        // again as another inode before the first one of it is forgotten.
+        publish(scope, 1, &[(0, 0)]);
+        publish(scope, 2, &[(1, 1), (2, 2)]);
+        publish(scope, 3, &[(1, 100)]);
+        let more: Vec<_> = (3..REMEMBERED_NEW + 3).map(|n| (n, n as u64)).collect();
+        publish(scope, 2, &more);
+        publish(other, 4, &[(0, 7)]);
+        let mut expected = vec![(0, 0), (1, 100)];
+        expected.extend(&more);
         assert_eq!(known(scope), expected);
+        assert!(registry().created_by[&(scope, 2)].capacity() <= REMEMBERED_NEW);
         release(scope);
         assert!(known(scope).is_empty());
         // Nothing would forget it.
-        publish(scope, 2, 0);
+        publish(scope, 2, &[(0, 0)]);
         assert!(known(scope).is_empty());
-        assert_eq!(known(other), [0]);
+        assert_eq!(known(other), [(0, 7)]);
         release(other);
         let registry = registry();
         assert!(!registry

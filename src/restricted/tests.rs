@@ -15565,7 +15565,8 @@ fn small_put_with(path: &Path, condition: proto::TargetCondition) -> Request {
 
 /// A new file whose answer was lost is sent again over another connection. A
 /// restricted receiver finds that it is its own, too, whether the grant or only the
-/// copy keeps it from replacing files. Another file at such a name stays refused.
+/// copy keeps it from replacing files, and tells of it once. Another file at such a
+/// name stays refused.
 #[test]
 fn a_new_file_sent_again_under_a_grant_is_the_one_published_before() {
     for policy in [
@@ -15579,57 +15580,81 @@ fn a_new_file_sent_again_under_a_grant_is_the_one_published_before() {
             let root = temporary.path().join("root");
             let target = root.join("target");
             fs::create_dir_all(&target).unwrap();
-            let placement = DestinationPlacement::DirectoryContents;
-            let mut authority =
-                existence_authority(&root, policy, placement, RootExistence::Any).unwrap();
+            let (secret, recipient) = results_recipient();
+            let key = generate_results_key(EnrollmentId::random()).unwrap();
+            let mut authority = test_authority_with_results(
+                &root,
+                DeletionPolicy::Forbid,
+                1024,
+                FilterPolicy::default(),
+                PublicationPolicy::AtomicStaged,
+                policy,
+                DestinationPlacement::DirectoryContents,
+                RootExistence::Any,
+                Some((key, recipient)),
+            )
+            .unwrap();
             authority.rules.copy.limits.max_entries = 64;
+            authority.rules.copy.options.preserve_times = true;
             if lacking {
                 assume_lacking(&authority, true, false);
             }
-            let (new, foreign) = (target.join("new"), target.join("foreign"));
-            look_up_for_planner(
-                &authority,
-                &mut authority.test_ops(),
-                std::slice::from_ref(&new),
-            );
-            fs::write(&foreign, b"new").unwrap();
-            let put = |path: &Path| {
-                let mut request = small_put_with(path, proto::TargetCondition::Absent);
-                let mut ops = authority.test_ops();
-                let configured = ops.handle(&Request::ConfigurePreservation {
-                    selection: Default::default(),
-                    sparse: false,
-                    destination: true,
-                    follows_rsync: false,
-                    own_links: false,
-                    skips_unmet_conditions: policy == ExistingDestinationPolicy::Skip,
-                    unchecked_keep: false,
+            let path = |name: &str| target.join(name);
+            let names = ["one", "foreign", "two"];
+            let mut look = Request::StatMany {
+                paths: vec![path_bytes(&path("one")), path_bytes(&path("two"))],
+                sources: None,
+                follow: false,
+            };
+            let mut ops = authority.test_ops();
+            let mut settlement = authority.authorize(&mut look, false).unwrap();
+            let response = settlement.execute(&mut ops, |ops| ops.handle(&look));
+            authority.settle(settlement, &response);
+            let mut reader = start_results(&authority, secret);
+            fs::write(path("foreign"), b"new").unwrap();
+            // A batch with a file of each kind, over a connection of its own.
+            let send = |names: &[&str]| -> Vec<bool> {
+                let puts = names.iter().flat_map(|name| {
+                    let absent = proto::TargetCondition::Absent;
+                    let Request::PutSmallBatch(mut puts) = small_put_with(&path(name), absent)
+                    else {
+                        unreachable!()
+                    };
+                    puts[0].flags = proto::flags::TIMES;
+                    puts[0].meta.mtime = 1_600_000_000;
+                    puts
                 });
-                assert!(matches!(configured, proto::Response::Ok), "{configured:?}");
-                let settlement = match authority.authorize(&mut request, false) {
-                    Ok(settlement) => settlement,
-                    Err(error) => return Err(format!("{error:#}")),
-                };
-                let response = ops.handle(&request);
+                let mut request = Request::PutSmallBatch(puts.collect());
+                let mut ops = authority.test_ops();
+                let mut settlement = authority.authorize(&mut request, false).unwrap();
+                let response = settlement.execute(&mut ops, |ops| ops.handle(&request));
                 authority.settle(settlement, &response);
                 match response {
-                    proto::Response::Applied(mut results)
-                    | proto::Response::AppliedInTurns(mut results, _) => {
-                        results.pop().unwrap().map(drop).map_err(|e| e.message)
+                    proto::Response::Applied(results)
+                    | proto::Response::AppliedInTurns(results, _) => {
+                        results.iter().map(Result::is_ok).collect()
                     }
                     other => panic!("{case}: {other:?}"),
                 }
             };
-            put(&new).unwrap();
-            let published = fs::metadata(&new).unwrap().ino();
-            for _ in 0..2 {
-                put(&new).unwrap_or_else(|error| panic!("{case}: {error}"));
-                assert!(put(&foreign).is_err(), "{case}");
-            }
-            assert_eq!(fs::read(&new).unwrap(), b"new", "{case}");
+            assert_eq!(send(&names[..2]), [true, false], "{case}");
+            let published = fs::metadata(path("one")).unwrap().ino();
+            assert_eq!(send(&names), [true, false, true], "{case}");
+            assert_eq!(send(&names), [true, false, true], "{case}");
             // It was looked at, and not published again.
-            assert_eq!(fs::metadata(&new).unwrap().ino(), published, "{case}");
-            assert_eq!(fs::read_dir(&target).unwrap().count(), 2, "{case}");
+            assert_eq!(fs::metadata(path("one")).unwrap().ino(), published);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 3, "{case}");
+            let results = finish_results(&authority, &mut reader);
+            assert_eq!(results.totals.files_transferred, 2, "{case}");
+            let mut copied: Vec<_> = results
+                .changes()
+                .into_iter()
+                .filter(|(_, _, disposition)| disposition == "succeeded")
+                .map(|(action, path, _)| (action, path))
+                .collect();
+            copied.sort();
+            let copy = |name: &[u8]| ("transfer_file".to_string(), name.to_vec());
+            assert_eq!(copied, [copy(b"one"), copy(b"two")], "{case}");
         }
     }
 }

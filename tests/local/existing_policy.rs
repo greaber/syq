@@ -749,14 +749,26 @@ fn files_whose_answer_was_lost_are_not_in_the_way_when_sent_again() {
                 let t = Tmp::new();
                 let name = |n: usize| format!("d{}/file{n}", n % 3);
                 let contents = |n: usize| prng(size, n as u64 + 1);
+                let long_ago =
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
                 for n in 0..files {
-                    write(&t.path("src").join(name(n)), &contents(n));
+                    let path = t.path("src").join(name(n));
+                    write(&path, &contents(n));
+                    File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_accessed(long_ago))
+                        .unwrap();
                 }
                 let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
                 command
                     .args(["cp", "--no-progress", "--rsh"])
                     .arg(fake_rsh(&t))
                     .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+                    // The receiver looks into the files that it finds. Not even their
+                    // access times show that.
+                    .arg("--copy-metadata=atimes")
                     .arg(format!("--if-exists={policy}"))
                     .args(["--performance-tuning", &format!("workers=2,{tuning}")])
                     .args(["--results", &t.s("results")])
@@ -780,7 +792,10 @@ fn files_whose_answer_was_lost_are_not_in_the_way_when_sent_again() {
                 assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
                 assert!(!stderr.contains("appeared during"), "{case}: {stderr}");
                 for n in 0..files {
-                    let copy = read(&t.path("dst").join(name(n)));
+                    let path = t.path("dst").join(name(n));
+                    let accessed = fs::metadata(&path).unwrap().accessed().unwrap();
+                    assert_eq!(accessed, long_ago, "{case}: {}", name(n));
+                    let copy = read(&path);
                     assert!(copy == contents(n), "{case}: {}", name(n));
                 }
                 assert!(partial_files(&t.path("dst")).is_empty(), "{case}");
