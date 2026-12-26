@@ -6004,6 +6004,17 @@ impl Planner<'_> {
         )
     }
 
+    /// Whether the directory that `dst` goes into was not there, or was empty, when
+    /// this copy began.
+    fn goes_into_new_directory(&self, dst: &[u8]) -> bool {
+        // A missing target itself says nothing about the directory that it is in.
+        if self.destination_children_known_missing && dst != self.dst_root {
+            return true;
+        }
+        let parent = dst.iter().rposition(|byte| *byte == b'/');
+        self.created_dirs.contains(&dst[..parent.unwrap_or(0)])
+    }
+
     /// `enqueue`, replacing an existing destination file whatever its
     /// contents when `refused` says why, as when the receiver refused to
     /// change its metadata in place. With `copy_whole`, the file is known
@@ -6061,6 +6072,9 @@ impl Planner<'_> {
             }
             _ => crate::proto::ScannedDestination::Absent,
         };
+        let no_partials = dst_entry.is_none()
+            && entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
+            && self.goes_into_new_directory(&dst);
         self.progress.files_total.fetch_add(1, Relaxed);
         self.progress.bytes_total.fetch_add(entry.size, Relaxed);
         let paths = JobPaths::new(
@@ -6080,6 +6094,7 @@ impl Planner<'_> {
                 comparison: RangeComparison::Off,
                 compared: copy_whole,
                 compare_per_file: false,
+                no_partials,
                 replace,
                 recompared: 0,
                 paths,

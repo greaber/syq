@@ -38,7 +38,10 @@
 //! New remote files use the same pipeline. Their first request checks for
 //! an earlier partial without reading any blocks. A confirmed fresh file
 //! streams directly from the source, with no comparison read. A partial
-//! or an inconclusive lookup goes to the ordinary resume path instead.
+//! or an inconclusive lookup goes to the ordinary resume path instead. There
+//! is no such request, and no wait for its reply, if no partial can be there
+//! (`FileJobData::no_partials`). One that this copy leaves there, as when a
+//! connection is lost, goes to the resume path as well (`stream_patches`).
 //!
 //! A worker streams the first of its batch's patches itself and leaves the
 //! others in the queue (`Sched::share_patches`), for workers that have
@@ -924,6 +927,29 @@ impl Worker {
                         }
                         continue;
                     }
+                    let new;
+                    (new, files) = files.into_iter().partition(|&i| {
+                        // The first attempt can have left one.
+                        jobs[i].no_partials && jobs[i].attempt == 0
+                    });
+                    if !new.is_empty() {
+                        let nothing = ExistingHashes {
+                            fingerprint: None,
+                            hashes: Vec::new(),
+                            partials: false,
+                        };
+                        let reply = Response::ExistingHashes(vec![Ok(nothing); new.len()]);
+                        known.push_back((groups.len(), Stage::Hash, reply));
+                        groups.push(Group {
+                            files: new,
+                            ..Default::default()
+                        });
+                        in_flight += 1;
+                        if !files.is_empty() {
+                            unissued.push_front(files);
+                        }
+                        continue;
+                    }
                     let existing = files
                         .iter()
                         .map(|&i| {
@@ -1619,6 +1645,8 @@ impl Worker {
         }
         let stream = &mut streams[index];
         let patch = stream.patch.take().expect("a patch begins once");
+        // Even if this fails, the receiver may have got it.
+        states[index].begun = true;
         self.dst.send(Request::PatchBegin {
             patch: Box::new(patch),
             data_len: stream.sent,
@@ -1629,7 +1657,6 @@ impl Worker {
             },
         })?;
         destination.push_back((StreamStep::Begin(index), std::time::Instant::now()));
-        states[index].begun = true;
         Ok(())
     }
 
