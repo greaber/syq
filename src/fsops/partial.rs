@@ -2957,6 +2957,11 @@ impl FsOps {
         if chunks {
             self.end_source_range();
         }
+        if read.compare_only {
+            // By the time it is copied, or compared with another destination,
+            // another file can have its name.
+            self.close_source(&read.path, read.source.as_ref());
+        }
         compared?;
         let streamed = !read.compare_only && differing > inline;
         let data = if read.compare_only || differing == 0 || streamed {
@@ -3694,6 +3699,17 @@ impl FsOps {
             #[cfg(target_os = "linux")]
             preparation: &mut self.read_ahead,
         })
+    }
+
+    /// Close what this connection has open of a source.
+    fn close_source(&mut self, path: &[u8], source: Option<&RegisteredPath>) {
+        self.uncache_location(&match source {
+            Some(source) => FileLocation::RegisteredSource {
+                root: source.root(),
+                relative: source.relative().to_vec(),
+            },
+            None => FileLocation::Path(resolve(path)),
+        });
     }
 
     pub(super) fn write_range(

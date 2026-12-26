@@ -1559,7 +1559,7 @@ fn compare_group_while(t: &Tmp, args: &[&str], change: impl Fn(&str)) {
         .args(["cp", "--no-progress", "--compare", "hash"])
         .arg("--performance-tuning=workers=1")
         .args(args)
-        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")]);
+        .args(["--into", &t.s("dst")]);
     for barrier in barriers {
         for (end, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
             command.env(
@@ -1587,7 +1587,8 @@ fn compare_group_while(t: &Tmp, args: &[&str], change: impl Fn(&str)) {
 fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
     for contents in [&b"rewritten"[..], b"written longer"] {
         let t = Tmp::new();
-        compare_group_while(&t, &["--results", &t.s("results")], |barrier| {
+        let args = ["--srcs-in", &t.s("src"), "--results", &t.s("results")];
+        compare_group_while(&t, &args, |barrier| {
             let time = 1_600_000_001 + i64::from(barrier == "SMALL_COMPARED");
             write(&t.path("src/changes"), contents);
             set_mtime(&t.path("src/changes"), time);
@@ -1613,7 +1614,8 @@ fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
 fn a_small_local_source_replaced_after_its_group_read_it_is_copied() {
     let t = Tmp::new();
     // With a limit the copy reads the source, and is not left to the kernel.
-    compare_group_while(&t, &["--resource-limits=bandwidth=1G"], |barrier| {
+    let limit = "--resource-limits=bandwidth=1G";
+    compare_group_while(&t, &["--srcs-in", &t.s("src"), limit], |barrier| {
         let mut time = 1_600_000_000;
         if barrier == "SOURCE_RECHECK" {
             write(&t.path("new"), b"the other");
@@ -1623,6 +1625,31 @@ fn a_small_local_source_replaced_after_its_group_read_it_is_copied() {
         set_mtime(&t.path("src/changes"), time);
     });
     assert_eq!(read(&t.path("dst/changes")), b"the other");
+}
+
+/// A source that goes to more places than one group takes is replaced between
+/// two groups. The second one compares the file that has the name by then.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_replaced_between_its_groups_is_copied() {
+    let t = Tmp::new();
+    let mut pairs = String::new();
+    for i in 0..17 {
+        write(&t.path(&format!("dst/{i}")), b"unchanged");
+        set_mtime(&t.path(&format!("dst/{i}")), 1_500_000_000);
+        pairs += &entry_line("changes", &i.to_string(), None);
+    }
+    write(&t.path("pairs"), pairs.as_bytes());
+    let args = ["-C", &t.s("src"), "--mapping", &t.s("pairs")];
+    compare_group_while(&t, &args, |barrier| {
+        if barrier == "SOURCE_RECHECK" {
+            write(&t.path("new"), b"the other");
+            set_mtime(&t.path("new"), 1_600_000_000);
+            fs::rename(t.path("new"), t.path("src/changes")).unwrap();
+        }
+    });
+    let copied = (0..17).filter(|i| read(&t.path(&format!("dst/{i}"))) == b"the other");
+    assert_eq!(copied.count(), 1);
 }
 
 /// The second look at the sources of kept files fails for all if one that was
