@@ -511,7 +511,8 @@ without notice. Syq finds out within about a minute:
 
 A short interruption or a slow connection doesn't count as lost. To tell the
 difference, syq logs in to the server again. As long as that fails, the copy
-waits for the network, for up to a quarter of an hour.
+waits for the network, for up to a quarter of an hour. On macOS, it may give up
+after five minutes.
 
 In some cases syq can't tell, and a copy whose connection is lost waits just as
 long, or rarely for half an hour. If you don't want to wait, interrupt it and
@@ -521,7 +522,8 @@ rerun the command. This happens when:
 - an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy;
 - other machines [carry the data](#choose-where-the-data-travels);
 - a copy started within seconds of another command, whose login it shares;
-- syq was still installing itself on the server.
+- syq was still installing itself on the server;
+- the copy reads or writes [a pipe](#shell-pipelines-and-file-descriptors).
 
 For connections over SSH, `ServerAliveInterval 15` in your SSH configuration makes
 that about a minute. But then an interruption of a minute ends the copy, too.

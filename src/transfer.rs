@@ -3412,21 +3412,28 @@ pub(crate) fn rerun_advice(args: &Args) -> String {
             _ => "--into instead of --into-new if it has created the target",
         });
     }
-    if args.inplace && !args.checksum && !args.hash_or_copy {
+    // Under these, a new file gets its name once it is complete (`in_place_allowed`).
+    use crate::cli::{
+        CopyCompare,
+        IfExists::{Error, ErrorIfDifferent},
+        ResultsTarget,
+    };
+    let if_exists = args.copy_policy.if_exists;
+    let in_place = args.inplace && !matches!(if_exists, Some(Error | ErrorIfDifferent));
+    if in_place && !args.checksum && !args.hash_or_copy {
         // Such a file can have its size and time already.
-        changes.push(if native {
-            "--compare hash to find files that are half written"
-        } else {
-            "--checksum to find files that are half written"
+        changes.push(match args.copy_policy.compare {
+            _ if !native => "--checksum to find files that are half written",
+            CopyCompare::Size => {
+                "--compare hash instead of --compare size to find files that are half written"
+            }
+            _ => "--compare hash to find files that are half written",
         });
     }
-    if args.output.results.is_some() {
+    if matches!(args.output.results, Some(ResultsTarget::File(_))) {
         changes.push("another file for --results");
     }
-    let if_exists = args.copy_policy.if_exists;
-    let refuses = if_exists == Some(crate::cli::IfExists::Error)
-        || args.inplace && if_exists == Some(crate::cli::IfExists::ErrorIfDifferent);
-    if refuses {
+    if if_exists == Some(Error) {
         changes.push("another --if-exists, as https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says");
     }
     if changes.is_empty() {

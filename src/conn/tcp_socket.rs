@@ -18,7 +18,39 @@ const AT_LEAST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Have the system find out if the connection has died. It is good without that.
 pub(crate) fn ask_for_signs_of_life(stream: &TcpStream) {
     ask_for_signs_of_life_until(stream, AT_LEAST, THEN_EVERY);
+    #[cfg(target_os = "macos")]
+    outlast_interruptions(stream);
 }
+
+/// Whether it does.
+pub(super) fn asks_for_signs_of_life(stream: &TcpStream) -> bool {
+    let socket = socket2::SockRef::from(stream);
+    socket.keepalive().is_ok_and(|asks| asks)
+        && socket
+            .tcp_keepalive_time()
+            .is_ok_and(|time| time == QUIET_FOR)
+}
+
+/// macOS ends a connection once it has sent something twelve times in vain. If the server
+/// is near, that takes only 20 seconds. This has it go on for five minutes, which is as
+/// much as it allows. The connection is good without that, too.
+#[cfg(target_os = "macos")]
+fn outlast_interruptions(stream: &TcpStream) {
+    let seconds: libc::c_int = 5 * 60;
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_RXT_MINIMUM_TIMEOUT,
+            &seconds as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&seconds) as libc::socklen_t,
+        )
+    };
+}
+
+/// From Apple's `tcp_private.h`.
+#[cfg(target_os = "macos")]
+pub(super) const TCP_RXT_MINIMUM_TIMEOUT: libc::c_int = 0x215;
 
 /// The same, but end the connection once the other end has been silent for `long`, and
 /// ask `every` so often until then. False if the system does not take that.

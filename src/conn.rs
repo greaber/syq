@@ -743,13 +743,17 @@ impl std::fmt::Display for ControlLost {
 
 impl std::error::Error for ControlLost {}
 
-const CLOSED: &str = "connection closed by remote";
-
-/// Whether `error`, from a connection that worked, says that it ended, and not that
-/// something is wrong with what came over it. ssh reports that as 255.
-fn is_lost_connection(error: &anyhow::Error) -> bool {
-    ConnectFailure::of(error) == Some(ConnectFailure::Exited(Some(255)))
-        || error.to_string().ends_with(CLOSED)
+/// Whether `error`, from reading or writing, says that the connection has ended, and not
+/// that something is wrong with what came over it.
+fn says_it_ended(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    let error = error.downcast_ref::<std::io::Error>();
+    error.is_some_and(|error| {
+        matches!(
+            error.kind(),
+            UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | TimedOut
+        )
+    })
 }
 
 /// A worker reached the receiver, but its destination anchor was rejected.
@@ -1563,9 +1567,15 @@ impl RemoteConn {
     }
 
     fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+        let ended = says_it_ended(&e);
         let error = self.failure(e);
+        // ssh reports with 255 that it has lost its own.
+        let is_lost = match ConnectFailure::of(&error) {
+            Some(failure) => failure == ConnectFailure::Exited(Some(255)),
+            None => ended,
+        };
         // Without its Hello, there was none yet.
-        if !self.given_up.is_control() || self.peer.is_none() || !is_lost_connection(&error) {
+        if !self.given_up.is_control() || self.peer.is_none() || !is_lost {
             return error;
         }
         let server = self.label.clone();
@@ -1669,7 +1679,7 @@ impl RemoteConn {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
         {
-            CLOSED.to_string()
+            "connection closed by remote".to_string()
         } else {
             detail
         };

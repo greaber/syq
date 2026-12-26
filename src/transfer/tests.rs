@@ -15,6 +15,10 @@ fn an_unfinished_copy_says_how_to_finish_it() {
         // These find half-written files.
         "cp src --to box --into dst --in-place=new --hash-or-copy",
         "cp src --to box --into dst --in-place=new --compare hash",
+        // This has new files get their names only when they are complete.
+        "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
+        "cp src --to box --into dst --results-fd 9",
+        "mv src --to box --into dst",
     ] {
         let expected = "Run the same command again: it goes on where this one stopped.";
         assert_eq!(advice(command), expected, "{command}");
@@ -33,17 +37,12 @@ fn an_unfinished_copy_says_how_to_finish_it() {
             &["--compare hash"],
         ),
         ("rsync -a --inplace src box:dst", &["--checksum"]),
-        // It would refuse a half-written file.
-        (
-            "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
-            &["--compare hash", "#resume-an-interrupted-copy"],
-        ),
         // By its size alone, a half-written file would be taken for a complete one.
         (
             "cp src --to box --into-new dst --in-place=new --compare=size --results r",
             &[
                 "--into instead of --into-new",
-                "--compare hash",
+                "--compare hash instead of --compare size",
                 "another file for --results",
             ],
         ),

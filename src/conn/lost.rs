@@ -216,8 +216,8 @@ impl OwnConnection {
         if std::mem::replace(&mut self.received, received) != received {
             self.since = now;
         }
-        // While a connection is idle, its last answer can be that old.
-        let together = lost.is_some_and(|lost| self.since <= lost + QUIET_FOR);
+        // While a connection is idle, its last answer can be that old, or a little older.
+        let together = lost.is_some_and(|lost| self.since <= lost + QUIET_FOR + 5 * LOOK);
         let is_lost = now - self.since >= LOST.0 && together;
         if is_lost {
             end_ssh(&ssh, false);
@@ -421,6 +421,8 @@ impl Watched {
                 && !silence.ends_soon
                 && now - silence.since >= HIDDEN.0
                 && now - then >= HIDDEN.1
+                // Otherwise it may not have had an answer for long, as nothing asked.
+                && asks_for_signs_of_life(connection)
             {
                 silence.ends_soon = ask_for_signs_of_life_until(connection, LOST.0, HIDDEN.2);
             }
@@ -470,7 +472,11 @@ impl Drop for Login {
 }
 
 /// Watches the connections of a copy to one server until it is dropped.
-pub(crate) struct Watch(Arc<Shared>);
+pub(crate) struct Watch {
+    shared: Arc<Shared>,
+    /// Ends the login if a signal ends syq.
+    _at_signal: Option<crate::process::termination::Cleanup>,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -521,6 +527,15 @@ impl Shared {
         (!self.is_over_within(Duration::ZERO)).then_some(login)
     }
 
+    /// It is over.
+    fn end(&self) {
+        *self.is_over.lock().unwrap() = true;
+        self.wake.notify_all();
+        self.end_setup();
+        let ssh = self.ssh.lock().unwrap().upgrade();
+        ssh.iter().for_each(|id| end_ssh(id, true));
+    }
+
     /// End the ssh of a login that is not ready yet, and start none.
     fn end_setup(&self) {
         let setups = self.setups.lock().unwrap().clone();
@@ -530,13 +545,20 @@ impl Shared {
     }
 }
 
+impl Watch {
+    fn new(shared: &Arc<Shared>) -> Self {
+        let (shared, ends) = (shared.clone(), shared.clone());
+        let at_signal = crate::process::termination::add_first(move |_| ends.end());
+        Self {
+            shared,
+            _at_signal: at_signal.ok(),
+        }
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
-        *self.0.is_over.lock().unwrap() = true;
-        self.0.wake.notify_all();
-        self.0.end_setup();
-        let ssh = self.0.ssh.lock().unwrap().upgrade();
-        ssh.iter().for_each(|id| end_ssh(id, true));
+        self.shared.end();
     }
 }
 
@@ -556,7 +578,7 @@ impl RemoteSpec {
         new_login.rsh.splice(1..1, options.map(String::from));
         let (watched, server) = (self.connections.watched.clone(), self.label());
         let shared = Arc::new(Shared::default());
-        let watch = Watch(shared.clone());
+        let watch = Watch::new(&shared);
         std::thread::Builder::new()
             .name("syq-lost".into())
             .spawn(move || {
@@ -799,6 +821,10 @@ mod tests {
             });
             watched.end_lost(after(now), after(since));
         };
+        socket2::SockRef::from(&**tcp).set_keepalive(false).unwrap();
+        doubt(40, 0);
+        assert_eq!(gives_up(), usual, "nothing has asked");
+        ask_for_signs_of_life(tcp);
         doubt(29, 0);
         assert_eq!(gives_up(), usual, "not silent for long");
         doubt(40, 21);
@@ -885,8 +911,8 @@ mod tests {
         );
         crate::test_support::write_executable(&ssh, script.as_bytes(), 0o755);
         let spec = RemoteSpec::new(None, "box".into(), None, vec![ssh.display().to_string()]);
-        let watch = Watch(Arc::new(Shared::default()));
-        let shared = watch.0.clone();
+        let watch = Watch::new(&Arc::default());
+        let shared = watch.shared.clone();
         let login = std::thread::spawn(move || shared.login(&spec).is_none());
         let begun = Instant::now();
         while !started.exists() {
@@ -925,12 +951,12 @@ mod tests {
         let after = |seconds| begun + Duration::from_secs(seconds);
         let waits = std::thread::spawn(move || ssh.wait().unwrap());
         // Something came from it, then nothing for a minute. Another one that was lost had
-        // been silent for longer.
+        // been silent for longer, or for a little longer.
         for (second, received, lost) in [
-            (5, 9, None),
-            (64, 9, None),
-            (64, 9, Some(4)),
-            (64, 9, Some(5)),
+            (30, 9, None),
+            (89, 9, None),
+            (95, 9, Some(9)),
+            (89, 9, Some(10)),
         ] {
             assert!(!waits.is_finished() && id.lock().unwrap().is_some());
             counter.store(received, Ordering::Relaxed);
@@ -938,7 +964,7 @@ mod tests {
             watched.look(after(second));
         }
         assert_eq!(watched.own.lock().unwrap().len(), 1);
-        watched.look(after(65));
+        watched.look(after(90));
         assert!(!waits.join().unwrap().success());
         assert!(id.lock().unwrap().is_none() && watched.own.lock().unwrap().is_empty());
 

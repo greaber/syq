@@ -3978,6 +3978,22 @@ fn data_connections_ask_for_signs_of_life() {
         gives_up >= quarter && gives_up < quarter + then,
         "{gives_up:?}"
     );
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut seconds: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&seconds) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                tcp_socket::TCP_RXT_MINIMUM_TIMEOUT,
+                &mut seconds as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!((result, seconds), (0, 300));
+    }
 }
 
 #[test]
