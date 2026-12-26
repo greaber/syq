@@ -14,6 +14,7 @@ import threading
 
 from ._payload_io import OwnedPayload
 from ._callback_io import AsyncPayload, Reader, TransferState, Writer, _TransferError
+from ._stream_batches import Batch
 from ._stream_channel import VERSION, receive, send
 from ._stream_endpoints import StreamSource, StreamDestination
 from .errors import SyqInvocationError, SyqProtocolError
@@ -107,7 +108,26 @@ class Callbacks:
                 self._error = error
         self.request_abort()
 
+    @staticmethod
+    def _is_async(endpoint):
+        return _async(endpoint.produce if isinstance(endpoint, StreamSource) else endpoint.consume)
+
+    def _claim(self, index, direction):
+        if index not in self.entries:
+            raise SyqProtocolError("unknown stream mapping entry")
+        entry = self.entries[index]
+        endpoint = entry.src if direction == "produce" else entry.dst if direction == "consume" else None
+        if not isinstance(endpoint, StreamSource if direction == "produce" else StreamDestination):
+            raise SyqProtocolError("callback direction does not match its mapping")
+        identity = (index, direction)
+        with self._lock:
+            if identity in self._started:
+                raise SyqProtocolError("stream callback was invoked twice")
+            self._started.add(identity)
+        return endpoint
+
     def _serve(self) -> None:
+        batch = None
         try:
             hello, fds = receive(self.channel)
             try:
@@ -120,6 +140,8 @@ class Callbacks:
             reply = {"version": VERSION, "pipeline": self._automatic}
             if self._automatic:
                 reply["max_callbacks"] = self._maximum
+                if len(self.entries) > 1:
+                    reply["short_batches"] = True
             send(self.channel, reply)
             while True:
                 record, fds = receive(self.channel)
@@ -127,6 +149,12 @@ class Callbacks:
                     kind = record.get("type")
                     if kind == "end" and not fds:
                         return
+                    if kind == "batch":
+                        if not reply.get("short_batches") or batch is not None or len(fds) != 1:
+                            raise SyqProtocolError("unexpected stream mapping batch")
+                        batch = Batch(self, fds.pop())
+                        batch.start()
+                        continue
                     index = record.get("entry")
                     if isinstance(index, bool) or not isinstance(index, int) or index not in self.entries:
                         raise SyqProtocolError("unknown stream mapping entry")
@@ -134,6 +162,8 @@ class Callbacks:
                         error = record.get("error")
                         if error is not None and not isinstance(error, str):
                             raise SyqProtocolError("invalid stream transfer error")
+                        if batch is not None and error is not None and batch.reject(index, error):
+                            continue
                         if index not in self._states or self._states[index].done.is_set():
                             raise SyqProtocolError("unexpected stream completion")
                         self._states.pop(index).settle(error)
@@ -141,26 +171,14 @@ class Callbacks:
                     if kind != "start" or len(fds) != 2:
                         raise SyqProtocolError("invalid stream mapping admission")
                     direction = record.get("direction")
-                    entry = self.entries[index]
-                    endpoint = entry.src if direction == "produce" else entry.dst if direction == "consume" else None
-                    if not isinstance(endpoint, StreamSource if direction == "produce" else StreamDestination):
-                        raise SyqProtocolError("callback direction does not match its mapping")
-                    identity = (index, direction)
-                    if identity in self._started:
-                        raise SyqProtocolError("stream callback was invoked twice")
-                    self._started.add(identity)
                     state = self._states.setdefault(index, TransferState())
                     if self._cancelled.is_set():
                         continue
-                    # A producer and a consumer of the same stream must be
-                    # able to run together, even with one active entry.
-                    with self._lock:
-                        self._active += 1
-                        if len(self._threads) < min(self._active, self._workers):
-                            thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
-                            thread.start()
-                            self._threads.append(thread)
-                    self._work.put((endpoint, state, *fds))
+                    if batch is not None and batch.resume(index, direction, state, fds):
+                        fds = []
+                        continue
+                    endpoint = self._claim(index, direction)
+                    self._submit(self._descriptor, endpoint, state, *fds)
                     fds = []  # Ownership belongs to the callback workers now.
                 finally:
                     for fd in fds:
@@ -171,21 +189,39 @@ class Callbacks:
         finally:
             for state in self._states.values():
                 state.settle("stream mapping session ended before transfer completion")
+            if batch is not None:
+                batch.close()
             for _ in self._threads:
                 self._work.put(None)
+
+    def _submit(self, function, *args):
+        # A paired producer and consumer must be able to run together.
+        with self._lock:
+            self._active += 1
+            if len(self._threads) < min(self._active, self._workers):
+                thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
+                thread.start()
+                self._threads.append(thread)
+        self._work.put((function, args))
+
+    def _descriptor(self, endpoint, state, payload, commit):
+        if self._cancelled.is_set():
+            os.close(payload)
+            os.close(commit)
+        else:
+            self._invoke(endpoint, state, payload, commit)
 
     def _worker(self) -> None:
         # A daemon pool scoped to this copy. An uncooperative application
         # callback must not hold up interpreter shutdown after cancellation.
         while (item := self._work.get()) is not None:
             try:
-                if self._cancelled.is_set():
-                    os.close(item[2])
-                    os.close(item[3])
-                else:
-                    self._invoke(*item)
+                item[0](*item[1])
+            except _TransferError:
+                pass  # The native per-entry result reports this failure.
             except BaseException as error:
-                self._fail(error)
+                if not self._cancelled.is_set():
+                    self._fail(error)
             finally:
                 del item
                 with self._lock:
@@ -217,6 +253,14 @@ class Callbacks:
             with self._lock:
                 self._async_tasks.discard(task)
 
+    @staticmethod
+    def _invoke_sync(function, stream):
+        result = function(stream)
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            raise SyqInvocationError("declare an async callback with async def and use AsyncClient")
+
     def _invoke(self, endpoint, state: TransferState, payload_fd: int, commit_fd: int) -> None:
         writer = isinstance(endpoint, StreamSource)
         payload = None
@@ -230,11 +274,7 @@ class Callbacks:
                     return await function(view)
                 self.wait_async(invoke(), view)
             else:
-                result = function(stream)
-                if inspect.isawaitable(result):
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    raise SyqInvocationError("declare an async callback with async def and use AsyncClient")
+                self._invoke_sync(function, stream)
             if writer:
                 stream.close()
             else:

@@ -1,0 +1,253 @@
+"""Exercise the negotiated batch path with a real syq process."""
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+import socket
+import struct
+import threading
+import unittest
+from unittest.mock import patch
+
+import syq
+from support import resolved_temporary_directory
+from syq._callback_runtime import Callbacks
+from syq._stream_batches import Batch
+from syq._stream_channel import receive, send
+
+
+class BatchFraming(unittest.TestCase):
+    def test_bad_requests_never_invoke_the_callback(self):
+        for index, length in [(0, 16385), (1, 0), (0, 0xffffffff), (0, 4)]:
+            with self.subTest(index=index, length=length):
+                called = []
+                entry = syq.MappingEntry("file", syq.StreamDestination(called.append))
+                callbacks = Callbacks({0: entry}, None)
+                self.addCleanup(callbacks.close, abort=False)
+                client, peer = socket.socketpair()
+                with peer:
+                    batch = Batch(callbacks, client.detach())
+                    batch.start()
+                    try:
+                        peer.sendall(struct.pack("!QI", index, length))
+                        peer.shutdown(socket.SHUT_WR)
+                        self.assertTrue(callbacks._cancelled.wait(3))
+                        with self.assertRaises(syq.SyqProtocolError):
+                            callbacks.raise_error()
+                        self.assertEqual(called, [])
+                    finally:
+                        batch.close()
+
+
+class CallbackBatches(unittest.TestCase):
+    def setUp(self):
+        temp = resolved_temporary_directory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root = base / "data"
+        self.root.mkdir()
+        self.config = dict(
+            executable=os.environ.get("SYQ_CANDIDATE_EXECUTABLE", Path(__file__).resolve().parents[3] / "target/debug/syq"),
+            env=dict({k: v for k, v in os.environ.items() if not k.startswith("SYQ_")},
+                     HOME=str(base / "home"), XDG_CACHE_HOME=str(base / "cache")),
+            timeout=12,
+        )
+        self.client = syq.Client(**self.config)
+        self.starts = []
+        self.batches = []
+
+        def observe(channel):
+            message, fds = receive(channel)
+            if message["type"] == "start":
+                self.starts.append(message["entry"])
+            if message["type"] == "batch":
+                self.batches.append(len(fds))
+            return message, fds
+
+        watch = patch("syq._callback_runtime.receive", observe)
+        watch.start()
+        self.addCleanup(watch.stop)
+
+    def test_short_callbacks_share_one_socket_and_keep_their_own_results(self):
+        data = [bytes([i]) * size for i, size in enumerate([0, 1, 4096, 16384] * 16)]
+        received = {}
+        events = []
+
+        def producer(i):
+            def write(stream):
+                stream.write(data[i][:5])
+                stream.write(memoryview(data[i])[5:])
+                stream.close()
+            return syq.StreamSource(write, size=len(data[i]) if i % 2 else None)
+
+        self.client.cp(mapping=[syq.MappingEntry(producer(i), str(i)) for i in range(len(data))],
+                       into=self.root, on_event=events.append)
+        self.assertCountEqual([(e.entry, e.bytes) for e in events if isinstance(e, syq.MappingStreamResult)],
+                              list(enumerate(map(len, data))))
+
+        def consumer(i):
+            def read(stream):
+                first = bytearray(3)
+                used = stream.readinto(first)
+                received[i] = first[:used] + stream.read()
+            return syq.StreamDestination(read)
+
+        self.client.cp(mapping=[syq.MappingEntry(str(i), consumer(i)) for i in range(len(data))], cwd=self.root)
+        self.assertEqual(received, dict(enumerate(data)))
+        self.assertEqual(self.batches, [1, 1])
+        self.assertEqual(self.starts, [])
+
+    def test_growth_and_descriptor_access_continue_once_at_the_right_offset(self):
+        calls = []
+        big = os.urandom(129 * 1024)
+        def large(out):
+            calls.append("large")
+            out.write(b"prefix")
+            out.write(big)
+        def descriptor(out):
+            calls.append("descriptor")
+            out.write(b"first")
+            os.write(out.fileno(), b"second")
+            out.write(b"last")
+        self.client.cp(mapping=[syq.MappingEntry(syq.StreamSource(large), "large"),
+                                syq.MappingEntry(syq.StreamSource(descriptor), "parts")],
+                       into=self.root)
+        self.assertCountEqual(calls, ["large", "descriptor"])
+        self.assertEqual((self.root / "large").read_bytes(), b"prefix" + big)
+        self.assertEqual((self.root / "parts").read_bytes(), b"firstsecondlast")
+        self.assertCountEqual(self.starts, [0, 1])
+        self.starts.clear()
+        def consume(source):
+            self.assertEqual(source.read(5), b"first")
+            self.assertEqual(os.read(source.fileno(), 6), b"second")
+            self.assertEqual(source.read(), b"last")
+        self.client.cp(mapping=[syq.MappingEntry("parts", syq.StreamDestination(consume)),
+                                syq.MappingEntry("parts", syq.StreamDestination(lambda reader: reader.read(1)))],
+                       cwd=self.root)
+        self.assertEqual(self.starts, [0])
+        self.assertEqual(self.batches, [1, 1])
+
+    def test_close_then_raise_never_commits(self):
+        for size in (1, 16385):
+            with self.subTest(size=size):
+                (self.root / "file").write_bytes(b"old")
+                def broken(out):
+                    out.write(b"x" * size)
+                    out.close()
+                    raise ValueError("failed after close")
+                with self.assertRaisesRegex(ValueError, "failed after close"):
+                    self.client.cp(mapping=[
+                        syq.MappingEntry(syq.StreamSource(broken), "file"),
+                        syq.MappingEntry(syq.StreamSource(lambda out: None), "other"),
+                    ], into=self.root)
+                self.assertEqual((self.root / "file").read_bytes(), b"old")
+
+    def test_validation_failure_does_not_discard_successful_siblings(self):
+        send_data = syq.StreamSource(lambda out: out.write(b"payload"))
+        result = self.client.cp(mapping=[
+            syq.MappingEntry(send_data, "bad", expected_hash=syq.Hash("sha256", "0" * 64)),
+            syq.MappingEntry(syq.StreamSource(send_data.produce, size=6), "wrong-size"),
+            syq.MappingEntry(send_data, "good"),
+        ], into=self.root, check=False)
+        self.assertEqual((result.exit_code, result.errors), (23, 2))
+        self.assertEqual([p.name for p in self.root.iterdir()], ["good"])
+        self.assertEqual((self.root / "good").read_bytes(), b"payload")
+        self.assertEqual(self.starts, [])
+
+    def test_single_fixed_and_older_clients_keep_descriptor_protocol(self):
+        entries = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"test")), str(i))
+                   for i in range(2)]
+        self.client.cp(mapping=entries[:1], into=self.root)
+        self.client.cp(mapping=entries, into=self.root, stream_concurrency=2)
+        def old_reply(channel, reply):
+            reply.pop("short_batches")
+            send(channel, reply)
+        with patch("syq._callback_runtime.send", old_reply):
+            self.client.cp(mapping=entries, into=self.root)
+        self.assertCountEqual(self.starts, [0, 0, 1, 0, 1])
+        self.assertEqual(self.batches, [])
+
+    def test_async_short_callbacks_do_not_need_a_pipe_worker(self):
+        async def run():
+            client = syq.AsyncClient(**self.config)
+            loop_thread = threading.current_thread()
+            data = [bytes([i]) * (i * 2048) for i in range(9)]
+            def source(i):
+                async def produce(out):
+                    self.assertIs(threading.current_thread(), loop_thread)
+                    async with out:
+                        await out.write(data[i])
+                        await out.flush()
+                return syq.StreamSource(produce)
+            def destination(i):
+                async def consume(stream):
+                    async with stream:
+                        part = bytearray(8)
+                        used = await stream.readinto(part)
+                        self.assertEqual(part[:used] + await stream.read(), data[i])
+                return syq.StreamDestination(consume)
+            with patch("syq._callback_runtime.Callbacks._submit", side_effect=AssertionError("unexpected worker")):
+                await client.cp(mapping=[syq.MappingEntry(source(i), str(i)) for i in range(9)], into=self.root)
+                await client.cp(mapping=[syq.MappingEntry(str(i), destination(i)) for i in range(9)], cwd=self.root)
+        asyncio.run(run())
+        self.assertEqual(self.batches, [1, 1])
+        self.assertEqual(self.starts, [])
+
+    def test_mixed_async_growth_and_blocking_callbacks(self):
+        async def run():
+            client = syq.AsyncClient(**self.config)
+            loop_thread = threading.current_thread()
+            data = os.urandom(1 << 20)
+            async def large(out):
+                await out.write(b"first")
+                await out.write(data)
+                await out.close()
+            def blocking(out):
+                self.assertIsNot(threading.current_thread(), loop_thread)
+                out.write(b"short")
+            await client.cp(mapping=[syq.MappingEntry(syq.StreamSource(large), "big"),
+                                     syq.MappingEntry(syq.StreamSource(blocking), "small")], into=self.root)
+            self.assertEqual((self.root / "big").read_bytes(), b"first" + data)
+            self.assertEqual((self.root / "small").read_bytes(), b"short")
+        asyncio.run(run())
+        self.assertEqual(self.starts, [0])
+
+    def test_async_failure_after_close_does_not_publish(self):
+        async def run():
+            client = syq.AsyncClient(**self.config)
+            for size in (1, 16385):
+                with self.subTest(size=size):
+                    async def fail(out):
+                        async with out:
+                            await out.write(b"a" * size)
+                        raise RuntimeError("application error")
+                    with self.assertRaisesRegex(RuntimeError, "application error"):
+                        await client.cp(mapping=[
+                            syq.MappingEntry(syq.StreamSource(fail), str(i)) for i in range(2)
+                        ], into=self.root)
+                    self.assertEqual(list(self.root.iterdir()), [])
+        asyncio.run(run())
+
+    def test_cancel_async_batch_during_a_callback(self):
+        async def run():
+            client = syq.AsyncClient(**self.config)
+            started, stopped = asyncio.Event(), asyncio.Event()
+            async def producer(out):
+                try:
+                    async with out:
+                        await out.write(b"incomplete")
+                        started.set()
+                        await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            task = asyncio.create_task(client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(producer), str(i)) for i in range(4)
+            ], into=self.root))
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 8)
+            await asyncio.wait_for(stopped.wait(), 3)
+        asyncio.run(run())
+        self.assertEqual(list(self.root.iterdir()), [])

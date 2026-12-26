@@ -1,5 +1,6 @@
 //! Whole-manifest programmatic streams over shared native stream sessions.
 mod admission;
+mod batch;
 mod channel;
 mod manifest;
 mod payload;

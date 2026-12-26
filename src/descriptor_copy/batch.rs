@@ -183,32 +183,41 @@ pub(crate) async fn execute(
     );
     match outcome {
         Outcome::Inspected { skipped: false } if upload => {
-            let (input, commit) = payload.open(true, cancelled.clone())?;
-            let (mut input, data) = input.read_chunk(limit + 1).await?;
-            if data.len() > limit {
-                input.prepend(data);
-                let result = Box::pin(super::parallel::execute(
-                    session,
-                    plan,
-                    controls,
-                    cancelled,
-                    Some(input),
-                    None,
-                    Some(commit),
-                    None,
-                    Some(payload),
-                ))
-                .await;
-                if result.is_ok() {
-                    admission.as_mut().unwrap().consumed();
+            let inline = if limit == BYTES {
+                payload.produce(&cancelled).await?
+            } else {
+                None
+            };
+            let (data, commit) = if let Some(data) = inline {
+                (data, None)
+            } else {
+                let (input, commit) = payload.open(true, cancelled.clone())?;
+                let (mut input, data) = input.read_chunk(limit + 1).await?;
+                if data.len() > limit {
+                    input.prepend(data);
+                    let result = Box::pin(super::parallel::execute(
+                        session,
+                        plan,
+                        controls,
+                        cancelled,
+                        Some(input),
+                        None,
+                        Some(commit),
+                        None,
+                        Some(payload),
+                    ))
+                    .await;
+                    if result.is_ok() {
+                        admission.as_mut().unwrap().consumed();
+                    }
+                    return result;
                 }
-                return result;
-            }
-            drop(input);
+                (data, Some(commit))
+            };
             let mut check = controls.expected.start();
             check.add(&data)?;
             let length = check.finish()?;
-            super::fd::await_commit(Some(commit)).await?;
+            super::fd::await_commit(commit).await?;
             drop(worker);
             drop(slot);
             controls.pace(length).await;
@@ -254,8 +263,13 @@ pub(crate) async fn execute(
             check.add(&data)?;
             let length = check.finish()?;
             controls.pace(length).await;
+            let data = bytes::Bytes::from(data);
+            if payload.consume(data.clone(), &cancelled).await? {
+                controls.add_bytes(length);
+                return Ok(());
+            }
             let (output, commit) = payload.open(false, cancelled)?;
-            drop(output.write_chunk(data.into()).await?);
+            drop(output.write_chunk(data).await?);
             controls.add_bytes(length);
             payload.transferred(None)?;
             super::fd::await_commit(Some(commit)).await
