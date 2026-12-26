@@ -582,23 +582,19 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
-    let cases: [(&[&str], &[(&str, &str)]); 5] = [
-        (&["s/a", "s/b", "s/c"], &[("real", "d/a"), ("real", "d/b")]),
-        (
-            &["s/a", "s/c", "--srcs-in", "s/in"],
-            &[("real", "d/a"), ("real", "d/b")],
-        ),
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["s/a", "s/b", "s/c"], &["d/a", "d/b"]),
+        (&["s/a", "s/c", "--srcs-in", "s/in"], &["d/a", "d/b"]),
         // No other source.
-        (&["--srcs-in", "s"], &[("real", "d/a"), ("real", "d/b")]),
+        (&["--srcs-in", "s"], &["d/a", "d/b"]),
         // One inside the other.
-        (
-            &["s/a", "s/b", "s/c"],
-            &[("real", "d/a"), ("real", "d/b/sub")],
-        ),
+        (&["s/a", "s/b", "s/c"], &["d/a", "d/b/sub"]),
         // The destination itself, of which only `b` and `c` are pruned.
-        (&["s/one", "s/b", "s/c"], &[("d", "d/b")]),
+        (&["s/one", "s/b", "s/c"], &["d/b"]),
     ];
-    for (sources, mounts) in cases {
+    for (sources, places) in cases {
+        let real = if places.len() == 1 { "d" } else { "real" };
+        let mounts: Vec<_> = places.iter().map(|place| (real, *place)).collect();
         for options in [
             &["--prune"][..],
             &["--prune-before"],
@@ -612,11 +608,11 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                 for path in ["s/b/two", "s/b/sub/two", "s/in/b/two"] {
                     write(&t.path(path), b"source");
                 }
-                for (real, place) in mounts {
+                for (real, place) in &mounts {
                     fs::create_dir_all(t.path(real)).unwrap();
                     fs::create_dir_all(t.path(place)).unwrap();
                 }
-                let real = t.path(mounts[0].0);
+                let real = t.path(real);
                 let home = format!("FAKE_REMOTE_HOME={}", t.s("remote-home"));
                 let (rsh, into) = (fake_rsh(&t), t.s("d"));
                 let syq = env!("CARGO_BIN_EXE_syq");
@@ -640,7 +636,7 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                         args.insert(4, "-nv");
                     }
                     let user = ["--map-root-user"];
-                    let Some(out) = with_mounts(&t, &user, mounts, &args) else {
+                    let Some(out) = with_mounts(&t, &user, &mounts, &args) else {
                         return;
                     };
                     assert!(out.status.success(), "{run} {args:?}, {mounts:?}: {out:?}");
