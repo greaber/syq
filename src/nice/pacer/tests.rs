@@ -543,11 +543,12 @@ fn it_begins_slowly_however_long_it_had_nothing_to_send() {
     }
 }
 
-/// Between files, for example.
+/// Between files, for example. What is there for half a second after a longer one goes as fast
+/// as the transport gets in that time.
 #[test]
 fn it_goes_on_as_fast_after_a_gap() {
     for line in lines() {
-        for (every, gap) in [(500, 50), (1000, 200)] {
+        for (every, gap, least) in [(500, 50, 0.92), (1000, 200, 0.92), (2000, 1500, 0.4)] {
             let gaps = Some((every, gap));
             let line = Line {
                 gaps,
@@ -555,7 +556,7 @@ fn it_goes_on_as_fast_after_a_gap() {
             };
             let ours = line.run(100, None, 20).ours(4..20);
             let possible = 1.0 - gap as f64 / every as f64;
-            assert!(ours > 0.92 * possible, "{ours:.3} {line:?}");
+            assert!(ours > least * possible, "{ours:.3} {line:?}");
         }
     }
 }

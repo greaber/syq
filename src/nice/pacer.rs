@@ -295,7 +295,8 @@ impl Pacer {
         let share = self.arrivals.share();
         // What a lost connection had never arrives.
         let under_way = self.held - self.held_lately.add(now, self.held, MEMORY, u64::min);
-        if under_way == 0 && self.arrivals.speed(round_trip) == 0.0 {
+        let is_idle = under_way == 0 && self.arrivals.speed(round_trip) == 0.0;
+        if is_idle {
             // It has nothing to send, so nothing shows how fast it can be, or whether it
             // would be too fast.
             let looks = self.looks.as_mut().map(|(since, ..)| since);
@@ -307,9 +308,9 @@ impl Pacer {
         let full = queue as f64 / self.trips.full_queue();
         if full < 1.0 {
             self.full_since = None;
-            self.speed_up(now);
+            self.speed_up(now, is_idle);
         } else if self.is_learning(now) {
-            self.speed_up(now);
+            self.speed_up(now, is_idle);
         } else if !self.is_new(now, share) {
             self.slow_down(now, full, share);
         }
@@ -354,7 +355,7 @@ impl Pacer {
     }
 
     /// There is room on the line.
-    fn speed_up(&mut self, now: Time) {
+    fn speed_up(&mut self, now: Time, is_idle: bool) {
         let round_trip = self.trips.usual();
         // What came of the last time shows only by then.
         let shows = self.is_fresh || now >= self.full_at + round_trip;
@@ -372,7 +373,8 @@ impl Pacer {
             return;
         }
         self.rate = self.rate.max(back);
-        if shows {
+        // What it sends after a pause goes as fast as before.
+        if shows && !is_idle {
             let (doubling, first) = if self.is_fresh {
                 (round_trip + RECENT, (now, 0.0, START as f64))
             } else {
