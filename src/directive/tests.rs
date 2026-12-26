@@ -812,6 +812,19 @@ fn a_sources_reads_come_from_the_signed_command() {
     assert_eq!(permission(&plain), delegation::DataPermission::Unencrypted);
 }
 
+/// An explicit path establishes its own links. Even when the last one
+/// uses TCP, the signed command does not allow a direct UDP shortcut.
+#[test]
+fn a_data_path_does_not_authorize_a_direct_udp_listener() {
+    let args = [
+        ROUTE_5,
+        &["--data-via", "relay", "--link", "relay->dst,transport=tcp"],
+    ]
+    .concat();
+    let rules = destination_rules(&directive(&args), Path::new(HOME)).unwrap();
+    assert!(!rules.transport.allows_udp());
+}
+
 /// A destination's TCP is unencrypted only when its signed command asks
 /// for that, and a copy to a receiving machine never is.
 #[test]

@@ -51,6 +51,9 @@ pub(crate) struct UdpListener {
     round_trip: Duration,
     /// The shortest round trip to use it for.
     shortest: Duration,
+    /// The coordinator can run in a different process than the probes.
+    #[cfg(debug_assertions)]
+    forced_by_coordinator: bool,
     way: Option<Way>,
     /// Where this machine is, as the server sees it.
     client: Option<IpAddr>,
@@ -67,6 +70,7 @@ impl UdpListener {
     #[cfg(debug_assertions)]
     pub(crate) fn for_test(mut self) -> Self {
         self.shortest = Duration::ZERO;
+        self.forced_by_coordinator = true;
         self
     }
 
@@ -115,7 +119,9 @@ impl UdpListener {
 
     /// Whether this is a test that needs the answer, however busy the machine is.
     fn answers_in_test(&self) -> bool {
-        let answers = forced().is_none_or(|how| how != "impatient");
+        let answers = forced().is_some_and(|how| how != "impatient");
+        #[cfg(debug_assertions)]
+        let answers = answers || self.forced_by_coordinator;
         self.shortest.is_zero() && answers && !blocked()
     }
 
@@ -898,6 +904,8 @@ impl RemoteSpec {
             let_in,
             ssh: None,
             round_trip,
+            #[cfg(debug_assertions)]
+            forced_by_coordinator: false,
             shortest: if forced().is_some() {
                 Duration::ZERO
             } else if refused() {
@@ -1184,6 +1192,8 @@ mod tests {
                 ssh: None,
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
+                #[cfg(debug_assertions)]
+                forced_by_coordinator: false,
                 way: None,
                 client: None,
                 slow: SlowUdp::default(),
