@@ -690,10 +690,11 @@ S3 headers, tags and storage class.
 A sparse file, such as a disk image, has holes: areas that read as zeros and take up
 no space. In local and SSH copies they stay holes if the source's filesystem tells
 syq where they are and the destination's can have holes. Otherwise syq writes zeros.
-It also writes zeros for files of up to 64 MiB that go to or come from another
-machine, for files that it writes in place on a Mac, and for short holes on NFS. A
-new file on another filesystem or machine still needs room for its whole length at
-first.
+In local copies on Linux, it relies only on ext4, XFS and Btrfs for this, because on
+others, such as ZFS and tmpfs, new data can look like a hole. Syq also writes zeros
+for files of up to 64 MiB that go to or come from another machine, for files that it
+writes in place on a Mac, and for short holes on NFS. A new file on another
+filesystem or machine still needs room for its whole length at first.
 
 `--sparse` turns runs of zeros into holes when syq writes a named destination
 file, including downloads from S3 and copies from a pipe or descriptor. Syq
