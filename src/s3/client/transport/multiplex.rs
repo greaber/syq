@@ -340,9 +340,6 @@ impl Pools {
         if !eligible(request) {
             return None;
         }
-        if callback() {
-            crate::s3::tuning::short_callback(None);
-        }
         let authority = request.uri().authority()?;
         let origin = self
             .origins
@@ -526,7 +523,6 @@ impl Turn {
                 .spare(available, wait, request.method() == Method::PUT)
                 .await;
         }
-        let mut callback_round = None;
         if let Some(pools) = &self.opening {
             let (ready, setup) =
                 tokio::time::timeout(CONNECT_TIMEOUT, Box::pin(pools.open(request.uri().clone())))
@@ -550,9 +546,6 @@ impl Turn {
                     return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
                 }
             };
-            if callback() {
-                callback_round = pools.connect.ahead.round();
-            }
             Origin::add(&self.origin, socket.clone(), setup);
             self.opening = None;
             self.socket = Some(socket);
@@ -618,15 +611,6 @@ impl Turn {
             && small_object()
         {
             crate::s3::tuning::shared_read();
-        }
-        // A fresh connection must be able to carry its share of a
-        // 32 by 32 request burst. SETTINGS can arrive after submission.
-        if let Some(round) = callback_round.filter(|_| {
-            response.status().is_success()
-                && socket.sender.current_max_send_streams()
-                    >= crate::s3::tuning::PIPELINE_REQUESTS.isqrt()
-        }) {
-            crate::s3::tuning::short_callback(Some(round));
         }
         socket.responded.store(true, Relaxed);
         // For HEAD, Content-Length describes the object to compare.

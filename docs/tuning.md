@@ -106,12 +106,9 @@ check the metadata of objects whose files already exist.
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB). This works both directly and through a storage helper.
-When most of the first batch is small and a distant service answers
-promptly over HTTP/2, syq can increase to as many as 1,024 direct requests
-at once, within your limits. It cuts back if the extra requests do little
-for throughput. The number of application callbacks running at once is
-separate. Retries of these callbacks, other ranged reads, empty uploads
-and uploads streamed from disk use HTTP/1.1.
+Syq adjusts the number of storage requests independently of the number
+of callbacks running in your application. Retries of these requests, other
+ranged reads, empty uploads and uploads streamed from disk use HTTP/1.1.
 
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant

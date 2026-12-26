@@ -628,48 +628,6 @@ async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
 }
 
 #[tokio::test]
-async fn only_a_callback_opening_with_room_for_the_burst_informs_startup() {
-    use crate::s3::tuning;
-    for (streams, enough) in [(31, false), (32, true)] {
-        let peer = Peer::start(streams).await;
-        let connector = peer.connector();
-        let pending: Vec<_> = (0..INDEPENDENT)
-            .map(|_| {
-                let request = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
-                OBJECT_SIZE.sync_scope(4096, || {
-                    connector.call(HttpRequest::try_from(request).unwrap())
-                })
-            })
-            .collect();
-        let request = Request::get(&peer.url)
-            .header("range", "bytes=0-16383")
-            .body(SdkBody::empty())
-            .unwrap();
-        let permit = Arc::new(tuning::Budget::new(None, None)).acquire().await;
-        let response = permit
-            .run(callback_request(true, async {
-                tuning::sends("GET");
-                connector
-                    .call(HttpRequest::try_from(request).unwrap())
-                    .await
-                    .unwrap()
-            }))
-            .await;
-        assert_eq!(permit.callback_connection(), enough);
-        drop(pending);
-        peer.bodies.add_permits(1);
-        assert_eq!(
-            ByteStream::new(response.into_body())
-                .collect()
-                .await
-                .unwrap()
-                .to_vec(),
-            b"read"
-        );
-    }
-}
-
-#[tokio::test]
 async fn retries_of_callback_puts_and_gets_use_the_ordinary_pool_on_either_route() {
     use crate::s3::{client::transport::Pool, tuning};
     let budget = Arc::new(tuning::Budget::new(None, None));
