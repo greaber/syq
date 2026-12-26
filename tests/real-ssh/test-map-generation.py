@@ -75,6 +75,15 @@ try:
         assert (destination/'renamed/photos/line\n%2F+').read_bytes() == b'photo'
         assert (destination/'renamed/link').is_symlink()
         assert (destination/'renamed/empty').is_dir()
+        # Compare exactly the renamed pairs, leaving the FIFO out on the source.
+        check = ['syq', 'diff', '--from', 'source', '--root', root, '--mapping-fd', '0',
+                 '--into', str(destination), '--where', 'src.kind != "fifo"', '--compare', 'hash']
+        assert run(check, input=manifest.read_bytes()).stdout == b''
+        (destination/'renamed/photos/line\n%2F+').write_bytes(b'other')
+        changed = run([*check, '--json'], input=manifest.read_bytes(), ok=False)
+        assert changed.returncode == 1
+        photo = next(entry for entry in entries if entry['src']['value'] == 'photos/line\n%2F+')
+        assert json.loads(changed.stdout) == {'status': 'modified', **photo}
     named = run(['syq', 'map', '--from', 'source', '-C', root, 'photos/line\n%2F+'])
     entry = json.loads(named.stdout)
     assert entry['src']['value'] == 'photos/line\n%2F+'

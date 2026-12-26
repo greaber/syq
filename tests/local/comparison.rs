@@ -689,3 +689,249 @@ fn files_that_cannot_matter_need_not_be_readable() {
         assert!(error.contains("hash both: "), "{error}");
     }
 }
+
+#[test]
+fn mapped_pairs_use_live_names_and_compare_individual_entries() {
+    let t = Tmp::new();
+    write(&t.path("src/sub/old"), b"one");
+    write(&t.path("src/sub/other"), b"unselected");
+    symlink("sub/old", t.path("src/link")).unwrap();
+    let mapping = [
+        entry_line("sub/old", "z", Some("file")),
+        entry_line("sub", "dir", Some("dir")),
+        entry_line("link", "shortcut", Some("symlink")),
+        entry_line("sub/old", "dir/a", None),
+    ]
+    .concat();
+    write(&t.path("pairs"), mapping.as_bytes());
+    let args = ["--root", "src", "--mapping", "pairs", "--into", "dst"];
+    assert_output_ok(&syq_cp_in(&t.0, &args, None));
+    write(&t.path("dst/dir/other"), b"irrelevant");
+    write(&t.path("dst/unrelated"), b"extra");
+    let diff = |more: &[&str], code| run(&t, &[&["diff"][..], &args, more].concat(), code).stdout;
+    for mode in ["metadata", "size", "hash", "sha256", "blake3,rehash"] {
+        assert!(diff(&["--compare", mode], 0).is_empty());
+    }
+    write(&t.path("dst/z"), b"two");
+    set_mtime(&t.path("dst/z"), 5);
+    assert_eq!(diff(&["--compare", "hash"], 1), b"modified\tsub/old\tz\n");
+    assert!(diff(&["--compare", "size"], 0).is_empty());
+    assert_eq!(
+        diff(
+            &["--compare", "sha256", "--where", "src.path = 'sub/old'"],
+            1
+        ),
+        b"modified\tsub/old\tz\n"
+    );
+    assert!(diff(&["--where", "src.path = 'z'"], 0).is_empty());
+    fs::remove_file(t.path("dst/dir/a")).unwrap();
+    fs::remove_file(t.path("dst/shortcut")).unwrap();
+    fs::create_dir(t.path("dst/shortcut")).unwrap();
+    assert_eq!(
+        diff(&["--compare", "hash"], 1),
+        b"only-left\tsub/old\tdir/a\nkind-changed\tlink\tshortcut\nmodified\tsub/old\tz\n"
+    );
+    fs::remove_file(t.path("src/link")).unwrap();
+    assert_eq!(
+        diff(&["--compare", "size"], 1),
+        b"only-left\tsub/old\tdir/a\nonly-right\tlink\tshortcut\n"
+    );
+    fs::remove_file(t.path("src/sub/old")).unwrap();
+    diff(&[], 2);
+}
+
+#[test]
+fn mapped_comparison_uses_live_files_across_batches() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"new");
+    write(&t.path("dst/file"), b"new");
+    set_mtime(&t.path("src/file"), 10);
+    set_mtime(&t.path("dst/file"), 20);
+    let mut entry: serde_json::Value =
+        serde_json::from_str(&entry_line("file", "file", Some("file"))).unwrap();
+    entry["metadata"] = serde_json::json!({"mtime":20});
+    entry["expected_hash"] = serde_json::json!({
+        "algorithm":"md5","value":"900150983cd24fb0d6963f7d28e17f72"
+    });
+    write(&t.path("pairs"), entry.to_string().as_bytes());
+    let args = ["diff", "-C", "src", "--mapping", "pairs", "--into", "dst"];
+    assert_eq!(run(&t, &args, 1).stdout, b"modified\tfile\tfile\n");
+    let hash = [&args[..], &["--compare", "hash"]].concat();
+    assert!(run(&t, &hash, 0).stdout.is_empty());
+
+    // The same source can occur on both sides of a batch boundary.
+    let mut input = String::new();
+    let mut output = String::new();
+    for i in 0..4100 {
+        let name = format!("copy-{i:04}");
+        input.push_str(&entry_line("file", &name, None));
+        output.push_str(&format!("only-left\tfile\t{name}\n"));
+    }
+    input.push_str(&entry.to_string());
+    write(&t.path("pairs"), input.as_bytes());
+    assert_eq!(run(&t, &hash, 1).stdout, output.as_bytes());
+}
+
+#[test]
+fn mapping_is_checked_before_connecting_and_names_cannot_escape() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"same");
+    write(&t.path("dst/file"), b"same");
+    symlink("../dst", t.path("src/link")).unwrap();
+    symlink("../src", t.path("dst/link")).unwrap();
+    symlink("src", t.path("base")).unwrap();
+    symlink("mapping", t.path("alias")).unwrap();
+    let args = [
+        "diff",
+        "--root",
+        "base",
+        "--mapping",
+        "alias",
+        "--into",
+        "dst",
+    ];
+    let valid = entry_line("file", "file", None);
+    write(&t.path("mapping"), valid.as_bytes());
+    run(&t, &args, 2);
+    let follow = [&args[..], &["--follow", "--compare", "hash"]].concat();
+    run(&t, &follow, 0);
+    for (src, dst, expected) in [
+        ("link/file", "file", "only-right\tlink/file\tfile\n"),
+        ("file", "link/file", "only-left\tfile\tlink/file\n"),
+    ] {
+        write(&t.path("mapping"), entry_line(src, dst, None).as_bytes());
+        assert_eq!(run(&t, &follow, 1).stdout, expected.as_bytes());
+    }
+    write(
+        &t.path("mapping"),
+        entry_line("file", "file", Some("dir")).as_bytes(),
+    );
+    run(&t, &follow, 2);
+    let rsh = t.path("rsh");
+    executable(&rsh, b"#!/bin/sh\ntouch contacted\nexit 1\n");
+    for invalid in [
+        valid.clone(),
+        "bad json\n".into(),
+        entry_line("../dst/file", "other", None),
+        entry_line("file", "../src/file", None),
+    ] {
+        write(&t.path("mapping"), format!("{valid}{invalid}").as_bytes());
+        run(
+            &t,
+            &[
+                &follow[..],
+                &["--from", "server", "--rsh", rsh.to_str().unwrap()],
+            ]
+            .concat(),
+            2,
+        );
+        assert!(!t.path("contacted").exists());
+    }
+    write(&t.path("mapping"), b"\n");
+    assert!(run(&t, &follow, 0).stdout.is_empty());
+    run(
+        &t,
+        &[
+            "diff",
+            "-C",
+            "absent",
+            "--mapping",
+            "mapping",
+            "--into",
+            "dst",
+        ],
+        2,
+    );
+    run(
+        &t,
+        &[
+            "diff",
+            "-C",
+            "src",
+            "--mapping",
+            "mapping",
+            "--into",
+            "absent",
+        ],
+        2,
+    );
+    let error = run(
+        &t,
+        &[
+            "diff",
+            "-C",
+            "src",
+            "--mapping",
+            "mapping",
+            "--into",
+            "base",
+        ],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&error.stderr).contains("--follow"));
+    run(
+        &t,
+        &[
+            "diff",
+            "--root",
+            "src",
+            "file",
+            "dst/file",
+            "--compare",
+            "hash",
+        ],
+        0,
+    );
+    run(&t, &["diff", "--root", "src", "../dst/file", "dst/file"], 2);
+}
+
+#[test]
+fn mapped_names_are_lossless_between_helpers() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+    );
+    let name = |dir: &str, path: &[u8]| t.path(dir).join(std::ffi::OsStr::from_bytes(path));
+    let args = [
+        "diff",
+        "--from",
+        "left",
+        "-C",
+        "one",
+        "--mapping",
+        "-",
+        "--to",
+        "right",
+        "--into",
+        "two",
+        "--compare",
+        "sha256",
+        "--json",
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--no-tcp",
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ];
+    let check = |src: &[u8], dst: &[u8], encoding: &str, from: &str, to: &str| {
+        write(&name("one", src), b"old");
+        write(&name("two", dst), b"new");
+        let path = |value: &str| serde_json::json!({"encoding": encoding, "value": value});
+        let pair = serde_json::json!({"src": path(from), "dst": path(to)});
+        write(&t.path("-"), pair.to_string().as_bytes());
+        let row: serde_json::Value = serde_json::from_slice(&run(&t, &args, 1).stdout).unwrap();
+        assert_eq!(
+            row,
+            serde_json::json!({"status": "modified", "src": path(from), "dst": path(to)})
+        );
+        write(&name("two", dst), b"old");
+        assert!(run(&t, &args, 0).stdout.is_empty());
+    };
+    check(b"a\tb", b"c\nd", "utf-8", "a\tb", "c\nd");
+    if filesystem_accepts_non_utf8_names() {
+        check(b"\xff", b"\xfe", "base64", "/w==", "/g==");
+    }
+}

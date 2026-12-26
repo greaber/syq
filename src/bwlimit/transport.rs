@@ -16,6 +16,10 @@ const PARTS: u64 = 100;
 /// least two packets. More at once would queue there and look as if others sent as well.
 const SMALL_PARTS: u64 = 400;
 const TWO_PACKETS: u64 = 2800;
+/// Timers can be late, in some virtual machines by tens of milliseconds. Who sends so little at
+/// once has to make up for that to keep up. But it may also have been stopped, so no more than
+/// this counts, and only for so long.
+pub(crate) const MOST_LATE: Duration = Duration::from_millis(100);
 /// How long to wait for somebody who sets such a rate, and how long it counts then. Whoever
 /// sets it can be gone, or not get through any more.
 const WAITS: Duration = Duration::from_secs(3);
@@ -189,7 +193,7 @@ impl Budget {
         // The rate may have become much lower since the caller asked how much may go out.
         let burst = self.burst(rate);
         let cost = nanos((bytes as u64).min(burst));
-        let floor = now.saturating_sub(nanos(burst));
+        let floor = now.saturating_sub(nanos(burst).max(self.late(now)));
         let counter = &self.state().next;
         let mut old = counter.load(Ordering::Relaxed);
         loop {
@@ -198,6 +202,17 @@ impl Budget {
                 Ok(_) => return Duration::from_nanos(next.saturating_sub(now)),
                 Err(current) => old = current,
             }
+        }
+    }
+
+    /// How much time was lost because a sender woke up late, if somebody sets the rate.
+    fn late(&self, now: u64) -> u64 {
+        let state = self.state();
+        let until = state.woke.load(Ordering::Relaxed) + MOST_LATE.as_nanos() as u64;
+        if self.is_followed() && now < until {
+            state.late.load(Ordering::Relaxed)
+        } else {
+            0
         }
     }
 
@@ -233,8 +248,14 @@ impl Budget {
             }
             std::thread::sleep(delay.saturating_sub(now.elapsed()).min(CANCEL_INTERVAL));
         }
-        if !delay.is_zero() && (stopped() || self.is_closed()) {
-            return Err(cancelled());
+        if !delay.is_zero() {
+            let late = now.elapsed().saturating_sub(delay).min(MOST_LATE);
+            let state = self.state();
+            state.late.store(late.as_nanos() as u64, Ordering::Relaxed);
+            state.woke.store(clock_ns(), Ordering::Relaxed);
+            if stopped() || self.is_closed() {
+                return Err(cancelled());
+            }
         }
         let sent = &self.state().sent;
         sent.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -692,6 +713,49 @@ mod tests {
                 assert_eq!(budget.rate(), limit);
                 assert_eq!(budget.chunk(), Budget::new(limit).chunk());
             }
+        }
+    }
+
+    /// Without that, it would send less than half of what it may.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_sender_makes_up_for_timers_that_are_late() {
+        let keeps_up = |rate| {
+            // SAFETY: this only tells the system how late timers of this thread may be.
+            let late = unsafe {
+                let nanoseconds: libc::c_ulong = 10_000_000;
+                libc::prctl(libc::PR_SET_TIMERSLACK, nanoseconds)
+            };
+            assert_eq!(late, 0);
+            let budget = Budget::new(u64::MAX);
+            budget.follow(rate);
+            let (started, mut sent) = (Instant::now(), 0);
+            while sent < rate / 2 {
+                sent += budget.wait(1 << 20, || false).unwrap() as u64;
+            }
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(800), "{rate} {took:?}");
+        };
+        std::thread::scope(|scope| {
+            for rate in [100_000, 10_000_000, 1_000_000_000] {
+                scope.spawn(move || keeps_up(rate));
+            }
+        });
+    }
+
+    /// The next one may have had nothing to send for some time, and would send too much at once.
+    #[test]
+    fn a_sender_does_not_make_up_for_what_was_long_ago() {
+        let budget = Budget::new(u64::MAX);
+        budget.follow(10_000_000);
+        let woke = 1_000_000_000;
+        budget.state().woke.store(woke, Ordering::Relaxed);
+        budget.state().late.store(40_000_000, Ordering::Relaxed);
+        for (since, portions) in [(0, 16), (99, 16), (100, 1), (200, 1)] {
+            budget.state().next.store(0, Ordering::Relaxed);
+            let now = woke + since * 1_000_000;
+            let at_once = (0..100).take_while(|_| budget.reserve(now, 25_000).is_zero());
+            assert_eq!(at_once.count(), portions, "{since}");
         }
     }
 
