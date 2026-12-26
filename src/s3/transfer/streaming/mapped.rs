@@ -106,9 +106,9 @@ impl Checks {
         }
     }
 
-    fn entry(&mut self, line: u64, entry: &ManifestEntry) -> Result<()> {
-        if entry.expected_hash.is_some() {
-            bail!("S3-to-S3 copies stay server-side; mapping expected hashes require reading object contents and are not supported");
+    fn entry(&mut self, line: u64, entry: &ManifestEntry, server_copy: bool) -> Result<()> {
+        if server_copy && entry.expected_hash.is_some() {
+            bail!(SERVER_COPY_HASH_ERROR);
         }
         for path in [&entry.src, &entry.dst] {
             local::key_path(path).map_err(|e| anyhow::anyhow!("--mapping line {line}: {e:#}"))?;
@@ -161,6 +161,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 fn read_twice(
     mut input: impl BufRead + std::io::Seek,
     window: usize,
+    server_copy: bool,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
@@ -174,7 +175,7 @@ fn read_twice(
         while let Some((line, entry)) = reader.next()? {
             check_cancelled(cancelled)?;
             anyhow::ensure!(expected.is_none_or(|expected| entries < expected), CHANGED);
-            checks.entry(line, &entry)?;
+            checks.entry(line, &entry, server_copy)?;
             entries += 1;
             send(Read::Entry(line, Box::new(entry)))?;
         }
@@ -198,6 +199,7 @@ fn read_twice(
 fn read_once(
     input: impl BufRead,
     window: usize,
+    server_copy: bool,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
@@ -207,7 +209,7 @@ fn read_once(
     let mut holding = true;
     while let Some((line, entry)) = reader.next()? {
         check_cancelled(cancelled)?;
-        checks.entry(line, &entry)?;
+        checks.entry(line, &entry, server_copy)?;
         if !holding {
             send(Read::Entry(line, Box::new(entry)))?;
             continue;
@@ -235,12 +237,25 @@ fn read_once(
 /// while the plan has as many as it takes ahead.
 fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()>) -> Result<()> {
     use crate::mapping::MappingInput;
+    let server_copy = args
+        .storage
+        .options
+        .as_ref()
+        .unwrap()
+        .route
+        .is_server_copy();
     let path = match args.mapping.input.as_ref().context("missing mapping")? {
         MappingInput::Descriptor(fd) => {
             let file = fd
                 .reader()
                 .with_context(|| format!("--mapping-fd {}", fd.0))?;
-            return read_once(std::io::BufReader::new(file), window(), cancelled, send);
+            return read_once(
+                std::io::BufReader::new(file),
+                window(),
+                server_copy,
+                cancelled,
+                send,
+            );
         }
         MappingInput::Path(path) => path,
     };
@@ -262,9 +277,9 @@ fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()
     let regular = file.metadata().with_context(named)?.is_file();
     let input = std::io::BufReader::new(file);
     if regular {
-        read_twice(input, window(), cancelled, send)
+        read_twice(input, window(), server_copy, cancelled, send)
     } else {
-        read_once(input, window(), cancelled, send)
+        read_once(input, window(), server_copy, cancelled, send)
     }
 }
 
@@ -339,6 +354,7 @@ enum Resolved {
         key: String,
         path: String,
         kind: ObjectKind,
+        expected_hash: Option<Digest>,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
         error: anyhow::Error,
@@ -356,6 +372,7 @@ struct Entry {
     directory: bool,
     /// S3's modification time, when the mapping gives it.
     service_time: Option<(i64, u32)>,
+    expected_hash: Option<Digest>,
     metadata: Option<crate::mapping::Metadata>,
     /// What a HEAD said of the object. `None` for one planned from its
     /// entry's `size`.
@@ -587,6 +604,7 @@ impl Engine {
                 kind: ObjectKind::File,
                 directory: false,
                 service_time: entry.s3_last_modified.map(|seconds| (seconds, 0)),
+                expected_hash: entry.expected_hash,
                 metadata: entry.metadata,
                 source: None,
             }))));
@@ -610,6 +628,7 @@ impl Engine {
         let failed = |error: anyhow::Error| {
             Ok(Resolved::Failed {
                 kind: declared.unwrap_or(ObjectKind::File),
+                expected_hash: entry.expected_hash.clone(),
                 metadata: entry.metadata,
                 error,
                 key: key.clone(),
@@ -654,12 +673,16 @@ impl Engine {
                 .into(),
             );
         }
+        if let Err(error) = check_expected_kind(entry.expected_hash.as_ref(), object.kind()) {
+            return failed(error.context(format!("--mapping line {line}")));
+        }
         Ok(Resolved::Object(Box::new(Entry {
             path,
             size: object.size,
             kind: object.kind(),
             directory: client::is_directory_marker(&object.key, object.size),
             service_time: None,
+            expected_hash: entry.expected_hash,
             metadata: entry.metadata,
             key: object.key.clone(),
             source: Some(Box::new((object, head))),
@@ -732,6 +755,7 @@ impl Mapping {
                     key,
                     path,
                     kind,
+                    expected_hash,
                     metadata,
                     error,
                 } => {
@@ -742,7 +766,7 @@ impl Mapping {
                         &path,
                         kind,
                         &failed,
-                        None,
+                        expected_hash.as_ref(),
                         metadata.as_ref(),
                     );
                 }
@@ -786,6 +810,7 @@ impl Mapping {
             kind,
             directory,
             service_time,
+            expected_hash,
             metadata,
             source,
         } = entry;
@@ -831,9 +856,9 @@ impl Mapping {
             key,
             path,
             size,
-            mapping: (metadata.is_some() || declared_size).then(|| {
+            mapping: (expected_hash.is_some() || metadata.is_some() || declared_size).then(|| {
                 Box::new(DownloadMapping {
-                    expected_hash: None,
+                    expected_hash,
                     metadata,
                     declared_size,
                 })

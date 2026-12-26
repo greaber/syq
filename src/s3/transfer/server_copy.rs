@@ -381,13 +381,7 @@ impl Engine {
                 async move {
                     match engine.prepare_copy(&mut job, listed.await).await {
                         Ok(work) => prepared.lock().await.push((job, work)),
-                        Err(error) => engine.settle(
-                            job.key.as_bytes(),
-                            &job.path,
-                            job.kind,
-                            &Err(engine.copy_error(error)),
-                            None,
-                        ),
+                        Err(error) => engine.settle_copy(&job, &Err(engine.copy_error(error))),
                     }
                     Ok(())
                 }
@@ -419,7 +413,7 @@ impl Engine {
                         .execute_copy(&mut job, work)
                         .await
                         .map_err(|e| engine.copy_error(e));
-                    engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
+                    engine.settle_copy(&job, &result);
                     Ok(())
                 }
             })
@@ -441,7 +435,7 @@ impl Engine {
                         .copy_object(&mut job, listed)
                         .await
                         .map_err(|e| engine.copy_error(e));
-                    engine.settle(job.key.as_bytes(), &job.path, job.kind, &result, None);
+                    engine.settle_copy(&job, &result);
                     Ok(())
                 }
             })
@@ -459,7 +453,22 @@ impl Engine {
         Ok(())
     }
 
-    async fn prepare_copy(&self, job: &mut Download, listed: Listed) -> Result<CopyPreparation> {
+    pub(super) fn settle_copy(&self, job: &Download, result: &Result<Outcome>) {
+        self.settle_mapped(
+            job.key.as_bytes(),
+            &job.path,
+            job.kind,
+            result,
+            job.expected_hash(),
+            job.metadata().as_ref(),
+        );
+    }
+
+    async fn prepare_copy(
+        self: &Arc<Self>,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<CopyPreparation> {
         let source_bucket = self.options.route.source_bucket().unwrap();
         let key = copy_destination_key(job).into_owned();
         local::key_path(key.trim_end_matches('/').as_bytes())?;
@@ -536,6 +545,7 @@ impl Engine {
                     || (self.args.protects_existing_contents() && absent),
                 tags: None,
                 mapped_size: job.declares_size(),
+                expected_hash: job.expected_hash().cloned(),
             })));
         }
         // Provider checksums can matter only against an existing destination
@@ -566,6 +576,7 @@ impl Engine {
         };
         let (source, existing) = tokio::try_join!(source, destination)?;
         let (source, source_head) = source.ok_or(Disappeared)?;
+        check_expected_kind(job.expected_hash(), source.kind())?;
         if self.args.selection.expressions.active() {
             let source_file = source.expression_file();
             if !self
@@ -693,6 +704,16 @@ impl Engine {
                     && source_time == old_time
                     && explicit.mtime.is_none(),
             );
+            // A match can leave the destination bytes in place, even when
+            // its metadata or tags change. Check those bytes first.
+            let mut basis = match_basis(source.kind(), compare);
+            if matching_contents && !self.args.dry_run && job.expected_hash().is_some() {
+                matching_contents = self
+                    .verify_expected_remote(old, job.expected_hash())
+                    .await
+                    .is_ok();
+                basis = MatchBasis::Hash;
+            }
             anyhow::ensure!(
                 source.kind() == ObjectKind::Dir
                     || matching_contents
@@ -766,7 +787,6 @@ impl Engine {
                     self.progress
                         .bytes_unchanged
                         .fetch_add(source.size, Relaxed);
-                    let basis = match_basis(source.kind(), compare);
                     return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
                 }
             }
@@ -863,6 +883,7 @@ impl Engine {
                 must_be_new,
                 tags,
                 mapped_size: false,
+                expected_hash: job.expected_hash().cloned(),
             })));
         }
         let (request, headers) = self.copy_request(
@@ -964,7 +985,7 @@ impl Engine {
     /// is looked up as an entry without a size is when it is planned, and
     /// copied as it is now.
     pub(super) async fn copy_object(
-        &self,
+        self: &Arc<Self>,
         job: &mut Download,
         mut listed: Listed,
     ) -> Result<Outcome> {
@@ -993,6 +1014,7 @@ impl Engine {
                 },
             },
         };
+        check_expected_kind(job.expected_hash(), source.0.kind())?;
         // What the copy counted for this object was the mapping's size.
         self.progress
             .bytes_total
@@ -1012,7 +1034,11 @@ impl Engine {
         self.copy_as_planned(job, listed).await
     }
 
-    async fn copy_as_planned(&self, job: &mut Download, listed: Listed) -> Result<Outcome> {
+    async fn copy_as_planned(
+        self: &Arc<Self>,
+        job: &mut Download,
+        listed: Listed,
+    ) -> Result<Outcome> {
         let work = self.prepare_copy(job, listed).await?;
         // A copy between services that leaves the object as it is has no
         // use for a multipart upload an earlier run left unfinished for it.

@@ -849,15 +849,7 @@ impl Engine {
                     .copy_object(&mut job, listed)
                     .await
                     .map_err(|error| engine.copy_error(error));
-                let metadata = job.metadata();
-                engine.settle_mapped(
-                    job.key.as_bytes(),
-                    &job.path,
-                    job.kind,
-                    &result,
-                    None,
-                    metadata.as_ref(),
-                );
+                engine.settle_copy(&job, &result);
                 if let Some(refusals) = &refusals {
                     refusals.answered(&result)?;
                 }
