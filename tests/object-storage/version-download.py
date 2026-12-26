@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from fake_s3 import Handler, LIST_EMPTY
 
 VERSION = 'v /+?&='
 PAYLOAD = b'historical payload'
+URL_MARKER = 'syq-url-secret'
 MODIFIED = 'Sun, 13 Sep 2020 12:26:40 GMT'
 KEY = 'folder/snap +%.txt'
 ARCHIVED = (b'<Error><Code>InvalidObjectState</Code><Message>The operation is not valid'
@@ -55,9 +55,12 @@ class Source(Handler):
         if name == '/start':
             return self.reply(307, headers={'Location': '/plain'})
         if name == '/signed':
-            return self.reply(307, headers={'Location': '/redirected-private?sig=private'})
-        if name == '/redirected-private':
-            return self.reply(200, PAYLOAD, {**headers, 'ETag': '"private"'})
+            return self.reply(307, headers={'Location': f'/redirected-{URL_MARKER}?sig={URL_MARKER}'})
+        if name == f'/redirected-{URL_MARKER}':
+            return self.reply(200, PAYLOAD, {**headers, 'ETag': f'"{URL_MARKER}"'})
+        if name == '/disconnect':
+            self.close_connection = True
+            return
         if name == '/capped':
             return self.reply(200, b'x' * (512 << 10))
         if name == '/fragments':
@@ -340,27 +343,28 @@ def check_failure(failed, size, error_class, os_kind=None):
 
 
 def check_results(cp, url, directory, server):
-    target = directory / 'out'
-    signed = url + '/signed?token=private#private'
+    # The local destination can include "private", as in macOS temporary paths.
+    target = directory / 'private-output'
+    signed = url + f'/signed?token={URL_MARKER}#{URL_MARKER}'
     for option in ('--results-fd=2', '--resource-limits=bandwidth=1M,workers=2',
                    '--resource-limits=nice=1', '--resource-limits=bandwidth=bad'):
         invalid = cp(signed, '--as', target, option, error='--')
-        assert invalid.returncode == 2 and 'private' not in invalid.stderr
+        assert invalid.returncode == 2 and URL_MARKER not in invalid.stderr
     log = directory / 'results'
     log.write_bytes(b'old')
     cp(signed, '--as', target, '--results', log, error='already exists')
     assert log.read_bytes() == b'old' and not target.exists() and not server.requests
     log.unlink()
-    # Reserve the port without listening so no other test can take it.
-    with socket.socket() as reserved:
-        reserved.bind(('127.0.0.1', 0))
-        refused = cp(f'http://127.0.0.1:{reserved.getsockname()[1]}/file?signature=private',
-                     '--as', target, '--results-fd=1', error='HTTP source request failed')
-    check_failure(refused, 0, 'transport', 'other')
-    assert 'private' not in refused.stdout + refused.stderr and not target.exists()
+    # EOF before the headers is an I/O error. Connecting to a bound port with
+    # no listener can time out instead, in which case there is no OS error kind.
+    dropped = cp(url + f'/disconnect?signature={URL_MARKER}', '--as', target,
+                 '--results-fd=1', error='HTTP source request failed')
+    assert server.requests[-1][1].path == '/disconnect'
+    check_failure(dropped, 0, 'transport', 'other')
+    assert URL_MARKER not in dropped.stdout + dropped.stderr and not target.exists()
     preview = cp('--from', signed, '--into', 'new', '-nv', '--results', log)
     assert not preview.stdout and not (directory / 'new').exists()
-    assert 'private' not in log.read_text() + preview.stderr
+    assert URL_MARKER not in log.read_text() + preview.stderr
     events = records(log.read_text())
     [trace] = [r for r in events if r['type'] == 'trace']
     assert trace['dst']['value'] == 'signed' and trace['reason'] == 'destination_missing'
@@ -379,7 +383,8 @@ def check_results(cp, url, directory, server):
     assert events[-1]['exit_code'] == 1 and events[-1]['errors'] == 1
     assert not any(r['type'] in ('operation_result', 'trace') for r in events)
     live = cp(signed, '--as', target, '--results-fd=1', '--stats', '-v')
-    assert 'private' not in live.stdout + live.stderr and '18 bytes in' in live.stderr
+    assert URL_MARKER not in live.stdout + live.stderr
+    assert '18 bytes in' in live.stderr
     assert target.read_bytes() == PAYLOAD
     events = records(live.stdout)
     [operation] = [r for r in events if r['type'] == 'operation_result']
@@ -401,8 +406,8 @@ def check_results(cp, url, directory, server):
         assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
         assert events[-2]['files_total'] == events[-2]['files_done'] == 0
         assert not any(r['type'] in ('operation_result', 'trace') for r in events)
-    failed = cp(url + '/truncated?sig=private', '--as', target, '--results-fd=1', error='HTTP download')
-    assert 'private' not in failed.stdout + failed.stderr and target.read_bytes() == PAYLOAD
+    failed = cp(url + f'/truncated?sig={URL_MARKER}', '--as', target, '--results-fd=1', error='HTTP download')
+    assert URL_MARKER not in failed.stdout + failed.stderr and target.read_bytes() == PAYLOAD
     check_failure(failed, len(PAYLOAD) - 2, 'transport')
     began = time.monotonic()
     capped = cp(url + '/capped', '--as', target, '--resource-limits=bandwidth=512K', '--results-fd=1')
