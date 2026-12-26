@@ -240,9 +240,8 @@ struct OwnConnection {
 
 impl OwnConnection {
     /// End ssh if nothing came from it for as long as it takes to lose a connection, and
-    /// another one to the same server that is `lost` went silent at about the same time,
-    /// also that long ago. Without its address, that one can have been lost sooner, while
-    /// this one just had nothing to say. False once it has ended.
+    /// another one to the same server that is `lost` went silent at about the same time.
+    /// False once it has ended.
     fn look(&mut self, now: Instant, lost: Option<Instant>) -> bool {
         let Some(ssh) = self.ssh.upgrade() else {
             return false;
@@ -252,8 +251,8 @@ impl OwnConnection {
             self.since = now;
         }
         // While a connection is idle, its last answer can be that old, or a little older.
-        let together = |lost| now - lost >= LOST.0 && self.since <= lost + QUIET_FOR + 5 * LOOK;
-        let is_lost = now - self.since >= LOST.0 && lost.is_some_and(together);
+        let together = lost.is_some_and(|lost| self.since <= lost + QUIET_FOR + 5 * LOOK);
+        let is_lost = now - self.since >= LOST.0 && together;
         if is_lost {
             end_ssh(&ssh, false);
         }
@@ -277,7 +276,8 @@ pub(crate) struct Watched {
     /// Those of a login that others can join, and of an ssh that nobody here reads from.
     held: Mutex<Vec<Arc<TcpStream>>>,
     own: Mutex<Vec<OwnConnection>>,
-    /// Since when the last one was silent that was lost.
+    /// Since when the last one was silent that was lost after a minute (`LOST`). One that
+    /// was ended sooner tells nothing about others: its address can come back.
     lost: Mutex<Option<Instant>>,
     /// How many were lost that nobody was told of.
     untold: AtomicU64,
@@ -364,15 +364,16 @@ impl Watched {
         way_to(server?)
     }
 
-    fn note_lost(&self, since: Instant, is_lost: Option<&AtomicBool>) {
+    fn note_lost(&self, since: Option<Instant>, is_lost: Option<&AtomicBool>) {
         if let Some(is_lost) = is_lost {
             is_lost.store(true, Ordering::Relaxed);
         }
-        *self.lost.lock().unwrap() = Some(since);
+        let mut lost = self.lost.lock().unwrap();
+        *lost = since.or(*lost);
         self.untold.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether one of them was lost.
+    /// Whether one of them was lost after a minute, as all are that nothing replaces.
     pub(crate) fn has_lost_any(&self) -> bool {
         self.lost.lock().unwrap().is_some()
     }
@@ -424,7 +425,8 @@ impl Watched {
             let Some(traffic) = tcp_traffic(connection) else {
                 if ended_soon && connection.peer_addr().is_err() {
                     // The system has not heard of the other end for that long.
-                    self.note_lost(now.checked_sub(LOST.0).unwrap_or(now), is_lost);
+                    let since = now.checked_sub(LOST.0).unwrap_or(now);
+                    self.note_lost(Some(since), is_lost);
                 }
                 return false;
             };
@@ -486,7 +488,8 @@ impl Watched {
         self.for_each(|connection, silence, is_lost| {
             let Some(silence) = silence else { return true };
             if silence.is_lost(now, is_lost.is_some()) {
-                self.note_lost(silence.since, is_lost);
+                let after_a_minute = silence.is_lost(now, false);
+                self.note_lost(after_a_minute.then_some(silence.since), is_lost);
                 shut_down(connection);
                 return false;
             }
@@ -895,7 +898,8 @@ mod tests {
         }
     }
 
-    /// The worker that uses it hears of that, so that it does not count as a failure.
+    /// The worker that uses it hears of that, so that it does not count as a failure. An
+    /// ssh that has nothing to say does not, unless it took a minute.
     #[test]
     fn whoever_uses_a_connection_hears_that_the_network_lost_it() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -909,6 +913,7 @@ mod tests {
         let mut first = true;
         watched.for_each(|_, silence, _| {
             let silence = silence.as_mut().unwrap();
+            (silence.asked, silence.in_vain) = (LOST.1, LOST.2);
             if std::mem::take(&mut first) {
                 (silence.asked, silence.in_vain) = (LOST_WITHOUT_ADDRESS.1, LOST_WITHOUT_ADDRESS.2);
                 silence.lacks_address = Some(now);
@@ -920,6 +925,10 @@ mod tests {
         assert_eq!(is_lost(), [false, false]);
         watched.end_lost(now + LOST_WITHOUT_ADDRESS.0, now);
         assert_eq!(is_lost(), [true, false]);
+        assert!(!watched.has_lost_any());
+        watched.end_lost(now + LOST.0, now);
+        assert_eq!(is_lost(), [true, true]);
+        assert!(watched.has_lost_any());
     }
 
     #[test]
@@ -1144,12 +1153,11 @@ mod tests {
         let after = |seconds| begun + Duration::from_secs(seconds);
         let waits = std::thread::spawn(move || ssh.wait().unwrap());
         // Something came from it, then nothing for a minute. Another one that was lost had
-        // been silent for longer, for less than a minute, or for a little longer.
+        // been silent for longer, or for a little longer.
         for (second, received, lost) in [
             (30, 9, None),
             (89, 9, None),
             (95, 9, Some(9)),
-            (95, 9, Some(40)),
             (89, 9, Some(10)),
         ] {
             assert!(!waits.is_finished() && id.lock().unwrap().is_some());
