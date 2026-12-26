@@ -37,6 +37,7 @@
         "no-bootstrap",
         "no-tcp-encryption",
         "no-tcp",
+        "no-udp",
         "tcp-ports",
         "tcp-congestion",
         "peer-auth",
@@ -53,12 +54,15 @@
         "widen-dirs",
         "open-noatime",
         "sparse",
+        "link-dest",
+        "dedupe",
         "in-place",
         "s3-endpoint",
         "s3-region",
         "s3-profile",
         "s3-header",
         "s3-retries",
+        "s3-version-id",
         "s3-write-header",
         "s3-directory-markers",
         "performance-tuning",
@@ -84,7 +88,6 @@
         "src-dirs": "src-dir"
       },
       "raw_only": [
-        "s3-version-id",
         "verbose",
         "quiet",
         "progress",
@@ -95,10 +98,7 @@
         "ignore-from-fd",
         "src-fd",
         "as-fd",
-        "link-dest",
-        "dedupe",
-        "inplace",
-        "no-udp"
+        "inplace"
       ],
       "follow_up": []
     },

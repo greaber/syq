@@ -990,6 +990,7 @@ impl Stage {
 
 struct Download {
     source: Source,
+    limit: Option<Arc<super::BandwidthLimit>>,
     stage: Stage,
     plan: Mutex<Plan>,
     written: Arc<Mutex<Written>>,
@@ -1007,7 +1008,7 @@ pub(super) fn download(
     body: Option<ureq::Body>,
     file: &File,
     written: &Arc<Mutex<Written>>,
-    check_cancelled: impl Fn() -> Result<()>,
+    transfer: &super::Transfer<'_>,
 ) -> Result<Option<Error>> {
     let size = source.size;
     if size == 0 {
@@ -1025,6 +1026,7 @@ pub(super) fn download(
     }
     let shared = Arc::new(Download {
         source,
+        limit: transfer.limit.clone(),
         stage: Stage(RwLock::new(Some(file.as_raw_fd()))),
         plan: Mutex::new(plan),
         written: written.clone(),
@@ -1040,7 +1042,13 @@ pub(super) fn download(
     let mut plan = lock(&shared.plan);
     let mut shown = plan.limit;
     loop {
-        check_cancelled()?;
+        // Only writes of new ranges advance this count, even when two
+        // connections race to finish a stalled part.
+        transfer
+            .progress
+            .bytes_done
+            .store(plan.done - before, super::Relaxed);
+        super::check_cancelled(&transfer.cancelled)?;
         if plan.done == size {
             return Ok(None);
         }
@@ -1247,6 +1255,12 @@ impl Download {
         let mut used = 0;
         let flush = if whole { FLUSH } else { POLL };
         let mut body = body.into_reader();
+        // Even with every connection reading at once, keep the total waiting
+        // for its turn under one burst. Charge the body before discarding
+        // overlaps, so retries and competing responses share the cap too.
+        let chunk = self.limit.as_ref().map_or(buffer.len(), |limit| {
+            (limit.burst_bytes() / MOST as u64).clamp(1, buffer.len() as u64) as usize
+        });
         while at < end {
             let mut filled = 0;
             let waiting = Instant::now();
@@ -1263,11 +1277,21 @@ impl Download {
                 if filled == room || (filled > 0 && waiting.elapsed() >= flush) {
                     break Ok(());
                 }
-                match body.read(&mut buffer[filled..room]) {
-                    Ok(0) => break Err(None),
-                    Ok(read) => filled += read,
+                match body.read(&mut buffer[filled..room.min(filled + chunk)]) {
+                    Ok(0) => {
+                        break Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the connection closed early",
+                        ));
+                    }
+                    Ok(read) => {
+                        if let Some(limit) = &self.limit {
+                            limit.wait(read as u64);
+                        }
+                        filled += read;
+                    }
                     Err(error) if error.kind() == Interrupted => {}
-                    Err(error) => break Err(Some(error)),
+                    Err(error) => break Err(error),
                 }
             };
             let mut more = true;
@@ -1283,11 +1307,7 @@ impl Download {
                 at += filled as u64;
                 *delivered = true;
             }
-            match result {
-                Ok(()) => {}
-                Err(Some(error)) => return Err(error.into()),
-                Err(None) => bail!("the connection closed early"),
-            }
+            result.map_err(|error| super::request_error(error.into()))?;
             if !more {
                 break;
             }

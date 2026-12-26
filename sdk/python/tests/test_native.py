@@ -483,6 +483,65 @@ class NativeClientTests(unittest.TestCase):
         self.assertIs(removal.class_, syq.ErrorClass.IO)
         self.assertIs(removal.os_kind, syq.OsKind.PERMISSION_DENIED)
 
+    def test_copy_snapshot_transport_and_version_arguments(self) -> None:
+        for client_type in (syq.Client, syq.AsyncClient):
+            with self.subTest(client=client_type):
+                client = client_type(executable=self.executable, env=self.env)
+
+                def copy(**options):
+                    result = client.cp("item", into="target", **options)
+                    if isinstance(client, syq.AsyncClient):
+                        asyncio.run(result)
+                    return self.argv()
+
+                # The executable decides which routes support snapshots.
+                argv = copy(to="backup", link_dest=iter([Path("new er"), b"--prune", b"old-\xff"]),
+                            dedupe=True, no_udp=True)
+                start = argv.index("--link-dest")
+                self.assertEqual(argv[start:start + 5], [
+                    "--link-dest", "new er", "--link-dest=--prune",
+                    "--link-dest", os.fsdecode(b"old-\xff"),
+                ])
+                self.assertIn("--dedupe", argv)
+                self.assertIn("--no-udp", argv)
+                self.assertNotIn("--no-tcp", argv)
+                self.assertNotIn("--prune", argv)
+                self.assertIn("--link-dest=-old", copy(link_dest="-old"))
+
+                argv = copy(from_="archive://bucket", s3_version_id="-id /+?&=")
+                self.assertIn("--s3-version-id=-id /+?&=", argv)
+                for flag in ("--link-dest", "--dedupe", "--no-udp"):
+                    self.assertNotIn(flag, argv)
+
+    def test_snapshot_limit_stops_at_the_first_excess_path(self) -> None:
+        def directories():
+            yield from ("old" for _ in range(21))
+            self.fail("read beyond the first excess snapshot")
+
+        with self.assertRaisesRegex(syq.SyqInvocationError, "at most 20"):
+            self.client.cp("item", into="target", link_dest=directories())
+        self.assertFalse(self.argv_log.exists())
+        self.client.cp("item", into="target", link_dest=["old"] * 20)
+        self.assertEqual(self.argv().count("--link-dest"), 20)
+
+    def test_copy_rejects_invalid_snapshot_and_version_arguments_before_launch(self) -> None:
+        for options in (
+            dict(src="a", link_dest="old", dedupe="false"),
+            dict(src="a", link_dest=["old", b""]),
+            dict(src="a", link_dest="old", in_place="new"),
+            dict(src="a", no_udp="false"),
+            dict(src="a", no_udp=None),
+            dict(src="a", from_="s3://bucket", s3_version_id=""),
+            dict(src="a", from_="s3://bucket", s3_version_id=False),
+            dict(src=["a", "b"], from_="s3://bucket", s3_version_id="v"),
+            dict(srcs_in="prefix", from_="s3://bucket", s3_version_id="v"),
+            dict(src_dir="prefix", from_="s3://bucket", s3_version_id="v"),
+            dict(mapping="manifest", from_="s3://bucket", s3_version_id="v"),
+        ):
+            with self.subTest(options=options), self.assertRaises(syq.SyqInvocationError):
+                self.client.cp(into="target", **options)
+        self.assertFalse(self.argv_log.exists())
+
     def test_cp_updates_in_place_and_reports_files_it_replaced_instead(self) -> None:
         result = self.client.cp("source", into="target", in_place="update")
         self.assertIn("--in-place=update", self.argv())

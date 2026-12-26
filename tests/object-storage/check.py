@@ -443,6 +443,9 @@ def check():
         entries = [{'src': {'encoding': 'utf-8', 'value': 'script'}, 'dst': {'encoding': 'utf-8', 'value': 'renamed'}, 'kind': 'file', 'expected_hash': {'algorithm': 'md5', 'value': script_md5}}]
         mapping.write_text(''.join(json.dumps(e) + '\n' for e in entries))
         run(['-C', src, '--mapping', mapping, '--to', remote, '--into', PREFIX + '/mapping'])
+        subprocess.run([SYQ, 'diff', '-C', src, '--mapping', mapping, '--to',
+                        remote + '/' + PREFIX + '/mapping', '--compare', 'sha256,rehash',
+                        *header_args()], check=True, timeout=60)
         _, body = request('GET', PREFIX + '/mapping/renamed')
         assert body == (src / 'script').read_bytes()
         entry = {'src': {'encoding': 'utf-8', 'value': PREFIX + '/mapping/renamed'},
@@ -480,6 +483,9 @@ def check():
         run(['--from', remote, '-C', placement + '/source', '--mapping', manifest,
              '--into', generated_tree])
         assert (generated_tree / 'renamed/script').read_bytes() == (src / 'script').read_bytes()
+        subprocess.run([SYQ, 'diff', '--from', remote + '/' + placement + '/source',
+                        '--mapping-fd', '0', '--into', generated_tree, '--compare', 'hash',
+                        *header_args()], input=manifest.read_bytes(), check=True, timeout=180)
         times = subprocess.run([SYQ, 'map', '--from', remote, '--src',
                                 placement + '/source/script', '--include',
                                 'mtime,s3_last_modified'], capture_output=True, check=True)
