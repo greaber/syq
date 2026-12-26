@@ -29,6 +29,7 @@ use super::{
     Download, Engine, Object, ObjectKind,
 };
 use crate::cli::{CopyCompare, IfExists, Location};
+use crate::fsops::changes_will_show;
 use crate::rooted::{RelativePath, Root, RootMetadata};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -358,9 +359,11 @@ impl Engine {
         if !compares {
             return None;
         }
+        let mut changes_show = false;
         let basis = match source.kind() {
             ObjectKind::File => {
                 let file = source.open().ok()?;
+                changes_show = changes_will_show(&file);
                 let same = is_copy(self.seen.get()?, &file, &listed)?;
                 source.check(&file).ok()?;
                 same.then_some(MatchBasis::StoredHash)?
@@ -373,7 +376,7 @@ impl Engine {
             }
             _ => return None,
         };
-        if source.kind() == ObjectKind::File {
+        if changes_show {
             self.found_listed(&source.key, listed, &source.meta);
         }
         self.progress
@@ -406,11 +409,14 @@ impl Engine {
             return None;
         }
         let file = root.open_regular_read(path).ok()?;
+        let changes_show = changes_will_show(&file);
         if !is_copy(seen, &file, &listed)? {
             return None;
         }
         // It could be another file than the one seen before.
-        if super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing) {
+        if changes_show
+            && super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing)
+        {
             self.found_listed(&job.key, listed, &existing);
         }
         Some(self.kept(listed.size(), nothing, MatchBasis::StoredHash))

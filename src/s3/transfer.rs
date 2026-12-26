@@ -533,7 +533,8 @@ impl AsRef<[u8]> for ComparedBody {
 }
 
 enum DownloadCheck {
-    Matched(Hashed, MatchBasis),
+    /// Also whether later changes to the file will show in its times.
+    Matched(Hashed, MatchBasis, bool),
     Different(Option<SingleBody>),
 }
 
@@ -2388,16 +2389,22 @@ impl Engine {
             && comparable
                 .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
                 .is_none();
+        // Whether the file can be remembered if it matches.
+        let mut changes_show = false;
         let compared = match comparison_algorithm {
             Some(algorithm) if unread && of_service => {
                 let turn = self.turn_to_read_first().await?;
                 let source = source.clone();
                 let read = tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    let hash = local::hash_file_as(source.open()?, algorithm)?;
-                    source.open().map(|_| hash)
+                    let file = source.open()?;
+                    let changes_show = crate::fsops::changes_will_show(&file);
+                    let hash = local::hash_file_as(file, algorithm)?;
+                    source.open().map(|_| (hash, changes_show))
                 });
-                Some(read.await??)
+                let (hash, show) = read.await??;
+                changes_show = show;
+                Some(hash)
             }
             _ => None,
         };
@@ -2430,7 +2437,7 @@ impl Engine {
         };
         self.check_cancelled()?;
         let source_clone = source.clone();
-        let (hashes, payload) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (hashes, payload, show) = tokio::task::spawn_blocking(move || -> Result<_> {
             // The read goes on if the copy no longer waits for it.
             let _turn = turn;
             if source_clone.kind() != ObjectKind::File {
@@ -2443,9 +2450,12 @@ impl Engine {
                         comparison_algorithm,
                     )),
                     Some(Payload::Held(held)),
+                    false,
                 ));
             }
             let file = source_clone.open()?;
+            let changes_show =
+                !unread && comparison_algorithm.is_some() && crate::fsops::changes_will_show(&file);
             #[cfg(debug_assertions)]
             if !unread {
                 crate::fsops::record_test_event(
@@ -2465,6 +2475,7 @@ impl Engine {
                         comparison_algorithm,
                     )),
                     Some(Payload::Held(held)),
+                    changes_show,
                 ));
             }
             let hashes = if unread {
@@ -2491,9 +2502,10 @@ impl Engine {
                     Some(permit),
                 ))
             });
-            Ok((hashes, payload))
+            Ok((hashes, payload, changes_show))
         })
         .await??;
+        changes_show |= show;
         let (whole_digest, comparison_digest, checksums) = match hashes {
             Some(hashes) => (Some(hashes.whole), hashes.comparison, hashes.checksums),
             None => (None, compared, Vec::new()),
@@ -2575,7 +2587,7 @@ impl Engine {
             ))
         );
         if same_contents {
-            if source.kind() == ObjectKind::File {
+            if changes_show {
                 let reported = existing.as_ref().filter(|_| head.is_some());
                 let reported = asked.as_ref().or(reported);
                 self.found_same(&source.key, reported, &source.meta);
@@ -4442,10 +4454,12 @@ impl Engine {
             }
             let requested = self.args.checksum || self.args.protects_existing_contents();
             if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
+                let mut changes_show = false;
                 match self.verify_download(root, &path, &object, same_time).await {
-                    Ok(DownloadCheck::Matched(hashed, matched_by)) => {
+                    Ok(DownloadCheck::Matched(hashed, matched_by, show)) => {
                         basis = matched_by;
                         checked = Some(hashed);
+                        changes_show = show;
                     }
                     Ok(DownloadCheck::Different(body)) => compared = body,
                     // An automatic check only saves a download: a file it
@@ -4457,7 +4471,7 @@ impl Engine {
                 unchanged = checked.is_some();
                 // It could be another file than the one seen before.
                 let same = |hashed: &Hashed| hashed.state == FileState::from(&m);
-                if !same_time && checked.as_ref().is_some_and(same) {
+                if changes_show && !same_time && checked.as_ref().is_some_and(same) {
                     self.found_same(&object.key, Some(&object), &m);
                 }
             }
@@ -5513,6 +5527,7 @@ impl Engine {
         same_time: bool,
     ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
+        let changes_show = crate::fsops::changes_will_show(&file);
         let state = FileState::of(&file.metadata()?);
         let stored = self.stored_comparison_hash(object);
         let requested = self.args.hashing.algorithm;
@@ -5545,6 +5560,7 @@ impl Engine {
         Ok(DownloadCheck::Matched(
             hashed,
             MatchBasis::digest(algorithm, stored.is_some()),
+            changes_show,
         ))
     }
     /// Replace the existing file at `path`, found unchanged, with a copy of
@@ -6620,7 +6636,7 @@ mod tests {
         seen.save();
         assert_eq!(expected("--prune").await.0, 20);
         // Another one has found that some have the contents of their objects.
-        let seen = super::super::seen::Seen::open_in(records, "bucket").later(120);
+        let seen = super::super::seen::Seen::open_in(records, "bucket").later(60);
         for source in &plan[280..290] {
             let object = Object {
                 key: source.key.clone(),

@@ -89,9 +89,9 @@ struct Store {
     divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
-    /// Seconds by which copies take themselves to start later, so that files
-    /// need not be left alone for a minute to be remembered.
-    later: &'static str,
+    /// Whether syq takes any later change to a file to show in its times, as it
+    /// can on some filesystems, in debug builds.
+    changes_show: bool,
     /// What the last copy printed.
     said: Mutex<String>,
 }
@@ -462,7 +462,7 @@ impl Store {
             temp: test_support::tempdir().unwrap(),
             divides: "0",
             in_memory: "1",
-            later: "57",
+            changes_show: true,
             said: Mutex::default(),
         }
     }
@@ -505,7 +505,10 @@ impl Store {
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
-            .env("SYQ_TEST_S3_LATER", self.later)
+            .envs(
+                self.changes_show
+                    .then_some(("SYQ_TEST_CHANGES_WILL_SHOW", "1")),
+            )
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path());
         command
@@ -1067,13 +1070,14 @@ fn an_upload_goes_on_without_knowing_which_page_is_the_last() {
 fn a_file_that_a_program_has_mapped_is_compared_again() {
     let mut store = Store::new();
     store.in_memory = "0";
-    store.later = "0";
+    store.changes_show = false;
     store.files(20);
     store.upload(&[]);
     for object in store.state.objects.lock().unwrap().values_mut() {
         object.metadata.clear();
     }
     store.wait(60);
+    store.forget();
     let path = store.path("tree/00003");
     let file = std::fs::File::options().read(true).write(true).open(path);
     let file = file.unwrap();
