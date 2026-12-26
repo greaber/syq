@@ -2639,6 +2639,9 @@ pub(crate) enum WireResponse<Data> {
         at: u64,
         sent: u64,
         received: u64,
+        /// How many bytes this end's network interface has sent in all, and how many it can
+        /// send in a second.
+        port: Option<(u64, u64)>,
     },
     /// Aggregate ignore exclusions, sent once before ScanDone when nonzero.
     ScanIgnoredCount(u64),
@@ -3264,6 +3267,12 @@ impl SizeHint for Request {
             Request::ReadTree(tree) => {
                 tree.path.len()
                     + tree.source.relative().len()
+                    + tree
+                        .mapped
+                        .iter()
+                        .flat_map(|paths| &paths.0)
+                        .map(|p| p.len() + 8)
+                        .sum::<usize>()
                     + tree.ignore.iter().map(|l| l.len() + 8).sum::<usize>()
                     + tree.where_expression.as_ref().map_or(0, String::len)
                     + 128

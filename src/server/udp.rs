@@ -75,7 +75,7 @@ pub(super) fn listen(
 /// and optionally how many ports it does not let in, as if a router at the
 /// client's end had changed them.
 #[cfg(debug_assertions)]
-fn protect_for_test(port: u16) {
+pub(crate) fn protect_for_test(port: u16) {
     let Ok(firewall) = std::env::var("SYQ_TEST_UDP_FIREWALL") else {
         return;
     };
@@ -93,7 +93,7 @@ fn serve_connection(
     stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
     let handshake_pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (reader, writer) = stream.clone().split();
-    let output: Box<dyn Write + Send> = match pacing {
+    let output: Box<dyn Write + Send> = match pacing.clone() {
         Some(budget) => {
             let session = descriptor_session.clone();
             let stream = stream.clone();
@@ -113,6 +113,7 @@ fn serve_connection(
         ServeSession {
             expect_token: Some(token),
             data_socket: Some(DataSocket::Udp(stream)),
+            pacing,
             handshake_pending: Some(handshake_pending),
             allow_tcp: true,
             ..ServeSession::new(descriptor_session)

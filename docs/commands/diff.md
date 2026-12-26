@@ -57,8 +57,8 @@ text. Use `--compare hash,rehash` when another tool may have copied syq's
 stored metadata onto changed objects. See
 [Use S3 storage](../object-storage.md) for endpoint settings.
 
-Use `--where` with the same `src.` fields as `syq cp` to select files on each
-side. Each difference prints `only-left`, `only-right`, `modified`, or
+For two trees, `--where` selects files on each side with the same `src.` fields
+as `syq cp`. Each difference prints `only-left`, `only-right`, `modified`, or
 `kind-changed` and a relative path. For two single files, `.` means the
 files themselves. `--json` writes one JSON object per line, with the path
 tagged as UTF-8 or base64.
@@ -67,6 +67,73 @@ On a match, syq prints nothing. Exit status **0** means the selected
 comparison found no differences, **1** means different, and **2** means
 the comparison failed. Check the status even if some output arrived. On S3,
 the comparison fails when a key names both a file and a directory.
+
+## Check a renamed copy
+
+Give `diff` the [mapping](../mappings.md) you used for the copy. If one row
+maps `cat.jpg` to `cover.jpg`, these commands copy `photos/cat.jpg` to
+`album/cover.jpg` and check that their contents match.
+
+```sh
+syq cp -C photos --mapping pairs.ndjson --into album
+syq diff -C photos --mapping pairs.ndjson --into album --compare hash
+```
+
+Each row selects one pair. A directory row checks the directory itself.
+List its children separately to check them too. Other files in either tree
+can differ freely. One source can appear several times. Each destination
+must be unique.
+
+Use the same source base (`-C` or `--root`) and destination (`--into`) as
+for the copy. `--root` confines source paths to that directory. `--follow`
+applies only to paths given on the command line. With `--from` or `--to`,
+`--into` defaults to the destination's current directory or bucket root.
+A prefix in a bucket URL supplies the corresponding base.
+Both endpoints must allow listing.
+
+Syq reads the whole mapping locally before connecting. Use `--mapping-fd 0`
+for standard input. An empty mapping verifies no entries. Syq still checks
+the filesystem directories and access to list each S3 prefix, which can be
+empty.
+[Check that the generator succeeded](../mappings.md#check-the-producer-before-copying)
+before relying on the result. The mapping takes the place of path arguments,
+`--srcs-in` and `--as`. Leave out unwanted rows or use `--where` on the
+source instead of ignore patterns. As in `cp`, directories always remain.
+Exclude special files such as FIFOs, which `diff` can't compare.
+
+For each difference, syq prints the status, source name and destination
+name, separated by tabs, in destination order. For example, if the original
+photo exists and its copy is missing, you see
+
+```text
+only-left	cat.jpg	cover.jpg
+```
+
+With `--json`, a mapped difference has `status` and the two tagged names
+from the mapping. Comparisons without a mapping keep their single `path`.
+
+```json
+{"status":"only-left","src":{"encoding":"utf-8","value":"cat.jpg"},"dst":{"encoding":"utf-8","value":"cover.jpg"}}
+```
+
+`only-right` means the source is missing, even with `--where`, since
+there is no source to filter. Both filesystem bases must exist. If both
+names are missing or the source disagrees with a row's `kind`, the
+comparison stops with exit status 2.
+
+`--compare` checks the two entries as they are now. Copy instructions such as
+`metadata` and `expected_hash` don't change that comparison. If the copy set
+a new modification time, use `--compare hash` to check the contents.
+To compare against saved hashes, use [syq manifest](manifest.md).
+
+On S3, syq starts with a listing under the common directory of the mapped
+names. For a few names in a large directory, it can finish by looking up
+their individual prefixes. If the bucket allows only the exact prefix you
+gave, syq can list all the objects under that prefix. A declared source
+`kind` can require a metadata request even when comparing by size or ETag.
+When comparing mapped files in a bucket with files on a filesystem,
+`--compare metadata` looks up each paired object's type and stored time
+even when the listing time matches. This can add one request per object.
 
 <!-- CLI: diff -->
 ```text
@@ -84,11 +151,14 @@ syq diff [OPTIONS] [PATH]...
 | Argument / option | Meaning |
 |---|---|
 | `--from <FROM>` | Source endpoint ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH]) |
+| `--root <DIR>` | Resolve source paths inside DIR and refuse any that lead outside it |
+| `--mapping <FILE>` | Compare only the pairs in a local NDJSON mapping. Resolve src under -C or --root and dst under --into. Use --mapping-fd 0 for stdin |
+| `--mapping-fd <FD>` | Like --mapping, reading once from an open local descriptor at its current position (0 for stdin or 3 and above) |
 | `--to <TO>` | Destination endpoint ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH]) |
 | `--into <INTO>` | Compare the source with its name inside DIR, or compare --srcs-in with DIR itself |
 | `--as <PATH>` | Compare with this exact destination path |
 | `--compare <COMPARE>` | Compare metadata, size or content. Add ,rehash to a digest to read current S3 bytes<br><br>[default: metadata] [possible values: metadata, size, hash, blake3, sha256, hash,rehash, blake3,rehash, sha256,rehash] |
-| `--json` | Write one JSON object per difference |
+| `--json` | Write one JSON object per difference, with src and dst for a mapping or path otherwise |
 | `-C, --cwd <CWD>` | Resolve tree paths relative to this directory or S3 prefix |
 | `--srcs-in <DIR>` | Select the contents of this directory |
 | `--follow` | Follow symlinks in the filesystem paths you give |
