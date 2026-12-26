@@ -663,6 +663,49 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_async_mapping_preserves_callback_timeout(self):
+        import asyncio
+
+        async def test():
+            client = syq.AsyncClient(executable=self.binary, env=self.env)
+            for timeout in (None, 10):
+                with self.subTest(timeout=timeout):
+                    failure = TimeoutError("application deadline")
+
+                    async def produce(out):
+                        await out.write(b"unfinished")
+                        raise failure
+
+                    entry = syq.MappingEntry(syq.StreamSource(produce), "output")
+                    with self.assertRaises(TimeoutError) as caught:
+                        await client.cp(mapping=[entry], into=self.root, timeout=timeout)
+                    self.assertIs(caught.exception, failure)
+                    self.assertFalse((self.root / "output").exists())
+
+        asyncio.run(test())
+
+    def test_async_mapping_deadline_drains_the_copy_worker(self):
+        import asyncio
+        import subprocess
+
+        async def test():
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda loop, context: errors.append(context))
+            client = syq.AsyncClient(executable=self.binary, env=self.env, timeout=0)
+
+            async def produce(out):
+                await asyncio.Event().wait()
+
+            entry = syq.MappingEntry(syq.StreamSource(produce), "output")
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                await client.cp(mapping=[entry], into=self.root)
+            self.assertEqual(caught.exception.timeout, 0)
+
+        errors = []
+        asyncio.run(test())
+        self.assertEqual(errors, [])
+        self.assertFalse((self.root / "output").exists())
+
     def test_async_pairs_leave_the_application_executor_free(self):
         import asyncio
         from concurrent.futures import ThreadPoolExecutor

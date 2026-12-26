@@ -8,6 +8,7 @@ from contextvars import copy_context
 import inspect
 import os
 import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -115,7 +116,7 @@ async def _kill_process_group(process: asyncio.subprocess.Process) -> None:
 
 
 async def _complete_task(
-    task: asyncio.Task[_T], *, on_cancel: Callable[[], None] | None = None
+    task: asyncio.Future[_T], *, on_cancel: Callable[[], None] | None = None
 ) -> _T:
     """Let owned cleanup finish, then propagate any intervening cancellation."""
 
@@ -825,29 +826,37 @@ class AsyncClient:
                     if inspect.isawaitable(value):
                         await value
             def event_callback(event):
-                callbacks.wait_async(dispatch(event))
+                callbacks.wait_async(lambda: dispatch(event))
             # Keep the application executor free for work awaited by its
             # callbacks, even when it has only one worker.
             coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="syq-copy")
-            task = asyncio.wrap_future(coordinator.submit(copy_context().run, client._typed, argv, mode=mode, prune=prune,
+            worker = coordinator.submit(copy_context().run, client._typed, argv, mode=mode, prune=prune,
                 mapping=mapping, dry_run=dry_run, selectors_total=selectors_total,
                 on_event=event_callback if on_event is not None else None, results=results,
-                timeout=timeout, check=check, callbacks=callbacks))
+                timeout=timeout, check=check, callbacks=callbacks)
+            task = asyncio.wrap_future(worker)
+            seconds = resolve_timeout(timeout, self.timeout)
             try:
-                return await asyncio.wait_for(asyncio.shield(task), resolve_timeout(timeout, self.timeout))
-            except (asyncio.CancelledError, TimeoutError) as error:
+                # The callback itself can raise TimeoutError. Check whether
+                # the copy finished before reading its result or exception.
+                done, _ = await asyncio.wait((task,), timeout=seconds)
+                if not done:
+                    raise subprocess.TimeoutExpired(argv, seconds)
+            except (asyncio.CancelledError, subprocess.TimeoutExpired):
                 callbacks.request_abort()
                 try:
-                    await asyncio.shield(task)
+                    await _complete_task(task)
                 except BaseException:
                     pass
-                if isinstance(error, TimeoutError):
-                    import subprocess
-                    raise subprocess.TimeoutExpired(argv, resolve_timeout(timeout, self.timeout)) from None
                 raise
+            else:
+                # wrap_future copies TimeoutError on Python 3.11 and 3.12.
+                if isinstance(task.exception(), TimeoutError):
+                    return worker.result()
+                return task.result()
             finally:
                 try:
-                    await asyncio.wrap_future(coordinator.submit(callbacks.close, abort=False))
+                    await _complete_task(asyncio.wrap_future(coordinator.submit(callbacks.close, abort=False)))
                 finally:
                     coordinator.shutdown(wait=False)
         process = await self._start_results(argv, timeout=timeout)
