@@ -147,11 +147,14 @@ many parts, and up to 256 if most have only one or a few. On long copies
 to or from a distant service, a few larger files among thousands of small
 ones can still leave room for more requests. Within the 256 MiB budget
 for data, syq allows 64 KiB for each object in progress and enough for
-all the larger files' extra bytes, even if they come together.
+all the larger files' extra bytes, even if they come together. If just
+one file needs a multipart upload, syq can count its full size against
+available memory separately, leaving that budget for the other files.
 
 When copying within one service, syq can also try more than 256 requests
-if the objects are at most 64 KiB each. It goes back to 256 if a later
-page shows a larger object. Copies from a mapping keep their usual limits.
+for small objects. Objects over 64 KiB can total up to 16 MiB if each
+takes a single copy request. If a later page exceeds either limit, syq
+goes back to 256. Copies from a mapping keep their usual limits.
 
 In both cases, syq adds requests gradually and cuts back if they do
 little. For small uploads it can also use the time it took to open

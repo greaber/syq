@@ -182,6 +182,8 @@ struct Faults {
     unreadable_version: Option<u32>,
     /// HEADs that name it are answered all the same.
     head_may_name_version: bool,
+    /// GETs may read versions from before an identical rewrite.
+    read_previous_versions: bool,
     /// After the first answer to this method for this key, the same contents
     /// are written again, which only gives them another version.
     rewrite_after: Option<(&'static str, &'static str)>,
@@ -548,14 +550,22 @@ fn serve_store(
         );
         return;
     }
-    let (version, head_may) = {
+    let (version, head_may, previous) = {
         let faults = faults.lock().unwrap();
-        (faults.unreadable_version, faults.head_may_name_version)
+        (
+            faults.unreadable_version,
+            faults.head_may_name_version,
+            faults.read_previous_versions,
+        )
     };
-    if version.is_some() && request.names_version() && !(head_may && method == "HEAD") {
+    let version = if previous && request.reads_object() && request.names_version() {
+        Some(query["versionId"].parse().unwrap())
+    } else if version.is_some() && request.names_version() && !(head_may && method == "HEAD") {
         let error = b"<Error><Code>AccessDenied</Code></Error>";
         return reply(&mut socket, 403, &[], error, method == "HEAD");
-    }
+    } else {
+        version
+    };
     {
         // This answer is about the version before.
         let mut faults = faults.lock().unwrap();

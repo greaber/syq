@@ -383,6 +383,18 @@ impl Download {
         self.mapping.as_ref().and_then(|m| m.metadata)
     }
 }
+
+const SERVER_COPY_HASH_ERROR: &str =
+    "server-side S3 copies do not support mapping expected hashes because syq does not read the object contents";
+
+fn check_expected_kind(expected: Option<&Digest>, kind: ObjectKind) -> Result<()> {
+    anyhow::ensure!(
+        expected.is_none() || kind == ObjectKind::File,
+        CopyProblem::Conflict("an expected hash requires a regular file".into())
+    );
+    Ok(())
+}
+
 /// What was read of a source directory before its turn in the plan.
 enum Early {
     Page(Page),
@@ -3360,7 +3372,7 @@ impl Engine {
         } else {
             None
         };
-        if self.options.route.between_buckets()
+        if self.options.route.is_server_copy()
             && manifest.as_ref().is_some_and(|manifest| {
                 manifest
                     .entries
@@ -3368,7 +3380,7 @@ impl Engine {
                     .any(|(_, entry)| entry.expected_hash.is_some())
             })
         {
-            bail!("S3-to-S3 copies stay server-side; mapping expected hashes require reading object contents and are not supported");
+            bail!(SERVER_COPY_HASH_ERROR);
         }
         // Consume entries as they enter the metadata window, releasing the raw
         // input immediately when this planner owns it. An in-process mapping
@@ -3685,11 +3697,7 @@ impl Engine {
                         "S3 source type does not match mapping".into()
                     ));
                 }
-                if expected_hash.is_some() && object.kind() != ObjectKind::File {
-                    bail!(CopyProblem::Conflict(
-                        "an expected hash requires a regular file".into()
-                    ));
-                }
+                check_expected_kind(expected_hash.as_ref(), object.kind())?;
             }
             if self.options.source_version.is_some() && exact.is_none() {
                 bail!("--s3-version-id: the requested version of object {key:?} was not found");
@@ -5319,6 +5327,18 @@ impl Engine {
         }
         Ok((record, file))
     }
+
+    /// A relay uses this client to check the destination. Naming an older
+    /// version could verify bytes that are no longer there. Read the current
+    /// object and still check the answer against the planned version and ETag.
+    fn get_version<'a>(&self, object: &'a Object) -> Option<&'a str> {
+        if self.options.route.is_relay() {
+            None
+        } else {
+            object.version.as_deref()
+        }
+    }
+
     async fn get_pinned_body(
         &self,
         object: &Object,
@@ -5329,7 +5349,7 @@ impl Engine {
     ) -> Result<ByteStream> {
         let get = self
             .source_version
-            .request(object.version.as_deref(), |version| {
+            .request(self.get_version(object), |version| {
                 self.client
                     .get_object()
                     .bucket(&self.options.bucket)

@@ -615,12 +615,20 @@ its modification time. It checks the data against a hash the source stores,
 and with `--integrity-checking transfer=ALGORITHM` each request also sends a
 checksum of what it writes for the destination to check.
 
-A rerun compares objects without reading them. Matching sizes and stored
+By default, a rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the
-provider's whole-object checksums; ETags don't count, since services need not
+provider's whole-object checksums. ETags don't count, since services need not
 compute them alike. An explicit `--compare` mode works as for copies within
-one service. Mappings with expected hashes and `--auth-from` are unsupported
-here.
+one service. Copies between services don't support `--auth-from`.
+
+If a mapping gives an [expected hash](integrity-checking.md#expected-hashes),
+syq checks the whole file before publishing the object. On resume it rereads
+the source ranges for parts already uploaded and sends them again only if it
+can't verify that the saved parts contain those bytes. When a comparison
+finds a match, syq reads the current destination to check its contents before
+keeping them. If that check fails, syq copies the file again when the
+existing-file policy allows it. Dry runs and entries skipped by policy
+don't check the hash.
 
 Two prefixes can name one bucket, when their endpoints reach the same service.
 Syq then refuses source and destination keys that overlap, as for buckets with

@@ -568,6 +568,11 @@ impl<'a> DeleteWalk<'a> {
     }
 }
 
+/// Paths that `lookup_prune_aliases` asks about in one request at most. If all are
+/// there, the replies on their way at once take about a quarter of the memory for
+/// decoded messages (`wire_budget::MEMORY_LIMIT`).
+pub(super) const ALIAS_LOOKUPS_PER_REQUEST: usize = 16 * 1024;
+
 pub(super) fn lookup_prune_aliases(
     conn: &mut dyn Conn,
     walk: &PruneWalk<'_>,
@@ -581,7 +586,13 @@ pub(super) fn lookup_prune_aliases(
         .iter()
         .map(|entry| (entry.dev, entry.ino))
         .collect();
-    let mut unmatched = walk.unmatched.iter();
+    // Next to its siblings, a path compresses better, and the receiver opens
+    // their directory once.
+    let mut unmatched: Vec<&PathBytes> = walk.unmatched.iter().copied().collect();
+    unmatched.sort_unstable();
+    let mut requests = reply_sized_slices(&unmatched, ALIAS_LOOKUPS_PER_REQUEST, |path| {
+        source_request_bytes(path, None)
+    });
     // Remote response queues hold at least this many replies, even when the
     // file-data pipeline is configured smaller. Local calls execute in send.
     let depth = if conn.supports_request_pipelining() {
@@ -591,48 +602,35 @@ pub(super) fn lookup_prune_aliases(
     };
     let mut pending = std::collections::VecDeque::new();
     let mut unexplained = Vec::new();
-    let mut exhausted = false;
     loop {
-        while !exhausted && pending.len() < depth {
-            let paths: Vec<_> = unmatched
-                .by_ref()
-                .take(512)
-                .map(|path| (**path).clone())
-                .collect();
-            if paths.is_empty() {
-                exhausted = true;
+        while pending.len() < depth {
+            let Some(paths) = requests.next() else {
                 break;
-            }
-            if let Err(error) = conn.send(Request::PruneLookup {
-                paths: paths.clone(),
-            }) {
-                if !conn.is_dead() {
-                    crate::conn::drain_range_replies(conn, pending.len(), "inspect prune aliases")?;
-                }
-                return Err(error);
-            }
-            pending.push_back(paths);
+            };
+            let request = Request::PruneLookup {
+                paths: paths.iter().map(|path| (*path).clone()).collect(),
+            };
+            pending.push_back((conn.send_pending(request)?, paths));
         }
-        let Some(paths) = pending.pop_front() else {
+        let Some((reply, paths)) = pending.pop_front() else {
             break;
         };
-        let response = conn.recv()?;
-        let stats = (|| -> Result<_> {
+        let stats = conn.take_reply(reply).and_then(|response| {
             match ok(response, "inspect prune aliases")? {
                 Response::Stats(stats) if stats.len() == paths.len() => Ok(stats),
-                Response::Stats(stats) => bail!(
-                    "stat reply count {} does not match request count {}",
-                    stats.len(),
-                    paths.len()
-                ),
                 other => bail!("unexpected prune lookup response {other:?}"),
             }
-        })();
+        });
         let stats = match stats {
             Ok(stats) => stats,
             Err(error) => {
                 // Keep the shared control connection at a request boundary.
-                crate::conn::drain_range_replies(conn, pending.len(), "inspect prune aliases")?;
+                for (reply, _) in pending {
+                    if conn.is_dead() {
+                        break;
+                    }
+                    let _ = conn.take_reply(reply);
+                }
                 return Err(error);
             }
         };
@@ -640,9 +638,9 @@ pub(super) fn lookup_prune_aliases(
             if let Some(entry) = entry {
                 let identity = (entry.dev, entry.ino);
                 if candidates.contains(&identity) {
-                    aliases.insert(identity, walk.seen[path]);
+                    note_alias(&mut aliases, identity, walk.seen[*path]);
                 } else {
-                    unexplained.push(path.clone());
+                    unexplained.push(*path);
                 }
             }
         }
@@ -652,17 +650,30 @@ pub(super) fn lookup_prune_aliases(
     // an inode number of its own. Then the names have to tell.
     if !unexplained.is_empty() {
         let mut alike = super::spelling::Alike::new();
-        let claims: std::collections::HashMap<_, _> = unexplained
-            .iter()
-            .map(|path| (alike.path(path), walk.seen[path]))
-            .collect();
+        let mut claims = std::collections::HashMap::new();
+        for path in unexplained {
+            note_alias(&mut claims, alike.path(path), walk.seen[path]);
+        }
         for extra in &walk.entries {
             if let Some(claim) = claims.get(&alike.path(&extra.path)) {
-                aliases.insert((extra.dev, extra.ino), *claim);
+                note_alias(&mut aliases, (extra.dev, extra.ino), *claim);
             }
         }
     }
     Ok(aliases)
+}
+
+/// The sources can claim one entry under several names. If one of them is no
+/// directory's, that one counts: then all that is beneath the entry stays.
+fn note_alias<Key: Eq + std::hash::Hash>(
+    aliases: &mut std::collections::HashMap<Key, Claim>,
+    entry: Key,
+    claim: Claim,
+) {
+    let known = aliases.entry(entry).or_insert(claim);
+    if *known == Claim::Dir {
+        *known = claim;
+    }
 }
 
 pub(super) fn path_is_inside(path: &[u8], root: &[u8]) -> bool {
@@ -6004,6 +6015,17 @@ impl Planner<'_> {
         )
     }
 
+    /// Whether the directory that `dst` goes into was not there, or was empty, when
+    /// this copy began.
+    fn goes_into_new_directory(&self, dst: &[u8]) -> bool {
+        // A missing target itself says nothing about the directory that it is in.
+        if self.destination_children_known_missing && dst != self.dst_root {
+            return true;
+        }
+        let parent = dst.iter().rposition(|byte| *byte == b'/');
+        self.created_dirs.contains(&dst[..parent.unwrap_or(0)])
+    }
+
     /// `enqueue`, replacing an existing destination file whatever its
     /// contents when `refused` says why, as when the receiver refused to
     /// change its metadata in place. With `copy_whole`, the file is known
@@ -6061,6 +6083,9 @@ impl Planner<'_> {
             }
             _ => crate::proto::ScannedDestination::Absent,
         };
+        let no_partials = dst_entry.is_none()
+            && entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
+            && self.goes_into_new_directory(&dst);
         self.progress.files_total.fetch_add(1, Relaxed);
         self.progress.bytes_total.fetch_add(entry.size, Relaxed);
         let paths = JobPaths::new(
@@ -6080,6 +6105,7 @@ impl Planner<'_> {
                 comparison: RangeComparison::Off,
                 compared: copy_whole,
                 compare_per_file: false,
+                no_partials,
                 replace,
                 recompared: 0,
                 paths,

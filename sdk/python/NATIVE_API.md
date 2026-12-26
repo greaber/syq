@@ -62,8 +62,8 @@ underscore on Python keywords (`from_`, `as_`). Paths can be `str`, `bytes`, or
 
 Flags default to `False` and other optional arguments to `None`, except `check`,
 which defaults to `True`, and `timeout`, which defaults to the client's
-timeout. Invalid combinations raise
-`SyqInvocationError`.
+timeout. The SDK raises `SyqInvocationError` for invalid combinations it
+detects. The syq executable checks which options work on the selected route.
 
 <a id="a-normal-copy"></a>
 
@@ -103,6 +103,8 @@ what they do.
 | `widen_dirs` | `"none"` (default), `"rsync"`, or `"all"`: which of your directories may briefly get the owner permission the copy needs, as `--widen-dirs` describes |
 | `open_noatime` | Read without updating access times where possible; warns otherwise |
 | `sparse` | Write zero ranges as sparse holes on filesystem destinations |
+| `link_dest` | One [earlier snapshot](https://greaber.github.io/syq/copy-files.html#make-a-snapshot-from-an-earlier-copy) directory or an iterable of up to 20, tried in order. Hard-link matching files. Conflicts with `in_place` |
+| `dedupe` | On Linux, let the filesystem share identical ranges with a snapshot file when syq cannot hard-link it. Supply the snapshot with `link_dest` or `--link-dest` in `SYQ_CP_OPTIONS` |
 | `in_place` | `"new"`: write new files at their final names instead of under a temporary name, except a new file that must not replace anything (`as_new`, or under `if_exists="error"` or `"error-if-different"`). `"update"`: also update existing files in place, as `--in-place=update` describes |
 | `no_compress` | Disable compression |
 | `transfer_strategy` | `"whole-file"`, `"aligned-block"`, or `"locality"` (default); filesystem copies only; see [transfer strategies](https://greaber.github.io/syq/copy-files.html#choose-a-transfer-strategy) |
@@ -110,6 +112,7 @@ what they do.
 | `resource_limits` | Ceilings such as `"bandwidth=10M,workers=4"`, below which tuning stays automatic; a concurrency key cannot also appear in `performance_tuning`. `"nice=100"` [gives way to other traffic](https://greaber.github.io/syq/resource-limits.html#give-way-to-other-traffic) |
 | `s3_endpoint`, `s3_region`, `s3_profile` | S3 endpoint URL, signing region, and AWS profile |
 | `s3_header` | Iterable of `"NAME: VALUE"` headers added before signing to every S3 request |
+| `s3_version_id` | Read a [specific version](https://greaber.github.io/syq/object-storage.html#versions-and-deletion) of one exact S3 source key. Pass the nonempty version ID as a string |
 | `s3_write_header` | Like `s3_header`, but only on requests that create or replace objects |
 | `s3_directory_markers` | `"all"` (default), `"empty"`, or `"none"`: which directories get 0-byte `dir/` markers on an S3 destination |
 | `s3_retries` | Retries per S3 request after a temporary failure or throttling, 0 to 100; default 10 |
@@ -117,6 +120,7 @@ what they do.
 | `coordinate_at`, `rsh`, `peer_auth` | As `--coordinate-at`, `--rsh`, and `--peer-auth` |
 | `pscope` | A [persistence scope](https://greaber.github.io/syq/persistence-reference.html#isolated-script-scopes) for connections and saved authorization choices |
 | `syq_path`, `no_bootstrap` | Use this remote syq, or the one on the remote `PATH`, instead of installing one |
+| `no_udp` | Skip UDP data connections and use TCP or SSH. Requires a syq executable that supports `--no-udp` |
 | `no_tcp_encryption`, `no_tcp`, `tcp_ports`, `tcp_congestion` | As the CLI options of the same names |
 | `receiver_max_entries`, `receiver_max_bytes` | Limits for a restricted copy: an entry count, and a size string or byte count |
 | `on_event`, `results`, `check` | See [events and failures](https://greaber.github.io/syq/python-results.html) |
@@ -127,6 +131,10 @@ the destination (the first copy sets it up, as in the CLI), approved account
 access to both servers, or your direct logins with `data_via="."` or
 `coordinate_at="local"`. For `--detach` and
 human-readable output options, use `run`.
+
+For example, `syq.cp(srcs_in="project", into="today", link_dest=["yesterday", "monday"])`
+looks for matching files in `yesterday` first. Treat hard-linked snapshots as
+read-only. Editing a shared file through either name changes both.
 
 `IgnoreFrom(path)` names a rule file, so you can interleave files and patterns:
 `ignore=[syq.IgnoreFrom("rules"), "!keep.tmp"]`. The last matching rule wins.
@@ -149,12 +157,13 @@ follow_dst=False, ...)` returns a `StreamWriter`. Give exactly one of `as_`,
 returns a `StreamReader`. `cwd` and `root` work as in `cp`; give at most one.
 
 Both also accept these `cp` arguments: `rsh`, `syq_path`, `pscope`,
-`no_bootstrap`, `no_compress`, `no_tcp`, `no_tcp_encryption`, `tcp_ports`,
+`no_bootstrap`, `no_compress`, `no_tcp`, `no_udp`, `no_tcp_encryption`, `tcp_ports`,
 `tcp_congestion`, `auth_from`, `s3_endpoint`, `s3_region`, `s3_profile`,
 `s3_header`, `s3_retries`, `performance_tuning`, `resource_limits`,
 `integrity_checking`, `if_exists`, `dry_run`, `stats`, `verbose`, `quiet`,
-`progress`, `no_progress`, and `timeout`. `open_writer` also accepts
-`s3_write_header`. Only some tuning settings apply; see
+`progress`, `no_progress`, and `timeout`. `open_reader` also accepts
+`s3_version_id` to read one version of an S3 object. `open_writer` also
+accepts `s3_write_header`. Only some tuning settings apply; see
 [descriptor copy limits](https://greaber.github.io/syq/commands/cp.html#transport-and-limits).
 A stream always raises on a transfer failure; it has no `check` argument.
 
