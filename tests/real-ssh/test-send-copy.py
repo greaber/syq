@@ -147,7 +147,7 @@ for i in range(96):
 for faster in ("udp", "tcp"):
     text = return_file("trial-" + faster, ["SYQ_TEST_TCP_BLOCKED=1", "SYQ_TEST_UDP_HELD_BACK=" + faster],
                        ["--no-compress", "--resource-limits", "bandwidth=1M,workers=3",
-                        "--performance-tuning", "workers=3,request-size=64K"], multiple=True)
+                        "--performance-tuning", "request-size=64K"], multiple=True)
     comparison = next((line for line in text.splitlines() if "UDP reached" in line), "")
     assert comparison and " 0 B/s" not in comparison, text
     assert ("sending file data over SSH now" in comparison) == (faster == "tcp"), text

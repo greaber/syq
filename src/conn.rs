@@ -3107,7 +3107,7 @@ enum TcpListenReply {
 /// reachability window without weakening route selection.
 pub(crate) struct PendingTcpSetup {
     pacing: Option<TransportPacing>,
-    reverse: Option<std::sync::Arc<ReverseTcp>>,
+    reverse: Option<ReverseTcp>,
     port: u16,
     key: Option<Vec<u8>>,
     token: Vec<u8>,
@@ -5065,6 +5065,7 @@ impl RemoteSpec {
         if congestion_control.is_some() {
             tested.clear();
         }
+        let reverse = reverse.map(|listener| listener.finish(udp.as_ref()));
         let udp = udp.map(|mut udp| {
             udp.remote_congestion_control = remote_congestion_control;
             std::sync::Arc::new(udp)

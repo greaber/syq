@@ -151,13 +151,13 @@ impl RemoteSpec {
             .flatten();
         let udp_probe = udp.as_ref().map(|(_, port)| (*port, round_trip));
         let slow_udp = slow.is_remembered();
-        let reverse = Arc::new(ReverseTcp {
+        let reverse = ReverseTcp {
             udp: udp.map(|(listener, ..)| listener),
             listeners,
             pending: Mutex::new(std::collections::HashMap::new()),
             authenticating: Mutex::new(std::collections::VecDeque::new()),
             grant: grant.clone(),
-        });
+        };
         let congestion_control = congestion_control.map(str::to_owned);
         let requested = congestion_control.clone();
         let spec = self.clone();
@@ -304,6 +304,15 @@ impl RemoteSpec {
 }
 
 impl ReverseTcp {
+    /// Once the receiving machine has picked TCP, no worker will use the
+    /// UDP listener. Drop it before sharing this setup with the workers.
+    pub(super) fn finish(mut self, route: Option<&UdpRoute>) -> Arc<Self> {
+        if !route.is_some_and(UdpRoute::works) {
+            self.udp = None;
+        }
+        Arc::new(self)
+    }
+
     fn accept(&self) -> Result<(TcpStream, std::os::unix::net::UnixStream, Vec<u8>)> {
         let key = crate::tcp_records::random_bytes(crate::tcp_records::KEY_LEN);
         let mut proof = vec![0; 16];

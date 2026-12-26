@@ -1702,7 +1702,12 @@ fn signed_udp_listener_requires_control_and_the_approved_settings() {
     let len = syq_proto::udp::SECRET_LEN;
     let mut valid = listen(len, 16, 47_600, None);
     assert!(authority.authorize(&mut valid, false).is_err());
+    let mut invalid_port = valid.clone();
+    if let Request::UdpListen { client_port, .. } = &mut invalid_port {
+        *client_port = Some(0);
+    }
     for mut bad in [
+        invalid_port,
         listen(len - 1, 16, 47_600, None),
         listen(len, 15, 47_600, None),
         listen(len, 16, 47_599, None),
