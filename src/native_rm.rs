@@ -873,7 +873,7 @@ fn found_name(names: &[u8], start: usize) -> &CStr {
     CStr::from_bytes_until_nul(&names[start..]).expect("a found name ends in a NUL")
 }
 
-/// Directories found in one, which are to be emptied.
+/// Directories found in one, which are to be emptied. There is at least one.
 struct Directories {
     parent: Arc<DirectoryJob>,
     names: Arc<Vec<u8>>,
@@ -881,15 +881,19 @@ struct Directories {
     found: std::vec::IntoIter<usize>,
 }
 
-impl Iterator for Directories {
-    type Item = Task;
-
-    fn next(&mut self) -> Option<Task> {
-        let start = self.found.next()?;
-        Some(Task::Directory {
-            parent: self.parent.clone(),
-            name: found_name(&self.names, start).to_owned(),
-        })
+impl Directories {
+    /// The next one, and those after it. The last one takes the parent along:
+    /// whoever gets it can finish the parent and those above, which would stay
+    /// open for as long as they are held here.
+    fn split_first(mut self) -> (Task, Option<Self>) {
+        let start = self.found.next().expect("a directory is left");
+        let name = found_name(&self.names, start).to_owned();
+        if self.found.as_slice().is_empty() {
+            let parent = self.parent;
+            return (Task::Directory { parent, name }, None);
+        }
+        let parent = self.parent.clone();
+        (Task::Directory { parent, name }, Some(self))
     }
 }
 
@@ -1328,20 +1332,21 @@ fn do_task(worker: &mut Worker, task: Task) {
         }
         Task::Scan(job) => empty_directory(worker, job),
         Task::Directory { parent, name } => enter_directory(worker, parent, name),
-        Task::Directories(mut rest) => {
+        Task::Directories(directories) => {
             // Once others have these, they can finish the directory. What this
             // worker found in it is reported before that.
             worker.send();
-            while let Some(task) = rest.next() {
+            let mut left = Some(directories);
+            while let Some(directories) = left {
+                let (task, rest) = directories.split_first();
+                left = rest;
                 let task = pool.submit(task).err();
                 if task.is_none() && !pool.is_cancelled() {
                     continue;
                 }
                 // This worker does that one itself. What is in it comes before
                 // the rest, so that few directories are open.
-                if !rest.found.as_slice().is_empty() {
-                    worker.later.push_back(Task::Directories(rest));
-                }
+                worker.later.extend(left.map(Task::Directories));
                 worker.later.extend(task);
                 break;
             }

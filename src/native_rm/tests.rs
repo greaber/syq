@@ -2162,6 +2162,27 @@ fn a_worker_reports_what_it_found_before_others_get_the_rest_of_a_directory() {
     assert!(worker.later.is_empty());
 }
 
+/// Whoever gets the last directory in another one can finish that. So the
+/// worker that hands it out must not hold the other one open any more.
+#[test]
+fn the_last_directory_in_another_one_takes_it_along() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let directories = Directories {
+        parent: scan_job(temp.path()),
+        names: Arc::new(b"first\0last\0".to_vec()),
+        found: vec![0, 6].into_iter(),
+    };
+    let (first, rest) = directories.split_first();
+    drop(first);
+    let (last, rest) = rest.unwrap().split_first();
+    assert!(rest.is_none());
+    let Task::Directory { parent, name } = last else {
+        panic!("it is no directory");
+    };
+    assert_eq!(name.as_c_str(), c"last");
+    assert_eq!(Arc::strong_count(&parent), 1);
+}
+
 /// Each directory of a deep tree is closed once it is removed. The kernel
 /// looks through all that are still open below the next one that goes.
 #[cfg(target_os = "linux")]
