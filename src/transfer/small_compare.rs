@@ -40,7 +40,8 @@
 //! streams directly from the source, with no comparison read. A partial
 //! or an inconclusive lookup goes to the ordinary resume path instead. There
 //! is no such request, and no wait for its reply, if no partial can be there
-//! (`FileJobData::no_partials`), except over TCP (`Worker::asks_for_partial`).
+//! (`FileJobData::no_partials`), except for uploads over TCP
+//! (`Worker::asks_for_partial`).
 //! One that this copy leaves there, as when a connection is lost, goes to the
 //! resume path as well (`stream_patches`).
 //!
@@ -499,11 +500,9 @@ impl Worker {
         // A direct TCP connection sends no more than ten packets before the first is
         // acknowledged, and then more each round trip. The small ones up to this
         // question make a start with that. If a few connections begin with contents
-        // instead, they meet earlier in a queue on the way, and slow down for it.
-        // That can take longer than what they save.
-        let over_tcp = self.dst.tcp_socket().is_some();
-        // The first attempt can have left one.
-        over_tcp || !job.no_partials || job.attempt > 0
+        // instead, that can take longer than it saves, probably as they meet earlier
+        // in a queue on the way and slow down for it.
+        !job.no_partials || self.dst.tcp_socket().is_some()
     }
 
     /// Claim files near `idx` whose destinations can be compared, and

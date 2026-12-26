@@ -2386,8 +2386,8 @@ fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
 }
 
 /// The receiver is asked whether an earlier copy left a partial of a new file, unless
-/// this copy made the directory, or found the destination empty. Over TCP it is
-/// always asked.
+/// this copy made the directory, or found the destination empty. In an upload over
+/// TCP it is always asked.
 #[cfg(debug_assertions)]
 #[test]
 fn new_files_are_only_looked_for_where_a_partial_can_be() {
@@ -2463,10 +2463,15 @@ fn a_new_file_with_its_own_name_resumes_an_earlier_partial() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_file_disconnect_reuses_the_received_prefix() {
-    for route in ["tcp", "udp", "ssh"] {
+    // The names of partials of a long one are shortened, so the receiver is not sure
+    // whose they are.
+    let long = "f".repeat(228);
+    let names = ["file", &long];
+    let routes = ["tcp", "udp", "ssh"].into_iter();
+    for (route, name) in routes.flat_map(|route| names.map(|name| (route, name))) {
         let t = Tmp::new();
         let data = prng((8 << 20) + 17, 6753);
-        write(&t.path("src/file"), &data);
+        write(&t.path(&format!("src/{name}")), &data);
         let (marker, looked) = (t.path("dropped"), t.path("looked"));
         let mut command = automatic_new_files(&t, false, route != "ssh");
         if route == "udp" {
@@ -2495,7 +2500,9 @@ fn a_new_file_disconnect_reuses_the_received_prefix() {
             "{log}{looked}"
         );
         assert_eq!(log.contains("over UDP"), route == "udp", "{log}");
-        assert_eq!(read(&t.path("dst/file")), data);
+        // What it finds later is its own.
+        assert!(!log.contains("from an earlier copy"), "{log}");
+        assert_eq!(read(&t.path(&format!("dst/{name}"))), data);
         assert!(
             stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
             "{log}"
