@@ -5,7 +5,6 @@
 //! inode metadata are written between the two bursts, outside any turn.
 //! On Linux FAT and exFAT, small puts instead finish one file before
 //! staging the next to limit temporary directory entries.
-use super::partial::identity_of;
 use super::*;
 use crate::write_gate::HeldFile;
 use std::collections::HashSet;
@@ -135,51 +134,6 @@ fn retry_stage_open(error: &anyhow::Error, network: impl FnOnce() -> bool) -> bo
         _ => false,
     }
 }
-/// Whether a filesystem can have made `stored` of the modification time `set`. Many
-/// keep less than nanoseconds, and round down.
-fn stored_as(set: (i64, u32), stored: (i64, u32), two_seconds: bool) -> bool {
-    let steps = [1, 100, 1_000, 1_000_000, 10_000_000, 1_000_000_000];
-    (stored.0 == set.0 && steps.iter().any(|step| stored.1 == set.1 - set.1 % step))
-        || (two_seconds && stored == (set.0 - set.0.rem_euclid(2), 0))
-}
-
-/// Whether `file`, which has the metadata `now`, holds exactly `contents`. Leaves its
-/// access time as it was, which the copy may have set. Reading can do that itself
-/// where the system allows it (`quietly`).
-fn holds_unread(
-    file: &File,
-    now: &fs::Metadata,
-    contents: &[u8],
-    quietly: bool,
-) -> io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    if quietly {
-        // SAFETY: both only take and return integers.
-        unsafe {
-            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NOATIME);
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = quietly;
-    let mut read = Vec::with_capacity(contents.len() + 1);
-    let result = file.take(contents.len() as u64 + 1).read_to_end(&mut read);
-    let after = file.metadata()?;
-    if (after.atime(), after.atime_nsec()) != (now.atime(), now.atime_nsec()) {
-        let time = |tv_sec, tv_nsec| libc::timespec { tv_sec, tv_nsec };
-        let times = [
-            time(now.atime() as _, now.atime_nsec() as _),
-            time(0, libc::UTIME_OMIT as _),
-        ];
-        // SAFETY: the array has both times and lives through the call.
-        crate::sys::retry_zero(|| unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) })?;
-    }
-    result?;
-    Ok(read == contents)
-}
-
 /// Threads a run writes and closes its files on, on a network filesystem.
 /// Creating and renaming stay one at a time per directory, so a few threads
 /// keep the rest shorter than the creates.
@@ -2041,42 +1995,56 @@ impl FsOps {
     }
 
     pub(super) fn put_small_batch(&mut self, puts: &mut [SmallPut]) -> Vec<SmallOutcome> {
-        // The answer to these can get lost. For that their inodes are remembered.
-        let to_new_name: Vec<_> = (0..puts.len())
-            .filter(|&index| self.needs_free_name(&puts[index]))
-            .map(|index| (index, puts[index].flags))
-            .collect();
-        for &(index, _) in &to_new_name {
-            puts[index].flags |= flags::REPORT_IDENTITY;
+        if !puts.iter().any(|put| self.needs_free_name(put)) {
+            return self.put_small_sources(puts, &[], false);
         }
-        let mut results = self.put_small_sources(puts, &[], false);
-        let mut published = Vec::new();
-        for (index, flags) in to_new_name {
-            let (put, result) = (&mut puts[index], &mut results[index]);
-            // Whether anybody asked for its inode, as for hard links.
-            let asked = flags & flags::REPORT_IDENTITY;
-            put.flags &= !flags::REPORT_IDENTITY | asked;
-            let file = || stages::new_file(self.stage_scope, &put.copy_id, &put.path);
-            let identity = match result {
-                Ok(identity) => {
-                    published.extend(identity.map(|identity| (file(), identity)));
-                    *identity
-                }
-                Err(error) if is_condition_not_met_wire(error) => {
-                    let before = stages::remembered_new(file());
-                    let before = before.filter(|&before| self.published_before(put, before));
-                    if before.is_none() {
-                        continue;
-                    }
-                    self.repeated.push(index);
-                    before
-                }
-                Err(_) => continue,
-            };
-            *result = Ok(identity.filter(|_| asked != 0));
+        // The answer to these can get lost, and they are sent again. This is before
+        // the receiver chooses modes, which it records in the puts.
+        let requests: Vec<_> = puts.iter().map(|put| self.put_request(put)).collect();
+        let answers = stages::answers(&requests);
+        let mut results = Vec::with_capacity(puts.len());
+        let mut rest = puts;
+        for alike in answers.chunk_by(|one, next| one.is_some() == next.is_some()) {
+            let (these, others) = std::mem::take(&mut rest).split_at_mut(alike.len());
+            rest = others;
+            if alike[0].is_some() {
+                self.repeated
+                    .extend(results.len()..results.len() + alike.len());
+                results.extend(alike.iter().flatten().copied().map(Ok));
+            } else {
+                results.extend(self.put_small_sources(these, &[], false));
+            }
         }
-        stages::remember_new(self.stage_scope, self.stage_connection, published);
+        let answered = requests.into_iter().zip(&results).zip(&answers);
+        let answered = answered
+            .filter(|(_, before)| before.is_none())
+            .filter_map(|((request, result), _)| Some((request?, *result.as_ref().ok()?)));
+        stages::remember(self.stage_scope, self.stage_connection, answered.collect());
         results
+    }
+
+    /// What stands for `put` if it is to go to a name that has to be free: the copy,
+    /// the name, the contents and the metadata.
+    fn put_request(&self, put: &SmallPut) -> Option<stages::PutRequest> {
+        if !self.needs_free_name(put) {
+            return None;
+        }
+        let root = self.destination_root.as_ref()?.identity();
+        // It is checked before the file is published.
+        let contents = if self.hash_policy.transfer_integrity {
+            put.hash
+        } else {
+            crate::hashing::HashAlgorithm::Xxh3.hash(&put.data)
+        };
+        let meta = &put.meta;
+        let inode_metadata = postcard::to_stdvec(&meta.inode_metadata).ok()?;
+        Some(stages::put_request((
+            (self.stage_scope, (root.dev, root.ino)),
+            (&put.path, put.copy_id, put.flags),
+            (put.data.len(), contents),
+            (meta.mode, meta.uid, meta.gid, meta.mtime, meta.mtime_nsec),
+            inode_metadata,
+        )))
     }
 
     /// Whether `put` is to go to a name that has to be free. A restricted receiver
@@ -2092,41 +2060,6 @@ impl FsOps {
             _ => false,
         };
         free && put.clone_of.is_none()
-    }
-
-    /// Whether what `put` found at its name is the file that this copy published
-    /// there before, as the inode `published`. It is sent again if the connection was
-    /// lost before the answer arrived. An inode number can belong to another file by
-    /// now. So the file also has to have the owner, the time and the contents that the
-    /// copy gave it. One to which the copy gives no time can't be told apart.
-    fn published_before(&self, put: &SmallPut, published: (u64, u64)) -> bool {
-        let check = || -> Result<bool> {
-            let target = self.destination_mutation_target(&put.path)?;
-            let file = target.root.open_regular_read(&target.relative)?;
-            let now = file.metadata()?;
-            let is_owner = (put.flags & flags::OWNER != 0 && now.uid() == put.meta.uid)
-                || now.uid()
-                    == crate::rooted::known_created_owner(now.dev())
-                        .unwrap_or_else(crate::rooted::own_uid);
-            let two_seconds = target.root.profile_on(now.dev(), &file).two_second_mtimes;
-            let time = (now.mtime(), now.mtime_nsec() as u32);
-            if identity_of(&now) != published
-                || !target.root.link_counts_trusted_on(now.dev(), &file)
-                || !is_owner
-                || put.flags & flags::TIMES == 0
-                || !stored_as((put.meta.mtime, put.meta.mtime_nsec), time, two_seconds)
-                || now.len() != put.data.len() as u64
-                || !holds_unread(&file, &now, &put.data, true)?
-            {
-                return Ok(false);
-            }
-            // It can have been changed, replaced or removed while it was read.
-            let named = target.root.metadata(&target.relative)?;
-            Ok((named.dev, named.ino) == published
-                && named.len == now.len()
-                && (named.mtime, named.mtime_nsec) == time)
-        };
-        check().unwrap_or(false)
     }
 
     /// Publish `puts`, writing those with a patch source from the file it
@@ -3022,222 +2955,174 @@ mod tests {
         ops
     }
 
-    /// A new file is sent again over another connection if its answer was lost. The
-    /// copy finds it at its name, and takes nothing else there for it.
+    /// A put for a name that has to be free.
+    fn new_put(path: &str, data: &[u8]) -> SmallPut {
+        let mut put = put(path, data);
+        put.condition = TargetCondition::Absent;
+        put.flags = flags::TIMES | flags::REPORT_IDENTITY;
+        (put.meta.mtime, put.meta.mtime_nsec) = (1_600_000_000, 123_456_789);
+        put
+    }
+
+    /// The answer to a new file can get lost with the connection. Sent again over
+    /// another, the same request gets the first answer again, whatever somebody has
+    /// done with the file since, and leaves the name alone.
     #[test]
-    fn a_new_file_sent_again_is_only_taken_for_the_one_this_copy_published() {
+    fn a_new_file_sent_again_gets_the_first_answer() {
         type Change = fn(&Path, &Path);
-        let changes: [(&str, Change, bool); 8] = [
-            ("nothing", |_, _| {}, true),
-            (
-                "its permissions",
-                |file, _| {
-                    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o640);
-                    fs::set_permissions(file, mode).unwrap();
-                },
-                true,
-            ),
-            (
-                "another file with the same contents",
-                |file, aside| {
-                    // The inode stays in use, so the new file has another.
-                    fs::rename(file, aside).unwrap();
-                    fs::copy(aside, file).unwrap();
-                },
-                false,
-            ),
-            (
-                "another file of this copy's, linked there",
-                |file, _| {
-                    fs::remove_file(file).unwrap();
-                    fs::hard_link(file.with_file_name("other"), file).unwrap();
-                },
-                false,
-            ),
-            (
-                "its contents",
-                |file, _| {
-                    let file = File::options().write(true).open(file).unwrap();
-                    file.write_all_at(b"X", 0).unwrap();
-                },
-                false,
-            ),
-            (
-                // As a file that got the number of one that was removed.
-                "its time, with the same contents",
-                |file, _| {
-                    let file = File::options().write(true).open(file).unwrap();
-                    file.write_all_at(b"data", 0).unwrap();
-                },
-                false,
-            ),
-            (
-                "its length",
-                |file, _| {
-                    let file = File::options().write(true).open(file).unwrap();
-                    file.write_all_at(b"more", 4).unwrap();
-                },
-                false,
-            ),
-            (
-                "a symlink to it",
-                |file, aside| {
-                    fs::rename(file, aside).unwrap();
-                    std::os::unix::fs::symlink(aside, file).unwrap();
-                },
-                false,
-            ),
+        let changes: [(&str, Change); 7] = [
+            ("nothing", |_, _| {}),
+            ("it was removed", |file, _| fs::remove_file(file).unwrap()),
+            ("another file is there", |file, aside| {
+                fs::rename(file, aside).unwrap();
+                fs::write(file, b"other").unwrap();
+            }),
+            ("it was changed", |file, _| {
+                let file = File::options().write(true).open(file).unwrap();
+                file.write_all_at(b"changed", 0).unwrap();
+            }),
+            ("it cannot be read", |file, _| {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(0);
+                fs::set_permissions(file, mode).unwrap();
+            }),
+            ("a symlink is there", |file, aside| {
+                fs::rename(file, aside).unwrap();
+                std::os::unix::fs::symlink(aside, file).unwrap();
+            }),
+            ("a directory is there", |file, _| {
+                fs::remove_file(file).unwrap();
+                fs::create_dir(file).unwrap();
+            }),
         ];
-        let batch = || {
-            let mut puts = vec![put("file", b"data"), put("other", b"data")];
-            for put in &mut puts {
-                put.condition = TargetCondition::Absent;
-                put.flags = flags::TIMES;
-                (put.meta.mtime, put.meta.mtime_nsec) = (1_600_000_000, 123_456_789);
-            }
-            puts
-        };
-        for (change, make, expected) in &changes {
-            let case = change;
+        for (change, make) in changes {
             let temporary = crate::test_support::tempdir().unwrap();
             let root = temporary.path().join("root");
             fs::create_dir(&root).unwrap();
             let scope = StageScope::new();
-            let connection = |scope: u64| {
+            let send = |puts: &[SmallPut]| {
+                // Where inode numbers show nothing, as on SSHFS, this works too.
                 let mut ops = receiver(&root);
-                ops.set_stage_scope(scope);
-                ops
+                let known = ops.destination_root.as_ref().unwrap();
+                let mut profile = known.profile();
+                profile.link_counts_trusted = false;
+                known.assume_profile_for_test(profile);
+                ops.set_stage_scope(scope.get());
+                let results = ops.put_small_batch(&mut puts.to_vec());
+                (results, ops.take_repeated())
             };
-            let mut first = connection(scope.get());
-            assert!(first
-                .put_small_batch(&mut batch())
-                .iter()
-                .all(Result::is_ok));
-            drop(first);
+            let puts = ["a", "file", "z"].map(|name| new_put(name, b"data"));
+            let (first, repeated) = send(&puts[1..]);
+            assert!(first.iter().all(Result::is_ok), "{change}: {first:?}");
+            assert_eq!(repeated, [0; 0], "{change}");
             let file = root.join("file");
+            let identity =
+                |path: &Path| fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+            let published = identity(&file);
+            assert_eq!(first[0].as_ref().unwrap(), &published, "{change}");
             make(&file, &temporary.path().join("aside"));
-            let before = fs::symlink_metadata(&file).unwrap();
-            // Twice, as the second answer can be lost too.
-            for _ in 0..2 {
-                let mut again = connection(scope.get());
-                let results = again.put_small_batch(&mut batch());
-                assert_eq!(results[0].is_ok(), *expected, "{case}: {results:?}");
-                assert!(results[1].is_ok(), "{case}: {results:?}");
+            let state = || {
+                let now = fs::symlink_metadata(&file).ok()?;
+                Some((
+                    now.ino(),
+                    now.mode(),
+                    now.len(),
+                    now.ctime(),
+                    now.ctime_nsec(),
+                ))
+            };
+            let before = state();
+            // Twice, as the second answer can be lost too, and with a file among them
+            // that did not arrive the first time.
+            for new in [true, false] {
+                let (again, repeated) = send(&puts);
+                assert_eq!(again[1..], first, "{change}");
+                assert!(again[0].is_ok(), "{change}: {again:?}");
+                let expected: &[usize] = if new { &[1, 2] } else { &[0, 1, 2] };
+                assert_eq!(repeated, expected, "{change}");
+                assert_eq!(state(), before, "{change}");
             }
-            // Another copy published none of them.
-            let another = StageScope::new();
-            let results = connection(another.get()).put_small_batch(&mut batch());
-            assert!(results.iter().all(Result::is_err), "{case}: {results:?}");
-            let after = fs::symlink_metadata(&file).unwrap();
-            assert_eq!(identity_of(&after), identity_of(&before), "{case}");
-            assert!(sidecars(&root).is_empty(), "{case}");
+            assert!(sidecars(&root).is_empty(), "{change}");
         }
     }
 
-    /// The identity is for hard links, and only the file that asks for it gets it.
+    /// Anything else finds the name taken, as it always has.
     #[test]
-    fn a_new_file_sent_again_reports_the_identity_it_has() {
-        let temporary = crate::test_support::tempdir().unwrap();
-        let scope = StageScope::new();
-        let mut puts = vec![put("plain", b"data"), put("linked", b"data")];
-        for put in &mut puts {
-            (put.condition, put.flags) = (TargetCondition::Absent, flags::TIMES);
-        }
-        puts[1].flags |= flags::REPORT_IDENTITY;
-        let mut answers = Vec::new();
-        for _ in 0..2 {
-            let mut ops = receiver(temporary.path());
-            ops.set_stage_scope(scope.get());
-            answers.push(ops.put_small_batch(&mut puts.clone()));
-        }
-        let linked = fs::metadata(temporary.path().join("linked")).unwrap();
-        for answer in answers {
-            assert!(matches!(answer[0], Ok(None)), "{answer:?}");
-            assert!(
-                matches!(answer[1], Ok(Some(identity)) if identity == identity_of(&linked)),
-                "{answer:?}"
-            );
+    fn another_request_for_a_published_file_finds_the_name_taken() {
+        type Edit = fn(&mut SmallPut);
+        let edits: [(&str, Edit); 9] = [
+            ("contents", |put| put.data = b"Data".to_vec()),
+            ("length", |put| put.data.push(0)),
+            ("time", |put| put.meta.mtime += 1),
+            ("time below a second", |put| put.meta.mtime_nsec += 1),
+            ("mode", |put| put.meta.mode ^= 0o044),
+            ("owner", |put| put.meta.uid += 1),
+            ("what is applied", |put| put.flags ^= flags::TIMES),
+            ("access time", |put| {
+                put.meta.inode_metadata = Some(Box::new(crate::inode_metadata::InodeMetadata {
+                    atime: Some(crate::inode_metadata::Timestamp {
+                        seconds: 1,
+                        nanoseconds: 0,
+                    }),
+                    ..Default::default()
+                }));
+            }),
+            ("copy id", |put| put.copy_id[0] ^= 1),
+        ];
+        for integrity in [false, true] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let (scope, another) = (StageScope::new(), StageScope::new());
+            let send = |scope: &StageScope, put: &SmallPut| {
+                let mut ops = receiver(temporary.path());
+                ops.set_stage_scope(scope.get());
+                ops.hash_policy.transfer_integrity = integrity;
+                let mut put = put.clone();
+                put.hash = content_digest(&put.data);
+                let result = ops.put_small_batch(&mut [put]).pop().unwrap();
+                (result.is_ok(), ops.take_repeated().len())
+            };
+            let first = new_put("file", b"data");
+            assert_eq!(send(&scope, &first), (true, 0));
+            for (edited, edit) in edits {
+                let mut put = first.clone();
+                edit(&mut put);
+                assert_eq!(send(&scope, &put), (false, 0), "{edited}");
+            }
+            assert_eq!(send(&another, &first), (false, 0));
+            assert_eq!(send(&scope, &first), (true, 1));
+            assert_eq!(fs::read(temporary.path().join("file")).unwrap(), b"data");
+            // One that failed is not remembered, and can succeed later.
+            let mut damaged = new_put("later", b"data");
+            fs::create_dir(temporary.path().join("later")).unwrap();
+            assert_eq!(send(&scope, &damaged), (false, 0));
+            fs::remove_dir(temporary.path().join("later")).unwrap();
+            assert_eq!(send(&scope, &damaged), (true, 0));
+            damaged.data = b"other".to_vec();
+            fs::remove_file(temporary.path().join("later")).unwrap();
+            assert_eq!(send(&scope, &damaged), (true, 0));
         }
     }
 
-    /// Without a time that the copy sets, nothing shows that a file is its own. A
-    /// file that is cloned brings no contents to compare.
+    /// Only files that may not replace anything are remembered. A clone brings no
+    /// contents, and never comes from another machine.
     #[test]
-    fn a_new_file_sent_again_is_not_known_without_a_time_or_contents() {
+    fn only_new_files_with_contents_are_remembered() {
         let temporary = crate::test_support::tempdir().unwrap();
-        let scope = StageScope::new();
         let source = temporary.path().join("source");
         fs::write(&source, b"").unwrap();
         let (_coordinator, registered, _worker) =
             crate::fsops::tests::registered_source_worker(&[&source]);
-        let mut timeless = put("timeless", b"data");
-        timeless.condition = TargetCondition::Absent;
-        let mut empty = put("empty", b"");
-        (empty.condition, empty.flags) = (TargetCondition::Absent, flags::TIMES);
-        for sent_before in [false, true] {
-            let mut ops = receiver(temporary.path());
-            ops.set_stage_scope(scope.get());
-            let results = ops.put_small_batch(&mut [timeless.clone(), empty.clone()]);
-            assert_eq!(results[0].is_ok(), !sent_before, "{results:?}");
-            assert!(results[1].is_ok(), "{results:?}");
-            let repeated: &[usize] = if sent_before { &[1] } else { &[] };
-            assert_eq!(ops.take_repeated(), repeated);
-            assert!(ops.needs_free_name(&empty));
-            let mut cloned = empty.clone();
-            cloned.clone_of = Some(Box::new(CloneOf {
-                source: registered[0].clone(),
-                scanned: fingerprint(&fs::metadata(temporary.path()).unwrap()),
-                mtime: (0, 0),
-            }));
-            assert!(!ops.needs_free_name(&cloned));
-        }
-    }
-
-    #[test]
-    fn a_filesystem_can_keep_less_of_a_time() {
-        let set = (1_600_000_001, 123_456_789);
-        for (stored, two_seconds, expected) in [
-            (set, false, true),
-            ((set.0, 123_456_700), false, true),
-            ((set.0, 120_000_000), false, true),
-            ((set.0, 0), false, true),
-            ((set.0, 123_456_788), false, false),
-            ((set.0, 123_456_800), false, false),
-            ((set.0 - 1, 123_456_789), false, false),
-            ((set.0 - 1, 0), false, false),
-            ((set.0 - 1, 0), true, true),
-            ((set.0 + 1, 0), true, false),
-        ] {
-            assert_eq!(stored_as(set, stored, two_seconds), expected, "{stored:?}");
-        }
-        assert!(stored_as((-3, 5), (-4, 0), true));
-    }
-
-    /// Reading a file to find out whether it is the copy's own leaves the access time
-    /// that the copy gave it, also where a read can't be told to.
-    #[test]
-    fn comparing_a_file_leaves_its_access_time_alone() {
-        let temporary = crate::test_support::tempdir().unwrap();
-        let path = temporary.path().join("file");
-        fs::write(&path, b"data").unwrap();
-        for quietly in [true, false] {
-            for (contents, expected) in [(&b"data"[..], true), (b"dat", false), (b"data!", false)] {
-                let writer = File::options().write(true).open(&path).unwrap();
-                let time =
-                    |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-                let times = fs::FileTimes::new().set_accessed(time(1_500_000_000));
-                writer
-                    .set_times(times.set_modified(time(1_600_000_000)))
-                    .unwrap();
-                let file = File::open(&path).unwrap();
-                let now = file.metadata().unwrap();
-                let holds = holds_unread(&file, &now, contents, quietly).unwrap();
-                assert_eq!(holds, expected);
-                let after = fs::metadata(&path).unwrap();
-                assert_eq!(after.atime(), 1_500_000_000, "{quietly}");
-                assert_eq!(after.mtime(), 1_600_000_000, "{quietly}");
-            }
-        }
+        let ops = receiver(temporary.path());
+        let new = new_put("file", b"");
+        assert!(ops.put_request(&new).is_some());
+        assert_eq!(ops.put_request(&new), ops.put_request(&new.clone()));
+        assert!(ops.put_request(&put("file", b"")).is_none());
+        let mut cloned = new.clone();
+        cloned.clone_of = Some(Box::new(CloneOf {
+            source: registered[0].clone(),
+            scanned: fingerprint(&fs::metadata(temporary.path()).unwrap()),
+            mtime: (0, 0),
+        }));
+        assert!(ops.put_request(&cloned).is_none());
     }
 
     #[cfg(target_os = "linux")]

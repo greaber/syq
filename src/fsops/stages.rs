@@ -23,10 +23,10 @@
 //! then gets the same answer: the file was published, with the identity the
 //! first one reported.
 //!
-//! The same goes for small files that a connection published at names that had to be
-//! free (`remember_new`): sent again, such a file would find itself there. Of these
-//! only the inode is remembered, and the receiver looks at the file before it says
-//! that it is there (`FsOps::published_before`).
+//! The same goes for the last small files that a connection published at names which
+//! had to be free (`remember`): sent again, such a file would find itself there. The
+//! same request gets the first answer again, whatever is at the name by now. It has
+//! to bring the same contents and metadata, as the source can have changed.
 //!
 //! Each held file keeps the size the request that created or opened it
 //! declared, and no write goes past it: what a copy writes is bounded by
@@ -59,9 +59,9 @@ pub(crate) fn new_scope() -> u64 {
 /// Finalizes its connection ran (`transfer::publication`).
 const REMEMBERED: usize = 4;
 
-/// The small files at new names each connection remembers: as many as a worker can
-/// have no answer for.
-const REMEMBERED_NEW: usize = if cfg!(test) {
+/// The small files at names that had to be free that each connection remembers: as
+/// many as a worker can have no answer for.
+const REMEMBERED_PUTS: usize = if cfg!(test) {
     16
 } else {
     crate::transfer_tuning::MAX_BATCH_FILES
@@ -168,9 +168,22 @@ pub(super) struct Got {
     pub(super) declared: u64,
 }
 
-/// A small file published at a name that was free: what it is remembered by
-/// (`new_file`), and its inode.
-type NewFile = (u64, (u64, u64));
+/// A request to put a small file at a name that has to be free (`put_request`).
+pub(super) type PutRequest = u128;
+
+/// The inode that such a request was answered with, if it asked for that.
+pub(super) type PutAnswer = Option<(u64, u64)>;
+
+/// What stands for a request that has all these `parts`. It takes less room than they
+/// do, and nobody outside this process can make up two that share it.
+pub(super) fn put_request(parts: impl std::hash::Hash) -> PutRequest {
+    static HASHERS: OnceLock<[std::hash::RandomState; 2]> = OnceLock::new();
+    let [high, low] = HASHERS
+        .get_or_init(Default::default)
+        .each_ref()
+        .map(|hasher| u128::from(hasher.hash_one(&parts)));
+    high << 64 | low
+}
 
 #[derive(Default)]
 struct Registry {
@@ -188,10 +201,10 @@ struct Registry {
     published: HashMap<Key, (u64, Option<(u64, u64)>)>,
     /// The files in `published`, oldest first, by copy scope and connection.
     published_by: HashMap<(u64, u64), VecDeque<Key>>,
-    /// The inodes of the small files published at new names (`new_file`).
-    created: HashMap<u64, (u64, u64)>,
-    /// The files in `created`, oldest first, by copy scope and connection.
-    created_by: HashMap<(u64, u64), VecDeque<NewFile>>,
+    /// The answers to requests that put small files at names which had to be free.
+    answers: HashMap<PutRequest, PutAnswer>,
+    /// The requests in `answers`, oldest first, by copy scope and connection.
+    answered: HashMap<(u64, u64), VecDeque<PutRequest>>,
     /// The scopes from `new_scope` whose copy has not ended (`release`).
     running: HashSet<u64>,
     clock: u64,
@@ -555,42 +568,38 @@ pub(super) fn finalize(target: For<'_>) -> Option<Found> {
     Some(Found::Held(Box::new(held), Finalizing(key)))
 }
 
-/// What the inode of the small file is remembered by that the copy `scope` puts at
-/// `path` for `copy_id`. It takes less room than the path. Whoever asks for an inode
-/// looks at the file.
-pub(super) fn new_file(scope: u64, copy_id: &CopyId, path: &[u8]) -> u64 {
-    static HASHER: OnceLock<std::hash::RandomState> = OnceLock::new();
-    HASHER
-        .get_or_init(Default::default)
-        .hash_one((scope, copy_id, path))
+/// The first answers to those of these requests that a connection of their copy
+/// carried out and still remembers.
+pub(super) fn answers(requests: &[Option<PutRequest>]) -> Vec<Option<PutAnswer>> {
+    let registry = registry();
+    let answer = |request: &Option<PutRequest>| registry.answers.get(request.as_ref()?).copied();
+    requests.iter().map(answer).collect()
 }
 
-/// `connection` published these `files` of the copy `scope` at names that were free.
+/// `connection` of the copy `scope` carried these requests out, with these answers.
 /// Nothing is remembered for a copy that has ended.
-pub(super) fn remember_new(scope: u64, connection: u64, files: Vec<NewFile>) {
-    let mut guard = registry();
-    let registry = &mut *guard;
-    if files.is_empty() || !registry.running(scope) {
+pub(super) fn remember(scope: u64, connection: u64, answered: Vec<(PutRequest, PutAnswer)>) {
+    if answered.is_empty() {
         return;
     }
-    let last = registry.created_by.entry((scope, connection)).or_default();
-    for file in files {
-        if last.len() == REMEMBERED_NEW {
-            let (oldest, identity) = last.pop_front().expect("it is full");
-            // It can have been published again since, as another inode.
-            if registry.created.get(&oldest) == Some(&identity) {
-                registry.created.remove(&oldest);
+    let mut guard = registry();
+    let registry = &mut *guard;
+    if !registry.running(scope) {
+        return;
+    }
+    let last = registry.answered.entry((scope, connection)).or_default();
+    for (request, answer) in answered {
+        // Each is in one queue once, so forgetting it there takes no other along.
+        if registry.answers.insert(request, answer).is_some() {
+            continue;
+        }
+        if last.len() == REMEMBERED_PUTS {
+            if let Some(oldest) = last.pop_front() {
+                registry.answers.remove(&oldest);
             }
         }
-        last.push_back(file);
-        registry.created.insert(file.0, file.1);
+        last.push_back(request);
     }
-}
-
-/// The inode as which this copy published `new_file`, if it is remembered. Another
-/// file can be at the name now.
-pub(super) fn remembered_new(new_file: u64) -> Option<(u64, u64)> {
-    registry().created.get(&new_file).copied()
 }
 
 /// Let go of every file held for the copy `scope`, and forget those it
@@ -608,13 +617,13 @@ pub(crate) fn release(scope: u64) {
         registry
             .published_by
             .retain(|&(published, _), _| published != scope);
-        let created = &mut registry.created;
-        registry.created_by.retain(|&(published, _), files| {
-            if published != scope {
+        let answers = &mut registry.answers;
+        registry.answered.retain(|&(answered, _), requests| {
+            if answered != scope {
                 return true;
             }
-            for (file, _) in files.iter() {
-                created.remove(file);
+            for request in requests.iter() {
+                answers.remove(request);
             }
             false
         });
@@ -688,39 +697,57 @@ mod tests {
     }
 
     #[test]
-    fn each_connection_remembers_its_last_new_files_until_the_copy_ends() {
-        let (scope, other, id) = (new_scope(), new_scope(), [9; 16]);
-        let key = |scope, n: usize| new_file(scope, &id, format!("f{n}").as_bytes());
-        let publish = |scope, connection, files: &[(usize, u64)]| {
-            let files = files.iter().map(|&(n, inode)| (key(scope, n), (1, inode)));
-            remember_new(scope, connection, files.collect());
+    fn each_connection_remembers_its_last_answers_until_the_copy_ends() {
+        let (scope, other) = (new_scope(), new_scope());
+        let request = |scope: u64, n: usize| put_request((scope, n));
+        let carry_out = |scope, connection, files: std::ops::Range<usize>| {
+            let answer = |n| (request(scope, n), (n % 2 == 0).then_some((1, n as u64)));
+            remember(scope, connection, files.map(answer).collect());
         };
-        let known = |scope| -> Vec<(usize, u64)> {
-            let known = |n| remembered_new(key(scope, n)).map(|(_, inode)| (n, inode));
-            (0..REMEMBERED_NEW + 3).filter_map(known).collect()
+        let known = |scope| -> Vec<usize> {
+            let requests: Vec<_> = (0..REMEMBERED_PUTS + 4)
+                .map(|n| Some(request(scope, n)))
+                .collect();
+            let answers = answers(&requests).into_iter().enumerate();
+            answers
+                .filter_map(|(n, answer)| {
+                    let expected = (n % 2 == 0).then_some((1, n as u64));
+                    answer.map(|answer| assert_eq!(answer, expected))?;
+                    Some(n)
+                })
+                .collect()
         };
-        // Another connection's files make no room for these. The second is published
-        // again as another inode before the first one of it is forgotten.
-        publish(scope, 1, &[(0, 0)]);
-        publish(scope, 2, &[(1, 1), (2, 2)]);
-        publish(scope, 3, &[(1, 100)]);
-        let more: Vec<_> = (3..REMEMBERED_NEW + 3).map(|n| (n, n as u64)).collect();
-        publish(scope, 2, &more);
-        publish(other, 4, &[(0, 7)]);
-        let mut expected = vec![(0, 0), (1, 100)];
-        expected.extend(&more);
+        // Another connection's files make no room for these.
+        carry_out(scope, 1, 0..1);
+        carry_out(scope, 2, 1..3);
+        // One that is remembered stays where it is.
+        carry_out(scope, 3, 1..2);
+        assert!(
+            !registry().answered.contains_key(&(scope, 3))
+                || registry().answered[&(scope, 3)].is_empty()
+        );
+        carry_out(scope, 2, 3..REMEMBERED_PUTS + 2);
+        let mut expected: Vec<_> = (0..REMEMBERED_PUTS + 2).collect();
+        expected.remove(1);
         assert_eq!(known(scope), expected);
-        assert!(registry().created_by[&(scope, 2)].capacity() <= REMEMBERED_NEW);
+        // Forgotten and then carried out by another connection, it is remembered as
+        // long as any other that this one carries out.
+        carry_out(scope, 3, 1..2);
+        carry_out(scope, 2, REMEMBERED_PUTS + 2..REMEMBERED_PUTS + 4);
+        assert!(known(scope).contains(&1));
+        assert!(registry().answered[&(scope, 2)].capacity() <= REMEMBERED_PUTS);
+        assert_eq!(answers(&[None, Some(request(other, 0))]), [None, None]);
+        carry_out(other, 4, 0..1);
         release(scope);
         assert!(known(scope).is_empty());
         // Nothing would forget it.
-        publish(scope, 2, &[(0, 0)]);
+        carry_out(scope, 2, 0..1);
         assert!(known(scope).is_empty());
-        assert_eq!(known(other), [(0, 7)]);
+        assert_eq!(known(other), [0]);
         release(other);
         let registry = registry();
         assert!(!registry
-            .created_by
+            .answered
             .keys()
             .any(|&(of, _)| of == scope || of == other));
     }
