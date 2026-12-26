@@ -2892,6 +2892,8 @@ fn run_remote(
         }
         Ok::<_, anyhow::Error>((status, relayed?))
     };
+    // The copy itself does not need this connection to go on.
+    let _watch = spec.watch(|_, _| {});
     let mut relay = relay;
     let status = spec.with_helper(
         |_| {
@@ -2921,6 +2923,22 @@ fn run_remote(
         // constrained-authentication context here, and the caller settles
         // the results as failed.
         Some(c @ (1 | 23 | 25)) => Ok(c),
+        // That is how ssh says that itself, and not the copy, has failed. It may not even
+        // have begun.
+        Some(255) => {
+            let is_lost = spec.connections.watched.has_lost_any();
+            let advice = crate::transfer::rerun_advice(args);
+            // A copy with storage stops there without this machine's signatures.
+            let what_now = match (is_lost, storage.is_some()) {
+                (true, true) => format!("was lost. {advice}"),
+                (true, false) => {
+                    format!("was lost. It may still finish there, so give it some time. {advice}")
+                }
+                (false, true) => "failed (exit 255)".into(),
+                (false, false) => format!("failed (exit 255). If the copy had begun, it may still finish there, so give it some time. {advice}"),
+            };
+            bail!("the SSH connection to {coordinator_host}, which runs the copy, {what_now}")
+        }
         Some(c) => {
             if args.rsh.is_none() && args.route.peer_auth == PeerAuth::Broker && !same_host {
                 bail!("remote-to-remote transfer on {coordinator_host} failed (exit {c}); constrained authentication permits only {}@{} and requires OpenSSH session-bind/host-bound authentication. Use --peer-auth own-credentials with coordinator-host credentials, or explicitly accept full agent exposure with --peer-auth full-agent", peer_login_user.as_deref().unwrap_or("the peer user"), peer.host.as_deref().unwrap_or("the peer"))

@@ -6683,6 +6683,7 @@ impl Planner<'_> {
                     // reads could overwrite its source.
                     return Err(error);
                 }
+                self.progress.note_lost_server(&error);
                 self.progress.error_classified(
                     &format!("syq: delete: {error:#}"),
                     overlap.then_some("conflict"),

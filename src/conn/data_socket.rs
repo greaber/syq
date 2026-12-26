@@ -30,12 +30,7 @@ impl DataSocket {
     /// End both directions, which also ends reads and writes that wait.
     pub(crate) fn shutdown(&self) {
         match self {
-            Self::Tcp(stream) => {
-                // Once the peer has ended its side, macOS refuses `Both`.
-                if stream.shutdown(std::net::Shutdown::Both).is_err() {
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                }
-            }
+            Self::Tcp(stream) => super::shut_down(stream),
             Self::Udp(stream) => stream.shutdown(),
         }
     }

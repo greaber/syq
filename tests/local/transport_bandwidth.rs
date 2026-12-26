@@ -545,6 +545,45 @@ fn a_capped_download_ends_soon_after_its_first_connection_is_lost() {
     }
 }
 
+/// Nothing can take the place of the connection that a copy started with. So say what
+/// to do, and that it works.
+#[test]
+fn an_upload_that_loses_its_first_connection_says_how_to_finish_it() {
+    let t = Tmp::new();
+    let contents = prng(6 << 20, 4173);
+    write(&t.path("src/file"), &contents);
+    let mut child = copy_with_helpers(&t, "", false, "bandwidth=500K,workers=2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for("the partial file", Duration::from_secs(60), || {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        t.path("dst").exists() && !partial_files(&t.path("dst")).is_empty()
+    });
+    let pids = fs::read_to_string(t.path("helpers")).unwrap();
+    for pid in pids.lines() {
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    }
+    let out = wait_for_child_output(child, Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = stderr_of(&out);
+    let advice = "syq: the connection to 127.0.0.1 was lost before the copy was finished. \
+                  Run the same command again: it goes on where this one stopped.\n";
+    assert!(stderr.ends_with(advice), "{stderr}");
+    assert_eq!(
+        stderr.matches("Run the same command").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!t.path("dst/file").exists());
+
+    let again = copy_with_helpers(&t, "", false, "workers=2").run().unwrap();
+    assert_output_ok(&again);
+    assert!(!stderr_of(&again).contains("was lost"), "{again:?}");
+    assert!(read(&t.path("dst/file")) == contents);
+}
+
 /// One name can stand for several machines. A worker whose login reaches
 /// another one than the copy started with finds no helper there, and the next
 /// login may reach the right one.
