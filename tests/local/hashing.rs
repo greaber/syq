@@ -1504,8 +1504,8 @@ fn a_small_local_file_written_after_its_comparison_is_copied() {
 }
 
 /// The source of a small local file is looked at again once the receiver has
-/// kept the file. One that was written until then is copied, and a move does
-/// not remove it before that.
+/// kept the file. One that was written until then is copied, and a move leaves
+/// it where it is and says so.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
@@ -1535,10 +1535,13 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{verb}: {out:?}");
         for name in ["file", "other"] {
-            let copy = read(&t.path(&format!("dst/{name}")));
-            assert_eq!(copy, b"written since", "{verb} {name}");
-            assert_eq!(t.path(&format!("src/{name}")).exists(), verb == "cp");
+            for side in ["src", "dst"] {
+                let contents = read(&t.path(&format!("{side}/{name}")));
+                assert_eq!(contents, b"written since", "{verb}: {side}/{name}");
+            }
         }
+        let kept = stderr_of(&out).contains("syq mv: kept 2 entries added, changed,");
+        assert_eq!(kept, verb == "mv", "{out:?}");
     }
 }
 
