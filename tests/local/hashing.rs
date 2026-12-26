@@ -1542,6 +1542,43 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
     }
 }
 
+/// Compare `src/changes` and `src/stays`, which have the contents of the files
+/// they would replace, in a group. Call `change` once the group has read both,
+/// and again while `stays` is being kept.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn compare_group_while(t: &Tmp, args: &[&str], change: impl Fn(&str)) {
+    for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+        for name in ["changes", "stays"] {
+            write(&t.path(&format!("{side}/{name}")), b"unchanged");
+            set_mtime(&t.path(&format!("{side}/{name}")), time);
+        }
+    }
+    let barriers = ["SOURCE_RECHECK", "SMALL_COMPARED"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["cp", "--no-progress", "--compare", "hash"])
+        .arg("--performance-tuning=workers=1")
+        .args(args)
+        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")]);
+    for barrier in barriers {
+        for (end, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
+            command.env(
+                format!("SYQ_TEST_{barrier}_{end}_FILE"),
+                t.path(&format!("{barrier}-{file}")),
+            );
+        }
+    }
+    let mut child = command.stderr(Stdio::piped()).start().unwrap();
+    for barrier in barriers {
+        let ready = t.path(&format!("{barrier}-ready"));
+        wait_for_confinement_marker(&mut child, &ready, barrier);
+        change(barrier);
+        release_confinement_barrier(&t.path(&format!("{barrier}-continue")));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A small local source that changes while its group is compared, and again
 /// before the group is through, takes one more attempt, not two. One that has
 /// another size is copied as well.
@@ -1550,38 +1587,11 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
 fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
     for contents in [&b"rewritten"[..], b"written longer"] {
         let t = Tmp::new();
-        for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
-            for name in ["changes", "stays"] {
-                write(&t.path(&format!("{side}/{name}")), b"unchanged");
-                set_mtime(&t.path(&format!("{side}/{name}")), time);
-            }
-        }
-        let barriers = ["SOURCE_RECHECK", "SMALL_COMPARED"];
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command
-            .args(["cp", "--no-progress", "--compare", "hash"])
-            .args(["--performance-tuning=workers=1", "--results"])
-            .arg(t.path("results"))
-            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")]);
-        for barrier in barriers {
-            for (end, file) in [("READY", "ready"), ("CONTINUE", "continue")] {
-                command.env(
-                    format!("SYQ_TEST_{barrier}_{end}_FILE"),
-                    t.path(&format!("{barrier}-{file}")),
-                );
-            }
-        }
-        let mut child = command.stderr(Stdio::piped()).start().unwrap();
-        // Both have been read, and then one of them is being kept.
-        for (barrier, time) in barriers.into_iter().zip([1_600_000_001, 1_600_000_002]) {
-            let ready = t.path(&format!("{barrier}-ready"));
-            wait_for_confinement_marker(&mut child, &ready, barrier);
+        compare_group_while(&t, &["--results", &t.s("results")], |barrier| {
+            let time = 1_600_000_001 + i64::from(barrier == "SMALL_COMPARED");
             write(&t.path("src/changes"), contents);
             set_mtime(&t.path("src/changes"), time);
-            release_confinement_barrier(&t.path(&format!("{barrier}-continue")));
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
+        });
         assert_eq!(read(&t.path("dst/changes")), contents);
         let results = fs::read_to_string(t.path("results")).unwrap();
         let attempts: Vec<_> = results
@@ -1593,6 +1603,26 @@ fn a_small_local_source_that_keeps_changing_wastes_no_attempt() {
         let resized = contents.len() != b"unchanged".len();
         assert_eq!(attempts, [if resized { 3 } else { 2 }], "{results}");
     }
+}
+
+/// A group that finds another file at a source's name leaves it to a comparison
+/// and copy of its own. They read the new file, though it has the old one's size
+/// and time by then, and never the old one the group had open.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_source_replaced_after_its_group_read_it_is_copied() {
+    let t = Tmp::new();
+    // With a limit the copy reads the source, and is not left to the kernel.
+    compare_group_while(&t, &["--resource-limits=bandwidth=1G"], |barrier| {
+        let mut time = 1_600_000_000;
+        if barrier == "SOURCE_RECHECK" {
+            write(&t.path("new"), b"the other");
+            fs::rename(t.path("new"), t.path("src/changes")).unwrap();
+            time += 1;
+        }
+        set_mtime(&t.path("src/changes"), time);
+    });
+    assert_eq!(read(&t.path("dst/changes")), b"the other");
 }
 
 /// The second look at the sources of kept files fails for all if one that was

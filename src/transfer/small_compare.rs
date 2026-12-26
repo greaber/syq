@@ -1894,7 +1894,14 @@ impl Worker {
                     reads.push(DifferingRead {
                         path: job.src(),
                         source: self.source_reference(job),
-                        attempt: job.attempt,
+                        // The source keeps the file open under this number. On
+                        // the same host the copy has to open it again: by then
+                        // another file can have this name.
+                        attempt: if self.compares_whole_here() {
+                            u32::MAX
+                        } else {
+                            job.attempt
+                        },
                         len: job.entry.size as u32,
                         expected: expected.clone(),
                         compare_only,
