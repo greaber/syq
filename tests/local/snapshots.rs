@@ -436,7 +436,7 @@ fn snapshot_rechecks_source_aliases_after_the_sources_gain_links() {
     for route in ["push", "pull", "local"] {
         for individual in [false, true] {
             let tree = Tmp::new();
-            for name in ["src/alias", "src/other", "old/other"] {
+            for name in ["src/alias", "src/other", "old/other", "second/alias"] {
                 fixture(&tree, name, b"match");
             }
             fs::hard_link(tree.path("src/alias"), tree.path("old/alias")).unwrap();
@@ -465,6 +465,8 @@ fn snapshot_rechecks_source_aliases_after_the_sources_gain_links() {
             let mut child = command
                 .arg("--link-dest")
                 .arg(tree.path("old"))
+                .arg("--link-dest")
+                .arg(tree.path("second"))
                 .arg("--into")
                 .arg(tree.path("dst"))
                 .arg("--performance-tuning=workers=1")
@@ -489,11 +491,56 @@ fn snapshot_rechecks_source_aliases_after_the_sources_gain_links() {
                 "{context}"
             );
             assert_eq!(
+                inode(&tree, "dst/alias"),
+                inode(&tree, "second/alias"),
+                "{context}"
+            );
+            assert_eq!(
                 inode(&tree, "dst/other"),
                 inode(&tree, "old/other"),
                 "{context}"
             );
         }
+    }
+}
+
+/// A checked hash belongs to one source file, even if a replacement has the
+/// same length and modification time.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_hash_is_discarded_when_the_source_is_replaced_before_linking() {
+    for existing in [false, true] {
+        let tree = Tmp::new();
+        fixture(&tree, "src/file", b"before");
+        fixture(&tree, "old/file", b"before");
+        fixture(&tree, "replacement", b"latest");
+        if existing {
+            fixture(&tree, "dst/file", b"oldest");
+        }
+        let (ready, go) = (tree.path("ready"), tree.path("continue"));
+        let mut child = remote_command(&tree, &["--no-tcp", "--compare", "hash"])
+            .arg("--link-dest")
+            .arg(tree.path("old"))
+            .arg("--srcs-in")
+            .arg(tree.path("src"))
+            .args(["--to", "host", "--into"])
+            .arg(tree.path("dst"))
+            .env("SYQ_TEST_SNAPSHOT_HELD_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_LINK_FILE", &go)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held snapshot files");
+        fs::rename(tree.path("replacement"), tree.path("src/file")).unwrap();
+        release_confinement_barrier(&go);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert_eq!(
+            read(&tree.path("dst/file")),
+            b"latest",
+            "existing={existing}"
+        );
+        assert_eq!(read(&tree.path("old/file")), b"before");
     }
 }
 

@@ -3,6 +3,13 @@ use crate::tune::Meter;
 
 mod snapshots;
 
+/// Whether the source is still the file used for snapshot lookup.
+enum SnapshotSource {
+    Unchanged,
+    LookAgain,
+    Copy,
+}
+
 /// State of the final name when rechecking the source.
 pub(super) enum DestinationAtRecheck {
     Unpublished,
@@ -2842,11 +2849,11 @@ impl Worker {
         Ok(())
     }
 
-    fn snapshot_plan(&self, idx: usize, job: &WorkerJob) -> SnapshotPlan {
+    fn snapshot_plan(&self, idx: usize, job: &WorkerJob, source: FileFingerprint) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         SnapshotPlan {
-            source: job.entry.fingerprint(),
+            source,
             same_machine: self.opts.same_machine,
             source_time: (job.entry.mtime, job.entry.mtime_nsec),
             meta,
@@ -2891,7 +2898,7 @@ impl Worker {
     fn try_snapshot(&mut self, idx: usize, job: &WorkerJob) -> Result<SnapshotReply> {
         let mut file = SnapshotLookup {
             path: job.dst(),
-            plan: self.snapshot_plan(idx, job),
+            plan: self.snapshot_plan(idx, job, job.entry.fingerprint()),
             reserved: None,
             ruled_out: Vec::new(),
         };
@@ -2907,8 +2914,37 @@ impl Worker {
             let mut replies = self.snapshot_requests(request, 1)?;
             let mut reply = replies.pop().expect("one reply")?;
             let ready = matches!(reply, SnapshotReply::Ready { .. });
-            if ready {
-                reply = self.link_ready_snapshot(job)?;
+            if let SnapshotReply::Ready { partials } = reply {
+                #[cfg(debug_assertions)]
+                snapshots::hold_with_snapshot_files_for_test()?;
+                let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+                let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
+                if self.sched.is_aborted() {
+                    return Ok(UNUSED);
+                }
+                match self.snapshot_source(job, now.as_ref(), &mut file.plan.source) {
+                    SnapshotSource::Unchanged => {
+                        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
+                        reply = self
+                            .snapshot_requests(request, 1)?
+                            .pop()
+                            .expect("one reply")?;
+                    }
+                    SnapshotSource::LookAgain if changes < snapshots::SNAPSHOT_RETRIES => {
+                        changes += 1;
+                        file.plan.hash = None;
+                        file.ruled_out.clear();
+                        file.reserved = None;
+                        turn = None;
+                        continue;
+                    }
+                    _ => {
+                        return Ok(SnapshotReply::Unused {
+                            partials,
+                            older: true,
+                        })
+                    }
+                }
             }
             let key = match reply {
                 SnapshotReply::NeedsHash if file.plan.hash.is_none() => {
@@ -2951,40 +2987,35 @@ impl Worker {
         }
     }
 
-    /// Link the snapshot file that is held for `job` if the source has not
-    /// changed.
-    fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
-        #[cfg(debug_assertions)]
-        snapshots::hold_with_snapshot_files_for_test()?;
-        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
-        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() {
-            return Ok(UNUSED);
-        }
-        let Some(link) = self.snapshot_link(job, now.as_ref()) else {
-            return Ok(SnapshotReply::Unused {
-                partials: false,
-                older: true,
-            });
+    /// Giving the source another name can invalidate a lookup's check for
+    /// a link to the source itself. With its new change time, look through
+    /// all the directories again. Any hash needs to be read again too.
+    fn snapshot_source(
+        &self,
+        job: &WorkerJob,
+        now: Option<&Entry>,
+        source: &mut FileFingerprint,
+    ) -> SnapshotSource {
+        let Some(now) = now else {
+            return SnapshotSource::Copy;
         };
-        let request = Request::PublishSnapshots(vec![link]);
-        let mut replies = self.snapshot_requests(request, 1)?;
-        replies.pop().expect("one reply")
+        if self.opts.source_changed(&job.entry, Some(now))
+            || (source.dev, source.ino) != (now.dev, now.ino)
+        {
+            return SnapshotSource::Copy;
+        }
+        if (source.ctime, source.ctime_nsec) != (now.ctime, now.ctime_nsec) {
+            (source.ctime, source.ctime_nsec) = (now.ctime, now.ctime_nsec);
+            return SnapshotSource::LookAgain;
+        }
+        SnapshotSource::Unchanged
     }
 
-    fn snapshot_link(&self, job: &WorkerJob, now: Option<&Entry>) -> Option<SnapshotLink> {
-        let now = now?;
-        if self.opts.source_changed(&job.entry, Some(now)) {
-            return None;
-        }
-        // Giving the source another name changes its change time. That can
-        // invalidate the receiver's alias check without affecting a match
-        // against a different snapshot file.
-        Some(SnapshotLink {
+    fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
+        SnapshotLink {
             path: job.dst(),
-            recheck_source: (now.identity() != job.entry.identity()).then_some((now.dev, now.ino)),
             remove_partials: !self.progress.partials_may_be_payload.load(Relaxed),
-        })
+        }
     }
 
     /// Send a request about `count` files, each with its own result.
