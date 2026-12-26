@@ -744,12 +744,13 @@ fn identity(
     identity.optional("cwd", args.native.source_cwd.as_deref());
     // Checkpoints store "-" for a piped mapping. The descriptor number can
     // change on retry. A file named "-" was always accessible as "./-".
-    let mapping = args.mapping.input.as_ref().map(|input| match input {
-        crate::mapping::MappingInput::Descriptor(_) => b"-".as_slice(),
-        crate::mapping::MappingInput::Path(path) if path == b"-" => b"./-".as_slice(),
-        crate::mapping::MappingInput::Path(path) => path.as_slice(),
-    });
-    identity.optional("mapping", mapping);
+    let mapping = args.mapping.input.as_ref();
+    let field = if matches!(mapping, Some(crate::mapping::MappingInput::Remote(_))) {
+        "remote mapping"
+    } else {
+        "mapping"
+    };
+    identity.optional(field, mapping.map(|input| input.checkpoint_key()));
     for extra in &destination.extra_destination_paths {
         identity.field("extra destination", extra);
     }

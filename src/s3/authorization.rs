@@ -1071,7 +1071,18 @@ impl Authorization {
         self.authorize(vec![request.clone()])?;
         Ok(self.state.lock().unwrap().requests[&request].clone())
     }
-    fn relay(&mut self) -> Result<crate::destination::storage::Relay> {
+    pub(super) fn read_mapping(
+        &self,
+        send: impl FnMut(super::MappingRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.pair
+            .as_ref()
+            .context("missing storage signing session")?
+            .0
+            .read_mapping(send)
+    }
+
+    fn relay(&mut self, mapping: bool) -> Result<crate::destination::storage::Relay> {
         let socket = self
             .state
             .get_mut()
@@ -1079,7 +1090,7 @@ impl Authorization {
             .connection
             .take()
             .context("missing storage signing session")?;
-        crate::destination::storage::Relay::new(socket)
+        crate::destination::storage::Relay::new(socket, mapping)
     }
     pub(super) fn await_stream_length(&self) {
         self.unmeasured

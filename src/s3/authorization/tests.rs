@@ -874,7 +874,7 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
     request.delete = true;
     request.max_delete = Some(1);
     let (mut authorization, server) = session_for(request, None);
-    authorization.pair = Some((authorization.relay().unwrap(), false));
+    authorization.pair = Some((authorization.relay(false).unwrap(), false));
     let authorization = Arc::new(authorization);
     let delete = || {
         transport::sign(
@@ -898,7 +898,7 @@ async fn retrying_a_relay_deletion_uses_one_signature_until_the_operation_ends()
 #[tokio::test]
 async fn concurrent_relay_requests_get_their_own_signatures_without_caching() {
     let (mut authorization, server) = session(None);
-    authorization.pair = Some((authorization.relay().unwrap(), false));
+    authorization.pair = Some((authorization.relay(false).unwrap(), false));
     let authorization = Arc::new(authorization);
     let work = (0..256).map(|i| transport::sign(authorization.clone(), upload(i % 32)));
     let urls = futures_util::future::try_join_all(work).await.unwrap();

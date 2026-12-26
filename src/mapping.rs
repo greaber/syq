@@ -8,7 +8,7 @@ use crate::proto::{Kind, PathBytes};
 use anyhow::{bail, Context, Result};
 
 /// One parsed `--mapping` manifest entry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ManifestEntry {
     pub src: PathBytes,
     pub dst: PathBytes,
@@ -23,7 +23,7 @@ pub(crate) struct ManifestEntry {
 
 /// The manifest's `kind` field: disambiguation of the request, not a
 /// precondition. A mismatch fails that entry the way a missing source does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DeclaredKind {
     File,
     Dir,
@@ -341,6 +341,20 @@ pub(crate) fn parsed_manifest(
 pub(crate) enum MappingInput {
     Path(Vec<u8>),
     Descriptor(crate::cli::InputFd),
+    /// Validated entries on the session with the machine running the
+    /// command. The digest distinguishes named inputs for resume.
+    Remote([u8; 32]),
+}
+
+impl MappingInput {
+    pub(crate) fn checkpoint_key(&self) -> &[u8] {
+        match self {
+            Self::Descriptor(_) => b"-",
+            Self::Path(path) if path == b"-" => b"./-",
+            Self::Path(path) => path,
+            Self::Remote(key) => key,
+        }
+    }
 }
 
 /// Reuse an already validated in-process mapping without a JSON round trip.
@@ -357,6 +371,7 @@ pub(crate) fn read_input(args: &crate::cli::Args) -> Result<Vec<u8>> {
     use std::io::Read;
     let input = args.mapping.input.as_ref().context("missing mapping")?;
     let path = match input {
+        MappingInput::Remote(_) => bail!("a remote storage mapping needs its signing session"),
         MappingInput::Descriptor(fd) => {
             return fd
                 .read()

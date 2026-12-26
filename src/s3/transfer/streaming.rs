@@ -42,6 +42,7 @@ use tokio::sync::mpsc;
 
 mod lookup;
 mod mapped;
+pub(crate) use mapped::{read as read_mapping, Read as MappingRecord};
 #[cfg(test)]
 mod tests;
 mod watermark;

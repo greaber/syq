@@ -14,6 +14,7 @@ mod selection;
 mod server_copy;
 mod shared_range;
 mod streaming;
+pub(crate) use streaming::{read_mapping, MappingRecord};
 mod subtrees;
 mod upload_hashes;
 
@@ -3364,6 +3365,30 @@ impl Engine {
         let manifest = if self.args.mapping.input.is_some() {
             Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
+                None if matches!(
+                    self.args.mapping.input,
+                    Some(crate::mapping::MappingInput::Remote(_))
+                ) =>
+                {
+                    // This plan needs the whole selection before it may act,
+                    // even if the original input was a pipe.
+                    let args = self.args.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut entries = Vec::new();
+                        read_mapping(
+                            &args,
+                            &std::sync::atomic::AtomicBool::new(false),
+                            |record| {
+                                if let MappingRecord::Entry(line, entry) = record {
+                                    entries.push((line, *entry));
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        crate::mapping::parsed_manifest(Vec::new(), entries, None).map(Arc::new)
+                    })
+                    .await??
+                }
                 None => {
                     let args = self.args.clone();
                     tokio::task::spawn_blocking(move || crate::mapping::load(&args)).await??

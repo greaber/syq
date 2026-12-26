@@ -40,6 +40,7 @@ pub(crate) mod state;
 pub(crate) mod stream;
 mod transfer;
 pub(crate) use transfer::{out_of_space, seed_download_parts};
+pub(crate) use transfer::{read_mapping, MappingRecord};
 mod tuning;
 mod upload_send;
 mod writer;
@@ -875,7 +876,7 @@ fn run_on_server(mut args: Args) -> Result<i32> {
         &args,
         crate::results::RunMode::Cp {
             prune: args.delete,
-            mapping: false,
+            mapping: args.mapping.input.is_some(),
         },
     )?;
     let outcome = crate::data_path::prepare(&mut args)

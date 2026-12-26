@@ -69,8 +69,8 @@ const READ_AHEAD: usize = 256;
 const REFUSALS: usize = 32;
 
 /// What the reader hands the plan.
-#[derive(Debug)]
-enum Read {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Read {
     /// The number of entries the mapping holds, where reading it to its end
     /// first showed that.
     Total(u64),
@@ -235,7 +235,11 @@ fn read_once(
 
 /// Read the copy's mapping and hand its entries to `send`, which waits
 /// while the plan has as many as it takes ahead.
-fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()>) -> Result<()> {
+pub(crate) fn read(
+    args: &Args,
+    cancelled: &AtomicBool,
+    send: impl FnMut(Read) -> Result<()>,
+) -> Result<()> {
     use crate::mapping::MappingInput;
     let server_copy = args
         .storage
@@ -245,6 +249,14 @@ fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()
         .route
         .is_server_copy();
     let path = match args.mapping.input.as_ref().context("missing mapping")? {
+        MappingInput::Remote(_) => {
+            return args
+                .storage
+                .source_authorization
+                .as_ref()
+                .context("missing storage mapping session")?
+                .read_mapping(send);
+        }
         MappingInput::Descriptor(fd) => {
             let file = fd
                 .reader()

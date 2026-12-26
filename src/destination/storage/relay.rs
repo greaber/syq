@@ -1,8 +1,10 @@
 //! A relay discovers requests while copying. Keep sending new batches on
 //! the existing signing session while earlier replies are still in flight.
 //! Each batch uses just one of the two grants. Replies arrive in order.
-use super::{batches, write_message, SigningReply, SigningRequest, Unsigned, MAX_MESSAGE};
+use super::{batches, mapping, write_message, SigningReply, SigningRequest, Unsigned, MAX_MESSAGE};
+use crate::s3::MappingRecord;
 use anyhow::{bail, ensure, Context, Result};
+use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -18,18 +20,32 @@ struct Request {
     unsigned: Unsigned,
     reply: Reply,
 }
+enum Job {
+    Sign(Request),
+    More,
+    Finish,
+}
+
+type Selection = Arc<Mutex<Option<mpsc::Receiver<MappingRecord>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Relay {
-    requests: mpsc::Sender<Option<Request>>,
+    requests: mpsc::Sender<Job>,
+    selection: Option<Selection>,
     done: watch::Receiver<Option<Result<(), String>>>,
 }
 
 impl Relay {
-    pub(crate) fn new(socket: std::os::unix::net::UnixStream) -> Result<Self> {
+    pub(crate) fn new(socket: std::os::unix::net::UnixStream, mapped: bool) -> Result<Self> {
         socket.set_nonblocking(true)?;
         let mut socket = UnixStream::from_std(socket)?;
         let (requests, incoming) = mpsc::channel(128);
+        let (records, selection) = if mapped {
+            let (send, receive) = mpsc::channel(mapping::CAPACITY);
+            (Some(send), Some(Arc::new(Mutex::new(Some(receive)))))
+        } else {
+            (None, None)
+        };
         let (end, done) = watch::channel(None);
         tokio::spawn(async move {
             let (read, write) = socket.split();
@@ -37,7 +53,7 @@ impl Relay {
             // size. A blocked writer must never prevent reading a refusal.
             let (sent, pending) = mpsc::channel(128);
             let run = async {
-                tokio::try_join!(receive(read, pending), send(write, incoming, sent))?;
+                tokio::try_join!(receive(read, pending, records), send(write, incoming, sent))?;
                 Ok::<_, anyhow::Error>(())
             };
             tokio::select! {
@@ -45,7 +61,42 @@ impl Relay {
                 result = run => { end.send_replace(Some(result.map_err(|e| format!("{e:#}")))); }
             }
         });
-        Ok(Self { requests, done })
+        Ok(Self {
+            requests,
+            done,
+            selection,
+        })
+    }
+
+    /// Called by the mapping reader, outside the async runtime. The
+    /// receiver belongs to the plan, even when both signers share it.
+    pub(crate) fn read_mapping(
+        &self,
+        mut send: impl FnMut(MappingRecord) -> Result<()>,
+    ) -> Result<()> {
+        let mut records = self
+            .selection
+            .as_ref()
+            .context("missing storage mapping")?
+            .lock()
+            .unwrap()
+            .take()
+            .context("storage mapping already read")?;
+        let mut left = mapping::GROUP;
+        while let Some(record) = records.blocking_recv() {
+            if matches!(record, MappingRecord::End) {
+                return Ok(());
+            }
+            send(record)?;
+            left -= 1;
+            if left == 0 {
+                self.requests
+                    .blocking_send(Job::More)
+                    .context("storage mapping disconnected")?;
+                left = mapping::GROUP;
+            }
+        }
+        bail!("storage mapping ended before its last entry")
     }
 
     async fn result(&self) -> Result<()> {
@@ -64,7 +115,7 @@ impl Relay {
             unsigned,
             reply,
         };
-        if self.requests.send(Some(request)).await.is_ok() {
+        if self.requests.send(Job::Sign(request)).await.is_ok() {
             // A sender can acquire the last queue permit just before the
             // receiver closes, then enqueue after its final drain. Do not
             // rely on dropping the reply sender to wake every caller.
@@ -80,14 +131,14 @@ impl Relay {
     }
 
     pub(crate) async fn finish(&self) -> Result<()> {
-        let _ = self.requests.send(None).await;
+        let _ = self.requests.send(Job::Finish).await;
         self.result().await
     }
 }
 
 async fn send(
     mut socket: tokio::net::unix::WriteHalf<'_>,
-    mut requests: mpsc::Receiver<Option<Request>>,
+    mut requests: mpsc::Receiver<Job>,
     sent: mpsc::Sender<Vec<Reply>>,
 ) -> Result<()> {
     let mut jobs = Vec::new();
@@ -98,7 +149,7 @@ async fn send(
         // callers up to a millisecond to fill a single signing message.
         if sent.capacity() < sent.max_capacity() {
             let until = tokio::time::Instant::now() + std::time::Duration::from_millis(1);
-            while jobs.len() < 128 && jobs.last().is_some_and(Option::is_some) {
+            while jobs.len() < 128 && matches!(jobs.last(), Some(Job::Sign(_))) {
                 let room = 128 - jobs.len();
                 if !matches!(
                     tokio::time::timeout_at(until, requests.recv_many(&mut jobs, room)).await,
@@ -111,9 +162,21 @@ async fn send(
         let mut groups = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
         let mut finish = false;
         for job in jobs.drain(..) {
-            let Some(request) = job else {
-                finish = true;
-                break;
+            let request = match job {
+                Job::Sign(request) => request,
+                Job::More => {
+                    wire.clear();
+                    write_message(&mut wire, &SigningRequest::More)?;
+                    socket
+                        .write_all(&wire)
+                        .await
+                        .context("storage signer disconnected")?;
+                    continue;
+                }
+                Job::Finish => {
+                    finish = true;
+                    break;
+                }
             };
             let (descriptions, replies) = &mut groups[usize::from(request.source)];
             descriptions.push(request.unsigned);
@@ -156,45 +219,75 @@ async fn send(
 async fn receive(
     mut socket: tokio::net::unix::ReadHalf<'_>,
     mut pending: mpsc::Receiver<Vec<Reply>>,
+    mut records: Option<mpsc::Sender<MappingRecord>>,
 ) -> Result<()> {
     let mut wire = Vec::new();
-    while let Some(batch) = pending.recv().await {
-        // A single batch can need several replies when URLs are large.
-        let mut replies = batch.into_iter();
-        loop {
-            let length = socket
-                .read_u32()
-                .await
-                .context("storage signer disconnected")? as usize;
-            ensure!(
-                length > 0 && length <= MAX_MESSAGE,
-                "invalid signing reply size"
-            );
-            wire.resize(length, 0);
-            socket
-                .read_exact(&mut wire)
-                .await
-                .context("storage signer disconnected")?;
-            match serde_json::from_slice(&wire)? {
-                SigningReply::Finished if replies.len() == 0 => return Ok(()),
-                SigningReply::Signed(urls) => {
-                    ensure!(
-                        !urls.is_empty() && urls.len() <= replies.len(),
-                        "invalid storage signing response length"
-                    );
-                    for url in urls {
-                        // Consume even a cancelled request's reply. Giving it
-                        // to the next caller could authorize the wrong key.
-                        let _ = replies.next().unwrap().send(url);
-                    }
-                    if replies.len() == 0 {
-                        break;
+    let mut replies = Vec::<Reply>::new().into_iter();
+    loop {
+        let length = socket
+            .read_u32()
+            .await
+            .context("storage signer disconnected")? as usize;
+        ensure!(
+            length > 0 && length <= MAX_MESSAGE,
+            "invalid signing reply size"
+        );
+        wire.resize(length, 0);
+        socket
+            .read_exact(&mut wire)
+            .await
+            .context("storage signer disconnected")?;
+        match serde_json::from_slice(&wire)? {
+            SigningReply::Mapping(batch) => {
+                ensure!(
+                    !batch.is_empty() && batch.len() <= 128,
+                    "invalid storage mapping batch"
+                );
+                for record in batch {
+                    let end = matches!(record, MappingRecord::End);
+                    // Never block signing behind the plan. Only the
+                    // reader can release credits for the next group.
+                    records
+                        .as_ref()
+                        .context("unexpected storage mapping")?
+                        .try_send(record)
+                        .map_err(|_| {
+                            anyhow::anyhow!("storage mapping exceeded its window or stopped")
+                        })?;
+                    if end {
+                        records.take();
                     }
                 }
-                SigningReply::Error(error) => bail!("the machine that started this copy: {error}"),
-                _ => bail!("invalid storage signing response"),
             }
+            SigningReply::Finished
+                if records.is_none()
+                    && replies.len() == 0
+                    && pending.try_recv().is_ok_and(|batch| batch.is_empty()) =>
+            {
+                return Ok(())
+            }
+            SigningReply::Signed(urls) => {
+                // The sender queues the waiters before writing the
+                // request. One batch can span several URL replies,
+                // with mapping entries between them.
+                if replies.len() == 0 {
+                    replies = pending
+                        .try_recv()
+                        .context("unexpected storage signing response")?
+                        .into_iter();
+                }
+                ensure!(
+                    !urls.is_empty() && urls.len() <= replies.len(),
+                    "invalid storage signing response length"
+                );
+                for url in urls {
+                    // Consume even a cancelled request's reply. Giving it
+                    // to the next caller could authorize the wrong key.
+                    let _ = replies.next().unwrap().send(url);
+                }
+            }
+            SigningReply::Error(error) => bail!("the machine that started this copy: {error}"),
+            _ => bail!("invalid storage signing response"),
         }
     }
-    bail!("storage signing stopped before acknowledgement")
 }

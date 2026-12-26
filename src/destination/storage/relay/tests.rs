@@ -2,12 +2,150 @@ use super::*;
 use crate::destination::read_message;
 use std::io::{Read, Write};
 
+#[tokio::test]
+async fn mapping_and_signing_make_progress_when_either_reader_pauses() {
+    use crate::destination::storage::{serve, Signer};
+    use crate::s3::authorization::started::Authority;
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("input");
+    let count = 2 * mapping::CAPACITY + 17;
+    let mut manifest = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    for i in 0..count {
+        writeln!(manifest, r#"{{"src":{{"encoding":"utf-8","value":"key"}},"dst":{{"encoding":"utf-8","value":"dir/{i}"}},"size":4}}"#).unwrap();
+    }
+    manifest.flush().unwrap();
+    let args = crate::cli::Args::parse_args(
+        &[
+            "cp",
+            "--from",
+            "first://same",
+            "--root",
+            "in",
+            "--mapping",
+            path.to_str().unwrap(),
+            "--data-via",
+            "west",
+            "--to",
+            "second://same",
+            "--into",
+            "out",
+            "--s3-profile",
+            "first=one",
+            "--s3-profile",
+            "second=two",
+            "--s3-endpoint",
+            "first=https://first.example",
+            "--s3-endpoint",
+            "second=https://second.example",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let (writer, reader) =
+        Authority::for_copy(&args, args.storage.options.as_ref().unwrap()).unwrap();
+    let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let relay = Relay::new(client, true).unwrap();
+    let signer = tokio::task::spawn_blocking(move || {
+        let inputs = mapping::Inputs::start(peer.try_clone().unwrap(), Box::new(args)).unwrap();
+        let result = serve(
+            &mut peer,
+            &Signer::fixture(writer.request),
+            Some(&Signer::fixture(reader.unwrap().request)),
+            Some(inputs),
+            || false,
+        );
+        assert_eq!(result.unwrap(), None);
+    });
+    // Nothing has read a record yet. The session can still authorize a GET.
+    let url = relay
+        .sign(true, Unsigned::new("GET", "in/key"))
+        .await
+        .unwrap();
+    assert!(url
+        .parse::<http::Uri>()
+        .unwrap()
+        .path()
+        .ends_with("/in/key"));
+    let (paused, waiting) = oneshot::channel();
+    let (resume, next) = oneshot::channel();
+    let mapping = relay.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        let mut barrier = Some((paused, next));
+        let mut seen = 0;
+        mapping
+            .read_mapping(|record| {
+                match record {
+                    MappingRecord::Total(total) => assert_eq!(total, count as u64),
+                    MappingRecord::Entry(line, entry) => {
+                        assert_eq!(line, seen + 1);
+                        assert_eq!(entry.src, b"key");
+                        assert_eq!(entry.dst, format!("dir/{seen}").as_bytes());
+                        assert_eq!(entry.size, Some(4));
+                        seen += 1;
+                        if seen == mapping::CAPACITY as u64 {
+                            let (paused, next) = barrier.take().unwrap();
+                            paused.send(()).unwrap();
+                            next.blocking_recv().unwrap();
+                        }
+                    }
+                    MappingRecord::End => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, count as u64);
+    });
+    waiting.await.unwrap();
+    let url = relay
+        .sign(false, Unsigned::new("PUT", "out/dir/1"))
+        .await
+        .unwrap();
+    assert!(url
+        .parse::<http::Uri>()
+        .unwrap()
+        .path()
+        .ends_with("/out/dir/1"));
+    resume.send(()).unwrap();
+    plan.await.unwrap();
+    relay.finish().await.unwrap();
+    signer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disconnected_mapping_is_never_an_empty_selection() {
+    let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let relay = Relay::new(client, true).unwrap();
+    write_message(
+        &mut peer,
+        &SigningReply::Mapping(vec![MappingRecord::Total(0)]),
+    )
+    .unwrap();
+    drop(peer);
+    let result = tokio::task::spawn_blocking(move || relay.read_mapping(|_| Ok(())))
+        .await
+        .unwrap();
+    assert!(result.unwrap_err().to_string().contains("ended before"));
+}
+
+#[tokio::test]
+async fn an_unrequested_mapping_cannot_take_the_place_of_a_signature() {
+    let (relay, mut peer) = session();
+    write_message(&mut peer, &SigningReply::Mapping(vec![MappingRecord::End])).unwrap();
+    let error = relay
+        .sign(true, Unsigned::new("GET", "key"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unexpected storage mapping"));
+}
+
 fn session() -> (Relay, std::os::unix::net::UnixStream) {
     let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let timeout = Some(std::time::Duration::from_secs(10));
     peer.set_read_timeout(timeout).unwrap();
     peer.set_write_timeout(timeout).unwrap();
-    (Relay::new(client).unwrap(), peer)
+    (Relay::new(client, false).unwrap(), peer)
 }
 
 #[tokio::test]
@@ -98,7 +236,11 @@ async fn every_queued_request_gets_the_reason_for_a_refusal() {
 async fn a_request_left_in_the_queue_observes_session_failure() {
     let (requests, mut queue) = mpsc::channel(1);
     let (end, done) = watch::channel(None);
-    let relay = Relay { requests, done };
+    let relay = Relay {
+        requests,
+        done,
+        selection: None,
+    };
     let fail = async {
         let queued = queue.recv().await.unwrap();
         end.send_replace(Some(Err("storage signer disconnected".into())));

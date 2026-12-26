@@ -766,7 +766,11 @@ signs nothing else:
   `--into-existing`, or `--into-new`, and with more than 1,024 named sources
   (a copy between a server and a bucket refuses that many instead). A copy
   between two buckets covers each source in the source bucket and the whole
-  destination path.
+  destination path. When a helper runs a [mapping between services](object-storage.md#copy-a-mapping-between-buckets),
+  the source path is the base you selected with `--root` or `-C`. The
+  helper can request signatures to read other keys under that base and
+  to read or overwrite other keys under the destination, even if they
+  are absent from the mapping. Omitting either path covers its whole bucket.
 - **The operations.** A download can only read. An upload can also write. It
   can delete only with `--prune` or `--prune-before`, and then no more objects
   than `--max-delete` allows: the signing machine counts the deletions it
