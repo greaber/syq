@@ -1099,7 +1099,9 @@ fn a_file_that_a_program_has_mapped_is_compared_again() {
     mapped.copy_from_slice(b"contents 3");
     thread::sleep(SETTLES);
     for _ in 0..2 {
+        store.compared();
         assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+        assert!(store.compared() > 0);
     }
     mapped.copy_from_slice(b"CONTENTS 3");
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
