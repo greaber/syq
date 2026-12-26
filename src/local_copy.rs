@@ -76,9 +76,10 @@ impl Zfs {
 /// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
 /// To say where the next hole is, ZFS first writes out changes of the file. That
 /// takes no time if there are none. Otherwise it is one wait for all files that
-/// changed before, and later versions wait to clone new data anyway. Returns whether the kernel can copy the file then. The server of a network
-/// filesystem and what is behind FUSE are not asked.
-pub(crate) fn settle(source: &File, destination: &File) -> bool {
+/// changed before, and later versions wait to clone new data anyway. The server
+/// of a network filesystem and what is behind FUSE are not asked. Fails as the
+/// kernel does where it cannot copy this file, or none between these filesystems.
+pub(crate) fn settle(source: &File, destination: &File) -> std::io::Result<()> {
     let kind = |file| {
         crate::fsops::opened_file_system(file).map_or(0, |(_, traits)| traits.file_system_type)
     };
@@ -94,17 +95,19 @@ pub(crate) fn settle(source: &File, destination: &File) -> bool {
         None if Zfs::default().before(types) == Before::Nothing => Before::Nothing,
         None => Zfs::here().before(types),
     };
-    let settled = match next {
-        Before::Nothing => return true,
-        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE).is_ok(),
-        Before::Refuse => false,
+    let refusal = match next {
+        Before::Nothing => return Ok(()),
+        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE)
+            .err()
+            .map(|_| libc::EINVAL),
+        Before::Refuse => Some(libc::EOPNOTSUPP),
     };
     #[cfg(debug_assertions)]
     let _ = crate::fsops::record_test_event(
         "SYQ_TEST_SETTLED_SOURCES",
-        format_args!("{}", if settled { "settled" } else { "refused" }),
+        format_args!("{}", refusal.map_or("settled", |_| "refused")),
     );
-    settled
+    refusal.map_or(Ok(()), |code| Err(std::io::Error::from_raw_os_error(code)))
 }
 
 /// Try the exact planned range before scheduling any physical source reads.
@@ -122,9 +125,7 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 
 /// Clone the first `size` bytes of `source`, and say why if that fails.
 pub(crate) fn clone_whole(source: &File, destination: &File, size: u64) -> std::io::Result<()> {
-    if !settle(source, destination) {
-        return Err(std::io::ErrorKind::Unsupported.into());
-    }
+    settle(source, destination)?;
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
         src_offset: 0,
