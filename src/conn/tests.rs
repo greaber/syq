@@ -571,7 +571,7 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
     // Reached on this machine, its loopback address is the host's own.
     spec.host = "localhost".into();
     let probed = spec
-        .probe_tcp_addresses(vec![("127.0.0.1".into(), 0)], port, TCP_PROBE_CEILING)
+        .probe_tcp_addresses(vec![("127.0.0.1".into(), 0)], port, TCP_PROBE_CEILING, None)
         .unwrap();
     assert!(probed
         .candidates

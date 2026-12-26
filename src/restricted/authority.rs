@@ -22,6 +22,7 @@ pub(super) struct AuthorityState {
     pub(super) next_reservation_hold: u64,
     pub(super) live_connections: u16,
     pub(super) tcp_listener_started: bool,
+    pub(super) udp_listener_started: bool,
     /// Files this grant's results stream is writing that have not been
     /// published yet: reported as unfinished if the copy ends without them.
     pub(super) file_lifecycles: HashMap<(Vec<u8>, proto::CopyId), FileLifecycle>,
@@ -646,7 +647,7 @@ fn reject_protected_ancestry(
 }
 
 /// Shared capability inherited by the authorized SSH control process and all
-/// of its token-authenticated TCP workers. HostA may choose protocol messages,
+/// of its token-authenticated workers. HostA may choose protocol messages,
 /// but it cannot remove or replace this receiver-side authority.
 pub(crate) struct RestrictedAuthority {
     /// The confinement root (or a receiving machine's container), opened once
@@ -683,6 +684,8 @@ pub(crate) struct RestrictedAuthority {
     /// Deletions authorized so far, against the signed deletion limit.
     pub(super) deletions: std::sync::atomic::AtomicU64,
     pub(super) state: Mutex<AuthorityState>,
+    worker_changed: std::sync::Condvar,
+    pub(super) udp_retired: AtomicBool,
     /// Signalled whenever an in-flight request settles.
     pub(super) settled: std::sync::Condvar,
     /// What the copy's mapping file has admitted so far, when the rules
@@ -1012,6 +1015,8 @@ impl RestrictedAuthority {
             results_started: AtomicBool::new(false),
             deadline,
             control_open: AtomicBool::new(true),
+            worker_changed: std::sync::Condvar::new(),
+            udp_retired: AtomicBool::new(false),
             settled: std::sync::Condvar::new(),
             changes: Default::default(),
             transferred_bytes: Default::default(),
@@ -1023,6 +1028,7 @@ impl RestrictedAuthority {
                 next_reservation_hold: 0,
                 live_connections: 0,
                 tcp_listener_started: false,
+                udp_listener_started: false,
                 file_lifecycles: HashMap::new(),
                 in_flight: 0,
                 results_closing: false,
@@ -1195,11 +1201,17 @@ impl RestrictedAuthority {
         // settle, but no new request can enter after this returns.
         let _state = self.state.lock().unwrap();
         self.control_open.store(false, Ordering::Release);
+        self.worker_changed.notify_all();
     }
 
     pub(crate) fn acquire_connection(&self) -> Result<()> {
         self.check_deadline()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state =
+            super::wait_for_slot(&self.worker_changed, self.state.lock().unwrap(), |state| {
+                state.udp_listener_started
+                    && self.control_is_open()
+                    && state.live_connections >= self.rules.copy.limits.max_connections
+            });
         if !self.control_is_open() {
             bail!("transfer control is closed or expired");
         }
@@ -1219,6 +1231,7 @@ impl RestrictedAuthority {
     pub(crate) fn release_connection(&self) {
         let mut state = self.state.lock().unwrap();
         state.live_connections = state.live_connections.saturating_sub(1);
+        self.worker_changed.notify_one();
     }
 
     pub(super) fn check_deadline(&self) -> Result<()> {
@@ -3497,7 +3510,19 @@ impl RestrictedAuthority {
             }
 
             Request::UdpListen { .. } => {
-                bail!("a signed grant does not authorize data connections over UDP");
+                let options = &self.rules.copy.options;
+                self.rules.transport.check_udp_listener(
+                    request,
+                    over_ssh,
+                    (options.tcp_port_lo, options.tcp_port_hi),
+                    None,
+                )?;
+                let mut state = self.state.lock().unwrap();
+                anyhow::ensure!(
+                    !state.udp_listener_started,
+                    "signed grant permits only one UDP listener"
+                );
+                state.udp_listener_started = true;
             }
             Request::TcpListen {
                 key,
@@ -3514,7 +3539,9 @@ impl RestrictedAuthority {
                 if !over_ssh {
                     bail!("TCP listener request is allowed only on the signed control connection");
                 }
-                self.rules.tcp.check_listener(key.as_deref(), token)?;
+                self.rules
+                    .transport
+                    .check_tcp_listener(key.as_deref(), token)?;
                 if (*port_lo, *port_hi)
                     != (
                         self.rules.copy.options.tcp_port_lo,

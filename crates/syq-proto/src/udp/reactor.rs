@@ -6,7 +6,7 @@ use super::engine::{Engine, Received};
 use super::packet::Side;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
-use super::{Time, MILLISECOND, SECOND};
+use super::{Coordinator, Time, MILLISECOND, SECOND};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -23,7 +23,7 @@ const AFTERLIFE: Time = SECOND;
 /// How long packets may wait for room in a socket. Timers do not run
 /// meanwhile, so after that these packets count as lost.
 const PATIENCE: Time = 20 * MILLISECOND;
-/// How long nobody may hear anything before a client considers giving up, and
+/// How long nobody may hear anything before the coordinator considers giving up, and
 /// how often it does.
 const DOUBT: Time = if cfg!(test) {
     300 * MILLISECOND
@@ -62,6 +62,8 @@ pub(super) struct Accepting {
 
 pub(super) enum Service {
     Session {
+        /// Only sessions can request additional ports at the client's address.
+        may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
         accept: Box<dyn FnMut(Stream) -> bool + Send>,
         stopped: Box<dyn Fn() -> bool + Send>,
     },
@@ -105,18 +107,6 @@ impl Outside {
     }
 }
 
-/// Whether to give up on a server that has gone silent.
-pub(super) type GiveUp = Arc<dyn Fn() -> bool + Send + Sync>;
-/// What to do when something on the way seems to hold packets back.
-pub(super) type HeldBack = Arc<dyn Fn() + Send + Sync>;
-
-/// What a client leaves to its owner to decide.
-#[derive(Clone)]
-pub(super) struct Doubts {
-    pub(super) give_up: GiveUp,
-    pub(super) held_back: HeldBack,
-}
-
 /// A connection on its way from one reactor to another.
 pub(super) struct Moved {
     connection: Connection,
@@ -137,7 +127,7 @@ pub(super) struct Reactor {
     entries: Vec<Option<Entry>>,
     slots: HashMap<u32, usize>,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     /// Asks the server's firewall to let in new connections, if it has to, and
     /// when to look after that again.
     doorbell: Option<Doorbell>,
@@ -170,7 +160,7 @@ impl Reactor {
         engine: Engine,
         mailbox: Arc<Mailbox>,
         accepting: Option<Accepting>,
-        doubts: Option<Doubts>,
+        doubts: Option<Coordinator>,
         doorbell: Option<Doorbell>,
     ) -> Self {
         Self {
@@ -285,7 +275,7 @@ impl Reactor {
     /// out. But if only this way to the server is closed, there is a better one.
     fn consider_giving_up(&mut self) {
         let now = now();
-        let Some(Doubts { give_up, .. }) = &self.doubts else {
+        let Some(Coordinator { give_up, .. }) = &self.doubts else {
             return;
         };
         if self.asking || now < self.asked_at + DOUBT || !self.engine.is_silent(now, DOUBT) {
@@ -303,7 +293,7 @@ impl Reactor {
     /// Tell the owner while something seems to hold packets back. There may be a
     /// faster way to the server.
     fn notice_held_back(&mut self) {
-        let Some(Doubts { held_back, .. }) = &self.doubts else {
+        let Some(Coordinator { held_back, .. }) = &self.doubts else {
             return;
         };
         let now = now();
@@ -419,7 +409,7 @@ impl Reactor {
     fn give_up_on_all(&mut self) {
         for slot in 0..self.entries.len() {
             if let Some(entry) = &self.entries[slot] {
-                let reason = "no answer over UDP, while there is one over TCP";
+                let reason = "no answer over UDP, while there is one over TCP or SSH";
                 entry.shared.fail(io::ErrorKind::ConnectionReset, reason);
                 self.remove(slot, true);
             }
@@ -642,11 +632,13 @@ impl Reactor {
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
-        if matches!(
-            self.accepting.as_ref().map(|a| &a.service),
-            Some(Service::Session { .. })
-        ) {
+        if let Some(Service::Session { may_let_in, .. }) =
+            self.accepting.as_ref().map(|a| &a.service)
+        {
             for (port, from) in callers {
+                if !may_let_in(from.address.ip()) {
+                    continue;
+                }
                 let address = SocketAddr::new(from.address.ip(), port);
                 let _ = socket::let_in(socket, &Peer { address, ..from });
             }
@@ -911,17 +903,18 @@ pub(super) fn start(
     round_trip: Option<Time>,
     segment: usize,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
-    let engine = Engine::new(side, secret, now(), round_trip, segment);
+    let mut engine = Engine::new(side, secret, now(), round_trip, segment);
+    engine.coordinator = doubts.is_some();
     spawn(engine, accepting, doubts, doorbell)
 }
 
 fn spawn(
     engine: Engine,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
     let mailbox = Mailbox::new()?;
@@ -942,6 +935,7 @@ mod tests {
             let accepting = Accepting {
                 listeners: Vec::new(),
                 service: Service::Session {
+                    may_let_in: Box::new(|_| true),
                     accept: Box::new(|_| true),
                     stopped: Box::new(|| false),
                 },

@@ -72,6 +72,7 @@ impl Common {
 /// One thread's connections. The pace is the same for all of them.
 pub(super) struct Engine {
     side: Side,
+    pub(super) coordinator: bool,
     common: Arc<Common>,
     thread: usize,
     /// The largest datagram the path takes, and the most to believe it does.
@@ -106,6 +107,7 @@ impl Engine {
     ) -> Self {
         Self {
             side,
+            coordinator: false,
             common: Arc::new(Common {
                 keys: Keys::new(secret, side),
                 path: Mutex::new(Controller::new(now, round_trip)),
@@ -141,6 +143,7 @@ impl Engine {
             .ok()?;
         Some(Self {
             side: self.side,
+            coordinator: self.coordinator,
             common: self.common.clone(),
             thread,
             segment: self.segment,
@@ -174,7 +177,7 @@ impl Engine {
 
     /// Start connection `id`, which must not have been used before.
     pub(super) fn open(&mut self, now: Time, id: u32) -> usize {
-        self.adopt(Connection::new(id, self.side, now))
+        self.adopt(Connection::new(id, self.side, now, self.coordinator))
     }
 
     /// Hand a connection over to another thread's engine.

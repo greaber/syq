@@ -798,18 +798,31 @@ fn a_sources_reads_come_from_the_signed_command() {
         .contains("mapping does not match"));
     // SSH data is not a reason to refuse it, and then the source starts no
     // TCP listener either.
-    let permission = |reads: &crate::restricted::source::SourcePolicy| reads.tcp.permission;
-    assert_eq!(permission(&reads), delegation::TcpPermission::Encrypted);
+    let permission = |reads: &crate::restricted::source::SourcePolicy| reads.transport.permission;
+    assert_eq!(permission(&reads), delegation::DataPermission::Encrypted);
     let ssh_only =
         source_rules(&source_directive(&[ROUTE_4, &["--no-tcp"]].concat()), home).unwrap();
-    assert_eq!(permission(&ssh_only), delegation::TcpPermission::Refused);
+    assert_eq!(permission(&ssh_only), delegation::DataPermission::Refused);
     // Its TCP is unencrypted only when the command asks for that.
     let plain = source_rules(
         &source_directive(&[ROUTE_4, &["--no-tcp-encryption"]].concat()),
         home,
     )
     .unwrap();
-    assert_eq!(permission(&plain), delegation::TcpPermission::Unencrypted);
+    assert_eq!(permission(&plain), delegation::DataPermission::Unencrypted);
+}
+
+/// An explicit path establishes its own links. Even when the last one
+/// uses TCP, the signed command does not allow a direct UDP shortcut.
+#[test]
+fn a_data_path_does_not_authorize_a_direct_udp_listener() {
+    let args = [
+        ROUTE_5,
+        &["--data-via", "relay", "--link", "relay->dst,transport=tcp"],
+    ]
+    .concat();
+    let rules = destination_rules(&directive(&args), Path::new(HOME)).unwrap();
+    assert!(!rules.transport.allows_udp());
 }
 
 /// A destination's TCP is unencrypted only when its signed command asks
@@ -818,13 +831,13 @@ fn a_sources_reads_come_from_the_signed_command() {
 fn unencrypted_tcp_comes_only_from_the_command() {
     let home = Path::new(HOME);
     let encrypted = destination_rules(&directive(ROUTE_5), home).unwrap();
-    assert_eq!(encrypted.tcp, delegation::TcpPermission::Encrypted);
+    assert_eq!(encrypted.transport, delegation::DataPermission::Encrypted);
     let plain = destination_rules(
         &directive(&[ROUTE_5, &["--no-tcp-encryption"]].concat()),
         home,
     )
     .unwrap();
-    assert_eq!(plain.tcp, delegation::TcpPermission::Unencrypted);
+    assert_eq!(plain.transport, delegation::DataPermission::Unencrypted);
     let to_laptop = directive(&[ROUTE_5, &["--no-tcp-encryption"]].concat());
     let error = receiving_rules(&to_laptop, b"/home/me/backup")
         .unwrap_err()

@@ -45,6 +45,14 @@ const SECOND: Time = 1000 * MILLISECOND;
 /// The length of the secret both ends share.
 pub const SECRET_LEN: usize = 32;
 
+/// Only the end choosing the transport checks an alternative route when
+/// UDP goes silent, or starts a speed comparison.
+#[derive(Clone)]
+pub struct Coordinator {
+    pub give_up: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub held_back: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Opens connections to one server address. Dropping it cuts them short.
 pub struct Client {
     address: SocketAddr,
@@ -70,6 +78,28 @@ impl Client {
         give_up: impl Fn() -> bool + Send + Sync + 'static,
         held_back: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::open(
+            route,
+            secret,
+            doorbell,
+            Some(Coordinator {
+                give_up: Arc::new(give_up),
+                held_back: Arc::new(held_back),
+            }),
+        )
+    }
+
+    /// For reverse connections the listener makes both decisions.
+    pub fn reverse(route: Route, secret: &[u8], doorbell: Option<UdpSocket>) -> io::Result<Self> {
+        Self::open(route, secret, doorbell, None)
+    }
+
+    fn open(
+        route: Route,
+        secret: &[u8],
+        doorbell: Option<UdpSocket>,
+        coordinator: Option<Coordinator>,
+    ) -> io::Result<Self> {
         let doorbell = doorbell
             .map(|socket| doorbell::Doorbell::new(socket, route.address, secret, socket::now()))
             .transpose()?;
@@ -79,10 +109,7 @@ impl Client {
             Some(route.round_trip.as_nanos() as Time),
             route.segment,
             None,
-            Some(reactor::Doubts {
-                give_up: Arc::new(give_up),
-                held_back: Arc::new(held_back),
-            }),
+            coordinator,
             doorbell,
         )?;
         Ok(Self {
@@ -192,11 +219,29 @@ pub fn serve(
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
+    serve_with_policy(listeners, secret, |_| true, None, accept, stopped)
+}
+
+/// As [`serve`], but ask `may_let_in` before sending to another port of an
+/// authenticated client. A restricted copy can tie that permission to its
+/// SSH peer without restricting ordinary replies on reachable paths.
+/// For reverse connections the listener also coordinates the copy. Give
+/// it the client's slowdown notifications and give up on a silent path
+/// so workers can reconnect over the existing SSH channel.
+pub fn serve_with_policy(
+    listeners: Vec<UdpSocket>,
+    secret: &[u8],
+    may_let_in: impl Fn(IpAddr) -> bool + Send + 'static,
+    coordinator: Option<Coordinator>,
+    accept: impl FnMut(Stream) -> bool + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> io::Result<()> {
     let service = reactor::Service::Session {
+        may_let_in: Box::new(may_let_in),
         accept: Box::new(accept),
         stopped: Box::new(stopped),
     };
-    listen(listeners, secret, service).map(drop)
+    listen(listeners, secret, service, coordinator).map(drop)
 }
 
 /// One encrypted link between two neighbours. No requests to let in
@@ -209,7 +254,12 @@ pub struct LinkListener {
 impl LinkListener {
     pub fn new(listeners: Vec<UdpSocket>, secret: &[u8]) -> io::Result<Self> {
         let (sender, incoming) = std::sync::mpsc::channel();
-        let mailbox = listen(listeners, secret, reactor::Service::Link(Some(sender)))?;
+        let mailbox = listen(
+            listeners,
+            secret,
+            reactor::Service::Link(Some(sender)),
+            None,
+        )?;
         Ok(Self { mailbox, incoming })
     }
 
@@ -234,6 +284,7 @@ fn listen(
     listeners: Vec<UdpSocket>,
     secret: &[u8],
     service: reactor::Service,
+    coordinator: Option<Coordinator>,
 ) -> io::Result<Arc<stream::Mailbox>> {
     let accepting = reactor::Accepting {
         listeners,
@@ -247,7 +298,7 @@ fn listen(
         None,
         engine::SMALL_SEGMENT,
         Some(accepting),
-        None,
+        coordinator,
         None,
     )
 }
@@ -397,6 +448,36 @@ mod tests {
         let doorbell = probes.doorbell(&route);
         assert!(doorbell.is_some());
         Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+    }
+
+    #[test]
+    fn a_restricted_listener_can_decline_to_open_another_firewall_port() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        protect_for_test(port, Duration::from_secs(60), 0);
+        let (known, sockets) = bind(0, 0, true).unwrap();
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let_in(&listeners, address(known), None).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Echo {
+            address: address(port),
+            stop: stop.clone(),
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        serve_with_policy(
+            listeners,
+            &SECRET,
+            move |peer| {
+                seen.store(peer == Ipv4Addr::LOCALHOST, Ordering::SeqCst);
+                false
+            },
+            None,
+            |_| false,
+            move || stop.load(Ordering::SeqCst),
+        )
+        .unwrap();
+        assert!(ask(&server, sockets).1.is_none());
+        assert!(asked.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -698,6 +779,14 @@ mod tests {
 
     /// Passes datagrams between a server and one client while it is open.
     fn relay(server: SocketAddr, open: &Arc<AtomicBool>) -> SocketAddr {
+        relay_directions(server, open, open)
+    }
+
+    fn relay_directions(
+        server: SocketAddr,
+        to_server: &Arc<AtomicBool>,
+        from_server: &Arc<AtomicBool>,
+    ) -> SocketAddr {
         let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = front.local_addr().unwrap();
         let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -706,7 +795,7 @@ mod tests {
         let (sockets, known, passes) = (
             (front.try_clone().unwrap(), back.try_clone().unwrap()),
             client.clone(),
-            open.clone(),
+            to_server.clone(),
         );
         std::thread::spawn(move || {
             let mut packet = [0; 2000];
@@ -717,7 +806,7 @@ mod tests {
                 }
             }
         });
-        let passes = open.clone();
+        let passes = from_server.clone();
         std::thread::spawn(move || {
             let mut packet = [0; 2000];
             while let Ok(length) = back.recv(&mut packet) {
@@ -728,6 +817,78 @@ mod tests {
             }
         });
         address
+    }
+
+    /// Both uploading and downloading can leave the coordinator waiting
+    /// for a reply. Even the peer's reset would be lost on the blocked path.
+    #[test]
+    fn a_reverse_worker_leaves_silent_udp_only_when_ssh_answers() {
+        for (sending, one_way) in [(true, false), (false, false), (false, true)] {
+            let (port, listeners) = bind(0, 0, true).unwrap();
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let incoming = Arc::new(AtomicBool::new(true));
+            let outgoing = Arc::new(AtomicBool::new(true));
+            let route = Route {
+                address: relay_directions(address, &incoming, &outgoing),
+                round_trip: Duration::from_millis(1),
+                segment: engine::SMALL_SEGMENT,
+                guarded: false,
+            };
+            let (opened, connected) = std::sync::mpsc::channel();
+            let (asked, asks) = std::sync::mpsc::channel();
+            let ssh = Arc::new(AtomicBool::new(false));
+            let works = ssh.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            serve_with_policy(
+                listeners,
+                &SECRET,
+                |_| false,
+                Some(Coordinator {
+                    give_up: Arc::new(move || {
+                        let answer = works.load(Ordering::SeqCst);
+                        let _ = asked.send(());
+                        answer
+                    }),
+                    held_back: Arc::new(|| ()),
+                }),
+                move |stream| opened.send(stream).is_ok(),
+                move || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+            let client = Client::reverse(route, &SECRET, None).unwrap();
+            let (mut receive, mut send) = client.connect().unwrap().split();
+            send.write_all(b"proof").unwrap();
+            send.flush().unwrap();
+            let wait = Duration::from_secs(30);
+            let stream = connected.recv_timeout(wait).unwrap();
+            stream.set_read_deadline(Some(Instant::now() + wait));
+            let (mut reader, mut writer) = stream.clone().split();
+            reader.read_exact(&mut [0; 5]).unwrap();
+            if one_way {
+                // Retransmissions reach the coordinator. Only a request for
+                // an acknowledgement can tell it that its replies do not.
+                outgoing.store(false, Ordering::SeqCst);
+                send.write_all(b"arrives").unwrap();
+                send.flush().unwrap();
+                reader.read_exact(&mut [0; 7]).unwrap();
+            } else {
+                writer.write_all(b"working").unwrap();
+                writer.flush().unwrap();
+                receive.read_exact(&mut [0; 7]).unwrap();
+                incoming.store(false, Ordering::SeqCst);
+                outgoing.store(false, Ordering::SeqCst);
+                let output = if sending { &mut writer } else { &mut send };
+                output.write_all(b"lost").unwrap();
+                output.flush().unwrap();
+            }
+            asks.recv_timeout(wait).unwrap();
+            assert!(!stream.is_closed());
+            ssh.store(true, Ordering::SeqCst);
+            let error = reader.read_exact(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{error}");
+            stop.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]

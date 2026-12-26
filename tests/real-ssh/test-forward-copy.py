@@ -24,12 +24,14 @@ def remote(command, *, success=True):
 
 def copy(path, *, allow=True, success=True, extra=(), drop_laptop=False, interrupt=False,
          source="/tmp/syq-real-ssh/return-source/subdir/chunks.bin", prefix=None, after_approval=None, auth=(), binary="syq", stdin=None, ssh_trace=None,
-         to="destination"):
+         to="destination", udp=False):
 
     argv = [binary, "cp", "-vv", source, "--to", to,
             *auth, "--as", path, "--performance-tuning", "workers=2", *extra]
     if ssh_trace is not None:
         argv = ["env", "SYQ_REAL_SSH_TRACE_FILE=" + ssh_trace, *argv]
+    if udp:
+        argv = ["env", "SYQ_TEST_UDP=1", *argv]
     command = "test -z \"${SSH_AUTH_SOCK:-}\" && test ! -e ~/.ssh/id_ed25519 && exec timeout 75 " + shlex.join(argv)
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(["ssh", "source", command], stdout=output, stderr=output,
@@ -93,6 +95,7 @@ def copy(path, *, allow=True, success=True, extra=(), drop_laptop=False, interru
             assert (status == 0) == success, (status, text)
             if success:
                 assert "receipt:" not in text.lower(), text
+            return text
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -427,10 +430,16 @@ finally:
     run("syq", "persist", "receive", "on", "--max-delete", "0", "--notify", "off")
     run("syq", "persist", "receive", "wait", "source", "--timeout", "30")
 
+print("case: the restricted destination admits encrypted UDP through its firewall", flush=True)
+ports = os.environ["SYQ_REAL_SSH_GUARDED_PORTS"].replace(":", "-")
+text = copy("/tmp/syq-real-ssh/forward/udp", udp=True, extra=("--tcp-ports", ports, "--stats"))
+assert "past a firewall that lets in only answers" in text and "udp packets sent again:" in text, text
+assert remote("sha256sum /tmp/syq-real-ssh/forward/udp").split()[0] == source_hash
+
 print("case: unreachable TCP falls back to direct restricted SSH data", flush=True)
 port = os.environ["SYQ_REAL_SSH_BLOCKED_TCP_PORT"]
 started = time.monotonic()
-copy("/tmp/syq-real-ssh/forward/blocked", extra=("--tcp-ports", f"{port}-{port}"))
+copy("/tmp/syq-real-ssh/forward/blocked", extra=("--no-udp", "--tcp-ports", f"{port}-{port}"))
 print("cold approved SSH fallback including approval polling:", round(time.monotonic() - started, 3), "seconds", flush=True)
 assert remote("sha256sum /tmp/syq-real-ssh/forward/blocked").split()[0] == source_hash
 assert remote("sha256sum ~/.ssh/authorized_keys") == authorized
