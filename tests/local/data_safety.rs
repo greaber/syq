@@ -2226,6 +2226,32 @@ fn a_source_on_zfs_is_settled_or_not_left_to_the_kernel() {
     }
 }
 
+/// A temporary file that is only removed again would cost time for each file.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn zfs_that_is_never_left_to_the_kernel_is_asked_about_once() {
+    let t = Tmp::new();
+    for i in 0..5 {
+        write(&t.path(&format!("src/{i}")), &prng(3 << 20, i));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--performance-tuning", "workers=1"])
+        .args([&t.s("src"), "--as", &t.s("dst")])
+        .env("SYQ_TEST_COPY_LOCAL_FS", "unsupported")
+        .env("SYQ_TEST_DESTINATION_ZFS", "unsynced")
+        .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+    let asked = fs::read_to_string(t.path("settled")).unwrap();
+    // For a clone and for `copy_file_range`, or only for that.
+    assert!(
+        matches!(asked.as_str(), "refused\n" | "refused\nrefused\n"),
+        "{asked}"
+    );
+}
+
 /// The same for an older file, of which blocks are used again.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
