@@ -19,9 +19,9 @@ syq cp --mapping entries.jsonl --stream-mapping-fd FD \
 `FD` must be above 2 and differ from both the results descriptor and any
 mapping input descriptor.
 `--stream-concurrency` sets how many entries are active at once, from 1 to 256
-(default 4 unless the client requests automatic tuning). Each entry can have a producer, a
-consumer, or both, with its own descriptors. Keep reading the control
-connection and results while they run.
+(default 4 unless the client requests automatic tuning). Each entry can have
+a producer, a consumer, or both. By default, each has its own descriptors.
+Keep reading the control connection and results while they run.
 
 To let syq read ahead and send completed uploads together, reply to the
 handshake with `{"version":1,"pipeline":true}`. With this option the limit
@@ -30,8 +30,9 @@ Once a small producer commits and closes both descriptors, another entry can
 start while its upload is still in flight. For filesystem entries syq can
 queue up to 128 MiB of short payloads besides the range buffers. For object
 storage the ceiling is 64 MiB besides the part buffers. The space in use
-depends on the entries in flight. You still receive a separate
-`transferred` message and result for each started entry.
+depends on the entries in flight. Entries using descriptors receive a
+`transferred` message. Every entry has an individual result, including
+those that [share a socket](#share-a-socket-for-small-entries).
 With `--stream-concurrency 1`, syq finishes each entry before starting the next.
 
 To let syq adjust how many entries run callbacks as the copy proceeds, omit
@@ -90,7 +91,8 @@ receiving a descriptor and marking it close-on-exec.
 Syq first sends `{"type":"hello","version":1}` without descriptors, and the
 client replies `{"version":1}` the same way. Reject an unsupported version
 before producing bytes. Syq changes the version for any incompatible change.
-Older versions ignore the optional `pipeline` and `max_callbacks` fields.
+Older versions ignore the optional `pipeline`, `max_callbacks`, and
+`short_batches` fields they don't support.
 If your client can handle fewer than four entries at once, also pass that
 limit with `--stream-concurrency` when running an older syq.
 Ignore unknown optional JSON fields, but reject unknown message types and
@@ -107,9 +109,9 @@ still check the process exit and results.
 | `{"type":"transferred","entry":N,"error":"..."}` | none | Transfer failed |
 | `{"type":"end"}` | none | No further control messages |
 
-Each direction of an entry gets at most one `start`; a skipped or dry-run entry
-gets none. Handle each descriptor independently; their numbers are unrelated to
-manifest indexes.
+Each direction of an entry gets at most one `start`. Skipped and dry-run
+entries get none. Handle each descriptor independently. Their numbers are
+unrelated to manifest indexes.
 
 A producer writes its payload and closes that descriptor. Only after its work
 has succeeded does it write the single byte `C` to the completion descriptor
@@ -131,6 +133,47 @@ multipart uploads, and keep draining its output while it exits; if your
 deadline passes, kill its process group. A lost control connection or payload
 EOF never means success. Streams that can't be replayed aren't retried
 automatically; regenerate the entry.
+
+## Share a socket for small entries
+
+Reply to `hello` with `{"version":1,"pipeline":true,"short_batches":true}`
+to exchange small payloads over one socket. You can include `max_callbacks`
+as usual. The Python SDK requests this automatically for multiple callback entries
+unless you set `stream_concurrency`.
+
+Syq can then send one `{"type":"batch"}` control message with a single
+connected Unix stream socket. Read and write that socket concurrently and
+keep servicing the control connection. Any entry can still start with
+`start`, including all entries when using an older syq. If callbacks
+repeatedly need descriptors, syq starts most of them with descriptors
+directly and periodically tries the shared socket again. Clients that
+omit `short_batches` never receive `batch`.
+
+Each frame on the shared socket has an unsigned 64-bit entry number followed
+by an unsigned 32-bit value, both big-endian. A length from 0 to 16,384
+includes exactly that many payload bytes after the header. Other values
+carry no payload. Frames can arrive together or split across reads.
+
+| Request from syq | Successful reply for the same entry |
+|---|---|
+| `0xffffffff` asks the client to produce bytes | Length and bytes, sent only after the producer succeeds |
+| Length and bytes deliver a complete, validated payload | Zero after the consumer succeeds |
+
+Reply once per request, in any order. A zero-length producer reply commits
+an empty file. To decline an entry, reply with `0xfffffffe`. To switch that
+entry to descriptors, reply with `0xffffffff` and wait for `start` or a
+`transferred` error on the control connection. The pipe starts at byte zero.
+Send any buffered prefix again for a producer, or skip any bytes already
+read for a consumer. Continue the same callback.
+
+For entries completed on the shared socket, the reply replaces the completion
+descriptor and there is no `transferred` message. Syq closes the socket
+before sending `end`. Check the individual `stream_result` for publication
+or validation errors. Reject unexpected
+entry numbers, invalid lengths and incomplete frames. An interrupt can stop
+syq partway through a frame. When `end` includes `"interrupted":true` and
+syq exits with status 23, discard that incomplete frame and report the
+failed entries from the results. Socket closure alone cannot confirm success.
 
 ## Results and applicable options
 

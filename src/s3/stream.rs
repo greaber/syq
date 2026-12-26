@@ -477,17 +477,25 @@ async fn execute(
             {
                 share.reserve(first_room).await?;
             }
-            let descriptor = match descriptor {
-                Some(descriptor) => descriptor,
-                None if callback.is_some() => {
-                    let (descriptor, acknowledge) =
-                        callback.unwrap().open(true, cancelled.clone())?;
-                    retirements.extend(descriptor.retirement());
-                    retirements.extend(acknowledge.retirement());
-                    commit = Some(acknowledge);
-                    descriptor
+            let input = match (descriptor, callback) {
+                (Some(descriptor), _) => Body::Stream(descriptor),
+                (None, Some(callback)) => {
+                    let inline = if can_probe(plan) {
+                        callback.produce(&cancelled).await?
+                    } else {
+                        None
+                    };
+                    if let Some(data) = inline {
+                        Body::Inline(data)
+                    } else {
+                        let (descriptor, acknowledge) = callback.open(true, cancelled.clone())?;
+                        retirements.extend(descriptor.retirement());
+                        retirements.extend(acknowledge.retirement());
+                        commit = Some(acknowledge);
+                        Body::Stream(descriptor)
+                    }
                 }
-                None => {
+                (None, None) => {
                     let descriptor = source
                         .context("missing stream input")?
                         .open(cancelled.clone())
@@ -495,14 +503,14 @@ async fn execute(
                     if let Some(retired) = descriptor.retirement() {
                         retirements.push(retired);
                     }
-                    descriptor
+                    Body::Stream(descriptor)
                 }
             };
             upload(
                 client,
                 plan,
                 Input {
-                    descriptor,
+                    body: input,
                     commit,
                     slot,
                     share,
@@ -733,12 +741,56 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, 
         })
 }
 
+enum Body {
+    Inline(Bytes),
+    Stream(Descriptor),
+}
+
+// A short prefix is conclusive only if it cannot be a full multipart part.
+fn can_probe(plan: &Plan<'_>) -> bool {
+    plan.options.part_size > SHORT as u64
+        && plan
+            .controls
+            .expected
+            .size
+            .is_none_or(|length| length <= SHORT as u64)
+}
+
 struct Input {
-    descriptor: Descriptor,
+    body: Body,
     commit: Option<Descriptor>,
     slot: Option<crate::stream_mapping::Slot>,
     share: Share,
     first_room: u64,
+}
+
+impl Body {
+    // Avoid allocating a multipart buffer for each tiny object. A long
+    // stream continues from the same pipe, including the bytes read here.
+    async fn first(
+        self,
+        plan: &Plan<'_>,
+        batched: bool,
+        share: &Share,
+        room: u64,
+    ) -> Result<(Option<Descriptor>, Bytes)> {
+        let mut input = match self {
+            Body::Inline(data) => return Ok((None, data)),
+            Body::Stream(input) => input,
+        };
+        if batched && can_probe(plan) {
+            let (mut stream, prefix) = input.read_chunk(SHORT + 1).await?;
+            // A declared short input that overflows must fail the size
+            // check without waiting for unreserved multipart memory.
+            if prefix.len() <= SHORT || plan.controls.expected.size.is_some() {
+                return Ok((Some(stream), prefix));
+            }
+            stream.prepend(prefix);
+            input = stream;
+        }
+        let (input, first) = Session::read(input, share, room).await?;
+        Ok((Some(input), first))
+    }
 }
 
 async fn upload(
@@ -767,33 +819,13 @@ async fn upload(
     };
     let mut check = controls.expected.start();
     let Input {
-        descriptor: input,
+        body,
         commit,
         slot,
         share,
         first_room,
     } = input;
-    // Avoid allocating a multipart buffer for each tiny object. A long
-    // stream continues from the same pipe, including the bytes read here.
-    let (mut input, first) = if slot.is_some()
-        && size > SHORT
-        && controls
-            .expected
-            .size
-            .is_none_or(|length| length <= SHORT as u64)
-    {
-        let (mut input, prefix) = input.read_chunk(SHORT + 1).await?;
-        // A declared short input that overflows must fail the size
-        // check below without waiting for unreserved multipart memory.
-        if prefix.len() <= SHORT || controls.expected.size.is_some() {
-            (input, prefix)
-        } else {
-            input.prepend(prefix);
-            Session::read(input, &share, first_room).await?
-        }
-    } else {
-        Session::read(input, &share, first_room).await?
-    };
+    let (input, first) = body.first(plan, slot.is_some(), &share, first_room).await?;
     check.add(&first)?;
     if unmeasured.is_some() && first.len() == size {
         plan.session
@@ -880,6 +912,7 @@ async fn upload(
         controls.add_bytes(length);
         return Ok(());
     }
+    let mut input = input.context("missing multipart input")?;
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
@@ -1391,8 +1424,6 @@ async fn download(
     controls.report.ready();
     head.e_tag().context("S3 omitted ETag")?;
     let part_size = window::download_part(&plan.options, size);
-    let mut check = controls.expected.start();
-    let mut ready = VecDeque::<Bytes>::new();
     if pipeline && prefix.is_empty() && size > 0 && size <= (SHORT as u64).min(part_size) {
         let share = plan.session.window.enter();
         // One reusable buffer size for small objects of every length.
@@ -1400,16 +1431,33 @@ async fn download(
         let part = read_part(client, plan, Object::Known(&head), 0..size, room).await?;
         prefix = Bytes::copy_from_slice(&part);
     }
+    let _slot = match callback {
+        Some(callback) => callback.admit().await,
+        None => None,
+    };
+    // Only offer complete, verified objects. A failed digest still takes
+    // the pipe path, which delivers the validation error at the reader's EOF.
+    if let Some(callback) = callback.filter(|payload| {
+        payload.short_batches()
+            && prefix.len() as u64 == size
+            && size <= SHORT as u64
+            && controls.metadata.preserve == 0
+    }) {
+        let mut check = controls.expected.start();
+        check.add(&prefix)?;
+        if check.finish().is_ok() && callback.consume(prefix.clone(), &cancelled).await? {
+            controls.add_bytes(size);
+            return Ok(());
+        }
+    }
+    let mut check = controls.expected.start();
+    let mut ready = VecDeque::<Bytes>::new();
     let offset = prefix.len() as u64;
     let count = size.div_ceil(part_size);
     if offset != 0 {
         check.add(&prefix)?;
         ready.push_back(prefix);
     }
-    let _slot = match callback {
-        Some(callback) => callback.admit().await,
-        None => None,
-    };
     let mut share = plan.session.window.enter();
     let room_size = window::buffer_size(part_size, size - offset);
     if callback.is_some() && offset < size {

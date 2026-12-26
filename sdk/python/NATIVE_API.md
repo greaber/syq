@@ -457,9 +457,12 @@ a staging directory and publish it after `cp` succeeds.
 
 `Client` reuses worker threads across entries. `AsyncClient` also accepts
 `async def` callbacks, which await `read`, `write`, and `close` on your event
-loop. Each endpoint's worker handles its own stream I/O, leaving the event
-loop's executor available to your code. Cancellation interrupts blocked reads
-and writes, but code that computes
+loop. With automatic concurrency, syq can send many small files or objects
+over one socket. Async callbacks can then read and write up to 16 KiB per
+entry on the loop. If a producer outgrows the buffer or a blocking callback
+asks for `fileno()`, the same callback continues on a pipe. Pipe I/O uses
+the SDK's workers, leaving the event loop's executor available to your code.
+Cancellation interrupts blocked reads and writes, but code that computes
 without I/O must check for cancellation itself.
 
 `StreamSource(size=...)` promises the exact byte count, and a mismatch fails

@@ -15,10 +15,22 @@ const MAX_FRAME: usize = 65536;
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Message<'a> {
-    Hello { version: u64 },
-    Start { entry: u64, direction: &'a str },
-    Transferred { entry: u64, error: Option<String> },
-    End,
+    Hello {
+        version: u64,
+    },
+    Batch,
+    Start {
+        entry: u64,
+        direction: &'a str,
+    },
+    Transferred {
+        entry: u64,
+        error: Option<String>,
+    },
+    End {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
+    },
 }
 #[derive(Deserialize)]
 struct Hello {
@@ -26,6 +38,8 @@ struct Hello {
     #[serde(default)]
     pipeline: Option<bool>,
     max_callbacks: Option<usize>,
+    #[serde(default)]
+    short_batches: bool,
 }
 
 pub(super) struct Channel {
@@ -38,6 +52,8 @@ pub(super) struct Channel {
     /// Opt in separately from pipelining. Older callback pools cannot
     /// necessarily run additional producer/consumer pairs concurrently.
     pub maximum: Option<usize>,
+    pub short: Option<super::batch::Batch>,
+    pub cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(test)]
@@ -52,6 +68,8 @@ impl super::Payload {
             pipeline: false,
             batch: true,
             maximum: None,
+            short: None,
+            cancelled: Default::default(),
         };
         (
             Self::new(
@@ -87,6 +105,8 @@ impl Channel {
             pipeline: false,
             batch: false,
             maximum: None,
+            short: None,
+            cancelled: Default::default(),
         };
         channel.send(Message::Hello { version: VERSION }, &[])?;
         let mut socket = channel.socket.lock().unwrap();
@@ -112,6 +132,9 @@ impl Channel {
         drop(socket);
         channel.pipeline = hello.pipeline.unwrap_or(false);
         channel.batch = hello.pipeline.is_some();
+        if hello.short_batches && channel.pipeline {
+            channel.short = Some(super::batch::Batch::default());
+        }
         if let Some(maximum) = hello.max_callbacks {
             ensure!(
                 channel.pipeline && (1..=256).contains(&maximum),

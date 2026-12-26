@@ -568,9 +568,11 @@ for i in range(12):
         self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
 
     def test_s3_small_requests_outnumber_live_callbacks_in_both_directions(self):
+        import hashlib
         import http.server
         import threading
         import urllib.parse
+        from unittest.mock import patch
         # Neither the first PUT nor the first GET can finish until more
         # requests are in flight than there are callback slots.
         together = threading.Barrier(6, timeout=8)
@@ -635,13 +637,25 @@ for i in range(12):
                 options = dict(s3_endpoint=f"http://127.0.0.1:{server.server_port}",
                                s3_region="fixture", s3_retries=0)
                 contents = {str(i): bytes([i]) * 4096 for i in range(together.parties)}
-                client.cp(mapping=[syq.MappingEntry(syq.StreamSource(lambda out, data=data: out.write(data)), key)
-                                   for key, data in contents.items()], to="s3://bucket", into=".", **options)
-                self.assertEqual(objects, {f"/bucket/{k}": data for k, data in contents.items()})
                 received = {}
-                client.cp(mapping=[syq.MappingEntry(key, syq.StreamDestination(
-                    lambda reader, k=key: received.update({k: reader.read()}))) for key in contents],
-                    from_="s3://bucket", **options)
+                # The two copies need one shared socket each. Keep counting
+                # real transfers so a per-entry fallback can't pass unnoticed.
+                admissions = []
+                def observe(channel):
+                    message, fds = receive(channel)
+                    if fds:
+                        admissions.append((message["type"], len(fds)))
+                    return message, fds
+                with patch("syq._callback_runtime.receive", observe):
+                    client.cp(mapping=[syq.MappingEntry(syq.StreamSource(lambda out, data=data: out.write(data)), key)
+                                       for key, data in contents.items()], to="s3://bucket", into=".", **options)
+                    self.assertEqual(objects, {f"/bucket/{k}": data for k, data in contents.items()})
+                    client.cp(mapping=[syq.MappingEntry(key, syq.StreamDestination(
+                        lambda reader, k=key: received.update({k: reader.read()})),
+                        expected_hash=syq.Hash("sha256", hashlib.sha256(data).hexdigest()) if int(key) % 2 else None)
+                        for key, data in contents.items()],
+                        from_="s3://bucket", **options)
+                self.assertEqual(admissions, [("batch", 1), ("batch", 1)])
                 self.assertEqual(received, contents)
                 self.assertEqual(heads, [])
                 self.assertCountEqual(requests, [(f"/bucket/{k}", 0, 16383) for k in contents])
@@ -659,6 +673,25 @@ for i in range(12):
                 self.assertEqual(received, {"empty": b"", "plain": b"", "large": data})
                 self.assertCountEqual(heads, ["/bucket/empty", "/bucket/plain"])
                 self.assertIn(("/bucket/large", 16384, len(data)-1), requests)
+
+                # A digest mismatch must still reach a consumer at EOF.
+                objects["/bucket/wrong"] = b"wrong"
+                received.clear()
+                rejected = threading.Event()
+                def verify(reader):
+                    try:
+                        reader.read()
+                    except syq.SyqError:
+                        rejected.set()
+                        raise
+                result = client.cp(mapping=[
+                    syq.MappingEntry("wrong", syq.StreamDestination(verify),
+                                     expected_hash=syq.Hash("sha256", "0" * 64)),
+                    syq.MappingEntry("plain", syq.StreamDestination(lambda reader: received.update(plain=reader.read()))),
+                ], check=False, from_="s3://bucket", **options)
+                self.assertEqual((result.files_transferred, result.errors), (1, 1))
+                self.assertTrue(rejected.wait(3))
+                self.assertEqual(received, {"plain": b""})
             finally:
                 server.shutdown()
                 worker.join(timeout=5)

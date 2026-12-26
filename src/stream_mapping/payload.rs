@@ -4,6 +4,7 @@ use super::{Slot, Slots};
 use crate::descriptor_copy::fd::Descriptor;
 use crate::progress::Progress;
 use anyhow::Result;
+use bytes::Bytes;
 use std::{
     fs::File,
     os::{
@@ -47,6 +48,44 @@ impl Payload {
     pub(crate) fn pipelined(&self) -> bool {
         self.batched() && self.channel.pipeline
     }
+
+    pub(crate) fn short_batches(&self) -> bool {
+        self.pipelined() && self.channel.short.is_some()
+    }
+
+    async fn exchange(&self, data: Option<Bytes>, cancelled: &AtomicBool) -> Result<Option<Bytes>> {
+        let Some(batch) = self.channel.short.as_ref().filter(|_| self.pipelined()) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
+        if !batch.offer(data.is_none()) {
+            return Ok(None);
+        }
+        let data = batch.request(&self.channel, self.id, data).await?;
+        if data.is_none() {
+            // The client is waiting for descriptors. Even if opening
+            // the pipe fails, send its terminal error.
+            self.started.store(true, Relaxed);
+        }
+        Ok(data)
+    }
+
+    /// Some bytes (possibly empty) mean the producer returned successfully.
+    /// None means to open the two streaming descriptors as usual.
+    pub(crate) async fn produce(&self, cancelled: &AtomicBool) -> Result<Option<Bytes>> {
+        self.exchange(None, cancelled).await
+    }
+
+    /// Only offer a complete, validated payload. The reply acknowledges
+    /// receipt or requests a real descriptor for the very same bytes.
+    pub(crate) async fn consume(&self, data: Bytes, cancelled: &AtomicBool) -> Result<bool> {
+        anyhow::ensure!(
+            data.len() <= crate::descriptor_copy::batch::BYTES,
+            "oversized callback batch entry"
+        );
+        Ok(self.exchange(Some(data), cancelled).await?.is_some())
+    }
+
     pub(crate) async fn admit(&self) -> Option<Slot> {
         match &self.slots {
             Some(slots) => Some(slots.admit(&self.progress).await),

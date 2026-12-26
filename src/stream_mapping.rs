@@ -1,5 +1,6 @@
 //! Whole-manifest programmatic streams over shared native stream sessions.
 mod admission;
+mod batch;
 mod channel;
 mod manifest;
 mod payload;
@@ -181,7 +182,10 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
         runtime.block_on(sessions.cleanup_storage(args));
         result
     })();
-    let ended = channel.send(channel::Message::End, &[]);
+    // Interrupting a blocked batch write can leave a partial frame.
+    // Confirm the interruption separately on the control connection.
+    let interrupted = channel.short.is_some() && *channel.cancelled.borrow();
+    let ended = channel.send(channel::Message::End { interrupted }, &[]);
     outcome.and(ended)
 }
 
@@ -309,7 +313,8 @@ fn run_callback_phase(
         .store(ordinary.bytes_unchanged, Relaxed);
     let ticker = progress.spawn_ticker();
     let result = runtime.block_on(async {
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let cancel = &shared.channel.cancelled;
+        let cancelled = cancel.subscribe();
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
         let mut pending = entries.into_iter();
