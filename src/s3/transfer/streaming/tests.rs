@@ -197,6 +197,24 @@ fn a_protected_directory_keeps_the_file_of_its_path() {
 }
 
 #[test]
+fn a_remote_mapping_failure_stops_admission_before_the_planner_wakes() {
+    for copied in [false, true] {
+        let (stop, failed) = tokio::sync::watch::channel(false);
+        let started = Started {
+            mapping_failed: Some(failed),
+            ..Started::default()
+        };
+        if copied {
+            assert_eq!(started.begin(), Begin::Trusting);
+        }
+        stop.send_replace(true);
+        drop(stop);
+        assert_eq!(started.begin(), Begin::Never);
+        assert_eq!(started.close(), copied);
+    }
+}
+
+#[test]
 fn a_plan_that_fails_starts_afresh_only_before_any_copy_began() {
     // No job began: none will, and the copy can start afresh.
     let started = Started::default();

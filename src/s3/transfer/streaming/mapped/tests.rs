@@ -176,6 +176,29 @@ fn the_checks_hold_no_more_than_the_window() {
     checks.end().unwrap();
 }
 
+#[tokio::test]
+async fn cancellation_interrupts_the_whole_plan_while_its_input_is_still_open() {
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let engine = crate::s3::transfer::tests::engine(&[
+        "cp",
+        "--from",
+        "s3://data",
+        "--mapping-fd",
+        &reader.as_raw_fd().to_string(),
+        "--to",
+        "s3://backup",
+        "--into-new",
+        "chosen",
+    ]);
+    let mut collecting = Box::pin(engine.whole_remote_mapping());
+    assert!(futures_util::poll!(&mut collecting).is_pending());
+    engine.cancel();
+    let error = collecting.await.err().expect("cancelled mapping must fail");
+    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    drop(writer);
+}
+
 #[test]
 fn reading_stops_when_the_copy_is_cancelled() {
     let cancelled = AtomicBool::new(false);

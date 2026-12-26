@@ -14,6 +14,7 @@ mod selection;
 mod server_copy;
 mod shared_range;
 mod streaming;
+pub(crate) use streaming::{read_mapping, MappingRecord};
 mod subtrees;
 mod upload_hashes;
 
@@ -3364,6 +3365,13 @@ impl Engine {
         let manifest = if self.args.mapping.input.is_some() {
             Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
+                None if matches!(
+                    self.args.mapping.input,
+                    Some(crate::mapping::MappingInput::Remote(_))
+                ) =>
+                {
+                    self.whole_remote_mapping().await?
+                }
                 None => {
                     let args = self.args.clone();
                     tokio::task::spawn_blocking(move || crate::mapping::load(&args)).await??

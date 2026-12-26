@@ -8,22 +8,41 @@ use crate::proto::{Kind, PathBytes};
 use anyhow::{bail, Context, Result};
 
 /// One parsed `--mapping` manifest entry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ManifestEntry {
+    #[serde(with = "key")]
     pub src: PathBytes,
+    #[serde(with = "key")]
     pub dst: PathBytes,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<DeclaredKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_hash: Option<crate::hashing::Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
     /// The size the mapping gives for the source, and S3's modification
     /// time for it in Unix seconds. A copy between buckets plans from them.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s3_last_modified: Option<i64>,
+}
+
+// Only service-to-service copies serialize the parsed entry. Both paths
+// have passed the storage key checks, so they can travel as JSON strings.
+mod key {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?)
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        Ok(String::deserialize(d)?.into_bytes())
+    }
 }
 
 /// The manifest's `kind` field: disambiguation of the request, not a
 /// precondition. A mismatch fails that entry the way a missing source does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DeclaredKind {
     File,
     Dir,
@@ -341,6 +360,20 @@ pub(crate) fn parsed_manifest(
 pub(crate) enum MappingInput {
     Path(Vec<u8>),
     Descriptor(crate::cli::InputFd),
+    /// Validated entries on the session with the machine running the
+    /// command. The digest distinguishes named inputs for resume.
+    Remote([u8; 32]),
+}
+
+impl MappingInput {
+    pub(crate) fn checkpoint_key(&self) -> &[u8] {
+        match self {
+            Self::Descriptor(_) => b"-",
+            Self::Path(path) if path == b"-" => b"./-",
+            Self::Path(path) => path,
+            Self::Remote(key) => key,
+        }
+    }
 }
 
 /// Reuse an already validated in-process mapping without a JSON round trip.
@@ -357,6 +390,7 @@ pub(crate) fn read_input(args: &crate::cli::Args) -> Result<Vec<u8>> {
     use std::io::Read;
     let input = args.mapping.input.as_ref().context("missing mapping")?;
     let path = match input {
+        MappingInput::Remote(_) => bail!("a remote storage mapping needs its signing session"),
         MappingInput::Descriptor(fd) => {
             return fd
                 .read()

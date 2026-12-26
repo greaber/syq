@@ -2015,8 +2015,8 @@ pub(crate) fn run_storage(
     let server_is_destination = dst.is_ssh_server();
     if crate::data_path::storage_engine(args).is_some() {
         anyhow::ensure!(
-            args.mapping.input.is_none() && args.mapping.parsed.is_none(),
-            "cannot delegate a streaming storage mapping to a remote helper"
+            args.mapping.contents.is_none() && args.mapping.parsed.is_none(),
+            "a remote storage mapping needs its original input"
         );
         return run_remote(args, srcs, dst, false, results);
     }
@@ -2069,6 +2069,9 @@ fn run_remote(
         )?;
     }
     let remote_helper = crate::data_path::storage_engine(args);
+    // The source operand of a mapping is only its base. Pass the
+    // selection on the private session, never that placeholder alone.
+    let remote_mapping = remote_helper.is_some() && args.mapping.input.is_some();
     let coordinator =
         remote_helper
             .as_ref()
@@ -2340,7 +2343,7 @@ fn run_remote(
         peer_login_user: peer_login_user.as_deref(),
         peer_connection_host: peer_connection_host.as_deref(),
         destination_path: restricted_destination_path.as_deref(),
-        mapping: args.mapping.contents.is_some(),
+        mapping: remote_mapping || args.mapping.contents.is_some(),
         sources_on_input: None,
         storage,
     };
@@ -2535,7 +2538,7 @@ fn run_remote(
         ))
     };
     let mut remote_cmd = coordinator_command(command.clone())?;
-    let mut command_sources = if args.mapping.contents.is_some() {
+    let mut command_sources = if command.mapping {
         CommandSources::OnInput
     } else {
         CommandSources::Listed(srcs.len(), sources_kept_on_command_line(args))
@@ -2754,6 +2757,7 @@ fn run_remote(
             });
         let input = stdin.map(|mut stdin| {
             let mapping = args.mapping.contents.clone();
+            let selection = remote_mapping.then(|| (Box::new(args.clone()), results.clone()));
             let entry_key = entry_key.clone().filter(|_| path.is_none());
             let directive = directive.clone();
             let sources = sources_input.clone();
@@ -2807,9 +2811,15 @@ fn run_remote(
                             }
                         }
                         if let Some(source) = source {
+                            let selection = match selection {
+                                Some((args, results)) => Some(crate::destination::storage::Selection {
+                                    requests: session.requests.try_clone()?, args, results,
+                                }),
+                                None => None,
+                            };
                             crate::destination::storage::serve_relay(
-                                &mut session, signer, source, headers, write_headers,
-                                source_headers.expect("a relay has two services"), rates
+                                &mut session, signer, source, (headers, write_headers),
+                                source_headers.expect("a relay has two services"), rates, selection
                             )
                         } else {
                             crate::destination::storage::serve_started_copy(
@@ -2956,7 +2966,16 @@ fn run_remote(
         )),
     };
     let mut code = outcome?;
-    if let Some(relay) = relay {
+    if let Some(mut relay) = relay {
+        // The helper reports the stopped copy. Only this machine can
+        // report the input error that stopped it, including a local path.
+        if remote_mapping {
+            let errors = relay.errors();
+            if let Some(terminal) = &mut relay.coordinator_terminal {
+                terminal.errors = errors;
+                terminal.settle(&["errors"]);
+            }
+        }
         code = settle(
             relay,
             Settlement {
@@ -3355,12 +3374,23 @@ fn follow(args: &mut Args, session: Option<std::os::unix::net::UnixStream>) -> R
     if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
         return Err(std::io::Error::last_os_error()).context("replace standard input");
     }
-    if matches!(
-        args.mapping.input,
-        Some(crate::mapping::MappingInput::Descriptor(
-            crate::cli::InputFd(0)
-        ))
-    ) {
+    // A copy between storage services reads the selection alongside
+    // signatures, after the marker and the exact-build check. Reading a
+    // zero-byte ordinary manifest here would silently drop the selection.
+    let storage_mapping = session.is_some()
+        && args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|s| s.route.is_relay());
+    if !storage_mapping
+        && matches!(
+            args.mapping.input,
+            Some(crate::mapping::MappingInput::Descriptor(
+                crate::cli::InputFd(0)
+            ))
+        )
+    {
         let mut contents = Vec::new();
         (&mut input)
             .take(manifest_bytes)

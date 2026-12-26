@@ -487,16 +487,30 @@ lists no source at all.
 
 ### Copy a mapping between buckets
 
-A copy between buckets reads its [mapping](mappings.md) while it copies, from
-a file or from an open descriptor (`--mapping-fd 0` for stdin). The memory
-it uses does not grow with the mapping's length. Syq sends no listing request
-to the source bucket.
+Most copies between buckets read their [mapping](mappings.md) while they
+copy, from a file or from an open descriptor (`--mapping-fd 0` for stdin).
+Their memory use stays bounded as the mapping grows. Some modes, including
+`--into-new`, need the whole mapping in memory, as described below.
+Syq sends no listing request to the source bucket.
 
 The machine where you start a copy between services reads the mapping.
-If you name helpers, include `--data-via .` where this machine appears
-in the path. For example, `--data-via west --data-via . --data-via east`
-reads through `west` and writes through `east`. A path entirely on other
-machines can't take a mapping between services.
+It can send the entries to a helper while signing for both services.
+For example, with two configured storage prefixes, you can run
+
+```sh
+syq cp --from weststore://bucket --root photos --mapping picks.ndjson \
+  --data-via west --data-via east --to eaststore://backup --into chosen
+```
+
+Here `west` plans the copy and reads the objects. It sends their contents
+to `east` for upload. Keep the machine where you started syq connected.
+Include `--data-via .` between the helpers to have that machine plan the
+copy and carry the object data too.
+
+Use helpers you trust. The [signing limits](security.md#storage-authorization)
+cover all of `photos` for reading and all of `chosen` for reading and writing,
+including keys absent from `picks.ndjson`. A bucket without a path gives
+access to the whole bucket on that side.
 
 Give each entry its object's `size` and no `kind`, and syq plans the copy
 from the mapping alone; any other entry costs an extra HEAD request. `--where`

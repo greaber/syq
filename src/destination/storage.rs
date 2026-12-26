@@ -4,7 +4,9 @@
 use super::*;
 use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
 
+mod mapping;
 mod relay;
+pub(crate) use mapping::Selection;
 pub(crate) use relay::Relay;
 
 #[derive(Serialize, Deserialize)]
@@ -12,12 +14,16 @@ enum SigningRequest {
     Sign(Vec<Unsigned>),
     /// Only on a private session for a relay between services.
     SignSource(Vec<Unsigned>),
+    /// The plan has made room for another group of mapping entries.
+    More,
     Finish,
 }
 #[derive(Serialize, Deserialize)]
 enum SigningReply {
     Configuration(Configuration),
     Signed(Vec<String>),
+    Mapping(Vec<crate::s3::MappingRecord>),
+    MappingFailed,
     Finished,
     Error(String),
 }
@@ -105,10 +111,10 @@ pub(crate) fn serve_relay(
     stream: &mut (impl Read + Write),
     destination: &Signer,
     source: &Signer,
-    headers: Vec<(String, String)>,
-    write_headers: Vec<(String, String)>,
+    (headers, write_headers): (Headers, Headers),
     source_headers: Vec<(String, String)>,
     rates: (u64, u64),
+    selection: Option<Selection>,
 ) -> Result<Option<String>> {
     write_message(
         stream,
@@ -128,8 +134,17 @@ pub(crate) fn serve_relay(
             write_headers: Vec::new(),
         },
     )?;
-    serve(stream, destination, Some(source), || false)
+    // Both ends must agree that this is a mapping. The server needs a
+    // stable name for resume, but not the path on this machine.
+    let key = selection
+        .as_ref()
+        .map(|s| *blake3::hash(s.args.mapping.input.as_ref().unwrap().checkpoint_key()).as_bytes());
+    write_message(stream, &key)?;
+    let inputs = selection.map(mapping::Inputs::start).transpose()?;
+    serve(stream, destination, Some(source), inputs, || false)
 }
+
+type Headers = Vec<(String, String)>;
 
 /// How long a receiving machine may send nothing while it owes answers to
 /// signing requests before the copy treats it as gone.
@@ -168,6 +183,7 @@ pub(crate) fn relay_started_copy(
                     let (answers, last) = match &request {
                         SigningRequest::Sign(requests) => (requests.len() as u64, false),
                         SigningRequest::SignSource(_) => bail!("unexpected second storage service"),
+                        SigningRequest::More => bail!("unexpected storage mapping request"),
                         SigningRequest::Finish => (1, true),
                     };
                     owed.fetch_add(answers, Ordering::AcqRel);
@@ -199,7 +215,11 @@ pub(crate) fn relay_started_copy(
                 let answers = match &reply {
                     SigningReply::Signed(urls) => urls.len() as u64,
                     SigningReply::Finished | SigningReply::Error(_) => 1,
-                    SigningReply::Configuration(_) => bail!("invalid storage signing response"),
+                    SigningReply::Configuration(_)
+                    | SigningReply::Mapping(_)
+                    | SigningReply::MappingFailed => {
+                        bail!("invalid storage signing response")
+                    }
                 };
                 anyhow::ensure!(
                     owed.fetch_sub(answers, Ordering::AcqRel) >= answers,
@@ -429,13 +449,14 @@ pub(crate) fn serve_signing(
     signer: &Signer,
     receiving_stopped: impl Fn() -> bool,
 ) -> Result<Option<String>> {
-    serve(stream, signer, None, receiving_stopped)
+    serve(stream, signer, None, None, receiving_stopped)
 }
 
 fn serve(
     stream: &mut (impl Read + Write),
     destination: &Signer,
     source: Option<&Signer>,
+    mut mapping: Option<mapping::Inputs>,
     receiving_stopped: impl Fn() -> bool,
 ) -> Result<Option<String>> {
     loop {
@@ -446,7 +467,12 @@ fn serve(
             !receiving_stopped(),
             "storage authorization cancelled during preparation"
         );
-        let (signer, requests) = match read_message(stream)? {
+        let next = match mapping.as_mut() {
+            Some(inputs) => inputs.next(stream)?,
+            None => read_message(stream)?,
+        };
+        let (signer, requests) = match next {
+            SigningRequest::More => bail!("unexpected storage mapping request"),
             SigningRequest::Sign(requests) => (destination, requests),
             SigningRequest::SignSource(requests) => (
                 source.context("unexpected second storage service")?,

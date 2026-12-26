@@ -240,8 +240,23 @@ pub(crate) fn attach(args: &mut crate::cli::Args) -> Result<()> {
         service.headers = headers;
         // Both openings arrived on the same connection. Keep a single
         // reader for all subsequent replies and select the grant per batch.
-        drop(reader.state.get_mut().unwrap().connection.take());
-        let relay = authorization.relay()?;
+        let mut session = reader
+            .state
+            .get_mut()
+            .unwrap()
+            .connection
+            .take()
+            .context("missing storage signing session")?;
+        let mapping: Option<[u8; 32]> = crate::destination::read_message(&mut session)?;
+        drop(session);
+        match (&args.mapping.input, mapping) {
+            (None, None) => {}
+            (Some(crate::mapping::MappingInput::Descriptor(crate::cli::InputFd(0))), Some(key)) => {
+                args.mapping.input = Some(crate::mapping::MappingInput::Remote(key));
+            }
+            _ => anyhow::bail!("storage mapping does not match the requested copy"),
+        }
+        let relay = authorization.relay(mapping.is_some())?;
         authorization.pair = Some((relay.clone(), false));
         reader.pair = Some((relay, true));
         args.storage.source_authorization = Some(Arc::new(reader));
@@ -412,6 +427,50 @@ mod tests {
         assert!(!permits(&writer, Unsigned::new("GET", "input/x")));
         assert!(permits(&writer, Unsigned::new("PUT", "output/x")));
     }
+    #[test]
+    fn a_mapped_relay_uses_the_two_command_roots_for_signing() {
+        let args = command(&[
+            "cp",
+            "--from",
+            "first://same",
+            "--root",
+            "in",
+            "--mapping-fd",
+            "0",
+            "--data-via",
+            "west",
+            "--data-via",
+            "east",
+            "--to",
+            "second://same",
+            "--into",
+            "out",
+            "--s3-profile",
+            "first=one",
+            "--s3-profile",
+            "second=two",
+            "--s3-endpoint",
+            "first=https://first.example",
+            "--s3-endpoint",
+            "second=https://second.example",
+        ]);
+        let (writer, reader) =
+            Authority::for_copy(&args, args.storage.options.as_ref().unwrap()).unwrap();
+        let read = reader.unwrap().request;
+        let write = writer.request;
+        assert!(permits(&read, Unsigned::new("GET", "in/a")));
+        assert!(!permits(&read, Unsigned::new("PUT", "in/a")));
+        assert!(!permits(&read, Unsigned::new("HEAD", "input/a")));
+        assert!(!permits(&read, Unsigned::new("GET", "out/a")));
+        assert!(!permits(&read, list("")));
+        assert!(permits(&write, list("out/")));
+        assert!(permits(&write, Unsigned::new("GET", "out/b")));
+        assert!(permits(&write, Unsigned::new("PUT", "out/b")));
+        assert!(!permits(&write, Unsigned::new("PUT", "outside/b")));
+        assert!(!permits(&write, Unsigned::new("GET", "in/a")));
+        assert!(!permits(&write, Unsigned::new("DELETE", "out/b")));
+    }
+
     const UPLOAD: &[&str] = &[
         "cp",
         "--from",
