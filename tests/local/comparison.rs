@@ -795,14 +795,12 @@ fn mapping_is_checked_before_connecting_and_names_cannot_escape() {
     run(&t, &args, 2);
     let follow = [&args[..], &["--follow", "--compare", "hash"]].concat();
     run(&t, &follow, 0);
-    for (src, dst) in [("link/file", "file"), ("file", "link/file")] {
+    for (src, dst, expected) in [
+        ("link/file", "file", "only-right\tfile\n"),
+        ("file", "link/file", "only-left\tlink/file\n"),
+    ] {
         write(&t.path("mapping"), entry_line(src, dst, None).as_bytes());
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(&follow)
-            .current_dir(&t.0)
-            .run()
-            .unwrap();
-        assert!(matches!(out.status.code(), Some(1 | 2)), "{out:?}");
+        assert_eq!(run(&t, &follow, 1).stdout, expected.as_bytes());
     }
     write(
         &t.path("mapping"),

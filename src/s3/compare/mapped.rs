@@ -80,7 +80,7 @@ impl Mapped {
             let scan = &scan;
             async move {
                 let Some(object) = self.entries.get(name.path) else {
-                    return Ok(Lookup::Missing);
+                    return Ok::<_, anyhow::Error>(Lookup::Missing);
                 };
                 let object = object.as_ref().map_err(|why| {
                     anyhow::anyhow!("{}: {why}", crate::output::display_name(name.path))
@@ -91,12 +91,30 @@ impl Mapped {
                 Ok(row.map_or(Lookup::Excluded, Lookup::Found))
             }
         };
-        self.runtime.block_on(
-            stream::iter(names)
+        // A declared kind or a selection can require a HEAD before we know
+        // which pairs need contents. Keep distinct kind assertions separate.
+        let mut positions = HashMap::new();
+        let mut unique = Vec::new();
+        let order: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let key = (name.path, name.kind.map(|kind| kind.label()));
+                *positions.entry(key).or_insert_with(|| {
+                    unique.push(name);
+                    unique.len() - 1
+                })
+            })
+            .collect();
+        let rows: Vec<_> = self.runtime.block_on(
+            stream::iter(unique)
                 .map(look)
                 .buffered(QUESTIONS)
                 .try_collect(),
-        )
+        )?;
+        if rows.len() == names.len() {
+            return Ok(rows);
+        }
+        Ok(order.into_iter().map(|i| rows[i].clone()).collect())
     }
 
     pub(crate) fn complete(&self, wanted: Vec<(&mut Entry, Details)>) -> Result<()> {

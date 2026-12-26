@@ -39,6 +39,7 @@ impl Name<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Lookup {
     Missing,
     Excluded,

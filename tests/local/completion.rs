@@ -465,6 +465,13 @@ fn diff_mapping_completes_the_local_input_and_only_compatible_options() {
         assert_completion_candidates(&t, &["syq", "diff", "--mapping-fd", "0", word], &[]);
     }
     assert_completion_candidates(&t, &["syq", "diff", "file", "--map"], &[]);
+    for word in ["--root", "--cwd", "--srcs-in"] {
+        assert_completion_candidates(
+            &t,
+            &["syq", "diff", "--from", "s3://bucket/photos", word],
+            &[],
+        );
+    }
     assert_completion_candidates(
         &t,
         &["syq", "diff", "--mapping", "pairs.jsonl", "--int"],

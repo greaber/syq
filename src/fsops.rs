@@ -1074,8 +1074,20 @@ impl SourceScanRoot {
             validate_relative_path(path)?;
             anyhow::ensure!(!path.is_empty(), "empty mapping path");
             let relative = join(&self.relative, path);
-            let found = strict_stat_with_parent(&self.root, parent, &relative)
-                .with_context(|| format!("inspect {}", crate::output::display_name(path)))?;
+            let found = match strict_stat_with_parent(&self.root, parent, &relative) {
+                // We never follow links. Opening a symlink as a parent
+                // directory can report ELOOP or ENOTDIR depending on the OS.
+                Err(error)
+                    if path.contains(&b'/')
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP)) =>
+                {
+                    None
+                }
+                result => result
+                    .with_context(|| format!("inspect {}", crate::output::display_name(path)))?,
+            };
             Ok(found.map(|mut entry| {
                 entry.path = path.clone();
                 entry

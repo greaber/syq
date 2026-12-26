@@ -1103,7 +1103,7 @@ fn repeated_mapped_s3_sources_share_content_reads() {
     for dst in ["first", "second", "third"] {
         std::os::unix::fs::symlink("target", dir.path().join(dst)).unwrap();
         let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
-        let row = serde_json::json!({"src":path("dir/blob"),"dst":path(dst)});
+        let row = serde_json::json!({"src":path("dir/blob"),"dst":path(dst),"kind":"symlink"});
         pairs.push_str(&format!("{row}\n"));
     }
     std::fs::write(dir.path().join("pairs"), pairs).unwrap();
