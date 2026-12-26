@@ -701,6 +701,66 @@ fn prune_refuses_a_source_that_is_mounted_in_two_places_of_the_destination() {
     }
 }
 
+/// Files that stay where the copy has directories are no names of one directory.
+#[test]
+fn prune_removes_another_link_of_files_that_are_in_the_way_of_directories() {
+    for option in ["--prune", "--prune-before"] {
+        let t = Tmp::new();
+        write(&t.path("src/m/one"), b"one");
+        write(&t.path("src/n/two"), b"two");
+        write(&t.path("dst/src/m"), b"file");
+        for link in ["dst/src/n", "dst/src/old"] {
+            fs::hard_link(t.path("dst/src/m"), t.path(link)).unwrap();
+        }
+        let args = [option, "--if-exists=keep", "src", "--into", "dst"];
+        let out = syq_cp_in(&t.path(""), &args, None);
+        assert!(out.status.success(), "{option}: {out:?}");
+        let left = ["m", "n", "old"].map(|name| t.path("dst/src").join(name).exists());
+        assert_eq!(left, [true, true, false], "{option}: {out:?}");
+    }
+}
+
+/// Syq looks up the copy's directories that no walk came across. If it may not, as in
+/// `closed`, what the walks found of a source still counts, whichever found it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_source_is_noticed_even_if_a_directory_of_the_copy_cannot_be_looked_up() {
+    for place in ["dst/one/m", "dst/two/m"] {
+        let t = Tmp::new();
+        let sources = [
+            "src/one/file",
+            "src/two/file",
+            "src/two/inner/only",
+            "src/zero/closed/sub/file",
+        ];
+        for path in sources {
+            write(&t.path(path), path.as_bytes());
+        }
+        // This is judged first, and then something is looked up.
+        write(&t.path("dst/one/old"), b"extra");
+        fs::create_dir_all(t.path(place)).unwrap();
+        fs::create_dir_all(t.path("dst/zero/closed/sub")).unwrap();
+        let closed = t.path("dst/zero/closed");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let args = [
+            "cp",
+            "--prune-before",
+            "--widen-dirs=none",
+            "src/one",
+            "src/two",
+            "src/zero",
+            "--into",
+            "dst",
+        ];
+        let out = plain_syq_with_mounts(&t, &[("src/two/inner", place)], &args);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(out) = out else {
+            return;
+        };
+        assert_refused_for_a_mounted_source(&t, &out, place, &sources);
+    }
+}
+
 /// Several directories are searched together for what to prune. If that fails in
 /// one, what was found in those before it still counts: the copy must not go on
 /// and overwrite a source.

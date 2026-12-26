@@ -744,7 +744,6 @@ impl Engine {
     }
 }
 
-// Missing ancestors are expected for dry runs and --only-existing copies.
 /// What a claim leads to, if anything: it can be beneath what is no directory here.
 fn claimed_entry(root: &Root, path: &[u8]) -> Result<Option<RootMetadata>> {
     match root.metadata_optional(&RelativePath::new(path)?) {
@@ -753,6 +752,7 @@ fn claimed_entry(root: &Root, path: &[u8]) -> Result<Option<RootMetadata>> {
     }
 }
 
+// Missing ancestors are expected for dry runs and --only-existing copies.
 pub(super) fn metadata_optional(root: &Root, path: &RelativePath) -> Result<Option<RootMetadata>> {
     match root.metadata_optional(path) {
         Err(error)

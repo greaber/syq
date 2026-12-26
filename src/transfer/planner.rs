@@ -508,7 +508,7 @@ impl<'a> Directories<'a> {
         dst_root: &'a PathBytes,
         claims: &'a std::collections::HashMap<PathBytes, Claim>,
     ) -> Result<()> {
-        if std::mem::replace(&mut self.complete, true) {
+        if self.complete {
             return Ok(());
         }
         let claimed = claims.iter().filter(|(_, claim)| **claim == Claim::Dir);
@@ -527,7 +527,11 @@ impl<'a> Directories<'a> {
             let paths = unmet.iter().copied().cloned().collect();
             let found = inspect_destination_paths(conn, paths, "inspect the copy's directories")?;
             let found = unmet.into_iter().zip(found);
-            let found = found.filter_map(|(name, entry)| entry.map(|it| ((it.dev, it.ino), name)));
+            // Under --if-exists=keep, there can be a file instead.
+            let found = found.filter_map(|(name, entry)| {
+                let directory = entry.filter(|entry| entry.kind == Kind::Dir);
+                directory.map(|entry| ((entry.dev, entry.ino), name))
+            });
             self.names.extend(found);
             self.names.sort_unstable();
         }
@@ -542,6 +546,7 @@ impl<'a> Directories<'a> {
             let sizes = [names.len() as u32];
             Ok(super::lookalikes::judge_names(conn, names, &sizes)?[0])
         })?;
+        self.complete = true;
         Ok(())
     }
 
@@ -6567,9 +6572,9 @@ impl Planner<'_> {
             if walk.entries.is_empty() {
                 continue;
             }
-            directories.complete(&mut *self.dst, &self.dst_root, walk.seen)?;
+            let completed = directories.complete(&mut *self.dst, &self.dst_root, walk.seen);
             // What any claim leads to stays then, whatever its name is here.
-            walk.reaches_all = directories.have_others_in(&walk, &root);
+            walk.reaches_all = completed.is_err() || directories.have_others_in(&walk, &root);
             if directories.unnumbered {
                 walk.unmatched = walk.seen.keys().collect();
             }
@@ -6578,6 +6583,11 @@ impl Planner<'_> {
                 for extra in &walk.entries {
                     refuse_pruning_source(&source_paths, &root, &extra.path)?;
                 }
+            }
+            if let Err(error) = completed {
+                // Nor may that hide what the other walks found of a source.
+                failure.get_or_insert(error);
+                continue;
             }
             if self.opts.may_suggest_directory_access() {
                 access_candidates.extend(
