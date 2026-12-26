@@ -2383,7 +2383,10 @@ fn reject_detached_dash(option: &[u8]) -> Result<()> {
 
 /// Decode the base64 path operands of a delegated remote-to-remote argv
 /// back into raw bytes (see --delegated-operands-b64).
-fn decode_delegated_operands(copy: &mut NativeCopyFields) -> Result<()> {
+fn decode_delegated_operands(
+    copy: &mut NativeCopyFields,
+    matches: &clap::ArgMatches,
+) -> Result<()> {
     fn decode_one(value: &mut OsString) -> Result<()> {
         use anyhow::Context as _;
         use base64::Engine as _;
@@ -2409,8 +2412,15 @@ fn decode_delegated_operands(copy: &mut NativeCopyFields) -> Result<()> {
     for value in copy.placements_mut().into_iter().flatten() {
         decode_one(value)?;
     }
-    for directory in &mut copy.operational.snapshots.link_dest {
-        decode_one(directory.as_mut_os_string())?;
+    // SYQ_CP_OPTIONS on the coordinator can supply literal --link-dest
+    // paths. They precede the marker that starts the delegated arguments.
+    let marker = matches.index_of("delegated_operands_b64").unwrap();
+    if let Some(indices) = matches.indices_of("link_dest") {
+        for (index, directory) in indices.zip(&mut copy.operational.snapshots.link_dest) {
+            if index > marker {
+                decode_one(directory.as_mut_os_string())?;
+            }
+        }
     }
     Ok(())
 }
@@ -3052,7 +3062,7 @@ fn parse_native_copy_with_env(
                 && parsed.copy.operational.ignore_from_fd.is_empty(),
             "a delegated copy takes mapping input only on --mapping-fd 0 and ignore rules as --ignore"
         );
-        decode_delegated_operands(&mut parsed.copy)?;
+        decode_delegated_operands(&mut parsed.copy, &matches)?;
     }
     // Copy selectors drop a trailing slash, which would turn the marker key
     // `reports/` into the object `reports` under the pinned version.

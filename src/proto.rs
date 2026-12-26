@@ -2102,7 +2102,9 @@ pub(crate) struct SnapshotLink {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct SnapshotPlan {
-    pub size: u64,
+    pub source: FileFingerprint,
+    /// File identities alone are comparable at matching endpoints.
+    pub same_machine: bool,
     pub source_time: (i64, u32),
     pub meta: Meta,
     pub flags: u8,
@@ -2114,8 +2116,6 @@ pub(crate) struct SnapshotPlan {
     /// A link also needs equal contents; `hash` is the source's, once read.
     pub hash_required: bool,
     pub hash: Option<crate::hashing::Digest>,
-    /// The source file's identity, when it is on this machine: never linked.
-    pub source: Option<(u64, u64)>,
 }
 
 /// What `TrySnapshots` or `PublishSnapshots` found.

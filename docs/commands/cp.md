@@ -344,10 +344,18 @@ would get. Attributes your account can't read, such as `trusted.*` attributes
 without root, aren't compared. When both paths are local or use the same
 SSH login and host, syq makes a separate copy if the snapshot file is the
 source file itself.
+If the same files are accessible through different logins or mounts, keep
+your source separate from the earlier snapshot. Syq cannot always tell
+that two paths on different hosts name the same file.
 
 Each `--link-dest` directory is on the destination machine. Over SSH,
 quote `'~/snapshots/yesterday'` to use the remote account's home directory.
-The destination must run Linux for `--dedupe`.
+The destination must run Linux for `--dedupe`. If you select a coordinator
+with `--syq-path` or `--no-bootstrap` for a copy between servers, use a
+version that supports SSH snapshots.
+With `--dedupe`, syq finishes files that have earlier versions individually
+so it can try sharing their contents. This can slow down copies of many
+small changed files over SSH.
 
 A symlink in a `--link-dest` path is followed only with `--follow-dst` or
 `--follow`, as in the destination path, and symlinks inside the earlier

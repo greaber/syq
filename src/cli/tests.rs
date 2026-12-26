@@ -50,6 +50,28 @@ fn environment_options_follow_the_command_name_and_precede_argv() {
 }
 
 #[test]
+fn coordinator_keeps_snapshot_directories_from_its_environment_literal() {
+    let options = EnvironmentOptions(vec![(
+        "cp",
+        "--link-dest=c3Jj --link-dest='old files'".into(),
+    )]);
+    let mut cp = argv(&[
+        "syq",
+        "cp",
+        "--delegated-operands-b64",
+        "--src=c3Jj",
+        "--into=ZHN0",
+        "--delegated-link-dest=b2xk",
+    ]);
+    options.insert(&mut cp).unwrap();
+    let parsed = parse_native_copy(&cp[2..]).unwrap();
+    assert_eq!(
+        parsed.copy_policy.snapshots.link_dest,
+        ["c3Jj", "old files", "old"].map(std::path::PathBuf::from)
+    );
+}
+
+#[test]
 fn environment_options_keep_quoting_and_reject_unbalanced_quotes() {
     let options = EnvironmentOptions(vec![("rm", OsString::from("--cwd 'my dir'"))]);
     let mut rm = argv(&["syq", "rm", "old"]);
@@ -3265,6 +3287,10 @@ mod coordinator_argv_roundtrip {
 
         // Verify short flags emitted for dry-run / quiet / verbose.
         assert_eq!(saw_short_flags, BTreeSet::from(['n', 'q', 'v']));
+
+        // Only use the spelling that older coordinators will refuse.
+        assert!(emitted_longs.remove("delegated-link-dest"));
+        assert!(emitted_longs.insert("link-dest".to_owned()));
 
         // Verify every long option on `NativeCopyCommand` is accounted for:
         // either emitted by `coordinator_arguments` above, or explicitly

@@ -1781,9 +1781,12 @@ pub(crate) fn coordinator_arguments(
             remote.push("--follow-dst".into());
         }
     }
+    // A coordinator selected with --syq-path or --no-bootstrap can be an
+    // older build. It must reject these words, not take the encoded bytes
+    // for literal local paths when it runs on the destination.
     for directory in &args.copy_policy.snapshots.link_dest {
         remote.push(format!(
-            "--link-dest={}",
+            "--delegated-link-dest={}",
             delegated_operand(directory.as_os_str().as_bytes())
         ));
     }

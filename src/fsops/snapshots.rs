@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 #[derive(Clone, Debug, Default, Parser)]
 pub(crate) struct Options {
     /// Link matching files from an earlier snapshot on the destination (up to 20 directories)
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", alias = "delegated-link-dest")]
     pub link_dest: Vec<PathBuf>,
     /// Share identical extents when a snapshot file cannot be hardlinked (Linux destination)
     #[arg(long, requires = "link_dest")]
@@ -80,7 +80,7 @@ pub(crate) fn configure(registration: SnapshotRegistration) -> Result<Vec<Snapsh
     let mut opened = Vec::with_capacity(directories.len());
     for path in &directories {
         let dir = if expand_home {
-            resolve(path)
+            resolve(&crate::transfer::clean_root(path))
         } else {
             PathBuf::from(OsStr::from_bytes(path))
         };
@@ -415,12 +415,18 @@ impl FsOps {
         directory: &mut Option<HeldParent>,
     ) -> Result<Option<Candidate>> {
         let before = root_metadata_from_std(metadata)?;
-        if before.len != plan.size
+        // A server can be reached by two different names or even be the
+        // invoking machine. Device and inode numbers can coincide between
+        // machines, so in that case also require an exact change time
+        // match before passing over a possible link to the source itself.
+        let source = plan.source;
+        let may_be_source = (source.dev, source.ino) == (before.dev, before.ino)
+            && (plan.same_machine
+                || (source.ctime, source.ctime_nsec) == (before.ctime, before.ctime_nsec));
+        if before.len != source.len
             || (before.mtime, before.mtime_nsec) != plan.source_time
             || (before.mtime, before.mtime_nsec) != (plan.meta.mtime, plan.meta.mtime_nsec)
-            // The source itself, named as its own earlier snapshot: a link
-            // would let edits to the source change the copy.
-            || plan.source == Some((before.dev, before.ino))
+            || may_be_source
         {
             return Ok(None);
         }

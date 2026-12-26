@@ -354,7 +354,7 @@ fn ssh_push_checks_snapshot_paths_on_the_destination_before_writing() {
     // An ordinary small upload can finish entirely on the control connection.
     // It too must first look for a matching snapshot file.
     fs::remove_file(tree.path("remote-home/today/item")).unwrap();
-    assert_output_ok(&push("~/old", &[]));
+    assert_output_ok(&push("~//old", &[]));
     assert_eq!(
         inode(&tree, "remote-home/today/item"),
         inode(&tree, "remote-home/old/item")
@@ -392,6 +392,40 @@ fn ssh_push_checks_dedupe_support_at_the_destination() {
         );
         assert!(!tree.path("remote-home/today").exists());
     }
+}
+
+#[test]
+fn ssh_push_does_not_link_a_source_reached_through_another_login() {
+    let tree = Tmp::new();
+    fixture(&tree, "remote-home/old/a", b"match");
+    fs::hard_link(
+        tree.path("remote-home/old/a"),
+        tree.path("remote-home/old/b"),
+    )
+    .unwrap();
+    let output = remote_command(
+        &tree,
+        &["--no-tcp", "--link-dest=~/old", "--copy-metadata=hardlinks"],
+    )
+    .args([
+        "--srcs-in",
+        "remote-home/old",
+        "--to",
+        "host",
+        "--into",
+        "~/today",
+    ])
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(
+        inode(&tree, "remote-home/today/a"),
+        inode(&tree, "remote-home/today/b")
+    );
+    assert_ne!(
+        inode(&tree, "remote-home/today/a"),
+        inode(&tree, "remote-home/old/a")
+    );
 }
 
 #[test]

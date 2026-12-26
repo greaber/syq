@@ -92,12 +92,13 @@ impl Worker {
     }
 
     /// Whether an earlier snapshot no longer matters to how the file is
-    /// copied: there is none, or it has nothing to link. `--dedupe` still
-    /// has to share the finished file's contents with a snapshot file, which
-    /// only the per-file path does.
+    /// copied. Only the per-file path can share extents with an older
+    /// version, but a lookup that found no blocks leaves nothing to share.
     pub(super) fn past_snapshots(&self, jobs: &crate::sched::Jobs, idx: usize) -> bool {
         !self.opts.snapshots.enabled()
-            || (jobs.has_looked_up_snapshot(idx) && !self.opts.snapshots.dedupe)
+            || (jobs.has_looked_up_snapshot(idx)
+                && (!self.opts.snapshots.dedupe
+                    || !(jobs.has_older_snapshot(idx) || jobs.has_changed_snapshot(idx))))
     }
 
     /// Claim files near `idx`, link those with a match in a snapshot, and
