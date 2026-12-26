@@ -553,6 +553,114 @@ fn only_known_tiny_objects_with_compatible_headers_can_share() {
     });
 }
 
+#[tokio::test]
+async fn only_the_bounded_callback_prefix_can_share_a_ranged_get() {
+    let url = "https://example.test/a";
+    let range = |value: &str| {
+        Request::get(url)
+            .header("range", value)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let full = format!("bytes=0-{}", crate::descriptor_copy::batch::BYTES - 1);
+    assert!(!eligible(&range(&full)));
+    callback_request(async {
+        assert!(eligible(&range(&full)));
+        assert!(eligible(&range("bytes=0-0")));
+        assert!(!eligible(
+            &Request::get(url).body(SdkBody::empty()).unwrap()
+        ));
+        for value in [
+            "bytes=1-123",
+            "bytes=0-",
+            "bytes=0-16384",
+            "bytes=0-+1",
+            "bytes=0-2,5-9",
+        ] {
+            assert!(!eligible(&range(value)));
+        }
+        let mut multiple = range(&full);
+        multiple
+            .headers_mut()
+            .append("range", "bytes=1-2".parse().unwrap());
+        assert!(!eligible(&multiple));
+        let mut signed = range(&full);
+        signed
+            .headers_mut()
+            .insert("connection", "close".parse().unwrap());
+        assert!(!eligible(&signed));
+    })
+    .await;
+    assert!(!eligible(&range(&full)));
+}
+
+#[tokio::test]
+async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
+    let pools = Arc::new(Pools::new(Connect::new(Default::default(), None, false)));
+    let put = |n| {
+        Request::put("https://example.test/a")
+            .header("content-length", n)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    assert!(pools.choose(&put(4096)).is_none());
+    callback_request(async {
+        assert!(pools.choose(&put(0)).is_none());
+        assert!(pools.choose(&put(SMALL + 1)).is_none());
+        let turns = (0..64)
+            .map(|_| pools.choose(&put(4096)).unwrap())
+            .collect::<Vec<_>>();
+        assert!(turns[..INDEPENDENT].iter().all(|t| t.opening.is_none()));
+        assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), 8);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn callback_prefixes_share_http2_connections_with_buffered_uploads() {
+    let peer = Peer::start(100).await;
+    let first = peer.start_sharing().await;
+    let get = Request::get(&peer.url)
+        .header("range", "bytes=0-16383")
+        .body(SdkBody::empty())
+        .unwrap();
+    let prefix = callback_request(async {
+        peer.connector()
+            .call(HttpRequest::try_from(get).unwrap())
+            .await
+            .unwrap()
+    })
+    .await;
+    let put = Request::put(&peer.url)
+        .header("content-length", 4)
+        .body(SdkBody::from("body"))
+        .unwrap();
+    let uploaded = callback_request(async {
+        peer.connector()
+            .call(HttpRequest::try_from(put).unwrap())
+            .await
+            .unwrap()
+    })
+    .await;
+    let socket = |r: &HttpResponse| r.headers().get("socket").unwrap().to_owned();
+    assert_ne!(socket(&first), socket(&prefix));
+    assert!([socket(&first), socket(&prefix)].contains(&socket(&uploaded)));
+    peer.bodies.add_permits(3);
+    for r in [first, prefix] {
+        assert!(ByteStream::new(r.into_body())
+            .collect()
+            .await
+            .unwrap()
+            .into_bytes()
+            .is_empty());
+    }
+    let bytes = ByteStream::new(uploaded.into_body())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(bytes.to_vec(), b"body");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_limit_drop_after_submission_cannot_strand_a_put() {
     use tokio::io::AsyncWriteExt;

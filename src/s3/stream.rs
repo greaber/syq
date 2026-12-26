@@ -825,7 +825,8 @@ async fn upload(
         share,
         first_room,
     } = input;
-    let (input, first) = body.first(plan, slot.is_some(), &share, first_room).await?;
+    let batched = slot.is_some();
+    let (input, first) = body.first(plan, batched, &share, first_room).await?;
     check.add(&first)?;
     if unmeasured.is_some() && first.len() == size {
         plan.session
@@ -858,7 +859,7 @@ async fn upload(
                     let (metadata, checksum) = (&metadata, &checksum);
                     let body = ByteStream::from(first.clone());
                     async move {
-                        Ok(client
+                        let put = client
                             .put_object()
                             .set_metadata(metadata.clone())
                             .bucket(&options.bucket)
@@ -877,8 +878,12 @@ async fn upload(
                             .customize()
                             .config_override(client::upload_config())
                             .disable_payload_signing()
-                            .send()
-                            .await)
+                            .send();
+                        Ok(if batched {
+                            client::callback_request(put).await
+                        } else {
+                            put.await
+                        })
                     }
                 },
             )
@@ -1355,13 +1360,13 @@ async fn download(
     {
         let share = plan.session.window.enter();
         let room = share.room(SHORT as u64).await?;
-        let part = read_part(
+        let part = client::callback_request(read_part(
             client,
             plan,
             Object::First(&mut prepared),
             0..SHORT as u64,
             room,
-        )
+        ))
         .await?;
         // Release part memory before waiting for a callback. All the
         // callback slots might belong to uploads waiting for that memory.
@@ -1428,7 +1433,9 @@ async fn download(
         let share = plan.session.window.enter();
         // One reusable buffer size for small objects of every length.
         let room = share.room(SHORT as u64).await?;
-        let part = read_part(client, plan, Object::Known(&head), 0..size, room).await?;
+        let part =
+            client::callback_request(read_part(client, plan, Object::Known(&head), 0..size, room))
+                .await?;
         prefix = Bytes::copy_from_slice(&part);
     }
     let _slot = match callback {

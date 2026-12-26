@@ -101,6 +101,11 @@ mod relief;
 /// The bytes that a new connection usually sends in its first round trip.
 pub(super) const FIRST_TRIP: u64 = 14_600;
 
+/// Beyond a thousand simultaneous requests, grow a pipeline gradually.
+/// A direct callback batch can reach this point in one step if each
+/// connection can handle at least the square root of that many streams.
+pub(super) const PIPELINE_REQUESTS: usize = 1024;
+
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
 pub(super) const INITIAL_REQUESTS: usize = 32;
@@ -865,6 +870,9 @@ impl Window {
 }
 
 struct Control {
+    /// Where a busy callback batch can start once a direct connection
+    /// has proved it can carry many small requests.
+    callback_start: usize,
     /// Count only completed GETs throughout this batch, including
     /// after a step back or a refusal ends the larger increases.
     small_downloads: bool,
@@ -882,6 +890,7 @@ struct Control {
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
         Self {
+            callback_start: 0,
             small_downloads: false,
             helper_connections: None,
             max,
@@ -1002,6 +1011,28 @@ impl State {
             return;
         };
         if control.opening.is_some() {
+            return;
+        }
+        // A callback batch has no listing to tell how far away storage
+        // is. A successful request in about three round trips (TCP, TLS,
+        // request) on a new shared connection supplies that evidence.
+        // Only raise the initial limit. Later windows, refusals and
+        // retries still decide how much work the service can take.
+        let start = control.callback_start.min(control.max);
+        if start > limit
+            && self.active + 1 >= limit - limit / 8
+            && place.generation == self.generation
+            // A full prefix can be the start of a large transfer.
+            && permit.bytes.is_some_and(|bytes| bytes <= FIRST_TRIP)
+            && place.callback_round.is_some_and(|round| {
+                round >= HIGH_LATENCY && now.saturating_duration_since(started) <= 4 * round
+            })
+            && control.policy.reference.is_none()
+            && control.policy.growth == Growth::Double
+            && !control.policy.throttled
+        {
+            control.callback_start = 0;
+            self.changed(start, now);
             return;
         }
         let window = &mut control.window;
@@ -1298,6 +1329,7 @@ struct Place {
     /// of its own.
     accepted: bool,
     shared_read: bool,
+    callback_round: Option<Duration>,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1342,12 +1374,19 @@ pub(super) fn sends(method: &str) {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
         place.shared_read = false;
+        place.callback_round = None;
     });
 }
 
 /// This attempt got its answer while another request shared the connection.
 pub(super) fn shared_read() {
     let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().shared_read = true);
+}
+
+/// This attempt opened an HTTP/2 connection for a short callback.
+/// Wait for the caller to accept the complete body before using it.
+pub(super) fn callback_connection(round: Duration) {
+    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().callback_round = Some(round));
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1648,27 +1687,38 @@ impl Budget {
         &self,
         minimum: usize,
         ceiling: usize,
-        services: usize,
+        callbacks: Option<usize>,
         helper_connections: Option<usize>,
     ) {
         let (initial, gradual) = small_object_requests(false);
         self.start(initial.max(minimum), ceiling, |control| {
             control.policy.start(gradual);
-            control.policy.double_to = Some(1024 / services);
+            let services = if callbacks.is_some() { 1 } else { 2 };
+            control.policy.double_to = Some(PIPELINE_REQUESTS / services);
             control.helper_connections = helper_connections;
+            // A helper admits requests independently and can have a
+            // queue of its own. Only direct callbacks can skip doublings.
+            if let Some(objects) = callbacks.filter(|_| helper_connections.is_none()) {
+                control.callback_start = objects.min(PIPELINE_REQUESTS);
+            }
         });
     }
     /// The two services have independent request limits, but both can
     /// release a batch of signed work on the same helper at once.
     pub fn configure_signed_relay(&self, ceiling: usize) {
-        self.configure_pipeline(1, ceiling, 2, None);
+        self.configure_pipeline(1, ceiling, None, None);
     }
     /// Small callbacks share admission with large streams. Leave the
     /// multipart ceiling in place if that allows more requests.
     pub fn configure_callbacks(&self, objects: usize, helper_connections: Option<usize>) {
         let current = self.limit();
         if objects > current {
-            self.configure_pipeline(current, objects.max(self.capacity()), 1, helper_connections);
+            self.configure_pipeline(
+                current,
+                objects.max(self.capacity()),
+                Some(objects),
+                helper_connections,
+            );
         }
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
@@ -1826,6 +1876,7 @@ impl Budget {
             since: now,
             accepted: false,
             shared_read: false,
+            callback_round: None,
             refusals: 0,
             apart: None,
             kind: Default::default(),

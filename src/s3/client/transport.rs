@@ -51,7 +51,7 @@ mod multiplex;
 mod pool;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
-pub(in crate::s3) use multiplex::whole_object;
+pub(in crate::s3) use multiplex::{callback_request, whole_object};
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -176,6 +176,7 @@ pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Out
 pub(super) enum Pool {
     Usual,
     Small,
+    Callback,
     Apart,
     Fresh,
 }
@@ -186,6 +187,8 @@ impl Pool {
             Self::Fresh
         } else if APART.try_with(|()| ()).is_ok() {
             Self::Apart
+        } else if multiplex::callback() {
+            Self::Callback
         } else if multiplex::small_object() {
             Self::Small
         } else {

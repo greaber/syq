@@ -2432,6 +2432,72 @@ async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_full_callback_batch_can_use_a_distant_http2_service_right_away() {
+    let ms = Duration::from_millis;
+    for (round, elapsed, bytes, ceiling, helper, active, expected) in [
+        (150, 450, Some(4096), 4096, None, 64, 1024),
+        (150, 450, Some(4096), 300, None, 64, 300),
+        (150, 450, Some(4096), 17, None, 17, 17),
+        (150, 450, Some(4096), 4096, Some(500), 64, 64),
+        (1, 3, Some(4096), 4096, None, 64, 64),
+        (150, 800, Some(4096), 4096, None, 64, 64),
+        (150, 450, Some(4096), 4096, None, 32, 64),
+        (150, 450, None, 4096, None, 64, 64),
+        (150, 450, Some(PATH_BUFFER), 4096, None, 64, 64),
+    ] {
+        let budget = new_budget(None, Some(ceiling));
+        budget.configure_callbacks(4096, helper);
+        let mut batch = Vec::new();
+        for _ in 0..active {
+            batch.push(budget.acquire().await);
+        }
+        let mut first = batch.pop().unwrap();
+        tokio::time::advance(ms(elapsed)).await;
+        first.run(async { callback_connection(ms(round)) }).await;
+        answer(&first, 200);
+        if let Some(size) = bytes {
+            first.completed(size);
+        }
+        drop(first);
+        assert_eq!(
+            budget.limit(),
+            expected,
+            "{round} {elapsed} {bytes:?} {ceiling} {helper:?} {active}"
+        );
+        assert_eq!(budget.room(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_or_another_requests_refusal_prevents_a_callback_jump() {
+    for refused in [false, true] {
+        let budget = new_budget(None, None);
+        budget.configure_callbacks(4096, None);
+        let mut batch = Vec::new();
+        for _ in 0..budget.limit() {
+            batch.push(budget.acquire().await);
+        }
+        tokio::time::advance(Duration::from_millis(450)).await;
+        let mut first = batch.pop().unwrap();
+        first
+            .run(async {
+                sends("PUT");
+                callback_connection(Duration::from_millis(150));
+                if refused {
+                    answer(&batch[0], 503);
+                } else {
+                    sends("PUT");
+                }
+            })
+            .await;
+        answer(&first, 200);
+        first.completed(4096);
+        drop(first);
+        assert!(budget.limit() <= OBJECT_PARTS);
+    }
+}
+
 async fn callback_wave(budget: &Arc<Budget>, elapsed: Duration) {
     let mut reads = Vec::new();
     for _ in 0..budget.limit() {
