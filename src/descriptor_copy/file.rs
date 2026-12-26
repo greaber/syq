@@ -573,13 +573,11 @@ impl FileSession {
                 );
                 if let Some(destination) = &stream.destination {
                     // All workers, including separate logins, have finished.
-                    // Reclaim gaps only if this stage is going to be published.
-                    let finish_sparse = || -> Result<()> {
-                        if destination.sparse {
-                            crate::sparse::finish_stream(&stream.file, *size, &check_cancelled)?;
-                        }
-                        Ok(())
-                    };
+                    // Reclaim gaps before same_contents reads the stage. On
+                    // XFS cached zeros can hide unwritten extents from SEEK_HOLE.
+                    if destination.sparse {
+                        crate::sparse::finish_stream(&stream.file, *size, &check_cancelled)?;
+                    }
                     let protected = matches!(
                         destination.metadata.if_exists,
                         Some(crate::cli::IfExists::ErrorIfDifferent | crate::cli::IfExists::Error)
@@ -629,7 +627,6 @@ impl FileSession {
                                 // that file, and only that one. Taking that
                                 // file's mode, it keeps the set-ID bits its
                                 // owner and group allow.
-                                finish_sparse()?;
                                 stream.file.sync_all()?;
                                 let replaced = (flags & crate::proto::flags::MODE == 0)
                                     .then(|| crate::fsops::Replaced::from(&current));
@@ -653,7 +650,6 @@ impl FileSession {
                         slot.take();
                         return Ok(Response::Ok);
                     }
-                    finish_sparse()?;
                     let base = match destination.source_meta.clone() {
                         Some(mut meta) => {
                             meta.mode = destination.mode;
@@ -1053,8 +1049,24 @@ mod tests {
         crate::sparse::finish_stream(&file, size, || Ok(())).unwrap();
         file.sync_all().unwrap();
         drop((worker, file));
-        let metadata = std::fs::metadata(path).unwrap();
+        let file = File::open(path).unwrap();
+        let metadata = file.metadata().unwrap();
         assert_eq!(metadata.len(), size);
+        #[cfg(target_os = "linux")]
+        {
+            const EXT4: u32 = libc::EXT4_SUPER_MAGIC as u32;
+            if matches!(
+                crate::fsops::file_system_of(&file).unwrap().magic(),
+                EXT4 | syq_rooted::fs_caps::XFS_SUPER_MAGIC
+            ) {
+                assert_eq!(
+                    crate::sparse::seek_extent(&file, 0, libc::SEEK_DATA)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::ENXIO)
+                );
+            }
+        }
         assert!(
             metadata.blocks() * 512 < size / 4,
             "{} blocks",

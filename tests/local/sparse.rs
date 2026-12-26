@@ -117,6 +117,17 @@ fn descriptor_ranges_keep_sparse_files_and_only_replace_after_success() {
         assert_eq!(m.modified().unwrap(), modified);
         assert_sparse_copy(&target, &data);
 
+        // The comparison reads the whole stage. A metadata change to a
+        // multiply linked file then requires publishing that same stage.
+        let alias = target.with_extension("alias");
+        fs::hard_link(&target, &alias).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_output_ok(&save("--if-exists=error-if-different"));
+        assert_ne!(fs::metadata(&target).unwrap().ino(), m.ino());
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o600);
+        assert_sparse_copy(&target, &data);
+
         let accessed = std::time::UNIX_EPOCH + Duration::from_secs(900_000_000);
         File::open(&target)
             .unwrap()
