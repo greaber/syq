@@ -95,7 +95,7 @@ fn serve_connection(
     stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
     let handshake_pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (reader, writer) = stream.clone().split();
-    let output: Box<dyn Write + Send> = match pacing {
+    let output: Box<dyn Write + Send> = match pacing.clone() {
         Some(budget) => {
             let session = descriptor_session.clone();
             let stream = stream.clone();
@@ -120,6 +120,7 @@ fn serve_connection(
         ServeSession {
             expect_token: Some(token),
             data_socket: Some(DataSocket::Udp(stream)),
+            pacing,
             handshake_pending: Some(handshake_pending),
             checker,
             ..ServeSession::new(descriptor_session)

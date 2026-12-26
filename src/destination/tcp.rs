@@ -12,7 +12,7 @@ pub(super) fn record_peer(
     name: &str,
     registration: &Registration,
 ) -> Result<(PathBuf, (u64, u64))> {
-    let ssh = crate::server::ssh_addresses().context("no SSH addresses")?;
+    let ssh = crate::server::interfaces::ssh_addresses().context("no SSH addresses")?;
     let binding = ssh_auth::registration_binding(registration)?;
     // Replace even a crashed registration's record on the next login.
     let path = directory.join(format!("{name}.udp"));

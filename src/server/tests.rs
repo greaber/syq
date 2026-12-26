@@ -1724,7 +1724,13 @@ fn a_session_that_paces_a_copy_does_nothing_else() {
     assert!(matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
     let before = crate::nice::clock();
     let answer = ask(Request::Pace { rate: None }).unwrap();
-    let Response::Paced { at, sent, received } = answer else {
+    let Response::Paced {
+        at,
+        sent,
+        received,
+        port: None,
+    } = answer
+    else {
         panic!("{answer:?}");
     };
     assert!((before..=crate::nice::clock()).contains(&at));
@@ -2001,6 +2007,38 @@ fn a_refused_tcp_connection_ends_in_order() {
     let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
     let reply: Response = FrameReader::new(records).read_msg().unwrap();
     assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
+}
+
+/// Anybody can connect, but only a worker of the copy tells where its data goes.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_connection_that_is_refused_does_not_tell_where_the_data_goes() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let authority = crate::restricted::tests::tcp_test_authority(temporary.path());
+    let checker = Checker::Destination(Arc::new(authority));
+    let budget = Arc::new(crate::bwlimit::transport::Budget::new(1 << 20));
+    budget.start_gently();
+    budget.wait(1, || false).unwrap();
+    for token in ["wrong", "right"] {
+        let (client, server) = tcp_test_pair();
+        (&client).write_all(&7u32.to_be_bytes()).unwrap();
+        FrameWriter::new(RecordWriter::new(&client, None), false)
+            .write_msg(&tcp_test_hello(token.as_bytes()))
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let result = serve_tcp(
+            server,
+            None,
+            b"right".to_vec(),
+            &Default::default(),
+            Some(checker.clone()),
+            DescriptorSessionSlot::default(),
+            Some(budget.clone()),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(result.is_ok(), token == "right", "{result:?}");
+        assert_eq!(budget.sends_somewhere(), token == "wrong");
+    }
 }
 
 /// Such as the reason why the peer refused it.

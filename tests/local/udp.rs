@@ -70,7 +70,7 @@ fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) ->
 
 /// Repeat a `copy` until it returns that what the test is about has happened. A busy
 /// machine may have copied everything before.
-fn repeat_until_it_happens(copy: impl Fn() -> bool) {
+pub(super) fn repeat_until_it_happens(copy: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !copy() {
         assert!(std::time::Instant::now() < deadline, "it never happened");
