@@ -121,6 +121,10 @@ const PACKET: u64 = 1500;
 /// 10 Gbit/s for a fifth of a second.
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
 const SENSING_BURST: u64 = 16 * PACKET;
+/// Who wakes up late makes up at once for at least so much time and so many packets. Less
+/// would not be enough where a round trip is short, or on a slow path.
+const LEAST_LATE: Time = 5 * MILLISECOND;
+const LATE_PACKETS: u64 = 32;
 
 /// Something seems to hold packets back if the link would carry this many times
 /// what arrives, and sending more only loses packets, without a queue.
@@ -263,6 +267,8 @@ pub(super) struct Controller {
     outage_over: Time,
 
     next_send: Time,
+    /// Since when there has been data to send, and room for it in flight, all the time.
+    could_send_since: Time,
     /// When the current pulse began, bytes of it sent so far, and in all.
     pulse_began: Time,
     pulse_sent: u64,
@@ -367,6 +373,7 @@ impl Controller {
             outage: false,
             outage_over: 0,
             next_send: now,
+            could_send_since: Time::MAX,
             pulse_began: now,
             pulse_sent: 0,
             pulse: FIRST_WINDOW,
@@ -630,6 +637,43 @@ impl Controller {
         (self.inflight + PACKET <= self.cap()).then_some(self.next_send)
     }
 
+    /// Whether a sender may send data now, if it has any.
+    pub(super) fn may_send_now(&mut self, now: Time, has_data: bool) -> bool {
+        let now = self.in_order(now);
+        self.note(has_data);
+        // Timers can be late, by tens of milliseconds where a computer is busy or shared. Who
+        // could have sent meanwhile makes up for that. Idle time is not saved for a burst.
+        let lost = now.saturating_sub(self.could_send_since);
+        let late = lost.min(self.most_late()).max(2 * MILLISECOND);
+        self.next_send = self.next_send.max(now.saturating_sub(late));
+        self.may_send_at().is_some_and(|at| at <= now)
+    }
+
+    /// Note whether somebody could send now, which holds until the next look.
+    fn note(&mut self, has_data: bool) {
+        self.could_send_since = if has_data && self.may_send_at().is_some() {
+            self.could_send_since.min(self.latest)
+        } else {
+            Time::MAX
+        };
+    }
+
+    /// How much lost time to make up for at once. A queue on the way should have room for that.
+    /// But the acknowledgement of the last few packets waits for the receiver's timer, which may
+    /// be late as well, so some time is lost again after them. It must be more than that, or
+    /// the gaps between packets would never close.
+    fn most_late(&self) -> Time {
+        let packets = (LATE_PACKETS * PACKET) as f64 / self.rate() * SECOND as f64;
+        let least = LEAST_LATE.max(packets as Time);
+        (self.min_round_trip / 8).max(least)
+    }
+
+    /// Whether time counts as lost from now on until the next look.
+    #[cfg(test)]
+    pub(super) fn is_due(&self) -> bool {
+        self.could_send_since != Time::MAX
+    }
+
     /// How much of the in-flight allowance is left.
     pub(super) fn allowance(&self) -> u64 {
         self.cap().saturating_sub(self.inflight)
@@ -651,12 +695,11 @@ impl Controller {
         self.latest
     }
 
-    pub(super) fn paced(&mut self, now: Time, bytes: u64) {
-        let now = self.in_order(now);
+    /// So much was sent, and there is more to send or not.
+    pub(super) fn paced(&mut self, bytes: u64, has_data: bool) {
+        self.note(has_data);
         if self.pulse_sent == 0 {
-            // A sender that wakes late catches up, but no idle time beyond
-            // that is saved for a burst.
-            self.pulse_began = self.next_send.max(now.saturating_sub(2 * MILLISECOND));
+            self.pulse_began = self.next_send;
         }
         self.pulse_sent += bytes;
         if self.phase == Phase::Start {
@@ -1591,6 +1634,46 @@ mod tests {
         path.judge_tallies(3);
         assert_eq!(path.tallies.len(), 1);
         assert_eq!(path.measured_rate(), 900.0 * PACKET as f64);
+    }
+
+    #[test]
+    fn a_sender_makes_up_only_for_time_that_it_lost() {
+        // So many packets are due every millisecond, so many of those is a round trip, and for
+        // so many packets it makes up at once.
+        for (rate, round_trip, most) in [(1, 100, 32), (10, 100, 125), (10, 8, 50)] {
+            let mut path = crowded(1000.0 * rate as f64, &[]);
+            path.min_round_trip = round_trip * MILLISECOND;
+            // How many go out at once at this time.
+            let burst = |path: &mut Controller, now: Time| {
+                let send = || {
+                    let turn = path.may_send_now(now * MILLISECOND, true);
+                    turn.then(|| path.paced(PACKET, true))
+                };
+                std::iter::from_fn(send).count()
+            };
+            let at_first = 2 * rate + 1;
+            assert_eq!(burst(&mut path, 1000), at_first);
+            assert_eq!(burst(&mut path, 1001), rate);
+            // It wakes up late, and then so late that not every queue would have room for that.
+            assert_eq!(burst(&mut path, 1004), 3 * rate);
+            assert_eq!(burst(&mut path, 1200), most + 1);
+            // It has caught up.
+            assert!(burst(&mut path, 1201) <= rate);
+            // It has no data for some time.
+            assert!(!path.may_send_now(1201 * MILLISECOND, false));
+            assert_eq!(burst(&mut path, 1300), at_first);
+            // It sends the last of it.
+            assert!(path.may_send_now(1301 * MILLISECOND, true));
+            path.paced(PACKET, false);
+            assert_eq!(burst(&mut path, 1350), at_first);
+            // It has to wait for an acknowledgement.
+            assert!(path.may_send_now(1351 * MILLISECOND, true));
+            let size = path.cap() as u32;
+            let stamp = path.sent(1351 * MILLISECOND, size);
+            path.paced(PACKET, true);
+            path.acknowledged(&stamp, size);
+            assert_eq!(burst(&mut path, 1400), at_first);
+        }
     }
 
     #[test]

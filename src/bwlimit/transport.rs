@@ -18,9 +18,9 @@ const PARTS: u64 = 100;
 /// least two packets. More at once would queue there and look as if others sent as well.
 const SMALL_PARTS: u64 = 400;
 const TWO_PACKETS: u64 = 2800;
-/// Timers can be late, in some virtual machines by tens of milliseconds. Who sends so little at
-/// once has to make up for that to keep up. But it may also have been stopped, so no more than
-/// this counts, and only for so long.
+/// Timers can be late, by tens of milliseconds where a computer is busy or shared. Who sends so
+/// little at once has to make up for that to keep up. But it may also have been stopped, so no
+/// more than this counts, and only for so long.
 pub(crate) const MOST_LATE: Duration = Duration::from_millis(100);
 /// How long to wait for somebody who sets such a rate, and how long it counts then. Whoever
 /// sets it can be gone, or not get through any more.
@@ -243,11 +243,11 @@ impl Budget {
         }
     }
 
-    /// How much time was lost because a sender woke up late, if somebody sets the rate.
+    /// How much time was lost because a sender woke up late.
     fn late(&self, now: u64) -> u64 {
         let state = self.state();
         let until = state.woke.load(Ordering::Relaxed) + MOST_LATE.as_nanos() as u64;
-        if self.is_followed() && now < until {
+        if now < until {
             state.late.load(Ordering::Relaxed)
         } else {
             0
@@ -269,7 +269,7 @@ impl Budget {
             return Err(cancelled());
         }
         while let Some(longer) = self.is_far_ahead() {
-            std::thread::sleep(longer.min(CANCEL_INTERVAL));
+            syq_proto::pause(longer.min(CANCEL_INTERVAL));
             if stopped() || self.is_closed() {
                 return Err(cancelled());
             }
@@ -284,7 +284,7 @@ impl Budget {
             if stopped() || self.is_closed() {
                 return Err(cancelled());
             }
-            std::thread::sleep(delay.saturating_sub(now.elapsed()).min(CANCEL_INTERVAL));
+            syq_proto::pause(delay.saturating_sub(now.elapsed()).min(CANCEL_INTERVAL));
         }
         if !delay.is_zero() {
             let late = now.elapsed().saturating_sub(delay).min(MOST_LATE);
@@ -758,25 +758,32 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_sender_makes_up_for_timers_that_are_late() {
-        let keeps_up = |rate| {
+        let keeps_up = |rate, is_followed: bool| {
             // SAFETY: this only tells the system how late timers of this thread may be.
             let late = unsafe {
                 let nanoseconds: libc::c_ulong = 10_000_000;
                 libc::prctl(libc::PR_SET_TIMERSLACK, nanoseconds)
             };
             assert_eq!(late, 0);
-            let budget = Budget::new(u64::MAX);
-            budget.follow(rate);
+            let budget = Budget::new(if is_followed { u64::MAX } else { rate });
+            if is_followed {
+                budget.follow(rate);
+            }
             let (started, mut sent) = (Instant::now(), 0);
             while sent < rate / 2 {
                 sent += budget.wait(1 << 20, || false).unwrap() as u64;
             }
             let took = started.elapsed();
-            assert!(took < Duration::from_millis(800), "{rate} {took:?}");
+            let log = format!("{rate} {is_followed} {took:?}");
+            assert!(took < Duration::from_millis(800), "{log}");
+            // Nor does it send more than that.
+            assert!(took > Duration::from_millis(400), "{log}");
         };
         std::thread::scope(|scope| {
             for rate in [100_000, 10_000_000, 1_000_000_000] {
-                scope.spawn(move || keeps_up(rate));
+                for is_followed in [false, true] {
+                    scope.spawn(move || keeps_up(rate, is_followed));
+                }
             }
         });
     }

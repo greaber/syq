@@ -467,6 +467,8 @@ struct Copy {
     /// leaves is not for repeats.
     writer: Option<f64>,
     sends_once: bool,
+    /// How late the client's and the server's timers are. What arrives wakes them in time.
+    late: [Time; 2],
     seed: u64,
     limit: Time,
     /// Print what the sender is doing every tenth of a second.
@@ -511,6 +513,7 @@ impl Copy {
             cut: None,
             writer: None,
             sends_once: false,
+            late: [0; 2],
             seed: 1,
             limit: 600 * SECOND,
             trace: false,
@@ -535,6 +538,7 @@ impl Copy {
             cut,
             writer,
             sends_once,
+            late,
             seed,
             limit,
             trace,
@@ -571,6 +575,8 @@ impl Copy {
         let mut out = Vec::new();
         let mut last = 0;
         let mut failed = None;
+        // When each end does something again.
+        let mut wakes = [0; 2];
         while failed.is_none() {
             let total: u64 = received.iter().sum();
             while progress.len() as u64 * SECOND / 10 <= now {
@@ -599,12 +605,16 @@ impl Copy {
                 rate * (now - last) as f64 / SECOND as f64
             });
             for id in 0..connections {
+                if writer.is_none() && now < wakes[0] {
+                    break;
+                }
                 let connection = engines[0].connection(id);
                 while !finished[id] && connection.backlog() < 2 * PIECE {
                     let piece = PIECE.min(unassigned);
                     if piece == 0 {
                         connection.finish();
                         finished[id] = true;
+                        wakes[0] = now;
                         break;
                     }
                     if supplied < piece as f64 {
@@ -618,6 +628,7 @@ impl Copy {
                             .collect(),
                     );
                     written[id] += piece;
+                    wakes[0] = now;
                 }
             }
             if writer.is_none() {
@@ -638,6 +649,7 @@ impl Copy {
                     unread[id] -= take;
                     read_to[id] += take;
                     engines[1].connection(slot).read_to(now + skew, read_to[id]);
+                    wakes[1] = now;
                 }
             }
             if reader.is_none() {
@@ -647,6 +659,9 @@ impl Copy {
             }
             // Everything that may be sent now.
             for end in 0..2 {
+                if now < wakes[end] {
+                    continue;
+                }
                 let clock = now + if end == 1 { skew } else { 0 };
                 while engines[end].transmit(clock, &mut out).is_some() {
                     for datagram in out.chunks(engines[end].sent_segment()) {
@@ -672,8 +687,15 @@ impl Copy {
                     }
                 }
                 failed = failed.or(engines[end].take_failed().pop());
+                let next = engines[end].deadline(clock);
                 // Otherwise the reactor would spin.
-                assert!(engines[end].deadline(clock) > clock, "end {end} at {now}");
+                assert!(next > clock, "end {end} at {now}");
+                wakes[end] = now.saturating_add(next - clock).saturating_add(late[end]);
+            }
+            // Writers that are not limited replace at once what was sent, and wake it for that.
+            let has_room = |id: usize| !finished[id] && engines[0].backlog(id) < 2 * PIECE;
+            if writer.is_none() && (0..connections).any(has_room) {
+                wakes[0] = now + 1;
             }
             for (flow, rival) in cubic.iter_mut().enumerate() {
                 if now < rival.began {
@@ -694,10 +716,7 @@ impl Copy {
                     )));
                 }
             }
-            let mut wake = engines[0]
-                .deadline(now)
-                .min(engines[1].deadline(now + skew).saturating_sub(skew))
-                .max(now + 1);
+            let mut wake = wakes[0].min(wakes[1]);
             for rival in &cubic {
                 if rival.began > now {
                     wake = wake.min(rival.began);
@@ -720,6 +739,7 @@ impl Copy {
                     Event::Tcp(flow, _, false) => cubic[flow].lost(now),
                     Event::Bbr(..) => unreachable!("only crowds have those"),
                     Event::Datagram(end, mut datagram) => {
+                        wakes[end] = now;
                         let clock = now + if end == 1 { skew } else { 0 };
                         let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
                         let slot = match engines[end].receive(clock, clock, &mut datagram) {

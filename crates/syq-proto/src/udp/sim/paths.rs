@@ -387,6 +387,36 @@ fn copies_cope_with_hard_paths_covers_every_small_case() {
     assert_eq!(TESTED_HARD_PATHS, expected.as_slice());
 }
 
+/// Computers that are busy or shared wake up late. TCP hardly notices.
+#[test]
+fn late_timers_hardly_slow_a_copy_down() {
+    let paths = [
+        (20.0, 40, 60),
+        (100.0, 60, 30),
+        // What goes out at once must not be too much for a short queue.
+        (100.0, 60, 10),
+        (200.0, 1, 20),
+    ];
+    for (megabits, round_trip, queue) in paths {
+        let bytes = (megabits * 125_000.0 * 3.0) as u64;
+        let times = [round_trip, queue].map(|time| time * MILLISECOND);
+        let copy = Copy::new(bytes, megabits, times[0], times[1]);
+        let precise = copy.clone().run().seconds;
+        for late in [[10, 10], [40, 0], [0, 40], [40, 40], [80, 80]] {
+            let copy = Copy {
+                late: late.map(|late| late * MILLISECOND),
+                ..copy.clone()
+            };
+            let outcome = copy.run();
+            let seconds = outcome.seconds;
+            let path = format!("{megabits} Mbit/s, {round_trip} ms, late by {late:?} ms");
+            let log = format!("{path}: {seconds:.1} s instead of {precise:.1}");
+            assert!(outcome.failed.is_none(), "{path}: {:?}", outcome.failed);
+            assert!(seconds < 1.3 * precise, "{log}");
+        }
+    }
+}
+
 #[test]
 fn a_copy_outlasts_a_long_interruption() {
     // As when a router restarts.

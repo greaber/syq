@@ -31,6 +31,10 @@ const DOUBT: Time = if cfg!(test) {
 } else {
     20 * SECOND
 };
+/// Timers are always late if so many pauses for packets in a row were. Do without any then, for
+/// so many times as long as the last one was late.
+const LATE_PAUSES: u32 = 3;
+const PAUSES_AFTER: Time = 100;
 /// How often to check whether to stop when nothing else happens, and whether
 /// something holds packets back.
 const CHECK: Time = 50 * MILLISECOND;
@@ -151,6 +155,10 @@ pub(super) struct Reactor {
     arrived: u32,
     counted_at: Time,
     busy: u32,
+    /// How many times in a row it woke up late when it paused for more of them, and until when
+    /// it does not do so any more.
+    late_pauses: u32,
+    pauses_from: Time,
     /// How much of the time since then this thread spent waiting.
     watched_from: Time,
     waited: Time,
@@ -185,6 +193,8 @@ impl Reactor {
             arrived: 0,
             counted_at: 0,
             busy: 0,
+            late_pauses: 0,
+            pauses_from: 0,
             watched_from: 0,
             waited: 0,
         }
@@ -886,9 +896,27 @@ impl Reactor {
             self.counted_at = now;
         }
         // Somebody may be waiting for the answer to a message's last packet.
-        if self.busy >= 2 && !self.engine.take_pause() {
+        if self.busy >= 2 && !self.engine.take_pause() && now >= self.pauses_from {
             let pause = (16 * MILLISECOND / Time::from(self.busy)).min(MILLISECOND);
-            std::thread::sleep(std::time::Duration::from_nanos(pause.min(limit)));
+            let pause = pause.min(limit);
+            if pause > 0 {
+                crate::pause(std::time::Duration::from_nanos(pause));
+                self.paused(now + pause, socket::now());
+            }
+        }
+    }
+
+    /// A pause that should have lasted `until` is over. Where timers are late, too many packets
+    /// would come together. But the computer may also just have been busy.
+    fn paused(&mut self, until: Time, woke: Time) {
+        let late = woke.saturating_sub(until);
+        self.late_pauses = if late > MILLISECOND {
+            self.late_pauses + 1
+        } else {
+            0
+        };
+        if self.late_pauses >= LATE_PAUSES {
+            self.pauses_from = woke + PAUSES_AFTER * late;
         }
     }
 
@@ -955,6 +983,36 @@ fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reactor_does_without_pauses_for_packets_where_timers_are_late() {
+        let new = || {
+            let engine = Engine::new(Side::Client, &[1; 32], now(), None, 1200);
+            Reactor::new(engine, Mailbox::new().unwrap(), None, None, None)
+        };
+        let mut reactor = new();
+        for late in [20, 20, 0, 20, 20] {
+            reactor.paused(SECOND, SECOND + late * MILLISECOND);
+        }
+        assert_eq!(reactor.pauses_from, 0);
+        reactor.paused(SECOND, SECOND + 20 * MILLISECOND);
+        assert_eq!(reactor.pauses_from, SECOND + 2020 * MILLISECOND);
+
+        let shortest = |pauses_from| {
+            let mut reactor = new();
+            // Three packets arrive in each millisecond, and it does not count them again.
+            (reactor.busy, reactor.counted_at) = (3, Time::MAX / 2);
+            let pauses = std::iter::repeat_with(|| {
+                reactor.pauses_from = pauses_from;
+                let began = std::time::Instant::now();
+                reactor.let_packets_collect(SECOND);
+                began.elapsed().as_nanos() as Time
+            });
+            pauses.take(20).min().unwrap()
+        };
+        assert!(shortest(0) >= MILLISECOND);
+        assert!(shortest(Time::MAX) < MILLISECOND);
+    }
 
     #[test]
     fn a_worker_answers_a_challenge_even_after_the_last_retry() {
