@@ -174,10 +174,7 @@ def check(binary, directory, server, case):
         env['SYQ_TEST_FAIL_WRITER_CLOSE'] = str(target)
         target.write_bytes(b'original')
         failed = cp(url + '/plain', '--as', target, '--results-fd=1', error='check destination writes')
-        check_failure(failed, len(PAYLOAD))
-        for event in records(failed.stdout):
-            if event['type'] in ('operation_result', 'error'):
-                assert (event['class'], event['os_kind']) == ('io', 'no_space'), event
+        check_failure(failed, len(PAYLOAD), 'io', 'no_space')
         assert target.read_bytes() == b'original' and not list(directory.glob('.*syq-tmp*'))
         return
     if case == 'http-results':
@@ -328,14 +325,18 @@ def records(text):
     return events
 
 
-def check_failure(failed, size):
+def check_failure(failed, size, error_class, os_kind=None):
     events = records(failed.stdout)
     assert failed.returncode == events[-1]['exit_code'] == 1
     assert events[-1]['status'] == 'failed' and events[-1]['errors'] == 1
     assert events[-1]['files_transferred'] == 0 and events[-1]['bytes_transferred'] == size, events
     [operation] = [r for r in events if r['type'] == 'operation_result']
     assert operation['disposition'] == 'failed' and operation['bytes'] == size
-    assert any(r['type'] == 'error' for r in events)
+    [error] = [r for r in events if r['type'] == 'error']
+    for event in (operation, error):
+        assert event['class'] == error_class, event
+        if os_kind is not None:
+            assert event['os_kind'] == os_kind, event
 
 
 def check_results(cp, url, directory, server):
@@ -355,11 +356,8 @@ def check_results(cp, url, directory, server):
         reserved.bind(('127.0.0.1', 0))
         refused = cp(f'http://127.0.0.1:{reserved.getsockname()[1]}/file?signature=private',
                      '--as', target, '--results-fd=1', error='HTTP source request failed')
-    check_failure(refused, 0)
+    check_failure(refused, 0, 'transport', 'other')
     assert 'private' not in refused.stdout + refused.stderr and not target.exists()
-    for event in records(refused.stdout):
-        if event['type'] in ('operation_result', 'error'):
-            assert (event['class'], event['os_kind']) == ('transport', 'other'), event
     preview = cp('--from', signed, '--into', 'new', '-nv', '--results', log)
     assert not preview.stdout and not (directory / 'new').exists()
     assert 'private' not in log.read_text() + preview.stderr
@@ -394,16 +392,18 @@ def check_results(cp, url, directory, server):
         assert target.stat().st_ino == inode and '18 bytes in' in matched.stderr
         assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
         assert events[-1]['files_unchanged'] == 1 and events[-1]['bytes_unchanged'] == len(PAYLOAD)
+        assert events[-2]['files_total'] == events[-2]['files_done'] == 0
         assert not any(r['type'] == 'operation_result' for r in events)
     for options in ([], ['-n']):
         skipped = cp(signed, '--as', target, '--results-fd=1', '--stats', '-q', '--if-exists=keep', *options)
         events = records(skipped.stdout)
         assert not skipped.stderr and events[-1]['files_excluded'] == 1
         assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
+        assert events[-2]['files_total'] == events[-2]['files_done'] == 0
         assert not any(r['type'] in ('operation_result', 'trace') for r in events)
     failed = cp(url + '/truncated?sig=private', '--as', target, '--results-fd=1', error='HTTP download')
     assert 'private' not in failed.stdout + failed.stderr and target.read_bytes() == PAYLOAD
-    check_failure(failed, len(PAYLOAD) - 2)
+    check_failure(failed, len(PAYLOAD) - 2, 'transport')
     began = time.monotonic()
     capped = cp(url + '/capped', '--as', target, '--resource-limits=bandwidth=512K', '--results-fd=1')
     assert time.monotonic() - began >= 0.85  # one second, less at most 125 ms of credit

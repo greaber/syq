@@ -448,7 +448,11 @@ class _LineProcess:
         try:
             self.returncode = self._process.wait(timeout=_remaining(self._deadline))
         except subprocess.TimeoutExpired:
-            raise self._timeout_error() from None
+            # Raise outside the handler so the original command cannot
+            # survive in the redacted timeout's exception context.
+            pass
+        if self.returncode is None:
+            raise self._timeout_error()
         self._capture_stderr(timeout=_remaining(self._deadline))
         self._close_files()
         return self.returncode

@@ -33,6 +33,7 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
     match outcome {
         Ok(StreamWrite::Skipped) => {
             progress.files_excluded.store(1, Relaxed);
+            progress.files_total.store(0, Relaxed);
             progress.bytes_total.store(0, Relaxed);
         }
         Ok(StreamWrite::Preview { .. }) => {
@@ -42,6 +43,7 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
             progress.files_done.store(1, Relaxed);
         }
         Ok(StreamWrite::Unchanged(size)) => {
+            progress.files_total.store(0, Relaxed);
             progress.bytes_total.store(0, Relaxed);
             progress.bytes_done.store(0, Relaxed);
             progress.bytes_unchanged.store(*size, Relaxed);

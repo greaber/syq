@@ -1278,7 +1278,12 @@ impl Download {
                     break Ok(());
                 }
                 match body.read(&mut buffer[filled..room.min(filled + chunk)]) {
-                    Ok(0) => break Err(None),
+                    Ok(0) => {
+                        break Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the connection closed early",
+                        ));
+                    }
                     Ok(read) => {
                         if let Some(limit) = &self.limit {
                             limit.wait(read as u64);
@@ -1286,7 +1291,7 @@ impl Download {
                         filled += read;
                     }
                     Err(error) if error.kind() == Interrupted => {}
-                    Err(error) => break Err(Some(error)),
+                    Err(error) => break Err(error),
                 }
             };
             let mut more = true;
@@ -1302,11 +1307,7 @@ impl Download {
                 at += filled as u64;
                 *delivered = true;
             }
-            match result {
-                Ok(()) => {}
-                Err(Some(error)) => return Err(error.into()),
-                Err(None) => bail!("the connection closed early"),
-            }
+            result.map_err(|error| super::request_error(error.into()))?;
             if !more {
                 break;
             }

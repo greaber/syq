@@ -9,6 +9,7 @@ import subprocess
 import unittest
 import weakref
 from pathlib import Path
+from unittest import mock
 
 import syq
 from support import resolved_temporary_directory
@@ -61,6 +62,21 @@ class ErrorAndTimeoutTests(unittest.TestCase):
                 client.cp(*sources, into="out", **options)
             self.assertNotIn("private", str(caught.exception))
             self.assertNotIn("private", repr(caught.exception.cmd))
+
+    def test_copy_timeout_after_results_drops_original_exception(self):
+        client = syq.Client(executable=self.executable, env=self.env, timeout=5)
+        wait = subprocess.Popen.wait
+
+        def expire(process, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            return wait(process)
+
+        with mock.patch.object(subprocess.Popen, "wait", expire):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                client.cp("https://private.example/file?sig=private", into="out")
+        self.assertNotIn("private", repr(caught.exception.cmd))
+        self.assertIsNone(caught.exception.__context__)
 
     def test_common_error_base_preserves_specific_error_types(self):
         for error_type in (syq.SyqInstallError, syq.SyqInvocationError,

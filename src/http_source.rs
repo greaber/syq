@@ -630,7 +630,9 @@ fn copy_body(body: ureq::Body, stage: &mut std::fs::File, transfer: &Transfer<'_
                 copied += chunk.len() as u64;
                 transfer.progress.add_bytes(chunk.len() as u64);
             }
-            Ok(Err(error)) => return Err(error).context("HTTP download did not complete"),
+            Ok(Err(error)) => {
+                return Err(request_error(error.into())).context("HTTP download did not complete");
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(copied),
         }
