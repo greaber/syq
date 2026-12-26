@@ -499,13 +499,15 @@ the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
 If your laptop joins another network during a copy, its connections die
-without notice. Syq finds out within about a minute. A download then finishes
-over new connections. An upload still sends its files, but stops before the
-end and asks you to run the command again, which takes a moment. The same holds
-for a copy between two servers that goes through your laptop. If the servers
-copy directly, the copy can go on without you; the command stops and says so.
-A download stops like an upload if syq was still looking for the files to copy, or
-if it copies hard links or moves files.
+without notice. Syq finds out within about a minute:
+
+- A download finishes over new connections. But if syq was still looking for the
+  files to copy, or if it moves files or copies hard links, it stops like an upload.
+- An upload still sends its files, but stops before the end and asks you to run the
+  command again, which takes a moment. So does a copy between two servers that goes
+  through your laptop.
+- If the two servers copy directly, the command stops and says so. The copy can go
+  on without you.
 
 A short interruption or a slow connection doesn't count as lost. To tell the
 difference, syq logs in to the server again. As long as that fails, the copy
@@ -516,13 +518,13 @@ long, or rarely for half an hour. If you don't want to wait, interrupt it and
 rerun the command. This happens when:
 
 - logging in again needs a password, a jump host or other special SSH options;
-- an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy,
-  or other machines [carry the data](#choose-where-the-data-travels);
+- an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy;
+- other machines [carry the data](#choose-where-the-data-travels);
 - a copy started within seconds of another command, whose login it shares;
 - syq was still installing itself on the server.
 
-In your SSH configuration, `ServerAliveInterval 15` makes that about a minute for
-what goes over SSH, but then an interruption of a minute ends the copy, too.
+For connections over SSH, `ServerAliveInterval 15` in your SSH configuration makes
+that about a minute. But then an interruption of a minute ends the copy, too.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and
