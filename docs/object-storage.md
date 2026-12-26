@@ -299,6 +299,12 @@ with one HEAD request for the bucket itself.
 
 ## Filesystem differences
 
+- With `--open-noatime`, syq asks to read files for upload without changing
+  their access times. With [`--sparse`](copy-files.md#times-and-sparse-files),
+  syq looks for zeros when writing downloaded files, including parts it reuses
+  after an interruption. This can save disk space at the cost of scanning
+  the data. Both options work with a file on an SSH server. Objects still
+  contain all the bytes of a file, including zeros.
 - **Keys and prefixes:** Keys must be relative UTF-8 paths. A source name
   selects the object with that key if there is one, and otherwise everything
   under the `NAME/` prefix; use `--srcs-in` for a prefix's contents. A prefix

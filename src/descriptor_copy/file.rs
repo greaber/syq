@@ -310,6 +310,7 @@ impl FileSession {
     fn open(
         selected: PinnedPath,
         write: bool,
+        open_noatime: bool,
         metadata: super::metadata::Policy,
         source_meta: Option<crate::proto::Meta>,
         ops: &mut crate::fsops::FsOps,
@@ -385,6 +386,7 @@ impl FileSession {
                 bail!("stream source must be one regular file");
             }
             let file = leaf.open_read()?;
+            crate::inode_metadata::prepare_read(&file, open_noatime);
             let original = file.metadata()?;
             if original.len() == 0
                 && crate::fsops::file_system_of(&file)
@@ -534,7 +536,14 @@ impl FileSession {
                     // The file can appear between inspection and publication.
                     policy.if_exists = Some(crate::cli::IfExists::Error);
                 }
-                let mut stream = Self::open(selected, *write, policy, source_meta.clone(), ops)?;
+                let mut stream = Self::open(
+                    selected,
+                    *write,
+                    settings.open_noatime,
+                    policy,
+                    source_meta.clone(),
+                    ops,
+                )?;
                 let size = (!*write).then_some(stream.original.len());
                 let Some(descriptors) = descriptors else {
                     // In-process readers write directly into the same private stage.
@@ -878,6 +887,11 @@ pub(crate) struct FileWorker {
     file: File,
     write: bool,
     settings: Settings,
+    /// Only the producer knows the length, and only once all input has arrived.
+    #[cfg(not(target_os = "macos"))]
+    sparse_end: std::sync::atomic::AtomicU64,
+    #[cfg(target_os = "macos")]
+    growth: crate::sparse::Growth,
 }
 impl FileWorker {
     pub(crate) fn new(file: File, write: bool, settings: Settings) -> Result<Self> {
@@ -893,6 +907,10 @@ impl FileWorker {
             file: if write { opened_apart(file)? } else { file },
             write,
             settings,
+            #[cfg(not(target_os = "macos"))]
+            sparse_end: Default::default(),
+            #[cfg(target_os = "macos")]
+            growth: Default::default(),
         })
     }
     /// Fail if the filesystem did not keep what was written, as far as closing a
@@ -900,6 +918,15 @@ impl FileWorker {
     pub(crate) fn check_writes(&self) -> Result<()> {
         if !self.write {
             return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.settings.sparse {
+            // A trailing hole must count towards the length checked at
+            // Finish. Never truncate another worker's later range.
+            let end = self.sparse_end.load(std::sync::atomic::Ordering::Relaxed);
+            crate::sparse::HoleWrite::Punch
+                .writer(&self.file)
+                .reach(end)?;
         }
         crate::fsops::check_destination_writes(&self.file, std::path::Path::new("stream"))
     }
@@ -938,12 +965,39 @@ impl FileWorker {
                     self.settings.matches(data, *hash),
                     "stream range digest mismatch"
                 );
-                self.file.write_all_at(data, *off)?;
+                if self.settings.sparse {
+                    self.write_sparse(data, *off)?;
+                } else {
+                    self.file.write_all_at(data, *off)?;
+                }
                 Ok(Response::Ok)
             }
             Request::Shutdown => Ok(Response::Ok),
             _ => bail!("request is not valid for this stream file capability"),
         }
+    }
+
+    fn write_sparse(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
+        // Each range belongs to one worker, once, in a fresh stage.
+        let plan = crate::sparse::plan(&self.file, data, offset, false)?;
+        let end = offset + data.len() as u64;
+        #[cfg(not(target_os = "macos"))]
+        {
+            plan.apply(&self.file)?;
+            self.sparse_end
+                .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // APFS can allocate a preceding hole on growth. Grow first,
+            // then punch, and reclaim earlier trailing holes as we go.
+            let mut writer = crate::sparse::HoleWrite::Punch.writer(&self.file);
+            self.growth.write(&mut writer, offset..end, |writer| {
+                writer.reach(end)?;
+                writer.write_plan(&plan)
+            })?;
+        }
+        Ok(())
     }
 }
 

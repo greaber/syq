@@ -620,7 +620,11 @@ syq cp --copy-metadata=permissions,ownership project --into backup
 | `--copy-metadata=xattrs` | `-X` (extended attributes) |
 | `--copy-metadata=atimes` | `-U` (access times; on Linux, kernel 5.8 or later) |
 | `--copy-metadata=crtimes` | `-N` (birth times; macOS destination) |
-| `--open-noatime` | `--open-noatime` (reading doesn't update source access times); rsync's `-UU` selects both this and `-U` |
+| `--open-noatime` | `--open-noatime` (ask to read without updating source access times); rsync's `-UU` selects both this and `-U` |
+
+`--open-noatime` works on named source files, including uploads to S3 and
+copies to an output descriptor. Syq warns and continues with ordinary reads
+if the system or your permissions prevent this.
 
 Setting ownership needs suitable privileges on the destination. Hard links,
 ACLs, xattrs, access times and birth times are not part of `syq rsync -a`, and
@@ -640,10 +644,14 @@ machine, for files that it writes in place on a Mac, and for short holes on NFS.
 new file on another filesystem or machine still needs room for its whole length at
 first.
 
-`--sparse` also turns runs of zeros in the data into holes, and needs room only for
-the rest. Then the destination filesystem must support holes, or the copy fails.
-Blocks that syq reuses or clones from an old copy with filled holes keep their room.
-`--sparse` usually frees it.
+`--sparse` turns runs of zeros into holes when syq writes a named destination
+file, including downloads from S3 and copies from a pipe or descriptor. The
+destination filesystem must support holes, or the copy can fail. Short or
+unaligned runs can still take up space. Files that syq skips keep their
+existing layout.
+
+Both options work on files here or on an SSH server. Neither applies to the
+descriptor itself, to stream mappings or to copies between buckets.
 
 ### Hard links, ACLs, and extended attributes
 
