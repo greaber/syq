@@ -124,6 +124,9 @@ each of 1,024 paths.
 Restricted copies cannot use `--performance-tuning workers=N` above 128 or
 `--resource-limits nice=N`, and `syq rm` cannot go through the receiver; use a
 normal SSH login for those.
+The restricted receiver also cannot use
+[`--link-dest` or `--dedupe`](copy-files.md#make-a-snapshot-from-an-earlier-copy).
+The approval gives it no access to earlier snapshots.
 `--no-tcp-encryption` works, and an approval prompt for such a copy warns that
 anyone on the network between the servers can read or change the files; see
 [Network security](security.md#network-security).

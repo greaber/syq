@@ -10026,6 +10026,42 @@ fn rooted_scan_and_hash_never_follow_a_payload_symlink() {
 }
 
 #[test]
+fn restricted_destinations_never_register_snapshot_directories() {
+    let args = Args::parse_args(
+        &[
+            "cp",
+            "--from",
+            "first",
+            "src",
+            "--to",
+            "second",
+            "--into",
+            "today",
+            "--link-dest=yesterday",
+        ]
+        .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    assert!(validate_restricted_args(&args)
+        .unwrap_err()
+        .to_string()
+        .contains("--link-dest"));
+
+    // The receiver checks the request independently of command validation.
+    let temporary = crate::test_support::tempdir().unwrap();
+    let authority = test_authority(temporary.path(), DeletionPolicy::Forbid, 1024);
+    let mut request = Request::RegisterSnapshots(proto::SnapshotRegistration {
+        directories: vec![b"yesterday".to_vec()],
+        expand_home: true,
+        follow: false,
+        dedupe: false,
+        prune: false,
+    });
+    assert!(request.control_only());
+    assert!(authority.authorize(&mut request, true).is_err());
+}
+
+#[test]
 fn restricted_authority_rejects_caller_source_registration() {
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");
