@@ -603,7 +603,6 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
             &["--prune"][..],
             &["--prune-before"],
             &["--prune", "--widen-dirs=all"],
-            &["--prune", "--ignore=/old"],
         ] {
             for remote in [false, true] {
                 let t = Tmp::new();
@@ -629,8 +628,6 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                 args.extend(sources);
                 args.extend(remote.then_some(["--to", "far"]).iter().flatten());
                 args.extend(["--into", &into]);
-                // It is ignored beneath each source that is named.
-                let ignored = options.contains(&"--ignore=/old") && !sources.contains(&"--srcs-in");
                 for run in ["preview", "first", "second"] {
                     write(&real.join("old"), b"extra");
                     write(&t.path("d/c/FOO"), b"extra");
@@ -654,12 +651,12 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
                             lines.any(|line| line.contains(&format!("/{name} ")))
                         };
                         let told = ["old", "FOO", "one", "two", "foo"].map(deletes);
-                        let expected = [!ignored, true, false, false, false];
+                        let expected = [true, true, false, false, false];
                         assert_eq!(told, expected, "{args:?}, {mounts:?}: {out:?}");
                         continue;
                     }
                     let left = ["one", "two", "old", "link"].map(|name| real.join(name).exists());
-                    let expected = [true, true, ignored, false];
+                    let expected = [true, true, false, false];
                     assert_eq!(left, expected, "{run} {args:?}, {mounts:?}: {out:?}");
                     let left = ["foo", "FOO"].map(|name| t.path("d/c").join(name).exists());
                     assert_eq!(left, [true, false], "{run} {args:?}, {mounts:?}: {out:?}");

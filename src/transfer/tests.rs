@@ -1793,10 +1793,14 @@ fn extras_are_claimed_under_the_other_names_of_their_directory() {
             _ => None,
         });
         let state = Arc::new(Mutex::new(PipelineState::default()));
-        let replies = &mut state.lock().unwrap().replies;
-        replies.push_back(Response::Stats(unmet.collect()));
-        replies.extend(verdict.map(|verdict| Response::NamesJudged(vec![verdict])));
-        let questions = replies.len();
+        let judged = verdict.map(|verdict| Response::NamesJudged(vec![verdict]));
+        let replies = [Some(Response::Stats(unmet.collect())), judged];
+        let questions = replies.iter().flatten().count();
+        state
+            .lock()
+            .unwrap()
+            .replies
+            .extend(replies.into_iter().flatten());
         let mut conn = PipelineConn(state.clone());
         for _ in 0..2 {
             directories.complete(&mut conn, &root, &seen).unwrap();
