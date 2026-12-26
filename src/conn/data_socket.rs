@@ -2,7 +2,7 @@
 
 use super::tcp_socket_stats;
 use crate::proto::TcpSocketStats;
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::sync::Arc;
 use syq_proto::udp;
 
@@ -56,6 +56,15 @@ impl DataSocket {
                 Ok(())
             }
         }
+    }
+
+    /// Where the peer is.
+    pub(crate) fn peer(&self) -> Option<IpAddr> {
+        match self {
+            Self::Tcp(stream) => stream.peer_addr().ok(),
+            Self::Udp(stream) => Some(stream.peer()),
+        }
+        .map(|peer| peer.ip())
     }
 
     /// Whether the peer has closed the connection.

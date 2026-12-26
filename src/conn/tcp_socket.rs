@@ -113,6 +113,15 @@ pub(crate) fn set_up_data_connection(stream: &TcpStream) -> std::io::Result<()> 
     stream.set_nodelay(true)
 }
 
+/// Have the system take no more than this that it cannot send yet. All of it goes out before a
+/// nice copy that is to send less really does. It is good without that.
+pub(crate) fn keep_little_unsent(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(128 << 10);
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn tcp_congestion_control<S: AsRawFd>(socket: &S) -> std::io::Result<String> {
     // Linux currently caps names at TCP_CA_NAME_MAX (16 including NUL). Leave

@@ -5172,6 +5172,26 @@ impl RemoteSpec {
         parse_ssh_destination(config.text()).or(Some(reached_as_named))
     }
 
+    /// Tell `budget` where SSH reaches the endpoint, if its login goes straight there. Looking
+    /// up the name can take long, so nobody waits for it.
+    pub(crate) fn tell_where_ssh_goes(
+        &self,
+        budget: &std::sync::Arc<crate::bwlimit::transport::Budget>,
+    ) {
+        use std::net::ToSocketAddrs as _;
+        let (connections, budget) = (self.connections.clone(), budget.clone());
+        let tell = move || {
+            let (host, mut there) = connections.destination().unwrap_or_default();
+            if there.is_empty() && !host.is_empty() {
+                let found = (host, 0).to_socket_addrs().into_iter().flatten();
+                there = found.map(|there| there.ip()).collect();
+            }
+            budget.sends_to(there);
+        };
+        let thread = std::thread::Builder::new().name("syq-nice-way".into());
+        let _ = thread.spawn(tell);
+    }
+
     /// This machine's SSH configuration for the endpoint, read without
     /// opening a connection.
     pub(crate) fn ssh_config(
@@ -5442,6 +5462,14 @@ impl RemoteSpec {
                     }
                     (None, None) => None,
                 };
+            if let (Some(pacing), Some(socket)) = (&transport.pacing, &transport.data_socket) {
+                if !pacing.remote_sender && pacing.budget.looks_at_interface() {
+                    pacing.budget.sends_to(socket.peer());
+                    if let Some(stream) = socket.tcp() {
+                        keep_little_unsent(stream);
+                    }
+                }
+            }
             let output = paced_output(
                 transport.writer,
                 closed,

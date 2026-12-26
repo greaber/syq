@@ -99,7 +99,7 @@ impl Client {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("UDP connection numbers exhausted"))?;
         let socket = socket::connected(self.address)?;
-        let shared = stream::Shared::new(id, self.mailbox.clone());
+        let shared = stream::Shared::new(id, self.address, self.mailbox.clone());
         self.mailbox
             .post(stream::Message::Open(shared.clone(), socket));
         Ok(Stream(shared))
