@@ -154,6 +154,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 args,
                 &manifest,
                 storage_streams,
+                live,
                 resources.clone(),
                 slots.is_some() && channel.pipeline,
             ))?;
@@ -580,6 +581,7 @@ impl Sessions {
         args: &Args,
         manifest: &manifest::Manifest,
         streams: usize,
+        live: usize,
         resources: Arc<copy::session::Resources>,
         pipeline: bool,
     ) -> Result<()> {
@@ -616,6 +618,7 @@ impl Sessions {
                     options,
                     &controls,
                     args.streams.concurrency(),
+                    live,
                     streams,
                     args.storage.authorization.clone(),
                 )

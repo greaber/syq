@@ -2816,6 +2816,13 @@ fn small_object_budget_leaves_room_for_existing_descriptors() {
     assert_eq!(small_capacity(524288, 8, 1024), 4096);
 }
 #[test]
+fn requests_of_streams_leave_room_for_other_descriptors() {
+    assert_eq!(connections(96, 10 + 2 * 16), 27);
+    assert_eq!(connections(1024, 10 + 2 * 32), 475);
+    assert_eq!(connections(64, 100), 1);
+    assert!(connections(libc::RLIM_INFINITY, 10) > DEFAULT_CEILING);
+}
+#[test]
 fn small_object_budget_bounds_payload_memory_and_empty_objects() {
     assert_eq!(small_capacity(524288, 8, 1024 * 1024), 256);
     assert_eq!(small_capacity(524288, 8, 0), 4096);

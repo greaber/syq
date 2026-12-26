@@ -228,6 +228,7 @@ async fn refused_multipart_does_not_hold_the_signer_for_a_sibling() {
         &controls,
         2,
         2,
+        2,
         Some(authorization.clone()),
     )
     .await
@@ -900,7 +901,7 @@ async fn a_refusal_lowers_the_request_limit() {
         secret_access_key: "fixture".into(),
         session_token: None,
     });
-    let session = Session::connect(options, &controls, 1, 1, None)
+    let session = Session::connect(options, &controls, 1, 1, 1, None)
         .await
         .unwrap();
     assert_eq!(session.window.requests.limit(), 8);

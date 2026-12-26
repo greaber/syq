@@ -49,11 +49,13 @@ pub(crate) struct Session {
     source_version: SourceVersion,
 }
 impl Session {
-    /// `streams` can run at once, of so many `in_all`.
+    /// `streams` can run at once, of so many `in_all`. If that number adapts,
+    /// it can grow to `most`.
     pub(crate) async fn connect(
         mut options: Options,
         controls: &crate::descriptor_copy::controls::Controls,
         streams: usize,
+        most: usize,
         in_all: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
@@ -71,6 +73,17 @@ impl Session {
         )
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
+        // Requests through a helper share its connection. The others each need
+        // one, beside the payload and the completion socket of every stream.
+        let room = options
+            .gateway
+            .is_none()
+            .then(|| super::tuning::connection_room(2 * most));
+        let ceiling = match controls.s3_requests {
+            // A number that the user set can use all files that may be open.
+            Some(_) => controls.s3_request_limit,
+            None => controls.s3_request_limit.into_iter().chain(room).min(),
+        };
         Ok(Self {
             source_version: SourceVersion::new(&options, authorization.is_some()),
             client,
@@ -82,7 +95,7 @@ impl Session {
                 streams,
                 in_all,
                 controls.s3_requests,
-                controls.s3_request_limit,
+                ceiling,
             )),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
@@ -335,7 +348,7 @@ pub(crate) fn run(
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let session = tokio::select! {
-            value = Session::connect(options, controls, 1, 1, authorization.clone()) => value?,
+            value = Session::connect(options, controls, 1, 1, 1, authorization.clone()) => value?,
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let plan = Plan {
