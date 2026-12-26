@@ -471,7 +471,7 @@ struct DeleteWalk<'a> {
 
 /// Notices if the walks come across a directory under several names: where names
 /// that differ in case are one, or where it is mounted in several places. Then what
-/// a source put there under one name looks like an extra under another.
+/// a source put there under one name looks extra under another.
 #[derive(Default)]
 struct Names {
     /// The hash of the first name of each directory.
@@ -526,8 +526,10 @@ impl<'a> DeleteWalk<'a> {
     }
 
     /// Take in what is beneath `base`, the root or a directory in it. Add the
-    /// directories that are among `directories_read` to `source_paths`, and
-    /// keep the times of those that the sources have too, if `times` are needed.
+    /// directories to `names`, those that are among `directories_read` to
+    /// `source_paths`, and keep the times of those that the sources have too, if
+    /// `times` are needed.
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
         dst: &mut dyn Conn,
@@ -571,11 +573,11 @@ impl<'a> DeleteWalk<'a> {
                         entry.path = join(&prefix, &entry.path);
                     }
                     if entry.kind == Kind::Dir {
-                        names.note(&entry, &join(root, &entry.path));
-                    }
-                    if entry.kind == Kind::Dir && directories_read.contains(&(entry.dev, entry.ino))
-                    {
-                        source_paths.insert(join(root, &entry.path));
+                        let path = join(root, &entry.path);
+                        names.note(&entry, &path);
+                        if directories_read.contains(&(entry.dev, entry.ino)) {
+                            source_paths.insert(path);
+                        }
                     }
                     if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
                         let path = join(root, &entry.path);
