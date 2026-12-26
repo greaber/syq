@@ -14,6 +14,7 @@ import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
@@ -477,18 +478,25 @@ class _LineProcess:
         self._stderr.close()
 
 
-def _values(value: Selector | None, *, label: str) -> tuple[Argument, ...]:
+def _values(
+    value: Selector | None, *, label: str, max_count: int | None = None,
+) -> tuple[Argument, ...]:
     if value is None:
         return ()
     if isinstance(value, (str, bytes, os.PathLike)):
         return (_argument(value, label=label),)
     try:
-        return tuple(
+        if max_count is not None:
+            value = islice(value, max_count + 1)
+        paths = tuple(
             _argument(item, label=f"{label}[{index}]")
             for index, item in enumerate(value)
         )
     except TypeError as error:
         raise TypeError(f"{label} must be a path or iterable of paths") from error
+    if max_count is not None and len(paths) > max_count:
+        raise SyqInvocationError(f"{label} accepts at most {max_count} paths")
+    return paths
 
 
 def _append_paths(
@@ -530,6 +538,13 @@ def _append_text(argv: list[Argument], option: str, value: object | None) -> Non
         argv.extend((option, str(value)))
 
 
+def _append_no_udp(argv: list[Argument], no_udp: object) -> None:
+    if not isinstance(no_udp, bool):
+        raise SyqInvocationError("no_udp must be a boolean")
+    if no_udp:
+        argv.append("--no-udp")
+
+
 def _append_remote_arguments(
     argv: list[Argument],
     *,
@@ -542,6 +557,7 @@ def _append_remote_arguments(
     no_bootstrap: bool,
     no_tcp_encryption: bool,
     no_tcp: bool,
+    no_udp: bool,
     tcp_ports: str | None,
     tcp_congestion: str | None,
     peer_auth: str | None,
@@ -580,6 +596,7 @@ def _append_remote_arguments(
     ):
         if enabled:
             argv.append(option)
+    _append_no_udp(argv, no_udp)
     if tcp_ports is not None:
         argv.extend(("--tcp-ports", _text_arg(tcp_ports, label="tcp_ports")))
     if tcp_congestion is not None:
@@ -657,6 +674,12 @@ def _s3_arguments(
         argv.append(f"--s3-retries={retries}")
 
 
+def _append_copy_version(argv: list[Argument], version: object) -> None:
+    if not isinstance(version, str) or not version:
+        raise SyqInvocationError("s3_version_id must be nonempty text")
+    argv.append("--s3-version-id=" + _text_value(version, label="s3_version_id"))
+
+
 def _s3_write_arguments(
     argv: list[Argument],
     headers: Iterable[str] | None,
@@ -712,6 +735,23 @@ def _append_ignore_arguments(
     _append_paths(argv, "--ignore-from", ignore_from)
 
 
+def _append_snapshot_arguments(
+    argv: list[Argument], link_dest: Selector | None, dedupe: bool, in_place: str | None,
+) -> None:
+    directories = _values(link_dest, label="link_dest", max_count=20)
+    if directories and in_place is not None:
+        raise SyqInvocationError("link_dest conflicts with in_place")
+    if not isinstance(dedupe, bool):
+        raise SyqInvocationError("dedupe must be a boolean")
+    for directory in directories:
+        if not directory:
+            raise SyqInvocationError("link_dest requires nonempty directory paths")
+        _append_path_option(argv, "--link-dest", directory)
+    if dedupe:
+        # The CLI checks for --link-dest after applying SYQ_CP_OPTIONS.
+        argv.append("--dedupe")
+
+
 def _copy_arguments(
     command: str,
     sources: tuple[PathArgument, ...],
@@ -750,6 +790,9 @@ def _copy_arguments(
     sparse: bool,
     in_place: str | None,
     max_delete: int | None,
+    link_dest: Selector | None = None,
+    dedupe: bool = False,
+    s3_version_id: str | None = None,
     inplace: None = None,
     prune_before: bool = False,
     widen_dirs: str | None = None,
@@ -766,6 +809,7 @@ def _copy_arguments(
     _append_text(argv, "--copy-if", copy_if)
     source_count = 0
     contents_count = 0
+    directory_count = 0
     for index, source in enumerate(sources):
         value = _argument(source, label=f"sources[{index}]")
         argv.append(b"--src=" + value if isinstance(value, bytes) else f"--src={value}")
@@ -780,6 +824,12 @@ def _copy_arguments(
         source_count += appended
         if option == "--srcs-in":
             contents_count += appended
+        elif option == "--src-dir":
+            directory_count += appended
+    if s3_version_id is not None:
+        if mapping or source_count != 1 or contents_count or directory_count:
+            raise SyqInvocationError("s3_version_id requires one exact source key")
+        _append_copy_version(argv, s3_version_id)
     if from_ is not None:
         argv.extend(("--from", _text_arg(from_, label="from_")))
     if cwd is not None and root is not None:
@@ -879,6 +929,7 @@ def _copy_arguments(
         argv.append("--open-noatime")
     if sparse:
         argv.append("--sparse")
+    _append_snapshot_arguments(argv, link_dest, dedupe, in_place)
     if inplace is not None:
         raise SyqInvocationError(
             'inplace= is no longer supported: use in_place="new", which writes only new '
@@ -1343,6 +1394,7 @@ class Client:
         no_bootstrap: bool = False,
         no_compress: bool = False,
         no_tcp: bool = False,
+        no_udp: bool = False,
         no_tcp_encryption: bool = False,
         tcp_ports: str | None = None,
         tcp_congestion: str | None = None,
@@ -1373,7 +1425,7 @@ class Client:
             options=dict(if_exists=if_exists, only_existing=only_existing, dry_run=dry_run, as_new=as_new, as_existing=as_existing,
                          rsh=rsh, syq_path=syq_path, pscope=pscope,
                          no_bootstrap=no_bootstrap, no_compress=no_compress,
-                         no_tcp=no_tcp, no_tcp_encryption=no_tcp_encryption,
+                         no_tcp=no_tcp, no_udp=no_udp, no_tcp_encryption=no_tcp_encryption,
                          tcp_ports=tcp_ports, tcp_congestion=tcp_congestion,
                          s3_endpoint=s3_endpoint, s3_region=s3_region,
                          s3_profile=s3_profile, s3_header=s3_header, s3_retries=s3_retries,
@@ -1403,6 +1455,7 @@ class Client:
         no_bootstrap: bool = False,
         no_compress: bool = False,
         no_tcp: bool = False,
+        no_udp: bool = False,
         no_tcp_encryption: bool = False,
         tcp_ports: str | None = None,
         tcp_congestion: str | None = None,
@@ -1412,6 +1465,7 @@ class Client:
         auth_from: str | None = None,
         s3_header: Iterable[str] | None = None,
         s3_retries: int | None = None,
+        s3_version_id: str | None = None,
         performance_tuning: str | None = None,
         resource_limits: str | None = None,
         integrity_checking: str | None = None,
@@ -1432,11 +1486,11 @@ class Client:
             options=dict(if_exists=if_exists, only_existing=only_existing, dry_run=dry_run, cwd=cwd, root=root,
                          rsh=rsh, syq_path=syq_path, pscope=pscope,
                          no_bootstrap=no_bootstrap, no_compress=no_compress,
-                         no_tcp=no_tcp, no_tcp_encryption=no_tcp_encryption,
+                         no_tcp=no_tcp, no_udp=no_udp, no_tcp_encryption=no_tcp_encryption,
                          tcp_ports=tcp_ports, tcp_congestion=tcp_congestion,
                          s3_endpoint=s3_endpoint, s3_region=s3_region,
                          s3_profile=s3_profile, s3_header=s3_header, s3_retries=s3_retries,
-                         auth_from=auth_from,
+                         s3_version_id=s3_version_id, auth_from=auth_from,
                          resource_limits=resource_limits, integrity_checking=integrity_checking,
                          stats=stats, verbose=verbose,
                          quiet=quiet, progress=progress, no_progress=no_progress,
@@ -1566,6 +1620,7 @@ class Client:
         s3_profile: str | None = None,
         s3_header: Iterable[str] | None = None,
         s3_retries: int | None = None,
+        s3_version_id: str | None = None,
         s3_write_header: Iterable[str] | None = None,
         s3_directory_markers: str | None = None,
         auth_from: str | None = None,
@@ -1578,6 +1633,7 @@ class Client:
         no_bootstrap: bool = False,
         no_tcp_encryption: bool = False,
         no_tcp: bool = False,
+        no_udp: bool = False,
         tcp_ports: str | None = None,
         tcp_congestion: str | None = None,
         peer_auth: str | None = None,
@@ -1588,6 +1644,8 @@ class Client:
         copy_metadata: str | Iterable[str] | None = None,
         open_noatime: bool = False,
         sparse: bool = False,
+        link_dest: Selector | None = None,
+        dedupe: bool = False,
         in_place: str | None = None,
         inplace: None = None,
         max_delete: int | None = None,
@@ -1644,6 +1702,9 @@ class Client:
             copy_metadata=copy_metadata,
             open_noatime=open_noatime,
             sparse=sparse,
+            link_dest=link_dest,
+            dedupe=dedupe,
+            s3_version_id=s3_version_id,
             in_place=in_place,
             inplace=inplace,
             max_delete=max_delete,
@@ -1666,6 +1727,7 @@ class Client:
             no_bootstrap=connection.no_bootstrap,
             no_tcp_encryption=no_tcp_encryption,
             no_tcp=no_tcp,
+            no_udp=no_udp,
             tcp_ports=tcp_ports,
             tcp_congestion=tcp_congestion,
             peer_auth=peer_auth,

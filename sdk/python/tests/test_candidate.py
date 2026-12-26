@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -452,6 +453,41 @@ class AsyncCandidateCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(EXECUTABLE and EXPECTED_VERSION, "candidate binary required")
 class CopyPolicyCandidateTests(unittest.TestCase):
+    def test_copy_links_the_first_matching_snapshot(self) -> None:
+        for client_type in (syq.Client, syq.AsyncClient):
+            with self.subTest(client=client_type), resolved_temporary_directory() as temporary:
+                root = Path(temporary)
+                for name in ("source", "-recent", "older"):
+                    folder = root / name
+                    folder.mkdir()
+                    (folder / "file").write_bytes(b"same contents")
+                    os.utime(folder / "file", (1600000000, 1600000000))
+                client = client_type(executable=EXECUTABLE, process_cwd=root)
+                result = client.cp(
+                    srcs_in="source", into="today", link_dest=[b"-recent", Path("older")],
+                    dedupe=sys.platform == "linux",
+                )
+                if isinstance(client, syq.AsyncClient):
+                    asyncio.run(result)
+                self.assertTrue((root / "today/file").samefile(root / "-recent/file"))
+
+    def test_dedupe_uses_snapshot_directories_from_the_environment(self) -> None:
+        with resolved_temporary_directory() as temporary:
+            root = Path(temporary)
+            (root / "source").write_bytes(b"snapshot")
+            client = syq.Client(
+                executable=EXECUTABLE, process_cwd=root, env={**os.environ, "SYQ_CP_OPTIONS": ""},
+            )
+            with self.assertRaises(syq.SyqProtocolError) as failed:
+                client.cp("source", into="today", dedupe=True)
+            self.assertEqual(failed.exception.returncode, 2)
+            self.assertFalse((root / "today").exists())
+            if sys.platform == "linux":
+                client.cp("source", into="old", copy_metadata="mtime")
+                client.env = {**os.environ, "SYQ_CP_OPTIONS": "--link-dest=old"}
+                client.cp("source", into="today", dedupe=True)
+                self.assertTrue((root / "today/source").samefile(root / "old/source"))
+
     def test_sync_and_async_copy_policies_and_comparison_results(self) -> None:
         for asynchronous in (False, True):
             with self.subTest(asynchronous=asynchronous), resolved_temporary_directory() as temporary:
