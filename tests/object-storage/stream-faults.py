@@ -199,6 +199,8 @@ class Handler(fake_s3.Handler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    # Many requests of one case can connect at once.
+    request_queue_size = 128
 
 
 def descriptor_command(command):
@@ -439,7 +441,9 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
             limited.chmod(0o755)
             sdk = syq.Client(executable=limited, env=env, timeout=40)
             sizes = []
-            result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(lambda inp: sizes.append(len(inp.read())))) for _ in range(16)],
+            def consume(inp):
+                sizes.append(sum(map(len, iter(lambda: inp.read(1 << 18), b''))))
+            result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(consume)) for _ in range(16)],
                             from_='s3://bucket', stream_concurrency=16, s3_retries=0,
                             s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
             assert result.files_transferred == 16 and sizes == [len(DATA)] * 16, (result, sizes)
