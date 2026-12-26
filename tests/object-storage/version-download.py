@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -58,6 +57,9 @@ class Source(Handler):
             return self.reply(307, headers={'Location': '/redirected-private?sig=private'})
         if name == '/redirected-private':
             return self.reply(200, PAYLOAD, {**headers, 'ETag': '"private"'})
+        if name == '/disconnect':
+            self.close_connection = True
+            return
         if name == '/capped':
             return self.reply(200, b'x' * (512 << 10))
         if name == '/fragments':
@@ -351,13 +353,13 @@ def check_results(cp, url, directory, server):
     cp(signed, '--as', target, '--results', log, error='already exists')
     assert log.read_bytes() == b'old' and not target.exists() and not server.requests
     log.unlink()
-    # Reserve the port without listening so no other test can take it.
-    with socket.socket() as reserved:
-        reserved.bind(('127.0.0.1', 0))
-        refused = cp(f'http://127.0.0.1:{reserved.getsockname()[1]}/file?signature=private',
-                     '--as', target, '--results-fd=1', error='HTTP source request failed')
-    check_failure(refused, 0, 'transport', 'other')
-    assert 'private' not in refused.stdout + refused.stderr and not target.exists()
+    # EOF before the headers is an I/O error. Connecting to a bound port with
+    # no listener can time out instead, in which case there is no OS error kind.
+    dropped = cp(url + '/disconnect?signature=private', '--as', target,
+                 '--results-fd=1', error='HTTP source request failed')
+    assert server.requests[-1][1].path == '/disconnect'
+    check_failure(dropped, 0, 'transport', 'other')
+    assert 'private' not in dropped.stdout + dropped.stderr and not target.exists()
     preview = cp('--from', signed, '--into', 'new', '-nv', '--results', log)
     assert not preview.stdout and not (directory / 'new').exists()
     assert 'private' not in log.read_text() + preview.stderr
