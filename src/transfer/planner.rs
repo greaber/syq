@@ -559,14 +559,10 @@ impl<'a> Directories<'a> {
             let names = names.get(directory).into_iter().flatten();
             names.map(|other| join(other, name)).collect::<Vec<_>>()
         };
-        if self.unnumbered {
-            walk.unmatched = walk.seen.keys().collect();
-        } else if !names.is_empty() {
+        if !names.is_empty() {
             for extra in &walk.entries {
-                for claim in elsewhere(&extra.path)
-                    .iter()
-                    .filter_map(|path| walk.seen.get(path))
-                {
+                let paths = elsewhere(&extra.path);
+                for claim in paths.iter().filter_map(|path| walk.seen.get(path)) {
                     note_alias(&mut claimed, extra.path.clone(), *claim);
                 }
             }
@@ -576,6 +572,9 @@ impl<'a> Directories<'a> {
                     path_is_inside(path, root) && !known
                 })
             }));
+        }
+        if self.unnumbered {
+            walk.unmatched = walk.seen.keys().collect();
         }
         claimed
     }
