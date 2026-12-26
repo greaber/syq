@@ -2382,6 +2382,10 @@ fn attempt_small_copy(
             request.payloads = payloads;
             source_reader = Some(reader);
             sent_since = Some(began);
+        } else {
+            // One may have gone away. The engine looks again before it creates
+            // the directory.
+            request.create_directory = None;
         }
     }
     // Preparation selects the destination directory on the receiver. After
@@ -5534,18 +5538,25 @@ fn run_transfer(
         && !srcs[0].is_remote()
         && !expand_exact_home
         && !args.existing;
-    // Once a directory that must be new exists, the same command fails.
-    // So confirm the source before creating it, unless that waits for
-    // the scan anyway. A source directory is held open, so nothing can
-    // take its place.
-    let confirms_sources = args.native.placement == Placement::Into
-        && args.native.target_existence == Existence::New
-        && !defer_destination_mutations
+    // A source directory is held open, so nothing can take its place. If there are
+    // several files, the directory waits for the scan anyway.
+    let one_named_file = !defer_destination_mutations
         && source_roots
             .get()
             .expect("source roots registered")
             .iter()
             .any(|root| root.expected_leaf.is_some());
+    // Once a directory that must be new exists, the same command fails.
+    // So confirm the source before creating it.
+    let confirms_sources = one_named_file
+        && args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New;
+    // Nor should another copy leave a new directory if its source has gone away. For
+    // one on this machine, finding that out takes no round trip.
+    let looks_for_source = one_named_file
+        && prepares_destination
+        && !args.dry_run
+        && args.native.placement != Placement::Rsync;
     let mut confirmed = None;
     let mut created_destination = None;
     let mut prepared_destination = None;
@@ -5667,12 +5678,13 @@ fn run_transfer(
         // Only a missing entry establishes a fresh destination. In particular,
         // permission denial must not bypass existing-file selection policies.
         let entry = if prepares_destination {
-            if confirms_sources {
+            if confirms_sources || looks_for_source {
                 confirmed = Some(confirm_sources(
                     &mut *src_ctl,
                     srcs,
                     source_roots.get().expect("source roots registered"),
                     &args,
+                    !confirms_sources,
                 ));
             }
             // The receiver can still refuse these settings, in replies that
@@ -5953,11 +5965,10 @@ fn run_transfer(
     // A missing --into target is created only after this, wherever that is.
     let roots = source_roots.get().expect("source roots registered");
     check_native_sources(&args, srcs, roots)?;
-    if confirms_sources {
-        match confirmed {
-            Some(confirmed) => confirmed?,
-            None => confirm_sources(&mut *src_ctl, srcs, roots, &args)?,
-        }
+    match confirmed {
+        Some(confirmed) => confirmed?,
+        None if confirms_sources => confirm_sources(&mut *src_ctl, srcs, roots, &args, false)?,
+        None => {}
     }
     if !prepares_destination {
         hold_after_target_precondition_for_test(&args)?;
@@ -8806,14 +8817,19 @@ fn check_native_sources(
     }
 }
 
-/// Check that every source still exists.
+/// Check that every source still exists. With `only_that`, leave whatever else is
+/// wrong with one to the copy, which says more about it.
 fn confirm_sources(
     conn: &mut dyn Conn,
     sources: &[Location],
     roots: &[RegisteredSourceRoot],
     args: &Args,
+    only_that: bool,
 ) -> Result<()> {
     stat_registered_sources(conn, sources, roots, args, |source, entry| {
+        if only_that && matches!(&entry, Err(error) if os_kind_of(error) != Some("not_found")) {
+            return Ok(());
+        }
         entry?.with_context(|| format!("source {} does not exist", display(&source.path)))?;
         Ok(())
     })
