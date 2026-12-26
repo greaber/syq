@@ -1360,6 +1360,9 @@ fn mv_passes_a_signal_on_and_reaps_every_child() {
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.signal(), Some(signal), "{phase}: {stderr}");
+        if phase == "copy" {
+            assert!(stderr.contains("no source was removed"), "{stderr}");
+        }
         for pid in children {
             assert!(
                 !Path::new(&format!("/proc/{pid}")).exists(),
@@ -3023,7 +3026,17 @@ fn mv_results_rename_raw_names_and_refuse_a_bad_sink_before_moving() {
         assert!(!t.path("dest").exists() && !t.path("new").exists());
     }
     assert_eq!(read(&t.path("log")), b"previous");
-    let name = std::ffi::OsString::from_vec(vec![0xff]);
+    let (name, expected) = if filesystem_accepts_non_utf8_names() {
+        (
+            std::ffi::OsString::from_vec(vec![0xff]),
+            serde_json::json!({"encoding":"base64","value":"/w=="}),
+        )
+    } else {
+        (
+            "new\nname".into(),
+            serde_json::json!({"encoding":"utf-8","value":"new\nname"}),
+        )
+    };
     fs::rename(t.path("file"), t.0.join(&name)).unwrap();
     let before = inode(&t.0.join(&name));
     let out = verb(&t, &["mv", "--results=new", "-q"])
@@ -3034,10 +3047,7 @@ fn mv_results_rename_raw_names_and_refuse_a_bad_sink_before_moving() {
     assert_output_ok(&out);
     let records = move_records(&read(&t.path("new")), 0);
     assert_eq!(records.len(), 3);
-    assert_eq!(
-        records[1]["src"],
-        serde_json::json!({"encoding":"base64","value":"/w=="})
-    );
+    assert_eq!(records[1]["src"], expected);
     assert_eq!(records[1]["disposition"], "renamed");
     assert_eq!(records[2]["copy_status"], "not_started");
     assert_eq!(records[2]["removal_status"], "not_started");
@@ -3489,6 +3499,13 @@ fn mv_results_stop_on_a_signal_even_when_the_reader_stalls() {
             "{}",
             stderr_of(&out)
         );
+        if !mixed {
+            assert!(
+                stderr_of(&out).contains("no source was removed"),
+                "{}",
+                stderr_of(&out)
+            );
+        }
         assert_eq!(read(&t.path("tree/a")), b"keep");
         drop(reader);
     }

@@ -623,6 +623,34 @@ def unread(s3):
             os.close(reader)
 
 
+    # Fill both the public results pipe and the private copy pipe. The S3
+    # child handles cancellation itself and must be able to stop writing
+    # even while its parent is blocked delivering the preceding records.
+    OBJECTS.update({f'moved/{index}-' + 'x' * 200: b'x' for index in range(750)})
+    child = subprocess.Popen(
+        [SYQ, 'mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved', '--as', 'there',
+         '-nq', '--results-fd=1'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=ENV, cwd=TEMP, start_new_session=True)
+    try:
+        # Wait until the copy reports its first planned transfer.
+        for line in child.stdout:
+            if json.loads(line)['type'] == 'trace':
+                break
+        else:
+            raise AssertionError(child.stderr.read())
+        time.sleep(0.5)
+        assert child.poll() is None, child.returncode
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(10) == -signal.SIGTERM, child.returncode
+    finally:
+        if child.returncode is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        child.stdout.close()
+        child.stderr.close()
+
+
 def one_entry(s3):
     """Two objects whose names the destination takes for the same: both stay."""
     # The mount is gone with its namespace, so this also says what is there.

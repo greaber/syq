@@ -1925,7 +1925,7 @@ fn finish_removal(
         status.code().filter(|code| *code != 0).unwrap_or(1)
     };
     if let Some(records) = records {
-        let outcome = records.finish()?;
+        let outcome = records.finish();
         if code == 0
             && (outcome.status.as_deref() != Some("success")
                 || outcome.errors != Some(0)
@@ -1951,6 +1951,20 @@ fn read_word(socket: &mut UnixStream, word: &mut [u8; 1]) -> io::Result<usize> {
     }
 }
 
+/// A slow caller can fill both the public and the private pipe. Let a
+/// child that handles signals (such as an S3 copy) stop waiting in
+/// output::Waiting when cancelled. Only our private write end changes.
+fn results_pipe() -> io::Result<(io::PipeReader, io::PipeWriter)> {
+    let (reader, writer) = crate::process::with_inheritance_guard(io::pipe)?;
+    let fd = writer.as_raw_fd();
+    // SAFETY: the writer owns this descriptor until we return it.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
+
 /// Start the `syq rm` that removes the sources: with `socket`, one that
 /// lists them first and then waits there for the copy (`rm --move-fd`).
 fn removal(
@@ -1964,7 +1978,7 @@ fn removal(
         arguments.push(OsString::from(format!("--move-fd={fd}")));
     }
     let pipe = if report.writer.is_some() {
-        let (reader, writer) = crate::process::with_inheritance_guard(io::pipe)?;
+        let (reader, writer) = results_pipe()?;
         arguments.push(format!("--results-fd={}", writer.as_raw_fd()).into());
         inherit.push(writer.as_raw_fd());
         Some((reader, writer))
@@ -1993,7 +2007,7 @@ fn copy(
     removal: Option<UnixStream>,
     report: &mut Report,
 ) -> Result<Option<i32>> {
-    let (reader, writer) = crate::process::with_inheritance_guard(io::pipe)?;
+    let (reader, writer) = results_pipe()?;
     let arguments = request.copy_arguments(argv, writer.as_raw_fd());
     let mut command = child(arguments, vec![writer.as_raw_fd()])?;
     let mut process =
@@ -2003,7 +2017,7 @@ fn copy(
     let status = process
         .wait()
         .inspect_err(|_| report.copy(&Outcome::default(), 1))?;
-    let outcome = records.finish()?;
+    let outcome = records.finish();
     if !status.success() {
         let code = status.code().unwrap_or(1);
         let message = "syq mv: the copy did not finish, so no source was removed";
@@ -2033,7 +2047,7 @@ struct Records {
 }
 
 impl Records {
-    fn finish(self) -> Result<Outcome> {
+    fn finish(self) -> Outcome {
         use std::sync::mpsc::RecvTimeoutError;
         // A helper that outlives the child can hold the private pipe open.
         // Bound time waiting for a missing terminal record, never time
@@ -2043,11 +2057,13 @@ impl Records {
         let mut since = Instant::now();
         loop {
             if signals::received().is_some() {
-                bail!("interrupted while reading move results");
+                // Treat the report as incomplete. The child status still
+                // determines what we tell the user about the sources.
+                return Outcome::default();
             }
             match self.done.recv_timeout(Duration::from_millis(100)) {
-                Ok(outcome) => return Ok(outcome),
-                Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::default()),
+                Ok(outcome) => return outcome,
+                Err(RecvTimeoutError::Disconnected) => return Outcome::default(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = self.writes.load(Relaxed);
@@ -2055,7 +2071,7 @@ impl Records {
                 last = now;
                 since = Instant::now();
             } else if since.elapsed() >= Duration::from_secs(10) {
-                return Ok(Outcome::default());
+                return Outcome::default();
             }
         }
     }
