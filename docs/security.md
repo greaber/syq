@@ -224,6 +224,12 @@ receiver accepts unencrypted TCP only when the signed command passes
 writes, within what the command allows. Copies to and from your laptop through
 a receiving connection always encrypt their data.
 
+On encrypted TCP connections, syq sends data in chunks called records.
+Before encrypting a record smaller than 1 KiB, syq pads it to the next
+multiple of 16 bytes. This hides the record's exact size. Someone watching
+the network can still see when data moves, how much traffic passes and
+the sizes of larger records.
+
 Restricted copies can use encrypted UDP in either direction. Each connection
 uses the same permissions and counts toward the same limits as it would over
 TCP or SSH. Pass `--no-udp` in the command you sign or approve to keep data off

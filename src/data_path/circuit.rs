@@ -229,7 +229,7 @@ impl State {
                         require_udp,
                     } => match crate::conn::path_connection(candidates, tcp, udp, require_udp)? {
                         PathConnection::Tcp(stream) => (
-                            Pipe::tcp(stream, congestion.as_deref())?.encrypted(key, true),
+                            Pipe::tcp(stream, congestion.as_deref(), key, true)?,
                             Transport::Tcp,
                         ),
                         PathConnection::Udp(client, stream) => {
@@ -257,7 +257,7 @@ impl State {
                         .accept(SETUP_TIMEOUT)?
                         .encrypted(key, false),
                     Transport::Tcp => {
-                        Pipe::tcp(accept(listeners)?, congestion.as_deref())?.encrypted(key, false)
+                        Pipe::tcp(accept(listeners)?, congestion.as_deref(), key, false)?
                     }
                     Transport::Udp => {
                         let udp = udp.context("missing UDP listener")?;

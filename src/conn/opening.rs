@@ -319,6 +319,26 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_tcp_workers_pad_their_opening_records() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut info = found(listener.local_addr().unwrap().port());
+        info.key = Some(vec![5; crate::tcp_records::KEY_LEN]);
+        let _conn = begun(&info);
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.read_exact(&mut [0; 4]).unwrap(); // Connection ID.
+        for record in ["build preamble", "Hello"] {
+            let mut header = [0; 4];
+            peer.read_exact(&mut header).unwrap();
+            let header = u32::from_le_bytes(header);
+            assert_ne!(header & (1 << 31), 0, "{record} was not padded");
+            let size = (header & !(1 << 31)) as usize;
+            assert!((32..=1040).contains(&size) && size.is_multiple_of(16));
+            peer.read_exact(&mut vec![0; size]).unwrap();
+        }
+    }
+
+    #[test]
     fn nothing_is_asked_for_in_plain_text_before_that() {
         let (port, _, server) = server(vec![Serves::NotAtAll]);
         let mut info = found(port);
