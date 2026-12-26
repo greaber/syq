@@ -750,8 +750,31 @@ impl Planner<'_> {
     }
 }
 
+/// Whether any of these `places` lead to one directory there, as `judge` tells.
+/// Each of its names can have an inode number of its own, as in an SSHFS mount.
+pub(crate) fn any_are_one<'a>(
+    places: impl Iterator<Item = &'a PathBytes>,
+    mut judge: impl FnMut(Vec<PathBytes>) -> Result<NameVerdict>,
+) -> Result<bool> {
+    let mut alike = Alike::new();
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for place in places {
+        groups.entry(alike.path(place)).or_default().push(place);
+    }
+    for mut names in groups.into_values() {
+        while names.len() > 1 {
+            match judge(names.iter().copied().cloned().collect())? {
+                NameVerdict::Missing(at) => drop(names.remove(at as usize)),
+                NameVerdict::One(..) | NameVerdict::Unsure(..) => return Ok(true),
+                NameVerdict::Apart | NameVerdict::Alone => break,
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Ask what became of groups of `paths`, which have `sizes`.
-fn judge_names(
+pub(super) fn judge_names(
     conn: &mut dyn Conn,
     paths: Vec<PathBytes>,
     sizes: &[u32],
@@ -784,6 +807,35 @@ fn judge_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_are_one_if_two_that_are_there_may_be() {
+        use NameVerdict::{Alone, Apart, Missing, One, Unsure};
+        let cases: [(&[&str], &[NameVerdict], bool); 7] = [
+            (&["d/a", "d/b", "e/a"], &[], false),
+            (&["d/a", "d/b", "d/B"], &[One(0, 1)], true),
+            (&["d/a", "d/A"], &[Unsure(0, 1)], true),
+            (&["d/a", "d/A"], &[Apart], false),
+            (&["d/a", "d/A"], &[Alone], false),
+            // One that a preview would create says nothing about the others.
+            (&["d/ab", "d/Ab", "d/AB"], &[Missing(1), One(0, 1)], true),
+            (&["d/ab", "d/Ab", "d/AB"], &[Missing(0), Missing(1)], false),
+        ];
+        for (places, verdicts, expected) in cases {
+            let places: Vec<_> = places
+                .iter()
+                .map(|place| place.as_bytes().to_vec())
+                .collect();
+            let (mut verdicts, mut left) = (verdicts.iter(), Vec::new());
+            let one = any_are_one(places.iter(), |names| {
+                left.push(names.len());
+                Ok(*verdicts.next().expect("another question"))
+            });
+            assert_eq!(one.unwrap(), expected, "{places:?}");
+            assert!(verdicts.next().is_none(), "{places:?}");
+            assert!(left.is_sorted_by(|a, b| a > b), "{left:?}");
+        }
+    }
 
     /// What a move of `paths` looks at. Those that end with a slash are directories.
     fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {

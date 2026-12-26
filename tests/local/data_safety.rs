@@ -495,6 +495,140 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
     }
 }
 
+/// What several sources put into one directory of the destination stays there: each
+/// has it under another name, and finds the files of the others to be extra. Without
+/// casefolding on Linux, `prune_keeps_the_files_of_every_source_mounted_in_one_place`
+/// has much of this.
+#[test]
+fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
+    let t = Tmp::new();
+    write(&t.path("probe"), b"");
+    let native = t.path("PROBE").exists();
+    write(&t.path("s/1/k/one"), b"one");
+    write(&t.path("s/2/K/two"), b"two");
+    let script = r#"
+        syq=$1; far="--syq-path $syq --no-tcp"
+        check() {
+            how=$1; to=$2; shift 2
+            rm -rf d; mkdir d; [ "$native" ] || chattr +F d; mkdir d/k; echo old >d/k/old
+            for run in first second; do
+                $syq $how -nv "$@" $to >preview 2>&1 || cat preview
+                grep -i delet preview | grep -e one -e two
+                $syq $how "$@" $to >out 2>&1 || cat out
+                echo "$how, $run:" $(ls d/k); echo later >d/k/later
+            done
+        }
+        for how in "cp --prune" "cp --prune-before" "cp --prune --widen-dirs=all"; do
+            check "$how" "--into d" s/1/k s/2/K
+            check "$how" "--into d" s/1/k --srcs-in s/2
+            check "$how $far --rsh $2" "--to far --into $PWD/d" s/1/k s/2/K
+        done
+        check "rsync -a --delete" d s/1/k s/2/K
+        check "rsync -a --delete" d s/1/k s/2/
+        check "rsync -a --delete --rsync-path=$syq --syq-no-tcp -e $2" "far:$PWD/d" s/1/k s/2/K
+    "#;
+    let mut command = if native {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("native=yes\n{script}")]);
+        command
+    } else {
+        let mounted = format!(
+            "native=; mkdir folded && mount -t tmpfs -o casefold tmpfs folded && mkdir folded/p && chattr +F folded/p && : >folded/p/x && [ -e folded/p/X ] || {{ echo unsupported; exit 0; }}\nmv s folded; cd folded\n{script}"
+        );
+        let mut command = Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--mount", "sh", "-c"]);
+        command.arg(mounted);
+        command
+    };
+    let output = command
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .arg(fake_rsh(&t))
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if !native && (stdout.is_empty() || stdout == "unsupported\n") {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let right = |line: &&str| line.ends_with(": one two");
+    let wrong: Vec<_> = stdout.lines().filter(|line| !right(line)).collect();
+    assert!(wrong.is_empty(), "{stdout}{output:?}");
+    assert_eq!(stdout.lines().count(), 2 * (3 * 3 + 3), "{stdout}");
+}
+
+/// As above, with one directory mounted in several places of the destination.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
+    let named: &[&str] = &["s/a", "s/b"];
+    let cases: [(&[&str], [&str; 2]); 4] = [
+        (named, ["d/a", "d/b"]),
+        (&["s/a", "--srcs-in", "s/in"], ["d/a", "d/b"]),
+        // No other source.
+        (&["--srcs-in", "s"], ["d/a", "d/b"]),
+        // One inside the other.
+        (named, ["d/a", "d/b/sub"]),
+    ];
+    for (sources, places) in cases {
+        for options in [
+            &["--prune"][..],
+            &["--prune-before"],
+            &["--prune", "--widen-dirs=all"],
+        ] {
+            for remote in [false, true] {
+                let t = Tmp::new();
+                write(&t.path("s/a/one"), b"one");
+                for two in ["s/b/two", "s/b/sub/two", "s/in/b/two"] {
+                    write(&t.path(two), b"two");
+                }
+                write(&t.path("real/old"), b"old");
+                let mounts = places.map(|place| ("real", place));
+                for place in places {
+                    fs::create_dir_all(t.path(place)).unwrap();
+                }
+                let (rsh, into) = (fake_rsh(&t), t.s("d"));
+                let rsh = rsh.to_str().unwrap();
+                let home = format!("FAKE_REMOTE_HOME={}", t.s("remote-home"));
+                let syq = env!("CARGO_BIN_EXE_syq");
+                let mut args = [&["env", &home, syq, "cp"], options].concat();
+                if remote {
+                    args.extend(["--rsh", rsh, "--syq-path", syq, "--no-tcp"]);
+                }
+                args.extend(sources);
+                args.extend(remote.then_some(["--to", "far"]).iter().flatten());
+                args.extend(["--into", &into]);
+                // Roots that are walked in turns are not known to be one in time.
+                let refused = options.len() > 1 && sources == named;
+                for run in ["first", "second"] {
+                    let user = ["--map-root-user"];
+                    let Some(out) = with_mounts(&t, &user, &mounts, &args) else {
+                        return;
+                    };
+                    let left = ["one", "two", "old"].map(|name| t.path("real").join(name).exists());
+                    let status = if refused { 23 } else { 0 };
+                    assert_eq!(
+                        (left, out.status.code()),
+                        ([true, true, refused], Some(status)),
+                        "{run} {args:?}, {places:?}: {out:?}"
+                    );
+                    let told = stderr_of(&out).contains("are one at the destination");
+                    assert_eq!(told, refused, "{args:?}: {out:?}");
+                    write(&t.path("real/old"), b"old");
+                }
+            }
+        }
+    }
+}
+
 /// Several directories are searched together for what to prune. If that fails in
 /// one, what was found in those before it still counts: the copy must not go on
 /// and overwrite a source.

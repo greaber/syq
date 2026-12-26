@@ -469,6 +469,42 @@ struct DeleteWalk<'a> {
     warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
 }
 
+/// Notices if the walks come across a directory under several names: where names
+/// that differ in case are one, or where it is mounted in several places. Then what
+/// a source put there under one name looks like an extra under another.
+#[derive(Default)]
+struct Names {
+    /// The hash of the first name of each directory.
+    first: std::collections::HashMap<(u64, u64), u64>,
+    hasher: std::hash::RandomState,
+    shared: bool,
+    compared: bool,
+}
+
+impl Names {
+    fn note(&mut self, directory: &Entry, name: &[u8]) {
+        let name = std::hash::BuildHasher::hash_one(&self.hasher, name);
+        let identity = (directory.dev, directory.ino);
+        self.shared |= *self.first.entry(identity).or_insert(name) != name;
+    }
+}
+
+/// Whether a directory in `dst_root` is claimed in several spellings.
+fn has_other_spellings(
+    conn: &mut dyn Conn,
+    dst_root: &[u8],
+    claims: &std::collections::HashMap<PathBytes, Claim>,
+) -> Result<bool> {
+    let directories = claims.iter().filter_map(|(path, claim)| {
+        let parent = super::directory_stream::parent_of(path).unwrap_or_default();
+        (*claim == Claim::Dir && parent == dst_root).then_some(path)
+    });
+    super::lookalikes::any_are_one(directories, |names| {
+        let sizes = [names.len() as u32];
+        Ok(super::lookalikes::judge_names(conn, names, &sizes)?[0])
+    })
+}
+
 /// The claimed paths in order, if there are many roots.
 type SortedClaims<'a> = Option<&'a [&'a PathBytes]>;
 
@@ -499,6 +535,7 @@ impl<'a> DeleteWalk<'a> {
         ignore: &[String],
         directories_read: &SourceDirectories,
         source_paths: &mut std::collections::HashSet<PathBytes>,
+        names: &mut Names,
         mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
     ) -> Result<()> {
         let Self {
@@ -532,6 +569,9 @@ impl<'a> DeleteWalk<'a> {
                             continue;
                         }
                         entry.path = join(&prefix, &entry.path);
+                    }
+                    if entry.kind == Kind::Dir {
+                        names.note(&entry, &join(root, &entry.path));
                     }
                     if entry.kind == Kind::Dir && directories_read.contains(&(entry.dev, entry.ino))
                     {
@@ -6214,6 +6254,8 @@ impl Planner<'_> {
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
+        let mut names = Names::default();
+        let mut judged_apart = false;
         // Sorting costs more than a few linear scans. Larger root sets share
         // one index; focused timings cover this crossover.
         let sorted_claims = (roots.len() >= 32).then(|| {
@@ -6310,6 +6352,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
+                        &mut names,
                         times,
                     );
                     if scanned.is_err() && self.dst.is_dead() {
@@ -6394,6 +6437,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
+                        &mut names,
                         times,
                     )?;
                 }
@@ -6451,6 +6495,14 @@ impl Planner<'_> {
             if walk.entries.is_empty() {
                 continue;
             }
+            // The walk of an only root comes across all names.
+            if roots.len() > 1 && !std::mem::replace(&mut names.compared, true) {
+                names.shared |= has_other_spellings(&mut *self.dst, &self.dst_root, walk.seen)?;
+            }
+            if names.shared {
+                walk.unmatched = walk.seen.keys().collect();
+            }
+            judged_apart |= !names.shared;
             if self.opts.may_suggest_directory_access() {
                 access_candidates.extend(
                     walk.entries
@@ -6594,6 +6646,13 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
+        }
+        // Where roots are walked in turns, the first are judged before the last are known.
+        if names.shared && judged_apart {
+            self.deletes = Deletes::default();
+            bail!(CopyProblem::Conflict(
+                "directories of this copy are one at the destination, so nothing is deleted; prune without --widen-dirs=all".into()
+            ));
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as

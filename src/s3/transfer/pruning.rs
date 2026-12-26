@@ -39,14 +39,15 @@ impl Candidate {
 
 /// Claim what the walk `found` where its names ignore case or how letters are
 /// composed, and the claim leads there although the walk did not come across it
-/// in that spelling.
+/// in that spelling. If scopes are one, it came across all in several spellings.
 fn keep_other_spellings(
     plan: &mut Plan,
     root: &Root,
     found: &[Candidate],
     seen: &BTreeSet<Vec<u8>>,
+    scopes_are_one: bool,
 ) -> Result<()> {
-    let unseen = |path: &&[u8]| !seen.contains(*path);
+    let unseen = |path: &&[u8]| scopes_are_one || !seen.contains(*path);
     if !plan.claimed_paths().any(|path| unseen(&path)) {
         return Ok(());
     }
@@ -458,7 +459,11 @@ impl Engine {
             }
         }
         if let Some((dst, _)) = local {
-            keep_other_spellings(plan, &dst.root, &found, &seen)?;
+            let one = lookalikes::any_are_one(plan.scopes.iter(), |names| {
+                let sizes = [names.len() as u32];
+                Ok(judge_names(&dst.root, &names, &sizes, usize::MAX, false)?[0])
+            })?;
+            keep_other_spellings(plan, &dst.root, &found, &seen, one)?;
         }
         found.retain(|c| {
             if c.key.is_some() {
@@ -756,7 +761,7 @@ mod spelling_tests {
         };
         let found: Vec<_> = walked.iter().map(candidate).collect();
         let seen = walked.iter().map(|path| path.as_bytes().to_vec());
-        keep_other_spellings(&mut plan, &root, &found, &seen.collect()).unwrap();
+        keep_other_spellings(&mut plan, &root, &found, &seen.collect(), false).unwrap();
         let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
         let expected = [
             "readme.md",
@@ -767,5 +772,33 @@ mod spelling_tests {
             "skipped/file",
         ];
         assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn what_scopes_that_are_one_claim_is_kept_in_the_spelling_of_each() {
+        let directory = crate::test_support::tempdir().unwrap();
+        // Stands for one directory, in which each walk comes across all.
+        let walked = ["k/one", "k/two", "k/old", "K/one", "K/two", "K/old"];
+        for path in walked {
+            let path = directory.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let root = Root::open(directory.path()).unwrap();
+        let found = walked.map(|path| Candidate::object(path.into(), 0, false));
+        let seen = walked.map(|path| path.as_bytes().to_vec()).into();
+        for (scopes_are_one, expected) in [
+            (true, &["k/one", "k/two", "K/one", "K/two"][..]),
+            (false, &["k/one", "K/two"]),
+        ] {
+            let mut plan = Plan::default();
+            plan.scope(b"k");
+            plan.scope(b"K");
+            plan.claim_file(b"k/one");
+            plan.claim_file(b"K/two");
+            keep_other_spellings(&mut plan, &root, &found, &seen, scopes_are_one).unwrap();
+            let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
+            assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
+        }
     }
 }
