@@ -159,6 +159,9 @@ fn hold_move_for_test(_phase: &str) -> Result<()> {
 }
 
 pub fn run(mut args: Args) -> Result<i32> {
+    // Take ownership of the move's private results pipe before listing can
+    // start an SSH helper that would inherit it.
+    let results = crate::results::start(&args, RunMode::Rm)?;
     let listed = match args.native.move_fd {
         Some(fd) => match list_for_move(&args, fd)? {
             Some(listed) => Some(listed),
@@ -180,7 +183,6 @@ pub fn run(mut args: Args) -> Result<i32> {
         Arc::new(value)
     };
     progress.scan_done.store(true, Relaxed);
-    let results = crate::results::start(&args, RunMode::Rm)?;
     if let Some(writer) = &results {
         progress.set_results(Arc::clone(writer));
     }
@@ -525,7 +527,12 @@ fn record_outcome(
                 });
             }
         }
-        NativeRemoveDisposition::Kept => summary.kept.add(&outcome.path),
+        NativeRemoveDisposition::Kept => {
+            summary.kept.add(&outcome.path);
+            if let Some(writer) = results {
+                writer.emit_kept(&outcome.path);
+            }
+        }
         NativeRemoveDisposition::Failed => {
             summary.entries_failed += 1;
             summary.errors += 1;

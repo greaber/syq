@@ -1508,6 +1508,9 @@ fn mv_passes_a_signal_on_and_reaps_every_child() {
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.signal(), Some(signal), "{phase}: {stderr}");
+        if phase == "copy" {
+            assert!(stderr.contains("no source was removed"), "{stderr}");
+        }
         for pid in children {
             assert!(
                 !Path::new(&format!("/proc/{pid}")).exists(),
@@ -3122,5 +3125,555 @@ fn mv_keeps_a_file_when_the_source_that_replaces_it_changed() {
         assert_eq!(read(&t.path("dest/first")), b"first", "{change}");
         assert_eq!(read(&t.path("dest/second")), b"old", "{change}");
         assert!(fs::symlink_metadata(&second).is_ok(), "{change}");
+    }
+}
+
+fn move_records(raw: &[u8], code: i32) -> Vec<serde_json::Value> {
+    let stream = std::str::from_utf8(raw).unwrap();
+    assert_automation_stream(&automation_validator(), stream, "move");
+    let records: Vec<serde_json::Value> = stream
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = records.last().unwrap();
+    assert_eq!(records[0]["mode"], "mv");
+    assert_eq!(result["mode"], "mv");
+    assert_eq!(result["exit_code"], code);
+    assert_eq!(result["dry_run"], records[0]["dry_run"]);
+    assert_eq!(
+        result["errors"],
+        records
+            .iter()
+            .filter(|r| r["type"] == "error" && r.get("diagnostic_for").is_none())
+            .count()
+    );
+    assert_eq!(result["status"] == "success", code == 0);
+    for (i, record) in records.iter().enumerate() {
+        assert_eq!(record["schema_version"], 6);
+        assert_eq!(record["type"] == "run", i == 0);
+        assert_eq!(record["type"] == "result", i + 1 == records.len());
+        assert!(record.get("keys").is_none());
+    }
+    records
+}
+
+#[test]
+fn mv_results_rename_raw_names_and_refuse_a_bad_sink_before_moving() {
+    let t = Tmp::new();
+    write(&t.path("log"), b"previous");
+    write(&t.path("file"), b"data");
+    for options in [
+        &["--results", "log"][..],
+        &["--results-fd=37"],
+        &["--results-fd=2"],
+        &["--results", "new", "--results-fd=1"],
+        &["--results", "new", "--ignore=*.tmp"],
+    ] {
+        let out = verb(&t, &["mv", "file", "--as", "dest"])
+            .args(options)
+            .run()
+            .unwrap();
+        assert!(!out.status.success(), "{options:?}");
+        assert_eq!(read(&t.path("file")), b"data");
+        assert!(!t.path("dest").exists() && !t.path("new").exists());
+    }
+    assert_eq!(read(&t.path("log")), b"previous");
+    let (name, expected) = if filesystem_accepts_non_utf8_names() {
+        (
+            std::ffi::OsString::from_vec(vec![0xff]),
+            serde_json::json!({"encoding":"base64","value":"/w=="}),
+        )
+    } else {
+        (
+            "new\nname".into(),
+            serde_json::json!({"encoding":"utf-8","value":"new\nname"}),
+        )
+    };
+    fs::rename(t.path("file"), t.0.join(&name)).unwrap();
+    let before = inode(&t.0.join(&name));
+    let out = verb(&t, &["mv", "--results=new", "-q"])
+        .arg(name)
+        .args(["--as", "dest"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let records = move_records(&read(&t.path("new")), 0);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1]["src"], expected);
+    assert_eq!(records[1]["disposition"], "renamed");
+    assert_eq!(records[2]["copy_status"], "not_started");
+    assert_eq!(records[2]["removal_status"], "not_started");
+    assert_eq!(records[2]["entries_renamed"], 1);
+    assert_eq!(inode(&t.path("dest")), before);
+}
+
+#[test]
+fn mv_results_combine_renames_copy_and_removal_in_one_stream() {
+    let t = Tmp::new();
+    write(&t.path("s/tree/a"), b"data");
+    write(&t.path("s/file"), b"new");
+    write(&t.path("dest/file"), b"old");
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let before = inode(&t.path("s/file"));
+    for preview in [true, false] {
+        let out = verb(
+            &t,
+            &[
+                "mv",
+                "--srcs-in",
+                "s",
+                "--results-fd",
+                "1",
+                "--into",
+                "dest",
+                if preview { "-nv" } else { "-v" },
+            ],
+        )
+        .run()
+        .unwrap();
+        assert_output_ok(&out);
+        let records = move_records(&out.stdout, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["dry_run"], preview);
+        assert_eq!(result["copy_status"], "success");
+        assert_eq!(result["removal_status"], "success");
+        assert_eq!(result["files_transferred"], 1);
+        assert_eq!(result["bytes_transferred"], 4);
+        let rename = records
+            .iter()
+            .find(|r| r["type"] == "rename_result")
+            .unwrap();
+        assert_eq!(rename["src"]["value"], "s/file");
+        assert_eq!(rename["dst"]["value"], "dest/file");
+        assert_eq!(rename["replaces"], true);
+        let action = if preview { "trace" } else { "operation_result" };
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == action && r["dst"]["value"] == "tree/a"),
+            "{records:?}"
+        );
+        let removal = if preview {
+            "removal_trace"
+        } else {
+            "removal_result"
+        };
+        assert!(records
+            .iter()
+            .any(|r| r["type"] == removal && r["path"]["value"] == "s/tree/a"));
+        if preview {
+            assert_eq!(rename["disposition"], "would_rename");
+            assert_eq!(result["renames_planned"], 1);
+            assert_eq!(result["entries_planned"], 2);
+            assert_eq!(result["entries_removed"], 0);
+            assert_eq!(read(&t.path("dest/file")), b"old");
+            assert!(!t.path("dest/tree/a").exists());
+        } else {
+            assert_eq!(rename["disposition"], "renamed");
+            assert_eq!(result["entries_renamed"], 1);
+            assert_eq!(result["entries_removed"], 2);
+            assert_eq!(inode(&t.path("dest/file")), before);
+            assert_eq!(read(&t.path("dest/tree/a")), b"data");
+            assert!(listing(&t.path("s")).is_empty());
+        }
+    }
+}
+
+#[test]
+fn mv_results_separate_a_complete_copy_from_failed_removal_and_retry() {
+    if root() {
+        eprintln!("skipped: root can remove from a read-only directory");
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("tree/locked/keep"), b"data");
+    write(&t.path("tree/go"), b"ok");
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    fs::set_permissions(t.path("tree/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let run = || {
+        verb(
+            &t,
+            &["mv", "tree", "--into", "dest", "--results-fd=1", "-q"],
+        )
+        .run()
+        .unwrap()
+    };
+    let out = run();
+    fs::set_permissions(t.path("tree/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    let records = move_records(&out.stdout, 23);
+    let result = records.last().unwrap();
+    assert_eq!(result["copy_status"], "success");
+    assert_eq!(result["removal_status"], "partial");
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["files_transferred"], 2);
+    assert_eq!(result["entries_removed"], 1);
+    assert!(result["entries_failed"].as_u64().unwrap() >= 1);
+    assert!(records.iter().any(|r| r["type"] == "removal_result"
+        && r["disposition"] == "failed"
+        && r["path"]["value"] == "tree/locked/keep"));
+    assert_eq!(read(&t.path("tree/locked/keep")), b"data");
+    assert_eq!(read(&t.path("dest/tree/locked/keep")), b"data");
+    assert!(!t.path("tree/go").exists());
+    let out = run();
+    assert_output_ok(&out);
+    let records = move_records(&out.stdout, 0);
+    let result = records.last().unwrap();
+    assert_eq!(result["files_transferred"], 0);
+    assert_eq!(result["files_unchanged"], 1);
+    assert_eq!(result["removal_status"], "success");
+    assert!(!t.path("tree").exists());
+}
+
+#[test]
+fn mv_results_leave_removal_unstarted_when_the_copy_omits_a_source() {
+    let t = Tmp::new();
+    write(&t.path("tree/a"), b"a");
+    let fifo = std::ffi::CString::new(t.path("tree/pipe").into_os_string().into_vec()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"exec "$1" mv tree --into dest --results-fd 3 3>out"#,
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .run()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let records = move_records(&read(&t.path("out")), 1);
+    let result = records.last().unwrap();
+    assert_eq!(result["copy_status"], "failed");
+    assert_eq!(result["removal_status"], "not_started");
+    assert_eq!(result["files_excluded"], 1);
+    assert_eq!(result["errors"], 1);
+    assert!(records
+        .iter()
+        .any(|r| r["type"] == "error" && r["phase"] == "copy"));
+    assert_eq!(read(&t.path("tree/a")), b"a");
+    assert!(t.path("tree/pipe").exists());
+    assert_eq!(read(&t.path("dest/tree/a")), b"a");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mv_results_report_sources_added_or_changed_after_the_copy_even_when_quiet() {
+    let t = Tmp::new();
+    write(&t.path("remote-home/tree/a"), b"copied");
+    write(&t.path("remote-home/tree/changed"), b"before");
+    let ready = t.path("ready");
+    let continuation = t.path("continue");
+    let mut child = remote_verb(
+        &t,
+        &[
+            "mv",
+            "--from",
+            "fake",
+            "-C",
+            &t.s("remote-home"),
+            "--src-dir",
+            "tree",
+            "--into",
+            &t.s("dest"),
+            "-q",
+            "--results",
+            "log",
+        ],
+    )
+    .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+    .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &ready)
+    .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &continuation)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "removal");
+    write(&t.path("remote-home/tree/added"), b"added");
+    write(
+        &t.path("remote-home/tree/changed"),
+        b"written after the copy",
+    );
+    release_confinement_barrier(&continuation);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    let records = move_records(&read(&t.path("log")), 0);
+    let result = records.last().unwrap();
+    assert_eq!(result["copy_status"], "success");
+    assert_eq!(result["removal_status"], "success");
+    assert_eq!(result["entries_kept"], 2);
+    for path in ["tree/added", "tree/changed"] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "source_kept" && r["path"]["value"] == path),
+            "{records:?}"
+        );
+    }
+    assert!(!t.path("remote-home/tree/a").exists());
+    assert_eq!(
+        read(&t.path("remote-home/tree/changed")),
+        b"written after the copy"
+    );
+    assert_eq!(read(&t.path("dest/tree/changed")), b"before");
+    assert_eq!(read(&t.path("remote-home/tree/added")), b"added");
+    assert!(!t.path("dest/tree/added").exists());
+}
+
+#[test]
+fn mv_results_report_partial_renames_and_the_unattempted_remainder() {
+    if root() {
+        eprintln!("skipped: root can rename from a read-only directory");
+        return;
+    }
+    let t = Tmp::new();
+    for path in [
+        "first",
+        "locked/second",
+        "third",
+        "tree/a",
+        "dest/tree/prior",
+    ] {
+        write(&t.path(path), b"data");
+    }
+    fs::set_permissions(t.path("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let out = verb(
+        &t,
+        &[
+            "mv",
+            "first",
+            "locked/second",
+            "third",
+            "tree",
+            "--into",
+            "dest",
+            "--results-fd=1",
+        ],
+    )
+    .run()
+    .unwrap();
+    fs::set_permissions(t.path("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let records = move_records(&out.stdout, 1);
+    let dispositions: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "rename_result")
+        .map(|r| r["disposition"].as_str().unwrap())
+        .collect();
+    assert_eq!(dispositions, ["renamed", "failed", "not_attempted"]);
+    let result = records.last().unwrap();
+    assert_eq!(result["entries_renamed"], 1);
+    assert_eq!(result["renames_failed"], 1);
+    assert_eq!(result["copy_status"], "success");
+    assert_eq!(result["removal_status"], "not_started");
+    assert!(t.path("dest/first").exists() && !t.path("first").exists());
+    assert!(t.path("locked/second").exists() && t.path("third").exists());
+    assert!(t.path("tree/a").exists() && t.path("dest/tree/a").exists());
+}
+
+#[test]
+fn mv_results_cannot_overwrite_the_copy_after_removing_the_source() {
+    for descriptor in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("tree/sub/file"), b"irreplaceable");
+        fs::create_dir_all(t.path("dest/tree/sub")).unwrap();
+        let mut command = verb(&t, &["mv", "tree", "--into", "dest", "--in-place=update"]);
+        let log = "dest/tree/sub/file";
+        if descriptor {
+            command
+                .arg("--results-fd=1")
+                .stdout(File::create(t.path(log)).unwrap());
+        } else {
+            command.args(["--results", log]);
+        }
+        let status = command.status().unwrap();
+        assert!(!status.success());
+        assert_eq!(read(&t.path("tree/sub/file")), b"irreplaceable");
+        if descriptor {
+            assert_eq!(read(&t.path(log)), b"");
+        } else {
+            assert!(!t.path(log).exists());
+        }
+    }
+    let t = Tmp::new();
+    write(&t.path("tree/source"), b"keep");
+    for log in ["tree/log", "dest"] {
+        let out = verb(&t, &["mv", "tree", "--as", "dest", "--results", log, "-n"])
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert!(!t.path(log).exists());
+        assert_eq!(read(&t.path("tree/source")), b"keep");
+    }
+}
+
+#[test]
+fn mv_results_report_partial_copy_without_removing_anything() {
+    if root() {
+        eprintln!("skipped: root can write to a read-only directory");
+        return;
+    }
+    let t = Tmp::new();
+    write(&t.path("tree/a"), b"a");
+    write(&t.path("tree/sub/b"), b"b");
+    fs::create_dir_all(t.path("dest/tree/sub")).unwrap();
+    fs::set_permissions(t.path("dest/tree/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    let out = verb(&t, &["mv", "tree", "--into", "dest", "--results-fd=1"])
+        .run()
+        .unwrap();
+    fs::set_permissions(t.path("dest/tree/sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(23), "{}", stderr_of(&out));
+    let records = move_records(&out.stdout, 23);
+    let result = records.last().unwrap();
+    assert_eq!(result["copy_status"], "partial");
+    assert_eq!(result["removal_status"], "not_started");
+    assert_eq!(result["files_transferred"], 1);
+    assert!(records
+        .iter()
+        .any(|r| r["type"] == "error" && r["phase"] == "copy"));
+    assert_eq!(read(&t.path("tree/a")), b"a");
+    assert_eq!(read(&t.path("tree/sub/b")), b"b");
+    assert_eq!(read(&t.path("dest/tree/a")), b"a");
+}
+
+#[test]
+fn mv_results_include_deferred_renames_on_failed_preview() {
+    let t = Tmp::new();
+    write(&t.path("note"), b"keep");
+    fs::create_dir_all(t.path("tree")).unwrap();
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let pipe = std::ffi::CString::new(t.path("tree/pipe").into_os_string().into_vec()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let out = verb(
+        &t,
+        &[
+            "mv",
+            "note",
+            "tree",
+            "--into",
+            "dest",
+            "--results-fd=1",
+            "-n",
+        ],
+    )
+    .run()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let records = move_records(&out.stdout, 1);
+    assert!(records.iter().any(|r| r["type"] == "rename_result"
+        && r["src"]["value"] == "note"
+        && r["disposition"] == "not_attempted"));
+    assert_eq!(records.last().unwrap()["removal_status"], "not_started");
+    assert_eq!(read(&t.path("note")), b"keep");
+}
+
+// A small pipe fills while the child can still fit its terminal record in
+// the private pipe. Let the caller read again after the missing-record timeout.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_results_wait_for_a_slow_reader_after_copy_or_removal() {
+    use std::os::fd::AsRawFd;
+    let runs = [false, true].map(|unchanged| {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        for index in 0..40 {
+            write(&t.path(&format!("tree/{index}")), b"data");
+            if unchanged {
+                write(&t.path(&format!("dest/tree/{index}")), b"data");
+            }
+        }
+        let (reader, writer) = process::with_inheritance_guard(std::io::pipe).unwrap();
+        assert!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
+        let child = verb(
+            &t,
+            &["mv", "tree", "--into", "dest", "--results-fd=1", "-q"],
+        )
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        (t, child, reader)
+    });
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    for (t, child, mut reader) in runs {
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        let records = move_records(&bytes, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["copy_status"], "success");
+        assert_eq!(result["removal_status"], "success");
+        assert_eq!(result["entries_removed"], 41);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["type"] == "removal_result")
+                .count(),
+            41
+        );
+        assert!(!t.path("tree").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_results_stop_on_a_signal_even_when_the_reader_stalls() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    for mixed in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let mut command = verb(&t, &["mv", "tree"]);
+        for index in 0..80 {
+            if mixed {
+                let name = format!("file-{index}");
+                write(&t.path(&name), b"rename");
+                command.arg(name);
+            } else {
+                write(&t.path(&format!("tree/{index}")), b"copy");
+            }
+        }
+        write(&t.path("tree/a"), b"keep");
+        let (reader, writer) = process::with_inheritance_guard(std::io::pipe).unwrap();
+        assert!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command
+            .args(["--into", "dest", "--results-fd=1", "-q"])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = if mixed { "dest/file-0" } else { "dest/tree/0" };
+        wait_for_confinement_marker(&mut child, &t.path(marker), "copy or rename");
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        wait_for(
+            "the interrupted move",
+            std::time::Duration::from_secs(5),
+            || child.try_wait().unwrap().is_some(),
+        );
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGTERM),
+            "{}",
+            stderr_of(&out)
+        );
+        if !mixed {
+            assert!(
+                stderr_of(&out).contains("no source was removed"),
+                "{}",
+                stderr_of(&out)
+            );
+        }
+        assert_eq!(read(&t.path("tree/a")), b"keep");
+        drop(reader);
     }
 }

@@ -345,7 +345,13 @@ def mv_case(s3):
     # move lists its sources before the copy and removes only those.
     OBJECTS['growing/one'] = b'one'
     ON_GET['growing/one'] = ('growing/added', b'added')
-    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'growing', '--into', 'grown'])
+    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'growing', '--into', 'grown',
+                  '--results-fd=1'])
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    assert all(r['schema_version'] == 6 and r['type'] != 'move_sources' for r in records)
+    assert [r['path']['value'] for r in records if r['type'] == 'source_kept'] == ['growing/added'], records
+    assert records[-1]['entries_removed'] == records[-1]['entries_kept'] == 1, records
+    assert records[-1]['copy_status'] == records[-1]['removal_status'] == 'success', records
     assert Path(TEMP, 'grown', 'growing', 'one').read_bytes() == b'one'
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
@@ -661,6 +667,34 @@ def unread(s3):
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
             os.close(reader)
+
+
+    # Fill both the public results pipe and the private copy pipe. The S3
+    # child handles cancellation itself and must be able to stop writing
+    # even while its parent is blocked delivering the preceding records.
+    OBJECTS.update({f'moved/{index}-' + 'x' * 200: b'x' for index in range(750)})
+    child = subprocess.Popen(
+        [SYQ, 'mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved', '--as', 'there',
+         '-nq', '--results-fd=1'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=ENV, cwd=TEMP, start_new_session=True)
+    try:
+        # Wait until the copy reports its first planned transfer.
+        for line in child.stdout:
+            if json.loads(line)['type'] == 'trace':
+                break
+        else:
+            raise AssertionError(child.stderr.read())
+        time.sleep(0.5)
+        assert child.poll() is None, child.returncode
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(10) == -signal.SIGTERM, child.returncode
+    finally:
+        if child.returncode is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        child.stdout.close()
+        child.stderr.close()
 
 
 def one_entry(s3):

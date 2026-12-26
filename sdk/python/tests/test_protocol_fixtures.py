@@ -142,7 +142,7 @@ class AutomationFixtureTests(unittest.TestCase):
                 self.assertIsNone(result.metadata_updates)
                 self.assertIsNone(result.container_created)
 
-    def test_every_product_fixture_decodes_with_the_python_consumer(self) -> None:
+    def test_every_product_fixture_has_a_known_decoder_outcome(self) -> None:
         cases = {
             "dry-run.ndjson": ("cp", False, True, True, 0, None),
             "failed.ndjson": ("cp", False, False, False, 1, None),
@@ -157,9 +157,18 @@ class AutomationFixtureTests(unittest.TestCase):
         }
         self.assertEqual(
             {path.name for path in FIXTURES.glob("*.ndjson")},
-            set(cases),
+            set(cases) | {"mv.ndjson"},
             "classify every committed automation fixture",
         )
+
+        # A move has its own schema. Neither typed consumer can treat its
+        # final result as the outcome of just one of the two steps.
+        move = (FIXTURES / "mv.ndjson").read_bytes().splitlines()[0]
+        for mode in ("cp", "rm"):
+            with self.subTest(fixture="mv.ndjson", mode=mode):
+                decoder = AutomationDecoder(mode=mode, dry_run=False)
+                with self.assertRaisesRegex(syq.SyqProtocolError, "unsupported automation schema version"):
+                    decoder.feed(move)
 
         for name, (
             mode,

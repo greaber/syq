@@ -173,6 +173,8 @@ pub(crate) struct RunOutput {
     /// Internal: a remote coordinator writes its results as marked lines on
     /// standard output for the syq that started it.
     pub(crate) relay_results: bool,
+    /// Include the copy's per-entry records in a move's results.
+    pub(crate) move_results: bool,
     /// Internal: the token marking results lines a remote coordinator relays,
     /// its own and a restricted destination's.
     pub(crate) results_token: Option<String>,

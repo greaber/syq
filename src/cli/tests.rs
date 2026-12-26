@@ -2569,6 +2569,7 @@ mod coordinator_argv_roundtrip {
                     results: native_results,
                     results_override,
                     relay_results,
+                    move_results,
                     results_token,
                     suppress_summary,
                     width,
@@ -2919,6 +2920,7 @@ mod coordinator_argv_roundtrip {
         assert_eq!(*relay_results, topology.relay_results, "{}", ctx());
         // The coordinator of a move's copy has to tell what it copies.
         assert_eq!(*moving, original.copy_policy.moving, "{}", ctx());
+        assert_eq!(*move_results, original.output.move_results, "{}", ctx());
         assert_eq!(
             results_token.as_deref(),
             topology.relay_results.then_some(TEST_RESULTS_TOKEN),
@@ -3326,22 +3328,22 @@ mod coordinator_argv_roundtrip {
 
         // 10. The copy of a move, with either comparison.
         for comparison in ["--compare=hash", "--hash-or-copy"] {
-            record(round_trip_case(
-                &os(&[
-                    "cp",
-                    "--compare-contents",
-                    comparison,
-                    "--from",
-                    "hosta",
-                    "--src",
-                    "a",
-                    "--to",
-                    "hostb",
-                    "--into",
-                    "/dst/moved",
-                ]),
-                CaseOptions::default(),
-            ));
+            let mut args = os(&[
+                "cp",
+                "--compare-contents",
+                comparison,
+                "--from",
+                "hosta",
+                "--src",
+                "a",
+                "--to",
+                "hostb",
+                "--into",
+                "/dst/moved",
+            ]);
+            record(round_trip_case(&args, CaseOptions::default()));
+            args.push("--move-results".into());
+            record(round_trip_case(&args, CaseOptions::default()));
         }
 
         // Verify short flags emitted for dry-run / quiet / verbose.

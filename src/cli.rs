@@ -1983,6 +1983,10 @@ struct NativeCopyFields {
     /// Also tell in the results which sources were copied.
     #[arg(long, hide = true)]
     compare_contents: bool,
+    /// Internal: include per-file outcomes as well as the private source
+    /// keys when the caller of syq mv requested a results stream.
+    #[arg(long, hide = true, requires = "compare_contents")]
+    move_results: bool,
     #[command(flatten)]
     selection: NativeSelectionArgs,
     /// Destination SSH endpoint, receiving name (@NAME), or s3://BUCKET[/PREFIX] or another configured PREFIX://; without a placement option, copy into its starting directory (--into .)
@@ -2212,7 +2216,7 @@ struct NativeRmCommand {
     /// (`K`), until `R` says that it has ended well; then remove only those,
     /// keeping what was added or away meanwhile. Anything else ends the
     /// removal without removing.
-    #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd"])]
+    #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results"])]
     move_fd: Option<i32>,
     /// Internal, for `syq mv`: the most S3 requests at once, as the copy's
     /// settings allow.
@@ -3313,6 +3317,7 @@ fn parse_native_copy_with_env(
     args.output.implicit_storage_prefix = implicit_storage_prefix;
     args.output.suppress_summary = copy.suppress_summary;
     args.output.relay_results = copy.relay_results;
+    args.output.move_results = copy.move_results;
     let compare_contents = copy.compare_contents;
     args.route.delegated = copy.delegated_operands_b64;
     args.pscope = pscope;
@@ -3854,6 +3859,10 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     args.native.follow_src = parsed.selection.source.follow_src;
     args.pscope = parsed.pscope;
     if let Some(fd) = parsed.move_fd {
+        if matches!(args.output.results, Some(ResultsTarget::Descriptor(results)) if results == fd)
+        {
+            bail!("--move-fd and --results-fd must be different");
+        }
         if fd <= 2 {
             bail!("--move-fd must be above 2");
         }

@@ -1,6 +1,6 @@
 # Automation results
 
-`syq cp`, `syq rm` and `syq clean-partials` write results as one JSON record
+`syq cp`, `syq mv`, `syq rm` and `syq clean-partials` write one JSON record
 per line (NDJSON). Use `--results FILE` for a new file or `--results-fd 1`
 for stdout. With results on stdout, human messages go to stderr. Keep the
 two streams separate.
@@ -49,7 +49,7 @@ is an error. A filename of `-` is literal in native syq commands.
 Choose one output.
 
 - `--results FILE` creates a new file, even for previews. Choose a fresh
-  name outside the trees being copied or removed. Syq follows symlinks in
+  name outside the trees being copied, moved or removed. Syq follows symlinks in
   the path only with `--follow`. `--results=-` creates a file named `-`.
 - `--results-fd N` writes to an open file descriptor. Choose `1` for stdout
   or a number above 2 for a separate stream. If `--as-fd 1` sends file data
@@ -68,8 +68,8 @@ including the ones it refused or failed. `clean-partials` writes
 [removal records](#removal-records). A detached copy can't return
 a result stream.
 
-If writing the stream fails, syq warns and stops writing it, but the copy or
-removal can continue. Once the stream is open, a completed run or a fatal
+If writing the stream fails, syq warns and stops writing it. The operation
+can continue. Once the stream is open, a completed run or a fatal
 failure ends with a terminal record, preceded for a fatal failure by an `error`
 record. A crash or interruption can leave the terminal record missing.
 
@@ -89,7 +89,7 @@ record. A crash or interruption can leave the terminal record missing.
 |---|---|---|
 | `0` | `success` | Requested operation succeeded |
 | `1` | `failed` / `aborted`, or no stream | Fatal failure or abort; with no stream, the results sink could not be opened |
-| `2` | No stream | Invalid arguments |
+| `2` | No stream or `failed` | Invalid arguments. A move can already have opened its stream when the copy or removal rejects an option |
 | `23` | `partial` | Per-entry failures; independent work finished |
 | `25` | `refused` | A safety cap refused deletions |
 
@@ -102,7 +102,7 @@ Every record carries:
 | Field | Value |
 |---|---|
 | `schema` | `"syq.automation"` |
-| `schema_version` | `4`; `5` for stream mappings |
+| `schema_version` | `4` for ordinary copies and removals, `5` for stream mappings, `6` for moves |
 | `seq` | Integer starting at 0, strictly increasing |
 | `type` | Record type |
 
@@ -115,7 +115,7 @@ count fields are non-negative integers within the `u64` range.
 ### `run`
 
 Always first: `run_id`, `started_at` (Unix seconds), `syq_version` (as
-`syq --version` prints it), `mode` (`cp` or `rm`), `dry_run`, and `endpoints`,
+`syq --version` prints it), `mode` (`cp`, `mv` or `rm`), `dry_run`, and `endpoints`,
 plus `prune` and `mapping` for copies. Each endpoint has a role and kind
 (`local`, `ssh`, or `s3`). SSH endpoints carry host and user, and S3 endpoints
 `host: "s3://BUCKET"`; none include credentials, headers, ports, or command
@@ -290,6 +290,58 @@ failed results.
 S3 version removal adds optional `s3_version_id` (string) and
 `s3_delete_marker` (boolean) fields to `removal_trace` and `removal_result`;
 each record and count then refers to one version or delete marker.
+
+### Move records
+
+[`syq mv`](commands/mv.md) writes one stream, even when it copies some
+sources and renames others. Check the exit code and the last `result` for
+the whole move. A successful copy can be followed by a failed rename or
+removal.
+
+| Record | What it tells you |
+|---|---|
+| `rename_result` | One source and its destination, including a directory moved as a unit |
+| `trace`, `operation_result` | Planned or completed copy work, as for `cp` |
+| `selection_result`, `removal_trace`, `removal_result` | Source removal after copying, as for `rm` |
+| `source_kept` | The tagged `path` of an entry kept because it was added, changed, replaced or away while the move ran |
+
+A `rename_result` has tagged `src` and `dst` paths, a `kind`, and a
+`disposition` of `would_rename`, `renamed`, `failed`, or `not_attempted`.
+The first two include `replaces`, a boolean. The source path uses the
+source base you chose. The destination path includes the destination
+directory. The copy's paths keep their usual meaning. Removal selector
+numbers refer to the sources passed to removal, which can be a subset
+or individual children of a `--srcs-in` directory. Progress and errors
+from either step include `phase` (`copy` or `removal`).
+
+The final record has `mode: "mv"`. Read `copy_status` and `removal_status`
+separately. Each is `not_started`, `success`, `partial`, `refused`, or
+`failed`. A preview reports how the preview went. A rename-only move
+leaves both steps at `not_started`.
+
+- If the copy fails or leaves anything out, removal stays at `not_started`.
+  It also stays there if the copy succeeds but a subsequent rename fails.
+  Check the rename records before retrying.
+- If the copy succeeds and removal is `partial` or `failed`, the copies
+  are complete. Check `removal_result` for individual outcomes. A fatal
+  failure can leave some outcomes unknown. A remaining source may be
+  newer than its copy. [Move what is left](commands/mv.md#moving-what-is-left)
+  instead of deleting it.
+- A successful removal can keep entries added or replaced while the
+  move ran, or away when the copy looked. On a filesystem it also keeps
+  files it detects were written to during the move. `entries_kept` counts
+  the `source_kept` records. Directories kept only because they contain those
+  entries do not count separately. A failure to remove an entry counts
+  toward `entries_failed` instead.
+
+`renames_planned` counts previews, `entries_renamed` completed renames,
+and `renames_failed` failed attempts. Copy counts and removal entry counts
+appear when those steps report totals. They exclude renames.
+
+Keep files used for results, including redirected descriptors, outside
+the trees being moved. Syq refuses overlaps it detects locally. It cannot
+always recognize another name for the same storage, especially through
+a server.
 
 ### `error`
 

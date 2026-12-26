@@ -80,7 +80,8 @@
         "results-fd",
         "suppress-summary",
         "relay-results",
-        "compare-contents"
+        "compare-contents",
+        "move-results"
       ],
       "aliases": {
         "srcs": "src",

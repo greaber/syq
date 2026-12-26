@@ -3438,6 +3438,9 @@ pub(crate) fn rerun_advice(args: &Args) -> String {
     }
     if matches!(args.output.results, Some(ResultsTarget::File(_))) {
         changes.push("another file for --results");
+    } else if args.output.move_results {
+        // The move owns the output. Its copy sees a pipe for either option.
+        changes.push("a new file if you used --results");
     }
     if if_exists == Some(Error) {
         changes.push("another --if-exists, as https://greaber.github.io/syq/copy-files.html#resume-an-interrupted-copy says");

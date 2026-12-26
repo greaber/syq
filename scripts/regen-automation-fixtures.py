@@ -176,6 +176,14 @@ def main():
             "--into", "dst", "--results", "raw.ndjson", "-q", check=False)
         normalize(directory / "raw.ndjson", "failed.ndjson")
 
+        # mv: merge one tree, rename a file, then remove the copied sources.
+        directory = work / "mv"
+        write(directory / "tree/file", "data")
+        write(directory / "note", "note")
+        (directory / "dest/tree").mkdir(parents=True)
+        syq(directory, "mv", "note", "tree", "--into", "dest", "--results", "raw.ndjson", "-q")
+        normalize(directory / "raw.ndjson", "mv.ndjson")
+
         # rm-success: one directory tree is removed and one explicit selector is
         # already missing. Both selector occurrences remain visible. Exit 0.
         directory = work / "rm-success"

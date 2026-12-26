@@ -197,6 +197,25 @@ def main():
     # The check does not depend on --results.
     result, _ = copy("cut-quiet", expected=1, env=cut, results=False)
     assert b"could not be verified" in result.stderr, result.stderr
+    # The move must still wait for complete destination evidence even
+    # though its caller also receives records on stdout.
+    move = ["syq", "mv", "--from", "source", "--srcs-in", ROOT + "/source",
+            "--to", "destination", "--into", ROOT + "/move", "--results-fd=1", "-v"]
+    for expected, env in [(1, cut), (0, None)]:
+        result = run(move, expected=expected, env=env)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        assert all(r["schema_version"] == 6 and r["type"] != "move_sources" for r in records)
+        terminal = records[-1]
+        assert terminal["mode"] == "mv" and terminal["exit_code"] == expected, records
+        if expected:
+            assert terminal["copy_status"] == "failed" and terminal["removal_status"] == "not_started"
+            ssh("source", f"from pathlib import Path; assert Path({ROOT + '/source/a'!r}).read_bytes() == b'a'")
+            move[move.index(ROOT + "/move")] = ROOT + "/moved"
+        else:
+            assert changed(records) == FILES, records
+            assert terminal["copy_status"] == terminal["removal_status"] == "success", terminal
+            assert terminal["entries_removed"] == 4, terminal
+            ssh("source", f"from pathlib import Path; assert not list(Path({ROOT + '/source'!r}).iterdir())")
     print("Results stream checks passed", flush=True)
 
 
