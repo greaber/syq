@@ -274,7 +274,7 @@ impl RemoteSpec {
         if info.lacks_tcp() {
             return Ok(None);
         }
-        self.connect_reverse_tcp(reverse, info, wanted.compress, wanted.role)
+        self.connect_reverse_tcp(reverse, info, None, wanted.compress, wanted.role)
             .map(Some)
     }
 
@@ -284,6 +284,7 @@ impl RemoteSpec {
         &self,
         reverse: &ReverseTcp,
         info: &TcpInfo,
+        trial: Option<Arc<UdpRoute>>,
         compress: bool,
         role: ConnectionRole,
     ) -> Result<RemoteConn> {
@@ -297,7 +298,7 @@ impl RemoteSpec {
         let transport = Transport {
             records: Some((Some(Cipher::new(&key, 0, 1)), Some(Cipher::new(&key, 0, 2)))),
             data_socket: Some(stream.try_clone()?.into()),
-            udp: info.udp.clone(),
+            udp: trial,
             named_socket: Some(channel),
             ..Transport::new(stream.try_clone()?, stream, label, pacing.cloned())
         };
@@ -312,9 +313,13 @@ impl RemoteSpec {
 impl ReverseTcp {
     /// Once the receiving machine has picked TCP, no worker will use the
     /// UDP listener. Drop it before sharing this setup with the workers.
-    pub(super) fn finish(mut self: Arc<Self>, route: Option<&UdpRoute>) -> Arc<Self> {
+    pub(super) fn finish(mut self: Arc<Self>, route: Option<&UdpRoute>, tcp: bool) -> Arc<Self> {
+        let listener = Arc::get_mut(&mut self).expect("setup not yet shared");
+        if !tcp {
+            listener.listeners.clear();
+        }
         if !route.is_some_and(UdpRoute::works) {
-            Arc::get_mut(&mut self).expect("setup not yet shared").udp = None;
+            listener.udp = None;
         }
         self
     }

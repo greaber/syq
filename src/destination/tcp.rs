@@ -118,7 +118,7 @@ pub(super) struct ProbeRequest {
     udp: Option<(u16, Duration)>,
     #[cfg(debug_assertions)]
     #[serde(default)]
-    force_udp: bool,
+    force_udp: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,7 +149,7 @@ pub(crate) fn probe(
             wait_ms: wait.as_millis() as u64,
             udp,
             #[cfg(debug_assertions)]
-            force_udp: std::env::var_os("SYQ_TEST_UDP").is_some(),
+            force_udp: std::env::var_os("SYQ_TEST_UDP").map(|how| how != "impatient"),
         }),
         START_TIMEOUT,
         None,
@@ -247,8 +247,8 @@ impl Receiver {
                 round_trip.min(crate::conn::TCP_PROBE_CEILING),
             );
             #[cfg(debug_assertions)]
-            if request.force_udp {
-                return listener.for_test();
+            if let Some(wait_for_answer) = request.force_udp {
+                return listener.for_test(wait_for_answer);
             }
             listener
         });

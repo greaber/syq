@@ -4879,7 +4879,12 @@ impl RemoteSpec {
                 let candidates = spec.route_candidates(advertised);
                 let (candidates, udp) = match candidates {
                     Ok((candidates, ssh)) => {
-                        let udp = udp.map(|listener| listener.with_ssh(ssh));
+                        let udp = udp.map(|mut udp| {
+                            udp.ssh = ssh
+                                .filter(|ssh| ssh.direct)
+                                .map(|ssh| (ssh.hostname, ssh.port));
+                            udp
+                        });
                         (Ok(candidates), udp)
                     }
                     Err(error) => (Err(error), None),
@@ -4933,8 +4938,7 @@ impl RemoteSpec {
         wait: std::time::Duration,
         udp: Option<udp::UdpListener>,
     ) -> Result<ProbedRoutes> {
-        let (candidates, ssh) = self.route_candidates(advertised)?;
-        let udp = udp.map(|listener| listener.with_ssh(ssh));
+        let (candidates, _) = self.route_candidates(advertised)?;
         probe_candidates(candidates, port, wait, true, udp)
     }
 
@@ -5065,7 +5069,7 @@ impl RemoteSpec {
         if congestion_control.is_some() {
             tested.clear();
         }
-        let reverse = reverse.map(|listener| listener.finish(udp.as_ref()));
+        let reverse = reverse.map(|listener| listener.finish(udp.as_ref(), !addrs.is_empty()));
         let udp = udp.map(|mut udp| {
             udp.remote_congestion_control = remote_congestion_control;
             std::sync::Arc::new(udp)

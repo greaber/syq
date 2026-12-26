@@ -6,7 +6,7 @@ use super::engine::{Engine, Received};
 use super::packet::Side;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
-use super::{Time, MILLISECOND, SECOND};
+use super::{Coordinator, Time, MILLISECOND, SECOND};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -23,7 +23,7 @@ const AFTERLIFE: Time = SECOND;
 /// How long packets may wait for room in a socket. Timers do not run
 /// meanwhile, so after that these packets count as lost.
 const PATIENCE: Time = 20 * MILLISECOND;
-/// How long nobody may hear anything before a client considers giving up, and
+/// How long nobody may hear anything before the coordinator considers giving up, and
 /// how often it does.
 const DOUBT: Time = if cfg!(test) {
     300 * MILLISECOND
@@ -98,8 +98,6 @@ impl Outside {
     }
 }
 
-use super::Coordinator as Doubts;
-
 /// A connection on its way from one reactor to another.
 pub(super) struct Moved {
     connection: Connection,
@@ -120,7 +118,7 @@ pub(super) struct Reactor {
     entries: Vec<Option<Entry>>,
     slots: HashMap<u32, usize>,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     /// Asks the server's firewall to let in new connections, if it has to, and
     /// when to look after that again.
     doorbell: Option<Doorbell>,
@@ -153,7 +151,7 @@ impl Reactor {
         engine: Engine,
         mailbox: Arc<Mailbox>,
         accepting: Option<Accepting>,
-        doubts: Option<Doubts>,
+        doubts: Option<Coordinator>,
         doorbell: Option<Doorbell>,
     ) -> Self {
         Self {
@@ -268,7 +266,7 @@ impl Reactor {
     /// out. But if only this way to the server is closed, there is a better one.
     fn consider_giving_up(&mut self) {
         let now = now();
-        let Some(Doubts { give_up, .. }) = &self.doubts else {
+        let Some(Coordinator { give_up, .. }) = &self.doubts else {
             return;
         };
         if self.asking || now < self.asked_at + DOUBT || !self.engine.is_silent(now, DOUBT) {
@@ -286,7 +284,7 @@ impl Reactor {
     /// Tell the owner while something seems to hold packets back. There may be a
     /// faster way to the server.
     fn notice_held_back(&mut self) {
-        let Some(Doubts { held_back, .. }) = &self.doubts else {
+        let Some(Coordinator { held_back, .. }) = &self.doubts else {
             return;
         };
         let now = now();
@@ -401,7 +399,7 @@ impl Reactor {
     fn give_up_on_all(&mut self) {
         for slot in 0..self.entries.len() {
             if let Some(entry) = &self.entries[slot] {
-                let reason = "no answer over UDP, while there is one over TCP";
+                let reason = "no answer over UDP, while there is one over TCP or SSH";
                 entry.shared.fail(io::ErrorKind::ConnectionReset, reason);
                 self.remove(slot, true);
             }
@@ -888,7 +886,7 @@ pub(super) fn start(
     round_trip: Option<Time>,
     segment: usize,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
     let engine = Engine::new(side, secret, now(), round_trip, segment);
@@ -898,7 +896,7 @@ pub(super) fn start(
 fn spawn(
     engine: Engine,
     accepting: Option<Accepting>,
-    doubts: Option<Doubts>,
+    doubts: Option<Coordinator>,
     doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
     let mailbox = Mailbox::new()?;

@@ -68,17 +68,10 @@ pub(crate) struct UdpListener {
 }
 
 impl UdpListener {
-    pub(super) fn with_ssh(mut self, ssh: Option<SshDestination>) -> Self {
-        self.ssh = ssh
-            .filter(|ssh| ssh.direct)
-            .map(|ssh| (ssh.hostname, ssh.port));
-        self
-    }
-
     #[cfg(debug_assertions)]
-    pub(crate) fn for_test(mut self) -> Self {
+    pub(crate) fn for_test(mut self, wait_for_answer: bool) -> Self {
         self.shortest = Duration::ZERO;
-        self.forced_by_coordinator = true;
+        self.forced_by_coordinator = wait_for_answer;
         self
     }
 
@@ -1087,7 +1080,7 @@ impl RemoteSpec {
             ..wanted.clone()
         };
         let opened = if let Some(reverse) = &info.reverse {
-            self.connect_reverse_tcp(reverse, info, wanted.compress, wanted.role)
+            self.connect_reverse_tcp(reverse, info, udp, wanted.compress, wanted.role)
         } else {
             info.connect_socket_at(info.turn(), false)
                 .and_then(|opened| self.open_tcp(info, opened, udp, wanted))
