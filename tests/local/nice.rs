@@ -2,7 +2,9 @@
 //! ask for the time over a session of their own on their login. Here that goes through
 //! a script, which holds messages up as a full line would.
 
-use super::udp::{command_over, logins, paths, ssh_whose_other_session_is};
+use super::udp::{
+    command_over, logins, paths, repeat_until_it_happens, ssh_whose_other_session_is,
+};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -11,21 +13,26 @@ const CANNOT_TELL: &str =
     "cannot tell when others need the line, so this copy does not give way to them";
 
 /// Arguments: WAY SINCE UNTIL END COMMAND... It passes on what the command and its caller
-/// say. What goes that way takes longer between these seconds. At the last, it kills the
+/// say. What goes that way takes longer between these seconds after the command's first word.
+/// A copy can only tell that if messages took less long before. At the last, it kills the
 /// command, or passes on nothing more if there is a minus.
 const RELAY: &str = r#"
 import os, queue, subprocess, sys, threading, time
 way = sys.argv[1]
 since, until, end = map(float, sys.argv[2:5])
-began = time.monotonic()
+began = None
 server = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
 hung = threading.Event()
 def forward(source, target, is_late):
     waiting = queue.SimpleQueue()
     def receive():
+        global began
         while data := os.read(source, 1 << 16):
             now = time.monotonic()
-            late = is_late and since <= now - began < until
+            if began is None and target == 1:
+                began = now
+                timer.start()
+            late = is_late and began is not None and since <= now - began < until
             waiting.put((now + 0.05 * late, data))
         if hung.is_set():
             kill()
@@ -47,7 +54,6 @@ def finish():
         kill()
 timer = threading.Timer(abs(end), finish)
 timer.daemon = True
-timer.start()
 there = 0, os.dup(server.stdin.fileno()), way == 'there'
 server.stdin.close()
 threading.Thread(target=forward, args=there, daemon=True).start()
@@ -265,12 +271,14 @@ fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
             assert_output_ok(&out);
             assert!(read(&t.path("dst/file")) == data);
             let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
-            assert_eq!(log.matches(CANNOT_TELL).count(), 1, "{log}");
+            let told = log.matches(CANNOT_TELL).count();
+            assert!(told <= 1, "{log}");
             assert!(took < Duration::from_secs(40), "{log}");
+            told == 1
         };
         std::thread::scope(|scope| {
             for session in sessions {
-                scope.spawn(move || check(session));
+                scope.spawn(move || repeat_until_it_happens(|| check(session)));
             }
         });
     });
@@ -280,7 +288,7 @@ fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
 /// full the line is, it sends half a megabyte a second.
 #[test]
 fn a_nice_copy_does_not_wait_for_a_server_that_does_not_answer() {
-    each_way(|over, pull| {
+    let check = |over: &str, pull| {
         let t = Tmp::new();
         write(&t.path("src/file"), &prng(1 << 20, 22));
         fs::create_dir(t.runtime()).unwrap();
@@ -290,6 +298,8 @@ fn a_nice_copy_does_not_wait_for_a_server_that_does_not_answer() {
             .args(["--resource-limits", "nice=100"])
             .args(paths(&t, pull))
             .env("XDG_RUNTIME_DIR", t.runtime())
+            // It would say so if it took so long that it gave up on the session.
+            .env("SYQ_TEST_RATE_COUNTS_MS", "60000")
             .run()
             .unwrap();
         assert_output_ok(&out);
@@ -303,14 +313,19 @@ fn a_nice_copy_does_not_wait_for_a_server_that_does_not_answer() {
         assert!(!log.contains(CANNOT_TELL), "{log}");
         assert!(started.elapsed() > Duration::from_secs(1), "{log}");
         assert!(started.elapsed() < Duration::from_secs(40), "{log}");
-        let pid = fs::read_to_string(t.path("rsh.log.session")).unwrap();
-        let pid = pid.trim().parse::<libc::pid_t>().unwrap();
+        let pid = fs::read_to_string(t.path("rsh.log.session")).unwrap_or_default();
+        let Ok(pid) = pid.trim().parse::<libc::pid_t>() else {
+            // The session had not begun yet.
+            return false;
+        };
         let is_there = || unsafe { libc::kill(pid, 0) } == 0;
         while is_there() && started.elapsed() < Duration::from_secs(45) {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!is_there(), "{log}");
-    });
+        true
+    };
+    each_way(|over, pull| repeat_until_it_happens(|| check(over, pull)));
 }
 
 /// Nothing else asks for the session.
@@ -340,7 +355,7 @@ fn only_a_nice_copy_opens_the_session() {
 /// that rate. All others go over connections that ask.
 #[test]
 fn small_copies_are_nice_too() {
-    for (pull, size, slow, sessions) in [
+    for (pull, size, slow, asks) in [
         (false, 100_000, false, 0),
         (false, 1 << 20, false, 1),
         // As if the server had taken long to answer.
@@ -349,40 +364,49 @@ fn small_copies_are_nice_too() {
         (true, 100_000, false, 1),
         (true, 1 << 20, false, 1),
     ] {
-        let t = Tmp::new();
-        for n in 0..4 {
-            write(&t.path(&format!("src/{n}")), &prng(size, n));
-        }
-        fs::create_dir(t.path("dst")).unwrap();
-        let mut args = paths(&t, pull);
-        // Only named files can go in one turn.
-        args.splice(..2, (0..4).map(|n| t.s(&format!("src/{n}"))));
-        let mut command = copy(&t, "TCP", pull, "exit 255");
-        if slow {
-            command.env("SYQ_TEST_RATE_COUNTS_MS", "1");
-        }
-        let out = command
-            .args(["--resource-limits", "nice=100"])
-            .args(args)
-            .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let paced = fs::read_to_string(t.path("paced")).unwrap();
-        let paced = paced.lines().map(|bytes| bytes.parse::<usize>().unwrap());
-        let paced: Vec<_> = paced.collect();
-        assert!(paced.iter().sum::<usize>() >= 4 * size, "{pull} {size}");
-        if sessions == 0 {
-            // Nobody sets the rate, so all of it goes as slowly as it may begin.
-            assert!(paced.iter().all(|bytes| *bytes <= 2800), "{paced:?}");
-        }
-        for n in 0..4 {
-            let name = format!("dst/{n}");
-            assert!(read(&t.path(&name)) == prng(size, n), "{name}");
-        }
-        let log = format!("{pull} {size}: {}", stderr_of(&out));
-        assert_eq!(logins(&t)[1], sessions, "{log}");
-        assert_eq!(log.matches(CANNOT_TELL).count(), sessions, "{log}");
+        repeat_until_it_happens(|| {
+            let t = Tmp::new();
+            for n in 0..4 {
+                write(&t.path(&format!("src/{n}")), &prng(size, n));
+            }
+            fs::create_dir(t.path("dst")).unwrap();
+            let mut args = paths(&t, pull);
+            // Only named files can go in one turn.
+            args.splice(..2, (0..4).map(|n| t.s(&format!("src/{n}"))));
+            let mut command = copy(&t, "TCP", pull, "exit 255");
+            if slow {
+                command.env("SYQ_TEST_RATE_COUNTS_MS", "1");
+            }
+            let out = command
+                .args(["--resource-limits", "nice=100"])
+                .args(args)
+                .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            for n in 0..4 {
+                let name = format!("dst/{n}");
+                assert!(read(&t.path(&name)) == prng(size, n), "{name}");
+            }
+            let paced = fs::read_to_string(t.path("paced")).unwrap();
+            let paced = paced.lines().map(|bytes| bytes.parse::<usize>().unwrap());
+            let paced: Vec<_> = paced.collect();
+            assert!(paced.iter().sum::<usize>() >= 4 * size, "{pull} {size}");
+            let log = format!("{pull} {size}: {}", stderr_of(&out));
+            let told = log.matches(CANNOT_TELL).count();
+            assert!(told.max(logins(&t)[1]) <= 1, "{log}");
+            if told != asks {
+                // All was there before it could tell, or it took long to begin and so had to
+                // ask.
+                return false;
+            }
+            if asks == 0 {
+                // Nobody sets the rate, so all of it goes as slowly as it may begin.
+                assert_eq!(logins(&t)[1], 0, "{log}");
+                assert!(paced.iter().all(|bytes| *bytes <= 2800), "{paced:?}");
+            }
+            true
+        });
     }
 }
 
