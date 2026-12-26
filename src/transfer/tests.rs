@@ -802,7 +802,8 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
         worker.in_place_group_limit(),
         compact.0.min(MAX_DIFFERING_FILE_BYTES)
     );
-    Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
+    Arc::get_mut(&mut worker.opts).unwrap().transfer_strategy =
+        crate::cli::TransferStrategy::WholeFile;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
     // Compact windows change the group budget but keep the per-file limit.
@@ -4383,6 +4384,66 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
     sched.jobs.lock().unwrap()[idx].compare_per_file = true;
     assert!(!worker.fast_eligible(idx));
     assert!(!worker.compare_candidate(idx));
+}
+
+#[test]
+fn small_files_on_one_machine_are_compared_in_groups_unless_both_sides_are_slow() {
+    let limit = 64 << 10;
+    for (size, between_mounts, grouped) in [
+        (limit, false, true),
+        (limit + 1, false, false),
+        (limit, true, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let sched = differing_jobs(temp.path(), &[("file", size, 0..1)]);
+        assert!(matches!(sched.next(), Item::File(0)));
+        sched.between_mounts.store(between_mounts, Relaxed);
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.checksum) = (true, true);
+        assert_eq!(
+            worker.compare_candidate(0),
+            grouped,
+            "{size} {between_mounts}"
+        );
+        // One that differs is copied in the kernel, and not in a batch.
+        sched.jobs.lock().unwrap()[0].compared = true;
+        assert!(!worker.compare_candidate(0) && !worker.fast_eligible(0));
+    }
+}
+
+/// The first worker can take files before the others have started. It leaves
+/// them most, and has the destination go on while it reads the source.
+#[test]
+fn a_worker_on_one_machine_compares_few_files_at_a_time_in_several_groups() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let names: Vec<String> = (0..200).map(|n| format!("file{n}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&name[..], 100, 0..0)).collect();
+    let sched = differing_jobs(temp.path(), &files);
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    (opts.same_host, opts.checksum) = (true, true);
+    worker.fast_batch_files = FAST_BATCH_FILES;
+    worker.gate = Gate::new(1);
+    worker.src = Box::new(QueuingSource {
+        ops: crate::fsops::FsOps::new(),
+        replies: Default::default(),
+        in_process: true,
+        most: Default::default(),
+    });
+    let mut receiver = crate::fsops::FsOps::test_destination(&temp.path().join("target"));
+    let (sent, groups) = std::sync::mpsc::channel();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request: Request| {
+            if let Request::HashExistingBatch { files, .. } = &request {
+                sent.send(files.len()).unwrap();
+            }
+            receiver.handle(&request)
+        },
+        replies: Default::default(),
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(groups.try_iter().collect::<Vec<_>>(), [16; 4]);
 }
 
 #[test]

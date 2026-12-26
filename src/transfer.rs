@@ -7056,6 +7056,13 @@ fn run_transfer(
     if network_destination && opts.same_host && !opts.inplace {
         sched.spread_over_directories(streaming_batch_limit, source_on_disk);
     }
+    let mut roots = source_roots.get().into_iter().flatten();
+    // On macOS only the hint tells.
+    let hint = destination_filesystem.as_ref();
+    let slow_destination = maybe_network_destination || hint.is_some_and(|fs| fs.network);
+    let between_mounts =
+        slow_destination && roots.any(|root| may_be_network(root.filesystem.as_ref()));
+    sched.between_mounts.store(between_mounts, Relaxed);
     if source_on_disk {
         sched.read_by_inode();
         if opts.same_host {
