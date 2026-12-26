@@ -2982,7 +2982,7 @@ mod tests {
                 file.write_all_at(b"changed", 0).unwrap();
             }),
             ("it cannot be read", |file, _| {
-                let mode = std::os::unix::fs::PermissionsExt::from_mode(0);
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(0o000);
                 fs::set_permissions(file, mode).unwrap();
             }),
             ("a symlink is there", |file, aside| {

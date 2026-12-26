@@ -15563,6 +15563,16 @@ fn small_put_with(path: &Path, condition: proto::TargetCondition) -> Request {
     request
 }
 
+/// The same with other contents. The very same request would only get the first answer
+/// again.
+fn other_contents(mut request: Request) -> Request {
+    if let Request::PutSmallBatch(puts) = &mut request {
+        puts[0].data = b"other".to_vec();
+        puts[0].hash = crate::fsops::content_digest(b"other");
+    }
+    request
+}
+
 /// A new file whose answer was lost is sent again over another connection. A
 /// restricted receiver finds that it is its own, too, whether the grant or only the
 /// copy keeps it from replacing files, and tells of it once. Another file at such a
@@ -15841,7 +15851,7 @@ fn keeping_files_renames_unchecked_beneath_directories_found_empty_or_made() {
     // held to the strict publication, which refuses the name the first
     // took.
     let mut first = small_put_with(&target.join("new"), Absent);
-    let mut second = small_put_with(&target.join("new"), Any);
+    let mut second = other_contents(small_put_with(&target.join("new"), Any));
     let first_settlement = authority.authorize(&mut first, false).unwrap();
     let second_settlement = authority.authorize(&mut second, false).unwrap();
     assert_eq!(small_put_condition(&first), Any);
@@ -15856,6 +15866,7 @@ fn keeping_files_renames_unchecked_beneath_directories_found_empty_or_made() {
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
+    assert_eq!(fs::read(target.join("new")).unwrap(), b"new");
 
     // A directory this receiver created.
     carry_out(
@@ -16280,7 +16291,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
     // Two publications of one name: the second is held to the strict
     // publication, which refuses the name the first has taken.
     let mut first = small_put_with(&target.join("twice"), Any);
-    let mut second = small_put_with(&target.join("twice"), Any);
+    let mut second = other_contents(small_put_with(&target.join("twice"), Any));
     let first_settlement = authority.authorize(&mut first, false).unwrap();
     let second_settlement = authority.authorize(&mut second, false).unwrap();
     assert_eq!(small_put_condition(&first), Any);
@@ -16294,6 +16305,7 @@ fn keeping_files_renames_unchecked_only_names_the_receiver_found_absent() {
         "{response:?}"
     );
     authority.settle(second_settlement, &response);
+    assert_eq!(fs::read(target.join("twice")).unwrap(), b"new");
 
     // A publication that failed has used the name up: another program's
     // file there since is kept.
