@@ -89,6 +89,8 @@ pub(super) struct Engine {
     /// also repeat the packet numbers the server seals under.
     used: std::collections::HashSet<u32>,
     turn: usize,
+    /// It had data to send when it last looked, and only waits for its turn.
+    waits: bool,
     /// Until then no connection has anything to do but send data.
     attention: Time,
     /// A packet arrived that the other end's writer sent nothing after.
@@ -125,6 +127,7 @@ impl Engine {
             slots: HashMap::new(),
             used: std::collections::HashSet::new(),
             turn: 0,
+            waits: false,
             attention: 0,
             pause: false,
             failed: Vec::new(),
@@ -154,6 +157,7 @@ impl Engine {
             slots: HashMap::new(),
             used: std::collections::HashSet::new(),
             turn: 0,
+            waits: false,
             attention: 0,
             pause: false,
             failed: Vec::new(),
@@ -435,8 +439,13 @@ impl Engine {
             .map(|step| (self.turn + step) % count)
             .find(ready);
         self.common.hungry[self.thread].store(ready.is_some(), Ordering::Relaxed);
-        if path.may_send_at().is_none_or(|at| at > now) {
+        let turn = path.may_send_at();
+        if turn.is_none_or(|at| at > now) {
+            self.waits = turn.is_some() && ready.is_some();
             return None;
+        }
+        if std::mem::take(&mut self.waits) {
+            path.woke(now);
         }
         let Some(slot) = ready else {
             if self.others_hungry() {

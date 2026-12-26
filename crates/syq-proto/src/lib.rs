@@ -4,7 +4,10 @@
 
 pub mod compression;
 pub mod hashing;
+mod pause;
 pub mod payload;
 pub mod tcp_records;
 pub mod udp;
 pub mod wire_budget;
+
+pub use pause::pause;

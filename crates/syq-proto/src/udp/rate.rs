@@ -121,6 +121,10 @@ const PACKET: u64 = 1500;
 /// 10 Gbit/s for a fifth of a second.
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
 const SENSING_BURST: u64 = 16 * PACKET;
+/// Timers can be late, by tens of milliseconds where a computer is busy or shared. A sender
+/// that could have sent meanwhile makes up for that. But it may also have been stopped, so
+/// no more than this counts, and only for so long.
+const MOST_LATE: Time = 100 * MILLISECOND;
 
 /// Something seems to hold packets back if the link would carry this many times
 /// what arrives, and sending more only loses packets, without a queue.
@@ -263,6 +267,9 @@ pub(super) struct Controller {
     outage_over: Time,
 
     next_send: Time,
+    /// How much later than that a sender woke up that waited for it, and when that was.
+    late: Time,
+    woke: Time,
     /// When the current pulse began, bytes of it sent so far, and in all.
     pulse_began: Time,
     pulse_sent: u64,
@@ -367,6 +374,8 @@ impl Controller {
             outage: false,
             outage_over: 0,
             next_send: now,
+            late: 0,
+            woke: 0,
             pulse_began: now,
             pulse_sent: 0,
             pulse: FIRST_WINDOW,
@@ -656,7 +665,12 @@ impl Controller {
         if self.pulse_sent == 0 {
             // A sender that wakes late catches up, but no idle time beyond
             // that is saved for a burst.
-            self.pulse_began = self.next_send.max(now.saturating_sub(2 * MILLISECOND));
+            let late = if now < self.woke + MOST_LATE {
+                self.late.max(2 * MILLISECOND)
+            } else {
+                2 * MILLISECOND
+            };
+            self.pulse_began = self.next_send.max(now.saturating_sub(late));
         }
         self.pulse_sent += bytes;
         if self.phase == Phase::Start {
@@ -674,6 +688,13 @@ impl Controller {
             let round = self.rate() * self.min_round_trip as f64 / SECOND as f64;
             self.pulse = (round as u64 / 4).clamp(*PULSES.start(), *PULSES.end());
         }
+    }
+
+    /// A sender that only waited for its turn is there.
+    pub(super) fn woke(&mut self, now: Time) {
+        let now = self.in_order(now);
+        let late = now.saturating_sub(self.next_send);
+        (self.late, self.woke) = (late.min(MOST_LATE), now);
     }
 
     /// The writers had nothing to send although the path had room.
