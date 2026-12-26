@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
+from test_network import isolated
 from tooling import ForwardSignals, ToolError, report_errors
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,6 +92,7 @@ QUICK_TESTS = (
     "tests/tooling/test-setup.sh",
     "tests/tooling/test-storage-fixture.py",
     "tests/tooling/test-rust-test-timeouts.py",
+    "tests/tooling/test-test-network.py",
     "tests/tooling/test-tool-examples.py",
     "tests/tooling/test-tooling-discovery.py",
     "tests/tooling/test-tooling.py",
@@ -115,7 +118,7 @@ GROUPS = {
     # ci.yml also checks workflow syntax and script references for this group.
     "workflows": ("test-doc-selector.cjs", "test-doc-site.py", "test-doc-tools.py",
                   "test-real-ssh-scenarios.py", "test-storage-fixture.py", "test-tool-examples.py"),
-    "setup": ("test-rust-test-timeouts.py", "test-setup.sh"),
+    "setup": ("test-rust-test-timeouts.py", "test-setup.sh", "test-test-network.py"),
 }
 
 
@@ -151,6 +154,15 @@ def select_tests(root, quick=False, groups=()):
         if not test.is_file():
             raise ToolError(f"test not found: {test}")
     return tests
+
+
+def test_command(test):
+    command = [*INTERPRETERS[test.suffix], str(test)]
+    # Cargo assembles and builds the packages against the registry. That
+    # script isolates the check that executes the resulting binary itself.
+    if test.name == "test-cargo-package.py":
+        return command
+    return isolated(command)
 
 
 def build_prerequisites(tests):
@@ -371,7 +383,7 @@ def _run_serial(tests, root, env):
                 sys.stdout.flush()
                 try:
                     child = subprocess.Popen(
-                        [*INTERPRETERS[test.suffix], str(test)],
+                        test_command(test),
                         cwd=root,
                         env=env,
                         start_new_session=True,
@@ -458,7 +470,7 @@ def _run_parallel(tests, root, env, jobs):
                                 # it once via this runner and signal forwarding stops
                                 # the entire child process group.
                                 child = subprocess.Popen(
-                                    [*INTERPRETERS[test.suffix], str(test)],
+                                    test_command(test),
                                     cwd=root,
                                     env=env,
                                     stdout=log_file,
@@ -592,6 +604,26 @@ def main():
         for test in tests:
             print(test.relative_to(ROOT))
         return 0
+    if sys.platform == "linux":
+        selected = {test.name for test in tests}
+        # Starting rustup inside the namespace cannot install a missing
+        # toolchain. Resolve the checkout's pin before the temporary crates.
+        if selected & {"test-rust-test-timeouts.py", "test-release-readiness.py"}:
+            channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+            status = subprocess.call(["cargo", "--version"], cwd=ROOT,
+                                     env=dict(os.environ, RUSTUP_TOOLCHAIN=channel))
+            if status:
+                return status
+        manifests = []
+        if "test-release-tools.py" in selected and not os.getenv("SYQ_RELEASE_TOOLS_SYQ"):
+            manifests.append("Cargo.toml")
+        if "test-wind-tunnel-guest.py" in selected and os.uname().machine == "x86_64":
+            manifests.append("tests/wind-tunnel/Cargo.toml")
+        for manifest in manifests:
+            status = subprocess.call(["cargo", "fetch", "--locked", "--manifest-path", manifest],
+                                     cwd=ROOT)
+            if status:
+                return status
     return run_tests(tests, ROOT, jobs=args.jobs)
 
 

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 
+from test_network import isolated
 from tooling import cargo_version, sha256_file
 
 REPOSITORY = ROOT
@@ -148,7 +149,7 @@ def main():
             *patch_args, env=build_env)
         run("cargo", "build", "--locked", "--manifest-path", source_dir / "Cargo.toml",
             "--bin", "syq", *patch_args, env=build_env)
-    actual = run(identity_target / "debug/syq", "--build-identity", stdout=subprocess.PIPE,
+    actual = run(*isolated([identity_target / "debug/syq", "--build-identity"]), stdout=subprocess.PIPE,
                  text=True).stdout.rstrip("\n")
     if actual != expected:
         print(f"packaged source identity is {actual}, expected {expected}", file=sys.stderr)

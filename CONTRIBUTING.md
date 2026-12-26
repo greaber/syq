@@ -175,7 +175,7 @@ the usual baseline is:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo nextest run --locked -p syq --lib
+scripts/test.py -p syq --lib
 ```
 
 Code gated to one platform, such as tests that only run on Linux, can leave an
@@ -184,26 +184,58 @@ the clippy check above for macOS on any host, without a macOS SDK. It adds the
 macOS standard library and clippy to the pinned Rust toolchain if they are
 missing.
 
-`cargo nextest run` runs each Rust test in a separate process. Tests time out
+Run `scripts/test.py` from the checkout. On Linux it builds with the host's
+Cargo cache, then discovers and runs the tests without Internet access.
+It needs a local Docker Engine that preserves host user IDs, iproute2 and
+util-linux with unprivileged user namespaces enabled. Rootless Docker and
+Docker with user ID remapping are unsupported because they can leave test
+files the host user cannot remove. Docker runs the binaries with the host's system
+libraries and tools. Tests for bind mounts, deep paths and sparse files
+use a separate network namespace on the host. A setup failure stops the
+run. The first run may download a pinned base image and build dependencies.
+If `unshare` reports `Operation not permitted`, check whether the host permits
+unprivileged user namespaces and mounts. Ubuntu's AppArmor policy can restrict
+these even when Docker works. Use a Linux VM that permits them for testing
+if your host does not. The test scripts do not change host policy.
+
+```sh
+scripts/test.py
+scripts/test.py --test local remote::a_copy_waits_less
+scripts/test.py --profile full
+```
+
+On macOS this runs native nextest without network isolation. Direct
+`cargo nextest run` and `cargo test` also use the host network. Use
+`scripts/test.py --help` for the supported nextest options.
+
+Nextest runs each Rust test in a separate process. Tests time out
 at two minutes, with five seconds to stop before forced termination; the
 remaining tests still run. The settings live in `.config/nextest.toml` and
 apply on Linux and macOS. Plain `cargo test` does not enforce these timeouts.
 
-A plain `cargo nextest run` leaves out the S3 integration tests in
+A plain `scripts/test.py` leaves out the S3 integration tests in
 `tests/s3.rs`. After a change that can affect S3, run
-`cargo nextest run --locked --profile s3`, with test names to narrow it down.
+`scripts/test.py --profile s3`, with test names to narrow it down.
 `--profile full` includes them in a complete run. GitHub runs them after merges
 that change S3 code or these tests, and in the nightly run.
 
 Run integration tests for the affected behavior. Use
 [`scripts/test-real-ssh.py`](tests/real-ssh/README.md) for SSH integration and
 `scripts/test-s3.py` for isolated tests against a local S3 server (PGSTY Silo,
-a maintained fork of the MinIO server). To test another provider, run
+a maintained fork of the MinIO server). On Linux both the S3 client and
+server share a loopback-only network. On macOS the client runs on the host.
+To test another provider, run
 `python3 tests/object-storage/check.py target/debug/syq` with
 `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 and `SYQ_TEST_BUCKET` set. It creates and removes a unique test prefix in the
 existing bucket. See `python3 scripts/benchmark-s3.py --help` for
 benchmark options.
+
+For another Linux test command such as an SDK check, install its dependencies
+first, then run it with `scripts/test_network.py`. For example, in the Python
+environment containing the built SDK and its test dependencies, run
+`scripts/test_network.py python -m unittest discover -s sdk/python/tests`.
+The same command on macOS runs the tests natively.
 
 Repository tooling tests run with `scripts/run-tooling-tests.py` after
 `scripts/setup.sh` and `eval "$(scripts/setup.sh env)"`. The full runner executes
@@ -212,8 +244,10 @@ plus `tests/rsync-compat/harness_test.py`. Use `--quick` for the inexpensive gro
 that needs no builds or external services, or `--group NAME...` for the groups
 that CI selects by changed path. The runner keeps each test's output
 visible and reports all failures. Use `--list` (optionally with `--quick` or
-`--group`) to see what it will run, or run an individual file for a focused check. The full suite
-includes Cargo package builds, so run it from a clean checkout.
+`--group`) to see what it will run. To isolate a single file, use
+`scripts/test_network.py python3 tests/tooling/test-test-network.py`.
+On Linux the runner isolates each test's network. Cargo dependency downloads and registry package
+assembly run outside isolation. Run the full suite from a clean checkout.
 
 Add ordinary tooling tests to that directory and to a group in `GROUPS` in
 `scripts/run-tooling-tests.py`; `tests/tooling/test-tooling-discovery.py` fails

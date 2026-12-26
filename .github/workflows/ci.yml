@@ -209,10 +209,13 @@ jobs:
         id: lint
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      # Tests bind-mount directories in a user namespace of their own, which
-      # Ubuntu's AppArmor policy otherwise denies.
-      - name: Allow mounts in user namespaces
-        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
+      # Native filesystem tests and offline tooling checks create private
+      # namespaces. Ubuntu's AppArmor policy otherwise denies the mounts.
+      - name: Allow user namespaces for native and tooling tests
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') &&
+          (steps.rust-components.outcome == 'success' ||
+           (needs.scope.outputs.tooling == 'true' && steps.tools.outcome == 'success'))
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test native targets
         id: native-tests
@@ -226,13 +229,13 @@ jobs:
         run: |
           read -r -a integration_targets <<< "$INTEGRATION_TARGETS"
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
-            cargo nextest run --locked --all-targets
+            scripts/test.py --all-targets
           else
             targets=(--workspace --lib)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
             done
-            cargo nextest run --locked "${targets[@]}"
+            scripts/test.py "${targets[@]}"
           fi
       - name: Test executable mapping documentation
         if: >-
@@ -240,7 +243,7 @@ jobs:
           needs.scope.outputs.mapping_docs == 'true' &&
           (needs.scope.outputs.native != 'true' ||
            needs.scope.outputs.full_suite != 'true')
-        run: cargo nextest run --locked --test local _md_
+        run: scripts/test.py --test local _md_
       - name: Run cheap tooling checks
         if: >-
           (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
@@ -492,6 +495,9 @@ jobs:
             echo "Python SDK $python_version pins syq $pinned_version; versions must match" >&2
             exit 1
           }
+      - name: Allow user namespaces for offline SDK tests
+        if: needs.scope.outputs.python_sdk == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test and package Python SDK
         if: needs.scope.outputs.python_sdk == 'true'
         env:
@@ -502,7 +508,7 @@ jobs:
         run: |
           SYQ_CANDIDATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           export SYQ_CANDIDATE_VERSION
-          tests/tooling/test-python-sdk-release-tools.py
+          scripts/test_network.py tests/tooling/test-python-sdk-release-tools.py
           uv sync --project sdk/python --frozen --no-install-project
           export RUSTUP_TOOLCHAIN
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
@@ -521,7 +527,7 @@ jobs:
           test "$#" -eq 1 && test -f "$1"
           env -u PYTHONPATH uv run --isolated --python "$UV_PYTHON" \
             --with "$1" \
-            python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
+            scripts/test_network.py python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
           # Run the tests against the built wheel on the pinned Python and the oldest Python it supports.
           floor=$(sed -n 's/^requires-python = ">=\(.*\)"/\1/p' sdk/python/pyproject.toml)
           test -n "$floor"
@@ -530,7 +536,7 @@ jobs:
           for py in "$UV_PYTHON" "$floor"; do
             env -u PYTHONPATH uv run --isolated --python "$py" \
               --with "$1" --with-requirements target/sdk-python-dev-requirements.txt \
-              python -m unittest discover -s sdk/python/tests
+              scripts/test_network.py python -m unittest discover -s sdk/python/tests
           done
           rm -rf -- target/sdk-python-from-sdist
           # Rebuild syq from the archive, reusing only its compiled dependencies.
@@ -544,7 +550,7 @@ jobs:
           test "$#" -eq 1 && test -f "$1"
           env -u PYTHONPATH uv run --isolated --python "$UV_PYTHON" \
             --with "$1" \
-            python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
+            scripts/test_network.py python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
       - name: Prune Cargo build output before caching
         id: prune-cargo-cache
         if: >-
@@ -804,7 +810,7 @@ jobs:
       # The ignored Linux tests are timing and simulation reports.
       - name: Run ignored Linux tests
         if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
-        run: cargo nextest run --locked --workspace --lib --bin syq --run-ignored only
+        run: scripts/test.py --workspace --lib --bin syq --run-ignored only
       - name: Check that automation fixtures match real output
         if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
         run: python3 scripts/regen-automation-fixtures.py --check --no-build
