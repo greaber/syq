@@ -9371,6 +9371,36 @@ fn removals_on_a_server_are_sent_ahead_of_their_answers() {
     assert_eq!(left, ["beside", "file", "kept", "locked", "one", "tree"]);
 }
 
+/// If anything is to be removed, all that is new is looked up once more, as it
+/// could be there in another spelling. On a server that takes one round trip for
+/// very many files.
+#[cfg(debug_assertions)]
+#[test]
+fn what_is_new_is_looked_up_together_before_pruning() {
+    for (option, remains) in [("--dry-run", true), ("--prune-before", false)] {
+        let t = Tmp::new();
+        for i in 0..3_000 {
+            write(&t.path(&format!("src/tree/d{}/{i}", i / 100)), b"");
+        }
+        write(&t.path("dst/tree/extra"), b"");
+        let prune = if remains { "--prune" } else { "-v" };
+        let args = [prune, option, "--into"];
+        let output = named_file_push_with(&t, &["tree".into()], &args, &t.path("dst"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(t.path("dst/tree/extra").exists(), remains, "{option}");
+        assert_eq!(t.path("dst/tree/d29/2999").exists(), !remains, "{option}");
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        // With its 30 directories.
+        let together = lookups
+            .lines()
+            .filter(|line| *line == "lookup 3030")
+            .count();
+        assert_eq!(together, 1, "{option}: {lookups}");
+    }
+}
+
 /// Where the answer comes at once, each batch waits for the one before it, so
 /// that an interruption finds no more than one on its way.
 #[cfg(debug_assertions)]
