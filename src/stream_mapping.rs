@@ -602,15 +602,18 @@ impl Sessions {
     ) -> Result<()> {
         let source = &args.native.locations[0];
         let destination = args.native.locations.last().unwrap();
-        for location in [source, destination] {
-            let needed = if std::ptr::eq(location, source) {
-                manifest.callbacks.iter().any(|e| e.src.path().is_some())
-            } else {
-                manifest.callbacks.iter().any(|e| e.dst.path().is_some())
-            };
-            if !needed {
-                continue;
-            }
+        let sources = manifest.callbacks.iter().any(|e| e.src.path().is_some());
+        let destinations = manifest.callbacks.iter().any(|e| e.dst.path().is_some());
+        let needed = [(source, sources), (destination, destinations)]
+            .into_iter()
+            .filter_map(|(location, needed)| needed.then_some(location));
+        // Each bucket gets a client with its own connections.
+        let buckets: std::collections::HashSet<_> = needed
+            .clone()
+            .filter(|location| stored(location))
+            .map(identity)
+            .collect();
+        for location in needed {
             let id = identity(location);
             if stored(location) {
                 if self.objects.contains_key(&id) {
@@ -634,10 +637,13 @@ impl Sessions {
                     &controls,
                     args.streams.concurrency(),
                     streams,
-                    open_files(
-                        live,
-                        manifest.callbacks.len() - streams,
-                        controls.s3_objects,
+                    crate::s3::stream::connection_room(
+                        open_files(
+                            live,
+                            manifest.callbacks.len() - streams,
+                            controls.s3_objects,
+                        ),
+                        buckets.len(),
                     ),
                     args.storage.authorization.clone(),
                 )

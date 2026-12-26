@@ -2817,10 +2817,11 @@ fn small_object_budget_leaves_room_for_existing_descriptors() {
 }
 #[test]
 fn requests_of_streams_leave_room_for_other_descriptors() {
-    assert_eq!(connections(96, 10 + 2 * 16), 27);
-    assert_eq!(connections(1024, 10 + 2 * 32), 475);
-    assert_eq!(connections(64, 100), 1);
-    assert!(connections(libc::RLIM_INFINITY, 10) > DEFAULT_CEILING);
+    assert_eq!(connections(96, 10 + 2 * 16, 1), 27);
+    assert_eq!(connections(96, 10 + 2 * 16, 2), 13);
+    assert_eq!(connections(1024, 10 + 2 * 32, 1), 475);
+    assert_eq!(connections(64, 100, 1), 1);
+    assert!(connections(libc::RLIM_INFINITY, 10, 2) > DEFAULT_CEILING);
 }
 #[test]
 fn small_object_budget_bounds_payload_memory_and_empty_objects() {
