@@ -1452,6 +1452,89 @@ async fn a_few_larger_entries_do_not_set_the_size_of_every_small_upload() {
 }
 
 #[test]
+fn mixed_downloads_refit_as_larger_files_arrive() {
+    crate::raise_nofile();
+    let engine = planning_engine(&[]);
+    engine.tuning.observe_control(Duration::from_millis(150));
+    let sizes = || std::iter::repeat_n(4096, 24_000);
+    let large = 960 << 10;
+    let workers = engine.object_workers(sizes().chain([large])).unwrap();
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let room = Mix::default().room(tuning::initial_memory(), slots);
+    let usual = tuning::small_object_room(large);
+    let expected = if room >= usual + usual / 8 {
+        room
+    } else {
+        usual.min(slots)
+    };
+    assert_eq!(workers.objects, expected);
+    assert_eq!(engine.tuning.request_capacity(), expected);
+    assert_eq!(engine.tuning.request_limit(), expected.min(256));
+
+    // The same listing a page at a time, then a cluster of larger files.
+    let limits = tuning::DownloadRoom::current();
+    engine.object_workers(sizes().take(1000)).unwrap();
+    let mut mix = Mix::default();
+    for size in sizes().chain([large]) {
+        engine.count(&mut mix, size);
+    }
+    engine.go_on_with(&mix, limits, false);
+    assert_eq!(engine.tuning.requests.objects(), Some(expected));
+    let before = mix.mixed_room();
+    engine.count(&mut mix, large);
+    assert!(mix.mixed_room() < before);
+    for _ in 0..300 {
+        engine.count(&mut mix, large);
+    }
+    engine.go_on_with(&mix, limits, false);
+    assert_eq!(engine.tuning.request_capacity(), usual.min(slots));
+}
+
+#[test]
+fn a_streamed_upload_still_counts_against_available_memory() {
+    crate::raise_nofile();
+    let (engine, _temp) = route_engine("upload", &[]);
+    engine.tuning.observe_control(Duration::from_millis(150));
+    let large = 300 << 20;
+    let sizes = || std::iter::repeat_n(4096, 24_000).chain([large]);
+    let mut mix = Mix::default();
+    for size in sizes() {
+        engine.count(&mut mix, size);
+    }
+    assert_eq!(mix.payload_room(), 0);
+    assert_eq!(mix.beside_upload(4 << 30, 4096), 0);
+    assert_eq!(mix.beside_upload(6 << 30, 4096), (768 - 256 - 300) * 4);
+    assert_eq!(mix.beside_upload(12 << 30, 4096), 2048);
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let room = mix.beside_upload(tuning::initial_memory(), slots);
+    let workers = engine.object_workers(sizes()).unwrap();
+    assert_eq!(workers.objects, if room >= 288 { room } else { 256 });
+    assert_eq!(engine.tuning.request_limit(), 256);
+    for _ in 0..300 {
+        engine.count(&mut mix, 960 << 10);
+    }
+    assert_eq!(mix.beside_upload(12 << 30, 4096), 0);
+    let several = engine.object_workers(sizes().chain([large])).unwrap();
+    assert_eq!(several.objects, 256);
+}
+
+#[test]
+fn larger_server_copies_must_fit_one_round_and_use_single_requests() {
+    crate::raise_nofile();
+    let (engine, _) = route_engine("copy", &[]);
+    engine.tuning.observe_control(Duration::from_millis(150));
+    let sizes = || std::iter::repeat_n(4096, 1000).chain([1 << 20; 16]);
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let room = Mix::default().room(tuning::initial_memory(), slots);
+    let workers = engine.object_workers(sizes()).unwrap();
+    assert_eq!(workers.objects, if room >= 288 { room } else { 256 });
+    let more = engine.object_workers(sizes().chain([65 << 10])).unwrap();
+    assert_eq!(more.objects, 256);
+    let (parts, _) = route_engine("copy", &["--performance-tuning=s3-part-size=8M"]);
+    assert!(!parts.small_server_copies(9 << 20, 9 << 20));
+}
+
+#[test]
 fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
     let mut mix = Mix::default();
     assert_eq!(mix.room(2 << 30, 4096), 0);
