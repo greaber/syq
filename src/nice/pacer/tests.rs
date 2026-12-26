@@ -621,6 +621,23 @@ fn it_does_not_send_more_while_much_is_held() {
     assert!(arrived > 80_000_000, "{arrived}");
 }
 
+/// What that one had never arrives, and it does not wait for it for ever.
+#[test]
+fn it_still_gets_faster_after_it_lost_a_connection() {
+    let mut pacer = Pacer::new(100, None);
+    let (mut now, mut arrived, mut rate) = (0, 0, START);
+    for n in 0..1600 {
+        now += 25 * MILLISECOND;
+        let lost = if n < 200 { 0 } else { 50_000_000 };
+        // The line gets twice as fast.
+        let passes = if n < 800 { 250_000 } else { 500_000 };
+        arrived += passes.min(rate / 40);
+        let answer = pacer.answered(now, now, 30_000, 30_000, arrived + lost, arrived);
+        rate = answer.unwrap();
+    }
+    assert!(rate > 18_000_000, "{rate}");
+}
+
 /// For work on these rules: what comes of them on each line, in percent. Alone in the first,
 /// second and third second and then; what others have who were there first, after 0, 2, 5
 /// and 10 seconds, and later ones after 1, 3, 6 and 14; what the copy has when they have
