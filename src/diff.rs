@@ -61,12 +61,13 @@ mod batches;
 mod endpoint;
 mod filesystem;
 mod manifest;
+pub(crate) mod mapped;
 mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
 pub(crate) use endpoint::{read, row_size, OnRequest, Reply, Row, Tree, Wanted, Wants};
 #[cfg(test)]
-pub(crate) use endpoint::{LOCAL_WINDOW, UNASKED};
+pub(crate) use endpoint::{Paths, LOCAL_WINDOW, UNASKED};
 pub(crate) use merge::Mode;
 use reading::{Asker, Digests, Entries, Reading, Source};
 use std::io::{BufWriter, Write};
@@ -234,10 +235,9 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
         let other = operation.other_tree();
         let local = left.is_local() && other.is_none_or(|other| other.is_local());
         let unasked = Some(if local { 0 } else { endpoint::UNASKED });
-        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
-        let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
+        let mut emit = |change: merge::Change, path: &[u8], dst: Option<&[u8]>| -> Result<()> {
             let status = match (check, change) {
                 (true, merge::Change::Left) => "missing",
                 (true, merge::Change::Right) => "extra",
@@ -249,16 +249,34 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
                 _ => "modified",
             };
             if json {
-                serde_json::to_writer(
-                    &mut out,
-                    &serde_json::json!({"status":status,"path":crate::results::tagged(path)}),
-                )?;
+                let path = crate::results::tagged(path);
+                let row = match dst {
+                    Some(dst) => serde_json::json!({
+                        "status": status, "src": path, "dst": crate::results::tagged(dst)
+                    }),
+                    None => serde_json::json!({"status": status, "path": path}),
+                };
+                serde_json::to_writer(&mut out, &row)?;
                 writeln!(out)?;
+            } else if let Some(dst) = dst {
+                writeln!(out, "{status}\t{}\t{}", display(path), display(dst))?;
             } else {
                 writeln!(out, "{status}\t{}", display(path))?;
             }
             Ok(())
         };
+        if let Operation::Pair(right) = &operation {
+            if left.args.mapping.input.is_some() {
+                let different =
+                    mapped::compare(&left, right, mode, algorithm, rehash, |change, src, dst| {
+                        emit(change, src, Some(dst))
+                    })?;
+                out.flush()?;
+                return Ok(i32::from(different));
+            }
+        }
+        let emit = |change, path: &[u8]| emit(change, path, None);
+        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let count = if let Operation::Pair(other) = &operation {
             let b = other.read(scope, mode, algorithm, rehash, unasked, None)?;
             merge::compare(a, b, mode, emit)?

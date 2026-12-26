@@ -16,7 +16,9 @@ use crate::{
     hashing::HashAlgorithm,
 };
 use anyhow::{ensure, Context, Result};
+mod mapped;
 use futures_util::{stream, StreamExt};
+pub(crate) use mapped::Mapped;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -169,7 +171,11 @@ struct Scan<'a> {
 impl Scan<'_> {
     /// The entry for what the listing found, unless the selection leaves it
     /// out.
-    async fn row(&self, (path, object): Found) -> Result<Option<Entry>> {
+    async fn row(
+        &self,
+        (path, object): Found,
+        mapped: Option<crate::diff::mapped::Name<'_>>,
+    ) -> Result<Option<Entry>> {
         let directory = object.is_none();
         let ignored = |path: &[u8]| {
             self.ignore
@@ -177,6 +183,9 @@ impl Scan<'_> {
                 .is_some_and(|g| crate::scan::path_is_ignored(g, path, directory))
         };
         let Some(o) = object else {
+            if let Some(name) = mapped {
+                name.check(crate::proto::Kind::Dir)?;
+            }
             if ignored(&path) {
                 return Ok(None);
             }
@@ -200,7 +209,13 @@ impl Scan<'_> {
             directory_marker: false,
             last_modified: o.last_modified,
         };
-        let known = match self.policy.selects_known(facts, selected)? {
+        // The listing alone cannot distinguish a symlink from a file.
+        let selection = if mapped.is_some_and(|name| name.kind.is_some()) {
+            None
+        } else {
+            self.policy.selects_known(facts, selected)?
+        };
+        let known = match selection {
             Some(false) => return Ok(None),
             None => {
                 // Its own task, since nothing polls this one while entries wait
@@ -211,7 +226,11 @@ impl Scan<'_> {
                 head.spawn(async move { reader.head(&listed).await });
                 let object = head.join_next().await.expect("one request")?;
                 let object = object.with_context(|| format!("read S3 object {:?}", o.key))?;
-                if !self.policy.selects(&object.expression_file(), selected)? {
+                let file = object.expression_file();
+                if let Some(name) = mapped {
+                    name.check(file.kind.context("unknown S3 object kind")?)?;
+                }
+                if !self.policy.selects(&file, selected)? {
                     return Ok(None);
                 }
                 Some(object)
@@ -393,6 +412,31 @@ impl Pages {
     }
 }
 
+async fn connect(
+    args: &crate::cli::Args,
+    algorithm: HashAlgorithm,
+    rehash: bool,
+) -> Result<Arc<Reader>> {
+    let mut connection = args.clone();
+    // It is for the other tree, which is on an SSH server.
+    connection.auth_from = Default::default();
+    let (reader, note) = Reader::connect(connection, algorithm, rehash).await?;
+    if let Some(note) = note {
+        crate::output::diagnostic!("syq: {note}");
+    }
+    Ok(Arc::new(reader))
+}
+
+fn base(args: &crate::cli::Args) -> Result<String> {
+    local::key_path(crate::native_find::root_display(
+        args.native
+            .source_root
+            .as_deref()
+            .or(args.native.source_cwd.as_deref())
+            .unwrap_or(b"."),
+    ))
+}
+
 /// Send the entries of the tree at `operand` to `rows`, and answer
 /// `questions` about them until nobody can ask any more. This ends at once when
 /// the other end of `wanted` is dropped.
@@ -406,19 +450,10 @@ pub(crate) fn scan(
     wanted: oneshot::Receiver<()>,
 ) -> Result<()> {
     let args = &operand.args;
-    let base = local::key_path(crate::native_find::root_display(
-        args.native.source_cwd.as_deref().unwrap_or(b"."),
-    ))?;
+    let base = base(args)?;
     let path = &args.native.locations[0].path;
     let work = async {
-        let mut connection = args.clone();
-        // It is for the other tree, which is on an SSH server.
-        connection.auth_from = Default::default();
-        let (reader, note) = Reader::connect(connection, algorithm, rehash).await?;
-        if let Some(note) = note {
-            crate::output::diagnostic!("syq: {note}");
-        }
-        let reader = Arc::new(reader);
+        let reader = connect(args, algorithm, rehash).await?;
         let store = reader.store();
         let scan = Scan {
             reader: reader.clone(),
@@ -473,7 +508,7 @@ pub(crate) fn scan(
         };
         let select = async {
             let mut entries = stream::poll_fn(|cx| listed.poll_recv(cx))
-                .map(|found| scan.row(found))
+                .map(|found| scan.row(found, None))
                 .buffered(lookups)
                 .ready_chunks(BATCH);
             while let Some(batch) = entries.next().await {

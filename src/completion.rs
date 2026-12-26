@@ -1117,8 +1117,9 @@ impl<'a> CompletionContext<'a> {
             return self.copy_option_allowed(id);
         }
         if command == "diff"
-            && self.selector_count >= 2
-            && matches!(id, "into" | "as_path" | "srcs_in")
+            && ((self.source_prefix && matches!(id, "cwd" | "root" | "srcs_in"))
+                || (self.selector_count >= 2 && matches!(id, "into" | "as_path" | "srcs_in"))
+                || (self.selector_count > 0 && matches!(id, "mapping" | "mapping_fd")))
         {
             return false;
         }
@@ -1283,6 +1284,7 @@ fn filesystem_command_candidates(
         }
     }
     match command {
+        "diff" if context.has_mapping() => Ok(Vec::new()),
         "diff" => {
             if context.selector_count == 0 {
                 complete_path_for(command, &context.options, current, true, false)

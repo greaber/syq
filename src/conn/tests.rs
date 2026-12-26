@@ -5918,6 +5918,7 @@ fn a_failed_tree_read_does_not_wait_for_its_requests() {
     let (_ops, sources, _session) = crate::fsops::registered_source_worker(&[root.path()]);
     let tree = Tree {
         source: sources[0].clone(),
+        mapped: None,
         path: b"tree".to_vec(),
         directory: true,
         ignore: Vec::new(),

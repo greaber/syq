@@ -467,6 +467,7 @@ fn tree_reads_require_an_ordinary_control() {
     let request = |source: &RegisteredPath| {
         Request::ReadTree(crate::diff::Tree {
             source: source.clone(),
+            mapped: None,
             path: b"tree".to_vec(),
             directory: true,
             ignore: vec![],
@@ -481,6 +482,16 @@ fn tree_reads_require_an_ordinary_control() {
     let roots = approved.register(registration(&policy));
     let source = roots[0].selection.clone();
     assert!(request(&source).control_only());
+    let mapped = || {
+        let Request::ReadTree(mut tree) = request(&source) else {
+            unreachable!()
+        };
+        tree.mapped = Some(crate::diff::Paths(vec![b"file".to_vec()]));
+        Request::ReadTree(tree)
+    };
+    assert!(
+        matches!(approved.control.request(mapped()), Response::Err(error) if error.contains("not valid on an approved source"))
+    );
     assert!(!request(&source).allowed_on_source_worker());
     assert!(
         matches!(approved.control.request(request(&source)), Response::Err(error) if error.contains("not valid on an approved source"))
@@ -496,6 +507,7 @@ fn tree_reads_require_an_ordinary_control() {
         send_budget: None,
     });
     assert!(matches!(worker.request(request(&source)), Response::Err(_)));
+    assert!(matches!(worker.request(mapped()), Response::Err(_)));
     assert!(matches!(worker.request(wants()), Response::Err(_)));
     worker.shutdown();
     approved.control.shutdown();
@@ -530,6 +542,9 @@ fn tree_reads_require_an_ordinary_control() {
     assert!(matches!(hello, Response::HelloOk { .. }));
     assert!(
         matches!(control.request(request(&source)), Response::Err(error) if error.contains("not valid on a restricted destination"))
+    );
+    assert!(
+        matches!(control.request(mapped()), Response::Err(error) if error.contains("not valid on a restricted destination"))
     );
     assert!(
         matches!(control.request(wants()), Response::Err(error) if error.contains("not valid on a restricted destination"))
