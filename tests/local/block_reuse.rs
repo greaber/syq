@@ -2263,14 +2263,7 @@ fn automatic_new_files(t: &Tmp, pull: bool, tcp: bool) -> Command {
 }
 
 fn remote_new_files(t: &Tmp, pull: bool, tcp: bool, attributes: &str) -> Command {
-    remote_new_files_at(
-        t,
-        pull,
-        tcp,
-        attributes,
-        "localhost",
-        [t.s("src/"), t.s("dst/")],
-    )
+    remote_new_files_at(t, pull, tcp, attributes, [t.s("src/"), t.s("dst/")])
 }
 
 fn remote_new_files_at(
@@ -2278,7 +2271,6 @@ fn remote_new_files_at(
     pull: bool,
     tcp: bool,
     attributes: &str,
-    host: &str,
     [source, destination]: [String; 2],
 ) -> Command {
     let mut command = compat_command();
@@ -2307,10 +2299,11 @@ fn remote_new_files_at(
     } else {
         command.arg("--syq-no-tcp");
     }
+    // `localhost` can be `::1` as well. In tests, only TCP is served there, not UDP.
     if pull {
-        command.arg(format!("{host}:{source}")).arg(destination);
+        command.arg(format!("127.0.0.1:{source}")).arg(destination);
     } else {
-        command.arg(source).arg(format!("{host}:{destination}"));
+        command.arg(source).arg(format!("127.0.0.1:{destination}"));
     }
     command
 }
@@ -2459,7 +2452,7 @@ fn a_new_file_with_its_own_name_resumes_an_earlier_partial() {
         ];
         let partial = interrupted_partial(&args, &t.path("dst"));
         fs::write(&partial, &data).unwrap();
-        let out = remote_new_files_at(&t, false, tcp, "-a", "localhost", [source, target])
+        let out = remote_new_files_at(&t, false, tcp, "-a", [source, target])
             .run()
             .unwrap();
         assert_output_ok(&out);
@@ -2481,21 +2474,7 @@ fn a_new_file_disconnect_reuses_the_received_prefix() {
         let data = prng((8 << 20) + 17, 6753);
         write(&t.path(&format!("src/{name}")), &data);
         let (marker, looked) = (t.path("dropped"), t.path("looked"));
-        // The loopback UDP listener binds only IPv4. With localhost, TCP
-        // can choose ::1 first and leave no matching UDP route to exercise.
-        let host = if route == "udp" {
-            "127.0.0.1"
-        } else {
-            "localhost"
-        };
-        let mut command = remote_new_files_at(
-            &t,
-            false,
-            route != "ssh",
-            "-a",
-            host,
-            [t.s("src/"), t.s("dst/")],
-        );
+        let mut command = automatic_new_files(&t, false, route != "ssh");
         if route == "udp" {
             command
                 .env_remove("SYQ_TEST_REQUIRE_TCP")
