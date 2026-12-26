@@ -4316,6 +4316,32 @@ fn only_ordinary_remote_new_files_enter_the_resumable_pipeline() {
 }
 
 #[test]
+fn small_files_on_one_machine_are_compared_in_groups_unless_both_sides_are_slow() {
+    let limit = 64 << 10;
+    // Whether the destination and the source are network mounts.
+    for (size, slow, grouped) in [
+        (limit, (false, false), true),
+        (limit + 1, (false, false), false),
+        (limit, (true, false), true),
+        (limit, (true, true), false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let sched = differing_jobs(temp.path(), &[("file", size, 0..1)]);
+        assert!(matches!(sched.next(), Item::File(0)));
+        if slow.0 {
+            sched.spread_over_directories(limit as u64, !slow.1);
+        }
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.checksum) = (true, true);
+        assert_eq!(worker.compare_candidate(0), grouped, "{size} {slow:?}");
+        // One that differs is copied in the kernel, and not in a batch.
+        sched.jobs.lock().unwrap()[0].compared = true;
+        assert!(!worker.compare_candidate(0) && !worker.fast_eligible(0));
+    }
+}
+
+#[test]
 fn shared_ssh_upload_needs_time_and_room_for_three_senders() {
     use crate::resources::Capacity;
 

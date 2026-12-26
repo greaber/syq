@@ -1234,13 +1234,18 @@ impl Worker {
                 || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
 
-    /// Whether --if-exists=error-if-different compares files on the per-file
-    /// path: every file on the same host, where that path hashes both at
-    /// once, and every file from an approved source, whose limit on bytes read
-    /// charges a grouped comparison but not hashes.
+    /// Whether files are compared on the per-file path, although a group could
+    /// hold them. Under --if-exists=error-if-different that is every file on the
+    /// same host, where that path hashes both at once, and every file from an
+    /// approved source, whose limit on bytes read charges a grouped comparison
+    /// but not hashes. Without it, those between two network mounts: a group
+    /// would wait for one side after the other.
     fn probes_per_file(&self) -> bool {
-        self.opts.protects_existing_contents()
-            && (self.opts.same_host || self.opts.restricted_source)
+        if self.opts.protects_existing_contents() {
+            return self.opts.same_host || self.opts.restricted_source;
+        }
+        let slow_source = !self.sched.fills_requests();
+        self.compares_whole_here() && self.sched.spreads_over_directories() && slow_source
     }
 
     /// Whether --compare hash only decides whether to keep a file on the same
