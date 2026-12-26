@@ -433,18 +433,26 @@ env = dict(os.environ, HOME=os.environ["FAKE_REMOTE_HOME"])
 env["PATH"] = os.environ.get("FAKE_REMOTE_BIN", "") + ":/usr/bin:/bin"
 for name in "SYQ_TEST_PLATFORM", "SYQ_TEST_CONFINED_SOCKET_NODES", "SSH_CONNECTION":
     env.pop(name, None)
+wires = {name: open(f"{env['WIRE_COUNT_DIR']}/{name}-{os.getpid()}", "wb")
+         for name in ("in", "out")}
 command = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], env=env,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 def relay(name, source, sink):
     try:
-        # Whatever ends one direction closes its pipes, and so ends the rest.
-        with open(f"{env['WIRE_COUNT_DIR']}/{name}-{os.getpid()}", "wb") as wire, source, sink:
-            while data := source.read1(1 << 16):
-                for to in wire, sink:
-                    to.write(data)
-                    to.flush()
-    except BrokenPipeError:
-        pass
+        while data := source.read1(1 << 16):
+            for to in wires[name], sink:
+                to.write(data)
+                to.flush()
+        sink.close()
+    except Exception as error:
+        if name == "in" and isinstance(error, BrokenPipeError):
+            return  # The command has ended first.
+        # One direction alone would leave the other end waiting.
+        try:
+            print("counting-rsh:", name, error, file=sys.stderr, flush=True)
+        finally:
+            command.kill()
+            os._exit(1)
 threading.Thread(target=relay, args=("in", sys.stdin.buffer, command.stdin), daemon=True).start()
 relay("out", command.stdout, sys.stdout.buffer)
 os._exit(command.wait() & 255)
