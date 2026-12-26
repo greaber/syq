@@ -462,6 +462,25 @@ class StreamTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(target.exists())
 
+    def test_stream_transport_and_source_version(self):
+        client = syq.Client(executable=self._ready_stub, timeout=5)
+        for method, args, options, flag in (
+            (client.open_writer, (), dict(to="server", as_="key", no_udp=True), "--no-udp"),
+            (client.open_reader, ("key",), dict(from_="server", no_udp=True), "--no-udp"),
+            (client.open_reader, ("key",), dict(from_="s3://bucket", s3_version_id="-v/+="),
+             "--s3-version-id=-v/+="),
+        ):
+            stream = method(*args, **options)
+            try:
+                self.assertIn(flag, stream._process.process.args)
+            finally:
+                stream.abort()
+        for version in ("", False, b"id"):
+            with self.subTest(version=version), self.assertRaisesRegex(syq.SyqInvocationError, "s3_version_id"):
+                client.open_reader("key", from_="s3://bucket", s3_version_id=version)
+        with self.assertRaises(TypeError):
+            client.open_writer(as_="key", s3_version_id="v")
+
     def test_storage_streams_forward_authorizer_to_the_process(self):
         client = syq.Client(executable=self._ready_stub, timeout=5)
         for method, args, options in [(client.open_writer, (), dict(to='s3://bucket', as_='key')),
@@ -515,6 +534,22 @@ class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
         cls._ready_stub = Path(cls._stub_dir.name) / 'ready-syq'
         cls._ready_stub.write_text(ready_stub())
         cls._ready_stub.chmod(0o700)
+
+    async def test_stream_transport_and_source_version(self):
+        client = syq.AsyncClient(executable=self._ready_stub, timeout=5)
+        for stream, flag in (
+            (client.open_writer(to="server", as_="key", no_udp=True), "--no-udp"),
+            (client.open_reader("key", from_="server", no_udp=True), "--no-udp"),
+            (client.open_reader("key", from_="s3://bucket", s3_version_id="-v/+="),
+             "--s3-version-id=-v/+="),
+        ):
+            await stream.__aenter__()
+            try:
+                self.assertIn(flag, stream._stream._process.process.args)
+            finally:
+                await stream.abort()
+        with self.assertRaisesRegex(syq.SyqInvocationError, "s3_version_id"):
+            await client.open_reader("key", from_="s3://bucket", s3_version_id=False).__aenter__()
 
     async def test_storage_streams_forward_authorizer_to_the_process(self):
         client = syq.AsyncClient(executable=self._ready_stub, timeout=5)

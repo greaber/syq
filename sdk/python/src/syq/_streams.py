@@ -21,7 +21,8 @@ Argument = str | bytes
 def arguments(*, executable: str, writing: bool, path: PathArgument | None,
               endpoint: str | None, options: Mapping[str, object]) -> list[Argument]:
     from .client import (
-        _append_path_option, _argument, _s3_retries, _text_arg, _warn_only_existing,
+        _append_copy_version, _append_path_option, _argument, _s3_retries,
+        _text_arg, _warn_only_existing,
     )
     argv: list[Argument] = [executable, "cp"]
     if writing:
@@ -54,6 +55,9 @@ def arguments(*, executable: str, writing: bool, path: PathArgument | None,
             if retries is not None:
                 argv.append(f"--s3-retries={retries}")
             continue
+        if name == "s3_version_id" and value is not None:
+            _append_copy_version(argv, value)
+            continue
         if value is None or value is False:
             continue
         option = "--" + name.replace("_", "-")
@@ -66,7 +70,7 @@ def arguments(*, executable: str, writing: bool, path: PathArgument | None,
             for header in ([value] if isinstance(value, str) else value):
                 _append_path_option(argv, option, _text_arg(header, label=name))
             continue
-        if name in {"no_bootstrap", "no_compress", "no_tcp", "no_tcp_encryption", "follow_src", "follow_dst",
+        if name in {"no_bootstrap", "no_compress", "no_tcp", "no_udp", "no_tcp_encryption", "follow_src", "follow_dst",
                     "stats", "quiet", "progress", "no_progress", "dry_run", "only_existing"}:
             if not isinstance(value, bool):
                 raise SyqInvocationError(f"{name} must be a boolean")
