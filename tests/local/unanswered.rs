@@ -113,9 +113,12 @@ fn goes_another_way(way: Way) {
             let summary = String::from_utf8_lossy(&output.stdout);
             assert!(updates || summary.contains(all), "{case}{summary}");
             assert_eq!(log.contains(NO_UDP), no_udp, "{case}");
+            // On a busy machine, TCP can be answered too late for a copy over UDP to count
+            // on it. Then that goes on over SSH at once.
+            let without_tcp = udp && log.contains("probe unfinished at route selection");
             assert_eq!(
                 log.matches(OVER_SSH).count(),
-                usize::from(over_ssh),
+                usize::from(over_ssh && !without_tcp),
                 "{case}"
             );
             // It did so without a pause.

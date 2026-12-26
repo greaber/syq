@@ -187,16 +187,28 @@ build. Name each machine once. The endpoint labels `src` and `dst` are
 reserved for `--link`. A link must join two neighbors in source-to-destination
 order. You can set each option once on each link.
 
-The default between syq machines is `transport=auto`. Syq tries encrypted TCP,
-then tries the reverse direction if needed. On a connection from this
-machine to its neighbor, syq can use its existing SSH login if neither
-direction works. A reverse connection can open a temporary TCP listener
-on this machine's network interfaces. Syq authenticates the connection
-before transferring data. To require SSH, use `transport=ssh` on that link or
-`--no-tcp` throughout. An SSH link between other machines requires one to
-reach the other with its own noninteractive SSH access to the same account
-that runs syq there.
-Syq doesn't forward your agent for this. A data path doesn't use UDP.
+The default between syq machines is `transport=auto`. Syq tries encrypted
+TCP and UDP together. It can choose UDP when a round trip between those
+neighbors takes at least 8 ms or TCP doesn't answer. If neither works, syq tries the reverse
+direction. This can open a temporary TCP or UDP listener on this machine's
+network interfaces. On a link from this machine to its neighbor, syq can
+use its existing SSH login if neither direction works.
+
+Use `transport=udp` to require encrypted UDP even on a short link. The
+listener must be reachable on a port in the `--tcp-ports` range. Explicit
+paths don't use [firewall traversal](server-tuning.md#when-only-ssh-is-open).
+Use `transport=tcp` to require encrypted TCP. Both `--no-udp` and
+`--tcp-congestion` rule out UDP throughout the path. To require SSH, use
+`transport=ssh` on one link or `--no-tcp` throughout. An SSH link between
+other machines requires one to reach the other with its own noninteractive
+SSH access to the same account that runs syq there. Syq doesn't forward
+your agent for this.
+
+Syq authenticates each link before sending file data. Use `-vv` to see
+the transport on each link. Once the copy starts, a link keeps its
+transport. These links don't remember slow UDP routes between copies.
+If UDP is slow, rerun with `--no-udp`. If a link breaks, the copy fails
+without skipping a helper.
 
 With the default restricted copy between two SSH servers, your machine
 logs in to both and to the named helpers. The source still needs the

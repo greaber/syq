@@ -2660,6 +2660,9 @@ pub(crate) enum WireResponse<Data> {
         at: u64,
         sent: u64,
         received: u64,
+        /// How many bytes this end's network interface has sent in all, and how many it can
+        /// send in a second.
+        port: Option<(u64, u64)>,
     },
     /// Aggregate ignore exclusions, sent once before ScanDone when nonzero.
     ScanIgnoredCount(u64),

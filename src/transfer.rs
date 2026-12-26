@@ -8269,6 +8269,8 @@ fn run_transfer(
             NO_DATA_CONNECTION.to_owned()
         } else if transport_setup.get().is_none() {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
+        } else if !args.route.file_paths.is_empty() {
+            "\n  tcp statistics: unavailable (explicit data path)".to_owned()
         } else {
             format_connection_stats(&transport_stats.lock().unwrap(), has_ssh_data)
         };
@@ -9654,6 +9656,9 @@ fn display_plan_target(loc: &Location, path: &[u8], args: &Args) -> String {
 }
 
 fn remote_data_transport(spec: &RemoteSpec) -> &'static str {
+    if spec.file_path.is_some() {
+        return "explicit data path";
+    }
     match spec.data_transport() {
         DataTransport::EncryptedTcp => "encrypted TCP",
         DataTransport::UnencryptedTcp => "unencrypted TCP",

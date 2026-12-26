@@ -2874,6 +2874,37 @@ fn syq_connects_only_for_new_ssh_logins() {
     );
 }
 
+/// A nice copy looks at the network interface on the way there.
+#[cfg(debug_assertions)]
+#[test]
+fn a_login_knows_where_it_goes_if_it_goes_straight_there() {
+    std::env::set_var("SYQ_TEST_PORT", "any");
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let interface = |config: &str, prepares: bool| {
+        let budget = std::sync::Arc::new(crate::bwlimit::transport::Budget::new(1 << 20));
+        budget.start_gently();
+        budget.wait(1, || false).unwrap();
+        let mut spec = RemoteSpec::local_receiver(true);
+        spec.local_process = false;
+        spec.rsh = vec![ssh_with_configuration(temporary.path(), &server, config)];
+        if prepares {
+            let login = spec.ssh_command(SshConnection::Independent, false);
+            spec.offer_connection(SshConnection::Independent, &login, None);
+        }
+        spec.tell_where_ssh_goes(&budget);
+        while budget.sends_somewhere() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        budget.interface()
+    };
+    assert_eq!(interface("", true), Some(1));
+    assert_eq!(interface("", false), None);
+    assert_eq!(interface("echo 'proxyjump bastion'", true), None);
+    assert_eq!(interface("echo 'bindaddress 10.0.0.2'", true), None);
+    std::env::remove_var("SYQ_TEST_PORT");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn ssh_connects_when_its_configuration_depends_on_the_login() {

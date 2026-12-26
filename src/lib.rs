@@ -668,7 +668,7 @@ fn run() {
     let prepared = path.map_or(Ok(()), |pipe| data_path::attach(&mut args, pipe));
     let result = if let Err(error) = prepared {
         Err(error)
-    } else if let Some(plan) = args.streams.http_source.take() {
+    } else if let Some(plan) = &args.streams.http_source {
         http_source::download(plan, &args)
     } else if args.streams.mapping_fd.is_some() {
         stream_mapping::run(args)

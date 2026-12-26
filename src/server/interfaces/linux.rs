@@ -57,6 +57,36 @@ fn interface_name(index: u32) -> Option<String> {
     Some(name.to_string_lossy().into_owned())
 }
 
+/// Where the interface with this index counts the bytes that it has sent, and how many it can
+/// send in a second, if that is known.
+pub(super) fn interface_counter(index: u32) -> Option<(std::fs::File, u64)> {
+    let name = interface_name(index)?;
+    let speed = u64::from(super::iface_speed(&name)) * 125_000;
+    let interface = std::path::Path::new("/sys/class/net").join(&name);
+    // Before Linux 6.2, all tunnels say that they can send 10 megabits per second.
+    let is_tunnel = interface.join("tun_flags").exists();
+    if speed == 0 || is_tunnel || super::is_virtual_iface(&name) {
+        return None;
+    }
+    let counter = interface.join("statistics/tx_bytes");
+    Some((std::fs::File::open(counter).ok()?, speed))
+}
+
+/// The index of the interface through which this computer reaches `there`.
+pub(super) fn interface_towards(there: IpAddr) -> Option<u32> {
+    let any: IpAddr = match there {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // This sends nothing, but the system decides which way it would go.
+    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((there, 1)).ok()?;
+    let here = socket.local_addr().ok()?.ip();
+    let addresses = dump_addresses().ok()?;
+    let found = addresses.into_iter().find(|(_, ip)| *ip == here);
+    found.map(|(index, _)| index)
+}
+
 /// Global, ready addresses with their interface indexes.
 fn dump_addresses() -> io::Result<Vec<(u32, IpAddr)>> {
     // SAFETY: plain socket creation; the descriptor is owned immediately.
@@ -297,6 +327,16 @@ mod tests {
         reply.truncate(HEADER + 2);
         reply[0..4].copy_from_slice(&64u32.to_ne_bytes());
         assert!(parse_messages(&reply, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn an_interface_is_found_by_where_it_leads() {
+        for (index, ip) in dump_addresses().unwrap() {
+            let found = interface_towards(ip).expect("a way to itself");
+            assert!(interface_name(found).is_some(), "{index} {ip}");
+        }
+        // Loopback has no counter that is worth looking at.
+        assert_eq!(interface_towards(Ipv4Addr::LOCALHOST.into()), None);
     }
 
     #[test]
