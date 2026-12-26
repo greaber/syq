@@ -428,6 +428,9 @@ pub(super) struct Seen {
     /// comparing them is remembered for that very file: the stored times stay
     /// unknown, and another copy can have other files of the same times.
     unknown: Mutex<HashMap<KeyId, Shown>>,
+    /// What listings had shown before [`Self::forget_unknown`]. That no longer
+    /// counts, but a later page can still disagree with it.
+    before: Mutex<HashMap<KeyId, Shown>>,
     /// Those smaller than this.
     compares: AtomicU64,
     /// Files that did not have the contents of their objects, up to [`MISSES`],
@@ -529,6 +532,7 @@ impl Seen {
             likely: OnceLock::new(),
             learned: Mutex::default(),
             unknown: Mutex::default(),
+            before: Mutex::default(),
             compares: AtomicU64::new(0),
             misses: AtomicUsize::new(0),
             shown: AtomicUsize::new(0),
@@ -696,8 +700,10 @@ impl Seen {
                 }
             } else {
                 self.shown.fetch_add(1, Relaxed);
+                let before = self.before.lock().unwrap().get(&id).copied();
+                let agrees = before.is_none_or(|before| before == listed);
                 if unknown.len() < UNKNOWN {
-                    unknown.insert(id, listed);
+                    unknown.insert(id, if agrees { listed } else { Shown::UNSURE });
                 }
             }
         }
@@ -749,8 +755,22 @@ impl Seen {
         self.forget_unknown();
     }
     pub fn forget_unknown(&self) {
-        self.unknown.lock().unwrap().clear();
+        let unknown = std::mem::take(&mut *self.unknown.lock().unwrap());
         self.shown.store(0, Relaxed);
+        let mut before = self.before.lock().unwrap();
+        for (id, listed) in unknown {
+            let known = before.entry(id).or_insert(listed);
+            if *known != listed {
+                *known = Shown::UNSURE;
+            }
+        }
+    }
+    /// Note that a later listing left out the object at `key`: whether it is
+    /// there, only a request can tell.
+    pub fn doubt(&self, key: &str) {
+        if let Some(listed) = self.unknown.lock().unwrap().get_mut(&key_id(key)) {
+            *listed = Shown::UNSURE;
+        }
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {

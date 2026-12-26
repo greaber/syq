@@ -636,7 +636,17 @@ impl Engine {
         let found =
             client::list_limited(&self.client, endpoint, bucket, &prefix, requests, options)
                 .await?;
-        listed(found.into_objects().into_iter().collect());
+        let mut keys: HashMap<_, _> = found.into_objects().into_iter().collect();
+        // An object that the first look showed is not absent because this did not.
+        if let Some((_, page)) = self.sampled.lock().unwrap().as_ref() {
+            for entry in &page.entries {
+                if !keys.contains_key(&entry.key) {
+                    keys.insert(entry.key.clone(), entry.size);
+                    seen.doubt(&entry.key);
+                }
+            }
+        }
+        listed(keys);
         Ok(())
     }
     /// Run `plan`, and list the destination beside it, for as long as that is

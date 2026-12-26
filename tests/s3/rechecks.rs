@@ -2323,6 +2323,77 @@ fn only_a_whole_listing_shows_that_a_copy_between_buckets_is_missing() {
     }
 }
 
+/// If two pages show different objects at one key, or only one of them shows any,
+/// syq asks which is right.
+#[test]
+fn an_object_that_two_listings_show_differently_is_asked_about() {
+    const OLD: &str = "line 1\n";
+    let reverts: Change = |about, objects| {
+        for key in ["copy/00001", "backup/tree/00001"] {
+            if about.starts_with(&key[..5]) {
+                let object = objects.get_mut(key).unwrap();
+                if object.bytes != OLD.as_bytes() {
+                    object.bytes = OLD.into();
+                    object.modified -= 5;
+                }
+            }
+        }
+    };
+    let vanishes: Change = |about, objects| {
+        if about.starts_with("copy/") {
+            objects.remove("copy/00001");
+        }
+    };
+    // A line, so that it cannot be the target of a symlink.
+    let uploaded = |count| {
+        let store = Store::new();
+        store.files(count);
+        for i in 0..count {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(path, format!("line {i}\n")).unwrap();
+        }
+        store.upload(&[]);
+        store
+    };
+    let between = ["--srcs-in", "backup/tree", "--resource-limits"];
+    for (requests, then, sent) in [
+        ("s3-requests=2", reverts, (3, 0)),
+        ("s3-requests=4", vanishes, (3, 1)),
+    ] {
+        let store = uploaded(1300);
+        store.wait(10);
+        store.between(&["--srcs-in", "backup/tree"]);
+        store.forget();
+        store.wait(10);
+        if sent.1 == 0 {
+            let now = store.state.clock.load(Ordering::Relaxed);
+            store.edit("copy/00001", |object| {
+                object.bytes = "other contents".into();
+                object.modified = now;
+            });
+        }
+        *store.state.then.lock().unwrap() = Some(then);
+        let again = store.between(&[&between[..], &[requests]].concat());
+        let asks = (asked(&again, "HEAD"), asked(&again, "COPY"));
+        assert_eq!(asks, sent, "{requests} {again:?}");
+    }
+    // An upload reads the pages of its files after the first look, too.
+    let store = uploaded(100);
+    store.wait(10);
+    store.forget();
+    for i in 0..100 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+    }
+    store.edit("backup/tree/00001", |object| {
+        object.bytes = "other contents".into();
+        object.modified += 5;
+    });
+    *store.state.then.lock().unwrap() = Some(reverts);
+    let again = store.upload(&[]);
+    let asks = (asked(&again, "HEAD"), asked(&again, "PUT"));
+    assert_eq!(asks, (1, 0), "{again:?}");
+}
+
 /// A source that became another kind of object since is told by its time.
 #[test]
 fn a_copy_between_buckets_older_than_its_source_is_asked_about() {
