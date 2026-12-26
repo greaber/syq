@@ -23,6 +23,9 @@ SYQ = sys.argv[1]
 CASE = sys.argv[2]
 PART = 5 * 1024 * 1024
 DATA = bytes(range(256)) * (PART // 256) + b'last part\x00\xff'
+if CASE == 'mapping-few-files':
+    # Enough parts for each stream to use all requests it starts with.
+    DATA *= 7
 STATE = {'requests': 0, 'heads': 0, 'writes': 0, 'gets': {}, 'parts': {}, 'aborts': 0, 'completed': False}
 LOCK = threading.Lock()
 LATER = threading.Event()
@@ -83,6 +86,9 @@ class Handler(fake_s3.Handler):
         if start == 0 and CASE == 'download':
             assert LATER.wait(5), 'range requests were not parallel'
         elif start: LATER.set()
+        if CASE == 'mapping-few-files':
+            # Let as many requests overlap as syq makes.
+            time.sleep(.2)
         body = DATA[start:end+1]
         etag = '"changed"' if CASE == 'bad-range' and STATE.get('bad') == 'etag' else '"original"'
         headers = {'ETag': etag, 'x-amz-version-id': 'v1', 'Content-Range': f'bytes {start}-{end}/{len(DATA)}'}
@@ -193,6 +199,8 @@ class Handler(fake_s3.Handler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    # Many requests of one case can connect at once.
+    request_queue_size = 128
 
 
 def descriptor_command(command):
@@ -423,6 +431,22 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                             from_='s3://bucket', check=False, **options)
             assert result.exit_code == 23 and values == [], result
             CASE = 'mapping-callbacks'
+
+        elif CASE == 'mapping-few-files':
+            # 16 streams would start with 128 requests, each of which needs a
+            # connection. Give only syq the low limit, not this server.
+            import syq
+            limited = Path(temp) / 'syq'
+            limited.write_text(f'#!/bin/sh\nulimit -n 96\nexec {shlex.quote(SYQ)} "$@"\n')
+            limited.chmod(0o755)
+            sdk = syq.Client(executable=limited, env=env, timeout=40)
+            sizes = []
+            def consume(inp):
+                sizes.append(sum(map(len, iter(lambda: inp.read(1 << 18), b''))))
+            result = sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(consume)) for _ in range(16)],
+                            from_='s3://bucket', stream_concurrency=16, s3_retries=0,
+                            s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
+            assert result.files_transferred == 16 and sizes == [len(DATA)] * 16, (result, sizes)
 
         elif CASE == 'preview-results':
             results = Path(temp) / 'download.json'
