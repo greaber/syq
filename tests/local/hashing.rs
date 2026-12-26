@@ -1567,7 +1567,7 @@ fn small_files_between_two_network_mounts_are_compared_alone() {
         assert_eq!(grouped(options, &[source]), options != ["--existing"]);
         // Nothing tells which tmpfs or overlayfs this is, as with some mounts.
         let unknown = [libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32];
-        if !unknown.contains(&file_system_magic(&std::env::temp_dir())) {
+        if !unknown.contains(&file_system_magic(&Tmp::new().0)) {
             assert!(grouped(options, &[destination]), "{options:?}");
         }
     }
