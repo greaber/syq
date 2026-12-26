@@ -1361,6 +1361,9 @@ pub(crate) enum WireRequest<Data> {
         /// What the client calls this connection if it gives it up (`GaveUp`), which
         /// can be before the server has answered.
         number: Option<u64>,
+        /// A replacement on the same restricted copy has a working route.
+        /// The old UDP workers can no longer hear a shutdown.
+        retire_udp: bool,
     },
     /// Ask the server to accept data connections over TCP (see crypto.rs).
     /// `key` is None for plaintext; `token` authenticates plaintext connections.
@@ -1379,7 +1382,7 @@ pub(crate) enum WireRequest<Data> {
     /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
     /// The client is going to ask for the listener from its `client_port`, which
     /// the server has its own firewall let in. The other fields are as for
-    /// `TcpListen`. Signed copies may not.
+    /// `TcpListen`. Restricted copies check both against the approved command.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,
@@ -2042,8 +2045,10 @@ pub(crate) enum WireRequest<Data> {
         /// would take long to read them sends some or none.
         contents: Option<ContentsAhead>,
     },
-    /// Look files up in the snapshot directories, on the local receiver only,
-    /// which can use none but those opened at launch. The files that match
+    /// Pin the earlier snapshots on the ordinary receiver before planning.
+    /// Only the control connection can supply these paths.
+    RegisterSnapshots(SnapshotRegistration),
+    /// Look files up beneath the registered roots. The files that match
     /// are held open together, up to `MAX_HELD_SNAPSHOTS`, in addition to
     /// those of the requests before it unless it is the `first`.
     /// PublishSnapshots consumes a candidate by its rooted destination.
@@ -2052,6 +2057,24 @@ pub(crate) enum WireRequest<Data> {
         files: Vec<SnapshotLookup>,
         first: bool,
     },
+}
+
+/// Destination account paths in the order the copy tries them.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct SnapshotRegistration {
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub directories: Vec<PathBytes>,
+    pub expand_home: bool,
+    pub follow: bool,
+    pub dedupe: bool,
+    pub prune: bool,
+}
+
+/// The identity of one held snapshot directory and, for pruning, its parents.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct SnapshotDirectory {
+    pub identity: (u64, u64),
+    pub ancestors: Vec<(u64, u64)>,
 }
 
 /// A file to look up in the snapshot directories.
@@ -2082,7 +2105,9 @@ pub(crate) struct SnapshotLink {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct SnapshotPlan {
-    pub size: u64,
+    pub source: FileFingerprint,
+    /// File identities alone are comparable at matching endpoints.
+    pub same_machine: bool,
     pub source_time: (i64, u32),
     pub meta: Meta,
     pub flags: u8,
@@ -2094,8 +2119,6 @@ pub(crate) struct SnapshotPlan {
     /// A link also needs equal contents; `hash` is the source's, once read.
     pub hash_required: bool,
     pub hash: Option<crate::hashing::Digest>,
-    /// The source file's identity, when it is on this machine: never linked.
-    pub source: Option<(u64, u64)>,
 }
 
 /// What `TrySnapshots` or `PublishSnapshots` found.
@@ -2406,6 +2429,7 @@ impl Request {
                 | Request::PrepareDestinationPath { .. }
                 | Request::RestoreDestinationPath
                 | Request::RegisterSourceRoots { .. }
+                | Request::RegisterSnapshots(_)
                 | Request::CreateOperatorDirectory { .. }
                 | Request::AnchorDestination { .. }
                 | Request::PrepareDestination { .. }
@@ -2685,6 +2709,7 @@ pub(crate) enum WireResponse<Data> {
     SnapshotNotices(u8),
     /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
+    SnapshotDirectories(Vec<SnapshotDirectory>),
 }
 
 /// What `Request::JudgeNames` tells about a group of names, by their places in it.

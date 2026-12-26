@@ -122,7 +122,7 @@ pub(crate) fn number_towards(there: IpAddr) -> Option<u32> {
 
 /// The two ends of the SSH connection that this process serves: where the client
 /// is, as seen from here, and the address of this machine that it reached.
-pub(super) fn ssh_addresses() -> Option<(IpAddr, IpAddr)> {
+pub(crate) fn ssh_addresses() -> Option<(IpAddr, IpAddr)> {
     let connection = std::env::var("SSH_CONNECTION").ok()?;
     let mut fields = connection.split_whitespace();
     let client = fields.next()?.parse::<IpAddr>().ok()?;

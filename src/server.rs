@@ -344,8 +344,8 @@ impl Drop for ReleaseStages {
     }
 }
 
-/// Most worker connections one receiving process serves at once, over TCP
-/// or handed over from SSH sessions, each counted separately.
+/// Most worker connections one receiving process serves at once over each
+/// transport. The grant's worker limit applies across all of them.
 pub(crate) const MAX_WORKER_CONNECTIONS: usize = 256;
 
 /// Ceiling on accepted TCP sockets being served at once, authenticated or
@@ -963,7 +963,7 @@ const RESTRICTED_START_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTRICTED_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serve the copy a verified directive allows to the server that started
-/// it: over this session, over the TCP workers it sets up, and over SSH
+/// it: over this session, over the TCP and UDP workers it sets up, and over SSH
 /// workers that join with this session's ticket. Closing this session ends
 /// them all.
 fn run_restricted(checker: Checker, watch: crate::restricted::RevocationWatch) -> Result<()> {
@@ -1111,6 +1111,35 @@ pub(crate) fn run_named_tcp(
     result
 }
 
+/// A receiving machine opens the encrypted stream, then serves the same
+/// restricted protocol as on a reverse TCP connection. The first bytes match
+/// this worker to the SSH channel that requested it.
+pub(crate) fn run_named_udp(
+    stream: syq_proto::udp::Stream,
+    channel: std::os::unix::net::UnixStream,
+    proof: &[u8],
+    checker: Checker,
+) -> Result<()> {
+    stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    let (reader, mut writer) = stream.clone().split();
+    writer.write_all(proof)?;
+    writer.flush()?;
+    let descriptors = checker.connection_session();
+    let result = serve(
+        reader,
+        writer,
+        ServeSession {
+            expect_token: Some(Vec::new()),
+            data_socket: Some(DataSocket::Udp(stream)),
+            named_socket: Some(channel),
+            checker: Some(checker.clone()),
+            ..ServeSession::new(descriptors.clone())
+        },
+    );
+    checker.end_connection(&descriptors, false);
+    result
+}
+
 pub(crate) fn return_tcp_addresses(listeners: &[TcpListener]) -> Vec<(String, u32)> {
     data_addresses(listeners.iter().filter_map(|l| l.local_addr().ok()))
 }
@@ -1249,6 +1278,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             token,
             role: requested_role,
             number: its_number,
+            retire_udp,
         } => {
             debug = d;
             number = its_number;
@@ -1263,6 +1293,19 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             // can't make the id available to a replay.
             if let Some(id) = connection_id {
                 id.claim()?;
+            }
+            if retire_udp {
+                anyhow::ensure!(
+                    !matches!(data_socket, Some(DataSocket::Udp(_)))
+                        && named_socket.is_none()
+                        && matches!(
+                            requested_role,
+                            ConnectionRole::SourceWorker { .. }
+                                | ConnectionRole::DestinationWorker { .. }
+                        ),
+                    "only a replacement worker can retire UDP"
+                );
+                checker.as_ref().context("no restricted copy")?.retire_udp();
             }
             // Only an authenticated data connection counts against the signed
             // grant's worker allowance. The control connection arrives over
@@ -1357,7 +1400,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     let mut initial_sending_budget = match source_authority
         .as_ref()
-        // A worker the coordinator's TCP listener paces itself; one a
+        // A worker the data listener paces itself; one a
         // receiving machine dialed (`named_socket`) has no such listener.
         .filter(|_| is_source_worker && (data_socket.is_none() || named_socket.is_some()))
     {
@@ -1499,7 +1542,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         budget.sends_to(socket.peer());
     }
     if let Some(budget) = initial_sending_budget {
-        budget.sends_to(interfaces::ssh_addresses().map(|(client, _)| client));
+        // A receiving machine can dial the worker itself. Its data may
+        // take a different route from the SSH connection that approved it.
+        let peer = match &data_socket {
+            Some(socket) => socket.peer(),
+            None => interfaces::ssh_addresses().map(|(client, _)| client),
+        };
+        budget.sends_to(peer);
+        if let Some(DataSocket::Udp(stream)) = &data_socket {
+            stream.send_once();
+        }
         sending_budget
             .set(budget)
             .map_err(|_| anyhow::anyhow!("sender budget already attached"))?;
@@ -1809,6 +1861,21 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         }
         match req {
             Request::Shutdown => break,
+            Request::RegisterSnapshots(registration) => {
+                // All the workers of an ordinary receiver run in its private
+                // process. Never install process-wide roots in a shared service.
+                let response = if ordinary && owns_process && is_control {
+                    match crate::fsops::snapshots::configure(registration) {
+                        Ok(roots) => Response::SnapshotDirectories(roots),
+                        Err(error) => Response::EndpointError(crate::fsops::wire_error(&error)),
+                    }
+                } else {
+                    Response::Err(
+                        "snapshots require an ordinary receiver control connection".into(),
+                    )
+                };
+                w.write_msg(&response)?;
+            }
             Request::CreateSendBudget { rate, gently } => {
                 let response = if let Some(source) = &source_authority {
                     match source.sending_budget(&descriptor_session) {
@@ -1987,9 +2054,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 send_rate,
                 client_port,
             } => {
-                let refused = if !allow_tcp || !is_control || checker.is_some() {
+                let refused = if !allow_tcp || !is_control {
                     Some("UDP data connections are not available on this connection")
-                } else if send_rate == Some(0) {
+                } else if send_rate == Some(0) || (send_rate.is_some() && authority.is_some()) {
                     Some("invalid transport bandwidth configuration")
                 } else {
                     None
@@ -2004,6 +2071,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         loopback_only,
                         debug,
                         send_rate,
+                        checker.clone(),
                         descriptor_session.clone(),
                     ),
                 };
@@ -2543,6 +2611,26 @@ pub(crate) fn bind_data_listeners(
     }
 }
 
+fn listener_budget(
+    send_rate: Option<u64>,
+    checker: Option<&Checker>,
+    descriptor_session: &DescriptorSessionSlot,
+) -> Result<Option<Arc<crate::bwlimit::transport::Budget>>> {
+    if let Some(source) = checker.and_then(Checker::source_authority) {
+        source
+            .sending_budget(descriptor_session)
+            .map(|budget| budget.map(|(budget, _)| budget))
+    } else {
+        send_rate
+            .map(|rate| {
+                descriptor_session
+                    .send_budget(rate)
+                    .map(|(budget, _)| budget)
+            })
+            .transpose()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tcp_listen(
     key: Option<Vec<u8>>,
@@ -2556,19 +2644,7 @@ fn tcp_listen(
     checker: Option<Checker>,
     descriptor_session: DescriptorSessionSlot,
 ) -> Result<(u16, BoundFamilies, Option<String>)> {
-    let pacing = if let Some(source) = checker.as_ref().and_then(Checker::source_authority) {
-        source
-            .sending_budget(&descriptor_session)?
-            .map(|(budget, _)| budget)
-    } else {
-        send_rate
-            .map(|rate| {
-                descriptor_session
-                    .send_budget(rate)
-                    .map(|(budget, _)| budget)
-            })
-            .transpose()?
-    };
+    let pacing = listener_budget(send_rate, checker.as_ref(), &descriptor_session)?;
     let (port, listeners) = bind_data_listeners(lo, hi, loopback_only)?;
     // Passive connections inherit the listener's congestion controller. Set
     // and verify it on every listener before advertising the port so even

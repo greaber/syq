@@ -38,6 +38,7 @@ pub(super) struct Source {
     pub key: String,
     pub label: Vec<u8>,
     mapped: bool,
+    open_noatime: bool,
     pub metadata: Option<crate::mapping::Metadata>,
     pub expected_hash: Option<crate::hashing::Digest>,
     // Keep a selected leaf alive so an unlink cannot recycle its inode.
@@ -79,6 +80,7 @@ impl Source {
             .root
             .open_regular_read(&RelativePath::new(&self.path)?)?;
         self.check(&file)?;
+        crate::inode_metadata::prepare_read(&file, self.open_noatime);
         if self.meta.len == 0 && self.root.may_understate_sizes_on(self.meta.dev) {
             crate::fsops::refuse_understated_size(&file)
                 .with_context(|| String::from_utf8_lossy(&self.label).into_owned())?;
@@ -423,6 +425,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     key: destination,
                     label: path,
                     mapped: args.mapping.input.is_some(),
+                    open_noatime: args.open_noatime,
                     expected_hash,
                     metadata,
                     _pin: None,
@@ -437,6 +440,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     key: destination,
                     label: path,
                     mapped: args.mapping.input.is_some(),
+                    open_noatime: args.open_noatime,
                     expected_hash,
                     metadata,
                     _pin: pin.map(Arc::new),
@@ -1110,6 +1114,7 @@ mod tests {
             key: "link".into(),
             label: b"link".to_vec(),
             mapped: false,
+            open_noatime: false,
             metadata: None,
             expected_hash: None,
             _pin: None,

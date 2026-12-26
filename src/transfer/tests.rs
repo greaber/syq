@@ -689,6 +689,7 @@ fn pipeline_worker(
         symlink_times: std::sync::atomic::AtomicBool::new(true),
         inplace: false,
         same_host: false,
+        same_machine: false,
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
@@ -15136,6 +15137,21 @@ fn snapshot_pull_checks_matches_together_and_copies_the_others_together() {
 }
 
 #[test]
+fn snapshot_dedupe_batches_uploads_with_nothing_to_share() {
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(5);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = false;
+    opts.dst_remote = true;
+    opts.snapshots.dedupe = true;
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcde", "link ab", "write cde"]
+    );
+}
+
+#[test]
 fn snapshot_pull_links_what_the_receiver_can_hold_before_looking_further() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(5);
     let mut held = 0;
@@ -15581,6 +15597,7 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.restricted_source = true,
         |o| o.hardlinks = true,
         |o| o.sparse = true,
+        |o| o.dst_remote = true,
         // A local copy.
         |o| {
             o.src_remote = false;
@@ -15589,13 +15606,8 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
     ] {
         assert!(candidate(set));
     }
-    for set in [
-        (|o| o.restricted_receiver = true) as fn(&mut Opts),
-        |o| o.dst_remote = true,
-        |o| o.dry_run = true,
-    ] {
-        assert!(!candidate(set));
-    }
+    assert!(!candidate(|o| o.restricted_receiver = true));
+    assert!(!candidate(|o| o.dry_run = true));
     // An existing file that is kept for its size and time, or may be once it
     // has been compared, is not looked up first.
     for (set, expected) in [
@@ -15623,15 +15635,20 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         set(opts);
         assert_eq!(worker.snapshot_candidate(0), expected);
     }
-    // A file is copied with others once it has been looked up, except that
-    // `--dedupe` still has to share its contents when it is finished.
+    // A file is copied with others once it has been looked up. Even with
+    // `--dedupe`, only files with a possible donor need their own request.
     let (sched, _, _, mut worker) = snapshot_pull_fixture(4);
     assert!(!worker.fast_eligible(0));
     sched.jobs.lock().unwrap().looked_up_snapshot(0);
     assert!(worker.fast_eligible(0) && !worker.snapshot_candidate(0));
     let opts = Arc::get_mut(&mut worker.opts).unwrap();
     opts.snapshots.dedupe = true;
+    assert!(worker.fast_eligible(0));
+    sched.jobs.lock().unwrap().found_older_snapshot(0);
     assert!(!worker.fast_eligible(0));
+    sched.jobs.lock().unwrap().looked_up_snapshot(1);
+    sched.jobs.lock().unwrap().snapshot_changed(1);
+    assert!(!worker.fast_eligible(1));
 }
 
 #[test]

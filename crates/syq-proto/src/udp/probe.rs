@@ -26,7 +26,7 @@ const SIZES: [usize; 5] = [
 const GRACE: Time = 3 * MILLISECOND;
 
 /// An address that answers over UDP.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Route {
     pub address: SocketAddr,
     pub round_trip: Duration,

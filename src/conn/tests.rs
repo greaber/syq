@@ -571,7 +571,7 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
     // Reached on this machine, its loopback address is the host's own.
     spec.host = "localhost".into();
     let probed = spec
-        .probe_tcp_addresses(vec![("127.0.0.1".into(), 0)], port, TCP_PROBE_CEILING)
+        .probe_tcp_addresses(vec![("127.0.0.1".into(), 0)], port, TCP_PROBE_CEILING, None)
         .unwrap();
     assert!(probed
         .candidates
@@ -1258,7 +1258,6 @@ fn rejected_tcp_congestion_is_classified_separately() {
 fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "remote.example".into(),
@@ -2411,7 +2410,6 @@ fn remote_download_report_rejects_data_after_the_digest() {
 fn ssh_inherits_host_key_policy() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".to_string(),
@@ -2462,7 +2460,6 @@ fn worker_tcp_fallback_survives_broken_stderr() {
     let marker = temporary.path().join("ssh-attempted");
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "unused".into(),
@@ -2529,7 +2526,6 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
     let control_path = multiplexer.path.to_string_lossy().into_owned();
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".into(),
@@ -2628,7 +2624,6 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
     );
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "receiver.example".into(),
@@ -3431,7 +3426,6 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
     let control_path = multiplexer.path.to_string_lossy().into_owned();
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: Some("u".into()),
         host: "example".into(),
@@ -3646,7 +3640,6 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
     };
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "example".into(),
@@ -4473,7 +4466,6 @@ fn pending_replies_are_kept_while_later_replies_are_returned() {
 fn only_sessions_within_a_run_use_the_handshake_platform() {
     let spec = RemoteSpec {
         file_path: None,
-        snapshots: Default::default(),
         local_process: false,
         user: None,
         host: "remote.example".into(),

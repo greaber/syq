@@ -120,7 +120,6 @@ mod integration_tests {
     fn remote(host: &str, tcp: bool) -> Endpoint {
         Endpoint::Remote(crate::conn::RemoteSpec {
             file_path: None,
-            snapshots: Default::default(),
             local_process: false,
             user: Some("user".into()),
             host: host.into(),

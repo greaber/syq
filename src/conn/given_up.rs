@@ -60,6 +60,7 @@ impl Replaced {
 /// One connection's part in that.
 #[derive(Default)]
 pub(super) struct Membership {
+    pub(super) retire_udp: bool,
     given_up: Arc<GivenUp>,
     /// How many of them were named over this connection.
     named: usize,

@@ -28,6 +28,42 @@ pub(crate) enum ChannelPermit {
 }
 
 impl Checker {
+    fn udp_retired(&self) -> &std::sync::atomic::AtomicBool {
+        match self {
+            Self::Destination(authority) => &authority.udp_retired,
+            Self::Source { authority, .. } => &authority.udp_retired,
+        }
+    }
+
+    pub(crate) fn retire_udp(&self) {
+        self.udp_retired()
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn udp_is_open(&self) -> bool {
+        !self
+            .udp_retired()
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.is_open()
+    }
+
+    /// The receiving machine has admitted the combined TCP/UDP probe.
+    pub(crate) fn reverse_udp_started(&self) {
+        match self {
+            Self::Destination(authority) => {
+                authority.state.lock().unwrap().udp_listener_started = true
+            }
+            Self::Source { authority, .. } => authority.reverse_udp_started(),
+        }
+    }
+
+    pub(crate) fn allows_udp(&self) -> bool {
+        match self {
+            Self::Destination(authority) => authority.rules.transport.allows_udp(),
+            Self::Source { authority, .. } => authority.allows_udp(),
+        }
+    }
+
     /// A source's reads, with a fresh descriptor session for its control
     /// and workers to share.
     pub(crate) fn source(authority: Arc<SourceAuthority>) -> Self {

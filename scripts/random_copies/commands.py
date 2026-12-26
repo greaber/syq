@@ -89,7 +89,7 @@ def random_op(rng, src, routes):
         native_options(rng, op)
     if op.verb == "cp" and not op.ignore and op.min_size is None and rng.random() < .15:
         random_mapping(rng, op, src)
-    if op.verb == "cp" and op.route.startswith(("local", "pull")) and not op.in_place and rng.random() < .2:
+    if op.verb == "cp" and not op.route.startswith("signed") and not op.in_place and rng.random() < .2:
         op.linked = True
         if rng.random() < .3:
             op.args += ["--dedupe"]
