@@ -30,7 +30,9 @@ const DOUBT: Time = if cfg!(test) {
 } else {
     20 * SECOND
 };
-/// How many times as long as a pause for packets was too long to do without any.
+/// Timers are always late if so many pauses for packets in a row were. Do without any then, for
+/// so many times as long as the last one was late.
+const LATE_PAUSES: u32 = 3;
 const PAUSES_AFTER: Time = 100;
 /// How often to check whether to stop when nothing else happens, and whether
 /// something holds packets back.
@@ -152,7 +154,9 @@ pub(super) struct Reactor {
     arrived: u32,
     counted_at: Time,
     busy: u32,
-    /// Until then it does not pause for more of them, since it woke up late.
+    /// How many times in a row it woke up late when it paused for more of them, and until when
+    /// it does not do so any more.
+    late_pauses: u32,
     pauses_from: Time,
     /// How much of the time since then this thread spent waiting.
     watched_from: Time,
@@ -188,6 +192,7 @@ impl Reactor {
             arrived: 0,
             counted_at: 0,
             busy: 0,
+            late_pauses: 0,
             pauses_from: 0,
             watched_from: 0,
             waited: 0,
@@ -868,13 +873,21 @@ impl Reactor {
             let pause = (16 * MILLISECOND / Time::from(self.busy)).min(MILLISECOND);
             let pause = pause.min(limit);
             crate::pause(std::time::Duration::from_nanos(pause));
-            // Too many would come together if that took much longer than it should have, as
-            // it can on a busy or shared computer. So do without for some time.
-            let woke = socket::now();
-            let late = woke.saturating_sub(now + pause);
-            if late > MILLISECOND {
-                self.pauses_from = woke + PAUSES_AFTER * late;
-            }
+            self.paused(now + pause, socket::now());
+        }
+    }
+
+    /// A pause that should have lasted `until` is over. Where timers are late, too many packets
+    /// would come together. But the computer may also just have been busy.
+    fn paused(&mut self, until: Time, woke: Time) {
+        let late = woke.saturating_sub(until);
+        self.late_pauses = if late > MILLISECOND {
+            self.late_pauses + 1
+        } else {
+            0
+        };
+        if self.late_pauses >= LATE_PAUSES {
+            self.pauses_from = woke + PAUSES_AFTER * late;
         }
     }
 
@@ -942,29 +955,34 @@ fn spawn(
 mod tests {
     use super::*;
 
-    /// Packets would pile up in the meantime.
     #[test]
-    #[cfg(target_os = "linux")]
-    fn a_reactor_does_not_pause_for_packets_if_it_wakes_up_late() {
-        let paused = |late: Time| {
-            // SAFETY: this only tells the system how late timers of this thread may be.
-            let result = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, late as libc::c_ulong) };
-            assert_eq!(result, 0);
+    fn a_reactor_does_without_pauses_for_packets_where_timers_are_late() {
+        let new = || {
             let engine = Engine::new(Side::Client, &[1; 32], now(), None, 1200);
-            let mut reactor = Reactor::new(engine, Mailbox::new().unwrap(), None, None, None);
-            let began = now();
-            for _ in 0..50 {
-                // Three packets arrived in the last millisecond.
-                (reactor.busy, reactor.counted_at) = (3, now());
-                reactor.let_packets_collect(SECOND);
-            }
-            now() - began
+            Reactor::new(engine, Mailbox::new().unwrap(), None, None, None)
         };
-        let late = std::thread::spawn(move || paused(20 * MILLISECOND));
-        let precise = std::thread::spawn(move || paused(MILLISECOND / 100));
-        assert!(precise.join().unwrap() >= 50 * MILLISECOND);
-        let late = late.join().unwrap();
-        assert!(late < 500 * MILLISECOND, "{late}");
+        let mut reactor = new();
+        for late in [20, 20, 0, 20, 20] {
+            reactor.paused(SECOND, SECOND + late * MILLISECOND);
+        }
+        assert_eq!(reactor.pauses_from, 0);
+        reactor.paused(SECOND, SECOND + 20 * MILLISECOND);
+        assert_eq!(reactor.pauses_from, SECOND + 2020 * MILLISECOND);
+
+        let shortest = |pauses_from| {
+            let mut reactor = new();
+            // Three packets arrive in each millisecond, and it does not count them again.
+            (reactor.busy, reactor.counted_at) = (3, Time::MAX / 2);
+            let pauses = std::iter::repeat_with(|| {
+                reactor.pauses_from = pauses_from;
+                let began = now();
+                reactor.let_packets_collect(SECOND);
+                now() - began
+            });
+            pauses.take(50).min().unwrap()
+        };
+        assert!(shortest(0) >= MILLISECOND);
+        assert!(shortest(Time::MAX) < MILLISECOND);
     }
 
     #[test]

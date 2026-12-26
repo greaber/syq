@@ -605,12 +605,16 @@ impl Copy {
                 rate * (now - last) as f64 / SECOND as f64
             });
             for id in 0..connections {
+                if writer.is_none() && now < wakes[0] {
+                    break;
+                }
                 let connection = engines[0].connection(id);
                 while !finished[id] && connection.backlog() < 2 * PIECE {
                     let piece = PIECE.min(unassigned);
                     if piece == 0 {
                         connection.finish();
                         finished[id] = true;
+                        wakes[0] = now;
                         break;
                     }
                     if supplied < piece as f64 {
@@ -686,7 +690,12 @@ impl Copy {
                 let next = engines[end].deadline(clock);
                 // Otherwise the reactor would spin.
                 assert!(next > clock, "end {end} at {now}");
-                wakes[end] = now + (next - clock).saturating_add(late[end]);
+                wakes[end] = now.saturating_add(next - clock).saturating_add(late[end]);
+            }
+            // Writers that are not limited replace at once what was sent, and wake it for that.
+            let has_room = |id: usize| !finished[id] && engines[0].backlog(id) < 2 * PIECE;
+            if writer.is_none() && (0..connections).any(has_room) {
+                wakes[0] = now + 1;
             }
             for (flow, rival) in cubic.iter_mut().enumerate() {
                 if now < rival.began {

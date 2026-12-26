@@ -28,7 +28,7 @@ const UNREAD: u64 = 16 << 20;
 const DELIVERY: u64 = 32 << 10;
 const DELIVERY_DELAY: Time = 5 * MILLISECOND;
 /// Acknowledge at least every this many packets,
-const ACK_EVERY: u32 = 32;
+pub(super) const ACK_EVERY: u32 = 32;
 /// and no later than this after the first one that asks for it.
 pub(super) const ACK_DELAY: Time = 2 * MILLISECOND;
 /// Fewer packets than this arriving after the first of a burst say too little

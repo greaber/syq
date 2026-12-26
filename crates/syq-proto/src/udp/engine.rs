@@ -89,8 +89,6 @@ pub(super) struct Engine {
     /// also repeat the packet numbers the server seals under.
     used: std::collections::HashSet<u32>,
     turn: usize,
-    /// It had data to send when it last looked, and only waits for its turn.
-    waits: bool,
     /// Until then no connection has anything to do but send data.
     attention: Time,
     /// A packet arrived that the other end's writer sent nothing after.
@@ -127,7 +125,6 @@ impl Engine {
             slots: HashMap::new(),
             used: std::collections::HashSet::new(),
             turn: 0,
-            waits: false,
             attention: 0,
             pause: false,
             failed: Vec::new(),
@@ -157,7 +154,6 @@ impl Engine {
             slots: HashMap::new(),
             used: std::collections::HashSet::new(),
             turn: 0,
-            waits: false,
             attention: 0,
             pause: false,
             failed: Vec::new(),
@@ -439,16 +435,12 @@ impl Engine {
             .map(|step| (self.turn + step) % count)
             .find(ready);
         self.common.hungry[self.thread].store(ready.is_some(), Ordering::Relaxed);
-        let turn = path.may_send_at();
-        if turn.is_none_or(|at| at > now) {
-            self.waits = turn.is_some() && ready.is_some();
+        let has_data = ready.is_some() || self.others_hungry();
+        if !path.may_send_now(now, has_data) {
             return None;
         }
-        if std::mem::take(&mut self.waits) {
-            path.woke(now);
-        }
         let Some(slot) = ready else {
-            if self.others_hungry() {
+            if has_data {
                 return None;
             }
             path.starved();
@@ -472,7 +464,7 @@ impl Engine {
                 break;
             }
         }
-        path.paced(now, (bytes + packets * UDP_OVERHEAD) as u64);
+        path.paced((bytes + packets * UDP_OVERHEAD) as u64);
         let held = path.is_held_back();
         // Other threads need not wait while this one encrypts.
         drop(path);
@@ -495,7 +487,7 @@ impl Engine {
                 continue;
             };
             if connection.push_repeat(now, out, path, &self.common.keys) {
-                path.paced(now, (out.len() + UDP_OVERHEAD) as u64);
+                path.paced((out.len() + UDP_OVERHEAD) as u64);
                 return Some(slot);
             }
         }
