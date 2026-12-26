@@ -1245,6 +1245,7 @@ fn server_copies_refuse_expected_hashes_before_reading_any_object() {
             text.contains("server-side S3 copies do not support mapping expected hashes"),
             "{text}"
         );
+        assert!(!text.contains("the copy had begun"), "{text}");
         assert_eq!(planned_as_it_read(&output), !list_first);
         assert!(ends.asked_of_source().is_empty());
         assert!(ends.copied().is_empty());
@@ -1681,6 +1682,48 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
     };
     assert!(!status.success());
     writer.join().unwrap();
+}
+
+#[test]
+fn a_protected_destination_that_cannot_be_checked_reports_the_read_failure() {
+    let big = big();
+    let hash = blake3::hash(&big).to_hex().to_string();
+    let mapping = line(
+        "big",
+        serde_json::json!({"expected_hash": {"algorithm": "blake3", "value": hash}}),
+    );
+    for list_first in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/big", &big, &[])],
+            &[("backup", "tree/big", &big, &[])],
+        );
+        ends.destination.faults.lock().unwrap().refuse_range_once = Some(resume::PART);
+        let mut options = vec![
+            "--compare=size",
+            "--if-exists=error-if-different",
+            "--performance-tuning=s3-part-size=5M,s3-requests=2,s3-parts-per-object=2",
+            "--results",
+            "results.jsonl",
+        ];
+        if list_first {
+            options.push("--s3-directory-markers=empty");
+        }
+        let output = ends.cp(&mapping, false, &options);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert_eq!(planned_as_it_read(&output), !list_first);
+        assert!(!ends.source.log().iter().any(Request::reads_object));
+        assert!(!ends.destination.log().iter().any(Request::writes));
+        let records = parsed_results(temp.path());
+        let failure = records
+            .iter()
+            .find(|r| r["disposition"] == "failed")
+            .unwrap();
+        assert_eq!(failure["class"], "transport", "{failure}");
+        assert_eq!(failure["retryable"], "yes", "{failure}");
+    }
 }
 
 #[test]

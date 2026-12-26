@@ -708,11 +708,13 @@ impl Engine {
             // its metadata or tags change. Check those bytes first.
             let mut basis = match_basis(source.kind(), compare);
             if matching_contents && !self.args.dry_run && job.expected_hash().is_some() {
-                matching_contents = self
-                    .verify_expected_remote(old, job.expected_hash())
-                    .await
-                    .is_ok();
-                basis = MatchBasis::Hash;
+                match self.verify_expected_remote(old, job.expected_hash()).await {
+                    Ok(()) => basis = MatchBasis::Hash,
+                    // When replacement is forbidden, retain the reason the
+                    // check failed, including whether the read can be retried.
+                    Err(error) if self.args.protects_existing_contents() => return Err(error),
+                    Err(_) => matching_contents = false,
+                }
             }
             anyhow::ensure!(
                 source.kind() == ObjectKind::Dir

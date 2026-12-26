@@ -361,11 +361,11 @@ impl Reading {
 struct Part<'a> {
     source: &'a Source,
     relay: &'a Relay,
+    checkpoints: &'a Checkpoints,
     etag: &'a str,
     index: u64,
     length: u64,
-    /// The part if the destination holds it, which is then read for the hash
-    /// alone.
+    /// The saved part, if any, to check against the bytes read for the hash.
     stored: Option<checkpoint::Part>,
     /// The ID of the upload, once it has begun.
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
@@ -1282,6 +1282,7 @@ impl Engine {
             let part = Part {
                 source,
                 relay,
+                checkpoints,
                 etag: &etag,
                 index,
                 length: length(index),
@@ -1593,7 +1594,7 @@ impl Engine {
         drop(slot);
         let checksum_sha256 = if algorithm.is_sha256() {
             checksum
-        } else if relay.expected_hash.is_some() {
+        } else if relay.expected_hash.is_some() && part.checkpoints.saves() {
             self::checksum(contents, Algorithm::Sha256).await?
         } else {
             None
