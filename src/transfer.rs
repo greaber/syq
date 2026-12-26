@@ -2383,8 +2383,8 @@ fn attempt_small_copy(
             source_reader = Some(reader);
             sent_since = Some(began);
         } else {
-            // The copy may fail for it. The engine creates the directory only
-            // after it has found all sources.
+            // One may have gone away. The engine looks again before it creates
+            // the directory.
             request.create_directory = None;
         }
     }
@@ -5538,13 +5538,18 @@ fn run_transfer(
         && !srcs[0].is_remote()
         && !expand_exact_home
         && !args.existing;
-    // Once a directory that must be new exists, the same command fails.
-    // So confirm the source before creating it, unless that waits for
-    // the scan anyway. A source directory is held open, so nothing can
-    // take its place.
-    let confirms_sources = args.native.placement == Placement::Into
-        && args.native.target_existence == Existence::New
-        && !defer_destination_mutations
+    // A copy whose source has gone away should not leave a new directory. And once
+    // one that must be new exists, the same command fails. So confirm the source
+    // before creating it, unless that waits for the scan anyway. For one on
+    // another machine this takes a round trip, so only do it if the directory
+    // must be new. A source directory is held open, so nothing can take its
+    // place.
+    let must_be_new = args.native.target_existence == Existence::New;
+    let confirms_sources = match args.native.placement {
+        Placement::Into => must_be_new || prepares_destination,
+        Placement::As => prepares_destination,
+        Placement::Rsync => false,
+    } && !defer_destination_mutations
         && source_roots
             .get()
             .expect("source roots registered")
