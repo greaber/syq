@@ -1,4 +1,6 @@
 use super::*;
+use crate::proto::NameVerdict;
+use crate::rooted::RootMetadata;
 use crate::s3::prune::{self, Plan};
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
@@ -39,15 +41,14 @@ impl Candidate {
 
 /// Claim what the walk `found` where its names ignore case or how letters are
 /// composed, and the claim leads there although the walk did not come across it
-/// in that spelling. If scopes are one, it came across all in several spellings.
+/// in that spelling.
 fn keep_other_spellings(
     plan: &mut Plan,
     root: &Root,
     found: &[Candidate],
     seen: &BTreeSet<Vec<u8>>,
-    scopes_are_one: bool,
 ) -> Result<()> {
-    let unseen = |path: &&[u8]| scopes_are_one || !seen.contains(*path);
+    let unseen = |path: &&[u8]| !seen.contains(*path);
     if !plan.claimed_paths().any(|path| unseen(&path)) {
         return Ok(());
     }
@@ -78,6 +79,21 @@ fn keep_other_spellings(
         }
     }
     Ok(())
+}
+
+/// Whether the walk came across a scope in another spelling as well, and so across all
+/// that is in it. Then it also was where no source has it.
+fn walked_in_several_spellings(
+    scopes: &[Vec<u8>],
+    seen: &BTreeSet<Vec<u8>>,
+    judge: impl FnMut(Vec<Vec<u8>>) -> Result<NameVerdict>,
+) -> Result<bool> {
+    let mut alike = crate::transfer::spelling::Alike::new();
+    let scopes: HashSet<_> = scopes.iter().map(|path| alike.path(path)).collect();
+    let places = seen
+        .iter()
+        .filter(|path| scopes.contains(&alike.path(path)));
+    lookalikes::any_are_one(places, judge)
 }
 
 impl Engine {
@@ -294,7 +310,7 @@ impl Engine {
         mut access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<(
         Vec<Candidate>,
-        std::collections::BTreeMap<Vec<u8>, crate::rooted::RootMetadata>,
+        std::collections::BTreeMap<Vec<u8>, RootMetadata>,
         HashMap<Vec<u8>, DirectoryTime>,
     )> {
         let mut unwritable = std::collections::BTreeMap::new();
@@ -304,20 +320,11 @@ impl Engine {
             && !self.args.dry_run
             && self.args.selection.expressions.uses_destination_mtime();
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
-        let mut identities = BTreeSet::new();
-        // Claims outside the walked scopes can still have aliases inside them.
-        if let Some((dst, _)) = local {
-            for path in plan.claimed_paths().filter(|path| {
-                !plan
-                    .scopes
-                    .iter()
-                    .any(|scope| prune::beneath(path, scope).is_some())
-            }) {
-                if let Some(meta) = metadata_optional(&dst.root, &RelativePath::new(path)?)? {
-                    identities.insert((meta.dev, meta.ino));
-                }
-            }
-        }
+        // What is claimed, and whether all beneath it stays as well.
+        let mut identities = HashMap::new();
+        let note = |identities: &mut HashMap<_, bool>, meta: &RootMetadata, shields| {
+            *identities.entry((meta.dev, meta.ino)).or_default() |= shields;
+        };
         let mut found: Vec<Candidate> = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
@@ -333,7 +340,7 @@ impl Engine {
                         continue;
                     };
                     if plan.keeps(&path) {
-                        identities.insert((meta.dev, meta.ino));
+                        note(&mut identities, &meta, plan.shields(&path));
                     }
                     if plan.shields(&path) {
                         continue;
@@ -342,6 +349,7 @@ impl Engine {
                     if prune::recovery(&path) || plan.ignores(&path, directory, matcher.as_ref()) {
                         self.kept_recovery(&path);
                         plan.protect(&path);
+                        note(&mut identities, &meta, true);
                         continue;
                     }
                     if directory {
@@ -453,17 +461,32 @@ impl Engine {
                 }
             }
         }
+        // Claims that the walk did not come across can still have aliases there.
+        if let Some((dst, _)) = local {
+            for path in plan.claimed_paths().filter(|path| !seen.contains(*path)) {
+                if let Some(meta) = metadata_optional(&dst.root, &RelativePath::new(path)?)? {
+                    note(&mut identities, &meta, plan.shields(path));
+                }
+            }
+        }
         for c in &found {
-            if !plan.keeps(&c.path) && c.identity.is_some_and(|id| identities.contains(&id)) {
-                plan.protect(&c.path);
+            if !plan.keeps(&c.path) {
+                match c.identity.and_then(|identity| identities.get(&identity)) {
+                    Some(true) => plan.protect(&c.path),
+                    Some(false) => plan.claim(&c.path),
+                    None => {}
+                }
             }
         }
         if let Some((dst, _)) = local {
-            let one = lookalikes::any_are_one(plan.scopes.iter(), |names| {
+            let judge = |names: Vec<_>| {
                 let sizes = [names.len() as u32];
                 Ok(judge_names(&dst.root, &names, &sizes, usize::MAX, false)?[0])
-            })?;
-            keep_other_spellings(plan, &dst.root, &found, &seen, one)?;
+            };
+            if walked_in_several_spellings(&plan.scopes, &seen, judge)? {
+                seen.clear();
+            }
+            keep_other_spellings(plan, &dst.root, &found, &seen)?;
         }
         found.retain(|c| {
             if c.key.is_some() {
@@ -700,10 +723,7 @@ impl Engine {
 }
 
 // Missing ancestors are expected for dry runs and --only-existing copies.
-pub(super) fn metadata_optional(
-    root: &Root,
-    path: &RelativePath,
-) -> Result<Option<crate::rooted::RootMetadata>> {
+pub(super) fn metadata_optional(root: &Root, path: &RelativePath) -> Result<Option<RootMetadata>> {
     match root.metadata_optional(path) {
         Err(error)
             if error.chain().any(|cause| {
@@ -761,7 +781,7 @@ mod spelling_tests {
         };
         let found: Vec<_> = walked.iter().map(candidate).collect();
         let seen = walked.iter().map(|path| path.as_bytes().to_vec());
-        keep_other_spellings(&mut plan, &root, &found, &seen.collect(), false).unwrap();
+        keep_other_spellings(&mut plan, &root, &found, &seen.collect()).unwrap();
         let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
         let expected = [
             "readme.md",
@@ -775,30 +795,33 @@ mod spelling_tests {
     }
 
     #[test]
-    fn what_scopes_that_are_one_claim_is_kept_in_the_spelling_of_each() {
-        let directory = crate::test_support::tempdir().unwrap();
-        // Stands for one directory, in which each walk comes across all.
-        let walked = ["k/one", "k/two", "k/old", "K/one", "K/two", "K/old"];
-        for path in walked {
-            let path = directory.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"").unwrap();
-        }
-        let root = Root::open(directory.path()).unwrap();
-        let found = walked.map(|path| Candidate::object(path.into(), 0, false));
-        let seen = walked.map(|path| path.as_bytes().to_vec()).into();
-        for (scopes_are_one, expected) in [
-            (true, &["k/one", "k/two", "K/one", "K/two"][..]),
-            (false, &["k/one", "K/two"]),
+    fn a_scope_that_is_there_in_two_spellings_is_noticed_beside_any_other_scope() {
+        let seen = ["", "K", "K/one", "k", "k/one", "FOO", "foo"].map(|path| path.into());
+        for (scopes, asked) in [
+            (&["k", ""][..], true),
+            (&["k", "K"], true),
+            (&["k/one", "x"], true),
+            // Two sources whose contents go to the same place are no two spellings.
+            (&["", ""], false),
         ] {
-            let mut plan = Plan::default();
-            plan.scope(b"k");
-            plan.scope(b"K");
-            plan.claim_file(b"k/one");
-            plan.claim_file(b"K/two");
-            keep_other_spellings(&mut plan, &root, &found, &seen, scopes_are_one).unwrap();
-            let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
-            assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
+            let scopes: Vec<_> = scopes
+                .iter()
+                .map(|scope| scope.as_bytes().to_vec())
+                .collect();
+            for verdict in [
+                NameVerdict::One(0, 1),
+                NameVerdict::Unsure(0, 1),
+                NameVerdict::Apart,
+            ] {
+                let mut questions = 0;
+                let several = walked_in_several_spellings(&scopes, &seen.clone().into(), |names| {
+                    assert_eq!(names.len(), 2);
+                    questions += 1;
+                    Ok(verdict)
+                });
+                assert_eq!(questions, usize::from(asked), "{scopes:?}");
+                assert_eq!(several.unwrap(), asked && verdict != NameVerdict::Apart);
+            }
         }
     }
 }

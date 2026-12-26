@@ -469,40 +469,116 @@ struct DeleteWalk<'a> {
     warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
 }
 
-/// Notices if the walks come across a directory under several names: where names
-/// that differ in case are one, or where it is mounted in several places. Then what
-/// a source put there under one name looks extra under another.
+/// The directories that the copy claims at the destination. One can have several names:
+/// where names that differ in case are one, or where it is mounted in several places.
+/// Then what a source put there under one name looks extra under another.
 #[derive(Default)]
-struct Names {
-    /// The hash of the first name of each directory.
-    first: std::collections::HashMap<(u64, u64), u64>,
-    hasher: std::hash::RandomState,
-    shared: bool,
-    compared: bool,
+pub(super) struct Directories<'a> {
+    /// A name of each, by its device and inode number.
+    names: std::collections::HashMap<(u64, u64), &'a PathBytes>,
+    /// All names of those that have several.
+    several: std::collections::HashMap<(u64, u64), Vec<&'a PathBytes>>,
+    /// Whether some have several names, and another number for each.
+    unnumbered: bool,
+    complete: bool,
 }
 
-impl Names {
-    fn note(&mut self, directory: &Entry, name: &[u8]) {
-        let name = std::hash::BuildHasher::hash_one(&self.hasher, name);
-        let identity = (directory.dev, directory.ino);
-        self.shared |= *self.first.entry(identity).or_insert(name) != name;
+impl<'a> Directories<'a> {
+    pub(super) fn note(&mut self, identity: (u64, u64), name: &'a PathBytes) {
+        let first = *self.names.entry(identity).or_insert(name);
+        if first != name {
+            let names = self.several.entry(identity).or_insert_with(|| vec![first]);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
     }
-}
 
-/// Whether a directory in `dst_root` is claimed in several spellings.
-fn has_other_spellings(
-    conn: &mut dyn Conn,
-    dst_root: &[u8],
-    claims: &std::collections::HashMap<PathBytes, Claim>,
-) -> Result<bool> {
-    let directories = claims.iter().filter_map(|(path, claim)| {
-        let parent = super::directory_stream::parent_of(path).unwrap_or_default();
-        (*claim == Claim::Dir && parent == dst_root).then_some(path)
-    });
-    super::lookalikes::any_are_one(directories, |names| {
-        let sizes = [names.len() as u32];
-        Ok(super::lookalikes::judge_names(conn, names, &sizes)?[0])
-    })
+    /// Look up what the walks did not come across. And ask whether names in `dst_root`
+    /// that look alike are one, as an SSHFS mount gives each a number of its own.
+    pub(super) fn complete(
+        &mut self,
+        conn: &mut dyn Conn,
+        dst_root: &'a PathBytes,
+        claims: &'a std::collections::HashMap<PathBytes, Claim>,
+    ) -> Result<()> {
+        if std::mem::replace(&mut self.complete, true) {
+            return Ok(());
+        }
+        let claimed = claims.iter().filter(|(_, claim)| **claim == Claim::Dir);
+        let claimed = claimed.map(|(name, _)| name);
+        let met = self.names.values().chain(self.several.values().flatten());
+        let met: std::collections::HashSet<_> = met.copied().collect();
+        let unmet = claimed.clone().chain([dst_root]);
+        let unmet: Vec<_> = unmet.filter(|name| !met.contains(name)).collect();
+        let paths = unmet.iter().copied().cloned().collect();
+        let found = inspect_destination_paths(conn, paths, "inspect the copy's directories")?;
+        for (name, entry) in unmet.into_iter().zip(found) {
+            if let Some(entry) = entry {
+                self.note((entry.dev, entry.ino), name);
+            }
+        }
+        let places = claimed.filter(|name| {
+            super::directory_stream::parent_of(name).unwrap_or_default() == dst_root.as_slice()
+                && !self.several.values().flatten().any(|other| other == name)
+        });
+        self.unnumbered = super::lookalikes::any_are_one(places, |names| {
+            let sizes = [names.len() as u32];
+            Ok(super::lookalikes::judge_names(conn, names, &sizes)?[0])
+        })?;
+        Ok(())
+    }
+
+    /// The extras of `walk` that a source put there under another name. What it may
+    /// have found in another spelling is looked up like other unmatched claims.
+    pub(super) fn claims_of_extras(
+        &self,
+        walk: &mut PruneWalk<'a>,
+        root: &[u8],
+    ) -> std::collections::HashMap<PathBytes, Claim> {
+        let mut claimed = std::collections::HashMap::new();
+        let mut names = std::collections::HashMap::<&[u8], Vec<&[u8]>>::new();
+        for all in self.several.values() {
+            let all: Vec<_> = all.iter().map(|name| name.as_slice()).collect();
+            names.extend(all.iter().map(|name| (*name, all.clone())));
+        }
+        for extra in walk.entries.iter().filter(|extra| extra.kind == Kind::Dir) {
+            let identity = (extra.dev, extra.ino);
+            if let Some(name) = self.names.get(&identity) {
+                for name in self.several.get(&identity).unwrap_or(&vec![name]) {
+                    names.entry(name).or_default().push(&extra.path);
+                    names.entry(&extra.path).or_default().push(name);
+                }
+                claimed.insert(extra.path.clone(), Claim::Dir);
+            }
+        }
+        let elsewhere = |path: &[u8]| {
+            let directory = super::directory_stream::parent_of(path).unwrap_or_default();
+            let name = &path[directory.len()..];
+            let name = name.strip_prefix(b"/").unwrap_or(name);
+            let names = names.get(directory).into_iter().flatten();
+            names.map(|other| join(other, name)).collect::<Vec<_>>()
+        };
+        if self.unnumbered {
+            walk.unmatched = walk.seen.keys().collect();
+        } else if !names.is_empty() {
+            for extra in &walk.entries {
+                for claim in elsewhere(&extra.path)
+                    .iter()
+                    .filter_map(|path| walk.seen.get(path))
+                {
+                    note_alias(&mut claimed, extra.path.clone(), *claim);
+                }
+            }
+            walk.unmatched.extend(walk.seen.keys().filter(|path| {
+                elsewhere(path).iter().any(|path| {
+                    let known = walk.seen.contains_key(path) || claimed.contains_key(path);
+                    path_is_inside(path, root) && !known
+                })
+            }));
+        }
+        claimed
+    }
 }
 
 /// The claimed paths in order, if there are many roots.
@@ -526,9 +602,9 @@ impl<'a> DeleteWalk<'a> {
     }
 
     /// Take in what is beneath `base`, the root or a directory in it. Add the
-    /// directories to `names`, those that are among `directories_read` to
-    /// `source_paths`, and keep the times of those that the sources have too, if
-    /// `times` are needed.
+    /// directories that are among `directories_read` to `source_paths`, those that
+    /// the sources have too to `directories`, and keep their times if `times` are
+    /// needed.
     #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
@@ -537,7 +613,7 @@ impl<'a> DeleteWalk<'a> {
         ignore: &[String],
         directories_read: &SourceDirectories,
         source_paths: &mut std::collections::HashSet<PathBytes>,
-        names: &mut Names,
+        directories: &mut Directories<'a>,
         mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
     ) -> Result<()> {
         let Self {
@@ -573,23 +649,18 @@ impl<'a> DeleteWalk<'a> {
                         entry.path = join(&prefix, &entry.path);
                     }
                     if entry.kind == Kind::Dir {
-                        let path = join(root, &entry.path);
-                        names.note(&entry, &path);
-                        if directories_read.contains(&(entry.dev, entry.ino)) {
-                            source_paths.insert(path);
+                        let (path, identity) = (join(root, &entry.path), (entry.dev, entry.ino));
+                        let claimed = walk.seen.get_key_value(&path);
+                        if let Some((name, Claim::Dir)) = claimed {
+                            directories.note(identity, name);
+                            if let Some(times) = &mut times {
+                                let (dev, ino) = identity;
+                                let mtime = entry.mtime();
+                                times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
+                            }
                         }
-                    }
-                    if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
-                        let path = join(root, &entry.path);
-                        if walk.seen.get(&path) == Some(&Claim::Dir) {
-                            times.insert(
-                                path,
-                                DirectoryTime {
-                                    dev: entry.dev,
-                                    ino: entry.ino,
-                                    mtime: entry.mtime(),
-                                },
-                            );
+                        if directories_read.contains(&identity) {
+                            source_paths.insert(path);
                         }
                     }
                     walk.push(entry, root, nested);
@@ -6271,8 +6342,12 @@ impl Planner<'_> {
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
-        let mut names = Names::default();
-        let mut judged_apart = false;
+        let mut directories = Directories::default();
+        if let TargetCondition::Matches { dev, ino }
+        | TargetCondition::MatchesFingerprint { dev, ino, .. } = self.mutation_root_condition
+        {
+            directories.note((dev, ino), &self.dst_root);
+        }
         // Sorting costs more than a few linear scans. Larger root sets share
         // one index; focused timings cover this crossover.
         let sorted_claims = (roots.len() >= 32).then(|| {
@@ -6369,7 +6444,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
-                        &mut names,
+                        &mut directories,
                         times,
                     );
                     if scanned.is_err() && self.dst.is_dead() {
@@ -6454,7 +6529,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
-                        &mut names,
+                        &mut directories,
                         times,
                     )?;
                 }
@@ -6512,14 +6587,8 @@ impl Planner<'_> {
             if walk.entries.is_empty() {
                 continue;
             }
-            // The walk of an only root comes across all names.
-            if roots.len() > 1 && !std::mem::replace(&mut names.compared, true) {
-                names.shared |= has_other_spellings(&mut *self.dst, &self.dst_root, walk.seen)?;
-            }
-            if names.shared {
-                walk.unmatched = walk.seen.keys().collect();
-            }
-            judged_apart |= !names.shared;
+            directories.complete(&mut *self.dst, &self.dst_root, walk.seen)?;
+            let mut claimed_extras = directories.claims_of_extras(&mut walk, &root);
             if self.opts.may_suggest_directory_access() {
                 access_candidates.extend(
                     walk.entries
@@ -6560,7 +6629,8 @@ impl Planner<'_> {
                 if Planner::under_any(&shielded, &full, &root) {
                     continue;
                 }
-                let claimed = aliases.get(&(entry.dev, entry.ino));
+                let claimed = claimed_extras.remove(&full);
+                let claimed = claimed.or_else(|| aliases.get(&(entry.dev, entry.ino)).copied());
                 if claimed.is_some() {
                     // An ambiguous hard link may live in an otherwise extra
                     // directory. Keep its ancestors as well as the link.
@@ -6663,13 +6733,6 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
-        }
-        // Where roots are walked in turns, the first are judged before the last are known.
-        if names.shared && judged_apart {
-            self.deletes = Deletes::default();
-            bail!(CopyProblem::Conflict(
-                "directories of this copy are one at the destination, so nothing is deleted; prune without --widen-dirs=all".into()
-            ));
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as

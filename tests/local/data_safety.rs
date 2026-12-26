@@ -506,16 +506,18 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
     let native = t.path("PROBE").exists();
     write(&t.path("s/1/k/one"), b"one");
     write(&t.path("s/2/K/two"), b"two");
+    write(&t.path("s/2/K/sub/three"), b"three");
     let script = r#"
         syq=$1; far="--syq-path $syq --no-tcp"
         check() {
             how=$1; to=$2; shift 2
-            rm -rf d; mkdir d; [ "$native" ] || chattr +F d; mkdir d/k; echo old >d/k/old
+            rm -rf d; mkdir d; [ "$native" ] || chattr +F d; mkdir -p d/k/SUB
+            echo old >d/k/old; echo kept >d/k/kept; echo older >d/k/SUB/THREE
             for run in first second; do
                 $syq $how -nv "$@" $to >preview 2>&1 || cat preview
-                grep -i delet preview | grep -e one -e two
+                grep -i delet preview | grep -i -e one -e two -e three
                 $syq $how "$@" $to >out 2>&1 || cat out
-                echo "$how, $run:" $(ls d/k); echo later >d/k/later
+                echo "$how, $run:" $(cd d/k; find . -type f | tr A-Z a-z | sort); echo later >d/k/later
             done
         }
         for how in "cp --prune" "cp --prune-before" "cp --prune --widen-dirs=all"; do
@@ -523,6 +525,7 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
             check "$how" "--into d" s/1/k --srcs-in s/2
             check "$how $far --rsh $2" "--to far --into $PWD/d" s/1/k s/2/K
         done
+        check "cp --prune --ignore /kept" "--into d" s/1/k --srcs-in s/2
         check "rsync -a --delete" d s/1/k s/2/K
         check "rsync -a --delete" d s/1/k s/2/
         check "rsync -a --delete --rsync-path=$syq --syq-no-tcp -e $2" "far:$PWD/d" s/1/k s/2/K
@@ -559,70 +562,107 @@ fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
         eprintln!("skipped: no filesystem that ignores case: {output:?}");
         return;
     }
-    let right = |line: &&str| line.ends_with(": one two");
+    // An ignored file stays.
+    let right = |line: &&str| {
+        let left = line.rsplit(": ").next().unwrap();
+        let kept = if line.contains("--ignore") {
+            "./kept "
+        } else {
+            ""
+        };
+        left == format!("{kept}./one ./sub/three ./two")
+    };
     let wrong: Vec<_> = stdout.lines().filter(|line| !right(line)).collect();
     assert!(wrong.is_empty(), "{stdout}{output:?}");
-    assert_eq!(stdout.lines().count(), 2 * (3 * 3 + 3), "{stdout}");
+    assert_eq!(stdout.lines().count(), 2 * (3 * 3 + 1 + 3), "{stdout}");
 }
 
-/// As above, with one directory mounted in several places of the destination.
+/// As above, with one directory mounted in several places of the destination. What is
+/// extra still goes, there and elsewhere.
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
-    let named: &[&str] = &["s/a", "s/b"];
-    let cases: [(&[&str], [&str; 2]); 4] = [
-        (named, ["d/a", "d/b"]),
-        (&["s/a", "--srcs-in", "s/in"], ["d/a", "d/b"]),
+    let cases: [(&[&str], &[(&str, &str)]); 5] = [
+        (&["s/a", "s/b", "s/c"], &[("real", "d/a"), ("real", "d/b")]),
+        (
+            &["s/a", "s/c", "--srcs-in", "s/in"],
+            &[("real", "d/a"), ("real", "d/b")],
+        ),
         // No other source.
-        (&["--srcs-in", "s"], ["d/a", "d/b"]),
+        (&["--srcs-in", "s"], &[("real", "d/a"), ("real", "d/b")]),
         // One inside the other.
-        (named, ["d/a", "d/b/sub"]),
+        (
+            &["s/a", "s/b", "s/c"],
+            &[("real", "d/a"), ("real", "d/b/sub")],
+        ),
+        // The destination itself, of which only `b` and `c` are pruned.
+        (&["s/one", "s/b", "s/c"], &[("d", "d/b")]),
     ];
-    for (sources, places) in cases {
+    for (sources, mounts) in cases {
         for options in [
             &["--prune"][..],
             &["--prune-before"],
             &["--prune", "--widen-dirs=all"],
+            &["--prune", "--ignore=/old"],
         ] {
             for remote in [false, true] {
                 let t = Tmp::new();
-                write(&t.path("s/a/one"), b"one");
-                for two in ["s/b/two", "s/b/sub/two", "s/in/b/two"] {
-                    write(&t.path(two), b"two");
+                for path in ["s/a/one", "s/one", "s/c/foo"] {
+                    write(&t.path(path), b"source");
                 }
-                write(&t.path("real/old"), b"old");
-                let mounts = places.map(|place| ("real", place));
-                for place in places {
+                for path in ["s/b/two", "s/b/sub/two", "s/in/b/two"] {
+                    write(&t.path(path), b"source");
+                }
+                for (real, place) in mounts {
+                    fs::create_dir_all(t.path(real)).unwrap();
                     fs::create_dir_all(t.path(place)).unwrap();
                 }
-                let (rsh, into) = (fake_rsh(&t), t.s("d"));
-                let rsh = rsh.to_str().unwrap();
+                let real = t.path(mounts[0].0);
                 let home = format!("FAKE_REMOTE_HOME={}", t.s("remote-home"));
+                let (rsh, into) = (fake_rsh(&t), t.s("d"));
                 let syq = env!("CARGO_BIN_EXE_syq");
                 let mut args = [&["env", &home, syq, "cp"], options].concat();
                 if remote {
-                    args.extend(["--rsh", rsh, "--syq-path", syq, "--no-tcp"]);
+                    args.extend(["--rsh", rsh.to_str().unwrap(), "--no-tcp"]);
+                    args.extend(["--syq-path", syq]);
                 }
                 args.extend(sources);
                 args.extend(remote.then_some(["--to", "far"]).iter().flatten());
                 args.extend(["--into", &into]);
-                // Roots that are walked in turns are not known to be one in time.
-                let refused = options.len() > 1 && sources == named;
-                for run in ["first", "second"] {
+                // It is ignored beneath each source that is named.
+                let ignored = options.contains(&"--ignore=/old") && !sources.contains(&"--srcs-in");
+                for run in ["preview", "first", "second"] {
+                    write(&real.join("old"), b"extra");
+                    write(&t.path("d/c/FOO"), b"extra");
+                    if run == "second" {
+                        // Another link of what the copy put there is extra as well.
+                        fs::hard_link(real.join("one"), real.join("link")).unwrap();
+                    }
+                    let mut args = args.clone();
+                    if run == "preview" {
+                        args.insert(4, "-nv");
+                    }
                     let user = ["--map-root-user"];
-                    let Some(out) = with_mounts(&t, &user, &mounts, &args) else {
+                    let Some(out) = with_mounts(&t, &user, mounts, &args) else {
                         return;
                     };
-                    let left = ["one", "two", "old"].map(|name| t.path("real").join(name).exists());
-                    let status = if refused { 23 } else { 0 };
-                    assert_eq!(
-                        (left, out.status.code()),
-                        ([true, true, refused], Some(status)),
-                        "{run} {args:?}, {places:?}: {out:?}"
-                    );
-                    let told = stderr_of(&out).contains("are one at the destination");
-                    assert_eq!(told, refused, "{args:?}: {out:?}");
-                    write(&t.path("real/old"), b"old");
+                    assert!(out.status.success(), "{run} {args:?}, {mounts:?}: {out:?}");
+                    if run == "preview" {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        let deletes = |name: &str| {
+                            let mut lines = text.lines().filter(|line| line.starts_with("delete "));
+                            lines.any(|line| line.contains(&format!("/{name} ")))
+                        };
+                        let told = ["old", "FOO", "one", "two", "foo"].map(deletes);
+                        let expected = [!ignored, true, false, false, false];
+                        assert_eq!(told, expected, "{args:?}, {mounts:?}: {out:?}");
+                        continue;
+                    }
+                    let left = ["one", "two", "old", "link"].map(|name| real.join(name).exists());
+                    let expected = [true, true, ignored, false];
+                    assert_eq!(left, expected, "{run} {args:?}, {mounts:?}: {out:?}");
+                    let left = ["foo", "FOO"].map(|name| t.path("d/c").join(name).exists());
+                    assert_eq!(left, [true, false], "{run} {args:?}, {mounts:?}: {out:?}");
                 }
             }
         }

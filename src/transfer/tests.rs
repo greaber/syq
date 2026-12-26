@@ -1735,6 +1735,93 @@ fn prune_refuses_a_source_and_everything_beneath_it() {
 }
 
 #[test]
+fn extras_are_claimed_under_the_other_names_of_their_directory() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let mut entry = crate::fsops::lstat_entry(Vec::new(), directory.path()).unwrap();
+    let (dev, root) = (entry.dev, b"dst".to_vec());
+    let seen = [
+        ("dst/k", Claim::Dir),
+        ("dst/k/one", Claim::Leaf),
+        ("dst/K", Claim::Dir),
+        ("dst/K/two", Claim::Leaf),
+        ("dst/K/dir", Claim::Dir),
+        ("dst/K/dir/three", Claim::Leaf),
+        ("dst/K/Other", Claim::Leaf),
+        ("dst/c/old", Claim::Leaf),
+    ];
+    let seen: std::collections::HashMap<_, _> = seen
+        .map(|(path, claim)| (path.as_bytes().to_vec(), claim))
+        .into();
+    let key = |path: &str| seen.get_key_value(path.as_bytes()).unwrap().0;
+    // The number of `K`, what is told of the names if it is not that of `k`, which is 2,
+    // and whether they are one.
+    for (number, verdict, one) in [
+        (2, None, true),
+        // Through SSHFS, each spelling has another number.
+        (8, Some(NameVerdict::One(0, 1)), true),
+        (8, Some(NameVerdict::Apart), false),
+    ] {
+        let mut directories = super::planner::Directories::default();
+        directories.note((dev, 1), &root);
+        directories.note((dev, 2), key("dst/k"));
+        let mut walk = PruneWalk::new(&seen, b"dst/k", None);
+        for (ino, name) in [
+            (3, "one"),
+            (4, "two"),
+            (5, "dir"),
+            (6, "dir/three"),
+            (7, "other"),
+            (9, "old"),
+            (10, "dir/old"),
+        ] {
+            entry.path = name.as_bytes().to_vec();
+            entry.ino = ino;
+            walk.push(entry.clone(), b"dst/k", &[]);
+        }
+        let mut found = |path: &str| {
+            entry.ino = match (path, number) {
+                ("dst/K", _) => number,
+                (_, 2) => 5,
+                _ => 11,
+            };
+            Some(entry.clone())
+        };
+        // They are looked up in the order of the map.
+        let unmet = seen.keys().filter_map(|path| match &path[..] {
+            b"dst/K" => Some(found("dst/K")),
+            b"dst/K/dir" => Some(found("dst/K/dir")),
+            _ => None,
+        });
+        let state = Arc::new(Mutex::new(PipelineState::default()));
+        let replies = &mut state.lock().unwrap().replies;
+        replies.push_back(Response::Stats(unmet.collect()));
+        replies.extend(verdict.map(|verdict| Response::NamesJudged(vec![verdict])));
+        let questions = replies.len();
+        let mut conn = PipelineConn(state.clone());
+        for _ in 0..2 {
+            directories.complete(&mut conn, &root, &seen).unwrap();
+        }
+        assert_eq!(state.lock().unwrap().received, questions, "asked once");
+        let claimed = directories.claims_of_extras(&mut walk, b"dst/k");
+        let expected = [
+            ("dst/k/two", Claim::Leaf),
+            ("dst/k/dir", Claim::Dir),
+            ("dst/k/dir/three", Claim::Leaf),
+        ];
+        let expected = expected.map(|(path, claim)| (path.as_bytes().to_vec(), claim));
+        if number == 2 {
+            assert_eq!(claimed, expected.into());
+            assert_eq!(walk.unmatched, [key("dst/K/Other")].into());
+        } else {
+            // Then the spelling has to tell, of all.
+            let looked_up = if one { seen.len() } else { 0 };
+            assert!(claimed.is_empty());
+            assert_eq!(walk.unmatched.len(), looked_up);
+        }
+    }
+}
+
+#[test]
 fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     let directory = crate::test_support::tempdir().unwrap();
     let file = directory.path().join("file");

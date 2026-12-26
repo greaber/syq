@@ -649,6 +649,42 @@ def one_entry(s3):
         assert len(Path(TEMP, 'found').read_text().splitlines()) == there, said
 
 
+def pruned_places(s3):
+    """What several sources put into one directory stays there, and what is extra goes."""
+    # Without such a filesystem, `K` and `k` are two directories.
+    script = """
+        rm -rf folded; mkdir folded
+        [ "$1" = plain ] || mount -t tmpfs -o casefold tmpfs folded; shift
+        mkdir folded/d && { chattr +F folded/d 2>/dev/null; : >folded/d/x; [ -e folded/d/X ] && echo folds >&2; rm folded/d/x; }
+        while [ "$1" != -- ]; do mkdir -p "$(dirname "folded/d/$1")"; : >"folded/d/$1"; shift; done; shift
+        for run in 1 2; do "$@" >&2 || echo "failed"; (cd folded/d; find . -type f | sort); echo "run $run"; done
+    """
+    inside = ['unshare', '--user', '--map-root-user', '--mount']
+    folds = 'folds' in subprocess.run([*inside, 'sh', '-c', script, 'sh', 'folded', '--', 'true'], cwd=TEMP,
+                                      capture_output=True, text=True).stderr if shutil.which('unshare') else False
+    for objects, there, sources, left in (
+        (('k/one', 'in/K/two'), ('K/old',), ('k', '--srcs-in', 'in'), ('K/two', 'k/one')),
+        (('k/one', 'in/K/two'), (), ('k', '--srcs-in', 'in'), ('K/two', 'k/one')),
+        (('k/one', 'K/two'), ('k/old', 'old'), ('k', 'K'), ('K/two', 'k/one', 'old')),
+        (('x/k/one', 'in/X/K/two'), ('X/old',), ('x', '--srcs-in', 'in'), ('X/K/two', 'x/k/one')),
+        # Contents that go to one place are no two spellings of it.
+        (('other/foo', 'more/bar'), ('FOO', 'old'), ('--srcs-in', 'other', '--srcs-in', 'more'), ('bar', 'foo')),
+    ):
+        for mode in ['plain', *(['folded'] if folds else [])]:
+            for option in ('--prune', '--prune-before'):
+                OBJECTS.clear()
+                OBJECTS.update({key: key.encode() for key in objects})
+                result = subprocess.run([*(inside if mode == 'folded' else []), 'sh', '-c', script, 'sh', mode, *there,
+                                         '--', SYQ, 'cp', '--from', 's3://bucket', *s3, option, *sources,
+                                         '--into', 'folded/d'],
+                                        capture_output=True, text=True, timeout=60, env=ENV, cwd=TEMP)
+                same = str.lower if 'folds' in result.stderr else str
+                found = [sorted(map(same, run.replace('./', '').split())) for run in result.stdout.split('run ')]
+                expected = sorted(map(same, left))
+                assert found[0] == expected, (mode, option, objects, there, result.stdout, result.stderr)
+                assert found[1] == ['1', *expected], (mode, option, objects, there, result.stdout, result.stderr)
+
+
 with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
         Server(('127.0.0.1', 0), Handler) as server:
     TEMP = str(Path(TEMP).resolve())
@@ -659,5 +695,6 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
-     'undecided': undecided, 'unread': unread, 'one-entry': one_entry}[CASE](connection(server.server_port))
+     'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
+     'pruned-places': pruned_places}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

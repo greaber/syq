@@ -750,8 +750,8 @@ impl Planner<'_> {
     }
 }
 
-/// Whether any of these `places` lead to one directory there, as `judge` tells.
-/// Each of its names can have an inode number of its own, as in an SSHFS mount.
+/// Whether any of these `places` lead to one directory, or may, as `judge` tells about
+/// names that look alike.
 pub(crate) fn any_are_one<'a>(
     places: impl Iterator<Item = &'a PathBytes>,
     mut judge: impl FnMut(Vec<PathBytes>) -> Result<NameVerdict>,
@@ -809,7 +809,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn places_are_one_if_two_that_are_there_may_be() {
+    fn places_are_one_if_that_is_so_or_nothing_tells() {
         use NameVerdict::{Alone, Apart, Missing, One, Unsure};
         let cases: [(&[&str], &[NameVerdict], bool); 7] = [
             (&["d/a", "d/b", "e/a"], &[], false),
@@ -822,10 +822,8 @@ mod tests {
             (&["d/ab", "d/Ab", "d/AB"], &[Missing(0), Missing(1)], false),
         ];
         for (places, verdicts, expected) in cases {
-            let places: Vec<_> = places
-                .iter()
-                .map(|place| place.as_bytes().to_vec())
-                .collect();
+            let places = places.iter().map(|place| place.as_bytes().to_vec());
+            let places: Vec<_> = places.collect();
             let (mut verdicts, mut left) = (verdicts.iter(), Vec::new());
             let one = any_are_one(places.iter(), |names| {
                 left.push(names.len());

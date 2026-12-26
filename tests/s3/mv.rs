@@ -44,6 +44,11 @@ fn mv_keeps_objects_whose_names_the_destination_takes_for_one() {
 }
 
 #[test]
+fn a_pruning_download_keeps_what_several_sources_put_into_one_directory() {
+    scenario("pruned-places");
+}
+
+#[test]
 fn a_cancelled_mv_ends_although_nobody_reads_what_it_says() {
     scenario("unread");
 }
