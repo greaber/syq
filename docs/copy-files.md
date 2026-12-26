@@ -692,10 +692,10 @@ no space. Local and SSH copies keep most of them if syq can rely on the source's
 filesystem to say where they are, and if the destination's can have holes. In a local
 copy on Linux, that usually means a source on ext4, XFS or Btrfs, because older
 versions of others, such as ZFS and tmpfs, can take new data for a hole. Otherwise
-syq writes zeros. It also does so for short holes, for most files of up to 64 MiB that
-go to or come from another machine, and for files that it writes in place on a Mac. A
-new file on another filesystem or machine usually needs room for its whole length at
-first.
+syq writes zeros. It can also do so for short holes, for most files of up to 64 MiB
+that go to or come from another machine, and for files that it writes in place on a
+Mac. A new file on another filesystem or machine usually needs room for its whole
+length at first.
 
 `--sparse` turns runs of zeros into holes when syq writes a named destination
 file, including downloads from S3 and copies from a pipe or descriptor. Syq
