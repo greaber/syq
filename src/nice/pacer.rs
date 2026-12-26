@@ -27,19 +27,25 @@ const QUEUES: RangeInclusive<f64> = 2.5 * MILLISECOND as f64..=7.5 * MILLISECOND
 const RECENT: Time = 60 * MILLISECOND;
 const MESSAGES: usize = 4;
 /// Messages that arrive together, closer than this, had been held up: a wireless network
-/// can pause for a tenth of a second, and what follows a lost packet waits for it.
-/// That says nothing about the queue, unless there is no other sign for so long.
+/// can pause for a tenth of a second, and what follows a lost packet waits for it. The last
+/// of them had to wait least. So they count as one message with the shortest delay.
 const TOGETHER: Time = 3 * MILLISECOND;
-const NO_SIGN: Time = 300 * MILLISECOND;
 /// How long the shortest trip counts. The route may change.
 const ROUTE_AGE: Time = 60 * SECOND;
 /// Where data waits before it is sent, answers can take seconds. So it counts as a
-/// queue if none has come for so much longer than three round trips, in which a lost
-/// packet is sent again.
+/// queue if none has come for so much longer than five round trips, in which a lost
+/// packet is sent again, even if that is lost as well.
 const NO_ANSWER: Time = 200 * MILLISECOND;
 
 /// How often to ask.
 const INTERVALS: RangeInclusive<Time> = 10 * MILLISECOND..=25 * MILLISECOND;
+/// If that is often enough for a line on which packets get lost, nearly every message waits
+/// for one of those. So ask at most this often for so many round trips after one did.
+const LOSSY_INTERVAL: Time = 100 * MILLISECOND;
+const LOSSY: Time = 10;
+/// It did if it was later than what came with it, by half a round trip and at least so much.
+/// On a busy computer, messages can wait for a moment as well.
+const HELD_UP: Time = 10 * MILLISECOND;
 /// Never wait for more answers than this.
 pub(super) const UNANSWERED: usize = 64;
 
@@ -136,10 +142,12 @@ struct Trips {
     shortest: Option<Time>,
     /// The queue as each of the last answers showed it.
     recent: VecDeque<(Time, Time)>,
-    /// When the last message arrived where the data goes, and whether the last one that
-    /// counts did not arrive together with the one before.
+    /// When the last message arrived where the data goes, and how late the first one was of
+    /// those that arrived together with it.
     arrived_at: Time,
-    stood_alone: bool,
+    first_late: Time,
+    /// Until then, messages are likely to be held up by what gets lost.
+    lossy_until: Time,
     /// What queues the other way, which is no reason to send less.
     elsewhere: Time,
 }
@@ -147,8 +155,8 @@ struct Trips {
 impl Trips {
     /// A message took so long the way that the data goes, and the other way. At the
     /// end of the former it arrived `at` that time by the clock there. Returns how
-    /// long the queue is, if that shows it.
-    fn add(&mut self, now: Time, at: Time, way: i64, other: i64) -> Option<Time> {
+    /// long the queue is.
+    fn add(&mut self, now: Time, at: Time, way: i64, other: i64) -> Time {
         let both = way + other;
         let shortest = self.both.add(now, both, ROUTE_AGE, i64::min);
         self.shortest = Some(shortest.max(1) as Time);
@@ -156,26 +164,22 @@ impl Trips {
         let queue = way - self.way.add(now, way, ROUTE_AGE, i64::min);
         let queue = queue.min(both - shortest);
         self.elsewhere = (both - shortest - queue) as Time;
-        let together = at.abs_diff(self.arrived_at) < TOGETHER;
-        self.arrived_at = at;
-        let is_known = |(then, _): &(Time, Time)| now < then + NO_SIGN;
-        if together && self.recent.back().is_some_and(is_known) {
-            // The first of them did not show it either.
-            if std::mem::take(&mut self.stood_alone) && self.recent.len() > 1 {
-                self.recent.pop_back();
+        let mut queue = queue as Time;
+        if at.abs_diff(self.arrived_at) < TOGETHER {
+            if self.first_late > queue + (self.usual() / 2).max(HELD_UP) {
+                self.lossy_until = now + LOSSY * self.usual();
             }
-            return None;
+            queue = queue.min(self.recent.pop_back().map_or(queue, |(_, last)| last));
+        } else {
+            self.first_late = queue;
         }
-        if together {
-            // What was known is old.
-            self.recent.clear();
-        }
-        self.stood_alone = !together;
-        self.recent.push_back((now, queue as Time));
+        self.arrived_at = at;
+        self.recent.push_back((now, queue));
         while self.recent.len() > MESSAGES && self.recent[0].0 + RECENT < now {
             self.recent.pop_front();
         }
-        self.recent.iter().map(|(_, queue)| *queue).min()
+        let shortest = self.recent.iter().map(|(_, queue)| *queue).min();
+        shortest.unwrap_or(queue)
     }
 
     /// The round trip without a queue.
@@ -466,9 +470,27 @@ impl Pacer {
         }
     }
 
+    /// Whether messages seem to wait for others that got lost.
+    pub(super) fn is_held_up(&self) -> bool {
+        self.steered_at < self.trips.lossy_until
+    }
+
+    /// From now on, messages do not wait behind the copy's own data any more. That may have looked
+    /// as if others were there.
+    pub(super) fn start_over(&mut self) {
+        (self.is_fresh, self.beside_others) = (true, false);
+        (self.full_since, self.looks) = (None, None);
+        self.trips.recent.clear();
+    }
+
     /// How long after one question to ask the next.
     pub(super) fn interval(&self) -> Time {
-        (self.trips.usual() / 4).clamp(*INTERVALS.start(), *INTERVALS.end())
+        let usual = self.trips.usual();
+        if self.is_held_up() {
+            (usual / 2).clamp(*INTERVALS.start(), LOSSY_INTERVAL)
+        } else {
+            (usual / 4).clamp(*INTERVALS.start(), *INTERVALS.end())
+        }
     }
 
     /// An answer came (`Trips::add`). `arrived` counts the copy's bytes at their end,
@@ -482,10 +504,10 @@ impl Pacer {
         other: i64,
         sent: u64,
         arrived: u64,
-    ) -> Option<u64> {
+    ) -> u64 {
         self.held = sent.saturating_sub(arrived);
-        let queue = self.trips.add(now, at, way, other)?;
-        Some(self.steer(now, queue, arrived))
+        let queue = self.trips.add(now, at, way, other);
+        self.steer(now, queue, arrived)
     }
 
     /// No answer has come for so long. If something has to be queueing by now, returns
@@ -493,7 +515,7 @@ impl Pacer {
     pub(super) fn unanswered(&mut self, now: Time, waiting: Time, arrived: u64) -> Option<u64> {
         let usual = self.trips.shortest?;
         let queue = waiting.saturating_sub(usual + self.trips.elsewhere);
-        (queue > 2 * usual + NO_ANSWER).then(|| self.steer(now, queue, arrived))
+        (queue > 4 * usual + NO_ANSWER).then(|| self.steer(now, queue, arrived))
     }
 
     fn steer(&mut self, now: Time, queue: Time, arrived: u64) -> u64 {
@@ -557,7 +579,7 @@ impl Pacer {
     /// for the line.
     fn is_new(&mut self, now: Time, share: f64) -> bool {
         let since = *self.full_since.get_or_insert(now);
-        let until = since + NO_SIGN.max(3 * self.trips.usual());
+        let until = since + (300 * MILLISECOND).max(3 * self.trips.usual());
         self.is_fresh && share < 4.0 * START as f64 && now < until
     }
 

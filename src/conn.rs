@@ -1489,12 +1489,23 @@ impl RemoteConn {
         time: std::time::Duration,
     ) -> Result<Option<(Response, std::time::Instant)>> {
         use std::sync::mpsc::RecvTimeoutError;
-        match self
-            .rx
-            .as_ref()
-            .expect("reader receiver present")
-            .recv_timeout(time)
-        {
+        let rx = self.rx.as_ref().expect("reader receiver present");
+        let began = std::time::Instant::now();
+        let received = if cfg!(target_os = "macos") {
+            // This wait can take far too long there, but no pause does. So look every now and then.
+            loop {
+                let received = rx.recv_timeout(std::time::Duration::ZERO);
+                let left = time.saturating_sub(began.elapsed());
+                let is_nothing = matches!(received, Err(RecvTimeoutError::Timeout));
+                if left.is_zero() || !is_nothing {
+                    break received;
+                }
+                syq_proto::pause(left.min(std::time::Duration::from_millis(5)));
+            }
+        } else {
+            rx.recv_timeout(time)
+        };
+        match received {
             Ok(Ok(reply)) => {
                 let arrived = reply.started_at;
                 Ok(Some((reply.into_inner(), arrived)))
@@ -3104,6 +3115,13 @@ pub(crate) struct TransportPacing {
 }
 
 impl TransportPacing {
+    /// What a session that measures how long messages take is for.
+    fn pacer(&self) -> Result<ConnectionRole> {
+        let budget = self.remote_budget.clone();
+        let budget = budget.context("the other end has no budget")?;
+        Ok(ConnectionRole::Pacer { budget })
+    }
+
     /// Whether the copy has been stopped.
     fn is_over(&self) -> bool {
         self.scheduler.upgrade().is_none_or(|s| s.is_aborted())
@@ -3446,15 +3464,7 @@ impl RemoteSpec {
     }
 
     pub fn data_transport(&self) -> DataTransport {
-        match self.tcp.lock().unwrap().as_ref() {
-            Some(info) if !info.failed && info.uses_udp() => DataTransport::Udp,
-            Some(info) if info.lacks_tcp() => DataTransport::Ssh,
-            Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
-                DataTransport::EncryptedTcp
-            }
-            Some(info) if !info.failed => DataTransport::UnencryptedTcp,
-            _ => DataTransport::Ssh,
-        }
+        transport_of(self.tcp.lock().unwrap().as_ref())
     }
 
     pub fn set_ssh_multiplexing(&self, reuse: bool) {
@@ -3699,11 +3709,30 @@ impl RemoteSpec {
         setups: &std::sync::Arc<WorkerSetups>,
     ) -> Result<RemoteConn> {
         anyhow::ensure!(self.can_share_login(), "it is not shared");
-        let budget = pacing.remote_budget.clone();
-        let role = ConnectionRole::Pacer {
-            budget: budget.context("the other end has no budget")?,
-        };
+        let role = pacing.pacer()?;
         self.connect_once(false, SshConnection::Trial, role, false, Some(setups))
+    }
+
+    /// The same on a login of its own, if there can be one that the user need not notice.
+    pub(crate) fn connect_pacer_separately(
+        &self,
+        pacing: &TransportPacing,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Option<RemoteConn> {
+        let (spec, role) = (self.for_separate_logins()?, pacing.pacer().ok()?);
+        let login = SshConnection::Separate;
+        spec.connect_once(false, login, role, false, Some(setups))
+            .ok()
+    }
+
+    /// Returns what tells whether the copy's data goes over SSH, once some does. It does not
+    /// keep anything of the copy.
+    pub(crate) fn uses_ssh(&self) -> impl Fn() -> bool + Send + 'static {
+        let tcp = std::sync::Arc::downgrade(&self.tcp);
+        move || {
+            let tcp = tcp.upgrade();
+            tcp.is_some_and(|tcp| transport_of(tcp.lock().unwrap().as_ref()) == DataTransport::Ssh)
+        }
     }
 
     /// For somebody who may go on for longer than the copy, and has nothing to do with its
@@ -6572,6 +6601,18 @@ impl Endpoint {
             return None;
         };
         (!spec.local_process && spec.given_up.has_lost_control()).then(|| spec.label())
+    }
+}
+
+fn transport_of(tcp: Option<&TcpInfo>) -> DataTransport {
+    match tcp {
+        Some(info) if !info.failed && info.uses_udp() => DataTransport::Udp,
+        Some(info) if info.lacks_tcp() => DataTransport::Ssh,
+        Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
+            DataTransport::EncryptedTcp
+        }
+        Some(info) if !info.failed => DataTransport::UnencryptedTcp,
+        _ => DataTransport::Ssh,
     }
 }
 

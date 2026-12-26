@@ -29,6 +29,10 @@ use std::time::Duration;
 
 pub(crate) use pacer::START;
 
+/// What others had queueing when the copy began, it takes for a part of the way, until there is
+/// no queue for a moment. If they use BBR, that can take ten seconds.
+const UNSURE: Time = 10 * SECOND;
+
 /// For messages: this machine's own clock.
 pub(crate) fn clock() -> Time {
     let mut time = libc::timespec {
@@ -50,6 +54,7 @@ pub(crate) fn give_way(
     setups: Arc<WorkerSetups>,
 ) {
     let (label, quiet) = (spec.label(), spec.quiet);
+    let uses_ssh = spec.uses_ssh();
     let spec = spec.lent();
     let budget = pacing.budget.clone();
     if !pacing.remote_sender && spec.can_share_login() {
@@ -70,7 +75,7 @@ pub(crate) fn give_way(
         copy.cancelled() || scheduler.is_none_or(|copy| copy.is_aborted() || copy.finished())
     };
     let run = move || {
-        let result = pace(spec, &pacing, nice, limit, &setups, &is_over);
+        let result = pace(spec, &pacing, nice, limit, &setups, uses_ssh, &is_over);
         if !pacing.remote_sender {
             // Nothing slows the copy down any more. The other end sees to that itself.
             pacing.budget.release();
@@ -94,6 +99,7 @@ fn pace(
     nice: u8,
     limit: Option<u64>,
     setups: &Arc<WorkerSetups>,
+    uses_ssh: impl Fn() -> bool,
     is_over: &impl Fn() -> bool,
 ) -> Result<()> {
     let session = spec.connect_pacer(pacing, setups);
@@ -102,6 +108,11 @@ fn pace(
     // The network interface through which the data goes, if this end sends it.
     let mut own_port = DataPort::default();
     let mut may_go_over_ssh = !pacing.remote_sender;
+    // Another session that is to take the place of this one, once it is there. Then this one has
+    // nothing to do any more, but its end would mean that nobody paces the copy.
+    let mut another = None;
+    let mut first_session = None;
+    let began = clock();
     let mut pacer = Pacer::new(nice, limit);
     let mut rate = None;
     let mut asked = VecDeque::new();
@@ -113,6 +124,27 @@ fn pace(
         if may_go_over_ssh && pacing.budget.sends_somewhere() {
             spec.tell_where_ssh_goes(&pacing.budget);
             may_go_over_ssh = false;
+        }
+        let is_sure = clock() >= began + UNSURE.min(counts().as_micros() as Time);
+        if another.is_none() && is_sure && pacer.is_held_up() && uses_ssh() {
+            // Where packets get lost, SSH has much of the copy's data waiting, and messages on
+            // the same login wait behind it, however much room the line has. Before, that is
+            // good, since what gets lost may not have fit into a queue that others keep full.
+            let (spec, pacing, setups) = (spec.clone(), pacing.clone(), setups.clone());
+            let (found, is_there) = std::sync::mpsc::channel();
+            let connect = move || {
+                let _ = found.send(spec.connect_pacer_separately(&pacing, &setups));
+            };
+            let thread = std::thread::Builder::new().name("syq-nice-login".into());
+            drop(thread.spawn(connect));
+            another = Some(is_there);
+        }
+        let separate = another.as_ref().and_then(|another| another.try_recv().ok());
+        if let Some(mut separate) = separate.flatten() {
+            separate.detach();
+            first_session = Some(std::mem::replace(&mut session, separate));
+            asked.clear();
+            pacer.start_over();
         }
         let now = clock();
         if now >= asked_at + pacer.interval() {
@@ -165,10 +197,10 @@ fn pace(
                     };
                     (speed, look)
                 }));
-                match pacing.remote_sender {
+                Some(match pacing.remote_sender {
                     true => pacer.answered(now, came, back, there, sent, arrived),
                     false => pacer.answered(now, at, there, back, sent_here, arrived),
-                }
+                })
             }
             Some((other, _)) => bail!("unexpected answer {other:?}"),
             None => {
@@ -188,6 +220,7 @@ fn pace(
             }
         }
     }
+    drop(first_session);
     Ok(())
 }
 

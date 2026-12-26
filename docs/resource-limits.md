@@ -82,12 +82,17 @@ The copy sees that others want bandwidth when packets begin to queue somewhere o
 the way. It measures that with small messages over one more session on its SSH
 connection. So keep in mind:
 
-- It begins slowly, and takes about a second to reach its full speed.
-- With `nice=100`, traffic that was there first keeps nearly all of its speed. With
-  a lower number, the copy first competes like any other to see how fast it can be,
-  for up to three seconds, or longer over long distances. The higher the number, the
-  less time it takes for that. So with `nice=80`, for example, it can end up with less
-  than a fifth of the bandwidth.
+- It begins slowly, and takes about a second to reach its full speed. Where packets
+  get lost all the time, as on some wireless networks and VPNs, that can take half a
+  minute over long distances. If the data goes over SSH there, syq logs in once more
+  for these messages after ten seconds.
+- With `nice=100`, traffic that was there first usually keeps nearly all of its speed.
+  If it keeps the queue full all the time, as large downloads that use BBR can, the
+  copy may take up to half a minute to notice it, above all over TCP. With a lower
+  number, the copy first competes like any other to see how fast it can be, for up to
+  three seconds, or longer over long distances. The higher the number, the less time
+  it takes for that. So with `nice=80`, for example, it can end up with less than a
+  fifth of the bandwidth.
 - To what begins later, it gives way step by step. Over long distances it can take
   twenty seconds or more until that has most of the bandwidth.
 - It can't tell where packets don't queue for long, or where every connection has a
