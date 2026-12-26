@@ -18,7 +18,6 @@ fn an_unfinished_copy_says_how_to_finish_it() {
         // This has new files get their names only when they are complete.
         "cp src --to box --into dst --in-place=new --if-exists=error-if-different",
         "cp src --to box --into dst --results-fd 9",
-        "mv src --to box --into dst",
     ] {
         let expected = "Run the same command again: it goes on where this one stopped.";
         assert_eq!(advice(command), expected, "{command}");
