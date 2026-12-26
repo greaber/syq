@@ -3384,8 +3384,12 @@ impl Worker {
     /// Record that a file was prepared at the destination, and whether partials
     /// were `found` for it. Only its first preparation tells an earlier copy's
     /// from this copy's own: one repeated after a dropped connection or a source
-    /// change can find the partial this copy made.
+    /// change can find the partial this copy made. That is so for the first one as
+    /// well if the file was sent before without looking for others (`no_partials`).
     fn note_preparation(&self, idx: usize, job: &WorkerJob, found: bool) {
+        if job.no_partials {
+            return;
+        }
         {
             let mut jobs = self.sched.jobs.lock().unwrap();
             if !jobs.first_preparation(idx) || job.attempt > 0 || !found {
