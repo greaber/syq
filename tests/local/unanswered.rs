@@ -292,6 +292,28 @@ fn statistics_go_on_after_a_connection_that_did_not_open() {
     }
 }
 
+/// The contents of new files follow at once. Over TCP the receiver is still asked about
+/// them first (`Worker::asks_for_partial`).
+#[test]
+fn an_upload_over_udp_into_a_new_directory_asks_nothing_first() {
+    for udp in [false, true] {
+        let t = Tmp::new();
+        tree(&t);
+        let log = t.s("looked");
+        let output = copy_with(&t, Up, udp, &ONE, &[("SYQ_TEST_DESTINATION_HASHES", &log)]);
+        assert_output_ok(&output);
+        assert_copied(&t);
+        let looked = fs::read_to_string(&log).unwrap_or_default();
+        let count = looked.lines().count();
+        assert_eq!(
+            count,
+            if udp { 0 } else { 2 },
+            "{looked}{}",
+            stderr_of(&output)
+        );
+    }
+}
+
 /// A server that sends a long read stream takes only what ends that. All that it
 /// has to know, such as how far away it is, it hears before.
 #[test]

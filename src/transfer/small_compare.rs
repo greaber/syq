@@ -40,8 +40,9 @@
 //! streams directly from the source, with no comparison read. A partial
 //! or an inconclusive lookup goes to the ordinary resume path instead. There
 //! is no such request, and no wait for its reply, if no partial can be there
-//! (`FileJobData::no_partials`). One that this copy leaves there, as when a
-//! connection is lost, goes to the resume path as well (`stream_patches`).
+//! (`FileJobData::no_partials`), except over TCP (`Worker::asks_for_partial`).
+//! One that this copy leaves there, as when a connection is lost, goes to the
+//! resume path as well (`stream_patches`).
 //!
 //! A worker streams the first of its batch's patches itself and leaves the
 //! others in the queue (`Sched::share_patches`), for workers that have
@@ -493,6 +494,18 @@ impl Worker {
         (file, group)
     }
 
+    /// Whether to ask the receiver for an earlier partial of `job` before it is sent.
+    fn asks_for_partial(&self, job: &WorkerJob) -> bool {
+        // A direct TCP connection sends no more than ten packets before the first is
+        // acknowledged, and then more each round trip. The small ones up to this
+        // question make a start with that. If a few connections begin with contents
+        // instead, they meet earlier in a queue on the way, and slow down for it.
+        // That can take longer than what they save.
+        let over_tcp = self.dst.tcp_socket().is_some();
+        // The first attempt can have left one.
+        over_tcp || !job.no_partials || job.attempt > 0
+    }
+
     /// Claim files near `idx` whose destinations can be compared, and
     /// compare them. Kept and published files are complete, most as soon as
     /// their replies arrive; the others return to the queue, those that
@@ -928,10 +941,8 @@ impl Worker {
                         continue;
                     }
                     let new;
-                    (new, files) = files.into_iter().partition(|&i| {
-                        // The first attempt can have left one.
-                        jobs[i].no_partials && jobs[i].attempt == 0
-                    });
+                    (new, files) =
+                        (files.into_iter()).partition(|&i| !self.asks_for_partial(&jobs[i]));
                     if !new.is_empty() {
                         let nothing = ExistingHashes {
                             fingerprint: None,

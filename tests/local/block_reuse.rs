@@ -2386,7 +2386,8 @@ fn automatic_new_files_resume_earlier_partials_on_ssh_and_tcp() {
 }
 
 /// The receiver is asked whether an earlier copy left a partial of a new file, unless
-/// this copy made the directory, or found the destination empty.
+/// this copy made the directory, or found the destination empty. Over TCP it is
+/// always asked.
 #[cfg(debug_assertions)]
 #[test]
 fn new_files_are_only_looked_for_where_a_partial_can_be() {
@@ -2401,6 +2402,7 @@ fn new_files_are_only_looked_for_where_a_partial_can_be() {
     ];
     for (before, asked) in cases {
         for (pull, tcp) in [(false, true), (false, false), (true, false)] {
+            let asked = if tcp { 2 } else { asked };
             let t = Tmp::new();
             for (n, name) in ["top", "sub/file"].into_iter().enumerate() {
                 write(&t.path(&format!("src/{name}")), &prng(2 << 20, n as u64));
