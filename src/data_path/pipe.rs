@@ -101,6 +101,13 @@ impl Write for Requester {
 
 pub(super) const FINISHED: u8 = 1;
 
+pub(super) fn peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
 fn watch(
     mut output: impl Read + Send + 'static,
     lost: impl FnOnce() + Send + 'static,
@@ -336,13 +343,7 @@ impl Pipe {
         // A record reader sees EOF when a neighbour closes its connection.
         // The two ends must still verify every stream and its completion.
         match ended.recv()? {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                ) => {}
+            Err(error) if peer_closed(&error) => {}
             other => other?,
         }
         Ok(())

@@ -508,13 +508,26 @@ pub(crate) fn serve() -> Result<()> {
     };
     let control = state.control;
     let result = run(state.connected, role);
-    if control && result.is_ok() {
-        // Distinguish a normal end from a lost control login on a UDP path.
+    if control && finished(&result) {
         let mut output = io::stdout();
         output.write_all(&[super::pipe::FINISHED])?;
         output.flush()?;
     }
     result
+}
+
+// An engine can close its end while the helper still has a final HTTP/2
+// frame to write. Report the same peer close as a forwarder would, so the
+// watcher doesn't interrupt the engine as it saves the copy result. This
+// only affects the control notification. The helper keeps its own error.
+fn finished(result: &Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => error
+            .downcast_ref::<h2::Error>()
+            .and_then(h2::Error::get_io)
+            .is_some_and(super::pipe::peer_closed),
+    }
 }
 
 fn run(connected: Vec<Pipe>, role: Role) -> Result<()> {
@@ -1023,6 +1036,24 @@ fn establish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_last_frame_after_peer_close_is_not_a_lost_helper() {
+        let (client, helper) = tokio::io::duplex(8192);
+        let (client, helper) =
+            tokio::join!(h2::client::handshake(client), h2::server::handshake(helper));
+        let mut helper = helper.unwrap();
+        drop(client.unwrap());
+        helper.abrupt_shutdown(h2::Reason::NO_ERROR);
+        let error = helper.accept().await.unwrap().unwrap_err();
+        assert!(finished(&Err(error.into())));
+        assert!(!finished(&Err(
+            h2::Error::from(h2::Reason::PROTOCOL_ERROR).into()
+        )));
+        assert!(!finished(&Err(
+            io::Error::from(io::ErrorKind::BrokenPipe).into()
+        )));
+    }
 
     #[test]
     fn storage_rejects_an_incomplete_or_impossible_connection_budget() {
