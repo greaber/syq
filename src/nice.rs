@@ -15,7 +15,7 @@
 
 mod pacer;
 
-use crate::bwlimit::transport::COUNTS;
+use crate::bwlimit::transport::counts;
 use crate::conn::{Conn as _, RemoteSpec, TransportPacing, WorkerSetups};
 use crate::proto::{Request, Response};
 use anyhow::{bail, Context, Result};
@@ -137,8 +137,8 @@ fn pace(
             Some((other, _)) => bail!("unexpected answer {other:?}"),
             None => {
                 silence += wait;
-                if u128::from(silence) > COUNTS.as_micros() {
-                    bail!("no answer for {} seconds", COUNTS.as_secs());
+                if u128::from(silence) > counts().as_micros() {
+                    bail!("no answer for {} seconds", counts().as_secs());
                 }
                 asked.front().and_then(|(left, _)| {
                     pacer.unanswered(now, now - left, arrived(pacing, received_there))

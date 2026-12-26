@@ -164,10 +164,12 @@ fn a_nice_copy_does_not_wait_for_what_goes_the_other_way() {
 fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
     each_way(|over, pull| {
         let way = if pull { "back" } else { "there" };
-        let sessions: [&(dyn Fn(&Tmp) -> Command + Sync); 3] = [
+        let sessions: [&(dyn Fn(&Tmp) -> Command + Sync); 4] = [
             &|t| copy(t, over, pull, "exit 255"),
+            // It never says a word. The data takes longer than that may.
+            &|t| copy(t, over, pull, "exec sleep 60"),
             // The server is killed, or does not answer any more, while the copy waits for
-            // others. It can take ten seconds until that shows.
+            // others.
             &|t| held_up(t, over, pull, [way, "0.5", "60", "2"]),
             &|t| held_up(t, over, pull, [way, "0.5", "60", "-2"]),
         ];
@@ -175,8 +177,12 @@ fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
             let t = Tmp::new();
             let data = two_seconds(&t);
             let started = Instant::now();
-            let mut command = session(&t);
-            let out = command.args(LIMITS).args(paths(&t, pull)).run().unwrap();
+            let out = session(&t)
+                .args(LIMITS)
+                .args(paths(&t, pull))
+                .env("SYQ_TEST_RATE_COUNTS_MS", "1500")
+                .run()
+                .unwrap();
             let took = started.elapsed();
             assert_output_ok(&out);
             assert!(read(&t.path("dst/file")) == data);
@@ -256,12 +262,14 @@ fn only_a_nice_copy_opens_the_session() {
 /// that rate. All others go over connections that ask.
 #[test]
 fn small_copies_are_nice_too() {
-    for (pull, size, sessions) in [
-        (false, 100_000, 0),
-        (false, 1 << 20, 1),
-        (true, 20_000, 1),
-        (true, 100_000, 1),
-        (true, 1 << 20, 1),
+    for (pull, size, slow, sessions) in [
+        (false, 100_000, false, 0),
+        (false, 1 << 20, false, 1),
+        // As if the server had taken long to answer.
+        (false, 1 << 20, true, 1),
+        (true, 20_000, false, 1),
+        (true, 100_000, false, 1),
+        (true, 1 << 20, false, 1),
     ] {
         let t = Tmp::new();
         for n in 0..4 {
@@ -271,7 +279,11 @@ fn small_copies_are_nice_too() {
         let mut args = paths(&t, pull);
         // Only named files can go in one turn.
         args.splice(..2, (0..4).map(|n| t.s(&format!("src/{n}"))));
-        let out = copy(&t, "TCP", pull, "exit 255")
+        let mut command = copy(&t, "TCP", pull, "exit 255");
+        if slow {
+            command.env("SYQ_TEST_RATE_COUNTS_MS", "1");
+        }
+        let out = command
             .args(["--resource-limits", "nice=100"])
             .args(args)
             .env("SYQ_TEST_PACED_BYTES", t.path("paced"))

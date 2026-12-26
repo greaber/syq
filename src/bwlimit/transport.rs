@@ -19,11 +19,24 @@ const TWO_PACKETS: u64 = 2800;
 /// How long to wait for somebody who sets such a rate, and how long it counts then. Whoever
 /// sets it can be gone, or not get through any more.
 const WAITS: Duration = Duration::from_secs(3);
-pub(crate) const COUNTS: Duration = Duration::from_secs(10);
+const COUNTS: Duration = Duration::from_secs(10);
 
-/// While somebody sets the rate, no more time than this is reserved ahead. It could be much
-/// higher before that is over.
-const MOST_AHEAD: Duration = Duration::from_millis(200);
+/// How long it counts, or how long a test wants that to be.
+pub(crate) fn counts() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(milliseconds) = std::env::var("SYQ_TEST_RATE_COUNTS_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(milliseconds);
+    }
+    COUNTS
+}
+
+/// While somebody sets the rate, not much more time than this is reserved ahead. It could be
+/// much higher before that is over. Senders that wait for that do not take turns, so it has
+/// to be enough for many of them at a low rate.
+const MOST_AHEAD: Duration = Duration::from_secs(1);
 
 /// One budget for all sending connections in a copy. Idle credit is bounded,
 /// so a long scan does not buy an unbounded burst when payload starts.
@@ -104,13 +117,13 @@ impl Budget {
     /// A nice copy begins slowly, until it sees how full the line is and follows that.
     /// If nobody tells before long, it goes on as others do.
     pub(crate) fn start_gently(&self) {
-        self.set(self.limit().min(crate::nice::START), WAITS);
+        self.set(self.limit().min(crate::nice::START), WAITS.min(counts()));
     }
 
     /// Send so many bytes a second from now on, until the next call or for so long as that
-    /// `COUNTS`. Who waits for a time that is reserved already goes on waiting for it.
+    /// `counts`. Who waits for a time that is reserved already goes on waiting for it.
     pub(crate) fn follow(&self, rate: u64) {
-        self.set(rate.max(1), COUNTS);
+        self.set(rate.max(1), counts());
     }
 
     fn set(&self, rate: u64, time: Duration) {
@@ -197,7 +210,8 @@ impl Budget {
         (self.is_followed() && !longer.is_zero()).then_some(longer)
     }
 
-    pub(crate) fn wait(&self, bytes: usize, stopped: impl Fn() -> bool) -> io::Result<()> {
+    /// Wait until some of so many bytes may go out, and return how many.
+    pub(crate) fn wait(&self, bytes: usize, stopped: impl Fn() -> bool) -> io::Result<usize> {
         if stopped() || self.is_closed() {
             return Err(cancelled());
         }
@@ -207,6 +221,8 @@ impl Budget {
                 return Err(cancelled());
             }
         }
+        // Not before, since the rate may have changed.
+        let bytes = bytes.min(self.chunk());
         let now = Instant::now();
         let delay = self.reserve(clock_ns(), bytes);
         #[cfg(debug_assertions)]
@@ -222,7 +238,7 @@ impl Budget {
         }
         let sent = &self.state().sent;
         sent.fetch_add(bytes as u64, Ordering::Relaxed);
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -310,8 +326,7 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
         {
             return self.inner.write(bytes);
         }
-        let n = bytes.len().min(self.budget.borrow().chunk());
-        self.budget.borrow().wait(n, &self.stopped)?;
+        let n = self.budget.borrow().wait(bytes.len(), &self.stopped)?;
         self.inner.write_all(&bytes[..n])?;
         self.pass_on()?;
         Ok(n)
@@ -330,8 +345,16 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
         let mut slices = [io::IoSlice::new(&[]); 2];
         let mut count = 0;
         let mut bytes = 0;
-        let most = self.budget.borrow().chunk();
-        for buffer in buffers.iter().filter(|buffer| !buffer.is_empty()) {
+        let buffers = || buffers.iter().filter(|buffer| !buffer.is_empty());
+        let wanted: usize = buffers()
+            .take(slices.len())
+            .map(|buffer| buffer.len())
+            .sum();
+        if wanted == 0 {
+            return Ok(0);
+        }
+        let most = self.budget.borrow().wait(wanted, &self.stopped)?;
+        for buffer in buffers() {
             let n = buffer.len().min(most - bytes);
             slices[count] = io::IoSlice::new(&buffer[..n]);
             count += 1;
@@ -340,10 +363,6 @@ impl<W: Write, S: Fn() -> bool, B: std::borrow::Borrow<Budget>> Write for PacedW
                 break;
             }
         }
-        if bytes == 0 {
-            return Ok(0);
-        }
-        self.budget.borrow().wait(bytes, &self.stopped)?;
         let mut remaining = &mut slices[..count];
         while !remaining.is_empty() {
             match self.inner.write_vectored(remaining) {
@@ -676,6 +695,24 @@ mod tests {
         }
     }
 
+    /// A sender that waits for others does not go on with as much as before that.
+    #[test]
+    fn a_sender_sends_only_as_much_as_it_may_then() {
+        let budget = std::sync::Arc::new(Budget::new(u64::MAX));
+        budget.follow(100_000);
+        while budget.is_far_ahead().is_none() {
+            budget.reserve(clock_ns(), budget.chunk());
+        }
+        budget.follow(100_000_000);
+        assert_eq!(budget.chunk(), 250_000);
+        let sender = budget.clone();
+        let sender = std::thread::spawn(move || sender.wait(250_000, || false).unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+        budget.follow(1_000_000);
+        assert_eq!(sender.join().unwrap(), 2800);
+        assert_eq!(budget.sent(), 2800);
+    }
+
     /// The rate can rise at any time. Then all go on at once.
     #[test]
     fn a_rate_that_somebody_sets_is_not_reserved_far_ahead() {
@@ -684,7 +721,7 @@ mod tests {
         followed.follow(100_000);
         for (budget, is_far_ahead) in [(&limited, false), (&followed, true)] {
             assert_eq!(budget.is_far_ahead(), None);
-            while budget.reserve(clock_ns(), budget.chunk()) < Duration::from_millis(300) {}
+            while budget.reserve(clock_ns(), budget.chunk()) < Duration::from_millis(1100) {}
             assert_eq!(budget.is_far_ahead().is_some(), is_far_ahead);
         }
         followed.release();

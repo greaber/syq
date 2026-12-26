@@ -56,7 +56,8 @@ const MUCH_LESS: f64 = 0.25;
 /// It starts like one new TCP connection, in bytes per second, or it would push others
 /// off the line before it can see them.
 pub(crate) const START: u64 = 500_000;
-/// If it may keep a part of its speed, it first sees for so long how fast it can be.
+/// If it may keep a part of its speed, it first sees how fast it can be. That takes so long,
+/// or less the less it may keep, since it pushes others aside meanwhile.
 const LEARNS: Time = 3 * SECOND;
 /// If it had so much of what the line carried, it had all of it, and goes back to that.
 const WHOLE: f64 = 0.97;
@@ -239,7 +240,7 @@ pub(super) struct Pacer {
 impl Pacer {
     pub(super) fn new(nice: u8, limit: Option<u64>) -> Self {
         Self {
-            keeps: 1.0 - f64::from(nice) / 100.0,
+            keeps: f64::from(100 - nice) / 100.0,
             limit: limit.map_or(f64::INFINITY, |limit| limit as f64),
             rate: START as f64,
             trips: Trips::default(),
@@ -312,7 +313,8 @@ impl Pacer {
     /// Whether it still has to see how fast it can be, although the line is full.
     fn is_learning(&mut self, now: Time) -> bool {
         let first = *self.first_full_at.get_or_insert(now);
-        self.is_fresh && self.keeps > LEAST_PART && now < first + LEARNS
+        let learns = (self.keeps * LEARNS as f64) as Time;
+        self.is_fresh && self.keeps > LEAST_PART && now < first + learns
     }
 
     /// Whether its connections may still be so new that packets wait for them, and not
@@ -362,7 +364,12 @@ impl Pacer {
             return;
         }
         self.rate = self.rate.max(back);
-        if shows {
+        if self.held == 0 && self.arrivals.speed(round_trip) == 0.0 {
+            // There is nothing to send, so nothing would show that it is too much.
+            if let Some((since, ..)) = &mut self.looks {
+                *since += now - self.steered_at;
+            }
+        } else if shows {
             let (doubling, first) = if self.is_fresh {
                 (round_trip + RECENT, (now, 0.0, START as f64))
             } else {

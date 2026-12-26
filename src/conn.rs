@@ -3657,6 +3657,9 @@ impl RemoteSpec {
     /// For somebody who may go on for longer than the copy, and has nothing to do with its
     /// other connections.
     pub(crate) fn lent(&self) -> Self {
+        if let Some(kept) = self.kept_login() {
+            kept.make_room();
+        }
         let login = self.ssh_multiplexer.as_ref();
         Self {
             ssh_multiplexer: login.map(|login| login.lent().into()),
@@ -4522,6 +4525,9 @@ impl RemoteSpec {
             .map(|copy| kept_login::Opening {
                 copy: copy.clone(),
                 is_open: Default::default(),
+                // Who measures with it says so if it cannot.
+                by: matches!(role, ConnectionRole::Pacer { .. })
+                    .then(|| std::time::Instant::now() + crate::bwlimit::transport::counts()),
             });
         let transport = Transport {
             carried: carried.clone(),

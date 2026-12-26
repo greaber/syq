@@ -79,9 +79,11 @@ the way. It measures that with small messages over one more session on its SSH
 connection. So keep in mind:
 
 - It begins slowly, and takes about a second to reach its full speed.
-- It gives way step by step. Traffic that was there first keeps nearly all of its
-  speed. A download that begins later gets faster and faster. Over long distances
-  it can take twenty seconds or more until it has most of the bandwidth.
+- With `nice=100`, traffic that was there first keeps nearly all of its speed. With
+  a lower number, the copy first competes like any other for up to three seconds, to
+  see how fast it can be.
+- To what begins later, it gives way step by step. Over long distances it can take
+  twenty seconds or more until that has most of the bandwidth.
 - It can't tell where packets don't queue for long, or where every connection has a
   queue of its own. That is how some routers work, and also Linux in front of a
   computer's own network card. So when the tightest spot is the network card of the
@@ -91,8 +93,9 @@ connection. So keep in mind:
   second, it can also be slower than an ordinary copy, above all over SSH, since a
   busy computer delays the messages as well.
 - Sometimes it can't open that session, for example because the server allows only
-  one on a connection (`MaxSessions 1`), or with a remote shell other than `ssh`.
-  Then syq says so and copies as it would without `nice`.
+  one on a connection (`MaxSessions 1`), or with a remote shell other than `ssh`. Or
+  it gets no answers for ten seconds. Then syq says so and copies as it would without
+  `nice`.
 
 Copies to or from S3, streams, copies with `--data-via` or `--link` and
 [restricted copies](remote-reference.md#limits-and-unsupported-options) refuse

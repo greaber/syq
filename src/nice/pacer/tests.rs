@@ -344,6 +344,34 @@ fn a_copy_that_is_half_nice_keeps_half_of_its_speed() {
     }
 }
 
+/// It pushes others aside while it sees how fast it can be, so the less it may keep, the
+/// less time it takes for that.
+#[test]
+fn a_nicer_copy_pushes_others_aside_for_less_time() {
+    for line in lines() {
+        let line = line.beside(&[(0.0, 40.0)]);
+        let others = |nice| {
+            mean(|shift| {
+                let begins = 10.0 + 10.0 * shift;
+                let line = Line {
+                    begins,
+                    ..line.clone()
+                };
+                let begins = begins.ceil() as usize;
+                line.run(nice, None, begins + 10)
+                    .others(begins..begins + 10)
+            })
+        };
+        let others = [50, 90, 98, 99, 100].map(others);
+        println!(
+            "{others:.2?} {} {} {}",
+            line.speeds[0].1, line.round_trip, line.is_wireless
+        );
+        // It has to go on with this much in any case.
+        assert_eq!(others[3], others[4], "{line:?}");
+    }
+}
+
 /// If others are there first, it does not know what the line carries. It sees how much it
 /// can get, and keeps a part of that.
 #[test]
@@ -494,6 +522,17 @@ fn others_that_begin_with_little_get_more_and_more() {
                 "{beside:?} instead of {alone}: {line:?}"
             );
         }
+    }
+}
+
+/// While it reads a large directory, for example.
+#[test]
+fn it_begins_slowly_however_long_it_had_nothing_to_send() {
+    let mut pacer = Pacer::new(100, None);
+    for n in 1..500 {
+        let now = n * 10 * MILLISECOND;
+        let rate = pacer.answered(now, now, 5000, 5000, 0, 0);
+        assert_eq!(rate, Some(START));
     }
 }
 

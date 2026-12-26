@@ -5225,7 +5225,11 @@ fn only_a_copy_that_has_returned_gives_up_on_its_session() {
         let mut answer = kept_login::Answer {
             output: child.stdout.take().unwrap(),
             by: None,
-            opening: Some(kept_login::Opening { copy, is_open }),
+            opening: Some(kept_login::Opening {
+                copy,
+                is_open,
+                by: None,
+            }),
         };
         let mut said = String::new();
         let read = answer.read_to_string(&mut said);

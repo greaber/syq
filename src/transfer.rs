@@ -2206,6 +2206,10 @@ fn attempt_small_copy(
 
     let exceeds_cap = |bytes: u64| {
         pacing.as_ref().is_some_and(|(budget, _)| {
+            if args.transfer.nice().is_some() {
+                // However long the answers took, it is not faster than it may begin.
+                budget.start_gently();
+            }
             bytes > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS)
         })
     };
@@ -5218,14 +5222,14 @@ fn run_transfer(
             (&dst_ep, &mut dst_ctl, false),
         ] {
             if let Some(spec) = real_remote_spec(ep) {
-                // Unless its login takes no session that could tell.
-                let gently = nice.is_some() && spec.can_share_login();
                 let remote_budget = if source {
                     let rate = budget.limit();
+                    // Unless its login takes no session that could tell.
+                    let gently = nice.is_some() && spec.can_share_login();
                     let reply = ctl.call(Request::CreateSendBudget { rate, gently })?;
                     Some(send_budget(reply)?)
                 } else {
-                    if gently {
+                    if nice.is_some() {
                         budget.start_gently();
                     }
                     None

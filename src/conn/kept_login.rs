@@ -613,6 +613,8 @@ pub(super) struct Answer {
 pub(super) struct Opening {
     pub(super) copy: std::sync::Arc<super::WorkerSetups>,
     pub(super) is_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How long it may take.
+    pub(super) by: Option<std::time::Instant>,
 }
 
 impl Read for Answer {
@@ -621,14 +623,16 @@ impl Read for Answer {
         if let Some(by) = self.by {
             wait(&self.output, libc::POLLIN, by)?;
         }
-        while let Some(Opening { copy, is_open }) = &self.opening {
+        while let Some(Opening { copy, is_open, by }) = &self.opening {
             if is_open.load(Ordering::Acquire) {
                 self.opening = None;
                 break;
             }
             let soon = std::time::Instant::now() + Duration::from_millis(50);
+            let is_late = by.is_some_and(|by| by <= std::time::Instant::now());
+            let goes_on = !is_late && !copy.is_closed();
             match wait(&self.output, libc::POLLIN, soon) {
-                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.is_closed() => {}
+                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && goes_on => {}
                 waited => {
                     waited?;
                     break;
