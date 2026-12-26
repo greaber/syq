@@ -476,6 +476,19 @@ impl Engine {
         if local.is_some() && found.iter().all(|c| plan.keeps(&c.path)) {
             return Ok((Vec::new(), unwritable, before));
         }
+        // The walk can have a directory under a second name, where it is mounted, besides
+        // the one that is claimed. What is in it is judged there, and only there.
+        let again = found.iter().filter(|c| {
+            let known = |identity| identities.contains_key(&identity);
+            c.kind == "dir" && c.identity.is_some_and(known) && !plan.keeps(&c.path)
+        });
+        let again: Vec<_> = again.map(|c| c.path.clone()).collect();
+        let mut second = Plan::default();
+        for path in &again {
+            plan.claim(path);
+            second.protect(path);
+        }
+        found.retain(|c| !second.shields(&c.path));
         // Claims that the walk did not come across can still have aliases there. What is
         // only copied after this is not looked up: a mount can then remember a directory
         // in another spelling that this removes.

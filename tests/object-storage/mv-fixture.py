@@ -741,6 +741,37 @@ def pruned_places(s3):
                 assert found[1] == ['1', *expected], (mode, option, objects, there, result.stdout, result.stderr)
 
 
+def mounted_places(s3):
+    """What is in a directory that is mounted at a second place, too, is judged where it is claimed."""
+    # Where nothing ignores case, the file is there as it is in the bucket.
+    script = """
+        rm -rf folded; mkdir folded; name=ONE
+        mount -t tmpfs -o casefold tmpfs folded 2>/dev/null && mkdir folded/d && chattr +F folded/d || {
+            mount -t tmpfs tmpfs folded || exit 77; mkdir folded/d; name=one; }
+        mkdir -p folded/d/k/s "folded/d/$1"
+        echo mine >folded/d/k/s/$name; echo old >folded/d/k/s/old
+        mount --bind folded/d/k/s "folded/d/$1" || exit 77; shift
+        for run in 1 2; do "$@" >&2 || echo failed; (cd folded/d/k/s; ls | tr A-Z a-z | sort; cat $name); done
+    """
+    keeps, leaves_out = ('--if-exists=keep',), ('--where', 'src.size > 99B')
+    for place, options, left in (
+        ('k/x', keeps, 'one'), ('k/x', leaves_out, 'one'),
+        # In itself, the directory holds its own mount point, which can't be removed.
+        ('k/s/in', keeps, 'in\none'), ('k/s/in', leaves_out, 'in\none'),
+    ):
+        for prune in ('--prune', '--prune-before'):
+            OBJECTS.clear()
+            OBJECTS.update({'k/s/one': b'theirs', 'k/top': b'top'})
+            result = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', script, 'sh',
+                                     place, SYQ, 'cp', '--from', 's3://bucket', *s3, prune, *options, 'k',
+                                     '--into', 'folded/d'],
+                                    capture_output=True, text=True, timeout=60, env=ENV, cwd=TEMP)
+            if result.returncode == 77 or 'unshare' in result.stderr:
+                print(f'skipped: no mounts here: {result.stderr}')
+                return
+            assert result.stdout == f'{left}\nmine\n' * 2, (place, prune, options, result.stdout, result.stderr)
+
+
 with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
         Server(('127.0.0.1', 0), Handler) as server:
     TEMP = str(Path(TEMP).resolve())
@@ -753,5 +784,5 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
     {'mv': mv_case, 'away': away_during_upload, 'written': written_to_after_upload,
      'changed': changed_during_comparison,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
-     'pruned-places': pruned_places}[CASE](connection(server.server_port))
+     'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

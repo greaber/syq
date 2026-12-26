@@ -54,6 +54,12 @@ fn a_pruning_download_keeps_what_several_sources_put_into_one_directory() {
     scenario("pruned-places");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pruning_download_judges_a_directory_that_is_mounted_twice_only_once() {
+    scenario("mounted-places");
+}
+
 #[test]
 fn a_cancelled_mv_ends_although_nobody_reads_what_it_says() {
     scenario("unread");
