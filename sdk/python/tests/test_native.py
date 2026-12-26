@@ -513,15 +513,24 @@ class NativeClientTests(unittest.TestCase):
                 for flag in ("--link-dest", "--dedupe", "--no-udp"):
                     self.assertNotIn(flag, argv)
 
+    def test_snapshot_limit_stops_at_the_first_excess_path(self) -> None:
+        def directories():
+            yield from ("old" for _ in range(21))
+            self.fail("read beyond the first excess snapshot")
+
+        with self.assertRaisesRegex(syq.SyqInvocationError, "at most 20"):
+            self.client.cp("item", into="target", link_dest=directories())
+        self.assertFalse(self.argv_log.exists())
+        self.client.cp("item", into="target", link_dest=["old"] * 20)
+        self.assertEqual(self.argv().count("--link-dest"), 20)
+
     def test_copy_rejects_invalid_snapshot_and_version_arguments_before_launch(self) -> None:
         for options in (
-            dict(src="a", dedupe=True),
-            dict(src="a", link_dest=[], dedupe=True),
             dict(src="a", link_dest="old", dedupe="false"),
             dict(src="a", link_dest=["old", b""]),
-            dict(src="a", link_dest=["old"] * 21),
             dict(src="a", link_dest="old", in_place="new"),
             dict(src="a", no_udp="false"),
+            dict(src="a", no_udp=None),
             dict(src="a", from_="s3://bucket", s3_version_id=""),
             dict(src="a", from_="s3://bucket", s3_version_id=False),
             dict(src=["a", "b"], from_="s3://bucket", s3_version_id="v"),

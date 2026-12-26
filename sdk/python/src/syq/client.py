@@ -14,6 +14,7 @@ import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, TypeVar
 
@@ -477,18 +478,25 @@ class _LineProcess:
         self._stderr.close()
 
 
-def _values(value: Selector | None, *, label: str) -> tuple[Argument, ...]:
+def _values(
+    value: Selector | None, *, label: str, max_count: int | None = None,
+) -> tuple[Argument, ...]:
     if value is None:
         return ()
     if isinstance(value, (str, bytes, os.PathLike)):
         return (_argument(value, label=label),)
     try:
-        return tuple(
+        if max_count is not None:
+            value = islice(value, max_count + 1)
+        paths = tuple(
             _argument(item, label=f"{label}[{index}]")
             for index, item in enumerate(value)
         )
     except TypeError as error:
         raise TypeError(f"{label} must be a path or iterable of paths") from error
+    if max_count is not None and len(paths) > max_count:
+        raise SyqInvocationError(f"{label} accepts at most {max_count} paths")
+    return paths
 
 
 def _append_paths(
@@ -528,6 +536,13 @@ def _append_text(argv: list[Argument], option: str, value: object | None) -> Non
         if not isinstance(value, (str, int)) or isinstance(value, bool):
             raise SyqInvocationError(f"{option} must be text or an integer")
         argv.extend((option, str(value)))
+
+
+def _append_no_udp(argv: list[Argument], no_udp: object) -> None:
+    if not isinstance(no_udp, bool):
+        raise SyqInvocationError("no_udp must be a boolean")
+    if no_udp:
+        argv.append("--no-udp")
 
 
 def _append_remote_arguments(
@@ -574,16 +589,14 @@ def _append_remote_arguments(
         _append_path_option(
             argv, "--syq-path", _text_arg(syq_path, label="syq_path")
         )
-    if not isinstance(no_udp, bool):
-        raise SyqInvocationError("no_udp must be a boolean")
     for enabled, option in (
         (no_bootstrap, "--no-bootstrap"),
         (no_tcp_encryption, "--no-tcp-encryption"),
         (no_tcp, "--no-tcp"),
-        (no_udp, "--no-udp"),
     ):
         if enabled:
             argv.append(option)
+    _append_no_udp(argv, no_udp)
     if tcp_ports is not None:
         argv.extend(("--tcp-ports", _text_arg(tcp_ports, label="tcp_ports")))
     if tcp_congestion is not None:
@@ -725,20 +738,17 @@ def _append_ignore_arguments(
 def _append_snapshot_arguments(
     argv: list[Argument], link_dest: Selector | None, dedupe: bool, in_place: str | None,
 ) -> None:
-    directories = _values(link_dest, label="link_dest")
-    if len(directories) > 20:
-        raise SyqInvocationError("link_dest accepts at most 20 directories")
+    directories = _values(link_dest, label="link_dest", max_count=20)
     if directories and in_place is not None:
         raise SyqInvocationError("link_dest conflicts with in_place")
     if not isinstance(dedupe, bool):
         raise SyqInvocationError("dedupe must be a boolean")
-    if dedupe and not directories:
-        raise SyqInvocationError("dedupe requires link_dest")
     for directory in directories:
         if not directory:
             raise SyqInvocationError("link_dest requires nonempty directory paths")
         _append_path_option(argv, "--link-dest", directory)
     if dedupe:
+        # The CLI checks for --link-dest after applying SYQ_CP_OPTIONS.
         argv.append("--dedupe")
 
 

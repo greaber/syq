@@ -471,6 +471,23 @@ class CopyPolicyCandidateTests(unittest.TestCase):
                     asyncio.run(result)
                 self.assertTrue((root / "today/file").samefile(root / "-recent/file"))
 
+    def test_dedupe_uses_snapshot_directories_from_the_environment(self) -> None:
+        with resolved_temporary_directory() as temporary:
+            root = Path(temporary)
+            (root / "source").write_bytes(b"snapshot")
+            client = syq.Client(
+                executable=EXECUTABLE, process_cwd=root, env={**os.environ, "SYQ_CP_OPTIONS": ""},
+            )
+            with self.assertRaises(syq.SyqProtocolError) as failed:
+                client.cp("source", into="today", dedupe=True)
+            self.assertEqual(failed.exception.returncode, 2)
+            self.assertFalse((root / "today").exists())
+            if sys.platform == "linux":
+                client.cp("source", into="old", copy_metadata="mtime")
+                client.env = {**os.environ, "SYQ_CP_OPTIONS": "--link-dest=old"}
+                client.cp("source", into="today", dedupe=True)
+                self.assertTrue((root / "today/source").samefile(root / "old/source"))
+
     def test_sync_and_async_copy_policies_and_comparison_results(self) -> None:
         for asynchronous in (False, True):
             with self.subTest(asynchronous=asynchronous), resolved_temporary_directory() as temporary:

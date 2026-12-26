@@ -480,6 +480,8 @@ class StreamTests(unittest.TestCase):
                 client.open_reader("key", from_="s3://bucket", s3_version_id=version)
         with self.assertRaises(TypeError):
             client.open_writer(as_="key", s3_version_id="v")
+        with self.assertRaisesRegex(syq.SyqInvocationError, "no_udp"):
+            client.open_writer(as_="key", no_udp=None)
 
     def test_storage_streams_forward_authorizer_to_the_process(self):
         client = syq.Client(executable=self._ready_stub, timeout=5)
@@ -550,6 +552,8 @@ class AsyncStreamTests(unittest.IsolatedAsyncioTestCase):
                 await stream.abort()
         with self.assertRaisesRegex(syq.SyqInvocationError, "s3_version_id"):
             await client.open_reader("key", from_="s3://bucket", s3_version_id=False).__aenter__()
+        with self.assertRaisesRegex(syq.SyqInvocationError, "no_udp"):
+            await client.open_reader("key", no_udp=None).__aenter__()
 
     async def test_storage_streams_forward_authorizer_to_the_process(self):
         client = syq.AsyncClient(executable=self._ready_stub, timeout=5)
