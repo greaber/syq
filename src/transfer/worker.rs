@@ -1238,14 +1238,15 @@ impl Worker {
     /// hold them. Under --if-exists=error-if-different that is every file on the
     /// same host, where that path hashes both at once, and every file from an
     /// approved source, whose limit on bytes read charges a grouped comparison
-    /// but not hashes. Without it, those between two network mounts: a group
-    /// would wait for one side after the other.
-    fn probes_per_file(&self) -> bool {
+    /// but not hashes. Without it, on the same host, those to be replaced
+    /// whatever they hold, which are not compared at all, and those between two
+    /// network mounts: a group would wait for one side after the other.
+    fn probes_per_file(&self, job: &FileJobData) -> bool {
         if self.opts.protects_existing_contents() {
             return self.opts.same_host || self.opts.restricted_source;
         }
-        let slow_source = !self.sched.fills_requests();
-        self.compares_whole_here() && self.sched.spreads_over_directories() && slow_source
+        let slow = self.sched.spreads_over_directories() && !self.sched.fills_requests();
+        self.compares_whole_here() && (job.replace || slow)
     }
 
     /// Whether --compare hash only decides whether to keep a file on the same
@@ -1306,7 +1307,7 @@ impl Worker {
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
                 (j.inplace && !self.compares_whole_here() || self.compares_first(j, existing))
-                    && !self.probes_per_file()
+                    && !self.probes_per_file(j)
             })
     }
 

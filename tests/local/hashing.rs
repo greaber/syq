@@ -1457,8 +1457,9 @@ fn small_local_files_fare_in_groups_as_they_do_alone() {
             .map(str::to_owned)
             .collect();
         listed.sort();
-        // All but the larger one.
-        let grouped = if alone { 0 } else { 7 };
+        // All but the larger one, and the one with another name, which is
+        // replaced whatever it holds.
+        let grouped = if alone { 0 } else { 6 };
         assert_eq!(observed["compared_files"], grouped, "{observed}");
         assert_eq!(observed["small_batches"], 0, "{observed}");
         (
