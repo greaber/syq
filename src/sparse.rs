@@ -596,8 +596,9 @@ pub(crate) fn finish_stream(
 }
 
 /// One SSH worker cannot know which trailing holes another worker's
-/// extending write allocated on APFS. Once the length is final, check
-/// allocated blocks together, including ones split across short requests.
+/// extending write allocated on APFS. SEEK_DATA can still skip gaps
+/// with delayed allocation. Check every block once the length is final,
+/// including blocks split across short requests.
 #[cfg(target_os = "macos")]
 pub(crate) fn finish_stream(
     file: &File,
@@ -606,19 +607,15 @@ pub(crate) fn finish_stream(
 ) -> anyhow::Result<()> {
     let block = block_size(file)?;
     let mut buffer = vec![0; (1_u64 << 20).next_multiple_of(block) as usize];
-    let mut extents = SourceExtents::default();
     let mut offset = 0;
     while offset < size {
         check()?;
         let end = size.min(offset + buffer.len() as u64);
-        if !matches!(extents.scan(file, offset, end)?, ExtentScan::Sparse(data) if data.is_empty())
-        {
-            let data = &mut buffer[..(end - offset) as usize];
-            file.read_exact_at(data, offset)?;
-            for request in plan(file, data, offset, true)?.requests {
-                if let Request::Punch(range) = request {
-                    punch(file, offset + range.start as u64, range.len() as u64)?;
-                }
+        let data = &mut buffer[..(end - offset) as usize];
+        file.read_exact_at(data, offset)?;
+        for request in plan(file, data, offset, true)?.requests {
+            if let Request::Punch(range) = request {
+                punch(file, offset + range.start as u64, range.len() as u64)?;
             }
         }
         offset = end;

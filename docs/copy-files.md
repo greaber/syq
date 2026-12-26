@@ -660,8 +660,8 @@ must support holes, or the copy can fail. Short or unaligned runs can still take
 up space, and blocks cloned from an existing file can keep their allocation.
 Files that syq skips keep their existing layout.
 
-At the end of a descriptor copy, syq frees space allocated as the file grew.
-On a Mac this can mean reading the file again. On XFS, syq checks for
+At the end of a sparse descriptor copy, syq frees space allocated as the file
+grew. On a Mac, syq reads the whole staged file again. On XFS, syq checks for
 unwritten gaps and frees them one by one. Older kernels can fill some of
 these gaps with zeros, which still take up space.
 
