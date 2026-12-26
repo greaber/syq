@@ -1787,10 +1787,10 @@ struct NativeCopyOperationalArgs {
     /// Which directories you own may briefly get the owner permission the copy needs; each is restored afterwards
     #[arg(long, value_enum, value_name = "MODE", default_value_t = NATIVE_WIDEN_DIRS)]
     widen_dirs: WidenDirs,
-    /// Request reads without access-time updates; warn and continue if unavailable
+    /// Read named source files without updating access times; warn and continue if unavailable
     #[arg(long)]
     open_noatime: bool,
-    /// Turn written zero ranges into sparse holes; most holes of the source stay holes without this
+    /// Turn zero ranges written to named destination files into sparse holes
     #[arg(long)]
     sparse: bool,
     /// Write files directly at their final names, with no staging file; interruption can leave them incomplete
@@ -2538,6 +2538,8 @@ fn parse_descriptor_copy(
                 | "link"
                 | "if_exists"
                 | "copy_metadata"
+                | "open_noatime"
+                | "sparse"
                 | "dry_run"
                 | "existing"
                 | "results"
@@ -4211,18 +4213,33 @@ fn apply_native_copy_operational(
     {
         bail!("S3 content headers, user-metadata, tags and storage-class selections require named S3-to-S3 copies");
     }
-    if (args.hardlinks
-        || args.acls
-        || args.xattrs
-        || args.atimes > 0
-        || args.crtimes
-        || args.open_noatime
-        || args.sparse)
-        && (args.streams.plan.is_some()
-            || args.streams.mapping_fd.is_some()
-            || args.storage.options.is_some())
+    // A descriptor plan has at most one named file. A stream mapping can
+    // supply callbacks on either side, with no fixed file endpoint.
+    let (file_source, file_destination) = if args.streams.mapping_fd.is_some() {
+        (false, false)
+    } else if let Some(plan) = &args.streams.plan {
+        (
+            plan.location.is_some() && plan.source.is_none(),
+            plan.location.is_some() && plan.as_fd.is_none(),
+        )
+    } else if let Some(storage) = &args.storage.options {
+        (
+            storage.route == crate::s3::Route::Upload,
+            storage.route == crate::s3::Route::Download,
+        )
+    } else {
+        (true, true)
+    };
+    if args.open_noatime && !file_source {
+        bail!("--open-noatime requires a named filesystem source");
+    }
+    if args.sparse && !file_destination {
+        bail!("--sparse requires a named filesystem destination");
+    }
+    if (args.hardlinks || args.acls || args.xattrs || args.atimes > 0 || args.crtimes)
+        && !(file_source && file_destination)
     {
-        bail!("hardlink, ACL, xattr, access-time and birth-time preservation, no-atime reads and sparse allocation require named filesystem sources and destinations; descriptors, streams, and S3 are unsupported");
+        bail!("hardlink, ACL, xattr, access-time and birth-time preservation require named filesystem sources and destinations; descriptors, streams, and S3 are unsupported");
     }
     apply_native_operational(args, common);
     args.apply_advanced()?;

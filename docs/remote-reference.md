@@ -274,9 +274,10 @@ that server's name and reach its SSH port directly, without a `ProxyJump`. It
 checks the host key as
 [hostA checks hostB's](security.md#how-hosta-checks-hostbs-key). From then
 on, the copy doesn't need the receiving machine, and stops when the command
-that started it ends. File data goes over direct TCP, encrypted unless the
-command passes `--no-tcp-encryption`, or over SSH with `--no-tcp`, when TCP
-cannot connect, or in a [small copy](tuning.md#remembered-connection-counts).
+that started it ends. File data can go over [encrypted UDP](server-tuning.md)
+or direct TCP. TCP is encrypted unless the command passes `--no-tcp-encryption`.
+The copy uses SSH with `--no-tcp`, when neither direct transport gets through,
+or in a [small copy](tuning.md#remembered-connection-counts).
 
 For a download, the source's receiver serves only the files and directory
 trees the command names, which the approval prompt shows as the source reads

@@ -4665,10 +4665,17 @@ impl Engine {
             let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.clone();
+            let sparse = self.args.sparse;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
-                    Ok(())
-                })
+                seed_download_parts(
+                    &donor,
+                    &output,
+                    (size, part_size),
+                    &parts,
+                    checks,
+                    sparse,
+                    &|| Ok(()),
+                )
             })
             .await
             .map_err(anyhow::Error::from)
@@ -4755,15 +4762,18 @@ impl Engine {
             )),
             _ => error,
         };
-        let allocation = file.clone();
-        let allocated =
-            tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|allocated| allocated);
-        if let Err(error) = allocated {
-            abandon(&*record.lock().await);
-            return Err(explain(error));
+        // new_download_state already set the length, including any trailing hole.
+        if !self.args.sparse {
+            let allocation = file.clone();
+            let allocated =
+                tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|allocated| allocated);
+            if let Err(error) = allocated {
+                abandon(&*record.lock().await);
+                return Err(explain(error));
+            }
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4990,7 +5000,14 @@ impl Engine {
         part_size: Option<u64>,
         readback: bool,
     ) -> Result<super::writer::Writer> {
-        let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        let writer = if self.args.sparse {
+            if part_size.is_none() {
+                file.set_len(size)?;
+            }
+            super::writer::Writer::sparse(file, size)?
+        } else {
+            super::writer::Writer::with_readback(file, size, readback)?
+        };
         #[cfg(target_os = "linux")]
         let writer = writer.with_early_writes(part_size.unwrap_or(size), self.progress.clone());
         // Ranges that are written in different ways may not share a page.
@@ -5171,7 +5188,12 @@ impl Engine {
                 let m = file.metadata()?;
                 let identity = (m.dev(), m.ino());
                 let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
-                super::writer::write_chunks(&file, &chunks)?;
+                if engine.args.sparse {
+                    file.set_len(size)?;
+                    crate::sparse::write_at(&file, &chunks.concat(), 0, false)?;
+                } else {
+                    super::writer::write_chunks(&file, &chunks)?;
+                }
                 crate::fsops::check_destination_writes(&file, &path_buf)?;
                 local::apply_file_metadata(
                     &file,
@@ -5600,8 +5622,17 @@ impl Engine {
             }));
         }
         let (donor, output, size) = (existing.clone(), staged.clone(), before.len());
-        tokio::task::spawn_blocking(move || crate::fsops::copy_from_donor(&donor, &output, size))
-            .await??;
+        let sparse = self.args.sparse;
+        tokio::task::spawn_blocking(move || {
+            if sparse {
+                output.set_len(size)?;
+                crate::fsops::copy_donor_range(&donor, &output, (0, size), false)?;
+                Ok(())
+            } else {
+                crate::fsops::copy_from_donor(&donor, &output, size)
+            }
+        })
+        .await??;
         let after = existing.metadata()?;
         anyhow::ensure!(
             (
@@ -6067,6 +6098,7 @@ pub(crate) fn seed_download_parts(
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
     (recorded, new): (PartCheck, PartCheck),
+    sparse: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
@@ -6087,7 +6119,9 @@ pub(crate) fn seed_download_parts(
     // changed blocks when they write into one that was just cloned
     // (openzfs/zfs#19739). Before 2.3.10 and 2.4.5 it can also free blocks twice
     // that were cut out of the donor shortly before (#18853).
-    let shares = crate::fsops::shares_blocks_safely(output);
+    // A dense donor can come from an earlier run without --sparse. The
+    // buffered copy scans for zeros while seeding the new, empty file.
+    let shares = !sparse && crate::fsops::shares_blocks_safely(output);
     let cloned =
         shares && crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
@@ -6738,7 +6772,16 @@ mod tests {
             let output = tempfile::tempfile().unwrap();
             output.set_len(data.len() as u64).unwrap();
             let sizes = (data.len() as u64, PART as u64);
-            seed_download_parts(&donor, &output, sizes, &parts, (old, new), &|| Ok(())).unwrap()
+            seed_download_parts(
+                &donor,
+                &output,
+                sizes,
+                &parts,
+                (old, new),
+                false,
+                &|| Ok(()),
+            )
+            .unwrap()
         };
         assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
         for key in [key, None] {

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 const MAGIC: u64 = 0x5359514257303031;
 
@@ -28,8 +28,15 @@ pub(super) struct State {
     /// over them.
     pub(super) sent: AtomicU64,
     pub(super) received: AtomicU64,
+    /// The number of the network interface through which they send, or `NOT_WANTED` and so on.
+    pub(super) interface: AtomicU32,
     pub(super) closed: AtomicBool,
 }
+
+/// No interface has these numbers.
+pub(super) const NOT_WANTED: u32 = 0;
+pub(super) const NOT_KNOWN: u32 = u32::MAX;
+pub(super) const NOT_FOUND: u32 = u32::MAX - 1;
 
 impl State {
     pub(super) fn new(limit: u64) -> Self {
@@ -44,6 +51,7 @@ impl State {
             woke: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
+            interface: AtomicU32::new(NOT_WANTED),
             closed: AtomicBool::new(false),
         }
     }

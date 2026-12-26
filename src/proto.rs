@@ -1361,6 +1361,9 @@ pub(crate) enum WireRequest<Data> {
         /// What the client calls this connection if it gives it up (`GaveUp`), which
         /// can be before the server has answered.
         number: Option<u64>,
+        /// A replacement on the same restricted copy has a working route.
+        /// The old UDP workers can no longer hear a shutdown.
+        retire_udp: bool,
     },
     /// Ask the server to accept data connections over TCP (see crypto.rs).
     /// `key` is None for plaintext; `token` authenticates plaintext connections.
@@ -1379,7 +1382,7 @@ pub(crate) enum WireRequest<Data> {
     /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
     /// The client is going to ask for the listener from its `client_port`, which
     /// the server has its own firewall let in. The other fields are as for
-    /// `TcpListen`. Signed copies may not.
+    /// `TcpListen`. Restricted copies check both against the approved command.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,
@@ -2639,6 +2642,9 @@ pub(crate) enum WireResponse<Data> {
         at: u64,
         sent: u64,
         received: u64,
+        /// How many bytes this end's network interface has sent in all, and how many it can
+        /// send in a second.
+        port: Option<(u64, u64)>,
     },
     /// Aggregate ignore exclusions, sent once before ScanDone when nonzero.
     ScanIgnoredCount(u64),

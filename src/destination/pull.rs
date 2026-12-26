@@ -3,7 +3,7 @@
 //! source directive for hostB's enrolled receiver, and hostA logs in to that
 //! receiver itself. The receiver serves only what the signed command reads.
 use super::*;
-use crate::restricted::source::{SourceAuthority, SourcePolicy, SourceTcpPolicy};
+use crate::restricted::source::{SourceAuthority, SourcePolicy, SourceTransport};
 
 /// The source of `args`, a copy from one SSH server to this machine that a
 /// receiving machine can approve, as the command names it.
@@ -84,8 +84,8 @@ pub(crate) fn source_request(
         },
         sparse: args.sparse,
         compressed: args.compress,
-        tcp: SourceTcpPolicy {
-            permission: crate::delegation::TcpPermission::of(args),
+        transport: SourceTransport {
+            permission: crate::delegation::DataPermission::of(args),
             port_lo,
             port_hi,
             congestion_control: args.tcp_congestion.clone(),

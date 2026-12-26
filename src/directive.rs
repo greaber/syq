@@ -584,7 +584,7 @@ fn rules_at(
         root_existence: root_existence_for(args.native.target_existence),
         results_recipient: directive.results_key,
         tcp_congestion: args.tcp_congestion.clone(),
-        tcp: delegation::TcpPermission::of(args),
+        transport: delegation::DataPermission::of(args),
         mapping: directive.inputs.mapping.clone(),
         hashing: crate::hashing::copy_hashing_from_args(args),
     };

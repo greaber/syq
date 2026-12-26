@@ -1242,25 +1242,84 @@ fn inode_preservation_is_explicit_and_rejects_nonfilesystem_routes() {
             && native.sparse
     );
     for option in [
+        "--copy-metadata=hardlinks",
         "--copy-metadata=acls",
         "--copy-metadata=xattrs",
         "--copy-metadata=atimes",
         "--copy-metadata=crtimes",
-        "--open-noatime",
-        "--sparse",
     ] {
         for route in [
             vec![option, "--src-fd=0", "--as", "destination"],
             vec![option, "source", "--to", "s3://bucket", "--into", "prefix"],
         ] {
             let error = parse_native_copy(&argv(&route)).expect_err("route must be refused");
-            let message = error.to_string();
-            assert!(
-                message.contains("named filesystem")
-                    || (matches!(option, "--open-noatime" | "--sparse")
-                        && message.contains("not supported")),
-                "{error:#}"
-            );
+            assert!(error.to_string().contains("named filesystem"), "{error:#}");
+        }
+    }
+}
+
+#[test]
+fn noatime_and_sparse_require_the_corresponding_named_file_endpoint() {
+    for (route, source, destination) in [
+        (&["file", "--as", "copy"][..], true, true),
+        (&["file", "--to", "s3://bucket", "--as", "key"], true, false),
+        (
+            &["--from", "s3://bucket", "key", "--as", "file"],
+            false,
+            true,
+        ),
+        (&["file", "--as-fd=1"], true, false),
+        (&["--src-fd=0", "--as", "file"], false, true),
+        (&["--src-fd=0", "--as-fd=1"], false, false),
+        (
+            &["--src-fd=0", "--to", "s3://bucket", "--as", "key"],
+            false,
+            false,
+        ),
+        (&["--from", "s3://bucket", "key", "--as-fd=1"], false, false),
+        (
+            &[
+                "--from",
+                "s3://a-bucket",
+                "key",
+                "--to",
+                "s3://b-bucket",
+                "--as",
+                "other",
+            ],
+            false,
+            false,
+        ),
+        (
+            &[
+                "--mapping=entries",
+                "--stream-mapping-fd=4",
+                "--into",
+                "out",
+            ],
+            false,
+            false,
+        ),
+    ] {
+        for (flag, valid, endpoint) in [
+            ("--open-noatime", source, "source"),
+            ("--sparse", destination, "destination"),
+        ] {
+            let args = [&[flag][..], route].concat();
+            let parsed = parse_native_copy(&argv(&args));
+            if valid {
+                let parsed = parsed.unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+                assert_eq!(
+                    (parsed.open_noatime, parsed.sparse),
+                    (flag == "--open-noatime", flag == "--sparse")
+                );
+            } else {
+                assert_eq!(
+                    parsed.unwrap_err().to_string(),
+                    format!("{flag} requires a named filesystem {endpoint}"),
+                    "{args:?}"
+                );
+            }
         }
     }
 }

@@ -30,6 +30,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// When changing transports, a replacement's hello can beat the retiring
+/// worker's shutdown to this machine. Allow a short handover without ever
+/// admitting more workers. Always recheck revocation and the limit on wake.
+fn wait_for_slot<'a, S>(
+    changed: &std::sync::Condvar,
+    state: std::sync::MutexGuard<'a, S>,
+    full: impl FnMut(&mut S) -> bool,
+) -> std::sync::MutexGuard<'a, S> {
+    changed
+        .wait_timeout_while(state, std::time::Duration::from_secs(2), full)
+        .unwrap()
+        .0
+}
+
 mod active;
 mod authority;
 mod checker;

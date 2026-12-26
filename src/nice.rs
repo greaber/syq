@@ -11,15 +11,17 @@
 //!
 //! It cannot see others where no packets queue for long, as with a router that has room
 //! for only a few, or where every connection has a queue of its own. Linux gives them
-//! those in front of a computer's own network card, so it cannot see others there either.
+//! those in front of a computer's own network card. There, `pacer` looks at how much the
+//! card at the sending end sends in all.
 
 mod pacer;
 
 use crate::bwlimit::transport::{counts, MOST_LATE};
 use crate::conn::{Conn as _, RemoteSpec, TransportPacing, WorkerSetups};
 use crate::proto::{Request, Response};
+use crate::server::interfaces::DataPort;
 use anyhow::{bail, Context, Result};
-use pacer::{Pacer, Time, SECOND, UNANSWERED};
+use pacer::{Look, Pacer, Time, SECOND, UNANSWERED};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -97,6 +99,9 @@ fn pace(
     let session = spec.connect_pacer(pacing, setups);
     let mut session = session.context("the server's login takes no other session")?;
     session.detach();
+    // The network interface through which the data goes, if this end sends it.
+    let mut own_port = DataPort::default();
+    let mut may_go_over_ssh = !pacing.remote_sender;
     let mut pacer = Pacer::new(nice, limit);
     let mut rate = None;
     let mut asked = VecDeque::new();
@@ -105,6 +110,10 @@ fn pace(
     // How long it has waited in vain. A copy that was stopped has not waited meanwhile.
     let mut silence = 0;
     while !is_over() {
+        if may_go_over_ssh && pacing.budget.sends_somewhere() {
+            spec.tell_where_ssh_goes(&pacing.budget);
+            may_go_over_ssh = false;
+        }
         let now = clock();
         if now >= asked_at + pacer.interval() {
             asked_at = now;
@@ -123,13 +132,39 @@ fn pace(
         let since = answer.as_ref().map(|(_, came)| came.elapsed());
         let now = clock();
         let paced = match answer {
-            Some((Response::Paced { at, sent, received }, _)) => {
+            Some((
+                Response::Paced {
+                    at,
+                    sent,
+                    received,
+                    port,
+                },
+                _,
+            )) => {
                 silence = 0;
                 received_there = received;
                 let (left, sent_here) = asked.pop_front().context("an answer to nothing")?;
                 let came = now.saturating_sub(since.unwrap_or_default().as_micros() as Time);
                 let (there, back) = (at as i64 - left as i64, came as i64 - at as i64);
                 let arrived = arrived(pacing, received);
+                let port = match pacing.remote_sender {
+                    true => port,
+                    false => own_port.read(&pacing.budget),
+                };
+                pacer.port_shows(port.map(|(sent, speed)| {
+                    // What this end tells was so now, and what the other one tells `at` then.
+                    let (at, arrived_at) = match pacing.remote_sender {
+                        true => (at, now),
+                        false => (now, at),
+                    };
+                    let look = Look {
+                        at,
+                        sent,
+                        arrived_at,
+                        arrived,
+                    };
+                    (speed, look)
+                }));
                 match pacing.remote_sender {
                     true => pacer.answered(now, came, back, there, sent, arrived),
                     false => pacer.answered(now, at, there, back, sent_here, arrived),

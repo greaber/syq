@@ -55,9 +55,74 @@ struct InterfaceAddress {
     speed_mbps: u32,
 }
 
+/// A network interface of this computer whose speed is known. For a nice copy, this is the one
+/// through which its data goes.
+struct Port {
+    /// Counts the bytes that it has sent. Some do that only once a second.
+    counter: std::fs::File,
+    /// In bytes per second.
+    speed: u64,
+}
+
+impl Port {
+    /// The one that has this number.
+    fn numbered(number: u32) -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if let Some(path) = std::env::var_os("SYQ_TEST_PORT") {
+            let counter = std::fs::File::open(path).ok()?;
+            let speed = std::env::var("SYQ_TEST_PORT_SPEED").ok()?.parse().ok()?;
+            return Some(Self { counter, speed });
+        }
+        let (counter, speed) = interface_counter(number)?;
+        Some(Self { counter, speed })
+    }
+
+    /// How many bytes it has sent so far, and how many it can send in a second.
+    fn read(&self) -> Option<(u64, u64)> {
+        let mut text = [0; 32];
+        let length = std::os::unix::fs::FileExt::read_at(&self.counter, &mut text, 0).ok()?;
+        let sent = std::str::from_utf8(&text[..length]).ok()?;
+        Some((sent.trim().parse().ok()?, self.speed))
+    }
+}
+
+/// The one through which a budget's data goes, once that is known.
+#[derive(Default)]
+pub(crate) struct DataPort(Option<Option<Port>>);
+
+impl DataPort {
+    /// See `Port::read`.
+    pub(crate) fn read(
+        &mut self,
+        budget: &crate::bwlimit::transport::Budget,
+    ) -> Option<(u64, u64)> {
+        let number = budget.interface()?;
+        let port = self.0.get_or_insert_with(|| Port::numbered(number));
+        port.as_ref()?.read()
+    }
+}
+
+/// Whether this system tells what an interface sends.
+pub(crate) fn are_counted() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_PORT").is_some() {
+        return true;
+    }
+    cfg!(target_os = "linux")
+}
+
+/// The number of the interface through which this computer reaches `there`.
+pub(crate) fn number_towards(there: IpAddr) -> Option<u32> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_PORT").is_some() {
+        return Some(1);
+    }
+    interface_towards(there.to_canonical())
+}
+
 /// The two ends of the SSH connection that this process serves: where the client
 /// is, as seen from here, and the address of this machine that it reached.
-pub(super) fn ssh_addresses() -> Option<(IpAddr, IpAddr)> {
+pub(crate) fn ssh_addresses() -> Option<(IpAddr, IpAddr)> {
     let connection = std::env::var("SSH_CONNECTION").ok()?;
     let mut fields = connection.split_whitespace();
     let client = fields.next()?.parse::<IpAddr>().ok()?;
@@ -86,13 +151,24 @@ pub(super) fn local_addrs(families: BoundFamilies) -> Vec<(String, u32)> {
 #[path = "interfaces/linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::interface_addresses;
+use linux::{interface_addresses, interface_counter, interface_towards};
 
 #[cfg(target_os = "macos")]
 #[path = "interfaces/macos.rs"]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::interface_addresses;
+
+// Only Linux has files that tell what an interface sends.
+#[cfg(not(target_os = "linux"))]
+fn interface_towards(_there: IpAddr) -> Option<u32> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn interface_counter(_number: u32) -> Option<(std::fs::File, u64)> {
+    None
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn interface_addresses() -> Vec<InterfaceAddress> {

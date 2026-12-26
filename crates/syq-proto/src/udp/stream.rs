@@ -6,6 +6,7 @@ use super::reactor::Moved;
 use super::socket::Waker;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -60,6 +61,7 @@ pub(super) struct State {
 
 pub(super) struct Shared {
     pub(super) id: u32,
+    peer: SocketAddr,
     pub(super) state: Mutex<State>,
     pub(super) readable: Condvar,
     pub(super) writable: Condvar,
@@ -68,9 +70,10 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn new(id: u32, mailbox: Arc<Mailbox>) -> Arc<Self> {
+    pub(super) fn new(id: u32, peer: SocketAddr, mailbox: Arc<Mailbox>) -> Arc<Self> {
         Arc::new(Self {
             id,
+            peer,
             state: Mutex::new(State {
                 outgoing: VecDeque::new(),
                 finished: false,
@@ -272,6 +275,11 @@ impl Stream {
     pub fn set_read_deadline(&self, deadline: Option<Instant>) {
         self.0.state().deadline = deadline;
         self.0.readable.notify_all();
+    }
+
+    /// Where the peer was when the connection was opened.
+    pub fn peer(&self) -> SocketAddr {
+        self.0.peer
     }
 
     /// Whether the peer has closed the connection or cannot be reached.

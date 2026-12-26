@@ -40,6 +40,7 @@ impl Channel {
             token: Vec::new(),
             role,
             number: None,
+            retire_udp: false,
         })
     }
 
@@ -76,7 +77,7 @@ fn source_policy(path: &Path) -> SourcePolicy {
         preservation: Default::default(),
         sparse: false,
         compressed: false,
-        tcp: crate::restricted::source::SourceTcpPolicy::refused(),
+        transport: crate::restricted::source::SourceTransport::refused(),
         send_rate: None,
         limits: crate::delegation::CopyLimits {
             max_entries: 100,
@@ -142,6 +143,7 @@ fn restricted_controls_report_only_requested_capacity_after_authorization() {
             token: Vec::new(),
             role: ConnectionRole::Control,
             number: None,
+            retire_udp: false,
         });
         assert!(matches!(hello, Response::HelloOk { .. }));
         assert!(matches!(
@@ -319,6 +321,7 @@ fn a_restricted_receiver_checks_each_of_several_scans() {
         token: Vec::new(),
         role: ConnectionRole::Control,
         number: None,
+        retire_udp: false,
     });
     assert!(matches!(hello, Response::HelloOk { .. }));
     let path = |name: &str| dir.path().join(name).as_os_str().as_bytes().to_vec();
@@ -538,6 +541,7 @@ fn tree_reads_require_an_ordinary_control() {
         token: Vec::new(),
         role: ConnectionRole::Control,
         number: None,
+        retire_udp: false,
     });
     assert!(matches!(hello, Response::HelloOk { .. }));
     assert!(
@@ -968,11 +972,11 @@ fn approved_source_tcp_is_unencrypted_only_when_approved_so() {
     fs::write(&file, b"approved").unwrap();
     for unencrypted in [false, true] {
         let mut policy = source_policy(&file);
-        policy.tcp = crate::restricted::source::SourceTcpPolicy {
+        policy.transport = crate::restricted::source::SourceTransport {
             permission: if unencrypted {
-                crate::delegation::TcpPermission::Unencrypted
+                crate::delegation::DataPermission::Unencrypted
             } else {
-                crate::delegation::TcpPermission::Encrypted
+                crate::delegation::DataPermission::Encrypted
             },
             port_lo: 0,
             port_hi: 0,
@@ -998,13 +1002,139 @@ fn approved_source_tcp_is_unencrypted_only_when_approved_so() {
 }
 
 #[test]
+fn approved_source_udp_shares_the_rate_and_read_scope_and_ends_with_control() {
+    approved_source_udp(false);
+}
+
+#[test]
+fn a_replacement_retires_silent_udp_at_the_source_worker_limit() {
+    approved_source_udp(true);
+}
+
+fn approved_source_udp(replace: bool) {
+    use syq_proto::udp;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let file = temporary.path().join("file");
+    fs::write(&file, b"approved").unwrap();
+    let mut policy = source_policy(&file);
+    policy.transport.permission = crate::delegation::DataPermission::Encrypted;
+    policy.limits.max_connections = 2; // The control and one worker.
+    policy.transport.port_lo = 0;
+    policy.transport.port_hi = 0;
+    policy.send_rate = Some(1 << 30);
+    let register = registration(&policy);
+    let mut server = SourceServer::new(policy);
+    let roots = server.register(register);
+    let source = roots[0].selection.clone();
+    let secret = [19; udp::SECRET_LEN];
+    let listen = |send_rate| Request::UdpListen {
+        secret: secret.to_vec(),
+        token: vec![23; 16],
+        port_lo: 0,
+        port_hi: 0,
+        send_rate,
+        client_port: None,
+    };
+    assert!(matches!(
+        server.control.request(listen(None)),
+        Response::Err(_)
+    ));
+    let approved = listen(Some(1 << 30));
+    let Response::UdpListening { port, .. } = server.control.request(approved.clone()) else {
+        panic!("approved UDP listener did not start")
+    };
+    assert!(matches!(server.control.request(approved), Response::Err(_)));
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let wait = Duration::from_secs(3);
+    let probes = udp::Probes::start(vec![address], &secret, wait, vec![]).unwrap();
+    let route = probes.first(&[address], Instant::now() + wait).unwrap();
+    let client = udp::Client::new(route, &secret, None, || true, || {}).unwrap();
+    let stream = client.connect().unwrap();
+    stream.set_read_deadline(Some(Instant::now() + wait));
+    let (reader, writer) = stream.split();
+    let mut reader = FrameReader::new(reader);
+    let mut writer = FrameWriter::new(writer, false);
+    writer
+        .write_msg(&Request::Hello {
+            compress: false,
+            debug: false,
+            token: vec![23; 16],
+            role: ConnectionRole::SourceWorker {
+                roots: roots.clone(),
+                send_budget: None,
+            },
+            number: None,
+            retire_udp: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        reader.read_msg::<Response>().unwrap(),
+        Response::HelloOk { .. }
+    ));
+    writer.write_msg(&read(Some(source.clone()), 8)).unwrap();
+    assert!(
+        matches!(reader.read_msg::<Response>().unwrap(), Response::Block { data, .. } if data == b"approved")
+    );
+    writer
+        .write_msg(&Request::Apply {
+            ops: vec![Op::Remove {
+                path: file.as_os_str().as_bytes().to_vec(),
+            }],
+        })
+        .unwrap();
+    assert!(matches!(
+        reader.read_msg::<Response>().unwrap(),
+        Response::Err(_)
+    ));
+    if replace {
+        // The coordinator cannot send Shutdown on the lost path. Keep both
+        // UDP halves open until the replacement has been admitted.
+        let (client, socket) = UnixStream::pair().unwrap();
+        let checker = Checker::Source {
+            authority: server.authority.clone(),
+            descriptors: server.session.clone(),
+        };
+        let thread = std::thread::spawn(move || {
+            serve(
+                socket.try_clone()?,
+                socket,
+                ServeSession {
+                    checker: Some(checker.clone()),
+                    ..ServeSession::new(checker.connection_session())
+                },
+            )
+        });
+        let mut replacement = Channel::new(client, thread);
+        let hello = replacement.request(Request::Hello {
+            compress: false,
+            debug: false,
+            token: vec![],
+            number: None,
+            role: ConnectionRole::SourceWorker {
+                roots,
+                send_budget: None,
+            },
+            retire_udp: true,
+        });
+        assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
+        assert!(
+            matches!(replacement.request(read(Some(source), 8)), Response::Block { data, .. } if data == b"approved")
+        );
+        replacement.shutdown();
+    }
+    server.control.shutdown();
+    assert_eq!(fs::read(file).unwrap(), b"approved");
+    assert!(!server.authority.is_open());
+}
+
+#[test]
 fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
     let temporary = crate::test_support::tempdir().unwrap();
     let file = temporary.path().join("file");
     fs::write(&file, b"approved").unwrap();
     let mut policy = source_policy(&file);
-    policy.tcp = crate::restricted::source::SourceTcpPolicy {
-        permission: crate::delegation::TcpPermission::Encrypted,
+    policy.transport = crate::restricted::source::SourceTransport {
+        permission: crate::delegation::DataPermission::Encrypted,
         port_lo: 0,
         port_hi: 0,
         congestion_control: None,
@@ -1084,6 +1214,7 @@ fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
                 send_budget: Some(budget),
             },
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(
@@ -1184,8 +1315,8 @@ fn approved_source_control_disconnect_revokes_tcp_while_control_response_is_busy
     let file = temporary.path().join("file");
     fs::write(&file, b"approved").unwrap();
     let mut policy = source_policy(&file);
-    policy.tcp = crate::restricted::source::SourceTcpPolicy {
-        permission: crate::delegation::TcpPermission::Encrypted,
+    policy.transport = crate::restricted::source::SourceTransport {
+        permission: crate::delegation::DataPermission::Encrypted,
         port_lo: 0,
         port_hi: 0,
         congestion_control: None,
@@ -1251,6 +1382,7 @@ fn approved_source_control_disconnect_revokes_tcp_while_control_response_is_busy
             token,
             role: role.clone(),
             number: None,
+            retire_udp: false,
         })
         .unwrap();
     assert!(matches!(

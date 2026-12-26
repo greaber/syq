@@ -44,7 +44,7 @@ for the exceptions.
 - OpenSSH 7.2 or newer on hostB, with a writable `~/.ssh/authorized_keys`.
 - Direct SSH connectivity from hostA to hostB; a `ProxyJump` or
   `ProxyCommand` in hostA's configuration is not used. Copies are faster when
-  hostA can also reach a TCP data port on hostB; see
+  hostA can also reach a TCP or UDP data port on hostB. See
   [Make TCP and UDP reachable](server-tuning.md#make-tcp-and-udp-reachable).
 - An existing parent directory for the destination.
 - A hostB login other than root.

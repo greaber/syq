@@ -795,6 +795,13 @@ mod tests {
     const NONE: f64 = f64::INFINITY;
     const ENDLESS: f64 = 1e15;
 
+    impl Comparison {
+        pub(in crate::conn) fn settle_for_test(&self, kind: Kind) {
+            self.state.lock().unwrap().stage = Stage::Settled(kind);
+            self.end_overdue(SETTLING);
+        }
+    }
+
     impl Connection {
         pub(in crate::conn) fn outdate(&self) {
             self.outdated.store(true, Ordering::Relaxed);

@@ -7475,7 +7475,7 @@ fn run_transfer(
             let link = roots[source_index].followed_link;
             results.emit_sources(link.into_iter().map(|(dev, ino)| {
                 let identity = (dev, ino, crate::sys::MODE_SYMLINK);
-                crate::native_rm::source_key(&src_root, b"", identity)
+                crate::native_rm::source_key(&src_root, b"", identity, Default::default())
             }));
         }
         let contents = src.copies_contents();
