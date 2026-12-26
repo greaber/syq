@@ -481,23 +481,19 @@ struct DeleteWalk<'a> {
 /// Then what a source put there under one name looks extra under another.
 #[derive(Default)]
 pub(super) struct Directories<'a> {
-    /// A name of each, by its device and inode number.
-    names: std::collections::HashMap<(u64, u64), &'a PathBytes>,
-    /// All names of those that have several.
-    several: std::collections::HashMap<(u64, u64), Vec<&'a PathBytes>>,
+    /// Each name, by the device and inode number of its directory, once `complete`.
+    names: Vec<((u64, u64), &'a PathBytes)>,
+    complete: bool,
+    /// All names of each that has several.
+    several: Vec<Vec<&'a PathBytes>>,
     /// Whether some have several names, and another number for each.
     unnumbered: bool,
-    complete: bool,
 }
 
 impl<'a> Directories<'a> {
     pub(super) fn note(&mut self, identity: (u64, u64), name: &'a PathBytes) {
-        let first = *self.names.entry(identity).or_insert(name);
-        if first != name {
-            let names = self.several.entry(identity).or_insert_with(|| vec![first]);
-            if !names.contains(&name) {
-                names.push(name);
-            }
+        if !self.complete {
+            self.names.push((identity, name));
         }
     }
 
@@ -514,20 +510,32 @@ impl<'a> Directories<'a> {
         }
         let claimed = claims.iter().filter(|(_, claim)| **claim == Claim::Dir);
         let claimed = claimed.map(|(name, _)| name);
-        let met = self.names.values().chain(self.several.values().flatten());
-        let met: std::collections::HashSet<_> = met.copied().collect();
-        let unmet = claimed.clone().chain([dst_root]);
-        let unmet: Vec<_> = unmet.filter(|name| !met.contains(name)).collect();
-        let paths = unmet.iter().copied().cloned().collect();
-        let found = inspect_destination_paths(conn, paths, "inspect the copy's directories")?;
-        for (name, entry) in unmet.into_iter().zip(found) {
-            if let Some(entry) = entry {
-                self.note((entry.dev, entry.ino), name);
-            }
+        let all = claimed
+            .clone()
+            .filter(|name| *name != dst_root)
+            .chain([dst_root]);
+        self.names.sort_unstable();
+        self.names.dedup();
+        // Usually the walks came across all of them.
+        if self.names.len() < all.clone().count() {
+            let met = self.names.iter().map(|(_, name)| *name);
+            let met: std::collections::HashSet<_> = met.collect();
+            let unmet: Vec<_> = all.filter(|name| !met.contains(name)).collect();
+            let paths = unmet.iter().copied().cloned().collect();
+            let found = inspect_destination_paths(conn, paths, "inspect the copy's directories")?;
+            let found = unmet.into_iter().zip(found);
+            let found = found.filter_map(|(name, entry)| entry.map(|it| ((it.dev, it.ino), name)));
+            self.names.extend(found);
+            self.names.sort_unstable();
         }
+        let one = self.names.chunk_by(|(one, _), (other, _)| one == other);
+        let several = one.filter(|names| names.len() > 1);
+        self.several = several
+            .map(|names| names.iter().map(|(_, name)| *name).collect())
+            .collect();
         let places = claimed.filter(|name| {
             super::directory_stream::parent_of(name).unwrap_or_default() == dst_root.as_slice()
-                && !self.several.values().flatten().any(|other| other == name)
+                && !self.several.iter().flatten().any(|other| other == name)
         });
         self.unnumbered = super::lookalikes::any_are_one(places, |names| {
             let sizes = [names.len() as u32];
@@ -545,17 +553,19 @@ impl<'a> Directories<'a> {
     ) -> std::collections::HashMap<PathBytes, Claim> {
         let mut claimed = std::collections::HashMap::new();
         let mut names = std::collections::HashMap::<&[u8], Vec<&[u8]>>::new();
-        for all in self.several.values() {
+        for all in &self.several {
             let all: Vec<_> = all.iter().map(|name| name.as_slice()).collect();
             names.extend(all.iter().map(|name| (*name, all.clone())));
         }
         for extra in walk.entries.iter().filter(|extra| extra.kind == Kind::Dir) {
             let identity = (extra.dev, extra.ino);
-            if let Some(name) = self.names.get(&identity) {
-                for name in self.several.get(&identity).unwrap_or(&vec![name]) {
-                    names.entry(name).or_default().push(&extra.path);
-                    names.entry(&extra.path).or_default().push(name);
-                }
+            let first = self.names.partition_point(|(other, _)| *other < identity);
+            let all = self.names[first..]
+                .iter()
+                .take_while(|(other, _)| *other == identity);
+            for (_, name) in all {
+                names.entry(name).or_default().push(&extra.path);
+                names.entry(&extra.path).or_default().push(name);
                 claimed.insert(extra.path.clone(), Claim::Dir);
             }
         }
