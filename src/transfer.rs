@@ -1459,10 +1459,15 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                         let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
-                        // Such a login does not run in this directory.
+                        // Such a login does not run in this directory. A script around
+                        // ssh gets none, and may change the directory itself.
                         if let Ok(directory) = std::env::current_dir() {
                             let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
-                            rsh.splice(1.., options);
+                            if options != rsh[1..]
+                                && crate::ssh_connect::is_openssh(rsh[0].as_ref())
+                            {
+                                rsh.splice(1.., options);
+                            }
                         }
                         Some(multiplexer)
                     };
