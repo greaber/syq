@@ -74,15 +74,16 @@ impl Session {
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         // Requests through a helper share its connection. The others each need
-        // one of their own.
-        let room = options
-            .gateway
-            .is_none()
-            .then(|| super::tuning::connection_room(files));
-        let ceiling = match controls.s3_requests {
-            // A number that the user set can use all files that may be open.
-            Some(_) => controls.s3_request_limit,
-            None => controls.s3_request_limit.into_iter().chain(room).min(),
+        // one of their own. A number that the user set, of requests or of parts
+        // for each object, can use all files that may be open.
+        let ceiling = if options.gateway.is_some() || controls.s3_requests.is_some() {
+            controls.s3_request_limit
+        } else {
+            let mut room = super::tuning::connection_room(files);
+            if !options.automatic_concurrency {
+                room = room.max(options.concurrency);
+            }
+            Some(room.min(controls.s3_request_limit.unwrap_or(usize::MAX)))
         };
         Ok(Self {
             source_version: SourceVersion::new(&options, authorization.is_some()),
