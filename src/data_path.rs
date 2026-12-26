@@ -17,7 +17,7 @@ pub(crate) struct PathFlags {
     /// Carry file data through this SSH host, or . for this machine. Repeat in source-to-destination order
     #[arg(long, value_name = "HOST")]
     data_via: Vec<String>,
-    /// Set transport=auto|tcp|ssh or bwlimit=RATE on one link, e.g. 'src->nearby,transport=tcp'. Use src and dst for the ends
+    /// Set transport=auto|tcp|udp|ssh or bwlimit=RATE on one link, e.g. 'src->nearby,transport=tcp'. Use src and dst for the ends
     #[arg(long, value_name = "FROM->TO,SETTING=VALUE,...")]
     link: Vec<String>,
 }
@@ -41,6 +41,7 @@ pub(crate) enum Transport {
     #[default]
     Auto,
     Tcp,
+    Udp,
     Ssh,
 }
 
@@ -166,6 +167,18 @@ impl PathFlags {
                 }
             }
         }
+        if path
+            .links
+            .iter()
+            .any(|link| link.transport == Transport::Udp)
+        {
+            ensure!(!args.no_tcp, "--no-tcp conflicts with transport=udp");
+            ensure!(!args.no_udp, "--no-udp conflicts with transport=udp");
+            ensure!(
+                args.tcp_congestion.is_none(),
+                "--tcp-congestion conflicts with transport=udp"
+            );
+        }
         if args.no_tcp {
             let last = path.via.len();
             for (index, link) in path.links.iter_mut().enumerate() {
@@ -241,8 +254,9 @@ impl PathFlags {
                         links[i].transport = match value {
                             "auto" => Transport::Auto,
                             "tcp" => Transport::Tcp,
+                            "udp" => Transport::Udp,
                             "ssh" => Transport::Ssh,
-                            _ => bail!("--link transport must be auto, tcp or ssh"),
+                            _ => bail!("--link transport must be auto, tcp, udp or ssh"),
                         };
                     }
                     "bwlimit" => {
@@ -594,6 +608,7 @@ impl DataPath {
             let transport = match link.transport {
                 Transport::Auto => "auto",
                 Transport::Tcp => "tcp",
+                Transport::Udp => "udp",
                 Transport::Ssh => "ssh",
             };
             words.push(format!(
@@ -665,6 +680,36 @@ mod tests {
     }
 
     #[test]
+    fn udp_is_only_for_encrypted_syq_links_that_allow_it() {
+        for option in [
+            "--no-udp",
+            "--no-tcp",
+            "--no-tcp-encryption",
+            "--tcp-congestion=cubic",
+        ] {
+            let words = [
+                "file",
+                "--to",
+                "target",
+                "--link",
+                "src->dst,transport=udp",
+                option,
+            ];
+            assert!(parse(&words).is_err(), "{option}");
+        }
+        for (src, dst, service, syq) in [
+            ("s3://bucket/set", "target", "src->nearby", "nearby->dst"),
+            ("origin", "s3://bucket/set", "nearby->dst", "src->nearby"),
+        ] {
+            let args = ["--from", src, "file", "--to", dst, "--data-via", "nearby"];
+            let with = |extra: &[&str]| parse(&[&args[..], extra].concat());
+            assert!(with(&["--link", &format!("{service},transport=udp")]).is_err());
+            assert!(with(&["--link", &format!("{syq},transport=udp")]).is_ok());
+            assert!(with(&["--no-udp"]).unwrap().no_udp);
+        }
+    }
+
+    #[test]
     fn the_source_machine_reconstructs_the_path_with_its_own_credentials() {
         let args = parse(&[
             "--from",
@@ -676,6 +721,8 @@ mod tests {
             "west",
             "--link",
             "alice@east:2022->west,transport=tcp,bwlimit=4M",
+            "--link",
+            "west->dst,transport=udp",
             "--to",
             "target",
             "--peer-auth=own-credentials",

@@ -106,7 +106,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--data-via <HOST>` | Carry file data through this SSH host, or . for this machine. Repeat in source-to-destination order |
-| `--link <FROM->TO,SETTING=VALUE,...>` | Set transport=auto\|tcp\|ssh or bwlimit=RATE on one link, e.g. 'src->nearby,transport=tcp'. Use src and dst for the ends |
+| `--link <FROM->TO,SETTING=VALUE,...>` | Set transport=auto\|tcp\|udp\|ssh or bwlimit=RATE on one link, e.g. 'src->nearby,transport=tcp'. Use src and dst for the ends |
 | `--no-compress` | Disable transport compression |
 | `--receiver-max-entries <N>` | Between two servers, refuse a restricted copy that would change more than N destination entries |
 | `--receiver-max-bytes <SIZE>` | Between two servers, refuse a restricted copy that would write more than SIZE bytes of file data |

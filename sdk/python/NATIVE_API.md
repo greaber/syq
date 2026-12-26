@@ -81,6 +81,13 @@ callback. Besides the shared arguments, it accepts the following;
 [Object storage](https://greaber.github.io/syq/object-storage.html) describe
 what they do.
 
+To [download one URL](https://greaber.github.io/syq/copy-files.html#download-a-url)
+to a local file, use `client.cp(url, as_="report.csv")` or
+`await client.cp(url, into="downloads")`. You can also pass the URL as
+`from_` without a source path. Use `resource_limits="bandwidth=10M"` to share
+a limit of 10 MiB/s across the download's connections. The run event lists
+only the local destination.
+
 | Options | Values / purpose |
 |---|---|
 | `from_`, `to` | SSH endpoint or `s3://BUCKET`; omitted means local. With one of each, [the server runs the copy](https://greaber.github.io/syq/object-storage.html#copy-between-a-server-and-a-bucket) and this machine signs its storage requests |
@@ -596,7 +603,7 @@ unsuccessful copy. Besides the common result fields below, it has:
 | `symlinks_created` | `int` | Symbolic links created |
 | `specials_created` | `int` | Special filesystem objects created |
 | `bytes_transferred` | `int` | File-content bytes transferred, not compressed network traffic |
-| `bytes_total_known` | `bool \| None` | For byte streams, whether the source length is known; otherwise `None` |
+| `bytes_total_known` | `bool \| None` | For byte streams and URL downloads, whether the source length is known. Otherwise `None` |
 | `bytes_unchanged` | `int` | Bytes not copied because the destination already had them: unchanged files and data reused inside transferred files |
 | `deletions_planned` | `int` or `None` | Entries selected for pruning; `None` without `prune` or `prune_before` |
 | `deletions_completed` | `int` or `None` | Entries pruned; `None` without pruning |

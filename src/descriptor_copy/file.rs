@@ -73,6 +73,7 @@ impl Session {
             Some(&mut slot.parents),
             ops,
             check_cancelled,
+            None,
         );
         if let Some(file) = file {
             slot.entries.insert(entry, file);
@@ -260,6 +261,7 @@ impl FileSession {
             Some(parents),
             ops,
             check_cancelled,
+            None,
         )? {
             anyhow::ensure!(
                 !matches!(item.action, Action::Put { .. }),
@@ -304,6 +306,7 @@ impl FileSession {
             None,
             ops,
             check_cancelled,
+            None,
         )?;
         Ok(outcome)
     }
@@ -424,6 +427,7 @@ impl FileSession {
         mut parents: Option<&mut parents::Parents>,
         ops: &mut crate::fsops::FsOps,
         check_cancelled: impl Fn() -> Result<()>,
+        local_outcome: Option<&mut StreamWrite>,
     ) -> Result<Response> {
         let result = (|| match operation {
             Operation::Batch(_) | Operation::Abort(_) => {
@@ -512,6 +516,16 @@ impl FileSession {
                 };
                 if *dry_run || skipped {
                     if *write && !skipped {
+                        if let Some(outcome) = local_outcome {
+                            let reason = match &selected {
+                                PinnedPath::Missing(_) => "destination_missing",
+                                PinnedPath::Leaf(leaf) if leaf.metadata().is_symlink() => {
+                                    "type_differs"
+                                }
+                                _ => "content_differs",
+                            };
+                            *outcome = StreamWrite::Preview { reason };
+                        }
                         if let Some(id) = placement.admission {
                             parents
                                 .context("missing stream admissions")?
@@ -588,6 +602,7 @@ impl FileSession {
                             same_contents(&stream.file, &existing)?,
                             "destination contents differ (--if-exists=error-if-different)"
                         );
+                        let mut kept_existing = true;
                         let base = destination
                             .source_meta
                             .clone()
@@ -645,7 +660,11 @@ impl FileSession {
                                     current.ino(),
                                     Some((current.ctime(), current.ctime_nsec() as u32)),
                                 )?;
+                                kept_existing = false;
                             }
+                        }
+                        if let Some(outcome) = local_outcome.filter(|_| kept_existing) {
+                            *outcome = StreamWrite::Unchanged(*size);
                         }
                         slot.take();
                         return Ok(Response::Ok);
@@ -722,7 +741,8 @@ impl FileSession {
 #[derive(Debug)]
 pub(crate) enum StreamWrite {
     Skipped,
-    Preview,
+    Preview { reason: &'static str },
+    Unchanged(u64),
     Written(u64),
 }
 
@@ -770,14 +790,18 @@ pub(crate) fn write_local_stream(
         metadata,
         source_meta,
     };
-    if let Response::DescriptorInspected { skipped, .. } =
-        FileSession::handle(&mut slot, &open, None, None, &mut ops, &check_cancelled)?
-    {
-        return Ok(if skipped {
-            StreamWrite::Skipped
-        } else {
-            StreamWrite::Preview
-        });
+    // Report the same entry the preview inspected, without a second path lookup.
+    let mut outcome = StreamWrite::Skipped;
+    if let Response::DescriptorInspected { .. } = FileSession::handle(
+        &mut slot,
+        &open,
+        None,
+        None,
+        &mut ops,
+        &check_cancelled,
+        Some(&mut outcome),
+    )? {
+        return Ok(outcome);
     }
     let stage = slot.as_mut().context("missing local download stage")?;
     // The replacement is a new file owned by this process. An existing
@@ -799,6 +823,7 @@ pub(crate) fn write_local_stream(
     let size = written?;
     let label = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
     crate::fsops::check_destination_writes(&stage.file, label)?;
+    outcome = StreamWrite::Written(size);
     FileSession::handle(
         &mut slot,
         &Operation::Finish { entry: 0, size },
@@ -806,8 +831,9 @@ pub(crate) fn write_local_stream(
         None,
         &mut ops,
         check_cancelled,
+        Some(&mut outcome),
     )?;
-    Ok(StreamWrite::Written(size))
+    Ok(outcome)
 }
 
 /// A destination's final metadata and the flags selecting it: `base`, with

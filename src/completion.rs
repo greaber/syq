@@ -1098,20 +1098,8 @@ impl<'a> CompletionContext<'a> {
         }
         if command == "cp" && self.http_source {
             // HTTP selects a single file and only supports local placement.
-            return crate::cli::placement_option(id).is_some()
-                || matches!(
-                    id,
-                    "dry_run"
-                        | "quiet"
-                        | "no_progress"
-                        | "verbose"
-                        | "if_exists"
-                        | "existing"
-                        | "follow_dst"
-                        | "help"
-                        | "help_all"
-                        | "version"
-                );
+            return crate::cli::http_copy_option(id)
+                || matches!(id, "help" | "help_all" | "version");
         }
         if matches!(command, "cp" | "mv") {
             return self.copy_option_allowed(id);

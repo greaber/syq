@@ -519,20 +519,41 @@ fn write_sparse_extents(path: &Path, total_len: u64, extents: &[(u64, &[u8])]) -
     expected
 }
 
+/// A remote shell that keeps what it passes on in `$WIRE_COUNT_DIR`. Like ssh, it ends
+/// with the command. A pipeline would not, and the copy would wait for it forever.
 pub(super) fn counting_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("counting-rsh");
     executable(
         &path,
-        br#"#!/bin/sh
-shift
-HOME="$FAKE_REMOTE_HOME"
-PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
-export HOME PATH
-unset SYQ_TEST_PLATFORM SYQ_TEST_CONFINED_SOCKET_NODES SSH_CONNECTION
-id="$$"
-in_file="$WIRE_COUNT_DIR/in-$id"
-out_file="$WIRE_COUNT_DIR/out-$id"
-tee "$in_file" | /bin/sh -c "$1" | tee "$out_file"
+        br#"#!/usr/bin/env python3
+import os, subprocess, sys, threading
+env = dict(os.environ, HOME=os.environ["FAKE_REMOTE_HOME"])
+env["PATH"] = os.environ.get("FAKE_REMOTE_BIN", "") + ":/usr/bin:/bin"
+for name in "SYQ_TEST_PLATFORM", "SYQ_TEST_CONFINED_SOCKET_NODES", "SSH_CONNECTION":
+    env.pop(name, None)
+wires = {name: open(f"{env['WIRE_COUNT_DIR']}/{name}-{os.getpid()}", "wb")
+         for name in ("in", "out")}
+command = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], env=env,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def relay(name, source, sink):
+    try:
+        while data := source.read1(1 << 16):
+            for to in wires[name], sink:
+                to.write(data)
+                to.flush()
+        sink.close()
+    except Exception as error:
+        if name == "in" and isinstance(error, BrokenPipeError):
+            return  # The command has ended first.
+        # One direction alone would leave the other end waiting.
+        try:
+            print("counting-rsh:", name, error, file=sys.stderr, flush=True)
+        finally:
+            command.kill()
+            os._exit(1)
+threading.Thread(target=relay, args=("in", sys.stdin.buffer, command.stdin), daemon=True).start()
+relay("out", command.stdout, sys.stdout.buffer)
+os._exit(command.wait() & 255)
 "#,
     );
     path

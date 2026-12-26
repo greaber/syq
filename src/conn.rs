@@ -33,6 +33,8 @@ mod blocked_port;
 mod kept_login;
 mod mark;
 mod opening;
+mod path;
+pub(crate) use path::{path_connection, PathConnection};
 mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
@@ -5103,6 +5105,26 @@ impl RemoteSpec {
         parse_ssh_destination(config.text()).or(Some(reached_as_named))
     }
 
+    /// Tell `budget` where SSH reaches the endpoint, if its login goes straight there. Looking
+    /// up the name can take long, so nobody waits for it.
+    pub(crate) fn tell_where_ssh_goes(
+        &self,
+        budget: &std::sync::Arc<crate::bwlimit::transport::Budget>,
+    ) {
+        use std::net::ToSocketAddrs as _;
+        let (connections, budget) = (self.connections.clone(), budget.clone());
+        let tell = move || {
+            let (host, mut there) = connections.destination().unwrap_or_default();
+            if there.is_empty() && !host.is_empty() {
+                let found = (host, 0).to_socket_addrs().into_iter().flatten();
+                there = found.map(|there| there.ip()).collect();
+            }
+            budget.sends_to(there);
+        };
+        let thread = std::thread::Builder::new().name("syq-nice-way".into());
+        let _ = thread.spawn(tell);
+    }
+
     /// This machine's SSH configuration for the endpoint, read without
     /// opening a connection.
     pub(crate) fn ssh_config(
@@ -5373,6 +5395,14 @@ impl RemoteSpec {
                     }
                     (None, None) => None,
                 };
+            if let (Some(pacing), Some(socket)) = (&transport.pacing, &transport.data_socket) {
+                if !pacing.remote_sender && pacing.budget.looks_at_interface() {
+                    pacing.budget.sends_to(socket.peer());
+                    if let Some(stream) = socket.tcp() {
+                        keep_little_unsent(stream);
+                    }
+                }
+            }
             let output = paced_output(
                 transport.writer,
                 closed,
@@ -5559,15 +5589,6 @@ pub(crate) fn path_candidates(
     RemoteSpec::data_candidates(advertised, target.as_ref())
 }
 
-pub(crate) fn path_connection(candidates: Vec<TcpCandidate>, port: u16) -> Result<TcpStream> {
-    let probed = probe_candidates(candidates, port, TCP_PROBE_CEILING, false, None)?;
-    probed
-        .candidates
-        .iter()
-        .find_map(|candidate| probed.tested.take(&candidate.address))
-        .context("no reachable TCP address for the selected data link")
-}
-
 /// Whether each of these addresses answers on `port` within `wait`, if it is
 /// asked `again` when no answer comes (`probe_address`), and which ones answer
 /// over UDP as well if there is a listener.
@@ -5598,16 +5619,14 @@ fn probe_candidates(
         let Some((listener, udp::Choice::Open(probes), asked, _)) = &udp else {
             return;
         };
-        // TCP would have been answered as well by now, or nearly so.
-        let (probes, asked, grace) = (probes.clone(), asked.clone(), listener.grace());
-        let shortest = listener.shortest();
-        let _ = std::thread::Builder::new().spawn(move || {
-            let route = probes.first(&asked, std::time::Instant::now() + wait);
-            if route.is_some_and(|route| route.round_trip >= shortest) {
-                std::thread::sleep(grace);
-                let _ = tx.send(Found::Udp);
-            }
-        });
+        signal_udp(
+            tx,
+            probes,
+            asked,
+            listener.shortest(),
+            wait,
+            listener.grace(),
+        );
     };
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
     let chosen = select_tcp_candidates(candidates.clone());
@@ -5658,6 +5677,26 @@ fn probe_candidates(
         slow_udp,
         udp,
     })
+}
+
+/// Stop waiting for silently dropped TCP probes once an eligible UDP path
+/// answers. Allow for a TCP response already on its way.
+fn signal_udp(
+    tx: std::sync::mpsc::Sender<Found>,
+    probes: &std::sync::Arc<syq_proto::udp::Probes>,
+    asked: &[SocketAddr],
+    shortest: std::time::Duration,
+    wait: std::time::Duration,
+    grace: std::time::Duration,
+) {
+    let (probes, asked) = (probes.clone(), asked.to_vec());
+    let _ = std::thread::Builder::new().spawn(move || {
+        let route = probes.first(&asked, std::time::Instant::now() + wait);
+        if route.is_some_and(|route| route.round_trip >= shortest) {
+            std::thread::sleep(grace);
+            let _ = tx.send(Found::Udp);
+        }
+    });
 }
 
 /// This copy sends its data over SSH, after a short wait. Find out meanwhile
@@ -6130,7 +6169,7 @@ fn collect_probe_results(
 }
 
 /// Whether a listener that may use the `requested` ports can have this one.
-fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
+pub(crate) fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
     // (0, 0) asks the operating system to allocate an ephemeral port.
     port != 0 && (requested == (0, 0) || (requested.0..=requested.1).contains(&port))
 }

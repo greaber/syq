@@ -2,6 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import signal
@@ -224,12 +225,12 @@ class Source(BaseHTTPRequestHandler):
             self.server.release.wait(50)
 
 
-def command(binary, directory, server, name, target):
+def command(binary, directory, server, name, target, *options):
     env = {**os.environ, 'SYQ_NO_UPDATE_CHECK': '1', 'XDG_CACHE_HOME': str(directory / 'cache'),
            'NO_PROXY': '*', 'no_proxy': '*'}
     if name in RENEWALS:
         env['SYQ_TEST_HTTP_LINK_LASTS_MS'] = '0'
-    process = subprocess.Popen([binary, 'cp', f'http://127.0.0.1:{server.server_port}/{name}', '--as', target],
+    process = subprocess.Popen([binary, 'cp', f'http://127.0.0.1:{server.server_port}/{name}', '--as', target, *options],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     return process
 
@@ -238,24 +239,34 @@ def download(binary, directory, server, name, error=None):
     target = directory / name
     target.write_bytes(b'keep this file')
     began = time.monotonic()
-    process = command(binary, directory, server, name + QUERIES.get(name, ''), target)
+    options = ['--results-fd=1']
+    if name == 'capped':
+        options.append('--resource-limits=bandwidth=12M')
+    process = command(binary, directory, server, name + QUERIES.get(name, ''), target, *options)
     try:
         output = process.communicate(timeout=60)
     finally:
         process.kill()
+    events = [json.loads(line) for line in output[0].splitlines()]
+    [operation] = [r for r in events if r['type'] == 'operation_result']
+    assert events[-1]['type'] == 'result' and events[-1]['exit_code'] == process.returncode
+    assert 'sig=' not in output[0] + output[1]
     if error is None:
         assert process.returncode == 0, (name, output)
         assert target.read_bytes() == CONTENT, f'{name}: wrong content'
+        assert operation['disposition'] == 'succeeded' and operation['bytes'] == SIZE
+        assert events[-1]['bytes_transferred'] == SIZE and events[-1]['files_transferred'] == 1
     else:
         assert process.returncode != 0 and error in output[1], (name, output)
         assert target.read_bytes() == b'keep this file', name
+        assert operation['disposition'] == 'failed' and events[-1]['files_transferred'] == 0
     ranged = [seen for seen in server.seen[name] if seen[2]]
     whole = [seen for seen in server.seen[name] if not seen[2]]
     return whole, ranged, time.monotonic() - began
 
 
 def check(binary, directory, server):
-    names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'resigned',
+    names = ['plain', 'dated', 'capped', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'resigned',
              'overlong', 'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
              'weak', 'unversioned', 'fresh', 'unannounced']
     # Only a debug build asks for a new link again within ten seconds.
@@ -272,6 +283,8 @@ def check(binary, directory, server):
     for name in ('plain', 'dated'):
         whole, ranged, _ = results[name]
         assert len(whole) == 1 and len(ranged) >= 2, (name, whole, ranged)
+    whole, ranged, took = results['capped']
+    assert len(whole) == 1 and ranged and took >= SIZE / (12 * MIB) - 0.15, results['capped']
     # Connections serve several requests, though a busy machine can end one of
     # these downloads before any has to.
     reused = [len({client for _, client, _ in results[name][1]}) < len(results[name][1])

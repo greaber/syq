@@ -122,6 +122,15 @@ def data_paths(root, prefix):
     assert lab.remote('source', f'cat {REMOTE}/routed/sub/small') == 'small\n'
     assert lab.remote('source', f'sha256sum {REMOTE}/routed/large').split()[0] == hashlib.sha256(PAYLOAD).hexdigest()
 
+    print('case: a UDP link to the storage helper in both directions', flush=True)
+    key = prefix + '/udp'
+    syq(['--from', 'source', REMOTE + '/dataset/sub/small', '--data-via', 'destination',
+         '--link', 'src->destination,transport=udp', '--to', 's3://' + BUCKET, '--as', key])
+    assert checks.request('GET', key)[1] == b'small\n'
+    syq(['--from', 's3://' + BUCKET, key, '--data-via', 'destination',
+         '--link', 'destination->dst,transport=udp', '--to', 'source', '--as', REMOTE + '/udp'])
+    assert lab.remote('source', f'cat {REMOTE}/udp') == 'small\n'
+
     print('case: an SSH-only link through the invoking machine', flush=True)
     syq(['--from', 'source', REMOTE + '/dataset/sub/small', '--data-via', '.', '--no-tcp',
          '--to', 's3://' + BUCKET, '--as', prefix + '/through-ssh'])
