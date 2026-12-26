@@ -656,7 +656,10 @@ def pruned_places(s3):
         rm -rf folded; mkdir folded
         [ "$1" = plain ] || mount -t tmpfs -o casefold tmpfs folded; shift
         mkdir folded/d && { chattr +F folded/d 2>/dev/null; : >folded/d/x; [ -e folded/d/X ] && echo folds >&2; rm folded/d/x; }
-        while [ "$1" != -- ]; do mkdir -p "$(dirname "folded/d/$1")"; : >"folded/d/$1"; shift; done; shift
+        while [ "$1" != -- ]; do
+            mkdir -p "$(dirname "folded/d/$1")"
+            case $1 in *=*) ln "folded/d/${1#*=}" "folded/d/${1%%=*}" ;; *) : >"folded/d/$1" ;; esac; shift
+        done; shift
         for run in 1 2; do "$@" >&2 || echo "failed"; (cd folded/d; find . -type f | sort); echo "run $run"; done
     """
     inside = ['unshare', '--user', '--map-root-user', '--mount']
@@ -669,6 +672,12 @@ def pruned_places(s3):
         (('x/k/one', 'in/X/K/two'), ('X/old',), ('x', '--srcs-in', 'in'), ('X/K/two', 'x/k/one')),
         # Contents that go to one place are no two spellings of it.
         (('other/foo', 'more/bar'), ('FOO', 'old'), ('--srcs-in', 'other', '--srcs-in', 'more'), ('bar', 'foo')),
+        # What is not copied would be beneath a file, which says nothing about the rest.
+        (('k/new', 'k/parent/file'), ('k/parent', 'k/old'), ('--where', 'src.size < 9B', 'k'), ('k/new', 'k/parent')),
+        # Another link of an ignored file is extra. But all that is in an ignored directory stays.
+        (('k/new',), ('k/keep', 'k/extra=k/keep'), ('--ignore=keep', 'k'), ('k/keep', 'k/new')),
+        (('live/new', 'in/other'), ('Live/old',), ('--ignore=/Live/', 'live', '--srcs-in', 'in'),
+         ('Live/old', 'live/new', 'other')),
     ):
         for mode in ['plain', *(['folded'] if folds else [])]:
             for option in ('--prune', '--prune-before'):

@@ -65,7 +65,7 @@ fn keep_other_spellings(
     let mut same = Vec::new();
     for claim in plan.claimed_paths().filter(unseen) {
         if let Some(extras) = extras.get(&alike.path(claim)) {
-            if metadata_optional(root, &RelativePath::new(claim)?)?.is_some() {
+            if claimed_entry(root, claim)?.is_some() {
                 let shields = plan.shields(claim);
                 same.extend(extras.iter().map(|path| (*path, shields)));
             }
@@ -349,7 +349,10 @@ impl Engine {
                     if prune::recovery(&path) || plan.ignores(&path, directory, matcher.as_ref()) {
                         self.kept_recovery(&path);
                         plan.protect(&path);
-                        note(&mut identities, &meta, true);
+                        // Not that of a file: other links of it are extra.
+                        if directory {
+                            note(&mut identities, &meta, true);
+                        }
                         continue;
                     }
                     if directory {
@@ -461,21 +464,24 @@ impl Engine {
                 }
             }
         }
+        // Then nothing can go, and no claim has to be looked up.
+        if local.is_some() && found.iter().all(|c| plan.keeps(&c.path)) {
+            return Ok((Vec::new(), unwritable, before));
+        }
         // Claims that the walk did not come across can still have aliases there.
         if let Some((dst, _)) = local {
             for path in plan.claimed_paths().filter(|path| !seen.contains(*path)) {
-                if let Some(meta) = metadata_optional(&dst.root, &RelativePath::new(path)?)? {
+                if let Some(meta) = claimed_entry(&dst.root, path)? {
                     note(&mut identities, &meta, plan.shields(path));
                 }
             }
         }
         for c in &found {
-            if !plan.keeps(&c.path) {
-                match c.identity.and_then(|identity| identities.get(&identity)) {
-                    Some(true) => plan.protect(&c.path),
-                    Some(false) => plan.claim(&c.path),
-                    None => {}
-                }
+            match c.identity.and_then(|identity| identities.get(&identity)) {
+                // Also where a source has it under this name.
+                Some(true) => plan.protect(&c.path),
+                Some(false) if !plan.keeps(&c.path) => plan.claim(&c.path),
+                _ => {}
             }
         }
         if let Some((dst, _)) = local {
@@ -723,6 +729,15 @@ impl Engine {
 }
 
 // Missing ancestors are expected for dry runs and --only-existing copies.
+/// What a claim leads to, if anything: it can be beneath what is no directory here.
+fn claimed_entry(root: &Root, path: &[u8]) -> Result<Option<RootMetadata>> {
+    let found = metadata_optional(root, &RelativePath::new(path)?);
+    found.or_else(|error| match error.downcast_ref::<std::io::Error>() {
+        Some(cause) if cause.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+        _ => Err(error),
+    })
+}
+
 pub(super) fn metadata_optional(root: &Root, path: &RelativePath) -> Result<Option<RootMetadata>> {
     match root.metadata_optional(path) {
         Err(error)
