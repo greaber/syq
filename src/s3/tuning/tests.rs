@@ -2432,70 +2432,82 @@ async fn many_callbacks_grow_quickly_then_probe_above_a_thousand_requests() {
     assert_eq!((fixed.limit(), fixed.capacity()), (3, 3));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_full_callback_batch_can_use_a_distant_http2_service_right_away() {
+async fn opening_callbacks(
+    budget: &Arc<Budget>,
+    round: u64,
+    elapsed: u64,
+    small: usize,
+    retry: bool,
+) {
     let ms = Duration::from_millis;
-    for (round, elapsed, bytes, ceiling, helper, active, expected) in [
-        (150, 450, Some(4096), 4096, None, 64, 1024),
-        (150, 450, Some(4096), 300, None, 64, 300),
-        (150, 450, Some(4096), 17, None, 17, 17),
-        (150, 450, Some(4096), 4096, Some(500), 64, 64),
-        (1, 3, Some(4096), 4096, None, 64, 64),
-        (150, 800, Some(4096), 4096, None, 64, 64),
-        (150, 450, Some(4096), 4096, None, 32, 64),
-        (150, 450, None, 4096, None, 64, 64),
-        (150, 450, Some(PATH_BUFFER), 4096, None, 64, 64),
+    let mut batch = Vec::new();
+    for _ in 0..budget.limit() {
+        batch.push(budget.acquire().await);
+    }
+    tokio::time::advance(ms(elapsed)).await;
+    for (i, mut request) in batch.into_iter().enumerate() {
+        request
+            .run(async {
+                sends("PUT");
+                assert!(!callback_retry());
+                if i < small {
+                    short_callback(None);
+                    if retry {
+                        sends("PUT");
+                        assert!(callback_retry());
+                    }
+                    // Even a transport reporting another HTTP/2 connection
+                    // on a retry cannot give the batch a fast start.
+                    if i < 8 {
+                        short_callback(Some(ms(round)));
+                    }
+                }
+            })
+            .await;
+        answer(&request, 200);
+        request.completed(if i < small { 4096 } else { 15 * 1024 });
+        drop(request);
+        if i == 0 {
+            assert!(budget.limit() <= OBJECT_PARTS);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_busy_batch_of_short_callbacks_to_a_distant_http2_service_can_jump() {
+    for (round, elapsed, small, retry, ceiling, helper, expected) in [
+        (150, 450, 64, false, 4096, None, 1024),
+        (150, 450, 64, false, 300, None, 300),
+        (150, 450, 64, false, 17, None, 17),
+        (150, 450, 64, false, 4096, Some(500), 128),
+        (1, 3, 64, false, 4096, None, 64),
+        (150, 800, 64, false, 4096, None, 128),
+        (150, 450, 9, false, 4096, None, 128),
+        (150, 450, 64, true, 4096, None, 128),
     ] {
         let budget = new_budget(None, Some(ceiling));
         budget.configure_callbacks(4096, helper);
-        let mut batch = Vec::new();
-        for _ in 0..active {
-            batch.push(budget.acquire().await);
-        }
-        let mut first = batch.pop().unwrap();
-        tokio::time::advance(ms(elapsed)).await;
-        first.run(async { callback_connection(ms(round)) }).await;
-        answer(&first, 200);
-        if let Some(size) = bytes {
-            first.completed(size);
-        }
-        drop(first);
+        opening_callbacks(&budget, round, elapsed, small, retry).await;
         assert_eq!(
             budget.limit(),
             expected,
-            "{round} {elapsed} {bytes:?} {ceiling} {helper:?} {active}"
+            "{round} {elapsed} {small} {retry} {ceiling} {helper:?}"
         );
         assert_eq!(budget.room(), expected);
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_retry_or_another_requests_refusal_prevents_a_callback_jump() {
-    for refused in [false, true] {
-        let budget = new_budget(None, None);
-        budget.configure_callbacks(4096, None);
-        let mut batch = Vec::new();
-        for _ in 0..budget.limit() {
-            batch.push(budget.acquire().await);
-        }
-        tokio::time::advance(Duration::from_millis(450)).await;
-        let mut first = batch.pop().unwrap();
-        first
-            .run(async {
-                sends("PUT");
-                callback_connection(Duration::from_millis(150));
-                if refused {
-                    answer(&batch[0], 503);
-                } else {
-                    sends("PUT");
-                }
-            })
-            .await;
-        answer(&first, 200);
-        first.completed(4096);
-        drop(first);
-        assert!(budget.limit() <= OBJECT_PARTS);
+async fn a_callback_jump_to_the_ceiling_is_undone_when_the_service_just_queues() {
+    let budget = new_budget(None, Some(300));
+    budget.configure_callbacks(4096, None);
+    opening_callbacks(&budget, 150, 450, 64, false).await;
+    assert_eq!(budget.limit(), 300);
+    // 300 requests take as long as five batches of 64. No 429 or 503.
+    for _ in 0..2 {
+        callback_wave(&budget, Duration::from_millis(2250)).await;
     }
+    assert_eq!(budget.limit(), OBJECT_PARTS);
 }
 
 async fn callback_wave(budget: &Arc<Budget>, elapsed: Duration) {

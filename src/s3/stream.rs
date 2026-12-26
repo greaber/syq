@@ -879,11 +879,7 @@ async fn upload(
                             .config_override(client::upload_config())
                             .disable_payload_signing()
                             .send();
-                        Ok(if batched {
-                            client::callback_request(put).await
-                        } else {
-                            put.await
-                        })
+                        Ok(client::callback_request(batched, put).await)
                     }
                 },
             )
@@ -1360,13 +1356,16 @@ async fn download(
     {
         let share = plan.session.window.enter();
         let room = share.room(SHORT as u64).await?;
-        let part = client::callback_request(read_part(
-            client,
-            plan,
-            Object::First(&mut prepared),
-            0..SHORT as u64,
-            room,
-        ))
+        let part = client::callback_request(
+            true,
+            read_part(
+                client,
+                plan,
+                Object::First(&mut prepared),
+                0..SHORT as u64,
+                room,
+            ),
+        )
         .await?;
         // Release part memory before waiting for a callback. All the
         // callback slots might belong to uploads waiting for that memory.
@@ -1433,12 +1432,14 @@ async fn download(
         let share = plan.session.window.enter();
         // One reusable buffer size for small objects of every length.
         let room = share.room(SHORT as u64).await?;
-        let part =
-            client::callback_request(read_part(client, plan, Object::Known(&head), 0..size, room))
-                .await?;
+        let part = client::callback_request(
+            true,
+            read_part(client, plan, Object::Known(&head), 0..size, room),
+        )
+        .await?;
         prefix = Bytes::copy_from_slice(&part);
     }
-    let _slot = match callback {
+    let slot = match callback {
         Some(callback) => callback.admit().await,
         None => None,
     };
@@ -1515,8 +1516,12 @@ async fn download(
                 let start = next * part_size;
                 let range = start.max(offset)..start + part_size.min(size - start);
                 let (index, room) = (next, room?);
+                // With a fixed callback limit the application has already
+                // been admitted. Its first small GET can still share a socket.
+                let batched = slot.is_some() && range.start == 0 && range.end <= SHORT as u64;
                 let part = read_part(client, plan, Object::Known(&head), range, room);
-                reads.push(share.ask(part.map_ok(move |part| (index, part))));
+                let read = client::callback_request(batched, part);
+                reads.push(share.ask(read.map_ok(move |part| (index, part))));
                 next += 1;
             }
             Some(part) = reads.next(), if !reads.is_empty() => {

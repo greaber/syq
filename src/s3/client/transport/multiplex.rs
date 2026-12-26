@@ -34,7 +34,7 @@ const IDLE: Duration = Duration::from_secs(90);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
-    static CALLBACK: ();
+    static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
     static HTTP1: (Authority, Mutex<Option<Box<Stream>>>);
@@ -55,12 +55,15 @@ pub(super) fn small_object() -> bool {
 
 /// A batch can share connections for a buffered PUT or a bounded first
 /// GET, even before the callback knows the size of the whole object.
-pub(in crate::s3) fn callback_request<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    CALLBACK.scope((), call)
+pub(in crate::s3) fn callback_request<F: Future>(
+    batched: bool,
+    call: F,
+) -> impl Future<Output = F::Output> {
+    CALLBACK.scope(batched, call)
 }
 
 pub(super) fn callback() -> bool {
-    CALLBACK.try_with(|()| ()).is_ok()
+    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::callback_retry()
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -336,6 +339,9 @@ impl Pools {
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
         if !eligible(request) {
             return None;
+        }
+        if callback() {
+            crate::s3::tuning::short_callback(None);
         }
         let authority = request.uri().authority()?;
         let origin = self
@@ -620,7 +626,7 @@ impl Turn {
                 && socket.sender.current_max_send_streams()
                     >= crate::s3::tuning::PIPELINE_REQUESTS.isqrt()
         }) {
-            crate::s3::tuning::callback_connection(round);
+            crate::s3::tuning::short_callback(Some(round));
         }
         socket.responded.store(true, Relaxed);
         // For HEAD, Content-Length describes the object to compare.

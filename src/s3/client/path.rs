@@ -588,7 +588,7 @@ pub(crate) fn serve(
                             let send = async { transport.send(request, pool).await };
                             let reply = match pool {
                                 Pool::Small => transport::whole_object(0, send).await,
-                                Pool::Callback => transport::callback_request(send).await,
+                                Pool::Callback => transport::callback_request(true, send).await,
                                 _ => send.await,
                             };
                             let status = reply.as_ref().ok().map(|r| r.status().as_u16());

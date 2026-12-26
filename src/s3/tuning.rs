@@ -768,6 +768,9 @@ struct Window {
     completed: usize,
     /// Small reads that shared a connection with another request.
     shared_reads: usize,
+    /// Successful short callbacks and the connections they established.
+    callbacks: usize,
+    callback_connections: usize,
     /// The finished requests' response times, in seconds.
     responses: f64,
     /// The share of `area` accounted for by released slots, in seconds.
@@ -787,6 +790,8 @@ impl Window {
             work: 0,
             completed: 0,
             shared_reads: 0,
+            callbacks: 0,
+            callback_connections: 0,
             responses: 0.0,
             covered: 0.0,
             response: Duration::ZERO,
@@ -799,6 +804,8 @@ impl Window {
         self.work = 0;
         self.completed = 0;
         self.shared_reads = 0;
+        self.callbacks = 0;
+        self.callback_connections = 0;
         self.responses = 0.0;
         self.covered = 0.0;
     }
@@ -1013,28 +1020,6 @@ impl State {
         if control.opening.is_some() {
             return;
         }
-        // A callback batch has no listing to tell how far away storage
-        // is. A successful request in about three round trips (TCP, TLS,
-        // request) on a new shared connection supplies that evidence.
-        // Only raise the initial limit. Later windows, refusals and
-        // retries still decide how much work the service can take.
-        let start = control.callback_start.min(control.max);
-        if start > limit
-            && self.active + 1 >= limit - limit / 8
-            && place.generation == self.generation
-            // A full prefix can be the start of a large transfer.
-            && permit.bytes.is_some_and(|bytes| bytes <= FIRST_TRIP)
-            && place.callback_round.is_some_and(|round| {
-                round >= HIGH_LATENCY && now.saturating_duration_since(started) <= 4 * round
-            })
-            && control.policy.reference.is_none()
-            && control.policy.growth == Growth::Double
-            && !control.policy.throttled
-        {
-            control.callback_start = 0;
-            self.changed(start, now);
-            return;
-        }
         let window = &mut control.window;
         let Some(start) = window.release(started, now) else {
             return;
@@ -1044,6 +1029,22 @@ impl State {
         }
         window.completed += 1;
         window.shared_reads += usize::from(place.shared_read && permit.bytes.is_some());
+        // Count only accepted, complete short bodies. The first 16 KiB
+        // of a larger object can use the same GET as a short callback.
+        if control.callback_start > 0
+            && place.generation == self.generation
+            && permit.bytes.is_some_and(|bytes| bytes <= FIRST_TRIP)
+        {
+            if let Callback::Short(connection) = place.callback {
+                window.callbacks += 1;
+                // TCP, TLS and the request normally take three round trips.
+                if connection.is_some_and(|round| {
+                    round >= HIGH_LATENCY && now.saturating_duration_since(started) <= 4 * round
+                }) {
+                    window.callback_connections += 1;
+                }
+            }
+        }
         window.responses += now.saturating_duration_since(started).as_secs_f64();
         // Score both sides of each change alike. A failed body still
         // counts towards the time spent.
@@ -1090,7 +1091,19 @@ impl State {
                     && files != u64::MAX
                     && files >= 8 * limit as u64
             });
-        let after = control.policy.decide(limit, max, sample, sharing);
+        // No listing preceded these requests. Let the first full window
+        // establish both the mix of objects and a rate to return to if a
+        // larger step fails to pay. Require more than a single HTTP/2 probe.
+        let start_limit = std::mem::take(&mut control.callback_start);
+        let mut after = control.policy.decide(limit, max, sample, sharing);
+        if after > limit
+            && start_limit > after
+            && control.policy.growth == Growth::Double
+            && window.callbacks >= window.completed - window.completed / 8
+            && window.callback_connections >= 2
+        {
+            after = start_limit.min(max);
+        }
         super::diagnostics::request_window(
             limit,
             after,
@@ -1320,6 +1333,16 @@ struct Turn {
     /// Wakes the refused request when it gets a slot.
     granted: Notify,
 }
+/// The same permit spans SDK attempts, body retries and checksum fallbacks.
+#[derive(Clone, Copy)]
+enum Callback {
+    Unsent,
+    Sent,
+    /// A request eligible for multiplexing. A new HTTP/2 connection
+    /// with enough stream capacity supplies its measured round trip.
+    Short(Option<Duration>),
+    Retried,
+}
 struct Place {
     status: Status,
     /// The generation it was last sent in, and when it was sent or refused.
@@ -1329,7 +1352,7 @@ struct Place {
     /// of its own.
     accepted: bool,
     shared_read: bool,
-    callback_round: Option<Duration>,
+    callback: Callback,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1374,7 +1397,10 @@ pub(super) fn sends(method: &str) {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
         place.shared_read = false;
-        place.callback_round = None;
+        place.callback = match place.callback {
+            Callback::Unsent => Callback::Sent,
+            _ => Callback::Retried,
+        };
     });
 }
 
@@ -1383,10 +1409,21 @@ pub(super) fn shared_read() {
     let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().shared_read = true);
 }
 
-/// This attempt opened an HTTP/2 connection for a short callback.
-/// Wait for the caller to accept the complete body before using it.
-pub(super) fn callback_connection(round: Duration) {
-    let _ = CURRENT.try_with(|turn| turn.place.lock().unwrap().callback_round = Some(round));
+pub(super) fn callback_retry() -> bool {
+    CURRENT
+        .try_with(|turn| matches!(turn.place.lock().unwrap().callback, Callback::Retried))
+        .unwrap_or(false)
+}
+
+/// This request can share a connection even if the pool sends it over
+/// HTTP/1.1 while other connections are negotiating the protocol.
+pub(super) fn short_callback(round: Option<Duration>) {
+    let _ = CURRENT.try_with(|turn| {
+        let mut place = turn.place.lock().unwrap();
+        if !matches!(place.callback, Callback::Retried) {
+            place.callback = Callback::Short(round);
+        }
+    });
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1465,6 +1502,13 @@ impl Permit {
     #[cfg(test)]
     pub fn shared_read(&self) -> bool {
         self.turn.place.lock().unwrap().shared_read
+    }
+    #[cfg(test)]
+    pub fn callback_connection(&self) -> bool {
+        matches!(
+            self.turn.place.lock().unwrap().callback,
+            Callback::Short(Some(_))
+        )
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1876,7 +1920,7 @@ impl Budget {
             since: now,
             accepted: false,
             shared_read: false,
-            callback_round: None,
+            callback: Callback::Unsent,
             refusals: 0,
             apart: None,
             kind: Default::default(),

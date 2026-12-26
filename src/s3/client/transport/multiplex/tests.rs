@@ -80,6 +80,12 @@ impl Peer {
                         ));
                         let answers = answers.clone();
                         tokio::spawn(async move {
+                            let prefix = request.headers().get("range");
+                            if let Some(range) = prefix {
+                                assert_eq!(request.method(), Method::GET);
+                                assert_eq!(range, "bytes=0-16383");
+                            }
+                            let prefix = prefix.is_some();
                             let mut body = request.into_body();
                             let mut data = Vec::new();
                             while let Some(frame) = body.data().await {
@@ -87,10 +93,15 @@ impl Peer {
                                 body.flow_control().release_capacity(frame.len()).unwrap();
                                 data.extend_from_slice(&frame);
                             }
-                            let response = http::Response::builder()
-                                .header("socket", id)
-                                .body(())
-                                .unwrap();
+                            let mut response = http::Response::builder().header("socket", id);
+                            if prefix {
+                                data.extend_from_slice(b"read");
+                                response = response
+                                    .status(206)
+                                    .header("content-length", 4)
+                                    .header("content-range", "bytes 0-3/4");
+                            }
+                            let response = response.body(()).unwrap();
                             let Ok(mut send) = respond.send_response(response, false) else {
                                 // The client may have cancelled before headers.
                                 return;
@@ -564,7 +575,7 @@ async fn only_the_bounded_callback_prefix_can_share_a_ranged_get() {
     };
     let full = format!("bytes=0-{}", crate::descriptor_copy::batch::BYTES - 1);
     assert!(!eligible(&range(&full)));
-    callback_request(async {
+    callback_request(true, async {
         assert!(eligible(&range(&full)));
         assert!(eligible(&range("bytes=0-0")));
         assert!(!eligible(
@@ -604,7 +615,7 @@ async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
             .unwrap()
     };
     assert!(pools.choose(&put(4096)).is_none());
-    callback_request(async {
+    callback_request(true, async {
         assert!(pools.choose(&put(0)).is_none());
         assert!(pools.choose(&put(SMALL + 1)).is_none());
         let turns = (0..64)
@@ -617,6 +628,69 @@ async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
 }
 
 #[tokio::test]
+async fn only_a_callback_opening_with_room_for_the_burst_informs_startup() {
+    use crate::s3::tuning;
+    for (streams, enough) in [(31, false), (32, true)] {
+        let peer = Peer::start(streams).await;
+        let connector = peer.connector();
+        let pending: Vec<_> = (0..INDEPENDENT)
+            .map(|_| {
+                let request = Request::get(&peer.url).body(SdkBody::empty()).unwrap();
+                OBJECT_SIZE.sync_scope(4096, || {
+                    connector.call(HttpRequest::try_from(request).unwrap())
+                })
+            })
+            .collect();
+        let request = Request::get(&peer.url)
+            .header("range", "bytes=0-16383")
+            .body(SdkBody::empty())
+            .unwrap();
+        let permit = Arc::new(tuning::Budget::new(None, None)).acquire().await;
+        let response = permit
+            .run(callback_request(true, async {
+                tuning::sends("GET");
+                connector
+                    .call(HttpRequest::try_from(request).unwrap())
+                    .await
+                    .unwrap()
+            }))
+            .await;
+        assert_eq!(permit.callback_connection(), enough);
+        drop(pending);
+        peer.bodies.add_permits(1);
+        assert_eq!(
+            ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap()
+                .to_vec(),
+            b"read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retries_of_callback_puts_and_gets_use_the_ordinary_pool_on_either_route() {
+    use crate::s3::{client::transport::Pool, tuning};
+    let budget = Arc::new(tuning::Budget::new(None, None));
+    for method in ["PUT", "GET"] {
+        let permit = budget.acquire().await;
+        // The client chooses the pool before forwarding a signed request.
+        // A PUT builds its callback scope anew on each attempt.
+        for expected in [Pool::Callback, Pool::Usual, Pool::Usual] {
+            permit
+                .run(callback_request(true, async {
+                    tuning::sends(method);
+                    assert_eq!(Pool::current(), expected);
+                    assert_eq!(callback(), expected == Pool::Callback);
+                    tuning::attempted(None, Duration::ZERO);
+                }))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn callback_prefixes_share_http2_connections_with_buffered_uploads() {
     let peer = Peer::start(100).await;
     let first = peer.start_sharing().await;
@@ -624,7 +698,7 @@ async fn callback_prefixes_share_http2_connections_with_buffered_uploads() {
         .header("range", "bytes=0-16383")
         .body(SdkBody::empty())
         .unwrap();
-    let prefix = callback_request(async {
+    let prefix = callback_request(true, async {
         peer.connector()
             .call(HttpRequest::try_from(get).unwrap())
             .await
@@ -635,7 +709,7 @@ async fn callback_prefixes_share_http2_connections_with_buffered_uploads() {
         .header("content-length", 4)
         .body(SdkBody::from("body"))
         .unwrap();
-    let uploaded = callback_request(async {
+    let uploaded = callback_request(true, async {
         peer.connector()
             .call(HttpRequest::try_from(put).unwrap())
             .await
@@ -646,14 +720,16 @@ async fn callback_prefixes_share_http2_connections_with_buffered_uploads() {
     assert_ne!(socket(&first), socket(&prefix));
     assert!([socket(&first), socket(&prefix)].contains(&socket(&uploaded)));
     peer.bodies.add_permits(3);
-    for r in [first, prefix] {
-        assert!(ByteStream::new(r.into_body())
-            .collect()
-            .await
-            .unwrap()
-            .into_bytes()
-            .is_empty());
-    }
+    assert_eq!(prefix.status().as_u16(), 206);
+    assert_eq!(prefix.headers().get("content-range"), Some("bytes 0-3/4"));
+    let data = ByteStream::new(prefix.into_body()).collect().await.unwrap();
+    assert_eq!(data.to_vec(), b"read");
+    assert!(ByteStream::new(first.into_body())
+        .collect()
+        .await
+        .unwrap()
+        .into_bytes()
+        .is_empty());
     let bytes = ByteStream::new(uploaded.into_body())
         .collect()
         .await
