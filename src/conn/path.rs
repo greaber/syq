@@ -48,14 +48,18 @@ pub(crate) fn path_connection(
     let accepted = if tcp.is_some() {
         let over_udp = |tx| {
             if let Some(Ok((probes, asked, _))) = &probes {
-                // There is no control RTT between arbitrary neighbours.
-                // Give a nearby TCP reply time to arrive. Without one,
-                // even a short UDP path can be the only way through.
+                // On a single path even nearby UDP can be the only way
+                // through. With several, don't let a short UDP reply cut
+                // off the TCP probe to a potentially faster interface.
                 signal_udp(
                     tx,
                     probes,
                     asked,
-                    Duration::ZERO,
+                    if asked.len() == 1 {
+                        Duration::ZERO
+                    } else {
+                        shortest
+                    },
                     wait,
                     Duration::from_millis(8),
                 );

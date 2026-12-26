@@ -1868,6 +1868,13 @@ assert_same_tree source /tmp/syq-path-udp-in destination /tmp/syq-path-udp-out p
 syq cp --from source --srcs-in /tmp/syq-path-udp-in --data-via source --data-via destination \
     --link 'source->destination,transport=udp,bwlimit=4M' --to destination --into /tmp/syq-path-udp-chain
 assert_same_tree source /tmp/syq-path-udp-in destination /tmp/syq-path-udp-chain path-udp-chain
+# The remote engine still follows its requester when a custom executable
+# reads a mapping and the requester marker on the same input.
+printf '%s\n' '{"src":{"encoding":"utf-8","value":"message.txt"},"dst":{"encoding":"utf-8","value":"mapped"},"kind":"file"}' |
+    syq cp --from source -C /tmp/syq-path-udp-in --mapping-fd=0 --syq-path syq \
+        --link 'src->dst,transport=udp' --to destination --into /tmp/syq-path-udp-map
+ssh source 'cat /tmp/syq-path-udp-in/message.txt' > /tmp/syq-path-udp-expected
+ssh destination 'cat /tmp/syq-path-udp-map/mapped' | cmp /tmp/syq-path-udp-expected -
 if syq cp --from source --srcs-in /tmp/syq-path-udp-in --to destination --into /tmp/syq-path-udp-refused \
     --link 'src->dst,transport=udp' --receiver-max-bytes=1; then
     echo 'UDP link ignored the receiver byte limit' >&2

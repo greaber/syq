@@ -9,10 +9,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::{
-    fd::{AsRawFd, OwnedFd},
-    unix::net::UnixStream,
-};
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,17 +45,18 @@ pub(crate) struct Lifetime {
     // the reader and writer have been handed off to the pump threads.
     udp: Option<(udp::Stream, Box<dyn Send>)>,
     pub(super) watch_logins: bool,
+    pub(crate) requester: Option<Output>,
 }
 
 impl Lifetime {
     // Killing a helper closes its SSH session, but may leave a UDP peer
     // waiting for the network to recover. Watch the control logins for
     // an abrupt exit. A login carrying data itself has no separate stdout.
-    fn watch(&mut self, socket: &UnixStream) -> io::Result<()> {
+    fn watch(&mut self, lost: impl FnOnce() + Clone + Send + 'static) -> io::Result<()> {
         if self.watch_logins {
             for login in &mut self.logins {
                 if let Some(output) = login.0.stdout.take() {
-                    watch(output, socket.try_clone()?)?;
+                    watch(output, lost.clone())?;
                 }
             }
         }
@@ -66,19 +64,37 @@ impl Lifetime {
     }
 
     // A remote engine already stops on loss of its requester's input.
-    // Interpose a local socket so a watcher can close that input even
-    // while the requester is idle or signing storage requests.
+    // Let the watchers close the existing input between writes. They must
+    // never keep it open when the writer itself has finished or failed.
     pub(super) fn watch_remote(&mut self, engine: &mut Child) -> io::Result<()> {
         if self.watch_logins {
-            let (mut input, sender) = UnixStream::pair()?;
-            self.watch(&input)?;
-            let mut output = engine.stdin.replace(OwnedFd::from(sender).into()).unwrap();
-            std::thread::Builder::new()
-                .name("data-requester".into())
-                .spawn(move || {
-                    let _ = io::copy(&mut input, &mut output);
-                })?;
+            let input = Arc::new(Mutex::new(engine.stdin.take()));
+            let weak = Arc::downgrade(&input);
+            self.watch(move || {
+                if let Some(input) = weak.upgrade() {
+                    input.lock().unwrap().take();
+                }
+            })?;
+            self.requester = Some(Box::new(Requester(input)));
         }
+        Ok(())
+    }
+}
+
+struct Requester(Arc<Mutex<Option<std::process::ChildStdin>>>);
+
+impl Write for Requester {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // ChildStdin is unbuffered.
         Ok(())
     }
 }
@@ -87,14 +103,14 @@ pub(super) const FINISHED: u8 = 1;
 
 fn watch(
     mut output: impl Read + Send + 'static,
-    socket: UnixStream,
+    lost: impl FnOnce() + Send + 'static,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("data-login".into())
         .spawn(move || {
             let mut reply = [0];
             if output.read_exact(&mut reply).is_err() || reply != [FINISHED] {
-                let _ = socket.shutdown(Shutdown::Both);
+                lost();
             }
         })
 }
@@ -107,7 +123,8 @@ fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
         engine
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let watcher = watch(login, bridge.try_clone().unwrap()).unwrap();
+        let socket = bridge.try_clone().unwrap();
+        let watcher = watch(login, move || socket.shutdown(Shutdown::Both).unwrap()).unwrap();
         if finished {
             helper.write_all(&[FINISHED]).unwrap();
         }
@@ -298,7 +315,12 @@ impl Pipe {
     /// to the asynchronous multiplexer with a socket pair in each session.
     pub(crate) fn into_async(mut self) -> Result<(tokio::net::UnixStream, Lifetime)> {
         let (client, bridge) = UnixStream::pair()?;
-        self.lifetime.watch(&bridge)?;
+        if self.lifetime.watch_logins {
+            let socket = Arc::new(bridge.try_clone()?);
+            self.lifetime.watch(move || {
+                let _ = socket.shutdown(Shutdown::Both);
+            })?;
+        }
         client.set_nonblocking(true)?;
         let out = bridge.try_clone()?;
         // A record reader cannot see progress until it can authenticate

@@ -2346,8 +2346,10 @@ fn run_remote(
     // Detached copies outlive it by design. A mapping arrives on the same
     // input, so only this exact build, which reads just the manifest, can
     // share it.
-    let follow_requester =
-        !args.route.detach && (args.mapping.contents.is_none() || spec.runs_this_build());
+    // An explicit remote path checks this build on the control login,
+    // including when the user selected the executable by name.
+    let follow_requester = !args.route.detach
+        && (args.mapping.contents.is_none() || spec.runs_this_build() || path.is_some());
     if storage.is_some() {
         // The signing session follows the marker on the coordinator's input.
         anyhow::ensure!(
@@ -2707,7 +2709,7 @@ fn run_remote(
                 cmd.stdout(Stdio::piped());
             }
         })?;
-        let _path = if let Some(path) = &path {
+        let mut path_guard = if let Some(path) = &path {
             let identified = match crate::data_path::identify_helper(&mut child) {
                 Ok(Some(status)) => return Ok((status, relay)),
                 other => other,
@@ -2727,7 +2729,16 @@ fn run_remote(
         // and setup errors. Reuse the same bytes if helper bootstrap retries.
         // When the coordinator follows this process, keep its input open
         // after the marker until the coordinator has exited.
-        let input = child.stdin.take().map(|mut stdin| {
+        let stdin = path_guard
+            .as_mut()
+            .and_then(|guard| guard.requester.take())
+            .or_else(|| {
+                child
+                    .stdin
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn Write + Send>)
+            });
+        let input = stdin.map(|mut stdin| {
             let mapping = args.mapping.contents.clone();
             let entry_key = entry_key.clone().filter(|_| path.is_none());
             let directive = directive.clone();
