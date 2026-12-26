@@ -618,11 +618,12 @@ async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
     callback_request(true, async {
         assert!(pools.choose(&put(0)).is_none());
         assert!(pools.choose(&put(SMALL + 1)).is_none());
-        let turns = (0..64)
+        let turns = (0..128)
             .map(|_| pools.choose(&put(4096)).unwrap())
             .collect::<Vec<_>>();
         assert!(turns[..INDEPENDENT].iter().all(|t| t.opening.is_none()));
-        assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), 8);
+        assert!(turns[INDEPENDENT..64].iter().all(|t| t.opening.is_some()));
+        assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), 64);
     })
     .await;
 }
