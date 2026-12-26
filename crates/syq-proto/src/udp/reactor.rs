@@ -194,7 +194,9 @@ impl Reactor {
         let mut watched = Vec::new();
         while !self.stopped() {
             self.read_messages();
-            self.ring(now(), false);
+            if self.doorbell.is_some() {
+                self.ring(now(), false);
+            }
             self.receive(&watched);
             self.send();
             self.drop_failed();

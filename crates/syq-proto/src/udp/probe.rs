@@ -253,6 +253,19 @@ impl Candidate {
     fn validating(&self) -> bool {
         self.proof.is_some() && !self.open && self.next_at.is_none()
     }
+
+    fn request(&self, keys: &Keys, number: u64, port: u16) -> Vec<u8> {
+        // Once a size probe has answered, there may be no more that
+        // get through. The request itself must fit a challenge reply
+        // if we have changed addresses since then.
+        packet::let_in(
+            keys,
+            number,
+            port,
+            self.proof.map(|p| p.value),
+            self.segment > 0,
+        )
+    }
 }
 
 /// One schedule per address so a challenge on one path cannot delay another.
@@ -324,13 +337,7 @@ impl Asker<'_> {
             self.probe(other, to, 0);
             let next = of(&sockets.next).map(UdpSocket::local_addr);
             if let (Some(Ok(next)), None) = (next, candidate.next_at) {
-                let packet = packet::let_in(
-                    self.keys,
-                    self.number(),
-                    next.port(),
-                    candidate.proof.map(|p| p.value),
-                    false,
-                );
+                let packet = candidate.request(self.keys, self.number(), next.port());
                 Self::send(let_in, to, &packet);
             }
         }
@@ -537,6 +544,26 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_after_the_last_size_probe_can_verify_a_move_away_from_ssh() {
+        let keys = Keys::new(&[5; 32], Side::Client);
+        let mut path = Candidate::new(SocketAddr::from(([192, 0, 2, 1], 47600)));
+        assert!(path.request(&keys, 1, 40001).len() < packet::CHALLENGE_SIZE);
+        // The SSH address worked without a challenge. The second port's
+        // probe was lost and the retry comes from a different address.
+        path.answered(Port::LetIn, path.largest(), 10 * MILLISECOND, 0, None);
+        let retry = path.request(&keys, 2, 40001);
+        assert_eq!(retry.len(), packet::CHALLENGE_SIZE);
+        let proof = Proof {
+            number: 3,
+            value: [6; 16],
+        };
+        path.answered(Port::LetIn, retry.len(), 20 * MILLISECOND, 0, Some(proof));
+        assert!(path.validating());
+        assert_eq!(path.proof, Some(proof));
+        assert_eq!(path.round_trip, 10 * MILLISECOND);
+    }
+
+    #[test]
     fn a_changed_source_port_during_setup_gets_a_fresh_proof() {
         use super::super::peers::Peers;
         let server = SocketAddr::from(([192, 0, 2, 1], 47600));
@@ -559,7 +586,7 @@ mod tests {
         let returned = path.proof.map(|p| p.value);
         assert!(!peers.allow(after, returned));
         let keys = Keys::new(&[5; 32], Side::Client);
-        let request = packet::let_in(&keys, 1, 40001, returned, false);
+        let request = path.request(&keys, 1, 40001);
         assert_eq!(request.len(), packet::CHALLENGE_SIZE);
         let second = Proof {
             number: 3,

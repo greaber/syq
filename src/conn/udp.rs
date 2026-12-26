@@ -119,8 +119,8 @@ impl UdpListener {
     }
 
     /// Only a route that answered and is now checking our return address
-    /// gets one further round trip. Anchor it to the original deadline, so
-    /// later workers and retries cannot prolong the decision.
+    /// gets one further round trip. Start it at the decision or the
+    /// original deadline, whichever comes first.
     fn wait_for_validation(
         &self,
         probes: &udp::Probes,
