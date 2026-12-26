@@ -2299,10 +2299,11 @@ fn remote_new_files_at(
     } else {
         command.arg("--syq-no-tcp");
     }
+    // `localhost` can be `::1` as well. In tests, only TCP is served there, not UDP.
     if pull {
-        command.arg(format!("localhost:{source}")).arg(destination);
+        command.arg(format!("127.0.0.1:{source}")).arg(destination);
     } else {
-        command.arg(source).arg(format!("localhost:{destination}"));
+        command.arg(source).arg(format!("127.0.0.1:{destination}"));
     }
     command
 }

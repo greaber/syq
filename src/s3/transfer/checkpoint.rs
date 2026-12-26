@@ -43,6 +43,8 @@ const SCHEMA: i64 = 1;
 pub(super) struct Part {
     pub size: u64,
     pub etag: String,
+    /// Also saved locally for a mapping's expected hash when the upload
+    /// does not use SHA-256 request checksums.
     pub checksum_sha256: Option<String>,
 }
 

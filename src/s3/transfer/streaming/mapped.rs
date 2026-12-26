@@ -106,9 +106,9 @@ impl Checks {
         }
     }
 
-    fn entry(&mut self, line: u64, entry: &ManifestEntry) -> Result<()> {
-        if entry.expected_hash.is_some() {
-            bail!("S3-to-S3 copies stay server-side; mapping expected hashes require reading object contents and are not supported");
+    fn entry(&mut self, line: u64, entry: &ManifestEntry, server_copy: bool) -> Result<()> {
+        if server_copy && entry.expected_hash.is_some() {
+            bail!(SERVER_COPY_HASH_ERROR);
         }
         for path in [&entry.src, &entry.dst] {
             local::key_path(path).map_err(|e| anyhow::anyhow!("--mapping line {line}: {e:#}"))?;
@@ -161,6 +161,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 fn read_twice(
     mut input: impl BufRead + std::io::Seek,
     window: usize,
+    server_copy: bool,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
@@ -174,7 +175,7 @@ fn read_twice(
         while let Some((line, entry)) = reader.next()? {
             check_cancelled(cancelled)?;
             anyhow::ensure!(expected.is_none_or(|expected| entries < expected), CHANGED);
-            checks.entry(line, &entry)?;
+            checks.entry(line, &entry, server_copy)?;
             entries += 1;
             send(Read::Entry(line, Box::new(entry)))?;
         }
@@ -198,6 +199,7 @@ fn read_twice(
 fn read_once(
     input: impl BufRead,
     window: usize,
+    server_copy: bool,
     cancelled: &AtomicBool,
     mut send: impl FnMut(Read) -> Result<()>,
 ) -> Result<()> {
@@ -207,7 +209,7 @@ fn read_once(
     let mut holding = true;
     while let Some((line, entry)) = reader.next()? {
         check_cancelled(cancelled)?;
-        checks.entry(line, &entry)?;
+        checks.entry(line, &entry, server_copy)?;
         if !holding {
             send(Read::Entry(line, Box::new(entry)))?;
             continue;
@@ -235,12 +237,25 @@ fn read_once(
 /// while the plan has as many as it takes ahead.
 fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()>) -> Result<()> {
     use crate::mapping::MappingInput;
+    let server_copy = args
+        .storage
+        .options
+        .as_ref()
+        .unwrap()
+        .route
+        .is_server_copy();
     let path = match args.mapping.input.as_ref().context("missing mapping")? {
         MappingInput::Descriptor(fd) => {
             let file = fd
                 .reader()
                 .with_context(|| format!("--mapping-fd {}", fd.0))?;
-            return read_once(std::io::BufReader::new(file), window(), cancelled, send);
+            return read_once(
+                std::io::BufReader::new(file),
+                window(),
+                server_copy,
+                cancelled,
+                send,
+            );
         }
         MappingInput::Path(path) => path,
     };
@@ -262,9 +277,9 @@ fn read(args: &Args, cancelled: &AtomicBool, send: impl FnMut(Read) -> Result<()
     let regular = file.metadata().with_context(named)?.is_file();
     let input = std::io::BufReader::new(file);
     if regular {
-        read_twice(input, window(), cancelled, send)
+        read_twice(input, window(), server_copy, cancelled, send)
     } else {
-        read_once(input, window(), cancelled, send)
+        read_once(input, window(), server_copy, cancelled, send)
     }
 }
 
@@ -339,6 +354,9 @@ enum Resolved {
         key: String,
         path: String,
         kind: ObjectKind,
+        expected_hash: Option<Digest>,
+        /// A checked file became a non-file, so its upload cannot resume.
+        discard_upload: bool,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
         error: anyhow::Error,
@@ -356,6 +374,7 @@ struct Entry {
     directory: bool,
     /// S3's modification time, when the mapping gives it.
     service_time: Option<(i64, u32)>,
+    expected_hash: Option<Digest>,
     metadata: Option<crate::mapping::Metadata>,
     /// What a HEAD said of the object. `None` for one planned from its
     /// entry's `size`.
@@ -587,6 +606,7 @@ impl Engine {
                 kind: ObjectKind::File,
                 directory: false,
                 service_time: entry.s3_last_modified.map(|seconds| (seconds, 0)),
+                expected_hash: entry.expected_hash,
                 metadata: entry.metadata,
                 source: None,
             }))));
@@ -607,9 +627,11 @@ impl Engine {
         let declared = entry
             .kind
             .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
-        let failed = |error: anyhow::Error| {
+        let failed = |error: anyhow::Error, discard_upload| {
             Ok(Resolved::Failed {
                 kind: declared.unwrap_or(ObjectKind::File),
+                expected_hash: entry.expected_hash.clone(),
+                discard_upload,
                 metadata: entry.metadata,
                 error,
                 key: key.clone(),
@@ -626,7 +648,7 @@ impl Engine {
         let mut source = match self.source_head(&key, false).await {
             Ok(source) => source,
             Err(error) if is_denied(&error) => {
-                return failed(error.context(format!("--mapping line {line}")));
+                return failed(error.context(format!("--mapping line {line}")), false);
             }
             Err(error) => return Err(error),
         };
@@ -634,7 +656,7 @@ impl Engine {
             source = match self.source_head(&format!("{key}/"), false).await {
                 Ok(source) => source,
                 Err(error) if is_denied(&error) => {
-                    return failed(error.context(format!("--mapping line {line}")));
+                    return failed(error.context(format!("--mapping line {line}")), false);
                 }
                 Err(error) => return Err(error),
             };
@@ -643,8 +665,11 @@ impl Engine {
             return failed(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("--mapping line {line}: S3 mapping source object or directory marker is missing"),
-            ).into());
+            ).into(), false);
         };
+        if let Err(error) = check_expected_kind(entry.expected_hash.as_ref(), object.kind()) {
+            return failed(error.context(format!("--mapping line {line}")), true);
+        }
         // A kind S3 does not store, such as `special`, matches no object.
         if entry.kind.is_some() && declared != Some(object.kind()) {
             return failed(
@@ -652,6 +677,7 @@ impl Engine {
                     "--mapping line {line}: S3 source type does not match mapping"
                 ))
                 .into(),
+                false,
             );
         }
         Ok(Resolved::Object(Box::new(Entry {
@@ -660,6 +686,7 @@ impl Engine {
             kind: object.kind(),
             directory: client::is_directory_marker(&object.key, object.size),
             service_time: None,
+            expected_hash: entry.expected_hash,
             metadata: entry.metadata,
             key: object.key.clone(),
             source: Some(Box::new((object, head))),
@@ -714,6 +741,9 @@ impl Mapping {
         );
         let mut resolved = std::pin::pin!(resolved);
         let mut ended = false;
+        // A small mapping must finish planning before it changes anything,
+        // including the parts the destination holds from an earlier run.
+        let mut discard = Vec::new();
         while let Some(resolved) = resolved.next().await {
             let resolved = resolved?;
             // The reader has checked what it could before its first word.
@@ -732,6 +762,8 @@ impl Mapping {
                     key,
                     path,
                     kind,
+                    expected_hash,
+                    discard_upload,
                     metadata,
                     error,
                 } => {
@@ -742,9 +774,16 @@ impl Mapping {
                         &path,
                         kind,
                         &failed,
-                        None,
+                        expected_hash.as_ref(),
                         metadata.as_ref(),
                     );
+                    if discard_upload {
+                        if self.held.is_some() {
+                            discard.push((key, path));
+                        } else {
+                            engine.forget_relay(&key, &path).await;
+                        }
+                    }
                 }
                 Resolved::Object(entry) => {
                     self.read += 1;
@@ -755,6 +794,9 @@ impl Mapping {
         anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
         // Every entry of a small mapping is planned: its jobs may begin.
         if let Some(held) = self.held.take() {
+            for (key, path) in discard {
+                engine.forget_relay(&key, &path).await;
+            }
             let count = held.len();
             for (index, job) in held.into_iter().enumerate() {
                 planner
@@ -786,6 +828,7 @@ impl Mapping {
             kind,
             directory,
             service_time,
+            expected_hash,
             metadata,
             source,
         } = entry;
@@ -831,9 +874,9 @@ impl Mapping {
             key,
             path,
             size,
-            mapping: (metadata.is_some() || declared_size).then(|| {
+            mapping: (expected_hash.is_some() || metadata.is_some() || declared_size).then(|| {
                 Box::new(DownloadMapping {
-                    expected_hash: None,
+                    expected_hash,
                     metadata,
                     declared_size,
                 })

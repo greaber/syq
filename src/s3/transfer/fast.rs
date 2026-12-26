@@ -233,6 +233,7 @@ pub(super) struct Mix {
     pub count: u64,
     bytes: u64,
     /// Bytes beyond one small payload per object, across the entire batch.
+    /// For server copies, count the whole of each larger object instead.
     excess: u64,
     pub largest: u64,
     /// The requests that move data, at least one for each object.
@@ -247,7 +248,7 @@ impl Mix {
     }
 
     pub(super) fn mixed_room(&self) -> usize {
-        if self.largest < SMALL_UPLOAD {
+        if self.largest <= SMALL_PAYLOAD {
             return 0;
         }
         self.payload_room()
@@ -261,9 +262,22 @@ impl Mix {
     /// memory. Allow twice the usual descriptors per active request because
     /// the pool can complete extra connections while reusing an existing one.
     fn room(&self, memory: u64, slots: usize) -> usize {
-        let spare = (memory / 8).saturating_sub(tuning::UPLOAD_BUFFER_BYTES);
+        self.within(memory / 8, slots)
+    }
+
+    fn within(&self, budget: u64, slots: usize) -> usize {
+        let spare = budget.saturating_sub(tuning::UPLOAD_BUFFER_BYTES);
         let connections = usize::try_from(spare / REQUEST_MEMORY).unwrap_or(usize::MAX);
         self.payload_room().min(connections).min(slots / 2)
+    }
+
+    /// One multipart upload streams its parts outside the small-file pool.
+    /// Reserve even its full size within the same eighth of memory. All the
+    /// other objects must still fit the ordinary mixed payload allowance.
+    fn beside_upload(&self, memory: u64, slots: usize) -> usize {
+        let mut rest = *self;
+        rest.excess -= self.largest - SMALL_PAYLOAD;
+        rest.within((memory / 8).saturating_sub(self.largest), slots)
     }
 }
 
@@ -273,6 +287,13 @@ fn least_part(size: u64) -> u64 {
 }
 
 impl Engine {
+    /// A few larger copies can stay with the small ones if they each take
+    /// just one copy request and together move at most as much as one
+    /// ordinary round of small copies, even if they all arrive at once.
+    pub(super) fn small_server_copies(&self, size: u64, larger_bytes: u64) -> bool {
+        larger_bytes <= PARTS_IN_PROGRESS as u64 * SMALL_PAYLOAD && self.single_requests(size)
+    }
+
     /// A few large files need not set the limit for thousands of small ones.
     /// Allow for *all* their extra bytes beside a full set of small payloads,
     /// independent of the order in which the objects are admitted. Copies
@@ -282,14 +303,15 @@ impl Engine {
         // setup. Server copies can have a check and a copy per object, and
         // often start with just the first page of a listing.
         let (rounds, usual) = match self.options.route {
-            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => (3, PARTS_IN_PROGRESS),
+            Route::ServerCopy { .. } if self.small_server_copies(mix.largest, mix.excess) => {
+                (3, PARTS_IN_PROGRESS)
+            }
             // Even a directory's local length can approach a MiB. Charge
-            // the extra bytes once, not once per simultaneous upload.
-            Route::Upload if mix.largest > SMALL_PAYLOAD => (
+            // the extra bytes once, not once per simultaneous transfer.
+            Route::Upload | Route::Download if mix.largest > SMALL_PAYLOAD => (
                 6,
                 tuning::small_object_room(mix.largest).max(PARTS_IN_PROGRESS),
             ),
-            Route::Download if mix.largest >= SMALL_UPLOAD => (6, PARTS_IN_PROGRESS),
             _ => return None,
         };
         if mix.count <= rounds * usual as u64
@@ -297,7 +319,6 @@ impl Engine {
             || self.bandwidth.is_some()
             || self.authorization.is_some()
             || self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
-            || mix.payload_room() <= usual
             // A mapping can name small objects that have since grown.
             || self.args.mapping.input.is_some()
             || self.args.transfer.tuning_options.is_some_and(|options| {
@@ -315,8 +336,19 @@ impl Engine {
         {
             return None;
         }
-        let capacity = mix
-            .room(tuning::initial_memory(), room()?)
+        let separate = self.options.route == Route::Upload
+            && self.options.automatic_part_size
+            && mix.divided.0 == 1
+            && mix.tiny();
+        if !separate && mix.payload_room() <= usual {
+            return None;
+        }
+        let (memory, slots) = (tuning::initial_memory(), room()?);
+        let mut capacity = mix.room(memory, slots);
+        if separate {
+            capacity = capacity.max(mix.beside_upload(memory, slots));
+        }
+        let capacity = capacity
             .min(self.object_limit().unwrap_or(usize::MAX))
             .min(self.request_limits().1.unwrap_or(usize::MAX));
         // There must be room for at least one full step.
@@ -657,9 +689,12 @@ impl Engine {
         } else {
             size
         };
-        mix.excess = mix
-            .excess
-            .saturating_add(payload.saturating_sub(SMALL_PAYLOAD));
+        let extra = if self.options.route.is_server_copy() && size > SMALL_PAYLOAD {
+            size
+        } else {
+            payload.saturating_sub(SMALL_PAYLOAD)
+        };
+        mix.excess = mix.excess.saturating_add(extra);
         mix.largest = mix.largest.max(size);
         mix.bytes = mix.bytes.saturating_add(size);
     }
@@ -1119,7 +1154,7 @@ impl Engine {
                 } else {
                     let end = offset + length.saturating_sub(1);
                     let range = (length > 0).then(|| format!("bytes={attempt_offset}-{end}"));
-                    let version = object.version.as_deref();
+                    let version = self.get_version(object);
                     let send = self.source_version.request(version, |version| {
                         self.client
                             .get_object()

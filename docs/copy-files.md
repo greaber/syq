@@ -40,6 +40,12 @@ server's Last-Modified time, and a file the download replaces keeps its
 permissions, except set-ID bits. Syq follows up to ten redirects, but refuses
 one from HTTPS to HTTP.
 
+Use `--resource-limits bandwidth=10M` to limit the whole download to
+10 MiB/s. Add `--stats` to see how much syq downloaded and how much it reused.
+For [automation results](automation.md#run), add `--results-fd 1` or
+`--results FILE`. A successful file result means syq finished putting the
+file in place.
+
 If the server supports it, syq downloads a large file over several
 connections. It starts with up to 16, depending on the size of the file and
 how far away the server is, and opens up to 32 if that makes the download

@@ -1098,27 +1098,16 @@ impl<'a> CompletionContext<'a> {
         }
         if command == "cp" && self.http_source {
             // HTTP selects a single file and only supports local placement.
-            return crate::cli::placement_option(id).is_some()
-                || matches!(
-                    id,
-                    "dry_run"
-                        | "quiet"
-                        | "no_progress"
-                        | "verbose"
-                        | "if_exists"
-                        | "existing"
-                        | "follow_dst"
-                        | "help"
-                        | "help_all"
-                        | "version"
-                );
+            return crate::cli::http_copy_option(id)
+                || matches!(id, "help" | "help_all" | "version");
         }
         if matches!(command, "cp" | "mv") {
             return self.copy_option_allowed(id);
         }
         if command == "diff"
-            && self.selector_count >= 2
-            && matches!(id, "into" | "as_path" | "srcs_in")
+            && ((self.source_prefix && matches!(id, "cwd" | "root" | "srcs_in"))
+                || (self.selector_count >= 2 && matches!(id, "into" | "as_path" | "srcs_in"))
+                || (self.selector_count > 0 && matches!(id, "mapping" | "mapping_fd")))
         {
             return false;
         }
@@ -1283,6 +1272,7 @@ fn filesystem_command_candidates(
         }
     }
     match command {
+        "diff" if context.has_mapping() => Ok(Vec::new()),
         "diff" => {
             if context.selector_count == 0 {
                 complete_path_for(command, &context.options, current, true, false)
