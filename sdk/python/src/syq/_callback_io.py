@@ -14,6 +14,10 @@ class _TransferError(SyqError):
     """An entry failed in the native executor, rather than in application code."""
 
 
+class _RetiredPayload(ValueError):
+    """An I/O operation arrived after the SDK stopped serving this callback."""
+
+
 class TransferState:
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -123,7 +127,7 @@ class AsyncPayload:
                 # the descriptor once any outstanding I/O has stopped.
                 if closing:
                     return None
-                raise ValueError("I/O after the stream callback returned")
+                raise _RetiredPayload("I/O after the stream callback returned")
             self._pending.put((future, operation, args))
         return await asyncio.wrap_future(future)
 

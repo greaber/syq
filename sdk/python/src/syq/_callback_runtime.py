@@ -79,6 +79,8 @@ class Callbacks:
         self._batch: Batch | None = None
         self._process: subprocess.Popen | None = None
         self._error: BaseException | None = None
+        self._incomplete_batch: SyqProtocolError | None = None
+        self._interrupted = False
         self._cancelled = threading.Event()
         self._reader: threading.Thread | None = None
 
@@ -133,6 +135,7 @@ class Callbacks:
 
     def _serve(self) -> None:
         batch = None
+        ended = False
         try:
             hello, fds = receive(self.channel)
             try:
@@ -153,6 +156,8 @@ class Callbacks:
                 try:
                     kind = record.get("type")
                     if kind == "end" and not fds:
+                        ended = True
+                        self._interrupted = record.get("interrupted") is True
                         return
                     if kind == "batch":
                         if not reply.get("short_batches") or batch is not None or len(fds) != 1:
@@ -198,7 +203,7 @@ class Callbacks:
                 state.settle("stream mapping session ended before transfer completion")
             try:
                 if batch is not None:
-                    batch.close()
+                    batch.close(drain=ended)
             finally:
                 with self._lock:
                     self._batch = None
@@ -317,6 +322,12 @@ class Callbacks:
     def raise_error(self) -> None:
         if self._error is not None:
             raise self._error
+        # A signal can cut a batch write short. Only accept that when
+        # both the control message and the process confirm interruption.
+        if self._incomplete_batch is not None and not (
+            self._interrupted and self._process is not None and self._process.returncode == 23
+        ):
+            raise self._incomplete_batch
 
     def close(self, *, abort: bool) -> None:
         if abort:

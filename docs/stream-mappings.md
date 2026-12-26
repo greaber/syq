@@ -167,10 +167,13 @@ Send any buffered prefix again for a producer, or skip any bytes already
 read for a consumer. Continue the same callback.
 
 For entries completed on the shared socket, the reply replaces the completion
-descriptor and there is no `transferred` message. Check the individual
-`stream_result` for publication or validation errors. Reject unexpected
-entry numbers, invalid lengths and incomplete frames. Socket closure alone
-cannot confirm success.
+descriptor and there is no `transferred` message. Syq closes the socket
+before sending `end`. Check the individual `stream_result` for publication
+or validation errors. Reject unexpected
+entry numbers, invalid lengths and incomplete frames. An interrupt can stop
+syq partway through a frame. When `end` includes `"interrupted":true` and
+syq exits with status 23, discard that incomplete frame and report the
+failed entries from the results. Socket closure alone cannot confirm success.
 
 ## Results and applicable options
 

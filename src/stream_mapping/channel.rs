@@ -15,11 +15,22 @@ const MAX_FRAME: usize = 65536;
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Message<'a> {
-    Hello { version: u64 },
+    Hello {
+        version: u64,
+    },
     Batch,
-    Start { entry: u64, direction: &'a str },
-    Transferred { entry: u64, error: Option<String> },
-    End,
+    Start {
+        entry: u64,
+        direction: &'a str,
+    },
+    Transferred {
+        entry: u64,
+        error: Option<String>,
+    },
+    End {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
+    },
 }
 #[derive(Deserialize)]
 struct Hello {
@@ -42,6 +53,7 @@ pub(super) struct Channel {
     /// necessarily run additional producer/consumer pairs concurrently.
     pub maximum: Option<usize>,
     pub short: Option<super::batch::Batch>,
+    pub cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(test)]
@@ -57,6 +69,7 @@ impl super::Payload {
             batch: true,
             maximum: None,
             short: None,
+            cancelled: Default::default(),
         };
         (
             Self::new(
@@ -93,6 +106,7 @@ impl Channel {
             batch: false,
             maximum: None,
             short: None,
+            cancelled: Default::default(),
         };
         channel.send(Message::Hello { version: VERSION }, &[])?;
         let mut socket = channel.socket.lock().unwrap();

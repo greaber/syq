@@ -9,7 +9,7 @@ import socket
 import struct
 import threading
 
-from ._callback_io import AsyncPayload, Reader, Writer, _TransferError
+from ._callback_io import AsyncPayload, Reader, Writer, _RetiredPayload, _TransferError
 from ._payload_io import OwnedPayload
 from ._stream_endpoints import StreamDestination, StreamSource
 from .errors import SyqProtocolError
@@ -51,6 +51,7 @@ class Batch:
         self._thread = None
         self._pump = None
         self._reader = None
+        self.writer = None
 
     def start(self):
         if self.app_loop is None:
@@ -92,27 +93,34 @@ class Batch:
             self._reader = asyncio.current_task()
         try:
             reader, self.writer = await asyncio.open_unix_connection(sock=self.socket)
-            try:
-                await self._receive(reader)
-            except ConnectionError:
-                # The peer can exit while callbacks are still processing a
-                # rejected entry. Its status travels on the results channel.
-                pass
-            finally:
-                self.cancel()
+            await self._receive(reader)
+        except asyncio.IncompleteReadError:
+            # Defer this error until the control message and exit status
+            # can distinguish interruption from truncation.
+            self.owner._incomplete_batch = SyqProtocolError("truncated callback batch frame")
+        except ConnectionError as error:
+            # The peer can exit while callbacks are still processing a
+            # rejected entry. Its status travels on the results channel.
+            if self.writer is None and not self._closed:
+                self.owner._fail(error)
+        except BaseException as error:
+            # Record protocol errors before cleanup yields to the loop.
+            if not self.owner._cancelled.is_set() and not (
+                self._closed and isinstance(error, asyncio.CancelledError)
+            ):
+                self.owner._fail(error)
+        finally:
+            self.cancel()
+            with self._lock:
+                self._reader = None
+            if self.writer is not None:
                 # All successful replies have already been read by syq.
                 # Never wait for buffered data if the peer stopped reading.
                 self.writer.transport.abort()
                 try:
                     await self.writer.wait_closed()
-                except ConnectionError:
+                except (ConnectionError, asyncio.CancelledError):
                     pass
-        except BaseException as error:
-            if not self._closed and not self.owner._cancelled.is_set():
-                self.owner._fail(error)
-        finally:
-            with self._lock:
-                self._reader = None
 
     async def _receive(self, reader):
         while True:
@@ -120,16 +128,13 @@ class Batch:
                 header = await reader.readexactly(_HEADER.size)
             except asyncio.IncompleteReadError as error:
                 if error.partial:
-                    raise SyqProtocolError("truncated callback batch header") from error
+                    raise
                 break
             index, size = _HEADER.unpack(header)
             if size == _STREAM:
                 data = None
             elif size <= _LIMIT:
-                try:
-                    data = await reader.readexactly(size)
-                except asyncio.IncompleteReadError as error:
-                    raise SyqProtocolError("truncated callback batch payload") from error
+                data = await reader.readexactly(size)
             else:
                 raise SyqProtocolError("invalid callback batch length")
             if self._stopping or self.owner._cancelled.is_set():
@@ -207,11 +212,14 @@ class Batch:
             pending[1].set_exception(_TransferError(error))
         return True
 
-    def close(self):
-        with self._lock:
-            self._closed = True
-            if self._reader is not None:
-                self.loop.call_soon_threadsafe(self._reader.cancel)
+    def close(self, *, drain=False):
+        # syq closes its batch socket before sending end. The control
+        # thread can see end before the loop sees the final frame or EOF.
+        if not drain:
+            with self._lock:
+                self._closed = True
+                if self._reader is not None:
+                    self.loop.call_soon_threadsafe(self._reader.cancel)
         if self._thread is not None:
             self._thread.join()
         if self._pump is not None:
@@ -296,6 +304,13 @@ class _Transfer:
         pass
 
     def _finish(self, success):
+        # A blocking callback may have handed its stream to another
+        # thread. Let any active write or descriptor switch finish before
+        # closing the payload and deciding whether to commit it.
+        with self._lock:
+            self._finish_locked(success)
+
+    def _finish_locked(self, success):
         try:
             if self._promoting or self.batch._stopping or self.batch.owner._cancelled.is_set():
                 return
@@ -332,7 +347,7 @@ class _Transfer:
         # see refusal or EOF. Otherwise its result can win the race.
         if isinstance(error, _TransferError):
             return
-        if self.batch._stopping and isinstance(error, asyncio.CancelledError):
+        if self.batch._stopping and isinstance(error, (asyncio.CancelledError, _RetiredPayload)):
             return
         if not self.batch.owner._cancelled.is_set():
             self.batch.owner._fail(error)
@@ -382,7 +397,7 @@ class _AsyncView(AsyncPayload):
         return await super()._call(operation, *args, closing=closing)
 
     async def write(self, data):
-        if (not self.worker and not self._finished and not self.stream.closed
+        if (self.transfer.produce and not self.worker and not self._finished and not self.stream.closed
                 and self.transfer.buffer.tell() + memoryview(data).nbytes > _LIMIT):
             self.transfer.batch.owner._submit(self._serve)
             self.worker = True
