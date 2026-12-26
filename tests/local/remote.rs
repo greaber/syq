@@ -7442,6 +7442,37 @@ fn files_sent_with_an_offer_that_fails_are_copied_again() {
     assert!(transfer >= 500, "{terminal}");
 }
 
+/// If a source goes away before its contents are sent, nothing is copied. So there is
+/// no directory for it either.
+#[cfg(debug_assertions)]
+#[test]
+fn sources_that_go_away_leave_no_new_directory() {
+    for goes_away in [false, true] {
+        let t = Tmp::new();
+        let names = ["a", "b"].map(String::from);
+        for name in &names {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
+        }
+        let (ready, release) = (t.path("ready"), t.path("continue"));
+        let mut child = named_file_push(&t, &names)
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &release)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the sources' check");
+        if goes_away {
+            fs::remove_file(t.path("src/b")).unwrap();
+        }
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), !goes_away, "{out:?}");
+        assert_eq!(t.path("dst").exists(), !goes_away, "{out:?}");
+        assert_eq!(t.path("dst/a").exists(), !goes_away, "{out:?}");
+    }
+}
+
 /// Contents that fit with the offer save the round trip that asks which
 /// files are needed. What `--copy-if` excludes at the receiver is never sent.
 #[cfg(debug_assertions)]

@@ -2382,6 +2382,10 @@ fn attempt_small_copy(
             request.payloads = payloads;
             source_reader = Some(reader);
             sent_since = Some(began);
+        } else {
+            // The copy may fail for it. The engine creates the directory only
+            // after it has found all sources.
+            request.create_directory = None;
         }
     }
     // Preparation selects the destination directory on the receiver. After
