@@ -1906,7 +1906,7 @@ fn run_children(
     let code = finish_removal(status, sent.is_ok(), records, report)?;
     if code != 0 {
         crate::output::diagnostic!(
-            "syq mv: everything was copied, but removing the sources failed; the copies are complete, and the sources that remain can be removed with syq rm"
+            "syq mv: the copy is complete, but removing the sources failed; what remains can be newer than its copy, so move it again rather than removing it"
         );
     }
     Ok(code)

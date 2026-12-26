@@ -695,7 +695,7 @@ fn mv_keeps_entries_added_to_the_sources_during_the_copy() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr
-                .contains("kept 2 entries added, replaced or moved in the sources during the move")
+                .contains("kept 2 entries added, changed, replaced or moved in the sources during")
                 && stderr.contains("tree/added")
                 && stderr.contains("tree/later/added"),
             "remote={remote}: {stderr}"
@@ -826,6 +826,154 @@ fn mv_keeps_entries_that_the_copy_has_not_copied() {
         // Reading a file, or linking it, is no reason to read it again.
         let retries = stderr.matches("changed during transfer, retrying").count();
         assert_eq!(retries, replaced.len(), "remote={remote}: {stderr}");
+    }
+}
+
+/// Whatever is written to a file while it is moved is at its source or at its
+/// destination. The copy reads a file again that changes before it is published, and
+/// the removal leaves one that changed since the move began, also if it was only
+/// compared with what is there already.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_files_that_are_written_to_meanwhile() {
+    for way in ["here", "from a server", "to a server"] {
+        let t = Tmp::new();
+        let end = |remote: bool, path: &str| {
+            let home = if remote { "remote-home/" } else { "" };
+            t.path(&format!("{home}{path}"))
+        };
+        let source = |path: &str| end(way == "from a server", &format!("tree/{path}"));
+        let there = |path: &str| end(way == "to a server", &format!("dest/tree/{path}"));
+        let after = ["grows", "rewritten", "matched"];
+        let before = ["early", "later/early"];
+        for file in after.iter().chain(&before).chain(&["untouched"]) {
+            write(&source(file), file.as_bytes());
+            // Any clock has moved on since then.
+            let written = fs::File::options().write(true).open(source(file)).unwrap();
+            written.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        write(&there("matched"), b"matched");
+        let (home, dest) = (t.s("remote-home"), there("").join(".."));
+        let mut args = vec!["mv"];
+        if way == "from a server" {
+            args.extend(["--from", "fake", "-C", &home]);
+        }
+        args.extend(["--src-dir", "tree"]);
+        if way == "to a server" {
+            args.extend(["--to", "fake"]);
+        }
+        args.extend(["--into", dest.to_str().unwrap()]);
+        let mut command = if way == "here" {
+            verb(&t, &args)
+        } else {
+            remote_verb(&t, &args)
+        };
+        let scan = (t.path("scan-ready"), t.path("scan-continue"));
+        let removal = (t.path("removal-ready"), t.path("removal-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &scan.0)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+            .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+            .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &removal.0)
+            .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &removal.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The copy has found one of these, and not the other. It has read neither.
+        wait_for_confinement_marker(&mut child, &scan.0, "source scan of later");
+        for file in before {
+            write(&source(file), file.to_uppercase().as_bytes());
+        }
+        release_confinement_barrier(&scan.1);
+        wait_for_confinement_marker(&mut child, &removal.0, "removal");
+        write(&source("grows"), b"grows more");
+        write(&source("rewritten"), b"REWRITTEN");
+        write(&source("matched"), b"MATCHED");
+        release_confinement_barrier(&removal.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        let stderr = stderr_of(&output);
+        assert_eq!(read(&source("grows")), b"grows more", "{way}: {stderr}");
+        for file in ["rewritten", "matched"].iter().chain(&before) {
+            let written = file.to_uppercase();
+            assert_eq!(read(&source(file)), written.as_bytes(), "{way}: {stderr}");
+        }
+        for file in after.iter().chain(&["untouched"]) {
+            assert_eq!(read(&there(file)), file.as_bytes(), "{way}: {file}");
+        }
+        for file in before {
+            let written = file.to_uppercase();
+            assert_eq!(read(&there(file)), written.as_bytes(), "{way}: {file}");
+        }
+        assert!(!source("untouched").exists(), "{way}: {stderr}");
+        assert!(stderr.contains("kept 5 entries"), "{way}: {stderr}");
+        assert!(stderr.contains("run syq mv again"), "{way}: {stderr}");
+        for file in after.iter().chain(&before) {
+            assert!(stderr.contains(&format!("tree/{file}")), "{way}: {stderr}");
+        }
+    }
+}
+
+/// If only some of the sources can be removed, one that stays can be newer than its
+/// copy. So the move must not say to remove what is left. Moving it again is right.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_does_not_advise_to_remove_what_can_be_newer() {
+    let t = Tmp::new();
+    for file in ["tree/edited", "tree/goes", "tree/locked/file"] {
+        write(&t.path(file), b"copied");
+        let written = fs::File::options().write(true).open(t.path(file)).unwrap();
+        written.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    let lock = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(t.path("tree/locked"), mode).unwrap();
+    };
+    if root() {
+        eprintln!("skipped: root can write to a read-only directory");
+        return;
+    }
+    // It exists already, so the move has to copy.
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let removal = (t.path("removal-ready"), t.path("removal-continue"));
+    let args = ["mv", "tree", "--into", "dest"];
+    let mut child = verb(&t, &args)
+        .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+        .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &removal.0)
+        .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &removal.1)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &removal.0, "removal");
+    write(&t.path("tree/edited"), b"edited");
+    lock(0o555);
+    release_confinement_barrier(&removal.1);
+    let output = child.wait_with_output().unwrap();
+    lock(0o755);
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(23), "{said}");
+    assert!(
+        said.contains("kept 1 entry") && said.contains("tree/edited"),
+        "{said}"
+    );
+    assert!(
+        said.contains("move it again rather than removing it"),
+        "{said}"
+    );
+    assert!(!said.contains("syq rm"), "{said}");
+    assert_eq!(read(&t.path("tree/edited")), b"edited");
+    assert_eq!(read(&t.path("dest/tree/edited")), b"copied");
+    assert!(!t.path("tree/goes").exists());
+
+    assert_output_ok(&verb(&t, &args).run().unwrap());
+    assert!(!t.path("tree").exists());
+    assert_eq!(read(&t.path("dest/tree/edited")), b"edited");
+    for file in ["goes", "locked/file"] {
+        assert_eq!(read(&t.path(&format!("dest/tree/{file}"))), b"copied");
     }
 }
 
@@ -2663,11 +2811,11 @@ fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
     assert!(empty.is_dir(), "{said}");
 }
 
-/// A file that changes during the move is copied again. It stays if it is its own
-/// destination, and goes if it is not.
+/// A file that changes during the move is copied again, and stays. The move only says
+/// that it is its own destination if it is.
 #[cfg(debug_assertions)]
 #[test]
-fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
+fn mv_tells_a_changing_file_from_its_own_destination() {
     // Each of `holds` waits at a hook, with files for its two marks.
     let start = |mut command: Command, holds: &[(&str, &str, &(PathBuf, PathBuf))]| {
         for (ready, go_on, marks) in holds {
@@ -2732,7 +2880,8 @@ fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
         assert!(!t.path("second").exists(), "{said}");
     }
 
-    // One that is not goes. If it is gone by then, the others still go.
+    // One that is not has arrived as it is now. If it is gone by then, the others
+    // still go.
     let recheck = "SYQ_TEST_SOURCE_RECHECK_READY_FILE";
     let recheck_on = "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE";
     let end = "SYQ_TEST_FINALIZATION_READY_FILE";
@@ -2760,10 +2909,13 @@ fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
         assert!(said.contains(retried), "{said}");
         assert_eq!(read(&t.path("dest/file")), b"file and more", "{said}");
         assert_eq!(read(&t.path("dest/other")), b"other", "{said}");
-        assert!(
-            !t.path("file").exists() && !t.path("other").exists(),
-            "{said}"
-        );
+        assert!(!t.path("other").exists(), "{said}");
+        assert_eq!(said.contains("kept 1 entry"), !gone, "{said}");
+        if gone {
+            assert!(!t.path("file").exists(), "{said}");
+        } else {
+            assert_eq!(read(&t.path("file")), b"file and more", "{said}");
+        }
     }
 }
 
