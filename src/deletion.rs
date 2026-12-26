@@ -275,6 +275,18 @@ pub(crate) struct Selected {
     pub size: Option<u64>,
 }
 
+impl Selected {
+    /// Another name can have led to it as well, so it is fine if it is gone.
+    fn remove(&self, parent: &mut DirectoryBatch) -> anyhow::Result<()> {
+        let (path, label) = (&self.path, &self.label);
+        let removed = parent.remove(&self.root, path, label, self.directory, self.size);
+        removed.or_else(|error| match error.downcast_ref::<io::Error>() {
+            Some(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        })
+    }
+}
+
 /// Whether to start on no further entry.
 type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -289,14 +301,7 @@ impl workers::Work for SelectedTask {
             if pool.is_cancelled() || self.1.as_ref().is_some_and(|stop| stop()) {
                 break;
             }
-            let result = parent.remove(
-                &entry.root,
-                &entry.path,
-                &entry.label,
-                entry.directory,
-                entry.size,
-            );
-            results.push((index, result));
+            results.push((index, entry.remove(&mut parent)));
         }
         drop(parent);
         pool.outcome(results);
@@ -397,13 +402,7 @@ impl Batch {
                     if self.stop.as_ref().is_some_and(|stop| stop()) {
                         return Ok(results);
                     }
-                    results[index] = Some(parent.remove(
-                        &entry.root,
-                        &entry.path,
-                        &entry.label,
-                        entry.directory,
-                        entry.size,
-                    ));
+                    results[index] = Some(entry.remove(&mut parent));
                 }
             }
             return Ok(results);
@@ -767,6 +766,24 @@ mod tests {
         assert!(results.is_err());
         assert_eq!(fs::read(temp.path().join("keep")).unwrap(), b"keep");
     }
+
+    /// One that has two names is planned twice, and gone when the second is removed.
+    #[test]
+    fn an_entry_that_is_gone_needs_no_removal() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let root = Arc::new(Root::open(temp.path()).unwrap());
+        for (path, size) in [("file", Some(4)), ("file", None), ("sub/file", None)] {
+            let results = Batch::default().run(vec![Ok(Selected {
+                root: root.clone(),
+                path: RelativePath::new(path.as_bytes()).unwrap(),
+                label: temp.path().join(path),
+                directory: false,
+                size,
+            })]);
+            results.unwrap().remove(0).unwrap();
+        }
+    }
+
     /// Few entries are removed here, many by several threads.
     #[test]
     fn a_stopped_batch_tells_which_entries_it_did_not_start_on() {

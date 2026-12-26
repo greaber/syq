@@ -1790,6 +1790,70 @@ fn prune_refuses_a_source_and_everything_beneath_it() {
 }
 
 #[test]
+fn a_walk_is_known_to_reach_what_the_copy_has_under_another_name() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let mut entry = crate::fsops::lstat_entry(Vec::new(), directory.path()).unwrap();
+    let (dev, root) = (entry.dev, b"dst".to_vec());
+    let paths = ["dst/k", "dst/K", "dst/K/dir", "dst/c", "dst/c/Sub"];
+    let seen: std::collections::HashMap<_, _> = paths
+        .map(|path| (path.as_bytes().to_vec(), Claim::Dir))
+        .into();
+    // The number of `K`, what is told of the names if it is not that of `k`, which is 2,
+    // and whether they are one.
+    for (number, verdict, one) in [
+        (2, None, true),
+        // Through SSHFS, each spelling has another number.
+        (8, Some(NameVerdict::One(0, 1)), true),
+        (8, Some(NameVerdict::Apart), false),
+    ] {
+        let mut directories = super::planner::Directories::default();
+        directories.note((dev, 1), &root);
+        for (ino, name) in [(2, "dst/k"), (3, "dst/c")] {
+            let name = seen.get_key_value(name.as_bytes()).unwrap().0;
+            directories.note((dev, ino), name);
+        }
+        // The others are looked up in the order of the map.
+        let found = seen.keys().filter_map(|path| {
+            entry.ino = match &path[..] {
+                b"dst/K" => number,
+                b"dst/K/dir" => 5,
+                b"dst/c/Sub" => 6,
+                _ => return None,
+            };
+            Some(Some(entry.clone()))
+        });
+        let judged = verdict.map(|verdict| Response::NamesJudged(vec![verdict]));
+        let replies = [Some(Response::Stats(found.collect())), judged];
+        let questions = replies.iter().flatten().count();
+        let state = Arc::new(Mutex::new(PipelineState::default()));
+        let replies = replies.into_iter().flatten();
+        state.lock().unwrap().replies.extend(replies);
+        let mut conn = PipelineConn(state.clone());
+        for _ in 0..2 {
+            directories.complete(&mut conn, &root, &seen).unwrap();
+        }
+        assert_eq!(state.lock().unwrap().received, questions, "asked once");
+        // If all look different, no walk is known to have nothing to do with it.
+        let unnumbered = one && number != 2;
+        for (root, extra, ino, others) in [
+            ("dst/k", "old", 9, one),
+            ("dst/c", "old", 9, unnumbered),
+            // `Sub` in another spelling, which the walk's own claims tell.
+            ("dst/c", "sub", 6, unnumbered),
+            // `K/dir` is mounted where no source has anything.
+            ("dst/c", "mounted", 5, true),
+        ] {
+            let mut walk = PruneWalk::new(&seen, root.as_bytes(), None);
+            entry.path = extra.as_bytes().to_vec();
+            entry.ino = ino;
+            walk.push(entry.clone(), root.as_bytes(), &[]);
+            let have = directories.have_others_in(&walk, root.as_bytes());
+            assert_eq!(have, others, "{root} {extra}, {number} {verdict:?}");
+        }
+    }
+}
+
+#[test]
 fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     let directory = crate::test_support::tempdir().unwrap();
     let file = directory.path().join("file");

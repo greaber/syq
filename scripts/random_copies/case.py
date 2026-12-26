@@ -13,7 +13,7 @@ from .commands import nested, random_op, respell, utf8
 from .judge import Judge, refused
 from .model import expect, folded
 from .processes import clear_processes
-from .trees import (Node, look, mutate_into_destination, parent_of, random_tree, write_file,
+from .trees import (Node, join, look, mutate_into_destination, parent_of, random_tree, write_file,
                     write_tree)
 
 UMASK = 0o022
@@ -136,6 +136,24 @@ class Case(Judge):
         if any(path and path not in self.src_tree for path in named) or (self.folds and op.ignore):
             op.sources, op.exact, op.ignore, op.mapping = [("in", b"")], False, [], None
             op.args = [a for n, a in enumerate(op.args) if "--ignore" not in (a, op.args[n - 1] if n else "")]
+
+        if self.folds and not self.fat and op.verb != "mv" and op.mapping is None and self.rng.random() < .5:
+            self.name_one_place_twice()
+
+    def name_one_place_twice(self):
+        """Name both parts of a directory, whose names are one at the destination."""
+        tree, twins = self.src_tree, {}
+        for path, node in tree.items():
+            name = path.rpartition(b"/")[2]
+            if node.kind == "dir" and utf8(path) and name.swapcase() != name:
+                twins[path] = join(parent_of(path), name.swapcase())
+        if twins:
+            path = self.rng.choice(list(twins))
+            moved = [sub for sub in tree if parent_of(sub) == path and self.rng.random() < .5]
+            tree = {twins[path] + sub[len(path):] if any(nested(sub, top) for top in moved) else sub: node
+                    for sub, node in tree.items()}
+            self.src_tree = dict(sorted({**tree, twins[path]: tree[path].copy()}.items()))
+            self.op.sources, self.op.exact = [("name", path), ("name", twins[path])], False
 
     def make_home(self):
         self.home = b"/mnt/t/home"

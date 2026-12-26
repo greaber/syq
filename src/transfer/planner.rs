@@ -334,6 +334,8 @@ pub(super) fn refuse_pruning_source(
 pub(super) struct PruneWalk<'a> {
     pub(super) seen: &'a std::collections::HashMap<PathBytes, Claim>,
     pub(super) unmatched: std::collections::HashSet<&'a PathBytes>,
+    /// Whether any claim can lead to one of the entries, not just the unmatched ones.
+    reaches_all: bool,
     pub(super) entries: Vec<Extra>,
     pub(super) shielded: std::collections::HashSet<PathBytes>,
     pub(super) recovery_parents: std::collections::HashSet<PathBytes>,
@@ -356,6 +358,7 @@ impl<'a> PruneWalk<'a> {
         Self {
             seen,
             unmatched: Default::default(),
+            reaches_all: false,
             entries: Vec::new(),
             shielded: Default::default(),
             recovery_parents: Default::default(),
@@ -385,9 +388,15 @@ impl<'a> PruneWalk<'a> {
         };
     }
 
-    pub(super) fn push(&mut self, mut entry: Entry, root: &[u8], nested: &[PathBytes]) {
+    /// Returns how a source claims this, if both are directories.
+    pub(super) fn push(
+        &mut self,
+        mut entry: Entry,
+        root: &[u8],
+        nested: &[PathBytes],
+    ) -> Option<&'a PathBytes> {
         if entry.path.is_empty() {
-            return;
+            return self.seen.get_key_value(root).map(|(path, _)| path);
         }
         let full = join(root, &entry.path);
         if entry
@@ -397,20 +406,20 @@ impl<'a> PruneWalk<'a> {
         {
             self.recovery_parents
                 .extend(ancestor_prefixes(&full).map(<[u8]>::to_vec));
-            return;
+            return None;
         }
         self.unmatched.remove(&full);
         if nested
             .iter()
             .any(|n| *n == full || path_is_inside(&full, n))
         {
-            return;
+            return None;
         }
-        if let Some(claim) = self.seen.get(&full) {
+        if let Some((path, claim)) = self.seen.get_key_value(&full) {
             if *claim != Claim::Dir && entry.kind == Kind::Dir {
                 self.shielded.insert(full);
             }
-            return;
+            return (*claim == Claim::Dir && entry.kind == Kind::Dir).then_some(path);
         }
         self.entries.push(Extra {
             path: full,
@@ -423,6 +432,7 @@ impl<'a> PruneWalk<'a> {
                 Box::new(entry)
             }),
         });
+        None
     }
 
     pub(super) fn finish_scan(&mut self, root: &[u8]) {
@@ -468,6 +478,94 @@ struct DeleteWalk<'a> {
     warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
 }
 
+/// The directories that the copy claims at the destination. One can have several names:
+/// where names that differ in case are one, or where it is mounted in several places.
+/// Then what a source put there under one name looks extra under another.
+#[derive(Default)]
+pub(super) struct Directories<'a> {
+    /// Each name, by the device and inode number of its directory, once `complete`.
+    names: Vec<((u64, u64), &'a PathBytes)>,
+    complete: bool,
+    /// All names of those that have several.
+    several: Vec<&'a PathBytes>,
+    /// Whether some have several names, and another number for each.
+    unnumbered: bool,
+}
+
+impl<'a> Directories<'a> {
+    pub(super) fn note(&mut self, identity: (u64, u64), name: &'a PathBytes) {
+        if !self.complete {
+            self.names.push((identity, name));
+        }
+    }
+
+    /// Look up what the walks did not come across. And ask whether names in `dst_root`
+    /// that look alike are one, as an SSHFS mount gives each a number of its own.
+    pub(super) fn complete(
+        &mut self,
+        conn: &mut dyn Conn,
+        dst_root: &'a PathBytes,
+        claims: &'a std::collections::HashMap<PathBytes, Claim>,
+    ) -> Result<()> {
+        if self.complete {
+            return Ok(());
+        }
+        let claimed = claims.iter().filter(|(_, claim)| **claim == Claim::Dir);
+        let claimed = claimed.map(|(name, _)| name);
+        let all = claimed
+            .clone()
+            .filter(|name| *name != dst_root)
+            .chain([dst_root]);
+        self.names.sort_unstable();
+        self.names.dedup();
+        // Usually the walks came across all of them.
+        if self.names.len() < all.clone().count() {
+            let met = self.names.iter().map(|(_, name)| *name);
+            let met: std::collections::HashSet<_> = met.collect();
+            let unmet: Vec<_> = all.filter(|name| !met.contains(name)).collect();
+            let paths = unmet.iter().copied().cloned().collect();
+            let found = inspect_destination_paths(conn, paths, "inspect the copy's directories")?;
+            let found = unmet.into_iter().zip(found);
+            // Under --if-exists=keep, there can be a file instead.
+            let found = found.filter_map(|(name, entry)| {
+                let directory = entry.filter(|entry| entry.kind == Kind::Dir);
+                directory.map(|entry| ((entry.dev, entry.ino), name))
+            });
+            self.names.extend(found);
+            self.names.sort_unstable();
+        }
+        let one = self.names.chunk_by(|(one, _), (other, _)| one == other);
+        let several = one.filter(|names| names.len() > 1).flatten();
+        self.several = several.map(|(_, name)| *name).collect();
+        let places = claimed.filter(|name| {
+            super::directory_stream::parent_of(name).unwrap_or_default() == dst_root.as_slice()
+                && !self.several.contains(name)
+        });
+        self.unnumbered = super::lookalikes::any_are_one(places, |names| {
+            let sizes = [names.len() as u32];
+            Ok(super::lookalikes::judge_names(conn, names, &sizes)?[0])
+        })?;
+        self.complete = true;
+        Ok(())
+    }
+
+    /// Whether the walk beneath `root` reaches a directory that the copy also has under
+    /// a name that is not among the `unmatched` of the walk.
+    pub(super) fn have_others_in(&self, walk: &PruneWalk<'_>, root: &[u8]) -> bool {
+        let here = |name: &&PathBytes| *name == root || path_is_inside(name, root);
+        let mut extras = walk.entries.iter().filter(|extra| extra.kind == Kind::Dir);
+        self.unnumbered
+            || self.several.iter().any(here)
+            || extras.any(|extra| {
+                let identity = (extra.dev, extra.ino);
+                let first = self.names.partition_point(|(other, _)| *other < identity);
+                let names = self.names[first..].iter();
+                let mut names = names.take_while(|(other, _)| *other == identity);
+                names.any(|(_, name)| !walk.unmatched.contains(name))
+            })
+    }
+}
+
 /// The claimed paths in order, if there are many roots.
 type SortedClaims<'a> = Option<&'a [&'a PathBytes]>;
 
@@ -489,8 +587,10 @@ impl<'a> DeleteWalk<'a> {
     }
 
     /// Take in what is beneath `base`, the root or a directory in it. Add the
-    /// directories that are among `directories_read` to `source_paths`, and
-    /// keep the times of those that the sources have too, if `times` are needed.
+    /// directories that are among `directories_read` to `source_paths`, those that
+    /// the sources have too to `directories`, and keep their times if `times` are
+    /// needed.
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
         dst: &mut dyn Conn,
@@ -498,6 +598,7 @@ impl<'a> DeleteWalk<'a> {
         ignore: &[String],
         directories_read: &SourceDirectories,
         source_paths: &mut std::collections::HashSet<PathBytes>,
+        directories: &mut Directories<'a>,
         mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
     ) -> Result<()> {
         let Self {
@@ -532,24 +633,18 @@ impl<'a> DeleteWalk<'a> {
                         }
                         entry.path = join(&prefix, &entry.path);
                     }
-                    if entry.kind == Kind::Dir && directories_read.contains(&(entry.dev, entry.ino))
-                    {
+                    let identity = (entry.dev, entry.ino);
+                    if entry.kind == Kind::Dir && directories_read.contains(&identity) {
                         source_paths.insert(join(root, &entry.path));
                     }
-                    if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
-                        let path = join(root, &entry.path);
-                        if walk.seen.get(&path) == Some(&Claim::Dir) {
-                            times.insert(
-                                path,
-                                DirectoryTime {
-                                    dev: entry.dev,
-                                    ino: entry.ino,
-                                    mtime: entry.mtime(),
-                                },
-                            );
+                    let mtime = entry.mtime();
+                    if let Some(name) = walk.push(entry, root, nested) {
+                        directories.note(identity, name);
+                        if let Some(times) = &mut times {
+                            let (dev, ino) = identity;
+                            times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
                         }
                     }
-                    walk.push(entry, root, nested);
                 }
                 Ok(())
             },
@@ -587,9 +682,12 @@ pub(super) fn lookup_prune_aliases(
         .collect();
     // Next to its siblings, a path compresses better, and the receiver opens
     // their directory once.
-    let mut unmatched: Vec<&PathBytes> = walk.unmatched.iter().copied().collect();
-    unmatched.sort_unstable();
-    let mut requests = reply_sized_slices(&unmatched, ALIAS_LOOKUPS_PER_REQUEST, |path| {
+    let mut claims: Vec<&PathBytes> = match walk.reaches_all {
+        true => walk.seen.keys().collect(),
+        false => walk.unmatched.iter().copied().collect(),
+    };
+    claims.sort_unstable();
+    let mut requests = reply_sized_slices(&claims, ALIAS_LOOKUPS_PER_REQUEST, |path| {
         source_request_bytes(path, None)
     });
     // Remote response queues hold at least this many replies, even when the
@@ -638,7 +736,7 @@ pub(super) fn lookup_prune_aliases(
                 let identity = (entry.dev, entry.ino);
                 if candidates.contains(&identity) {
                     note_alias(&mut aliases, identity, walk.seen[*path]);
-                } else {
+                } else if walk.unmatched.contains(path) {
                     unexplained.push(*path);
                 }
             }
@@ -6223,6 +6321,12 @@ impl Planner<'_> {
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
+        let mut directories = Directories::default();
+        if let TargetCondition::Matches { dev, ino }
+        | TargetCondition::MatchesFingerprint { dev, ino, .. } = self.mutation_root_condition
+        {
+            directories.note((dev, ino), &self.dst_root);
+        }
         // Sorting costs more than a few linear scans. Larger root sets share
         // one index; focused timings cover this crossover.
         let sorted_claims = (roots.len() >= 32).then(|| {
@@ -6263,6 +6367,7 @@ impl Planner<'_> {
         let mut groups = roots.chunks(if enter { 1 } else { roots.len().max(1) });
         let mut walks = std::collections::VecDeque::new();
         let mut failure = None;
+        let mut incomplete = None;
         loop {
             let Some(mut found_beneath) = walks.pop_front() else {
                 if let Some(error) = failure {
@@ -6319,6 +6424,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
+                        &mut directories,
                         times,
                     );
                     if scanned.is_err() && self.dst.is_dead() {
@@ -6403,6 +6509,7 @@ impl Planner<'_> {
                         &ignore,
                         &directories_read,
                         &mut source_paths,
+                        &mut directories,
                         times,
                     )?;
                 }
@@ -6458,6 +6565,23 @@ impl Planner<'_> {
             // There is nothing for an alias to protect when no candidates
             // remain, including dry runs whose claimed files do not exist yet.
             if walk.entries.is_empty() {
+                continue;
+            }
+            let completed = directories.complete(&mut *self.dst, &self.dst_root, walk.seen);
+            // What any claim leads to stays then, whatever its name is here.
+            walk.reaches_all = completed.is_err() || directories.have_others_in(&walk, &root);
+            if directories.unnumbered {
+                walk.unmatched = walk.seen.keys().collect();
+            }
+            if walk.reaches_all {
+                // It can be a source's own file that a claim leads to and so keeps.
+                for extra in &walk.entries {
+                    refuse_pruning_source(&source_paths, &root, &extra.path)?;
+                }
+            }
+            if let Err(error) = completed {
+                // Nor may that hide what the other walks find of a source.
+                incomplete.get_or_insert(error);
                 continue;
             }
             if self.opts.may_suggest_directory_access() {
@@ -6603,6 +6727,9 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
+        }
+        if let Some(error) = incomplete {
+            return Err(error);
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as

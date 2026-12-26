@@ -495,6 +495,282 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
     }
 }
 
+/// What several sources put into one directory of the destination stays there: each
+/// has it under another name, and finds the files of the others to be extra. Without
+/// casefolding on Linux, `prune_keeps_the_files_of_every_source_mounted_in_one_place`
+/// has much of this.
+#[test]
+fn prune_keeps_the_files_of_every_source_whose_names_are_one() {
+    let t = Tmp::new();
+    write(&t.path("probe"), b"");
+    let native = t.path("PROBE").exists();
+    write(&t.path("s/1/k/one"), b"one");
+    write(&t.path("s/2/K/two"), b"two");
+    write(&t.path("s/2/K/sub/three"), b"three");
+    let script = r#"
+        syq=$1; far="--syq-path $syq --no-tcp"
+        check() {
+            how=$1; to=$2; shift 2
+            rm -rf d; mkdir d; [ "$native" ] || chattr +F d; mkdir -p d/k/SUB
+            echo old >d/k/old; echo kept >d/k/kept; echo older >d/k/SUB/THREE
+            for run in first second; do
+                $syq $how -nv "$@" $to >preview 2>&1 || cat preview
+                grep -i delet preview | grep -i -e one -e two -e three
+                $syq $how "$@" $to >out 2>&1 || cat out
+                echo "$how, $run:" $(cd d/k; find . -type f | tr A-Z a-z | sort); echo later >d/k/later
+            done
+        }
+        for how in "cp --prune" "cp --prune-before" "cp --prune --widen-dirs=all"; do
+            check "$how" "--into d" s/1/k s/2/K
+            check "$how" "--into d" s/1/k --srcs-in s/2
+            check "$how $far --rsh $2" "--to far --into $PWD/d" s/1/k s/2/K
+        done
+        check "cp --prune --ignore /kept" "--into d" s/1/k --srcs-in s/2
+        check "rsync -a --delete" d s/1/k s/2/K
+        check "rsync -a --delete" d s/1/k s/2/
+        check "rsync -a --delete --rsync-path=$syq --syq-no-tcp -e $2" "far:$PWD/d" s/1/k s/2/K
+    "#;
+    let mut command = if native {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("native=yes\n{script}")]);
+        command
+    } else {
+        let mounted = format!(
+            "native=; mkdir folded && mount -t tmpfs -o casefold tmpfs folded && mkdir folded/p && chattr +F folded/p && : >folded/p/x && [ -e folded/p/X ] || {{ echo unsupported; exit 0; }}\nmv s folded; cd folded\n{script}"
+        );
+        let mut command = Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--mount", "sh", "-c"]);
+        command.arg(mounted);
+        command
+    };
+    let output = command
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .arg(fake_rsh(&t))
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if !native && (stdout.is_empty() || stdout == "unsupported\n") {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    // An ignored file stays.
+    let right = |line: &&str| {
+        let left = line.rsplit(": ").next().unwrap();
+        let kept = if line.contains("--ignore") {
+            "./kept "
+        } else {
+            ""
+        };
+        left == format!("{kept}./one ./sub/three ./two")
+    };
+    let wrong: Vec<_> = stdout.lines().filter(|line| !right(line)).collect();
+    assert!(wrong.is_empty(), "{stdout}{output:?}");
+    assert_eq!(stdout.lines().count(), 2 * (3 * 3 + 1 + 3), "{stdout}");
+}
+
+/// As above, with one directory mounted in several places of the destination. What is
+/// extra still goes, but not another link of a copied file there.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["s/a", "s/b", "s/c"], &["d/a", "d/b"]),
+        (&["s/a", "s/c", "--srcs-in", "s/in"], &["d/a", "d/b"]),
+        // No other source.
+        (&["--srcs-in", "s"], &["d/a", "d/b"]),
+        // One inside the other.
+        (&["s/a", "s/b", "s/c"], &["d/a", "d/b/sub"]),
+        // The destination itself, of which only `b` and `c` are pruned.
+        (&["s/one", "s/b", "s/c"], &["d/b"]),
+    ];
+    for (sources, places) in cases {
+        let real = if places.len() == 1 { "d" } else { "real" };
+        let mounts: Vec<_> = places.iter().map(|place| (real, *place)).collect();
+        for options in [
+            &["--prune"][..],
+            &["--prune-before"],
+            &["--prune", "--widen-dirs=all"],
+        ] {
+            for remote in [false, true] {
+                let t = Tmp::new();
+                for path in ["s/a/one", "s/one", "s/c/foo"] {
+                    write(&t.path(path), b"source");
+                }
+                for path in ["s/b/two", "s/b/sub/two", "s/in/b/two"] {
+                    write(&t.path(path), b"source");
+                }
+                for (real, place) in &mounts {
+                    fs::create_dir_all(t.path(real)).unwrap();
+                    fs::create_dir_all(t.path(place)).unwrap();
+                }
+                let real = t.path(real);
+                let home = format!("FAKE_REMOTE_HOME={}", t.s("remote-home"));
+                let (rsh, into) = (fake_rsh(&t), t.s("d"));
+                let syq = env!("CARGO_BIN_EXE_syq");
+                let mut args = [&["env", &home, syq, "cp"], options].concat();
+                if remote {
+                    args.extend(["--rsh", rsh.to_str().unwrap(), "--no-tcp"]);
+                    args.extend(["--syq-path", syq]);
+                }
+                args.extend(sources);
+                args.extend(remote.then_some(["--to", "far"]).iter().flatten());
+                args.extend(["--into", &into]);
+                for run in ["preview", "first", "second"] {
+                    write(&real.join("old"), b"extra");
+                    write(&t.path("d/c/FOO"), b"extra");
+                    if run == "second" {
+                        fs::hard_link(real.join("one"), real.join("link")).unwrap();
+                    }
+                    let mut args = args.clone();
+                    if run == "preview" {
+                        args.insert(4, "-nv");
+                    }
+                    let user = ["--map-root-user"];
+                    let Some(out) = with_mounts(&t, &user, &mounts, &args) else {
+                        return;
+                    };
+                    // In itself, the destination has its mount point, which cannot go.
+                    let busy = places.len() == 1 && run != "preview";
+                    let status = if busy { 23 } else { 0 };
+                    assert_eq!(out.status.code(), Some(status), "{run} {args:?}: {out:?}");
+                    assert_eq!(stderr_of(&out).contains("busy"), busy, "{out:?}");
+                    if run == "preview" {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        let deletes = |name: &str| {
+                            let mut lines = text.lines().filter(|line| line.starts_with("delete "));
+                            lines.any(|line| line.contains(&format!("/{name} ")))
+                        };
+                        let told = ["old", "FOO", "one", "two", "foo"].map(deletes);
+                        let expected = [true, true, false, false, false];
+                        assert_eq!(told, expected, "{args:?}, {mounts:?}: {out:?}");
+                        continue;
+                    }
+                    let left = ["one", "two", "old", "link"].map(|name| real.join(name).exists());
+                    let expected = [true, true, false, run == "second"];
+                    assert_eq!(left, expected, "{run} {args:?}, {mounts:?}: {out:?}");
+                    let left = ["foo", "FOO"].map(|name| t.path("d/c").join(name).exists());
+                    assert_eq!(left, [true, false], "{run} {args:?}, {mounts:?}: {out:?}");
+                }
+            }
+        }
+    }
+}
+
+/// If a source is mounted in two places, what looks extra in one is a copied file in the
+/// other, and stays. It must still tell that the copy would write into its source.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_a_source_that_is_mounted_in_two_places_of_the_destination() {
+    for (options, status) in [
+        (&["--prune-before"][..], 1),
+        (&["--prune-before", "--widen-dirs=all"], 1),
+        (&["--prune-before", "-n"], 1),
+        (&["--prune", "-n"], 23),
+    ] {
+        let t = Tmp::new();
+        // The first `two` would replace the second.
+        let sources = ["src/a/one", "src/a/two", "src/b/two", "src/b/only"];
+        for path in sources {
+            write(&t.path(path), path.as_bytes());
+        }
+        for place in ["dst/a", "dst/b"] {
+            fs::create_dir_all(t.path(place)).unwrap();
+        }
+        let mounts = [("src/b", "dst/a"), ("src/b", "dst/b")];
+        let copied = ["--srcs-in", "src", "--into", "dst"];
+        let args = [&["cp"], options, &copied].concat();
+        let Some(out) = syq_with_mounts(&t, &mounts, &args) else {
+            return;
+        };
+        assert_eq!(out.status.code(), Some(status), "{options:?}: {out:?}");
+        let refused = stderr_of(&out).contains("the copy also reads from");
+        assert!(refused, "{options:?}: {out:?}");
+        for path in sources {
+            assert_eq!(read(&t.path(path)), path.as_bytes(), "{options:?}");
+        }
+        assert!(!t.path("src/b/one").exists(), "{options:?}");
+    }
+}
+
+/// Files that stay where the copy has directories are no names of one directory.
+#[test]
+fn prune_removes_another_link_of_files_that_are_in_the_way_of_directories() {
+    for option in ["--prune", "--prune-before"] {
+        let t = Tmp::new();
+        write(&t.path("src/m/one"), b"one");
+        write(&t.path("src/n/two"), b"two");
+        write(&t.path("dst/src/m"), b"file");
+        for link in ["dst/src/n", "dst/src/old"] {
+            fs::hard_link(t.path("dst/src/m"), t.path(link)).unwrap();
+        }
+        let args = [option, "--if-exists=keep", "src", "--into", "dst"];
+        let out = syq_cp_in(&t.path(""), &args, None);
+        assert!(out.status.success(), "{option}: {out:?}");
+        let left = ["m", "n", "old"].map(|name| t.path("dst/src").join(name).exists());
+        assert_eq!(left, [true, true, false], "{option}: {out:?}");
+    }
+}
+
+/// Syq looks up the copy's directories that no walk came across. If it may not, as in
+/// `closed`, what the walks found of a source still counts, whichever found it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_source_is_noticed_even_if_a_directory_of_the_copy_cannot_be_looked_up() {
+    // With `all`, the walks come one after another. Then only a directory of another
+    // account stays closed.
+    let foreign = fs::read_dir("/root").is_err() && Path::new("/root").is_dir();
+    for (place, widen) in [
+        ("dst/one/m", "--widen-dirs=none"),
+        ("dst/two/m", "--widen-dirs=none"),
+        ("dst/one/m", "--widen-dirs=all"),
+        ("dst/two/m", "--widen-dirs=all"),
+    ] {
+        let all = widen == "--widen-dirs=all";
+        if all && !foreign {
+            eprintln!("skipping {widen}: /root is not closed here");
+            continue;
+        }
+        let t = Tmp::new();
+        let sources = [
+            "src/one/file",
+            "src/two/file",
+            "src/two/inner/only",
+            "src/zero/closed/sub/file",
+        ];
+        for path in sources {
+            write(&t.path(path), path.as_bytes());
+        }
+        // This is judged first, and then something is looked up.
+        write(&t.path("dst/one/old"), b"extra");
+        fs::create_dir_all(t.path(place)).unwrap();
+        fs::create_dir_all(t.path("dst/zero/closed/sub")).unwrap();
+        let closed = t.path("dst/zero/closed");
+        let mut mounts = vec![("src/two/inner", place)];
+        if all {
+            mounts.push(("/root", "dst/zero/closed"));
+        } else {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let args = ["cp", "--prune-before", widen, "src/one", "src/two"];
+        let args = [&args[..], &["src/zero", "--into", "dst"]].concat();
+        let out = plain_syq_with_mounts(&t, &mounts, &args);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(out) = out else {
+            return;
+        };
+        assert_refused_for_a_mounted_source(&t, &out, place, &sources);
+    }
+}
+
 /// Several directories are searched together for what to prune. If that fails in
 /// one, what was found in those before it still counts: the copy must not go on
 /// and overwrite a source.

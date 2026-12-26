@@ -695,6 +695,83 @@ def one_entry(s3):
         assert len(Path(TEMP, 'found').read_text().splitlines()) == there, said
 
 
+def pruned_places(s3):
+    """What several sources put into one directory stays there, and what is extra goes."""
+    # Without such a filesystem, `K` and `k` are two directories.
+    script = """
+        rm -rf folded; mkdir folded
+        [ "$1" = plain ] || mount -t tmpfs -o casefold tmpfs folded; shift
+        mkdir folded/d && { chattr +F folded/d 2>/dev/null; : >folded/d/x; [ -e folded/d/X ] && echo folds >&2; rm folded/d/x; }
+        while [ "$1" != -- ]; do
+            mkdir -p "$(dirname "folded/d/$1")"
+            case $1 in *=*) ln "folded/d/${1#*=}" "folded/d/${1%%=*}" ;; *) : >"folded/d/$1" ;; esac; shift
+        done; shift
+        for run in 1 2; do "$@" >&2 || echo "failed"; (cd folded/d; find . -type f | sort); echo "run $run"; done
+    """
+    inside = ['unshare', '--user', '--map-root-user', '--mount']
+    folds = 'folds' in subprocess.run([*inside, 'sh', '-c', script, 'sh', 'folded', '--', 'true'], cwd=TEMP,
+                                      capture_output=True, text=True).stderr if shutil.which('unshare') else False
+    for objects, there, sources, left in (
+        (('k/one', 'in/K/two'), ('K/old',), ('k', '--srcs-in', 'in'), ('K/two', 'k/one')),
+        (('k/one', 'in/K/two'), (), ('k', '--srcs-in', 'in'), ('K/two', 'k/one')),
+        (('k/one', 'K/two'), ('k/old', 'old'), ('k', 'K'), ('K/two', 'k/one', 'old')),
+        (('x/k/one', 'in/X/K/two'), ('X/old',), ('x', '--srcs-in', 'in'), ('X/K/two', 'x/k/one')),
+        # Contents that go to one place are no two spellings of it.
+        (('other/foo', 'more/bar'), ('FOO', 'old'), ('--srcs-in', 'other', '--srcs-in', 'more'), ('bar', 'foo')),
+        # What is not copied would be beneath a file, which says nothing about the rest.
+        (('k/new', 'k/parent/file'), ('k/parent', 'k/old'), ('--where', 'src.size < 9B', 'k'), ('k/new', 'k/parent')),
+        (('k/new', 'k/sub/file'), ('k/SUB', 'k/old'), ('--where', 'src.size < 9B', 'k'), ('k/new',)),
+        # Another link of an ignored file is extra. But all that is in an ignored directory stays.
+        (('k/new',), ('k/keep', 'k/extra=k/keep'), ('--ignore=keep', 'k'), ('k/keep', 'k/new')),
+        (('live/new', 'in/other'), ('Live/old',), ('--ignore=/Live/', 'live', '--srcs-in', 'in'),
+         ('Live/old', 'live/new', 'other')),
+    ):
+        for mode in ['plain', *(['folded'] if folds else [])]:
+            for option in ('--prune', '--prune-before'):
+                OBJECTS.clear()
+                OBJECTS.update({key: key.encode() for key in objects})
+                result = subprocess.run([*(inside if mode == 'folded' else []), 'sh', '-c', script, 'sh', mode, *there,
+                                         '--', SYQ, 'cp', '--from', 's3://bucket', *s3, option, *sources,
+                                         '--into', 'folded/d'],
+                                        capture_output=True, text=True, timeout=60, env=ENV, cwd=TEMP)
+                same = str.lower if 'folds' in result.stderr else str
+                found = [sorted(map(same, run.replace('./', '').split())) for run in result.stdout.split('run ')]
+                expected = sorted(map(same, left))
+                assert found[0] == expected, (mode, option, objects, there, result.stdout, result.stderr)
+                assert found[1] == ['1', *expected], (mode, option, objects, there, result.stdout, result.stderr)
+
+
+def mounted_places(s3):
+    """What is in a directory that is mounted at a second place, too, is judged where it is claimed."""
+    # Where nothing ignores case, the file is there as it is in the bucket.
+    script = """
+        rm -rf folded; mkdir folded; name=ONE
+        mount -t tmpfs -o casefold tmpfs folded 2>/dev/null && mkdir folded/d && chattr +F folded/d || {
+            mount -t tmpfs tmpfs folded || exit 77; mkdir folded/d; name=one; }
+        mkdir -p folded/d/k/s "folded/d/$1"
+        echo mine >folded/d/k/s/$name; echo old >folded/d/k/s/old
+        mount --bind folded/d/k/s "folded/d/$1" || exit 77; shift
+        for run in 1 2; do "$@" >&2 || echo failed; (cd folded/d/k/s; ls | tr A-Z a-z | sort; cat $name); done
+    """
+    keeps, leaves_out = ('--if-exists=keep',), ('--where', 'src.size > 99B')
+    for place, options, left in (
+        ('k/x', keeps, 'one'), ('k/x', leaves_out, 'one'),
+        # In itself, the directory holds its own mount point, which can't be removed.
+        ('k/s/in', keeps, 'in\none'), ('k/s/in', leaves_out, 'in\none'),
+    ):
+        for prune in ('--prune', '--prune-before'):
+            OBJECTS.clear()
+            OBJECTS.update({'k/s/one': b'theirs', 'k/top': b'top'})
+            result = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', script, 'sh',
+                                     place, SYQ, 'cp', '--from', 's3://bucket', *s3, prune, *options, 'k',
+                                     '--into', 'folded/d'],
+                                    capture_output=True, text=True, timeout=60, env=ENV, cwd=TEMP)
+            if result.returncode == 77 or 'unshare' in result.stderr:
+                print(f'skipped: no mounts here: {result.stderr}')
+                return
+            assert result.stdout == f'{left}\nmine\n' * 2, (place, prune, options, result.stdout, result.stderr)
+
+
 with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
         Server(('127.0.0.1', 0), Handler) as server:
     TEMP = str(Path(TEMP).resolve())
@@ -706,5 +783,6 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'away': away_during_upload, 'written': written_to_after_upload,
      'changed': changed_during_comparison,
-     'undecided': undecided, 'unread': unread, 'one-entry': one_entry}[CASE](connection(server.server_port))
+     'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
+     'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

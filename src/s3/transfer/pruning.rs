@@ -1,4 +1,6 @@
 use super::*;
+use crate::proto::NameVerdict;
+use crate::rooted::RootMetadata;
 use crate::s3::prune::{self, Plan};
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
@@ -51,21 +53,29 @@ fn keep_other_spellings(
         return Ok(());
     }
     let mut alike = crate::transfer::spelling::Alike::new();
-    let mut extras: HashMap<u64, Vec<&[u8]>> = HashMap::new();
+    let mut extras: HashMap<u64, Vec<&Candidate>> = HashMap::new();
     // Also what stays for what is in it, but would lose the rest.
     for extra in found.iter().filter(|c| !plan.shields(&c.path)) {
         let number = alike.path(&extra.path);
-        extras.entry(number).or_default().push(&extra.path);
+        extras.entry(number).or_default().push(extra);
     }
     if extras.is_empty() {
         return Ok(());
     }
     let mut same = Vec::new();
+    let mut above = HashSet::new();
     for claim in plan.claimed_paths().filter(unseen) {
-        if let Some(extras) = extras.get(&alike.path(claim)) {
-            if metadata_optional(root, &RelativePath::new(claim)?)?.is_some() {
-                let shields = plan.shields(claim);
-                same.extend(extras.iter().map(|path| (*path, shields)));
+        // A key does not claim the directories that it is in, but goes there.
+        let ends = claim.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+        let parents = ends.map(|(end, _)| (&claim[..end], true));
+        let parents = parents.filter(|(path, _)| above.insert(*path) && unseen(path));
+        for (path, parent) in parents.chain([(claim, false)]) {
+            let extras = extras.get(&alike.path(path)).into_iter().flatten();
+            let extras = extras.filter(|extra| !parent || extra.kind == "dir");
+            let extras: Vec<_> = extras.map(|extra| &extra.path[..]).collect();
+            if !extras.is_empty() && claimed_entry(root, path)?.is_some() {
+                let shields = plan.shields(path);
+                same.extend(extras.into_iter().map(|path| (path, shields)));
             }
         }
     }
@@ -77,6 +87,21 @@ fn keep_other_spellings(
         }
     }
     Ok(())
+}
+
+/// Whether the walk came across a scope in another spelling as well, and so across all
+/// that is in it. Then it also was where no source has it.
+fn walked_in_several_spellings(
+    scopes: &[Vec<u8>],
+    seen: &BTreeSet<Vec<u8>>,
+    judge: impl FnMut(Vec<Vec<u8>>) -> Result<NameVerdict>,
+) -> Result<bool> {
+    let mut alike = crate::transfer::spelling::Alike::new();
+    let scopes: HashSet<_> = scopes.iter().map(|path| alike.path(path)).collect();
+    let places = seen
+        .iter()
+        .filter(|path| scopes.contains(&alike.path(path)));
+    lookalikes::any_are_one(places, judge)
 }
 
 impl Engine {
@@ -293,7 +318,7 @@ impl Engine {
         mut access: Option<&mut directory_permissions::TemporaryAccess>,
     ) -> Result<(
         Vec<Candidate>,
-        std::collections::BTreeMap<Vec<u8>, crate::rooted::RootMetadata>,
+        std::collections::BTreeMap<Vec<u8>, RootMetadata>,
         HashMap<Vec<u8>, DirectoryTime>,
     )> {
         let mut unwritable = std::collections::BTreeMap::new();
@@ -303,20 +328,11 @@ impl Engine {
             && !self.args.dry_run
             && self.args.selection.expressions.uses_destination_mtime();
         let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
-        let mut identities = BTreeSet::new();
-        // Claims outside the walked scopes can still have aliases inside them.
-        if let Some((dst, _)) = local {
-            for path in plan.claimed_paths().filter(|path| {
-                !plan
-                    .scopes
-                    .iter()
-                    .any(|scope| prune::beneath(path, scope).is_some())
-            }) {
-                if let Some(meta) = metadata_optional(&dst.root, &RelativePath::new(path)?)? {
-                    identities.insert((meta.dev, meta.ino));
-                }
-            }
-        }
+        // What is claimed, and whether all beneath it stays as well.
+        let mut identities = HashMap::new();
+        let note = |identities: &mut HashMap<_, bool>, meta: &RootMetadata, shields| {
+            *identities.entry((meta.dev, meta.ino)).or_default() |= shields;
+        };
         let mut found: Vec<Candidate> = Vec::new();
         let mut seen = BTreeSet::new();
         for scope in plan.scopes.clone() {
@@ -332,7 +348,7 @@ impl Engine {
                         continue;
                     };
                     if plan.keeps(&path) {
-                        identities.insert((meta.dev, meta.ino));
+                        note(&mut identities, &meta, plan.shields(&path));
                     }
                     if plan.shields(&path) {
                         continue;
@@ -341,6 +357,10 @@ impl Engine {
                     if prune::recovery(&path) || plan.ignores(&path, directory, matcher.as_ref()) {
                         self.kept_recovery(&path);
                         plan.protect(&path);
+                        // Not that of a file: other links of it are extra.
+                        if directory {
+                            note(&mut identities, &meta, true);
+                        }
                         continue;
                     }
                     if directory {
@@ -452,12 +472,55 @@ impl Engine {
                 }
             }
         }
+        // Then nothing can go, and no claim has to be looked up.
+        if local.is_some() && found.iter().all(|c| plan.keeps(&c.path)) {
+            return Ok((Vec::new(), unwritable, before));
+        }
+        // The walk can have a directory under a second name, where it is mounted, besides
+        // the one that is claimed. What is in it is judged there, and only there.
+        let again = found.iter().filter(|c| {
+            let known = |identity| identities.contains_key(&identity);
+            c.kind == "dir" && c.identity.is_some_and(known) && !plan.keeps(&c.path)
+        });
+        let again: Vec<_> = again.map(|c| c.path.clone()).collect();
+        let mut second = Plan::default();
+        for path in &again {
+            plan.claim(path);
+            second.protect(path);
+        }
+        found.retain(|c| !second.shields(&c.path));
+        // Claims that the walk did not come across can still have aliases there. What is
+        // only copied after this is not looked up: a mount can then remember a directory
+        // in another spelling that this removes.
+        if let Some((dst, _)) = local {
+            let later = |path: &[u8]| {
+                let mut scopes = plan.scopes.iter();
+                self.args.copy_policy.prune_before
+                    && scopes.any(|scope| prune::beneath(path, scope).is_some())
+            };
+            let unseen = |path: &&[u8]| !seen.contains(*path) && !later(path);
+            for path in plan.claimed_paths().filter(unseen) {
+                if let Some(meta) = claimed_entry(&dst.root, path)? {
+                    note(&mut identities, &meta, plan.shields(path));
+                }
+            }
+        }
         for c in &found {
-            if !plan.keeps(&c.path) && c.identity.is_some_and(|id| identities.contains(&id)) {
-                plan.protect(&c.path);
+            match c.identity.and_then(|identity| identities.get(&identity)) {
+                // Also where a source has it under this name.
+                Some(true) => plan.protect(&c.path),
+                Some(false) if !plan.keeps(&c.path) => plan.claim(&c.path),
+                _ => {}
             }
         }
         if let Some((dst, _)) = local {
+            let judge = |names: Vec<_>| {
+                let sizes = [names.len() as u32];
+                Ok(judge_names(&dst.root, &names, &sizes, usize::MAX, false)?[0])
+            };
+            if walked_in_several_spellings(&plan.scopes, &seen, judge)? {
+                seen.clear();
+            }
             keep_other_spellings(plan, &dst.root, &found, &seen)?;
         }
         found.retain(|c| {
@@ -694,11 +757,16 @@ impl Engine {
     }
 }
 
+/// What a claim leads to, if anything: it can be beneath what is no directory here.
+fn claimed_entry(root: &Root, path: &[u8]) -> Result<Option<RootMetadata>> {
+    match root.metadata_optional(&RelativePath::new(path)?) {
+        Err(error) if crate::sys::absent_or_nondirectory(&error) => Ok(None),
+        found => found,
+    }
+}
+
 // Missing ancestors are expected for dry runs and --only-existing copies.
-pub(super) fn metadata_optional(
-    root: &Root,
-    path: &RelativePath,
-) -> Result<Option<crate::rooted::RootMetadata>> {
+pub(super) fn metadata_optional(root: &Root, path: &RelativePath) -> Result<Option<RootMetadata>> {
     match root.metadata_optional(path) {
         Err(error)
             if error.chain().any(|cause| {
@@ -767,5 +835,60 @@ mod spelling_tests {
             "skipped/file",
         ];
         assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn the_directory_that_a_claim_goes_to_is_kept_in_any_spelling() {
+        let directory = crate::test_support::tempdir().unwrap();
+        // Stands for a file system that ignores case, before the copy.
+        std::fs::create_dir_all(directory.path().join("k/sub")).unwrap();
+        let root = Root::open(directory.path()).unwrap();
+        for (kind, kept) in [("dir", true), ("file", false)] {
+            let mut plan = Plan::default();
+            plan.scope(b"k");
+            plan.claim_file(b"k/sub/new");
+            plan.claim_file(b"k/away/new");
+            let walked = [("k/SUB", kind), ("k/SUB/old", "file"), ("k/AWAY", "dir")];
+            let found = walked.map(|(path, kind)| Candidate {
+                kind,
+                ..Candidate::object(path.into(), 0, false)
+            });
+            let seen = walked.map(|(path, _)| path.as_bytes().to_vec()).into();
+            keep_other_spellings(&mut plan, &root, &found, &seen).unwrap();
+            let keeps = walked.map(|(path, _)| plan.keeps(path.as_bytes()));
+            // What is no directory has to make room for one.
+            assert_eq!(keeps, [kept, false, false], "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_scope_that_is_there_in_two_spellings_is_noticed_beside_any_other_scope() {
+        let seen = ["", "K", "K/one", "k", "k/one", "FOO", "foo"].map(|path| path.into());
+        for (scopes, asked) in [
+            (&["k", ""][..], true),
+            (&["k", "K"], true),
+            (&["k/one", "x"], true),
+            // Two sources whose contents go to the same place are no two spellings.
+            (&["", ""], false),
+        ] {
+            let scopes: Vec<_> = scopes
+                .iter()
+                .map(|scope| scope.as_bytes().to_vec())
+                .collect();
+            for verdict in [
+                NameVerdict::One(0, 1),
+                NameVerdict::Unsure(0, 1),
+                NameVerdict::Apart,
+            ] {
+                let mut questions = 0;
+                let several = walked_in_several_spellings(&scopes, &seen.clone().into(), |names| {
+                    assert_eq!(names.len(), 2);
+                    questions += 1;
+                    Ok(verdict)
+                });
+                assert_eq!(questions, usize::from(asked), "{scopes:?}");
+                assert_eq!(several.unwrap(), asked && verdict != NameVerdict::Apart);
+            }
+        }
     }
 }

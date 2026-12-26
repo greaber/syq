@@ -223,6 +223,12 @@ file, or a source directory the copy ignores, is mounted. Pruning never removes
 ignored paths, partial files, or
 [recovery entries](clean-partials.md#which-files-are-removed).
 
+Two source directories can end up in one at the destination, because it takes
+`Photos` and `photos` for the same name or because one directory is mounted in
+both places. Pruning keeps the files of both. Through an SSHFS or similar mount,
+syq notices this only if the names look alike. Don't prune there if a link or a
+mount, on either machine, gives one directory two different names.
+
 If you press Ctrl-C while syq prunes on a server, or the connection breaks, up
 to 16,000 more of the planned deletions can still happen. Syq sends them ahead
 so that a distant server doesn't have to wait for each batch. It's usually
