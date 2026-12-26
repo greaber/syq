@@ -76,9 +76,10 @@ impl Zfs {
 /// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
 /// To say where the next hole is, ZFS first writes out changes of the file. That
 /// takes no time if there are none. Otherwise it is one wait for all files that
-/// changed before, and later versions wait to clone new data anyway. Returns whether the kernel can copy the file then. The server of a network
-/// filesystem and what is behind FUSE are not asked.
-pub(crate) fn settle(source: &File, destination: &File) -> bool {
+/// changed before, and later versions wait to clone new data anyway. The server
+/// of a network filesystem and what is behind FUSE are not asked. Fails as the
+/// kernel does where it cannot copy this file, or none between these filesystems.
+pub(crate) fn settle(source: &File, destination: &File) -> std::io::Result<()> {
     let kind = |file| {
         crate::fsops::opened_file_system(file).map_or(0, |(_, traits)| traits.file_system_type)
     };
@@ -94,17 +95,19 @@ pub(crate) fn settle(source: &File, destination: &File) -> bool {
         None if Zfs::default().before(types) == Before::Nothing => Before::Nothing,
         None => Zfs::here().before(types),
     };
-    let settled = match next {
-        Before::Nothing => return true,
-        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE).is_ok(),
-        Before::Refuse => false,
+    let refusal = match next {
+        Before::Nothing => return Ok(()),
+        Before::Ask => crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE)
+            .err()
+            .map(|_| libc::EINVAL),
+        Before::Refuse => Some(libc::EOPNOTSUPP),
     };
     #[cfg(debug_assertions)]
     let _ = crate::fsops::record_test_event(
         "SYQ_TEST_SETTLED_SOURCES",
-        format_args!("{}", if settled { "settled" } else { "refused" }),
+        format_args!("{}", refusal.map_or("settled", |_| "refused")),
     );
-    settled
+    refusal.map_or(Ok(()), |code| Err(std::io::Error::from_raw_os_error(code)))
 }
 
 /// Try the exact planned range before scheduling any physical source reads.
@@ -122,9 +125,7 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 
 /// Clone the first `size` bytes of `source`, and say why if that fails.
 pub(crate) fn clone_whole(source: &File, destination: &File, size: u64) -> std::io::Result<()> {
-    if !settle(source, destination) {
-        return Err(std::io::ErrorKind::Unsupported.into());
-    }
+    settle(source, destination)?;
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
         src_offset: 0,
@@ -144,14 +145,16 @@ pub(crate) fn clone_whole(source: &File, destination: &File, size: u64) -> std::
 /// many bytes it found shared or shared itself. The kernel alone decides what
 /// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
+    const FIRST: u64 = 1 << 20;
     const MAX_RANGE: u64 = 16 << 20;
-    let donor_length = source.metadata()?.len();
-    let length = length.min(donor_length);
+    let length = length.min(source.metadata()?.len());
     if length == 0 {
         return Ok(0);
     }
     // OCFS2 shares whole clusters, even if the range that the kernel compared
-    // ends inside one. The rest of that cluster would be replaced unseen.
+    // ends inside one. The rest of that cluster would be replaced unseen. An
+    // overlay cannot hide this: what syq has written is in its upper layer,
+    // and Linux does not take OCFS2 as one.
     let filesystem = file_system_of(destination)?.magic();
     if filesystem == libc::OCFS2_SUPER_MAGIC as u32 {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
@@ -161,7 +164,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     // No filesystem shares a single byte, so that is invalid at best. Btrfs
     // would first write out the start of a new file by itself. An empty range
     // does not get that far. An overlay also says invalid if the filesystem
-    // below cannot share, so there only a match shows that it can.
+    // below cannot share, so there only the first comparison shows that.
     let overlay = filesystem == libc::OVERLAYFS_SUPER_MAGIC as u32;
     if !overlay {
         let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
@@ -172,14 +175,9 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     }
     // Others may not say which device a place is on.
     let exact_places = [XFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC].contains(&filesystem);
-    // An overlay does not show whether its files are on OCFS2. Files that
-    // change meanwhile could then lose data where one comparison ends and the
-    // next begins, so use as few as possible.
-    let first = if overlay { MAX_RANGE } else { 1 << 20 };
     let mut off = 0;
     let mut shared = 0;
-    let mut next = first;
-    let mut ahead = !overlay;
+    let mut next = FIRST;
     let mut looked = 0;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
@@ -191,31 +189,24 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             if share_extents(source, destination, off, end - off) {
                 shared += end - off;
                 off = end;
-                next = first;
+                next = FIRST;
                 continue;
             }
         }
         // What is read past a difference is wasted, so start small. But each
         // call also waits until its part of a new file is on disk.
         let n = next.min(end - off);
-        if ahead {
+        if off > 0 || !overlay {
             read_ahead(source, off, n);
             read_ahead(destination, off, n);
-        }
-        // If the donor's length changed, the last range may no longer end
-        // where a file does.
-        if off > 0 && off + n == length && source.metadata()?.len() != donor_length {
-            break;
         }
         if let Some(bytes) = share_range(source, destination, off, n)? {
             off += bytes;
             shared += bytes;
             next = (next * 4).min(MAX_RANGE);
-            ahead = true;
         } else {
             off = end;
-            next = first;
-            ahead = !overlay;
+            next = FIRST;
         }
     }
     Ok(shared)
@@ -555,9 +546,8 @@ mod tests {
             return;
         };
         // The differences are met after 1 MiB, and after 1 + 4 MiB. The rest
-        // of their 16 MiB is not compared. An overlay takes 16 MiB at once.
-        let before = if on_overlay(&target) { 0 } else { 1 + 5 };
-        assert_eq!(shared as usize, (before + 17) * MIB);
+        // of their 16 MiB is not compared.
+        assert_eq!(shared as usize, (1 + 5 + 17) * MIB);
         assert!(holds(&donor, &bytes));
         assert!(holds(&target, &changed));
     }

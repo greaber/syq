@@ -94,10 +94,13 @@ pub(super) fn can_be_md5(etag: &str) -> bool {
     let etag = etag.trim_matches('"').as_bytes();
     etag.len() == 32 && etag.iter().all(u8::is_ascii_hexdigit)
 }
-/// A local file as it is now: any change gives it another time of change.
+/// A local file as it is now: any change gives it another time of change
+/// ([`crate::fsops::changes_will_show`]).
 type FileId = [u8; 16];
 fn file_id(file: &RootMetadata) -> FileId {
     let mut hasher = blake3::Hasher::new();
+    // Earlier builds remembered files without asking whether changes will show.
+    hasher.update(b"2");
     let times = [file.mtime as u64, file.ctime as u64];
     for part in [file.dev, file.ino, file.len].into_iter().chain(times) {
         hasher.update(&part.to_le_bytes());
@@ -621,7 +624,20 @@ impl Seen {
         };
         self.find(key).is_some_and(same)
     }
-    /// Remember that `file`, as it is, has the contents of the object at `key`:
+    /// Whether `file` can be remembered, if it has the contents of its object:
+    /// any later change must show in its times, which are those of `known`. Asked
+    /// before it is read.
+    pub fn can_remember(&self, file: &std::fs::File, known: &RootMetadata) -> bool {
+        self.settled(known) && crate::fsops::changes_will_show(file, known.dev)
+    }
+    /// Whether `file` was old enough, before this copy looked at anything, for a
+    /// later change to have another time. Some filesystems have no time of
+    /// change.
+    fn settled(&self, file: &RootMetadata) -> bool {
+        self.opened.1 >= file.ctime.max(file.mtime).saturating_add(SKEW + 1)
+    }
+    /// Remember that `file`, which [`Self::can_remember`], has the contents of
+    /// the object at `key`:
     /// the one just `reported`, or else the one last seen. `clock` is the
     /// service's time now.
     pub fn found_same(
@@ -653,14 +669,11 @@ impl Seen {
         self.add_same(record, file, clock);
     }
     fn add_same(&self, record: Record, file: &RootMetadata, clock: i64) {
-        // Before this copy looked at anything, both had to be old enough for a
-        // later change to show in their times. Some filesystems have no time
-        // of change.
-        let (opened, now) = self.opened;
-        let began = clock.saturating_sub(opened.elapsed().as_secs() as i64 + 1);
+        // The object had to be old enough as well.
+        let began = clock.saturating_sub(self.opened.0.elapsed().as_secs() as i64 + 1);
         if record.modified != 0
             && began >= record.modified.saturating_add(SETTLED)
-            && now >= file.ctime.max(file.mtime).saturating_add(SKEW + 1)
+            && self.settled(file)
         {
             self.add(Record {
                 file: Some(file_id(file)),

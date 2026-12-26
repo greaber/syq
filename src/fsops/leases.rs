@@ -63,6 +63,46 @@ impl ReadLease {
 #[cfg(not(target_os = "linux"))]
 pub(super) fn release_broken() {}
 
+/// Whether every later change to `file` will show in its times. That is not so
+/// while a program has it open for writing: a store through a shared mapping
+/// of a page that is already dirty sets none. Whoever opens it later sets them
+/// with the first write, except on tmpfs, whose mappings may never. Asked before
+/// the file is read, so that what is read is what these times stand for. The
+/// filesystems named here set them when a mapping first writes to a page
+/// (`page_mkwrite`). Elsewhere, and for a file that this process may take no
+/// lease on, the answer is no. `dev` is the file's device.
+pub(crate) fn changes_will_show(file: &std::fs::File, dev: u64) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_CHANGES_WILL_SHOW").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use super::fs_caps::{self, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC};
+        use std::{collections::BTreeSet, sync::Mutex};
+        const EXT4_SUPER_MAGIC: u32 = libc::EXT4_SUPER_MAGIC as u32;
+        // Asking about the filesystem is a request to the server on NFS, so
+        // where the answer was no, it is not asked about the next file.
+        static OTHERS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+        if OTHERS.lock().unwrap().contains(&dev) {
+            return false;
+        }
+        let known = matches!(
+            fs_caps::file_system_of(file).map(|file_system| file_system.magic()),
+            Ok(EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
+        );
+        if !known {
+            OTHERS.lock().unwrap().insert(dev);
+        }
+        known && ReadLease::take_unwatched(file).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, dev);
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs::File;
@@ -243,7 +283,7 @@ mod linux {
     mod tests {
         use super::*;
         use std::fs::OpenOptions;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         use std::time::Instant;
 
         /// A file of this process's own on the test filesystem, and whether
@@ -257,6 +297,67 @@ mod linux {
                 eprintln!("note: the test filesystem's leases are not trusted");
             }
             (directory, path, trusted)
+        }
+
+        #[test]
+        fn changes_will_show_once_no_program_has_the_file_open_for_writing() {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = temp.path().join("file");
+            std::fs::write(&path, "contents").unwrap();
+            let shows = || {
+                let file = File::open(&path).unwrap();
+                let dev = file.metadata().unwrap().dev();
+                crate::fsops::changes_will_show(&file, dev)
+            };
+            let magic = crate::fsops::fs_caps::file_system_of(&File::open(&path).unwrap());
+            let known = [
+                libc::EXT4_SUPER_MAGIC as u32,
+                crate::fsops::fs_caps::XFS_SUPER_MAGIC,
+                crate::fsops::fs_caps::BTRFS_SUPER_MAGIC,
+                crate::fsops::fs_caps::ZFS_SUPER_MAGIC,
+            ];
+            let known = known.contains(&magic.unwrap().magic());
+            assert_eq!(shows(), known);
+            let writer = File::options().read(true).write(true).open(&path).unwrap();
+            assert!(!shows(), "open for writing");
+            // SAFETY: a new mapping of a file that keeps its length.
+            let map = |writer: File| unsafe {
+                let mapped = libc::mmap(
+                    std::ptr::null_mut(),
+                    8,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    writer.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(mapped, libc::MAP_FAILED);
+                mapped.cast::<u8>()
+            };
+            // SAFETY: nothing uses the mapping any more.
+            let unmap = |mapped: *mut u8| unsafe { libc::munmap(mapped.cast(), 8) };
+            let mapped = map(writer);
+            assert!(!shows(), "mapped for writing");
+            // SAFETY: the mapping has this byte.
+            unsafe { mapped.write_volatile(b'C') };
+            unmap(mapped);
+            assert_eq!(shows(), known);
+            // The page still waits to be written back.
+            let times = || {
+                let now = std::fs::metadata(&path).unwrap();
+                (now.mtime(), now.mtime_nsec(), now.ctime(), now.ctime_nsec())
+            };
+            let before = times();
+            let mapped = map(File::options().read(true).write(true).open(&path).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(mapped.read_volatile(), b'C');
+                mapped.write_volatile(b'c');
+            }
+            if known {
+                assert_ne!(times(), before, "written through a new mapping");
+            }
+            unmap(mapped);
         }
 
         #[test]

@@ -2,6 +2,7 @@
 //! Regular-file descriptors use the same object metadata as pathname copies.
 mod authorization;
 mod window;
+pub(crate) use super::tuning::connection_room;
 use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
 use crate::descriptor_copy::batch::BYTES as SHORT;
 use crate::descriptor_copy::fd::{Descriptor, Source};
@@ -49,12 +50,14 @@ pub(crate) struct Session {
     source_version: SourceVersion,
 }
 impl Session {
-    /// `streams` can run at once, of so many `in_all`.
+    /// `streams` can run at once, of so many `in_all`. There is room for so
+    /// many `connections`, one for each request.
     pub(crate) async fn connect(
         mut options: Options,
         controls: &crate::descriptor_copy::controls::Controls,
         streams: usize,
         in_all: usize,
+        connections: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
@@ -71,6 +74,18 @@ impl Session {
         )
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
+        // Requests through a helper share its connection. The others each need
+        // one of their own. A number that the user set, of requests or of parts
+        // for each object, can use all files that may be open.
+        let ceiling = if options.gateway.is_some() || controls.s3_requests.is_some() {
+            controls.s3_request_limit
+        } else {
+            let mut room = connections;
+            if !options.automatic_concurrency {
+                room = room.max(options.concurrency);
+            }
+            Some(room.min(controls.s3_request_limit.unwrap_or(usize::MAX)))
+        };
         Ok(Self {
             source_version: SourceVersion::new(&options, authorization.is_some()),
             client,
@@ -82,7 +97,7 @@ impl Session {
                 streams,
                 in_all,
                 controls.s3_requests,
-                controls.s3_request_limit,
+                ceiling,
             )),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
@@ -335,7 +350,7 @@ pub(crate) fn run(
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let session = tokio::select! {
-            value = Session::connect(options, controls, 1, 1, authorization.clone()) => value?,
+            value = Session::connect(options, controls, 1, 1, connection_room(0, 1), authorization.clone()) => value?,
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let plan = Plan {

@@ -648,6 +648,14 @@ for i in range(12):
         result = subprocess.run([sys.executable, fixture, self.binary, "mapping-callbacks"], capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
 
+    def test_s3_downloads_finish_where_few_files_can_be_open(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        fixture = Path(__file__).resolve().parents[3] / "tests/object-storage/stream-faults.py"
+        result = subprocess.run([sys.executable, fixture, self.binary, "mapping-few-files"], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
+
     def test_s3_small_requests_outnumber_live_callbacks_in_both_directions(self):
         import hashlib
         import http.server

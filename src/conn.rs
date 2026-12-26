@@ -3968,11 +3968,21 @@ impl RemoteSpec {
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
         let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
+            let kept = mux.kept.as_ref();
+            if let Some(kept) = kept.filter(|_| mux.login_is_open()) {
+                // `Match command` can give this command another user, for instance,
+                // than the one that the open login was made for.
+                let mut own = self.ssh_command(SshConnection::Independent, false);
+                own.arg(remote_command);
+                if !kept.is_for(&self.login_key(&own, None)) {
+                    self.give_up_login();
+                }
+            }
             let mut login = self.ssh_command(SshConnection::Control, false);
             login.arg(remote_command);
             // It ends with the coordinator. If that has to be installed first,
             // the next login does all the rest.
-            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
+            if let Some(kept) = kept.filter(|_| !mux.login_is_open()) {
                 kept.note(self.login_key(&login, None));
             }
             (SshConnection::Control, login)

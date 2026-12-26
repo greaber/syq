@@ -2377,7 +2377,9 @@ impl FsOps {
         let mut destination_offset: libc::off64_t = 0;
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
-        let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
+        let mut refused = (remaining > 0 && !userspace_fallback)
+            .then(|| crate::local_copy::settle(&s, &d).err())
+            .flatten();
         // A clone has the holes already.
         let has_holes = has_holes && !cloned;
         // Otherwise a staged copy gets room for the whole file. That takes no longer than for
@@ -2455,15 +2457,11 @@ impl FsOps {
                     0,
                 )
             };
-            let n = if settled { copy() } else { -1 };
+            let n = if refused.is_some() { -1 } else { copy() };
             if n < 0 {
-                let e = io::Error::last_os_error();
-                // What is not left to the kernel is as if it refused this file.
-                let raw = if settled {
-                    e.raw_os_error().unwrap_or(0)
-                } else {
-                    libc::EINVAL
-                };
+                // What is not left to the kernel is as if it refused.
+                let e = refused.take().unwrap_or_else(io::Error::last_os_error);
+                let raw = e.raw_os_error().unwrap_or(0);
                 // First-block failure with a "can't offload" errno: signal fallback.
                 if remaining == size
                     && matches!(

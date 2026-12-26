@@ -2016,6 +2016,21 @@ fn descriptor_counts() -> anyhow::Result<(u64, usize)> {
     Ok((limits.rlim_cur, open))
 }
 
+/// How many requests can have a connection of their own while `others` more
+/// files are open. A request can use a connection that has become free while
+/// the one it started is still opening, and both stay open. Leave room for that
+/// in each of the `pools` that keep connections, as all requests can go to one
+/// and then to another.
+pub(crate) fn connection_room(others: usize, pools: usize) -> usize {
+    descriptor_counts().map_or(usize::MAX, |(limit, open)| {
+        connections(limit, open.saturating_add(others), pools)
+    })
+}
+fn connections(limit: u64, open: usize, pools: usize) -> usize {
+    let room = limit.saturating_sub(open as u64) / (2 * pools as u64);
+    usize::try_from(room).unwrap_or(usize::MAX).max(1)
+}
+
 /// Descriptor space for downloading objects in one request each. Snapshot
 /// it before listing so later pages don't count the copy's own files again.
 #[derive(Clone, Copy)]
