@@ -1066,6 +1066,41 @@ pub(crate) struct SourceScanRoot {
     pub(crate) expected_leaf: Option<SourceLeafIdentity>,
 }
 
+impl SourceScanRoot {
+    /// As in a tree scan, errors inspecting an entry must reach the reader.
+    /// A mapping can also ask for a name that is absent.
+    pub(crate) fn mapped_entries(&self, paths: &[PathBytes]) -> Result<Vec<Entry>> {
+        let look = |parent: &mut _, path: &PathBytes| -> Result<Option<Entry>> {
+            validate_relative_path(path)?;
+            anyhow::ensure!(!path.is_empty(), "empty mapping path");
+            let relative = join(&self.relative, path);
+            let found = match strict_stat_with_parent(&self.root, parent, &relative) {
+                // We never follow links. Opening a symlink as a parent
+                // directory can report ELOOP or ENOTDIR depending on the OS.
+                Err(error)
+                    if path.contains(&b'/')
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP)) =>
+                {
+                    None
+                }
+                result => result
+                    .with_context(|| format!("inspect {}", crate::output::display_name(path)))?,
+            };
+            Ok(found.map(|mut entry| {
+                entry.path = path.clone();
+                entry
+            }))
+        };
+        let minimum = parallel_minimum(self.root.on_network_file_system());
+        parallel_map_init_in(Parallelism::PoolForLookups, minimum, paths, || None, look)
+            .into_iter()
+            .filter_map(Result::transpose)
+            .collect()
+    }
+}
+
 pub(crate) fn require_source_leaf_identity(
     expected: &SourceLeafIdentity,
     metadata: RootMetadata,

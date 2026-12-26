@@ -56,6 +56,26 @@ impl Ahead {
     }
 }
 
+pub(super) fn register(
+    operand: &Operand,
+) -> Result<(
+    Box<dyn crate::conn::Conn>,
+    crate::proto::RegisteredSourceRoot,
+)> {
+    let args = &operand.args;
+    let location = &args.native.locations[0];
+    let endpoint = crate::transfer::endpoint(location, args)?;
+    let mut ctl = crate::transfer::connect_ctl(&endpoint, args)?;
+    let mut roots = crate::transfer::register_source_roots(
+        &mut *ctl,
+        std::slice::from_ref(location),
+        args,
+        0,
+        0,
+    )?;
+    Ok((ctl, roots.pop().context("missing comparison root")?))
+}
+
 pub(super) fn scan(
     operand: &Operand,
     algorithm: HashAlgorithm,
@@ -74,17 +94,10 @@ pub(super) fn scan(
     };
     let args = &operand.args;
     let location = &args.native.locations[0];
-    let endpoint = crate::transfer::endpoint(location, args)?;
-    let mut ctl = crate::transfer::connect_ctl(&endpoint, args)?;
-    let roots = crate::transfer::register_source_roots(
-        &mut *ctl,
-        std::slice::from_ref(location),
-        args,
-        0,
-        0,
-    )?;
+    let (mut ctl, root) = register(operand)?;
     let tree = Tree {
-        source: roots[0].selection.clone(),
+        source: root.selection,
+        mapped: None,
         path: location.path.clone(),
         directory: operand.directory,
         ignore: args.selection.ignore_lines.clone(),
@@ -95,7 +108,7 @@ pub(super) fn scan(
     };
     // The selection can leave out a named file, but never a directory.
     let selects = !tree.ignore.is_empty() || tree.where_expression.is_some();
-    let named_file = !operand.directory && roots[0].expected_leaf.is_some();
+    let named_file = !operand.directory && root.expected_leaf.is_some();
     let mut found = named_file && selects;
     let mut ended = false;
     let send = |rows| {
@@ -160,29 +173,33 @@ pub(super) fn scan(
                     "write the manifest outside the tree it describes"
                 );
             }
-            let value = match entry.kind {
-                Kind::File => Value::File(File {
-                    size: entry.size,
-                    mtime: Some((entry.mtime, entry.mtime_nsec)),
-                    etag: None,
-                    digest: digest.map(|hash| Digest::from_hash(algorithm, &hash).value),
-                }),
-                Kind::Dir => Value::Directory,
-                Kind::Symlink => Value::Symlink {
-                    target: entry.link.context("missing symlink target")?,
-                },
-                kind => bail!(
-                    "unsupported entry kind {kind:?} at {}",
-                    display(&entry.path)
-                ),
-            };
-            Ok(Entry {
-                path: entry.path,
-                value,
-                storage: None,
-            })
+            convert((entry, digest), algorithm)
         };
         send(Some(rows.into_iter().map(row).collect::<Result<_>>()?))
+    })
+}
+
+pub(super) fn convert((entry, digest): Row, algorithm: HashAlgorithm) -> Result<Entry> {
+    let value = match entry.kind {
+        Kind::File => Value::File(File {
+            size: entry.size,
+            mtime: Some((entry.mtime, entry.mtime_nsec)),
+            etag: None,
+            digest: digest.map(|hash| Digest::from_hash(algorithm, &hash).value),
+        }),
+        Kind::Dir => Value::Directory,
+        Kind::Symlink => Value::Symlink {
+            target: entry.link.context("missing symlink target")?,
+        },
+        kind => bail!(
+            "unsupported entry kind {kind:?} at {}",
+            display(&entry.path)
+        ),
+    };
+    Ok(Entry {
+        path: entry.path,
+        value,
+        storage: None,
     })
 }
 
