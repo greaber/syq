@@ -7033,6 +7033,10 @@ fn run_transfer(
     if network_destination && opts.same_host && !opts.inplace {
         sched.spread_over_directories(streaming_batch_limit, source_on_disk);
     }
+    let mut roots = source_roots.get().into_iter().flatten();
+    let between_mounts =
+        maybe_network_destination && roots.any(|root| may_be_network(root.filesystem.as_ref()));
+    sched.between_mounts.store(between_mounts, Relaxed);
     if source_on_disk {
         sched.read_by_inode();
         if opts.same_host {

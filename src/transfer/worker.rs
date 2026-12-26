@@ -1245,8 +1245,7 @@ impl Worker {
         if self.opts.protects_existing_contents() {
             return self.opts.same_host || self.opts.restricted_source;
         }
-        let slow = self.sched.spreads_over_directories() && !self.sched.fills_requests();
-        self.compares_whole_here() && (job.replace || slow)
+        self.compares_whole_here() && (job.replace || self.sched.between_mounts.load(Relaxed))
     }
 
     /// Whether --compare hash only decides whether to keep a file on the same

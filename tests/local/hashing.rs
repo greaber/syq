@@ -1542,6 +1542,37 @@ fn a_small_local_source_written_while_its_match_is_kept_is_copied() {
     }
 }
 
+/// Between two network mounts a group would wait for one side after the other.
+/// With `--existing`, nothing tells what the destination is on.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_files_between_two_network_mounts_are_compared_alone() {
+    let grouped = |options: &[&str], mounts: &[&str]| {
+        let t = Tmp::new();
+        equal_metadata_tree(&t, 2);
+        let mut command = copy_tree_command(&t, false, "-ac", options);
+        command.envs(mounts.iter().map(|mount| (mount, "1")));
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        match tuning_observed(&out)["compared_files"].as_u64() {
+            Some(0) => false,
+            Some(4) => true,
+            other => panic!("{options:?} {mounts:?}: {other:?}"),
+        }
+    };
+    let (source, destination) = ("SYQ_TEST_NETWORK_SOURCE", "SYQ_TEST_NETWORK_FILESYSTEM");
+    for options in [&[][..], &["--existing"], &["--inplace"]] {
+        assert!(!grouped(options, &[source, destination]), "{options:?}");
+        assert_eq!(grouped(options, &[source]), options != ["--existing"]);
+        // Nothing tells which tmpfs or overlayfs this is, as with some mounts.
+        let unknown = [libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32];
+        if !unknown.contains(&file_system_magic(&std::env::temp_dir())) {
+            assert!(grouped(options, &[destination]), "{options:?}");
+        }
+    }
+}
+
 /// Only what was found to differ is replaced without another look.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
