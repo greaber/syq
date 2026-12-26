@@ -291,7 +291,9 @@ impl UdpRoute {
     }
 
     pub(crate) fn dial_reverse(self: &Arc<Self>) -> Result<udp::Stream> {
-        let (client, _) = self.client(true).context("open receiving UDP client")?;
+        let (client, _) = self
+            .client(true, true)
+            .context("open receiving UDP client")?;
         Ok(client.connect()?)
     }
 
@@ -468,7 +470,7 @@ impl UdpRoute {
     }
 
     pub(super) fn gave_up(&self) -> bool {
-        matches!(&*self.choice.lock().unwrap(), Choice::Udp(_, _, Some(client)) if client.gave_up())
+        self.comparison.udp_failed()
     }
 
     /// Something seems to hold back what goes over UDP since `opened`. See
@@ -635,7 +637,11 @@ impl UdpRoute {
     /// ready to carry the data. If no probe has been answered by then, the
     /// whole copy uses TCP: connections over TCP would get little done next to
     /// ones over UDP.
-    fn client(self: &Arc<Self>, last: bool) -> Option<(Arc<udp::Client>, udp::Route)> {
+    fn client(
+        self: &Arc<Self>,
+        last: bool,
+        reverse: bool,
+    ) -> Option<(Arc<udp::Client>, udp::Route)> {
         self.choose(Instant::now(), last);
         let mut choice = self.choice.lock().unwrap();
         let Choice::Udp(route, probes, client) = &mut *choice else {
@@ -660,10 +666,20 @@ impl UdpRoute {
                 let connects = |to| TcpStream::connect_timeout(to, HELLO_WAIT).is_ok();
                 addresses.is_empty() || addresses.iter().any(connects)
             };
-            let held_back = self.when_held_back(route.round_trip);
             let doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
             let secret = &self.listener.secret;
-            match udp::Client::new(*route, secret, doorbell, tcp_works, held_back) {
+            let opened = if reverse {
+                udp::Client::reverse(*route, secret, doorbell)
+            } else {
+                udp::Client::new(
+                    *route,
+                    secret,
+                    doorbell,
+                    tcp_works,
+                    self.when_held_back(route.round_trip),
+                )
+            };
+            match opened {
                 Ok(new) => (*client, *probes) = (Some(Arc::new(new)), None),
                 Err(error) => {
                     // Nothing will come through the way that they keep open.
@@ -1039,7 +1055,7 @@ impl RemoteSpec {
         let Some(udp) = &info.udp else {
             return Ok(None);
         };
-        let Some((client, route)) = udp.client(last) else {
+        let Some((client, route)) = udp.client(last, false) else {
             return Ok(None);
         };
         match self.connect_udp(info, udp, &client, route.address, wanted.clone()) {
@@ -1333,6 +1349,48 @@ mod tests {
         pub(crate) fn end(&self) {
             self.connection.as_ref().unwrap().end_if_it_can_be();
         }
+    }
+
+    #[test]
+    fn a_lost_udp_hello_retires_the_signed_listener_on_the_replacement() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut info = crate::conn::tested::tests::found(listener.local_addr().unwrap().port());
+        info.udp = Some(Replaceable::new_for_test().route);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read_exact(&mut [0; 4]).unwrap();
+            let mut reader = FrameReader::new(RecordReader::new(socket, None));
+            reader.read_msg::<Request>().unwrap()
+        });
+        let mut spec = RemoteSpec::local_receiver(false);
+        spec.restricted_grant = Some("approved".into());
+        *spec.tcp.lock().unwrap() = Some(info.clone());
+        let endpoint = Endpoint::Remote(spec.clone());
+        assert!(!info.udp.as_ref().unwrap().gave_up());
+        endpoint
+            .failed_to_open(
+                Unopened::Udp,
+                anyhow!("no HelloOk"),
+                &Arc::new(WorkerSetups::default()),
+            )
+            .unwrap();
+        let wanted = Wanted {
+            compress: false,
+            role: ConnectionRole::SourceWorker {
+                roots: Vec::new(),
+                send_budget: None,
+            },
+            unanswered: true,
+            turn: None,
+        };
+        let _worker = spec.connect_data(&info, wanted).unwrap().unwrap();
+        assert!(matches!(
+            server.join().unwrap(),
+            Request::Hello {
+                retire_udp: true,
+                ..
+            }
+        ));
     }
 
     #[test]

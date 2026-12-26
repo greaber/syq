@@ -56,17 +56,23 @@ impl ReverseUdp {
         let pending = Arc::downgrade(&owner);
         let stopped = pending.clone();
         let coordinator = pending.clone();
+        let grant = grant.to_owned();
         datagrams::serve_with_policy(
             listeners,
             &offer.secret,
             move |ip| ssh.is_some_and(|(client, _)| client == ip),
-            Some(Arc::new(move || {
-                if let Some(owner) = coordinator.upgrade() {
-                    if let Some(compare) = owner.held_back.get() {
-                        compare();
+            Some(datagrams::Coordinator {
+                give_up: Arc::new(move || {
+                    crate::destination::tcp::receiving_answers(&grant, udp::HELLO_WAIT)
+                }),
+                held_back: Arc::new(move || {
+                    if let Some(owner) = coordinator.upgrade() {
+                        if let Some(compare) = owner.held_back.get() {
+                            compare();
+                        }
                     }
-                }
-            })),
+                }),
+            }),
             move |stream| pending.upgrade().is_some_and(|owner| owner.receive(stream)),
             move || stopped.strong_count() == 0,
         )?;

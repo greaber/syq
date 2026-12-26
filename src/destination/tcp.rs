@@ -80,6 +80,18 @@ pub(crate) fn udp_offer(grant: &str) -> Result<Option<UdpOffer>> {
     Ok(decode_route(grant)?.udp)
 }
 
+/// Check the actual return connection, including when it goes through a
+/// jump host. A missing direct SSH address says nothing about reachability.
+pub(crate) fn receiving_answers(grant: &str, wait: Duration) -> bool {
+    let Ok(route) = decode_route(grant) else {
+        return false;
+    };
+    matches!(
+        exchange(&route.registration, Message::Ping, wait, None),
+        Ok((_, Reply::Ready))
+    )
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum UdpAnswer {
     Selected(udp::Route),

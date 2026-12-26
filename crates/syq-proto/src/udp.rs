@@ -45,11 +45,18 @@ const SECOND: Time = 1000 * MILLISECOND;
 /// The length of the secret both ends share.
 pub const SECRET_LEN: usize = 32;
 
+/// Only the end choosing the transport checks an alternative route when
+/// UDP goes silent, or starts a speed comparison.
+#[derive(Clone)]
+pub struct Coordinator {
+    pub give_up: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub held_back: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Opens connections to one server address. Dropping it cuts them short.
 pub struct Client {
     address: SocketAddr,
     mailbox: Arc<stream::Mailbox>,
-    gave_up: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Client {
@@ -71,36 +78,44 @@ impl Client {
         give_up: impl Fn() -> bool + Send + Sync + 'static,
         held_back: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::open(
+            route,
+            secret,
+            doorbell,
+            Some(Coordinator {
+                give_up: Arc::new(give_up),
+                held_back: Arc::new(held_back),
+            }),
+        )
+    }
+
+    /// For reverse connections the listener makes both decisions.
+    pub fn reverse(route: Route, secret: &[u8], doorbell: Option<UdpSocket>) -> io::Result<Self> {
+        Self::open(route, secret, doorbell, None)
+    }
+
+    fn open(
+        route: Route,
+        secret: &[u8],
+        doorbell: Option<UdpSocket>,
+        coordinator: Option<Coordinator>,
+    ) -> io::Result<Self> {
         let doorbell = doorbell
             .map(|socket| doorbell::Doorbell::new(socket, route.address, secret, socket::now()))
             .transpose()?;
-        let gave_up = Arc::default();
         let mailbox = reactor::start(
             Side::Client,
             secret,
             Some(route.round_trip.as_nanos() as Time),
             route.segment,
             None,
-            Some(reactor::Doubts {
-                give_up: Some(reactor::GiveUp {
-                    check: Arc::new(give_up),
-                    decided: Arc::clone(&gave_up),
-                }),
-                held_back: Arc::new(held_back),
-            }),
+            coordinator,
             doorbell,
         )?;
         Ok(Self {
             address: route.address,
             mailbox,
-            gave_up,
         })
-    }
-
-    /// UDP went silent and a different route answered. A replacement can
-    /// tell the server, which may no longer hear this client's shutdown.
-    pub fn gave_up(&self) -> bool {
-        self.gave_up.load(Ordering::Acquire)
     }
 
     /// Open a connection. The server learns of it with the first data, so
@@ -211,13 +226,13 @@ pub fn serve(
 /// authenticated client. A restricted copy can tie that permission to its
 /// SSH peer without restricting ordinary replies on reachable paths.
 /// For reverse connections the listener also coordinates the copy. Give
-/// it slowdown notifications. Only the dialing end can tell a blocked
-/// UDP path from an interruption of the whole network.
+/// it the client's slowdown notifications and give up on a silent path
+/// so workers can reconnect over the existing SSH channel.
 pub fn serve_with_policy(
     listeners: Vec<UdpSocket>,
     secret: &[u8],
     may_let_in: impl Fn(IpAddr) -> bool + Send + 'static,
-    coordinator: Option<Arc<dyn Fn() + Send + Sync>>,
+    coordinator: Option<Coordinator>,
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
@@ -235,10 +250,7 @@ pub fn serve_with_policy(
         None,
         engine::SMALL_SEGMENT,
         Some(accepting),
-        coordinator.map(|held_back| reactor::Doubts {
-            give_up: None,
-            held_back,
-        }),
+        coordinator,
         None,
     )?;
     Ok(())
@@ -705,6 +717,67 @@ mod tests {
         address
     }
 
+    /// Both uploading and downloading can leave the coordinator waiting
+    /// for a reply. Even the peer's reset would be lost on the blocked path.
+    #[test]
+    fn a_reverse_worker_leaves_silent_udp_only_when_ssh_answers() {
+        for sending in [true, false] {
+            let (port, listeners) = bind(0, 0, true).unwrap();
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let passing = Arc::new(AtomicBool::new(true));
+            let route = Route {
+                address: relay(address, &passing),
+                round_trip: Duration::from_millis(1),
+                segment: engine::SMALL_SEGMENT,
+                guarded: false,
+            };
+            let (opened, connected) = std::sync::mpsc::channel();
+            let (asked, asks) = std::sync::mpsc::channel();
+            let ssh = Arc::new(AtomicBool::new(false));
+            let works = ssh.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            serve_with_policy(
+                listeners,
+                &SECRET,
+                |_| false,
+                Some(Coordinator {
+                    give_up: Arc::new(move || {
+                        let answer = works.load(Ordering::SeqCst);
+                        let _ = asked.send(());
+                        answer
+                    }),
+                    held_back: Arc::new(|| ()),
+                }),
+                move |stream| opened.send(stream).is_ok(),
+                move || stopped.load(Ordering::SeqCst),
+            )
+            .unwrap();
+            let client = Client::reverse(route, &SECRET, None).unwrap();
+            let (mut receive, mut send) = client.connect().unwrap().split();
+            send.write_all(b"proof").unwrap();
+            send.flush().unwrap();
+            let wait = Duration::from_secs(30);
+            let stream = connected.recv_timeout(wait).unwrap();
+            stream.set_read_deadline(Some(Instant::now() + wait));
+            let (mut reader, mut writer) = stream.clone().split();
+            reader.read_exact(&mut [0; 5]).unwrap();
+            writer.write_all(b"working").unwrap();
+            writer.flush().unwrap();
+            receive.read_exact(&mut [0; 7]).unwrap();
+            passing.store(false, Ordering::SeqCst);
+            let output = if sending { &mut writer } else { &mut send };
+            output.write_all(b"lost").unwrap();
+            output.flush().unwrap();
+            asks.recv_timeout(wait).unwrap();
+            assert!(!stream.is_closed());
+            ssh.store(true, Ordering::SeqCst);
+            let error = reader.read_exact(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "{error}");
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn a_silent_path_is_given_up_only_when_there_is_a_better_one() {
         let server = Echo::start();
@@ -744,14 +817,12 @@ mod tests {
         });
         exchange(b"across the interruption").unwrap();
         restoring.join().unwrap();
-        assert!(!client.gave_up());
         // Now only this way to the server is closed.
         open.store(false, Ordering::SeqCst);
         better.store(true, Ordering::SeqCst);
         let error = exchange(b"never").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(error.to_string().contains("one over TCP"), "{error}");
-        assert!(client.gave_up());
     }
 
     #[test]

@@ -98,21 +98,7 @@ impl Outside {
     }
 }
 
-/// Whether to give up on a server that has gone silent.
-#[derive(Clone)]
-pub(super) struct GiveUp {
-    pub(super) check: Arc<dyn Fn() -> bool + Send + Sync>,
-    pub(super) decided: Arc<std::sync::atomic::AtomicBool>,
-}
-/// What to do when something on the way seems to hold packets back.
-pub(super) type HeldBack = Arc<dyn Fn() + Send + Sync>;
-
-/// What a client leaves to its owner to decide.
-#[derive(Clone)]
-pub(super) struct Doubts {
-    pub(super) give_up: Option<GiveUp>,
-    pub(super) held_back: HeldBack,
-}
+use super::Coordinator as Doubts;
 
 /// A connection on its way from one reactor to another.
 pub(super) struct Moved {
@@ -282,11 +268,7 @@ impl Reactor {
     /// out. But if only this way to the server is closed, there is a better one.
     fn consider_giving_up(&mut self) {
         let now = now();
-        let Some(Doubts {
-            give_up: Some(give_up),
-            ..
-        }) = &self.doubts
-        else {
+        let Some(Doubts { give_up, .. }) = &self.doubts else {
             return;
         };
         if self.asking || now < self.asked_at + DOUBT || !self.engine.is_silent(now, DOUBT) {
@@ -294,7 +276,7 @@ impl Reactor {
         }
         self.asked_at = now;
         // The answer takes time.
-        let (give_up, mailbox) = (give_up.check.clone(), self.mailbox.clone());
+        let (give_up, mailbox) = (give_up.clone(), self.mailbox.clone());
         let asked = std::thread::Builder::new()
             .name("syq-udp-doubt".into())
             .spawn(move || mailbox.post(Message::GiveUp(give_up())));
@@ -417,9 +399,6 @@ impl Reactor {
     }
 
     fn give_up_on_all(&mut self) {
-        if let Some(give_up) = self.doubts.as_ref().and_then(|d| d.give_up.as_ref()) {
-            give_up.decided.store(true, Ordering::Release);
-        }
         for slot in 0..self.entries.len() {
             if let Some(entry) = &self.entries[slot] {
                 let reason = "no answer over UDP, while there is one over TCP";

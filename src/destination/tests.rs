@@ -2540,6 +2540,7 @@ fn named_udp_workers_obey_limits_and_revocation() {
         Some(crate::proto::TcpSocketStats::UDP)
     );
     let grant = spec.restricted_grant.as_deref().unwrap();
+    assert!(tcp::receiving_answers(grant, Duration::from_secs(3)));
     assert!(tcp::open_worker(grant, vec![7; 32], true).is_err());
     assert!(tcp::open(grant, vec![7; 32]).is_err());
     assert!(connect(grant, false).is_err());
