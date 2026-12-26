@@ -10,15 +10,34 @@ use anyhow::{bail, Context, Result};
 /// One parsed `--mapping` manifest entry.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ManifestEntry {
+    #[serde(with = "key")]
     pub src: PathBytes,
+    #[serde(with = "key")]
     pub dst: PathBytes,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<DeclaredKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_hash: Option<crate::hashing::Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
     /// The size the mapping gives for the source, and S3's modification
     /// time for it in Unix seconds. A copy between buckets plans from them.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s3_last_modified: Option<i64>,
+}
+
+// Only service-to-service copies serialize the parsed entry. Both paths
+// have passed the storage key checks, so they can travel as JSON strings.
+mod key {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?)
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        Ok(String::deserialize(d)?.into_bytes())
+    }
 }
 
 /// The manifest's `kind` field: disambiguation of the request, not a

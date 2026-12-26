@@ -6,6 +6,7 @@ use crate::s3::authorization::{Configuration, Request, Signer, Unsigned};
 
 mod mapping;
 mod relay;
+pub(crate) use mapping::Selection;
 pub(crate) use relay::Relay;
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +23,7 @@ enum SigningReply {
     Configuration(Configuration),
     Signed(Vec<String>),
     Mapping(Vec<crate::s3::MappingRecord>),
+    MappingFailed,
     Finished,
     Error(String),
 }
@@ -112,7 +114,7 @@ pub(crate) fn serve_relay(
     (headers, write_headers): (Headers, Headers),
     source_headers: Vec<(String, String)>,
     rates: (u64, u64),
-    selection: Option<(UnixStream, Box<crate::cli::Args>)>,
+    selection: Option<Selection>,
 ) -> Result<Option<String>> {
     write_message(
         stream,
@@ -134,13 +136,11 @@ pub(crate) fn serve_relay(
     )?;
     // Both ends must agree that this is a mapping. The server needs a
     // stable name for resume, but not the path on this machine.
-    let key = selection.as_ref().map(|(_, args)| {
-        *blake3::hash(args.mapping.input.as_ref().unwrap().checkpoint_key()).as_bytes()
-    });
+    let key = selection
+        .as_ref()
+        .map(|s| *blake3::hash(s.args.mapping.input.as_ref().unwrap().checkpoint_key()).as_bytes());
     write_message(stream, &key)?;
-    let inputs = selection
-        .map(|(socket, args)| mapping::Inputs::start(socket, args))
-        .transpose()?;
+    let inputs = selection.map(mapping::Inputs::start).transpose()?;
     serve(stream, destination, Some(source), inputs, || false)
 }
 
@@ -215,7 +215,9 @@ pub(crate) fn relay_started_copy(
                 let answers = match &reply {
                     SigningReply::Signed(urls) => urls.len() as u64,
                     SigningReply::Finished | SigningReply::Error(_) => 1,
-                    SigningReply::Configuration(_) | SigningReply::Mapping(_) => {
+                    SigningReply::Configuration(_)
+                    | SigningReply::Mapping(_)
+                    | SigningReply::MappingFailed => {
                         bail!("invalid storage signing response")
                     }
                 };

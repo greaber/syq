@@ -179,10 +179,18 @@ def data_paths(root, prefix):
         return {'encoding': 'utf-8', 'value': name}
 
     mapping = ['-C', selected, '--mapping', str(manifest)]
-    between(mapping, target, success=False)
+    missing = between(mapping, target, '--results-fd=1', success=False)
+    assert missing.returncode == 1, missing
+    records = [json.loads(row) for row in missing.stdout.splitlines()]
+    assert any(r['type'] == 'error' and str(manifest) in r['message'] for r in records), records
+    assert records[-1]['exit_code'] == 1, records[-1]
     line = json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n'
     manifest.write_text(line + 'broken\n')
-    between(mapping, target, success=False)
+    malformed = between(mapping, target, '--results-fd=1', success=False)
+    assert malformed.returncode == 1, malformed
+    records = [json.loads(row) for row in malformed.stdout.splitlines()]
+    assert any(r['type'] == 'error' and '--mapping line 2' in r['message'] for r in records), records
+    assert records[-1]['exit_code'] == 1, records[-1]
     assert not checks.listing(target)
     manifest.write_text(line)
     between(mapping, target)
@@ -200,6 +208,19 @@ def data_paths(root, prefix):
 
     print('case: a piped mapping, including a plan that checks the whole destination', flush=True)
     pipe = ['-C', selected, '--mapping-fd', '0']
+    # Force the first login to bootstrap again in this disposable lab.
+    # Even if the first write to SSH succeeds, only the matching build
+    # can ask the runner to consume the descriptor.
+    identity = lab.run('syq', '--build-identity').strip()
+    installed = f'"$HOME/.local/lib/syq/{identity}/linux-$(uname -m)/syq"'
+    lab.remote('source', f'mv {installed} {REMOTE}/previous-helper')
+    try:
+        between(pipe, target + '-fresh', stdin=line, route=['--data-via', 'source'])
+        lab.remote('source', f'cmp {installed} {REMOTE}/previous-helper')
+    finally:
+        lab.remote('source', f'mv {REMOTE}/previous-helper {installed}')
+    assert checks.request('GET', target + '-fresh/chosen')[1] == b'one'
+    assert len(checks.listing(target + '-fresh')) == 1
     for placement in ('--into', '--into-new'):
         dest = target + placement
         between(pipe, dest, stdin=json.dumps({'src': path('two'), 'dst': path('sub/second')}) + '\n',

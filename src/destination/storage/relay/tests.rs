@@ -48,7 +48,12 @@ async fn mapping_and_signing_make_progress_when_either_reader_pauses() {
     let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let relay = Relay::new(client, true).unwrap();
     let signer = tokio::task::spawn_blocking(move || {
-        let inputs = mapping::Inputs::start(peer.try_clone().unwrap(), Box::new(args)).unwrap();
+        let inputs = mapping::Inputs::start(mapping::Selection {
+            requests: peer.try_clone().unwrap(),
+            args: Box::new(args),
+            results: None,
+        })
+        .unwrap();
         let result = serve(
             &mut peer,
             &Signer::fixture(writer.request),
@@ -111,6 +116,64 @@ async fn mapping_and_signing_make_progress_when_either_reader_pauses() {
     plan.await.unwrap();
     relay.finish().await.unwrap();
     signer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_selection_failure_leaves_signing_available_for_cleanup() {
+    for failed_input in [true, false] {
+        let (client, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let relay = Relay::new(client, true).unwrap();
+        let signer = tokio::task::spawn_blocking(move || {
+            assert!(matches!(
+                read_message(&mut peer).unwrap(),
+                SigningRequest::More
+            ));
+            write_message(
+                &mut peer,
+                &SigningReply::Mapping(vec![MappingRecord::Total(1)]),
+            )
+            .unwrap();
+            if failed_input {
+                write_message(&mut peer, &SigningReply::MappingFailed).unwrap();
+            }
+            let SigningRequest::Sign(batch) = read_message(&mut peer).unwrap() else {
+                panic!("expected cleanup request");
+            };
+            assert_eq!(batch[0].method, "DELETE");
+            if !failed_input {
+                // This was already in flight when the planner stopped.
+                write_message(&mut peer, &SigningReply::Mapping(vec![MappingRecord::End])).unwrap();
+            }
+            write_message(&mut peer, &SigningReply::Signed(vec!["cleanup".into()])).unwrap();
+            assert!(matches!(
+                read_message(&mut peer).unwrap(),
+                SigningRequest::Finish
+            ));
+            write_message(&mut peer, &SigningReply::Finished).unwrap();
+        });
+        let reader = relay.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            reader.read_mapping(|_| {
+                ensure!(failed_input, "planner stopped");
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            relay
+                .sign(
+                    false,
+                    Unsigned::new("DELETE", "out/object").query("uploadId", "id")
+                )
+                .await
+                .unwrap(),
+            "cleanup"
+        );
+        relay.finish().await.unwrap();
+        signer.await.unwrap();
+    }
 }
 
 #[tokio::test]

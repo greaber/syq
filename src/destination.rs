@@ -345,12 +345,15 @@ pub(crate) fn write_framed(
     limit: usize,
     what: &str,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec(message)?;
+    write_encoded(writer, &serde_json::to_vec(message)?, limit, what)
+}
+
+fn write_encoded(writer: &mut impl Write, bytes: &[u8], limit: usize, what: &str) -> Result<()> {
     if bytes.len() > limit {
         bail!("{what} exceeds size limit");
     }
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    writer.write_all(&bytes)?;
+    writer.write_all(bytes)?;
     writer.flush()?;
     Ok(())
 }

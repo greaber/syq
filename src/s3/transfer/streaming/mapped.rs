@@ -515,24 +515,7 @@ impl Engine {
             crate::output::diagnostic!("syq: test hook: copy plans as it reads its mapping");
         }
         let (base, target) = self.mapping_roots()?;
-        // The mapping is read on a thread of its own, which the runtime
-        // does not wait for: a read of standard input cannot be stopped.
-        let (lines, entries) = mpsc::channel(READ_AHEAD);
-        let (args, cancelled) = (self.args.clone(), self.cancelled.clone());
-        std::thread::Builder::new()
-            .name("syq-mapping".into())
-            .spawn(move || {
-                let send = |read| {
-                    lines
-                        .blocking_send(Ok(read))
-                        .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
-                };
-                // The plan takes a mapping that just stops for one that
-                // was cut short, never for one that ended.
-                let ended = read(&args, &cancelled, send).map(|()| Read::End);
-                let _ = lines.blocking_send(ended);
-            })
-            .context("start the mapping reader")?;
+        let entries = self.mapping_entries()?;
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target.clone())?;
@@ -573,6 +556,52 @@ impl Engine {
         self.progress.scan_done.store(true, Relaxed);
         self.progress.finish_transfer();
         Ok(true)
+    }
+
+    fn mapping_entries(&self) -> Result<mpsc::Receiver<Result<Read>>> {
+        // The mapping is read on a thread of its own, which the runtime
+        // does not wait for: a read of standard input cannot be stopped.
+        let (lines, entries) = mpsc::channel(READ_AHEAD);
+        let (args, cancelled) = (self.args.clone(), self.cancelled.clone());
+        std::thread::Builder::new()
+            .name("syq-mapping".into())
+            .spawn(move || {
+                let send = |read| {
+                    lines
+                        .blocking_send(Ok(read))
+                        .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
+                };
+                // The plan takes a mapping that just stops for one that
+                // was cut short, never for one that ended.
+                let ended = read(&args, &cancelled, send).map(|()| Read::End);
+                let _ = lines.blocking_send(ended);
+            })
+            .context("start the mapping reader")?;
+        Ok(entries)
+    }
+
+    /// The whole-plan modes still have to stop promptly on cancellation
+    /// while the machine that started the copy waits for an input pipe.
+    pub(in crate::s3::transfer) async fn whole_remote_mapping(
+        &self,
+    ) -> Result<Arc<crate::mapping::ParsedManifest>> {
+        let mut records = self.mapping_entries()?;
+        let mut entries = Vec::new();
+        loop {
+            match self
+                .next_entry(&mut records)
+                .await
+                .context("storage mapping stopped early")??
+            {
+                Read::Entry(line, entry) => entries.push((line, *entry)),
+                Read::Total(_) => {}
+                Read::End => break,
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            crate::mapping::parsed_manifest(Vec::new(), entries, None).map(Arc::new)
+        })
+        .await?
     }
 
     /// The next entry the reader hands over, unless the copy is cancelled

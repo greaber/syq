@@ -487,10 +487,11 @@ lists no source at all.
 
 ### Copy a mapping between buckets
 
-A copy between buckets reads its [mapping](mappings.md) while it copies, from
-a file or from an open descriptor (`--mapping-fd 0` for stdin). The memory
-it uses does not grow with the mapping's length. Syq sends no listing request
-to the source bucket.
+Most copies between buckets read their [mapping](mappings.md) while they
+copy, from a file or from an open descriptor (`--mapping-fd 0` for stdin).
+Their memory use stays bounded as the mapping grows. Some modes, including
+`--into-new`, need the whole mapping in memory, as described below.
+Syq sends no listing request to the source bucket.
 
 The machine where you start a copy between services reads the mapping.
 It can send the entries to a helper while signing for both services.

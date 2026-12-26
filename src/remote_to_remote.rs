@@ -2757,7 +2757,7 @@ fn run_remote(
             });
         let input = stdin.map(|mut stdin| {
             let mapping = args.mapping.contents.clone();
-            let selection = remote_mapping.then(|| Box::new(args.clone()));
+            let selection = remote_mapping.then(|| (Box::new(args.clone()), results.clone()));
             let entry_key = entry_key.clone().filter(|_| path.is_none());
             let directive = directive.clone();
             let sources = sources_input.clone();
@@ -2812,7 +2812,9 @@ fn run_remote(
                         }
                         if let Some(source) = source {
                             let selection = match selection {
-                                Some(args) => Some((session.requests.try_clone()?, args)),
+                                Some((args, results)) => Some(crate::destination::storage::Selection {
+                                    requests: session.requests.try_clone()?, args, results,
+                                }),
                                 None => None,
                             };
                             crate::destination::storage::serve_relay(

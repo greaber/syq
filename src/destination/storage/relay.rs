@@ -53,7 +53,10 @@ impl Relay {
             // size. A blocked writer must never prevent reading a refusal.
             let (sent, pending) = mpsc::channel(128);
             let run = async {
-                tokio::try_join!(receive(read, pending, records), send(write, incoming, sent))?;
+                tokio::try_join!(
+                    receive(read, pending, records),
+                    send(write, incoming, sent, mapped)
+                )?;
                 Ok::<_, anyhow::Error>(())
             };
             tokio::select! {
@@ -140,9 +143,17 @@ async fn send(
     mut socket: tokio::net::unix::WriteHalf<'_>,
     mut requests: mpsc::Receiver<Job>,
     sent: mpsc::Sender<Vec<Reply>>,
+    mapped: bool,
 ) -> Result<()> {
     let mut jobs = Vec::new();
     let mut wire = Vec::new();
+    if mapped {
+        write_message(&mut wire, &SigningRequest::More)?;
+        socket
+            .write_all(&wire)
+            .await
+            .context("request the storage mapping")?;
+    }
     while requests.recv_many(&mut jobs, 128).await > 0 {
         // Send the first requests immediately. Once the reader already
         // has replies queued behind the current one, give simultaneous
@@ -238,6 +249,13 @@ async fn receive(
             .await
             .context("storage signer disconnected")?;
         match serde_json::from_slice(&wire)? {
+            SigningReply::MappingFailed => {
+                // Closing without End fails the plan. Let workers drain
+                // and sign cleanup on this same connection.
+                records
+                    .take()
+                    .context("unexpected storage mapping failure")?;
+            }
             SigningReply::Mapping(batch) => {
                 ensure!(
                     !batch.is_empty() && batch.len() <= 128,
@@ -247,13 +265,11 @@ async fn receive(
                     let end = matches!(record, MappingRecord::End);
                     // Never block signing behind the plan. Only the
                     // reader can release credits for the next group.
-                    records
-                        .as_ref()
-                        .context("unexpected storage mapping")?
-                        .try_send(record)
-                        .map_err(|_| {
-                            anyhow::anyhow!("storage mapping exceeded its window or stopped")
-                        })?;
+                    let sender = records.as_ref().context("unexpected storage mapping")?;
+                    // A cancelled plan may leave entries in flight.
+                    if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(record) {
+                        bail!("storage mapping exceeded its window");
+                    }
                     if end {
                         records.take();
                     }
