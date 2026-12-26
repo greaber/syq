@@ -1000,10 +1000,21 @@ mod tests {
                     seen.listed(page);
                 }
                 assert!(seen.unknown("k").is_none());
+                // Nor does a listing that follows settle which was right.
                 seen.forget();
                 seen.listed(&small);
+                assert!(seen.unknown("k").is_none());
+                // One has to agree with what was shown before it.
+                let seen = Seen::open_in(temp.path(), "p/");
+                seen.compare();
+                seen.listed(&small);
+                seen.forget();
+                assert!(seen.unknown("k").is_none(), "not shown again");
                 seen.listed(&small);
                 assert_eq!(seen.unknown("k").unwrap().size(), 4);
+                seen.forget();
+                seen.listed(&second);
+                assert!(seen.unknown("k").is_none());
             }
         }
     }
