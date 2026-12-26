@@ -7484,6 +7484,40 @@ fn sources_that_go_away_leave_no_new_directory() {
     }
 }
 
+/// What else is wrong with a source is reported as for any other file, and not in a
+/// preview, which does not read it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_upload_names_the_file_that_shows_no_size() {
+    for target in [["--into", "dst"], ["--into", "new"], ["--as", "dst/x"]] {
+        for preview in [false, true] {
+            let t = Tmp::new();
+            fs::create_dir(t.path("dst")).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(["cp", "/proc/version", "--to", "fake", "--no-tcp"])
+                .args([target[0], &t.s(target[1]), "--rsh"])
+                .arg(fake_rsh(&t))
+                .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--no-progress"])
+                .args(preview.then_some("--dry-run"))
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", t.path("config"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .run()
+                .unwrap();
+            let case = format!("{target:?} {preview}: {out:?}");
+            assert_eq!(
+                out.status.code(),
+                Some(if preview { 0 } else { 23 }),
+                "{case}"
+            );
+            let refused = "version: read: its size is shown as 0";
+            assert_eq!(stderr_of(&out).contains(refused), !preview, "{case}");
+        }
+    }
+}
+
 /// Contents that fit with the offer save the round trip that asks which
 /// files are needed. What `--copy-if` excludes at the receiver is never sent.
 #[cfg(debug_assertions)]
