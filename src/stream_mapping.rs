@@ -545,15 +545,19 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
     Ok(())
 }
 
-/// The most files that `live` entries hold open beside their connections, if
+/// How many files `live` entries hold open beside their S3 connections, if
 /// `others` of all do not use storage. A callback has a payload and a completion
-/// socket, and other entries can have two callbacks, or a file. Streams to and
-/// from storage open theirs only once they are among its `objects` in progress.
-/// Those can be more where the number of callbacks adapts, but then
-/// `admission::capacity` has left enough room.
+/// socket. Streams to and from storage open theirs only once they are among its
+/// `objects` in progress. Those can be more where the number of callbacks
+/// adapts, but then `admission::capacity` has left enough room.
 fn open_files(live: usize, others: usize, objects: usize) -> usize {
+    // A callback at each end takes four. A local file takes about six: also
+    // those that it is staged in, and its directory.
+    const OTHER: usize = 6;
+    // While a callback starts, both ends of its pipe and socket are open here.
+    const STARTING: usize = 4;
     let others = others.min(live);
-    4 * others + 2 * (live - others).min(objects)
+    OTHER * others + 2 * (live - others).min(objects) + STARTING
 }
 
 #[derive(Default)]
@@ -901,12 +905,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entries_hold_files_only_while_in_progress_and_pairs_hold_twice_as_many() {
-        assert_eq!(open_files(16, 0, 32), 32);
+    fn only_streams_in_progress_hold_files_and_other_entries_hold_more() {
+        assert_eq!(open_files(16, 0, 32), 2 * 16 + 4);
         // More streams than objects wait for their turn without open files.
-        assert_eq!(open_files(64, 0, 32), 64);
-        assert_eq!(open_files(32, 0, 8), 16);
-        assert_eq!(open_files(16, 8, 32), 4 * 8 + 2 * 8);
-        assert_eq!(open_files(16, 100, 32), 4 * 16);
+        assert_eq!(open_files(64, 0, 32), 2 * 32 + 4);
+        assert_eq!(open_files(32, 0, 8), 2 * 8 + 4);
+        assert_eq!(open_files(16, 8, 32), 6 * 8 + 2 * 8 + 4);
+        assert_eq!(open_files(16, 100, 32), 6 * 16 + 4);
     }
 }
