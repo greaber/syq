@@ -1,4 +1,4 @@
-//! Finds out within about a minute that the network has lost a connection.
+//! Finds out soon that the network has lost a connection.
 //!
 //! When a laptop joins another network, or a router forgets its connections,
 //! neither end hears of it. The system gives up only after a quarter of an hour
