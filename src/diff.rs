@@ -61,12 +61,13 @@ mod batches;
 mod endpoint;
 mod filesystem;
 mod manifest;
+pub(crate) mod mapped;
 mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
 pub(crate) use endpoint::{read, row_size, OnRequest, Reply, Row, Tree, Wanted, Wants};
 #[cfg(test)]
-pub(crate) use endpoint::{LOCAL_WINDOW, UNASKED};
+pub(crate) use endpoint::{Paths, LOCAL_WINDOW, UNASKED};
 pub(crate) use merge::Mode;
 use reading::{Asker, Digests, Entries, Reading, Source};
 use std::io::{BufWriter, Write};
@@ -234,7 +235,6 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
         let other = operation.other_tree();
         let local = left.is_local() && other.is_none_or(|other| other.is_local());
         let unasked = Some(if local { 0 } else { endpoint::UNASKED });
-        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -259,6 +259,14 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
             }
             Ok(())
         };
+        if let Operation::Pair(right) = &operation {
+            if left.args.mapping.input.is_some() {
+                let different = mapped::compare(&left, right, mode, algorithm, rehash, emit)?;
+                out.flush()?;
+                return Ok(i32::from(different));
+            }
+        }
+        let a = left.read(scope, mode, algorithm, rehash, unasked, None)?;
         let count = if let Operation::Pair(other) = &operation {
             let b = other.read(scope, mode, algorithm, rehash, unasked, None)?;
             merge::compare(a, b, mode, emit)?

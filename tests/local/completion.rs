@@ -457,6 +457,22 @@ fn copy_completion_prioritizes_placement_and_keeps_advanced_options_by_prefix() 
 }
 
 #[test]
+fn diff_mapping_completes_the_local_input_and_only_compatible_options() {
+    let t = Tmp::new();
+    write(&t.path("pairs.jsonl"), b"");
+    assert_completion_candidates(&t, &["syq", "diff", "--mapping", "pai"], &["pairs.jsonl"]);
+    for word in ["pai", "--as", "--ignore", "--srcs-in", "--mapping"] {
+        assert_completion_candidates(&t, &["syq", "diff", "--mapping-fd", "0", word], &[]);
+    }
+    assert_completion_candidates(&t, &["syq", "diff", "file", "--map"], &[]);
+    assert_completion_candidates(
+        &t,
+        &["syq", "diff", "--mapping", "pairs.jsonl", "--int"],
+        &["--into"],
+    );
+}
+
+#[test]
 fn completion_suppresses_repeats_without_losing_values_or_repeatable_flags() {
     let t = Tmp::new();
     fs::create_dir(t.path("backup")).unwrap();

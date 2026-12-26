@@ -1066,6 +1066,27 @@ pub(crate) struct SourceScanRoot {
     pub(crate) expected_leaf: Option<SourceLeafIdentity>,
 }
 
+impl SourceScanRoot {
+    /// As in a tree scan, errors inspecting an entry must reach the reader.
+    /// A mapping can also ask for a name that is absent.
+    pub(crate) fn mapped_entries(&self, paths: &[PathBytes]) -> Result<Vec<Entry>> {
+        let mut entries = Vec::with_capacity(paths.len());
+        let mut parent = None;
+        for path in paths {
+            validate_relative_path(path)?;
+            anyhow::ensure!(!path.is_empty(), "empty mapping path");
+            let relative = join(&self.relative, path);
+            if let Some(mut entry) = strict_stat_with_parent(&self.root, &mut parent, &relative)
+                .with_context(|| format!("inspect {}", crate::output::display_name(path)))?
+            {
+                entry.path = path.clone();
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+}
+
 pub(crate) fn require_source_leaf_identity(
     expected: &SourceLeafIdentity,
     metadata: RootMetadata,

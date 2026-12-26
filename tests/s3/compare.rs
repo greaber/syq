@@ -1000,3 +1000,110 @@ fn a_digest_in_order_reads_ranges_side_by_side() {
     let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert!(manifest.contains(&digest));
 }
+
+#[test]
+fn mapped_bucket_pairs_check_only_selected_names_and_declared_kinds() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-kind");
+    let pair = |src: &str, dst: &str, kind: &str| {
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        let row = serde_json::json!({"src":path(src),"dst":path(dst),"kind":kind});
+        std::fs::write(dir.path().join("pairs"), row.to_string()).unwrap();
+    };
+    let compare = |args: &[&str], code| {
+        invoke(
+            &service,
+            dir.path(),
+            &[&["diff", "--mapping", "pairs"][..], args].concat(),
+            code,
+        )
+    };
+    std::fs::create_dir(dir.path().join("renamed")).unwrap();
+    pair("dir", "renamed", "dir");
+    compare(
+        &["--from", "s3://first", "--into", ".", "--compare", "hash"],
+        0,
+    );
+    assert!(!service.gate.0.load(Ordering::SeqCst) && !service.gate.1.load(Ordering::SeqCst));
+    pair("dir/blob", "other", "file");
+    compare(&["--from", "s3://first", "--into", "."], 2);
+    pair("dir/blob", "link", "symlink");
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    compare(
+        &[
+            "--from",
+            "s3://first",
+            "--into",
+            ".",
+            "--compare",
+            "hash,rehash",
+        ],
+        0,
+    );
+    pair("link", "dir/blob", "symlink");
+    compare(&["--to", "s3://first", "--compare", "hash"], 0);
+    pair("dir/blob", "dir/blob", "symlink");
+    let out = compare(
+        &[
+            "--from",
+            "s3://first",
+            "--to",
+            "s3://second",
+            "--compare",
+            "hash",
+        ],
+        1,
+    );
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\n");
+    pair("dir/blob", "missing", "file");
+    let out = compare(&["--from", "s3://second", "--to", "s3://first"], 1);
+    assert_eq!(out.stdout, b"only-left\tmissing\n");
+}
+
+#[test]
+fn mapped_pairs_require_a_complete_listing() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-out-of-order");
+    std::fs::write(
+        dir.path().join("pairs"),
+        br#"{"src":{"encoding":"utf-8","value":"z"},"dst":{"encoding":"utf-8","value":"missing"}}"#,
+    )
+    .unwrap();
+    let out = invoke(
+        &service,
+        dir.path(),
+        &["diff", "--from", "s3://bucket", "--mapping", "pairs"],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out-of-order S3 key"));
+}
+
+#[test]
+fn mapped_file_hashes_use_the_named_object_in_each_direction() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare");
+    std::fs::write(dir.path().join("local"), data(0, LENGTH)).unwrap();
+    for (src, dst, side) in [
+        ("local", "dir/blob", "--to"),
+        ("dir/blob", "local", "--from"),
+    ] {
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        let row = serde_json::json!({"src":path(src),"dst":path(dst)});
+        std::fs::write(dir.path().join("pairs"), row.to_string()).unwrap();
+        invoke(
+            &s,
+            dir.path(),
+            &[
+                "diff",
+                "--mapping",
+                "pairs",
+                side,
+                "s3://bucket",
+                "--compare",
+                "sha256,rehash",
+            ],
+            0,
+        );
+    }
+    assert!(s.gate.1.load(Ordering::SeqCst));
+}

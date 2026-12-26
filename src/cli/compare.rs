@@ -45,12 +45,23 @@ struct Common {
     name = "syq diff",
     bin_name = "syq diff",
     about = "Compare files or trees locally, over SSH, or in S3.\n\nMatching paths produce no output. For a single file, '.' means the file itself.\nExit status: 0 match, 1 different, 2 error.",
-    before_help = "Examples:\n  syq diff project --into backup --compare hash\n  syq diff report.txt final.txt\n  syq diff project --to s3://bucket --into backup --compare hash,rehash"
+    before_help = "Examples:\n  syq diff project --into backup --compare hash\n  syq diff report.txt final.txt\n  syq diff --mapping pairs.ndjson -C photos --into archive --compare hash\n  syq diff project --to s3://bucket --into backup --compare hash,rehash"
 )]
 struct Diff {
     /// Source endpoint ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH])
     #[arg(long)]
     from: Option<String>,
+    /// Resolve source paths inside DIR and refuse any that lead outside it
+    #[arg(long, value_name = "DIR", conflicts_with = "cwd")]
+    root: Option<OsString>,
+    /// Compare only the pairs in a local NDJSON mapping. Resolve src under -C or
+    /// --root and dst under --into. Use --mapping-fd 0 for stdin.
+    #[arg(long, value_name = "FILE", group = "mapping_input", conflicts_with_all = ["paths", "srcs_in", "as_path", "ignore", "ignore_from", "ignore_from_fd"])]
+    mapping: Option<OsString>,
+    /// Like --mapping, reading once from an open local descriptor at its current position
+    /// (0 for stdin or 3 and above)
+    #[arg(long, value_name = "FD", group = "mapping_input", conflicts_with_all = ["paths", "srcs_in", "as_path", "ignore", "ignore_from", "ignore_from_fd"])]
+    mapping_fd: Option<InputFd>,
     /// Destination endpoint ([USER@]HOST[:PORT] or PREFIX://BUCKET[/PATH])
     #[arg(long)]
     to: Option<String>,
@@ -149,10 +160,11 @@ impl PathSpec {
         self,
         args: &Args,
         cwd: Option<&OsStr>,
+        root: Option<Vec<u8>>,
         storage: Option<crate::s3::Options>,
     ) -> Result<Operand> {
         let path = self.path.into_vec();
-        validate_native_source_selector(&path, false)?;
+        validate_native_source_selector(&path, root.is_some())?;
         let directory = self.directory || path.ends_with(b"/");
         let mut args = args.clone();
         let endpoint = if storage.is_some() {
@@ -161,6 +173,7 @@ impl PathSpec {
             parse_native_endpoint(self.endpoint.as_deref())?
         };
         args.native.source_cwd = cwd.map(|c| c.as_bytes().to_vec());
+        args.native.source_root = root;
         args.storage.options = storage;
         let mut location = Location::native(endpoint, path, SourceSelection::NamedNoFollow);
         if args.storage.options.is_some() && directory && !location.path.ends_with(b"/") {
@@ -173,14 +186,29 @@ impl PathSpec {
 
 impl Diff {
     fn paths(&mut self) -> Result<(PathSpec, PathSpec)> {
-        let from_prefix = take_storage_path(&mut self.from)?;
         let to_prefix = take_storage_path(&mut self.to)?;
         if let Some(prefix) = to_prefix {
             anyhow::ensure!(self.into.is_none() && self.as_path.is_none(), "the path in --to already selects a destination; give --into or --as with the bucket alone");
             self.into = Some(prefix.into());
         }
-        if let Some(prefix) = from_prefix {
-            anyhow::ensure!(self.common.cwd.is_none() && self.common.srcs_in.is_none(), "the path in --from already selects a source prefix; give -C or --srcs-in with the bucket alone");
+        if self.mapping.is_some() || self.mapping_fd.is_some() {
+            apply_base_storage_path(
+                &mut self.from,
+                &mut self.common.cwd,
+                self.root.is_some(),
+                "--from",
+            )?;
+            // As for cp, a mapping selects individual names under two directories.
+            self.common.srcs_in = Some(".".into());
+            if self.into.is_none() {
+                anyhow::ensure!(
+                    self.from.is_some() || self.to.is_some(),
+                    "--mapping needs --into DIR for a local comparison"
+                );
+                self.into = Some(".".into());
+            }
+        } else if let Some(prefix) = take_storage_path(&mut self.from)? {
+            anyhow::ensure!(self.common.cwd.is_none() && self.root.is_none() && self.common.srcs_in.is_none(), "the path in --from already selects a source prefix; give -C, --root or --srcs-in with the bucket alone");
             let destination_operands = usize::from(self.into.is_none() && self.as_path.is_none());
             if self.paths.len() > destination_operands {
                 self.common.cwd = Some(prefix.into());
@@ -229,9 +257,16 @@ impl Diff {
 pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     let matches = command(name)
         .try_get_matches_from(std::iter::once(OsString::from(name)).chain(argv.iter().cloned()))?;
+    let mut root = None;
+    let mut mapping = None;
     let (c, left, operation, compare, json, matches) = if name == "diff" {
         let mut d = Diff::from_arg_matches(&matches)?;
         let (left, right) = d.paths()?;
+        root = d.root.map(OsStringExt::into_vec);
+        mapping = d
+            .mapping
+            .map(|p| MappingInput::Path(p.into_vec()))
+            .or_else(|| d.mapping_fd.map(MappingInput::Descriptor));
         (
             d.common,
             left,
@@ -314,9 +349,12 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
     if mode == Mode::Metadata && left_storage.is_some() && right_storage.is_some() {
         mode = Mode::Listing;
     }
-    let mut left = left.operand(&args, c.cwd.as_deref(), left_storage)?;
+    let mut left = left.operand(&args, c.cwd.as_deref(), root, left_storage)?;
+    left.args.mapping.input = mapping;
     let mut operation = match operation {
-        Operation::Pair(r) => Operation::Pair(Box::new(r.operand(&args, None, right_storage)?)),
+        Operation::Pair(r) => {
+            Operation::Pair(Box::new(r.operand(&args, None, None, right_storage)?))
+        }
         Operation::Check(file) => Operation::Check(file),
         Operation::Write(file) => Operation::Write(file),
     };
@@ -331,9 +369,28 @@ pub(crate) fn parse(name: &str, argv: &[OsString]) -> Result<Comparison> {
             && !args.route.auth_from_explicit),
         "SSH connection options require an SSH endpoint"
     );
-    validate_listing_endpoint(name, &left.args, left.args.native.source_cwd.as_deref())?;
+    let native = &left.args.native;
+    validate_listing_endpoint(
+        name,
+        &left.args,
+        native
+            .source_root
+            .as_deref()
+            .or(native.source_cwd.as_deref()),
+    )?;
     if let Operation::Pair(right) = &operation {
         validate_listing_endpoint(name, &right.args, None)?;
+        if left.args.mapping.input.is_some() {
+            for operand in [&left, right.as_ref()] {
+                if operand.args.storage.options.is_some() {
+                    crate::s3::compare::Mapped::prefix(operand)?;
+                }
+            }
+        }
+    }
+    if let Some(MappingInput::Descriptor(fd)) = left.args.mapping.input {
+        fd.protect()
+            .with_context(|| format!("--mapping-fd {}", fd.0))?;
     }
     left.args.selection.ignore_lines = native_ignore_lines(
         &c.ignore,
