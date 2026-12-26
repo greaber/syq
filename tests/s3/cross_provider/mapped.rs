@@ -1332,7 +1332,7 @@ fn expected_hash_requires_a_file_and_survives_relay_lookup_failures() {
 }
 
 #[test]
-fn checking_an_existing_object_keeps_version_permissions_separate() {
+fn a_relay_checks_the_current_destination_but_reads_the_planned_source_version() {
     let temp = crate::test_support::tempdir().unwrap();
     let ends = Ends::new(
         Route::Relay,
@@ -1341,21 +1341,66 @@ fn checking_an_existing_object_keeps_version_permissions_separate() {
         &[("backup", "tree/a", b"xxxx", &[])],
     );
     // Both buckets tell the version but refuse requests that name it.
-    // Each client should try its own version before asking for the current one.
     ends.source.faults.lock().unwrap().unreadable_version = Some(1);
     ends.destination.faults.lock().unwrap().unreadable_version = Some(2);
     let mapping = line("a", serde_json::json!({"expected_hash": expected(b"aaaa")}));
     let output = ends.cp(&mapping, false, &["--compare=size"]);
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(ends.copied()["tree/a"].0, b"aaaa");
-    for (store, version) in [(&ends.source, "1"), (&ends.destination, "2")] {
+    let versions = |store: &Store| {
         let log = store.log();
-        let versions: Vec<_> = log
-            .iter()
+        log.iter()
             .filter(|r| r.reads_object())
-            .map(|r| r.query.get("versionId").map(String::as_str))
-            .collect();
-        assert_eq!(versions, [Some(version), None]);
+            .map(|r| r.query.get("versionId").cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(versions(&ends.destination), [None]);
+    assert_eq!(versions(&ends.source), [Some("1".to_owned()), None]);
+}
+
+#[test]
+fn a_match_cannot_rely_on_a_previous_destination_version() {
+    let big = big();
+    for body in [&b"small"[..], &big] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[("data", "tree/a", body, &[])],
+            &[("backup", "tree/a", body, &[])],
+        );
+        // A rewrite with identical contents changes only the version. The
+        // old version can still be fetched and would pass every check.
+        {
+            let mut faults = ends.destination.faults.lock().unwrap();
+            faults.unreadable_version = Some(2);
+            faults.read_previous_versions = true;
+            faults.rewrite_after = Some(("HEAD", "tree/a"));
+        }
+        let hash = blake3::hash(body).to_hex().to_string();
+        let mapping = line(
+            "a",
+            serde_json::json!({"expected_hash": {"algorithm": "blake3", "value": hash}}),
+        );
+        let output = ends.cp(
+            &mapping,
+            false,
+            &[
+                "--compare=size",
+                "--if-exists=error-if-different",
+                "--performance-tuning=s3-part-size=5M,s3-requests=2,s3-parts-per-object=2",
+            ],
+        );
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(23), "{text}");
+        assert!(text.contains("changed during the copy"), "{text}");
+        let log = ends.destination.log();
+        assert!(!log.iter().any(Request::writes));
+        assert!(!log.iter().any(Request::names_version));
+        assert!(log
+            .iter()
+            .any(|r| r.reads_object()
+                && r.headers.contains_key("range") == (body.len() > resume::PART)));
     }
 }
 

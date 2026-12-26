@@ -50,9 +50,6 @@ fn buffer_bytes() -> u64 {
 pub(super) struct Source {
     pub options: Options,
     pub client: Client,
-    /// A destination that refuses versioned reads during a comparison
-    /// says nothing about permission to read source versions.
-    version: SourceVersion,
     pub tuning: crate::s3::tuning::Tuning,
     pub outage: Arc<crate::s3::outage::Outage>,
     pub checksum_unsupported: std::sync::atomic::AtomicBool,
@@ -80,7 +77,6 @@ impl Source {
             progress.println(&format!("source: {note}"));
         }
         Ok(Self {
-            version: SourceVersion::new(&options, false),
             tuning: crate::s3::tuning::Tuning::new(&options, args, control),
             options,
             client,
@@ -573,7 +569,7 @@ impl Engine {
         loop {
             self.check_cancelled()?;
             let version = relay.version.as_deref();
-            let send = source.version.request(version, |version| {
+            let send = self.source_version.request(version, |version| {
                 source
                     .client
                     .get_object()

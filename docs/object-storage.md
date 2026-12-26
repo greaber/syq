@@ -625,7 +625,7 @@ If a mapping gives an [expected hash](integrity-checking.md#expected-hashes),
 syq checks the whole file before publishing the object. On resume it rereads
 the source ranges for parts already uploaded and sends them again only if it
 can't verify that the saved parts contain those bytes. When a comparison
-finds a match, syq reads the destination to check its contents before
+finds a match, syq reads the current destination to check its contents before
 keeping them. If that check fails, syq copies the file again when the
 existing-file policy allows it. Dry runs and entries skipped by policy
 don't check the hash.

@@ -383,6 +383,7 @@ impl Download {
         self.mapping.as_ref().and_then(|m| m.metadata)
     }
 }
+
 const SERVER_COPY_HASH_ERROR: &str =
     "server-side S3 copies do not support mapping expected hashes because syq does not read the object contents";
 
@@ -5326,6 +5327,18 @@ impl Engine {
         }
         Ok((record, file))
     }
+
+    /// A relay uses this client to check the destination. Naming an older
+    /// version could verify bytes that are no longer there. Read the current
+    /// object and still check the answer against the planned version and ETag.
+    fn get_version<'a>(&self, object: &'a Object) -> Option<&'a str> {
+        if self.options.route.is_relay() {
+            None
+        } else {
+            object.version.as_deref()
+        }
+    }
+
     async fn get_pinned_body(
         &self,
         object: &Object,
@@ -5336,7 +5349,7 @@ impl Engine {
     ) -> Result<ByteStream> {
         let get = self
             .source_version
-            .request(object.version.as_deref(), |version| {
+            .request(self.get_version(object), |version| {
                 self.client
                     .get_object()
                     .bucket(&self.options.bucket)
