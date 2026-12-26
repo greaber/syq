@@ -28,6 +28,13 @@ pub(crate) enum ChannelPermit {
 }
 
 impl Checker {
+    pub(crate) fn allows_udp(&self) -> bool {
+        match self {
+            Self::Destination(authority) => authority.rules.transport.allows_udp(),
+            Self::Source { authority, .. } => authority.allows_udp(),
+        }
+    }
+
     /// A source's reads, with a fresh descriptor session for its control
     /// and workers to share.
     pub(crate) fn source(authority: Arc<SourceAuthority>) -> Self {

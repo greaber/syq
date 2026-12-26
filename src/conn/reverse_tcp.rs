@@ -1,15 +1,114 @@
 //! Reverse establishment for named copies. Concurrent callers accept sockets
 //! and hand each one to the worker that requested its one-use proof.
+use super::slow_udp::{SlowUdp, Way};
 use super::*;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use syq_proto::udp as datagrams;
 
 pub(crate) struct ReverseTcp {
     listeners: Vec<TcpListener>,
     pending: Mutex<std::collections::HashMap<[u8; 32], std::sync::mpsc::SyncSender<TcpStream>>>,
     authenticating: Mutex<std::collections::VecDeque<PendingProof>>,
     grant: String,
+    udp: Option<Arc<ReverseUdp>>,
+}
+
+type AcceptedUdp = (datagrams::Stream, datagrams::Reader, datagrams::Writer);
+
+/// One encrypted listener per copy. Only a stream with the one-use proof
+/// from an outstanding worker's SSH channel can answer that worker.
+#[derive(Default)]
+struct ReverseUdp {
+    pending: Mutex<std::collections::HashMap<[u8; 32], std::sync::mpsc::SyncSender<AcceptedUdp>>>,
+    reading: std::sync::atomic::AtomicUsize,
+    held_back: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl ReverseUdp {
+    fn listen(grant: &str, label: &str, ports: (u16, u16)) -> Result<(Arc<Self>, u16, SlowUdp)> {
+        let offer = crate::destination::tcp::udp_offer(grant)?.context("UDP not approved")?;
+        let ssh = crate::destination::tcp::ssh_peer(grant);
+        let slow = ssh
+            .map(|(client, here)| {
+                let way = if offer.sending {
+                    Way::ToServer
+                } else {
+                    Way::FromServer
+                };
+                SlowUdp::look_up(label, ports, &[(here, 0).into()], client, way)
+            })
+            .unwrap_or_default();
+        anyhow::ensure!(!slow.is_remembered(), "UDP was slower recently");
+        let (port, listeners) = datagrams::bind(ports.0, ports.1, false)?;
+        #[cfg(debug_assertions)]
+        crate::server::protect_for_test(port);
+        if let Some(((client, here), port)) = ssh.zip(offer.client_port) {
+            let _ = datagrams::let_in(&listeners, (client, port).into(), Some(here));
+        }
+        let owner = Arc::new(Self::default());
+        let pending = Arc::downgrade(&owner);
+        let stopped = pending.clone();
+        let coordinator = pending.clone();
+        datagrams::serve_with_policy(
+            listeners,
+            &offer.secret,
+            move |ip| ssh.is_some_and(|(client, _)| client == ip),
+            Some(Arc::new(move || {
+                if let Some(owner) = coordinator.upgrade() {
+                    if let Some(compare) = owner.held_back.get() {
+                        compare();
+                    }
+                }
+            })),
+            move |stream| pending.upgrade().is_some_and(|owner| owner.receive(stream)),
+            move || stopped.strong_count() == 0,
+        )?;
+        Ok((owner, port, slow))
+    }
+
+    fn receive(self: Arc<Self>, stream: datagrams::Stream) -> bool {
+        if self.reading.fetch_add(1, Ordering::Relaxed) >= crate::server::MAX_WORKER_CONNECTIONS {
+            self.reading.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        let pending = Arc::downgrade(&self);
+        stream.set_read_deadline(Some(Instant::now() + udp::HELLO_WAIT));
+        let started = std::thread::Builder::new().spawn(move || {
+            let (mut reader, writer) = stream.clone().split();
+            let mut proof = [0; 32];
+            let read = reader.read_exact(&mut proof);
+            if let Some(owner) = pending.upgrade() {
+                owner.reading.fetch_sub(1, Ordering::Relaxed);
+                if read.is_ok() {
+                    if let Some(send) = owner.pending.lock().unwrap().remove(&proof) {
+                        let _ = send.send((stream, reader, writer));
+                    }
+                }
+            }
+        });
+        if started.is_err() {
+            self.reading.fetch_sub(1, Ordering::Relaxed);
+        }
+        started.is_ok()
+    }
+
+    fn accept(&self, grant: &str) -> Result<(AcceptedUdp, std::os::unix::net::UnixStream)> {
+        let mut proof = [0; 32];
+        getrandom::fill(&mut proof)?;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        self.pending.lock().unwrap().insert(proof, send);
+        let result =
+            crate::destination::tcp::open_worker(grant, proof.to_vec(), true).and_then(|channel| {
+                let accepted = receive
+                    .recv_timeout(udp::HELLO_WAIT)
+                    .context("waiting for the receiving machine's UDP worker")?;
+                Ok((accepted, channel))
+            });
+        self.pending.lock().unwrap().remove(&proof);
+        result
+    }
 }
 
 impl RemoteSpec {
@@ -30,7 +129,19 @@ impl RemoteSpec {
             .restricted_grant
             .clone()
             .context("missing named route")?;
+        let round_trip = self.diagnostics.lock().unwrap().route_round_trip;
+        let wait = self.route_probe_wait(round_trip);
+        let round_trip = round_trip.unwrap_or(wait);
+        let udp = (self.try_reverse_udp(round_trip) && congestion_control.is_none())
+            .then(|| ReverseUdp::listen(&grant, &self.label(), ports).ok())
+            .flatten();
+        let udp_probe = udp.as_ref().map(|(_, port, _)| (*port, round_trip));
+        let slow = udp
+            .as_ref()
+            .map(|(_, _, slow)| slow.clone())
+            .unwrap_or_default();
         let reverse = Arc::new(ReverseTcp {
+            udp: udp.map(|(listener, ..)| listener),
             listeners,
             pending: Mutex::new(std::collections::HashMap::new()),
             authenticating: Mutex::new(std::collections::VecDeque::new()),
@@ -38,24 +149,47 @@ impl RemoteSpec {
         });
         let congestion_control = congestion_control.map(str::to_owned);
         let requested = congestion_control.clone();
-        let wait = self.route_probe_wait(self.diagnostics.lock().unwrap().route_round_trip);
         let spec = self.clone();
         let probe = std::thread::Builder::new()
             .spawn(move || {
                 let start = Instant::now();
                 let result = crate::destination::tcp::probe(
-                    &grant, port, ports, advertised, requested, wait,
+                    &grant, port, ports, advertised, requested, wait, udp_probe,
                 );
                 spec.diagnostics.lock().unwrap().tcp_probe_time = Some((start, Instant::now()));
                 // The receiver probed these addresses; it reports only
                 // which answered.
-                result.map(|candidates| ProbedRoutes {
-                    candidates,
-                    tested: Default::default(),
-                    unanswered_after: None,
-                    tried_udp: None,
-                    slow_udp: false,
-                    udp: None,
+                result.and_then(|probed| {
+                    let candidates = probed.candidates;
+                    let udp = if let Some(route) = probed.udp {
+                        anyhow::ensure!(
+                            Some(route.address.port()) == udp_probe.map(|(port, _)| port),
+                            "unexpected receiving UDP port"
+                        );
+                        let listener = spec.udp_listener_at(
+                            route.address.port(),
+                            ports,
+                            Vec::new(),
+                            Vec::new(),
+                            round_trip,
+                        );
+                        Some(UdpRoute::reverse(
+                            listener,
+                            route,
+                            candidates.iter().any(|c| c.selected),
+                            slow,
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok(ProbedRoutes {
+                        candidates,
+                        tested: Default::default(),
+                        unanswered_after: None,
+                        tried_udp: None,
+                        slow_udp: false,
+                        udp,
+                    })
                 })
             })
             .map_err(crate::resources::allocation_error)
@@ -76,21 +210,73 @@ impl RemoteSpec {
         })
     }
 
+    pub(super) fn connect_reverse(
+        &self,
+        reverse: &ReverseTcp,
+        info: &TcpInfo,
+        wanted: Wanted,
+    ) -> Result<Option<RemoteConn>> {
+        if let Some(route) = info.udp.as_ref().filter(|route| route.works()) {
+            if let Some(listener) = &reverse.udp {
+                listener
+                    .held_back
+                    .get_or_init(|| route.reverse_comparison());
+                let open = || {
+                    let ((stream, reader, writer), channel) = listener.accept(&reverse.grant)?;
+                    if info.pacing.as_ref().is_some_and(|p| !p.remote_sender) {
+                        stream.send_once();
+                    }
+                    let transport = Transport {
+                        data_socket: Some(DataSocket::Udp(stream)),
+                        named_socket: Some(channel),
+                        udp: Some(route.clone()),
+                        ..Transport::new(
+                            reader,
+                            writer,
+                            format!("{} (reverse udp)", self.label()),
+                            info.pacing.clone(),
+                        )
+                    };
+                    self.open(transport, wanted.compress, wanted.role.clone(), |conn| {
+                        let conn = conn?;
+                        conn.data_socket.as_ref().unwrap().end_handshake()?;
+                        Ok(conn)
+                    })
+                };
+                match open() {
+                    Ok(conn) => return Ok(Some(conn)),
+                    Err(error) if udp::fails_either_way(info, &error) => return Err(error),
+                    Err(error) => route.connection_failed(&error),
+                }
+            }
+        }
+        if info.lacks_tcp() {
+            return Ok(None);
+        }
+        self.connect_reverse_tcp(reverse, info, wanted.compress, wanted.role)
+            .map(Some)
+    }
+
     /// A worker over a TCP connection the receiving machine opened to this
     /// one. Its sends are paced as on a connection this machine opens.
     pub(super) fn connect_reverse_tcp(
         &self,
         reverse: &ReverseTcp,
-        pacing: Option<&TransportPacing>,
+        info: &TcpInfo,
         compress: bool,
         role: ConnectionRole,
     ) -> Result<RemoteConn> {
         let (stream, channel, key) = reverse.accept()?;
+        let pacing = info.pacing.as_ref();
+        if let Some(udp) = &info.udp {
+            udp.explain(&stream, &role);
+        }
         set_up_data_connection(&stream)?;
         let label = format!("{} (reverse tcp {})", self.label(), stream.peer_addr()?);
         let transport = Transport {
             records: Some((Some(Cipher::new(&key, 0, 1)), Some(Cipher::new(&key, 0, 2)))),
             data_socket: Some(stream.try_clone()?.into()),
+            udp: info.udp.clone(),
             named_socket: Some(channel),
             ..Transport::new(stream.try_clone()?, stream, label, pacing.cloned())
         };
@@ -241,6 +427,7 @@ mod tests {
             pending: Mutex::new(Default::default()),
             authenticating: Mutex::new(Default::default()),
             grant: String::new(),
+            udp: None,
         };
         let mut idle = Vec::new();
         for _ in 0..MAX_PENDING_PROOFS + 1 {

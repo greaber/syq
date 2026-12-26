@@ -13,7 +13,7 @@
 //! emitting scan/ignored batches. FsOps still executes the approved requests:
 //! its registered descriptors enforce symlink and exact-leaf confinement.
 //! FileHash must execute through `file_hash`, which checks each hashing chunk.
-//! TCP listeners and sender budgets use only the approved transport settings.
+//! Data listeners and sender budgets use only the approved transport settings.
 
 use crate::delegation::CopyLimits;
 use crate::descriptor_broker::{DescriptorSessionSlot, DescriptorTicket, RegisteredRootId};
@@ -42,7 +42,7 @@ pub(crate) struct SourcePolicy {
     pub preservation: crate::inode_metadata::Selection,
     pub sparse: bool,
     pub compressed: bool,
-    pub tcp: SourceTcpPolicy,
+    pub transport: SourceTransport,
     pub send_rate: Option<u64>,
     pub limits: CopyLimits,
     /// For a dry run: the sources may be listed, and their files compared
@@ -54,21 +54,20 @@ pub(crate) struct SourcePolicy {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SourceTcpPolicy {
-    /// Whether the approved command lets the data go over TCP, and
-    /// unencrypted.
-    pub permission: crate::delegation::TcpPermission,
+pub(crate) struct SourceTransport {
+    /// Direct connections the approved command permits.
+    pub permission: crate::delegation::DataPermission,
     pub port_lo: u16,
     pub port_hi: u16,
     pub congestion_control: Option<String>,
 }
 
-impl SourceTcpPolicy {
+impl SourceTransport {
     /// No TCP at all, as with `--no-tcp`.
     #[cfg(test)]
     pub(crate) fn refused() -> Self {
         Self {
-            permission: crate::delegation::TcpPermission::Refused,
+            permission: crate::delegation::DataPermission::Refused,
             port_lo: 0,
             port_hi: 0,
             congestion_control: None,
@@ -85,6 +84,7 @@ struct State {
     paths: HashSet<PathDigest>,
     requested_bytes: u64,
     tcp_listener_started: bool,
+    udp_listener_started: bool,
     send_budget: Option<DescriptorTicket>,
     /// Channels a receiving machine opened for this source, from before
     /// their hello until they close (`open_channel`).
@@ -177,7 +177,7 @@ impl SourceAuthority {
             "a source's resolved base must be an absolute path"
         );
         ensure!(
-            policy.tcp.port_lo <= policy.tcp.port_hi,
+            policy.transport.port_lo <= policy.transport.port_hi,
             "source TCP port range is reversed"
         );
         for selection in &policy.selections {
@@ -200,6 +200,7 @@ impl SourceAuthority {
                 paths: HashSet::new(),
                 requested_bytes: 0,
                 tcp_listener_started: false,
+                udp_listener_started: false,
                 send_budget: None,
                 open_channels: 0,
             }),
@@ -246,6 +247,10 @@ impl SourceAuthority {
         }
     }
 
+    pub(crate) fn allows_udp(&self) -> bool {
+        self.policy.transport.permission.allows_udp()
+    }
+
     /// Admit the one TCP listener a receiving machine sets up by dialing the
     /// coordinator, as `SourceConnection::authorize` admits `TcpListen`.
     pub(crate) fn authorize_reverse_tcp(
@@ -256,7 +261,7 @@ impl SourceAuthority {
         let mut state = self.state.lock().unwrap();
         self.check_open(&state)?;
         ensure!(state.control_admitted, "source control has not opened");
-        let tcp = &self.policy.tcp;
+        let tcp = &self.policy.transport;
         // The receiving machine dials it, always with a key of its own.
         tcp.permission.check_allowed()?;
         ensure!(
@@ -660,8 +665,8 @@ impl SourceConnection {
                     self.control,
                     "source TCP listener requires the control connection"
                 );
-                let tcp = &policy.tcp;
-                tcp.permission.check_listener(key.as_deref(), token)?;
+                let tcp = &policy.transport;
+                tcp.permission.check_tcp_listener(key.as_deref(), token)?;
                 ensure!(
                     (*port_lo, *port_hi) == (tcp.port_lo, tcp.port_hi)
                         && congestion_control == &tcp.congestion_control
@@ -673,6 +678,20 @@ impl SourceConnection {
                     "approved source TCP listener already started"
                 );
                 state.tcp_listener_started = true;
+            }
+            Request::UdpListen { .. } => {
+                let transport = &policy.transport;
+                transport.permission.check_udp_listener(
+                    request,
+                    self.control,
+                    (transport.port_lo, transport.port_hi),
+                    policy.send_rate,
+                )?;
+                ensure!(
+                    !state.udp_listener_started,
+                    "approved source UDP listener already started"
+                );
+                state.udp_listener_started = true;
             }
             Request::CreateSendBudget { rate, gently } => {
                 ensure!(

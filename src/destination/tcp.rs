@@ -1,8 +1,89 @@
-//! TCP workers dialed by the receiving laptop. SSH carries setup and retains
+//! TCP and UDP workers dialed by the receiving laptop. SSH carries setup and retains
 //! each worker's cancellation channel, but carries no worker file data.
 use super::*;
 use crate::conn::{TcpCandidate, TcpInfo};
 use std::net::Shutdown;
+use syq_proto::udp;
+
+type SshAddresses = (std::net::IpAddr, std::net::IpAddr);
+
+fn peer_path(directory: &Path, registration: &Registration) -> Result<PathBuf> {
+    let binding = ssh_auth::registration_binding(registration)?;
+    Ok(directory.join(format!("{binding}.udp")))
+}
+
+pub(super) fn record_peer(
+    directory: &Path,
+    registration: &Registration,
+) -> Result<(PathBuf, (u64, u64))> {
+    let ssh = crate::server::ssh_addresses().context("no SSH addresses")?;
+    let path = peer_path(directory, registration)?;
+    crate::state_file::write_atomic(
+        &path,
+        &serde_json::to_vec(&ssh)?,
+        0o600,
+        crate::state_file::Publish::Replace,
+        crate::state_file::Durability::RenameOnly,
+    )?;
+    let meta = fs::symlink_metadata(&path)?;
+    Ok((path, (meta.dev(), meta.ino())))
+}
+
+pub(crate) fn ssh_peer(grant: &str) -> Option<SshAddresses> {
+    let registration = decode_route(grant).ok()?.registration;
+    let path = peer_path(&existing_registry()?, &registration).ok()?;
+    let bytes =
+        crate::delegation::read_private_regular(&path, "receiving SSH addresses", 128).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Sent back over the already authenticated approval channel. The laptop
+/// chooses the secret, so two requests cannot make it reuse a UDP key.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct UdpOffer {
+    pub(crate) secret: [u8; udp::SECRET_LEN],
+    pub(crate) client_port: Option<u16>,
+    pub(crate) sending: bool,
+}
+
+impl std::fmt::Debug for UdpOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpOffer").finish_non_exhaustive()
+    }
+}
+
+pub(super) struct UdpProbe {
+    pub(super) offer: UdpOffer,
+    sockets: Vec<std::net::UdpSocket>,
+}
+
+impl UdpProbe {
+    pub(super) fn new(sending: bool) -> Self {
+        let (client_port, sockets) = udp::bind(0, 0, false)
+            .map(|(port, sockets)| (Some(port), sockets))
+            .unwrap_or_default();
+        let mut secret = [0; udp::SECRET_LEN];
+        getrandom::fill(&mut secret).expect("system random source");
+        Self {
+            offer: UdpOffer {
+                secret,
+                client_port,
+                sending,
+            },
+            sockets,
+        }
+    }
+}
+
+pub(crate) fn udp_offer(grant: &str) -> Result<Option<UdpOffer>> {
+    Ok(decode_route(grant)?.udp)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Probed {
+    pub(crate) candidates: Vec<TcpCandidate>,
+    pub(crate) udp: Option<udp::Route>,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProbeRequest {
@@ -14,12 +95,17 @@ pub(super) struct ProbeRequest {
     /// How long the receiving machine waits for an address to answer, from
     /// the coordinator's measured round trip.
     wait_ms: u64,
+    udp: Option<(u16, Duration)>,
+    #[cfg(debug_assertions)]
+    #[serde(default)]
+    force_udp: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct OpenRequest {
     token: String,
     key: Vec<u8>,
+    udp: bool,
 }
 
 pub(crate) fn probe(
@@ -29,7 +115,8 @@ pub(crate) fn probe(
     advertised: Vec<(String, u32)>,
     congestion_control: Option<String>,
     wait: Duration,
-) -> Result<Vec<TcpCandidate>> {
+    udp: Option<(u16, Duration)>,
+) -> Result<Probed> {
     let route = decode_route(grant)?;
     let (_, reply) = exchange(
         &route.registration,
@@ -40,6 +127,9 @@ pub(crate) fn probe(
             advertised,
             congestion_control,
             wait_ms: wait.as_millis() as u64,
+            udp,
+            #[cfg(debug_assertions)]
+            force_udp: std::env::var_os("SYQ_TEST_UDP").is_some(),
         }),
         START_TIMEOUT,
         None,
@@ -52,12 +142,17 @@ pub(crate) fn probe(
 }
 
 pub(crate) fn open(grant: &str, key: Vec<u8>) -> Result<UnixStream> {
+    open_worker(grant, key, false)
+}
+
+pub(crate) fn open_worker(grant: &str, key: Vec<u8>, udp: bool) -> Result<UnixStream> {
     let route = decode_route(grant)?;
     let (stream, reply) = exchange(
         &route.registration,
         Message::TcpOpen(OpenRequest {
             token: route.token,
             key,
+            udp,
         }),
         START_TIMEOUT,
         None,
@@ -81,11 +176,14 @@ impl Receiver {
             }
             session.authority.clone()
         };
-        if request.port == 0
-            || (request.ports != (0, 0)
-                && !(request.ports.0..=request.ports.1).contains(&request.port))
-        {
+        if !crate::conn::is_requested_port(request.port, request.ports) {
             bail!("reverse TCP port is outside the approved range");
+        }
+        if let Some((port, _)) = request.udp {
+            anyhow::ensure!(
+                authority.allows_udp() && crate::conn::is_requested_port(port, request.ports),
+                "reverse UDP listener was not approved"
+            );
         }
         // Reuse the approved transport constraints and one-listener allowance.
         match &authority {
@@ -109,22 +207,48 @@ impl Receiver {
         // The coordinator measured the round trip between the two machines.
         let wait = Duration::from_millis(request.wait_ms)
             .clamp(crate::conn::TCP_PROBE_FLOOR, crate::conn::TCP_PROBE_CEILING);
-        let candidates = self
-            .tcp_peer
-            .probe_tcp_addresses(request.advertised, request.port, wait)?
-            .candidates;
-        // Use the ordinary speed selection on both peers. This temporary spec
-        // has no helper or control connection and performs no filesystem work.
-        let selected = crate::conn::select_tcp_candidates(candidates);
+        // The TCP check above consumes the one probe allowance for both
+        // transports. Each sees exactly the same filtered server addresses.
+        let probe = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&request.token)
+            .context("transfer ended during setup")?
+            .udp
+            .take();
+        let udp = request.udp.zip(probe).map(|((port, round_trip), probe)| {
+            let listener = self.tcp_peer.udp_listener_at(
+                port,
+                request.ports,
+                probe.offer.secret.to_vec(),
+                probe.sockets,
+                round_trip.min(crate::conn::TCP_PROBE_CEILING),
+            );
+            #[cfg(debug_assertions)]
+            if request.force_udp {
+                return listener.for_test();
+            }
+            listener
+        });
+        let probed =
+            self.tcp_peer
+                .probe_tcp_addresses(request.advertised, request.port, wait, udp)?;
+        let selected = crate::conn::select_tcp_candidates(probed.candidates);
+        let udp = probed.udp.and_then(|route| route.reverse_client());
         let addrs = selected
             .iter()
             .filter(|c| c.selected)
             .map(|c| c.address.clone())
             .collect::<Vec<_>>();
-        if addrs.is_empty() {
+        let reply = Reply::TcpProbed(Probed {
+            candidates: selected,
+            udp: udp.as_ref().map(|(_, route)| *route),
+        });
+        if addrs.is_empty() && udp.is_none() {
             // Nothing reached: say so as an ordinary result, so that the
             // coordinator reports the fallback as it does for any route.
-            return write_message(&mut stream, &Reply::TcpProbed(selected));
+            return write_message(&mut stream, &reply);
         }
         let info = TcpInfo {
             pacing: None,
@@ -138,7 +262,7 @@ impl Receiver {
             failure: None,
             next: Default::default(),
             tested: Default::default(),
-            udp: None,
+            udp: udp.map(|(client, _)| client),
         };
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions
@@ -149,7 +273,7 @@ impl Receiver {
         }
         session.tcp = Some(info);
         drop(sessions);
-        write_message(&mut stream, &Reply::TcpProbed(selected))
+        write_message(&mut stream, &reply)
     }
 
     pub(super) fn open_tcp(&self, request: OpenRequest, mut channel: TrackedStream) -> Result<()> {
@@ -173,6 +297,16 @@ impl Receiver {
             let tracked = session.channels.track(channel.try_clone()?)?;
             (session.authority.clone(), info, permit, tracked)
         };
+        if request.udp {
+            let client = info.udp.as_ref().context("reverse UDP was not set up")?;
+            let stream = client.dial_reverse()?;
+            write_message(&mut channel, &Reply::Ready)?;
+            return watch_worker(
+                &channel,
+                crate::conn::DataSocket::Udp(stream.clone()),
+                |lifetime| crate::server::run_named_udp(stream, lifetime, &request.key, authority),
+            );
+        }
         let mut socket = match info.connect_socket() {
             Ok(socket) => socket,
             Err(error) if crate::conn::is_tcp_congestion_error(&error) => {
@@ -189,20 +323,29 @@ impl Receiver {
         let mut proof = vec![0; 16];
         crate::tcp_records::Cipher::new(&request.key, 0, 0).seal_in_place(&mut proof);
         socket.write_all(&proof)?;
-        let lifetime = channel.try_clone()?;
-        lifetime.set_read_timeout(None)?;
-        lifetime.set_write_timeout(None)?;
         write_message(&mut channel, &Reply::Ready)?;
-        let mut watch_channel = channel.try_clone()?;
-        let watch_socket = socket.try_clone()?;
-        let serve_channel = lifetime.try_clone()?;
-        let watcher = std::thread::spawn(move || {
-            let _ = watch_channel.read(&mut [0]);
-            let _ = watch_socket.shutdown(Shutdown::Both);
-        });
-        let result = crate::server::run_named_tcp(socket, serve_channel, &request.key, authority);
-        let _ = lifetime.shutdown(Shutdown::Both);
-        let _ = watcher.join();
-        result
+        watch_worker(&channel, socket.try_clone()?.into(), |lifetime| {
+            crate::server::run_named_tcp(socket, lifetime, &request.key, authority)
+        })
     }
+}
+
+fn watch_worker(
+    channel: &TrackedStream,
+    watch_socket: crate::conn::DataSocket,
+    serve: impl FnOnce(UnixStream) -> Result<()>,
+) -> Result<()> {
+    let lifetime = channel.try_clone()?;
+    lifetime.set_read_timeout(None)?;
+    lifetime.set_write_timeout(None)?;
+    let mut watch_channel = channel.try_clone()?;
+    let serve_channel = lifetime.try_clone()?;
+    let watcher = std::thread::spawn(move || {
+        let _ = watch_channel.read(&mut [0]);
+        watch_socket.shutdown();
+    });
+    let result = serve(serve_channel);
+    let _ = lifetime.shutdown(Shutdown::Both);
+    let _ = watcher.join();
+    result
 }

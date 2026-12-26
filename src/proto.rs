@@ -1379,7 +1379,7 @@ pub(crate) enum WireRequest<Data> {
     /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
     /// The client is going to ask for the listener from its `client_port`, which
     /// the server has its own firewall let in. The other fields are as for
-    /// `TcpListen`. Signed copies may not.
+    /// `TcpListen`. Restricted copies check both against the approved command.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,

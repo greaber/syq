@@ -20,31 +20,30 @@ pub(super) fn listen(
     loopback_only: bool,
     debug: bool,
     send_rate: Option<u64>,
+    checker: Option<Checker>,
     descriptor_session: DescriptorSessionSlot,
 ) -> Result<u16> {
     if secret.len() != udp::SECRET_LEN {
         bail!("invalid UDP secret");
     }
-    let pacing = send_rate
-        .map(|rate| {
-            descriptor_session
-                .send_budget(rate)
-                .map(|(budget, _)| budget)
-        })
-        .transpose()?;
+    let pacing = listener_budget(send_rate, checker.as_ref(), &descriptor_session)?;
     #[cfg(debug_assertions)]
     let loopback_only = loopback_only || std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
     let (port, listeners) = udp::bind(ports.0, ports.1, loopback_only)
         .with_context(|| format!("no free UDP port in {}-{}", ports.0, ports.1))?;
     #[cfg(debug_assertions)]
     protect_for_test(port);
-    if let Some((client_port, (client, here))) = client_port.zip(super::interfaces::ssh_addresses())
-    {
+    let ssh = super::interfaces::ssh_addresses();
+    if let Some((client_port, (client, here))) = client_port.zip(ssh) {
         // Without a firewall in the way, nothing depends on this.
         let _ = udp::let_in(&listeners, (client, client_port).into(), Some(here));
     }
     let live = Arc::new(AtomicU32::new(0));
-    let ended = descriptor_session.clone();
+    let restricted = checker.is_some();
+    let may_let_in = move |ip| !restricted || ssh.is_some_and(|(client, _)| client == ip);
+    let control = descriptor_session.clone();
+    let rules = checker.clone();
+    let ended = move || control.is_closed() || rules.as_ref().is_some_and(|rules| !rules.is_open());
     let accept = move |stream: udp::Stream| {
         // Only a peer that knows the secret gets this far.
         if live.fetch_add(1, Relaxed) >= MAX_LIVE_TCP_CONNECTIONS {
@@ -52,9 +51,10 @@ pub(super) fn listen(
             return false;
         }
         let (token, session, pacing) = (token.clone(), descriptor_session.clone(), pacing.clone());
+        let checker = checker.clone();
         let served = live.clone();
         let started = std::thread::Builder::new().spawn(move || {
-            if let Err(error) = serve_connection(stream, token, session, pacing) {
+            if let Err(error) = serve_connection(stream, token, session, pacing, checker) {
                 if debug {
                     crate::output::diagnostic!("syq server (udp): {error:#}");
                 }
@@ -66,7 +66,7 @@ pub(super) fn listen(
         }
         started.is_ok()
     };
-    udp::serve(listeners, secret, accept, move || ended.is_closed())
+    udp::serve_with_policy(listeners, secret, may_let_in, None, accept, ended)
         .context("start the UDP listener")?;
     Ok(port)
 }
@@ -75,7 +75,7 @@ pub(super) fn listen(
 /// and optionally how many ports it does not let in, as if a router at the
 /// client's end had changed them.
 #[cfg(debug_assertions)]
-fn protect_for_test(port: u16) {
+pub(crate) fn protect_for_test(port: u16) {
     let Ok(firewall) = std::env::var("SYQ_TEST_UDP_FIREWALL") else {
         return;
     };
@@ -89,6 +89,7 @@ fn serve_connection(
     token: Vec<u8>,
     descriptor_session: DescriptorSessionSlot,
     pacing: Option<Arc<crate::bwlimit::transport::Budget>>,
+    checker: Option<Checker>,
 ) -> Result<()> {
     stream.set_read_deadline(Some(Instant::now() + Duration::from_secs(10)));
     let handshake_pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -97,12 +98,17 @@ fn serve_connection(
         Some(budget) => {
             let session = descriptor_session.clone();
             let stream = stream.clone();
+            let rules = checker.clone();
             stream.send_once();
             Box::new(crate::bwlimit::transport::PacedWriter {
                 inner: writer,
                 budget,
                 unpaced: Some(handshake_pending.clone()),
-                stopped: move || session.is_closed() || stream.is_closed(),
+                stopped: move || {
+                    session.is_closed()
+                        || stream.is_closed()
+                        || rules.as_ref().is_some_and(|rules| !rules.is_open())
+                },
             })
         }
         None => Box::new(writer),
@@ -114,7 +120,7 @@ fn serve_connection(
             expect_token: Some(token),
             data_socket: Some(DataSocket::Udp(stream)),
             handshake_pending: Some(handshake_pending),
-            allow_tcp: true,
+            checker,
             ..ServeSession::new(descriptor_session)
         },
     )

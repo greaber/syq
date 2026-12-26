@@ -196,6 +196,7 @@ pub(crate) struct CopyRequest {
 pub(crate) struct Approved {
     /// What the copy's control, once, and then its workers name to open.
     pub token: String,
+    udp: Option<tcp::UdpOffer>,
     pub destination: Vec<u8>,
     /// The approving machine's own deletion limit for this copy, when it has
     /// one. Both machines run the same build.
@@ -262,7 +263,7 @@ enum Message {
 enum Reply {
     RetryableError(String),
     Signed(Box<forward::Issued>),
-    TcpProbed(Vec<crate::conn::TcpCandidate>),
+    TcpProbed(tcp::Probed),
     TcpCongestionRejected(String),
     Ready,
     // From a registration that takes over a name (`--take-over`): logged
@@ -286,6 +287,7 @@ struct Registration {
 #[derive(Serialize, Deserialize)]
 struct Route {
     registration: Registration,
+    udp: Option<tcp::UdpOffer>,
     token: String,
 }
 
@@ -606,24 +608,24 @@ fn private_directory(name: &str) -> Result<PathBuf> {
     )?;
     Ok(path)
 }
+fn existing_registry() -> Option<PathBuf> {
+    let directory = PathBuf::from(std::env::var_os("HOME")?).join(".syq-destinations-v3");
+    crate::state_file::open_private_dir(
+        &directory,
+        "destination registry",
+        false,
+        crate::state_file::DirRule::Exact0700,
+    )
+    .ok()??;
+    Some(directory)
+}
+
 /// Completion only lists local names; it never creates state or asks a laptop
 /// for file listings without a transfer approval.
 pub(crate) fn registered_names() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(directory) = existing_registry() else {
         return Vec::new();
     };
-    let directory = PathBuf::from(home).join(".syq-destinations-v3");
-    if !matches!(
-        crate::state_file::open_private_dir(
-            &directory,
-            "destination registry",
-            false,
-            crate::state_file::DirRule::Exact0700,
-        ),
-        Ok(Some(_))
-    ) {
-        return Vec::new();
-    }
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -1133,6 +1135,7 @@ fn apply_to_named(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Route {
             registration,
             token: approved.token,
+            udp: approved.udp,
         })?)
     ));
     Ok(())
@@ -1246,6 +1249,7 @@ fn decode_route(grant: &str) -> Result<Route> {
 }
 
 struct Session {
+    udp: Option<tcp::UdpProbe>,
     tcp: Option<crate::conn::TcpInfo>,
     /// What the approved copy may do here.
     authority: crate::restricted::Checker,
@@ -2119,10 +2123,11 @@ struct RegistrationGuard {
     socket: PathBuf,
     socket_identity: (u64, u64),
     record: Option<(PathBuf, (u64, u64))>,
+    peer: Option<(PathBuf, (u64, u64))>,
 }
 impl Drop for RegistrationGuard {
     fn drop(&mut self) {
-        if let Some((path, identity)) = &self.record {
+        for (path, identity) in self.record.iter().chain(&self.peer) {
             if fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == *identity) {
                 let _ = fs::remove_file(path);
             }
@@ -2186,6 +2191,7 @@ fn register_inner(
         socket: socket.into(),
         socket_identity: (metadata.dev(), metadata.ino()),
         record: None,
+        peer: None,
     };
     let registration = Registration {
         version: REGISTRATION_VERSION,
@@ -2244,6 +2250,11 @@ fn register_inner(
         _ => identity::verify_receiver(name, &registration, owner.as_deref())?,
     };
     identity::claim(&directory, name, &public_key)?;
+    // The shell that later starts a copy may use another SSH login (or
+    // none). Keep this login's addresses with the live registration, apart
+    // from the registration format shared with other builds. A missing
+    // record costs only the attempt to get past a firewall.
+    guard.peer = tcp::record_peer(&directory, &registration).ok();
     let path = directory.join(format!("{name}.json"));
     crate::state_file::write_atomic(
         &path,

@@ -22,6 +22,7 @@ pub(super) struct AuthorityState {
     pub(super) next_reservation_hold: u64,
     pub(super) live_connections: u16,
     pub(super) tcp_listener_started: bool,
+    pub(super) udp_listener_started: bool,
     /// Files this grant's results stream is writing that have not been
     /// published yet: reported as unfinished if the copy ends without them.
     pub(super) file_lifecycles: HashMap<(Vec<u8>, proto::CopyId), FileLifecycle>,
@@ -646,7 +647,7 @@ fn reject_protected_ancestry(
 }
 
 /// Shared capability inherited by the authorized SSH control process and all
-/// of its token-authenticated TCP workers. HostA may choose protocol messages,
+/// of its token-authenticated workers. HostA may choose protocol messages,
 /// but it cannot remove or replace this receiver-side authority.
 pub(crate) struct RestrictedAuthority {
     /// The confinement root (or a receiving machine's container), opened once
@@ -1023,6 +1024,7 @@ impl RestrictedAuthority {
                 next_reservation_hold: 0,
                 live_connections: 0,
                 tcp_listener_started: false,
+                udp_listener_started: false,
                 file_lifecycles: HashMap::new(),
                 in_flight: 0,
                 results_closing: false,
@@ -3497,7 +3499,19 @@ impl RestrictedAuthority {
             }
 
             Request::UdpListen { .. } => {
-                bail!("a signed grant does not authorize data connections over UDP");
+                let options = &self.rules.copy.options;
+                self.rules.transport.check_udp_listener(
+                    request,
+                    over_ssh,
+                    (options.tcp_port_lo, options.tcp_port_hi),
+                    None,
+                )?;
+                let mut state = self.state.lock().unwrap();
+                anyhow::ensure!(
+                    !state.udp_listener_started,
+                    "signed grant permits only one UDP listener"
+                );
+                state.udp_listener_started = true;
             }
             Request::TcpListen {
                 key,
@@ -3514,7 +3528,9 @@ impl RestrictedAuthority {
                 if !over_ssh {
                     bail!("TCP listener request is allowed only on the signed control connection");
                 }
-                self.rules.tcp.check_listener(key.as_deref(), token)?;
+                self.rules
+                    .transport
+                    .check_tcp_listener(key.as_deref(), token)?;
                 if (*port_lo, *port_hi)
                     != (
                         self.rules.copy.options.tcp_port_lo,

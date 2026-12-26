@@ -4915,8 +4915,9 @@ impl RemoteSpec {
         advertised: Vec<(String, u32)>,
         port: u16,
         wait: std::time::Duration,
+        udp: Option<udp::UdpListener>,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?.0, port, wait, true, None)
+        probe_candidates(self.route_candidates(advertised)?.0, port, wait, true, udp)
     }
 
     /// The addresses to probe, best first, and where SSH connects, which is one
@@ -5136,14 +5137,11 @@ impl RemoteSpec {
                 bail!("injected TCP worker connection failure");
             }
         }
-        if let Some(reverse) = &info.reverse {
-            let pacing = info.pacing.as_ref();
-            return self
-                .connect_reverse_tcp(reverse, pacing, wanted.compress, wanted.role)
-                .map(Some);
-        }
         if let Some(conn) = self.try_tcp_instead_of_udp(info, &wanted)? {
             return Ok(Some(conn));
+        }
+        if let Some(reverse) = &info.reverse {
+            return self.connect_reverse(reverse, info, wanted);
         }
         let over_udp = self.try_udp(info, false, &wanted)?;
         if over_udp.is_some() || info.lacks_tcp() {
@@ -6130,7 +6128,7 @@ fn collect_probe_results(
 }
 
 /// Whether a listener that may use the `requested` ports can have this one.
-fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
+pub(crate) fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
     // (0, 0) asks the operating system to allocate an ephemeral port.
     port != 0 && (requested == (0, 0) || (requested.0..=requested.1).contains(&port))
 }
@@ -6184,7 +6182,7 @@ pub struct TcpInfo {
 impl TcpInfo {
     /// Whether data goes over SSH if it does not go over UDP.
     fn lacks_tcp(&self) -> bool {
-        self.addrs.is_empty() && self.reverse.is_none()
+        self.addrs.is_empty()
     }
 
     /// Whether data takes a UDP path instead.

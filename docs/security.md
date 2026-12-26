@@ -222,9 +222,13 @@ authentication token. Use it only on a network you trust. A restricted
 receiver accepts unencrypted TCP only when the signed command passes
 `--no-tcp-encryption`; someone on the network can then change what the copy
 writes, within what the command allows. Copies to and from your laptop through
-a receiving connection always encrypt their data. When the command you signed
-or approved passes `--no-tcp`, neither a restricted receiver nor your laptop
-sets up TCP for the copy. Neither of them ever uses UDP.
+a receiving connection always encrypt their data.
+
+Restricted copies can use encrypted UDP in either direction. Each connection
+uses the same permissions and counts toward the same limits as it would over
+TCP or SSH. Pass `--no-udp` in the command you sign or approve to keep data off
+UDP, or `--no-tcp` to keep it on SSH. Choosing TCP congestion control also keeps
+data off UDP.
 
 For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
@@ -234,7 +238,10 @@ loopback when the server's SSH address is your own machine.
 If a server's firewall lets in only SSH, syq can still use UDP. Syq on the server
 first sends tiny packets towards the address your SSH connection comes from, so
 the firewall lets in what comes back from there, for the copy's own ports only.
-That takes an SSH login that can run syq on the server.
+For a restricted copy, syq sends these packets only toward the address seen
+on the copy's SSH login. For a receiving connection, it uses the laptop's
+address on that connection, even if you start the copy in another shell.
+If syq doesn't know that address, it can still use a reachable UDP port.
 [When only SSH is open](server-tuning.md#when-only-ssh-is-open) says how to turn
 this off or prevent it.
 

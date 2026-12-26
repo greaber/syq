@@ -55,6 +55,7 @@ pub(super) static MOVED: [std::sync::atomic::AtomicUsize; 2] =
 /// The server's part: where new connections arrive and what to do with them.
 pub(super) struct Accepting {
     pub(super) listeners: Vec<UdpSocket>,
+    pub(super) may_let_in: Box<dyn Fn(std::net::IpAddr) -> bool + Send>,
     /// Takes a new connection, or returns false when there are too many.
     pub(super) accept: Box<dyn FnMut(Stream) -> bool + Send>,
     pub(super) stopped: Box<dyn Fn() -> bool + Send>,
@@ -634,6 +635,13 @@ impl Reactor {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
         for (port, from) in callers {
+            if !self
+                .accepting
+                .as_ref()
+                .is_some_and(|server| (server.may_let_in)(from.address.ip()))
+            {
+                continue;
+            }
             let address = SocketAddr::new(from.address.ip(), port);
             let _ = socket::let_in(socket, &Peer { address, ..from });
         }
@@ -920,6 +928,7 @@ mod tests {
         let stopped = |unasked_since| {
             let accepting = Accepting {
                 listeners: Vec::new(),
+                may_let_in: Box::new(|_| true),
                 accept: Box::new(|_| true),
                 stopped: Box::new(|| false),
                 unasked_since,

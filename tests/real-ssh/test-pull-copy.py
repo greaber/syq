@@ -99,7 +99,7 @@ def main():
         attempts = {}
 
         def command(name, extra=(), source="data", binary="syq", tcp=False, path=None,
-                    account="destination"):
+                    account="destination", udp=False):
             attempts[name] = attempts.get(name, 0) + 1
             argv = [binary, "cp", "--from", account, path or files + "/" + source,
                     "--as", into + "/" + name, "--auth-from", "auto", "--no-progress",
@@ -108,7 +108,8 @@ def main():
             # The requesting server has no credentials of its own for the
             # source: the entry key the runner hands it is all it uses.
             return ('test -z "${SSH_AUTH_SOCK:-}" && test ! -e ~/.ssh/id_ed25519 && exec timeout 120 env '
-                    + ("SYQ_TEST_REQUIRE_TCP=1 " if tcp else "") + shlex.join(argv))
+                    + ("SYQ_TEST_REQUIRE_TCP=1 " if tcp else "")
+                    + ("SYQ_TEST_UDP=1 " if udp else "") + shlex.join(argv))
 
         def results(name):
             return [json.loads(line) for line in remote("source", "cat " + shlex.quote(
@@ -213,9 +214,18 @@ def main():
                 finish(process, output)
             copied(name)
 
+        print("case: the restricted source sends over encrypted UDP through its firewall", flush=True)
+        ports = os.environ["SYQ_REAL_SSH_GUARDED_PORTS"].replace(":", "-")
+        with running(command("udp", ("--tcp-ports", ports, "-vv", "--stats",
+                                     "--resource-limits", "bandwidth=8M"), udp=True)) as (process, output):
+            decide()
+            text = finish(process, output)
+            assert "past a firewall that lets in only answers" in text and "udp packets sent again:" in text, text
+        copied("udp")
+
         print("case: blocked TCP falls back to SSH", flush=True)
         blocked = os.environ["SYQ_REAL_SSH_BLOCKED_TCP_PORT"]
-        with running(command("blocked", ("--tcp-ports", f"{blocked}-{blocked}"))) as (process, output):
+        with running(command("blocked", ("--no-udp", "--tcp-ports", f"{blocked}-{blocked}"))) as (process, output):
             decide()
             finish(process, output)
         copied("blocked")

@@ -3029,7 +3029,7 @@ printf 'case: destination firewall triggers automatic TCP fallback to SSH\n'
 continue_after_receiving
 make_tree source /tmp/syq-real-ssh/firewall-source firewall
 syq cp --no-progress --performance-tuning workers=2 --copy-metadata=permissions \
-    --tcp-ports "$blocked_tcp_port-$blocked_tcp_port" \
+    --no-udp --tcp-ports "$blocked_tcp_port-$blocked_tcp_port" \
     --from source --srcs-in /tmp/syq-real-ssh/firewall-source \
     --to destination --into /tmp/syq-real-ssh/firewall-destination \
     2>/tmp/syq-real-ssh-firewall.stderr

@@ -34,20 +34,21 @@ before = sorted(str(path.relative_to(fixture)) for path in fixture.rglob("*"))
 server = run("ssh", "source", "mktemp -d /tmp/syq-send-destination.XXXXXX").strip()
 
 
-def server_command(arguments, tcp):
+def server_command(arguments, tcp, udp=False):
     # No agent and no key on the server: only the laptop's approval lets this work.
     return ('test -z "${SSH_AUTH_SOCK:-}" && test ! -e ~/.ssh/id_ed25519 && exec env '
-            + ("SYQ_TEST_REQUIRE_TCP=1 " if tcp else "") + shlex.join(arguments))
+            + ("SYQ_TEST_UDP=1 SYQ_TEST_UDP_FIREWALL=5000 " if udp else
+               "SYQ_TEST_REQUIRE_TCP=1 " if tcp else "") + shlex.join(arguments))
 
 
 def copy(sources, into, *, allow=True, success=True, tcp=True, extra=(), binary="syq",
-         prompt=True):
+         prompt=True, udp=False):
     arguments = [binary, "cp", "--from", "@laptop", *sources, "--into", server + "/" + into,
                  "--performance-tuning", "workers=2", *extra]
     if not tcp:
         arguments.append("--no-tcp")
     with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(["ssh", "source", server_command(arguments, tcp)],
+        process = subprocess.Popen(["ssh", "source", server_command(arguments, tcp, udp)],
                                    stdout=output, stderr=output, start_new_session=True)
         try:
             request = None
@@ -99,6 +100,18 @@ for tcp in [True, False]:
         == "clusters: []\n"
     assert run("ssh", "source", "readlink " + shlex.quote(server + "/" + label + "/.kube/link")) \
         .strip() == "config"
+
+print("case: both directions use the registration's SSH peer for UDP", flush=True)
+_, text = copy(["send-fixture/.kube"], "udp", udp=True, extra=["-vv", "--stats"])
+assert "past a firewall that lets in only answers" in text and "udp packets sent again:" in text, text
+assert server_digest("udp/.kube/cache/large") == hashlib.sha256(large).hexdigest()
+arguments = ["syq", "cp", "-vv", "--stats", server + "/udp/.kube/cache/large", "--to", "@laptop",
+             "--as", "returned-udp"]
+result = subprocess.run(["ssh", "source", "unset SSH_CONNECTION; " + server_command(arguments, False, True)],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+assert result.returncode == 0 and "past a firewall that lets in only answers" in result.stdout, result.stdout
+assert "udp packets sent again:" in result.stdout, result.stdout
+assert (receive_root / "returned-udp").read_bytes() == large
 
 print("case: the laptop paces a capped copy on the bytes it sends", flush=True)
 paced = receive_root / "send-paced"

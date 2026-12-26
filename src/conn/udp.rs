@@ -36,7 +36,7 @@ pub(super) struct RequestedUdp {
 }
 
 /// Where a UDP listener is, and the secret it shares with this copy.
-pub(super) struct UdpListener {
+pub(crate) struct UdpListener {
     port: u16,
     /// Those it could have had.
     ports: (u16, u16),
@@ -64,6 +64,12 @@ pub(super) struct UdpListener {
 }
 
 impl UdpListener {
+    #[cfg(debug_assertions)]
+    pub(crate) fn for_test(mut self) -> Self {
+        self.shortest = Duration::ZERO;
+        self
+    }
+
     /// Ask at the server's `addresses` whether UDP gets through, unless they
     /// are too near to use it, or something else was faster lately.
     pub(super) fn probe(
@@ -109,7 +115,7 @@ impl UdpListener {
 
     /// Whether this is a test that needs the answer, however busy the machine is.
     fn answers_in_test(&self) -> bool {
-        let answers = forced().is_some_and(|how| how != "impatient");
+        let answers = forced().is_none_or(|how| how != "impatient");
         self.shortest.is_zero() && answers && !blocked()
     }
 
@@ -221,6 +227,8 @@ pub(super) enum Choice {
         Option<Arc<udp::Probes>>,
         Option<Arc<udp::Client>>,
     ),
+    /// The receiving machine chose this route and dials it itself.
+    Reverse(udp::Route),
     /// It answers, but over a short path.
     Near(udp::Route),
     /// Something else was faster lately.
@@ -240,6 +248,39 @@ enum Trouble {
 }
 
 impl UdpRoute {
+    /// The receiving machine finishes the selection before reporting it.
+    /// It keeps the sockets and the secret. Only the coordinator has workers
+    /// that can decide to switch back to TCP.
+    pub(crate) fn reverse_client(self) -> Option<(Arc<Self>, udp::Route)> {
+        self.wait_for_answer();
+        self.choose(Instant::now(), true);
+        let selected = match *self.choice.lock().unwrap() {
+            Choice::Udp(route, ..) => route,
+            _ => return None,
+        };
+        Some((Arc::new(self), selected))
+    }
+
+    pub(crate) fn dial_reverse(self: &Arc<Self>) -> Result<udp::Stream> {
+        let (client, _) = self.client(true).context("open receiving UDP client")?;
+        Ok(client.connect()?)
+    }
+
+    pub(super) fn reverse(
+        mut listener: UdpListener,
+        route: udp::Route,
+        tcp: bool,
+        slow: SlowUdp,
+    ) -> Self {
+        let instead = if tcp {
+            Instead::Tcp(Vec::new())
+        } else {
+            Instead::Ssh(Vec::new())
+        };
+        listener.slow = slow;
+        Self::with(listener, instead, Choice::Reverse(route))
+    }
+
     /// A route to the first of `addresses` that answers the probes, if those are
     /// the `choice`. They all accept TCP connections. `probed` is when the probes
     /// began, and how long the first of those took.
@@ -350,7 +391,7 @@ impl UdpRoute {
         };
         match &*self.choice.lock().unwrap() {
             Choice::Open(_) => format!("UDP port {port}: no answer yet"),
-            Choice::Udp(route, ..) => answered(route),
+            Choice::Udp(route, ..) | Choice::Reverse(route) => answered(route),
             Choice::Near(route) => {
                 let shortest = self.listener.shortest.as_millis();
                 format!("{}; used from {shortest} ms on", answered(route))
@@ -363,7 +404,10 @@ impl UdpRoute {
     /// Whether the path is known to work, and the other way not to be faster.
     pub(super) fn works(&self) -> bool {
         self.choose(Instant::now(), false);
-        let works = matches!(*self.choice.lock().unwrap(), Choice::Udp(..));
+        let works = matches!(
+            *self.choice.lock().unwrap(),
+            Choice::Udp(..) | Choice::Reverse(_)
+        );
         works && !self.comparison.is_udp_ruled_out()
     }
 
@@ -423,7 +467,9 @@ impl UdpRoute {
         role: &ConnectionRole,
         setups: Option<&Arc<WorkerSetups>>,
     ) {
-        let Some(setups) = setups.filter(|_| spec.can_share_login()) else {
+        let Some(setups) = setups.filter(|_| {
+            spec.can_share_login() || crate::destination::is_named(&spec.restricted_grant)
+        }) else {
             return;
         };
         self.login.get_or_init(|| {
@@ -484,6 +530,42 @@ impl UdpRoute {
         }
     }
 
+    /// Workers live on the coordinator even when it is the listener.
+    pub(super) fn reverse_comparison(self: &Arc<Self>) -> Box<dyn Fn() + Send + Sync> {
+        let Choice::Reverse(route) = *self.choice.lock().unwrap() else {
+            unreachable!("receiving machine dials the UDP route")
+        };
+        Box::new(self.when_held_back(route.round_trip.min(TCP_PROBE_CEILING)))
+    }
+
+    fn when_held_back(self: &Arc<Self>, round_trip: Duration) -> impl Fn() + Send + Sync + 'static {
+        let (copy, opened) = (Arc::downgrade(self), Instant::now());
+        // A copy with no login that it can share stays with UDP.
+        let held_back = move || {
+            let copy = Weak::upgrade(&copy);
+            if let Some(copy) = copy.filter(|copy| {
+                (matches!(copy.instead, Instead::Tcp(_)) || copy.login.get().is_some())
+                    && copy.comparison.begins()
+            }) {
+                let compare = std::thread::Builder::new().name("syq-udp-or-tcp".into());
+                let _ = compare.spawn(move || copy.compare(opened, round_trip));
+            }
+        };
+        if decided_by_test().is_some() {
+            let (copy, seem_held_back) = (Arc::downgrade(self), held_back.clone());
+            std::thread::spawn(move || {
+                while let Some(copy) = Weak::upgrade(&copy) {
+                    if copy.comparison.is_busy() {
+                        seem_held_back();
+                    }
+                    drop(copy);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+        held_back
+    }
+
     /// What to open a connection with. `last` is set once a TCP connection is
     /// ready to carry the data. If no probe has been answered by then, the
     /// whole copy uses TCP: connections over TCP would get little done next to
@@ -513,29 +595,7 @@ impl UdpRoute {
                 let connects = |to| TcpStream::connect_timeout(to, HELLO_WAIT).is_ok();
                 addresses.is_empty() || addresses.iter().any(connects)
             };
-            let (copy, opened) = (Arc::downgrade(self), Instant::now());
-            let round_trip = route.round_trip;
-            // A copy with no login that it can share stays with UDP.
-            let can_try = matches!(self.instead, Instead::Tcp(_)) || self.login.get().is_some();
-            let held_back = move || {
-                let copy = Weak::upgrade(&copy);
-                if let Some(copy) = copy.filter(|copy| can_try && copy.comparison.begins()) {
-                    let compare = std::thread::Builder::new().name("syq-udp-or-tcp".into());
-                    let _ = compare.spawn(move || copy.compare(opened, round_trip));
-                }
-            };
-            if decided_by_test().is_some() {
-                let (copy, seem_held_back) = (Arc::downgrade(self), held_back.clone());
-                std::thread::spawn(move || {
-                    while let Some(copy) = Weak::upgrade(&copy) {
-                        if copy.comparison.is_busy() {
-                            seem_held_back();
-                        }
-                        drop(copy);
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                });
-            }
+            let held_back = self.when_held_back(route.round_trip);
             let doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
             let secret = &self.listener.secret;
             match udp::Client::new(*route, secret, doorbell, tcp_works, held_back) {
@@ -777,9 +837,15 @@ fn blocked() -> bool {
 }
 
 impl RemoteSpec {
-    /// Ask for a UDP listener too, where UDP could carry the data: not for a
-    /// signed copy, whose grant names TCP only, nor when the user chose TCP or
-    /// how it should be used.
+    /// A named copy measures the control round trip before binding its sockets.
+    pub(super) fn try_reverse_udp(&self, round_trip: Duration) -> bool {
+        self.no_udp_option.is_some()
+            && !refused()
+            && (forced().is_some() || round_trip >= LONG_ROUND_TRIP)
+    }
+
+    /// Ask for a UDP listener too unless the user chose TCP or how it should
+    /// be used. A restricted server independently checks the signed choices.
     pub(super) fn request_udp_listener(
         &self,
         ctl: &mut dyn Conn,
@@ -792,7 +858,6 @@ impl RemoteSpec {
         if self.no_udp_option.is_none()
             || plain
             || congestion_control.is_some()
-            || self.restricted_grant.is_some()
             || self.local_process
         {
             return Ok(None);
@@ -818,6 +883,37 @@ impl RemoteSpec {
         }))
     }
 
+    pub(crate) fn udp_listener_at(
+        &self,
+        port: u16,
+        ports: (u16, u16),
+        secret: Vec<u8>,
+        let_in: Vec<UdpSocket>,
+        round_trip: Duration,
+    ) -> UdpListener {
+        UdpListener {
+            port,
+            ports,
+            secret,
+            let_in,
+            ssh: None,
+            round_trip,
+            shortest: if forced().is_some() {
+                Duration::ZERO
+            } else if refused() {
+                Duration::MAX
+            } else {
+                LONG_ROUND_TRIP
+            },
+            way: None,
+            client: None,
+            slow: SlowUdp::default(),
+            quiet: self.quiet,
+            no_udp_option: self.no_udp_option.unwrap_or_default(),
+            label: self.label(),
+        }
+    }
+
     /// The requested listener, for a server that answers over the control
     /// connection in `round_trip`. Without a listener the copy uses TCP.
     pub(super) fn udp_listener(
@@ -840,27 +936,10 @@ impl RemoteSpec {
                     is_requested_port(port, ports),
                     "UDP listener advertised port {port} outside requested range {low}-{high}"
                 );
-                Ok(Some(UdpListener {
-                    port,
-                    ports,
-                    secret,
-                    let_in,
-                    ssh: None,
-                    round_trip,
-                    shortest: if forced().is_some() {
-                        Duration::ZERO
-                    } else if refused() {
-                        Duration::MAX
-                    } else {
-                        LONG_ROUND_TRIP
-                    },
-                    way,
-                    client,
-                    slow: SlowUdp::default(),
-                    quiet: self.quiet,
-                    no_udp_option: self.no_udp_option.unwrap_or_default(),
-                    label: self.label(),
-                }))
+                let mut listener = self.udp_listener_at(port, ports, secret, let_in, round_trip);
+                listener.way = way;
+                listener.client = client;
+                Ok(Some(listener))
             }
             Response::Err(error) => {
                 if crate::output::debug() {
@@ -914,8 +993,12 @@ impl RemoteSpec {
             turn: None,
             ..wanted.clone()
         };
-        let opened = info.connect_socket_at(info.turn(), false);
-        let opened = opened.and_then(|opened| self.open_tcp(info, opened, udp, wanted));
+        let opened = if let Some(reverse) = &info.reverse {
+            self.connect_reverse_tcp(reverse, info, wanted.compress, wanted.role)
+        } else {
+            info.connect_socket_at(info.turn(), false)
+                .and_then(|opened| self.open_tcp(info, opened, udp, wanted))
+        };
         match opened {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),

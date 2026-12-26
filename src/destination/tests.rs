@@ -735,6 +735,7 @@ fn route(registration: Registration, approved: &Approved) -> String {
             serde_json::to_vec(&Route {
                 registration,
                 token: approved.token.clone(),
+                udp: approved.udp.clone(),
             })
             .unwrap()
         )
@@ -1466,6 +1467,7 @@ fn named_requests_accept_in_place_new_and_prune_within_the_machines_limit() {
     // The sender plans against the machine's limit, or its own if lower.
     let approved = Approved {
         token: String::new(),
+        udp: None,
         destination: Vec::new(),
         max_delete: None,
     };
@@ -2463,6 +2465,101 @@ fn named_workers_refuse_mutations_before_transport_shutdown() {
 }
 
 #[test]
+fn declining_udp_still_allows_only_the_approved_tcp_probe() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let (_broker, receiver, registration, _) = broker(temp.path(), Approval::Always);
+    let (command, inputs) = requested(Path::new("source"), &["--no-compress", "--no-udp"]);
+    let approved = approve(&registration, command, inputs);
+    assert!(approved.udp.is_none());
+    let mut spec = crate::conn::RemoteSpec::local_receiver(true);
+    spec.restricted_grant = Some(route(registration, &approved));
+    let _control = spec.connect(false).unwrap();
+    let grant = spec.restricted_grant.as_deref().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probe = |udp| {
+        tcp::probe(
+            grant,
+            port,
+            (0, 0),
+            vec![("127.0.0.1".into(), 0)],
+            None,
+            crate::conn::TCP_PROBE_FLOOR,
+            udp,
+        )
+    };
+    assert!(probe(Some((port, Duration::from_millis(100)))).is_err());
+    assert!(probe(None).unwrap().candidates.iter().any(|c| c.selected));
+    assert!(tcp::open_worker(grant, vec![7; 32], true).is_err());
+    receiver.revoke_all();
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn named_udp_workers_obey_limits_and_revocation() {
+    if std::env::var_os("SYQ_TEST_UDP").is_none() {
+        // Force UDP on loopback without changing other tests' environment.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "destination::tests::named_udp_workers_obey_limits_and_revocation",
+                "--nocapture",
+            ])
+            .env("SYQ_TEST_UDP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path().join("receiving");
+    fs::create_dir(&root).unwrap();
+    let (_broker, receiver, registration, _) = broker(&root, Approval::Always);
+    let (command, inputs) = requested(
+        Path::new("source"),
+        &["--no-compress", "--resource-limits", "workers=1"],
+    );
+    let approved = approve(&registration, command, inputs);
+    let mut spec = crate::conn::RemoteSpec::local_receiver(true);
+    spec.restricted_grant = Some(route(registration, &approved));
+    spec.no_udp_option = Some("--no-udp");
+    let mut control = spec.connect(false).unwrap();
+    let pending = spec
+        .begin_tcp_setup(&mut control, false, (0, 0), None, None)
+        .unwrap();
+    spec.finish_tcp_setup(pending).unwrap();
+    assert_eq!(spec.data_transport(), crate::conn::DataTransport::Udp);
+    let endpoint = crate::conn::Endpoint::Remote(spec.clone());
+    let mut worker = endpoint
+        .connect_with_copy_capabilities(false, None, Vec::new(), false, None)
+        .unwrap();
+    let stats = worker.transport_stats().unwrap();
+    assert_eq!(
+        stats.local.unwrap().congestion_control.as_deref(),
+        Some(crate::proto::TcpSocketStats::UDP)
+    );
+    let grant = spec.restricted_grant.as_deref().unwrap();
+    assert!(tcp::open_worker(grant, vec![7; 32], true).is_err());
+    assert!(tcp::open(grant, vec![7; 32]).is_err());
+    assert!(connect(grant, false).is_err());
+    receiver.revoke_all();
+    let (closed, observed) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        assert!(matches!(
+            worker.call(Request::TransportStats),
+            Err(_) | Ok(Response::Err(_))
+        ));
+        closed.send(()).unwrap();
+    });
+    observed
+        .recv_timeout(Duration::from_secs(3))
+        .expect("revoked UDP worker did not close");
+    reader.join().unwrap();
+    assert!(tcp::open_worker(grant, vec![7; 32], true).is_err());
+    drop(control);
+}
+
+#[test]
 fn named_tcp_workers_obey_limits_and_revocation() {
     for stop_profile in [false, true] {
         let temp = crate::test_support::tempdir().unwrap();
@@ -2788,8 +2885,10 @@ fn a_named_route_probe_that_reaches_nothing_answers_with_no_route() {
         vec![("127.0.0.1".into(), 0)],
         None,
         crate::conn::TCP_PROBE_FLOOR,
+        None,
     )
-    .unwrap();
+    .unwrap()
+    .candidates;
     let elapsed = started.elapsed();
     receiver.revoke_all();
     assert!(
@@ -2825,6 +2924,7 @@ fn a_copy_sent_here_gets_tcp_only_when_its_command_allows_it() {
             vec![("127.0.0.1".into(), 0)],
             None,
             crate::conn::TCP_PROBE_FLOOR,
+            None,
         );
         let set_up = receiver.sessions.lock().unwrap()[&approved.token]
             .tcp
@@ -2838,7 +2938,7 @@ fn a_copy_sent_here_gets_tcp_only_when_its_command_allows_it() {
             );
             assert!(!set_up);
         } else {
-            let candidates = probed.unwrap();
+            let candidates = probed.unwrap().candidates;
             assert!(
                 candidates.iter().any(|candidate| candidate.selected),
                 "{candidates:?}"

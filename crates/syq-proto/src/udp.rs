@@ -192,8 +192,26 @@ pub fn serve(
     accept: impl FnMut(Stream) -> bool + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<()> {
+    serve_with_policy(listeners, secret, |_| true, None, accept, stopped)
+}
+
+/// As [`serve`], but ask `may_let_in` before sending to another port of an
+/// authenticated client. A restricted copy can tie that permission to its
+/// SSH peer without restricting ordinary replies on reachable paths.
+/// For reverse connections the listener also coordinates the copy. Give
+/// it the client's slowdown notifications and give up on a silent path
+/// so workers can reconnect over the existing SSH channel.
+pub fn serve_with_policy(
+    listeners: Vec<UdpSocket>,
+    secret: &[u8],
+    may_let_in: impl Fn(IpAddr) -> bool + Send + 'static,
+    coordinator: Option<Arc<dyn Fn() + Send + Sync>>,
+    accept: impl FnMut(Stream) -> bool + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> io::Result<()> {
     let accepting = reactor::Accepting {
         listeners,
+        may_let_in: Box::new(may_let_in),
         accept: Box::new(accept),
         stopped: Box::new(stopped),
         unasked_since: Some(socket::now()),
@@ -205,7 +223,10 @@ pub fn serve(
         None,
         engine::SMALL_SEGMENT,
         Some(accepting),
-        None,
+        coordinator.map(|held_back| reactor::Doubts {
+            give_up: Arc::new(|| true),
+            held_back,
+        }),
         None,
     )?;
     Ok(())
@@ -309,6 +330,36 @@ mod tests {
         let doorbell = probes.doorbell(&route);
         assert!(doorbell.is_some());
         Client::new(route, &SECRET, doorbell, || false, || ()).unwrap()
+    }
+
+    #[test]
+    fn a_restricted_listener_can_decline_to_open_another_firewall_port() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        protect_for_test(port, Duration::from_secs(60), 0);
+        let (known, sockets) = bind(0, 0, true).unwrap();
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let_in(&listeners, address(known), None).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Echo {
+            address: address(port),
+            stop: stop.clone(),
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        serve_with_policy(
+            listeners,
+            &SECRET,
+            move |peer| {
+                seen.store(peer == Ipv4Addr::LOCALHOST, Ordering::SeqCst);
+                false
+            },
+            None,
+            |_| false,
+            move || stop.load(Ordering::SeqCst),
+        )
+        .unwrap();
+        assert!(ask(&server, sockets).1.is_none());
+        assert!(asked.load(Ordering::SeqCst));
     }
 
     #[test]

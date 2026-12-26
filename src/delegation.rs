@@ -252,8 +252,8 @@ pub(crate) struct DestinationRules {
     /// The invoking machine's key for this copy's results.
     pub results_recipient: [u8; 32],
     pub tcp_congestion: Option<String>,
-    /// Whether the copy's data may go over TCP, and unencrypted.
-    pub tcp: TcpPermission,
+    /// Direct connections the signed command permits.
+    pub transport: DataPermission,
     pub mapping: Option<crate::mapping::Authorization>,
     pub hashing: crate::hashing::CopyHashing,
 }
@@ -271,7 +271,7 @@ impl DestinationRules {
             root_existence: RootExistence::Any,
             results_recipient: [1; 32],
             tcp_congestion: None,
-            tcp: TcpPermission::Encrypted,
+            transport: DataPermission::Encrypted,
             mapping: None,
             hashing: crate::hashing::CopyHashing {
                 policy: crate::hashing::HashPolicy {
@@ -928,33 +928,72 @@ pub(crate) fn security_key_flags(signature: &ssh_key::SshSig) -> Result<u8> {
     Ok(bytes[index])
 }
 
-/// Whether a copy's data may go over TCP, as the command an end of the copy
-/// verified says. Every end that serves a restricted copy, reading or
-/// writing, derives it from that command (`of`) and admits the copy's TCP
-/// only through `check_listener`, or `check_allowed` for the TCP a receiving
-/// machine dials with its own key, so no route admits TCP data the command
-/// refused.
+/// Each end derives this from the command it verified, whether it listens
+/// for workers or dials back through a receiving connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TcpPermission {
+pub(crate) enum DataPermission {
     /// `--no-tcp`: the copy's data goes only over SSH.
     Refused,
-    /// The data may go over encrypted, authenticated TCP.
+    /// Encrypted and authenticated TCP or UDP.
     Encrypted,
+    /// An explicit TCP choice, or a route with its own data connections.
+    EncryptedTcpOnly,
     /// `--no-tcp-encryption`: the data may also go over TCP without
     /// encryption or authentication.
     Unencrypted,
 }
 
-impl TcpPermission {
+impl DataPermission {
     /// What the copy `args` states.
     pub(crate) fn of(args: &crate::cli::Args) -> Self {
         if args.no_tcp {
             Self::Refused
         } else if args.no_tcp_encryption {
             Self::Unencrypted
+        } else if args.no_udp || args.tcp_congestion.is_some() || args.route.path.is_some() {
+            Self::EncryptedTcpOnly
         } else {
             Self::Encrypted
         }
+    }
+
+    pub(crate) fn allows_udp(self) -> bool {
+        self == Self::Encrypted
+    }
+
+    pub(crate) fn check_udp_listener(
+        self,
+        request: &crate::proto::Request,
+        control: bool,
+        ports: (u16, u16),
+        rate: Option<u64>,
+    ) -> Result<()> {
+        let crate::proto::Request::UdpListen {
+            secret,
+            token,
+            port_lo,
+            port_hi,
+            send_rate,
+            client_port,
+        } = request
+        else {
+            bail!("expected a UDP listener request");
+        };
+        anyhow::ensure!(
+            control && self.allows_udp(),
+            "UDP listener requires approval on the control connection"
+        );
+        anyhow::ensure!(
+            (*port_lo, *port_hi) == ports && *send_rate == rate && *send_rate != Some(0),
+            "UDP settings differ from approval"
+        );
+        anyhow::ensure!(
+            secret.len() == syq_proto::udp::SECRET_LEN
+                && token.len() == 16
+                && *client_port != Some(0),
+            "invalid UDP listener parameters"
+        );
+        Ok(())
     }
 
     /// Refuse any TCP data connection when the command refused TCP.
@@ -968,7 +1007,7 @@ impl TcpPermission {
 
     /// Check a request for the copy's TCP listener, whose connections `key`
     /// encrypts (none when unencrypted) and `token` authenticates.
-    pub(crate) fn check_listener(self, key: Option<&[u8]>, token: &[u8]) -> Result<()> {
+    pub(crate) fn check_tcp_listener(self, key: Option<&[u8]>, token: &[u8]) -> Result<()> {
         self.check_allowed()?;
         let key_valid = match key {
             Some(key) => key.len() == crate::tcp_records::KEY_LEN,
