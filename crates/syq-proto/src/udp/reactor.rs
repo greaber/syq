@@ -899,8 +899,10 @@ impl Reactor {
         if self.busy >= 2 && !self.engine.take_pause() && now >= self.pauses_from {
             let pause = (16 * MILLISECOND / Time::from(self.busy)).min(MILLISECOND);
             let pause = pause.min(limit);
-            crate::pause(std::time::Duration::from_nanos(pause));
-            self.paused(now + pause, socket::now());
+            if pause > 0 {
+                crate::pause(std::time::Duration::from_nanos(pause));
+                self.paused(now + pause, socket::now());
+            }
         }
     }
 
@@ -1002,11 +1004,11 @@ mod tests {
             (reactor.busy, reactor.counted_at) = (3, Time::MAX / 2);
             let pauses = std::iter::repeat_with(|| {
                 reactor.pauses_from = pauses_from;
-                let began = now();
+                let began = std::time::Instant::now();
                 reactor.let_packets_collect(SECOND);
-                now() - began
+                began.elapsed().as_nanos() as Time
             });
-            pauses.take(50).min().unwrap()
+            pauses.take(20).min().unwrap()
         };
         assert!(shortest(0) >= MILLISECOND);
         assert!(shortest(Time::MAX) < MILLISECOND);

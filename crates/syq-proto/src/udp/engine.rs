@@ -462,8 +462,7 @@ impl Engine {
         let ready = (0..count)
             .map(|step| (self.turn + step) % count)
             .find(ready);
-        self.common.hungry[self.thread].store(ready.is_some(), Ordering::Relaxed);
-        let has_data = ready.is_some() || self.others_hungry();
+        let has_data = self.has_data();
         if !path.may_send_now(now, has_data) {
             return None;
         }
@@ -492,12 +491,23 @@ impl Engine {
                 break;
             }
         }
-        path.paced((bytes + packets * UDP_OVERHEAD) as u64);
+        // The next look may only be after a long wait.
+        let has_data = self.has_data();
+        path.paced((bytes + packets * UDP_OVERHEAD) as u64, has_data);
         let held = path.is_held_back();
         // Other threads need not wait while this one encrypts.
         drop(path);
+        let connection = self.connections[slot].as_mut().expect("still open");
         connection.fill(connection.planned(), out, keys, held);
         Some(slot)
+    }
+
+    /// Whether this thread has data to send, which others learn, or another one has.
+    fn has_data(&self) -> bool {
+        let mut connections = self.connections.iter().flatten();
+        let has_data = connections.any(Connection::has_data);
+        self.common.hungry[self.thread].store(has_data, Ordering::Relaxed);
+        has_data || self.others_hungry()
     }
 
     /// Whether other threads have data to send.
@@ -515,7 +525,7 @@ impl Engine {
                 continue;
             };
             if connection.push_repeat(now, out, path, &self.common.keys) {
-                path.paced((out.len() + UDP_OVERHEAD) as u64);
+                path.paced((out.len() + UDP_OVERHEAD) as u64, false);
                 return Some(slot);
             }
         }
@@ -587,6 +597,32 @@ mod tests {
         };
         assert!(!stale.remember(&mut saved));
         assert_eq!(saved.unwrap().value, [7; 16]);
+    }
+
+    #[test]
+    fn time_counts_as_lost_only_while_some_thread_has_data() {
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut other = client.another(2).unwrap();
+        client.open(0, 7);
+        other.open(0, 8);
+        let mut out = Vec::new();
+        for is_alone in [true, false] {
+            client.connection(0).write(vec![0; 100_000]);
+            if !is_alone {
+                other.connection(0).write(vec![0; 1000]);
+                assert!(other.has_data());
+            }
+            while client.connection(0).has_data() {
+                // Nobody looks again after the last of it.
+                assert!(client.transmit(0, &mut out).is_some());
+                let is_left = client.connection(0).has_data() || !is_alone;
+                assert_eq!(client.path().is_due(), is_left);
+            }
+        }
+        while other.connection(0).has_data() {
+            assert!(other.transmit(0, &mut out).is_some());
+        }
+        assert!(!client.path().is_due());
     }
 
     #[test]
