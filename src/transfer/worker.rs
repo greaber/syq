@@ -2951,14 +2951,6 @@ impl Worker {
         }
     }
 
-    /// The receiver ruled out a link to the source using the identity from
-    /// planning. Even giving that file another name changes its change time,
-    /// so only rely on the decision while the full identity still matches.
-    fn snapshot_source_changed(&self, job: &WorkerJob, now: Option<&Entry>) -> bool {
-        self.opts.source_changed(&job.entry, now)
-            || now.is_some_and(|entry| entry.identity() != job.entry.identity())
-    }
-
     /// Link the snapshot file that is held for `job` if the source has not
     /// changed.
     fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
@@ -2966,19 +2958,33 @@ impl Worker {
         snapshots::hold_with_snapshot_files_for_test()?;
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() || self.snapshot_source_changed(job, now.as_ref()) {
+        if self.sched.is_aborted() {
             return Ok(UNUSED);
         }
-        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
+        let Some(link) = self.snapshot_link(job, now.as_ref()) else {
+            return Ok(SnapshotReply::Unused {
+                partials: false,
+                older: true,
+            });
+        };
+        let request = Request::PublishSnapshots(vec![link]);
         let mut replies = self.snapshot_requests(request, 1)?;
         replies.pop().expect("one reply")
     }
 
-    fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
-        SnapshotLink {
-            path: job.dst(),
-            remove_partials: !self.progress.partials_may_be_payload.load(Relaxed),
+    fn snapshot_link(&self, job: &WorkerJob, now: Option<&Entry>) -> Option<SnapshotLink> {
+        let now = now?;
+        if self.opts.source_changed(&job.entry, Some(now)) {
+            return None;
         }
+        // Giving the source another name changes its change time. That can
+        // invalidate the receiver's alias check without affecting a match
+        // against a different snapshot file.
+        Some(SnapshotLink {
+            path: job.dst(),
+            recheck_source: (now.identity() != job.entry.identity()).then_some((now.dev, now.ino)),
+            remove_partials: !self.progress.partials_may_be_payload.load(Relaxed),
+        })
     }
 
     /// Send a request about `count` files, each with its own result.

@@ -2096,6 +2096,9 @@ impl SnapshotLookup {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct SnapshotLink {
     pub path: PathBytes,
+    /// If the identity used at lookup went stale, rule out the source
+    /// again by its current device and inode.
+    pub recheck_source: Option<(u64, u64)>,
     /// Remove the partials earlier copies left for it.
     pub remove_partials: bool,
 }
@@ -3314,7 +3317,7 @@ impl SizeHint for Request {
                 files.iter().map(SnapshotLookup::size_hint).sum::<usize>() + 16
             }
             Request::PublishSnapshots(links) => {
-                links.iter().map(|link| link.path.len() + 16).sum::<usize>() + 16
+                links.iter().map(|link| link.path.len() + 40).sum::<usize>() + 16
             }
             Request::ListDir {
                 directory,

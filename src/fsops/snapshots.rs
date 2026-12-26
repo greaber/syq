@@ -217,12 +217,8 @@ impl FsOps {
     /// Link the donor `try_snapshot` holds. Partials earlier copies left for
     /// the name are removed with `remove_partials`, and otherwise only reported,
     /// as for an ordinary completion.
-    pub(super) fn publish_snapshot(
-        &mut self,
-        path: &[u8],
-        remove_partials: bool,
-    ) -> Result<SnapshotReply> {
-        let target = self.destination_mutation_target(path)?;
+    pub(super) fn publish_snapshot(&mut self, link: &SnapshotLink) -> Result<SnapshotReply> {
+        let target = self.destination_mutation_target(&link.path)?;
         let index = self
             .snapshot_links
             .iter()
@@ -238,6 +234,9 @@ impl FsOps {
             })
         };
         let identity = (pending.checked.dev, pending.checked.ino);
+        if link.recheck_source == Some(identity) {
+            return unused(0);
+        }
         // The source was rechecked while we kept this exact candidate open.
         // The candidate may have changed during that round trip. Often only
         // another name of it came or went, as when another copy links the same
@@ -256,7 +255,7 @@ impl FsOps {
             true,
         );
         let Err(error) = linked else {
-            let partials_remain = if remove_partials {
+            let partials_remain = if link.remove_partials {
                 self.remove_earlier_partials(&target)
             } else {
                 self.descriptor_session.partials.contains(&target)

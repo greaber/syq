@@ -529,15 +529,19 @@ impl Worker {
                 continue;
             }
             let mut unchanged = Vec::new();
+            let mut links = Vec::new();
             for ((file, job), found) in files.into_iter().zip(jobs).zip(found) {
-                match found {
+                match found.map(|now| self.snapshot_link(&job, now.as_ref())) {
+                    Ok(Some(link)) => {
+                        links.push(link);
+                        unchanged.push((file, job));
+                    }
                     // Copy it separately. The held file can still supply blocks.
-                    Ok(now) if self.snapshot_source_changed(&job, now.as_ref()) => {
+                    Ok(None) => {
                         self.note_older_snapshot(file.idx, true);
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
-                    Ok(_) => unchanged.push((file, job)),
                     Err(error) => {
                         self.file_error(file.idx, error)?;
                         file.probe = Probe::Settled;
@@ -548,10 +552,6 @@ impl Worker {
             if unchanged.is_empty() || self.sched.is_aborted() {
                 continue;
             }
-            let links = unchanged
-                .iter()
-                .map(|(_, job)| self.snapshot_link(job))
-                .collect();
             let replies =
                 self.snapshot_requests(Request::PublishSnapshots(links), unchanged.len())?;
             for ((file, job), reply) in unchanged.into_iter().zip(replies) {

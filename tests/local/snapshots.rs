@@ -432,30 +432,69 @@ fn ssh_push_does_not_link_a_source_reached_through_another_login() {
 /// source scan. Its change time at snapshot lookup is then a new one.
 #[cfg(debug_assertions)]
 #[test]
-fn ssh_push_rechecks_a_snapshot_alias_after_the_source_gains_a_link() {
-    let tree = Tmp::new();
-    fixture(&tree, "src/item", b"match");
-    let (ready, go) = (tree.path("ready"), tree.path("continue"));
-    let mut child = remote_command(&tree, &["--no-tcp"])
-        .arg("--link-dest")
-        .arg(tree.path("src"))
-        .args(["--srcs-in", "src", "--to", "host", "--into", "~/today"])
-        .arg("--performance-tuning=workers=1")
-        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &ready)
-        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &go)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "worker connection");
-    fs::hard_link(tree.path("src/item"), tree.path("other-name")).unwrap();
-    release_confinement_barrier(&go);
-    assert_output_ok(&child.wait_with_output().unwrap());
-    assert_eq!(read(&tree.path("remote-home/today/item")), b"match");
-    assert_ne!(
-        inode(&tree, "remote-home/today/item"),
-        inode(&tree, "src/item")
-    );
+fn snapshot_rechecks_source_aliases_after_the_sources_gain_links() {
+    for route in ["push", "pull", "local"] {
+        for individual in [false, true] {
+            let tree = Tmp::new();
+            for name in ["src/alias", "src/other", "old/other"] {
+                fixture(&tree, name, b"match");
+            }
+            fs::hard_link(tree.path("src/alias"), tree.path("old/alias")).unwrap();
+            let (ready, go) = (tree.path("ready"), tree.path("continue"));
+            let mut command = if route == "local" {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+                command.current_dir(&tree.0).arg("cp");
+                command
+            } else {
+                remote_command(&tree, &["--no-tcp"])
+            };
+            if route == "pull" {
+                command.args(["--from", "host"]);
+            }
+            command.arg("--srcs-in").arg(tree.path("src"));
+            if route == "push" {
+                command.args(["--to", "host"]);
+            }
+            if individual {
+                // Checksum comparison with an existing target uses try_snapshot.
+                for name in ["dst/alias", "dst/other"] {
+                    fixture(&tree, name, b"older");
+                }
+                command.args(["--compare", "hash"]);
+            }
+            let mut child = command
+                .arg("--link-dest")
+                .arg(tree.path("old"))
+                .arg("--into")
+                .arg(tree.path("dst"))
+                .arg("--performance-tuning=workers=1")
+                .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+                .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &ready)
+                .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &go)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "worker connection");
+            for name in ["alias", "other"] {
+                fs::hard_link(tree.path(&format!("src/{name}")), tree.path(name)).unwrap();
+            }
+            release_confinement_barrier(&go);
+            assert_output_ok(&child.wait_with_output().unwrap());
+            let context = format!("{route}, individual={individual}");
+            assert_eq!(read(&tree.path("dst/alias")), b"match", "{context}");
+            assert_ne!(
+                inode(&tree, "dst/alias"),
+                inode(&tree, "src/alias"),
+                "{context}"
+            );
+            assert_eq!(
+                inode(&tree, "dst/other"),
+                inode(&tree, "old/other"),
+                "{context}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -4848,7 +4848,7 @@ impl FsOps {
                 })))
             }
             Request::PublishSnapshots(links) => Ok(Response::Snapshots(per_file(links, |link| {
-                self.publish_snapshot(&link.path, link.remove_partials)
+                self.publish_snapshot(link)
             }))),
             Request::SnapshotNotices => Ok(Response::SnapshotNotices(snapshots::notices())),
             Request::FinishBasis {
