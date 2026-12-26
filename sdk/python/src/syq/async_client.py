@@ -842,7 +842,9 @@ class AsyncClient:
                 done, _ = await asyncio.wait((task,), timeout=seconds)
                 if not done:
                     raise subprocess.TimeoutExpired(argv, seconds)
-            except (asyncio.CancelledError, subprocess.TimeoutExpired):
+            except BaseException:
+                # The close below shares the worker's only thread. Stop the
+                # copy first even if the wait itself was interrupted.
                 callbacks.request_abort()
                 # Consume the worker's failure, including a cancelled callback.
                 # A cancellation from our caller during cleanup still wins.

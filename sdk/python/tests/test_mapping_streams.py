@@ -737,6 +737,25 @@ for i in range(12):
 
         asyncio.run(test())
 
+    def test_interrupted_mapping_wait_aborts_the_worker_before_close(self):
+        import asyncio
+        from unittest.mock import patch
+
+        aborted = []
+
+        def worker(client, argv, *, callbacks, **options):
+            aborted.append(callbacks._cancelled.wait(3))
+
+        async def test():
+            client = syq.AsyncClient(executable=self.binary, env=self.env)
+            entry = syq.MappingEntry(syq.StreamSource(lambda out: None), "output")
+            with patch.object(syq.Client, "_typed", worker), patch("asyncio.wait", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    await client.cp(mapping=[entry], into=self.root)
+
+        asyncio.run(test())
+        self.assertEqual(aborted, [True])
+
     def test_async_pairs_leave_the_application_executor_free(self):
         import asyncio
         from concurrent.futures import ThreadPoolExecutor
