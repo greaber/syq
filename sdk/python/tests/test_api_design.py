@@ -53,6 +53,15 @@ class ErrorAndTimeoutTests(unittest.TestCase):
                 forward(timeout=5)
                 self.assertEqual(client.timeout, 0)
 
+    def test_copy_timeout_omits_signed_urls(self):
+        client = syq.Client(executable=self.executable, env=self.env, timeout=0)
+        url = "https://private.example/file?sig=private"
+        for sources, options in (((url,), {}), ((url.encode(),), {}), ((), {"src": url}), ((), {"from_": url})):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                client.cp(*sources, into="out", **options)
+            self.assertNotIn("private", str(caught.exception))
+            self.assertNotIn("private", repr(caught.exception.cmd))
+
     def test_common_error_base_preserves_specific_error_types(self):
         for error_type in (syq.SyqInstallError, syq.SyqInvocationError,
                            syq.SyqProcessError, syq.SyqOutputError,

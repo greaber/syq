@@ -90,13 +90,7 @@ fn request(
         let response = req
             .header(header::ACCEPT_ENCODING, "identity")
             .call()
-            .map_err(|error| match error {
-                // These errors can quote the request URI, including a signed query.
-                ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
-                    anyhow::anyhow!("invalid HTTP source address")
-                }
-                other => other.into(),
-            })
+            .map_err(request_error)
             .context("HTTP source request failed")?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok((response, asked.elapsed()));
@@ -112,6 +106,28 @@ fn request(
                 .to_str()?,
         )?;
     }
+}
+
+fn request_error(error: ureq::Error) -> anyhow::Error {
+    // Neither the signed request URI nor the names from a failed certificate
+    // check belong in diagnostics. TLS handshakes can fail within socket I/O.
+    let tls = match &error {
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
+            return anyhow::anyhow!("invalid HTTP source address");
+        }
+        ureq::Error::Rustls(tls) => Some(tls),
+        ureq::Error::Io(io) => io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    if matches!(
+        tls,
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+    ) {
+        return anyhow::anyhow!("TLS certificate is not valid for the HTTP server name");
+    }
+    error.into()
 }
 
 fn last_modified(headers: &http::HeaderMap) -> Option<i64> {
@@ -212,6 +228,16 @@ struct Transfer<'a> {
     cancelled: Arc<AtomicBool>,
 }
 
+impl Transfer<'_> {
+    /// Like filesystem copies, count only the bytes to download toward
+    /// progress and ETA. Starting over keeps the same network budget.
+    fn start_attempt(&self, size: u64, reused: u64) {
+        self.progress.bytes_done.store(0, Relaxed);
+        self.progress.bytes_total.store(size - reused, Relaxed);
+        self.progress.bytes_unchanged.store(reused, Relaxed);
+    }
+}
+
 /// Write the whole file from one response, which `length` and what HEAD says
 /// have to agree with.
 fn copy_whole(
@@ -279,9 +305,7 @@ fn begin_anew(
     // What is there already is the same.
     stage.rewind()?;
     // The full response replaces all the ranges, even those from a previous run.
-    // Keep the same network budget, but start the file counters over.
-    transfer.progress.bytes_unchanged.store(0, Relaxed);
-    transfer.progress.bytes_done.store(0, Relaxed);
+    transfer.start_attempt(size, 0);
     // Without a length of its own, being as long as before does not show that
     // it is complete.
     let bytes = copy_whole(agent, &url, response, length, stage, transfer)?;
@@ -404,10 +428,7 @@ fn download_file(plan: &Plan, args: &Args, transfer: &Transfer<'_>) -> Result<St
                     None => {}
                 }
             }
-            transfer
-                .progress
-                .bytes_unchanged
-                .store(before.bytes(), Relaxed);
+            transfer.start_attempt(size, before.bytes());
             if before.bytes() > 0 && !args.quiet {
                 crate::output::diagnostic!(
                     "Resuming {}: {} of {} downloaded before",
@@ -492,7 +513,7 @@ fn download_file(plan: &Plan, args: &Args, transfer: &Transfer<'_>) -> Result<St
     if !args.quiet {
         let destination = plan.destination_name();
         match copied {
-            StreamWrite::Written(bytes) => {
+            StreamWrite::Written(bytes) | StreamWrite::Unchanged(bytes) => {
                 crate::output::diagnostic!("Downloaded {} → {destination}", human(bytes));
             }
             StreamWrite::Preview { .. } => {

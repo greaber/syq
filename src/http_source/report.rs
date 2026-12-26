@@ -26,7 +26,10 @@ pub(super) fn start(args: &Args) -> Result<Arc<Progress>> {
 }
 
 pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Result<StreamWrite>) {
-    let skipped = matches!(outcome, Ok(StreamWrite::Skipped));
+    // Stats include data read to compare a protected destination. Copy
+    // results count the file as unchanged if the stage was discarded.
+    let downloaded = progress.bytes_done.load(Relaxed);
+    let reused = progress.bytes_unchanged.load(Relaxed);
     match outcome {
         Ok(StreamWrite::Skipped) => {
             progress.files_excluded.store(1, Relaxed);
@@ -38,9 +41,18 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
                 .store(progress.bytes_total.load(Relaxed), Relaxed);
             progress.files_done.store(1, Relaxed);
         }
-        Ok(StreamWrite::Written(size)) => {
-            progress.bytes_total.store(*size, Relaxed);
+        Ok(StreamWrite::Unchanged(size)) => {
+            progress.bytes_total.store(0, Relaxed);
+            progress.bytes_done.store(0, Relaxed);
+            progress.bytes_unchanged.store(*size, Relaxed);
+            progress.files_unchanged.store(1, Relaxed);
             progress.scan_done.store(true, Relaxed);
+        }
+        Ok(StreamWrite::Written(size)) => {
+            if !progress.scan_done.load(Relaxed) {
+                progress.bytes_total.store(*size, Relaxed);
+                progress.scan_done.store(true, Relaxed);
+            }
             progress.files_done.store(1, Relaxed);
         }
         Err(_) => progress.errors.store(1, Relaxed),
@@ -52,6 +64,11 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
     if let Some(writer) = writer {
         let dst = plan.placement.name.as_deref().unwrap_or_default();
         let message = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        let (class, os_kind) = outcome
+            .as_ref()
+            .err()
+            .map(crate::transfer::copy_error_details)
+            .unwrap_or_default();
         if let Ok(StreamWrite::Preview { reason }) = outcome {
             writer.emit_trace(&TraceRecord {
                 action: "transfer_file",
@@ -62,23 +79,26 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
                 bytes: known.then_some(bytes),
                 ownership_conditional: false,
             });
-        } else if !args.dry_run && !skipped {
+        } else if !args.dry_run && matches!(outcome, Ok(StreamWrite::Written(_)) | Err(_)) {
             writer.emit_operation(&OperationRecord {
                 action: "transfer_file",
                 dst,
                 src: None,
                 kind: "file",
                 disposition: if success { "succeeded" } else { "failed" },
-                bytes: Some(bytes),
+                bytes: Some(match outcome {
+                    Ok(StreamWrite::Written(size)) => *size,
+                    _ => bytes,
+                }),
                 attempts: None,
                 retryable: (!success).then_some("unknown"),
-                class: None,
-                os_kind: None,
+                class,
+                os_kind,
                 message: message.as_deref(),
             });
         }
         if let Some(message) = message {
-            writer.emit_error_classified(&message, None, None);
+            writer.emit_error_classified(&message, class, os_kind);
         }
     }
     progress.finish(success);
@@ -93,15 +113,15 @@ pub(super) fn finish(args: &Args, plan: &Plan, progress: &Progress, outcome: &Re
         result.bytes_total_known = Some(known);
         writer.emit_result(&result);
     }
-    if args.stats && !args.quiet && !args.dry_run && !skipped {
+    if args.stats && !args.quiet && !args.dry_run && !matches!(outcome, Ok(StreamWrite::Skipped)) {
         let seconds = progress.start.elapsed().as_secs_f64();
         crate::output::diagnostic!(
             "HTTP download {}: {} bytes in {:.3}s ({:.0} bytes/s), {} bytes reused",
             if success { "complete" } else { "incomplete" },
-            bytes,
+            downloaded,
             seconds,
-            bytes as f64 / seconds.max(f64::EPSILON),
-            progress.bytes_unchanged.load(Relaxed)
+            downloaded as f64 / seconds.max(f64::EPSILON),
+            reused
         );
     }
 }

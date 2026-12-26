@@ -127,6 +127,13 @@ results. The `dst` in a `trace` or `operation_result` is the local filename for
 `--into` or the empty path for `--as`. A skipped download counts as one
 excluded file and has neither record.
 
+On a resumed download, a successful operation gives the full file size.
+Progress and the terminal result count only newly downloaded data toward
+the transfer and put reused data in `bytes_unchanged`. If
+`--if-exists=error-if-different` finds identical contents and keeps the
+existing file, the result counts it as unchanged. There is no operation
+record. `--stats` includes the download used to compare contents.
+
 When `prune` is true, `prune_before` tells you when syq can delete extras.
 With `true`, it can delete them before copying, even if a later copy fails.
 With `false`, syq waits for transfers to finish without errors. On a

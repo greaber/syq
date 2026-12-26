@@ -307,6 +307,10 @@ def _remaining(deadline: float | None) -> float | None:
     return max(0.0, deadline - time.monotonic())
 
 
+def _http_source(value: str) -> bool:
+    return value[:8].lower().startswith(("http://", "https://"))
+
+
 class _LineProcess:
     """An owned process with a bounded line-oriented machine stream."""
 
@@ -390,6 +394,17 @@ class _LineProcess:
         finally:
             os.close(write_fd)
 
+    def _timeout_error(self) -> subprocess.TimeoutExpired:
+        # TimeoutExpired includes the command in both its message and .cmd.
+        # Positional URLs use --src=URL. Named selectors and --from use URL.
+        argv = self.argv
+        if argv[1] == "cp":
+            argv = tuple(
+                "<URL>" if _http_source(os.fsdecode(arg).removeprefix("--src=")) else arg
+                for arg in argv
+            )
+        return subprocess.TimeoutExpired(argv, self.timeout)
+
     def next_line(self) -> bytes | None:
         while True:
             newline = self._buffer.find(b"\n")
@@ -413,7 +428,7 @@ class _LineProcess:
                 return None
             wait = _remaining(self._deadline)
             if wait == 0 or not self._selector.select(wait):
-                raise subprocess.TimeoutExpired(self.argv, self.timeout)
+                raise self._timeout_error()
             chunk = os.read(self._output.fileno(), 64 * 1024)
             if chunk:
                 self._buffer.extend(chunk)
@@ -433,7 +448,7 @@ class _LineProcess:
         try:
             self.returncode = self._process.wait(timeout=_remaining(self._deadline))
         except subprocess.TimeoutExpired:
-            raise subprocess.TimeoutExpired(self.argv, self.timeout) from None
+            raise self._timeout_error() from None
         self._capture_stderr(timeout=_remaining(self._deadline))
         self._close_files()
         return self.returncode
@@ -452,7 +467,7 @@ class _LineProcess:
     def _capture_stderr(self, *, timeout: float | None = None) -> None:
         self._stderr_thread.join(timeout)
         if self._stderr_thread.is_alive():
-            raise subprocess.TimeoutExpired(self.argv, self.timeout)
+            raise self._timeout_error()
         self.stderr = bytes(self._stderr_tail)
 
     def _drain_stderr(self) -> None:
@@ -781,9 +796,10 @@ def _copy_arguments(
         if option == "--srcs-in":
             contents_count += appended
     if from_ is not None:
-        argv.extend(("--from", _text_arg(from_, label="from_")))
+        endpoint = _text_arg(from_, label="from_")
+        argv.extend(("--from", endpoint))
         # A download URL selects the file itself, with no separate path.
-        if command == "cp" and from_[:8].lower().startswith(("http://", "https://")):
+        if command == "cp" and _http_source(endpoint):
             source_count += 1
     if cwd is not None and root is not None:
         raise SyqInvocationError("cwd and root are mutually exclusive")

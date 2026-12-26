@@ -174,6 +174,9 @@ def check(binary, directory, server, case):
         target.write_bytes(b'original')
         failed = cp(url + '/plain', '--as', target, '--results-fd=1', error='check destination writes')
         check_failure(failed, len(PAYLOAD))
+        for event in records(failed.stdout):
+            if event['type'] in ('operation_result', 'error'):
+                assert (event['class'], event['os_kind']) == ('io', 'no_space'), event
         assert target.read_bytes() == b'original' and not list(directory.glob('.*syq-tmp*'))
         return
     if case == 'http-results':
@@ -373,6 +376,14 @@ def check_results(cp, url, directory, server):
     [operation] = [r for r in events if r['type'] == 'operation_result']
     assert operation['disposition'] == 'succeeded' and operation['dst']['value'] == ''
     assert events[-1]['status'] == 'success' and events[-1]['bytes_transferred'] == len(PAYLOAD)
+    inode = target.stat().st_ino
+    for source in (signed, url + '/split'):
+        matched = cp(source, '--as', target, '--results-fd=1', '--stats', '--if-exists=error-if-different')
+        events = records(matched.stdout)
+        assert target.stat().st_ino == inode and '18 bytes in' in matched.stderr
+        assert events[-1]['files_transferred'] == events[-1]['bytes_transferred'] == 0
+        assert events[-1]['files_unchanged'] == 1 and events[-1]['bytes_unchanged'] == len(PAYLOAD)
+        assert not any(r['type'] == 'operation_result' for r in events)
     for options in ([], ['-n']):
         skipped = cp(signed, '--as', target, '--results-fd=1', '--stats', '-q', '--if-exists=keep', *options)
         events = records(skipped.stdout)

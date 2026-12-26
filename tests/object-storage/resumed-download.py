@@ -182,6 +182,11 @@ class Download:
         result = events[-1]
         assert result['type'] == 'result' and result['status'] == 'success'
         assert result['bytes_transferred'] + result['bytes_unchanged'] == len(content), result
+        progress = [event for event in events if event['type'] == 'progress'][-1]
+        assert progress['bytes_total'] == progress['bytes_done'] == result['bytes_transferred'], progress
+        assert progress['bytes_unchanged'] == result['bytes_unchanged'], progress
+        [operation] = [event for event in events if event['type'] == 'operation_result']
+        assert operation['bytes'] == len(content), operation
         if self.name == 'interrupted':
             assert 0 < result['bytes_unchanged'] < SIZE, result
             assert result['bytes_transferred'] == asked(self), result
