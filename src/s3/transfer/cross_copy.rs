@@ -10,8 +10,8 @@
 //! with the destination. A larger object is copied in parts: ranged GETs,
 //! each checking its response ETag against the first, feed UploadPart requests
 //! while they still arrive, and the parts pass through a hash of the whole
-//! contents in order when the source stores one to check. What an answer has
-//! brought before it fails is not trusted: the part starts over.
+//! contents in order when the source or a mapping gives one to check. What
+//! an answer has brought before it fails is not trusted: the part starts over.
 //!
 //! A multipart upload is saved with the copy's checkpoints (`checkpoint`),
 //! and each part as the destination acknowledges it. A copy that is
@@ -117,6 +117,9 @@ pub(super) struct Relay {
     /// object as it is now, so it is neither aborted nor gone on with until
     /// the source has shown its size.
     pub mapped_size: bool,
+    /// The mapping's check of the whole object, independent of stored
+    /// metadata and of checksums sent with individual requests.
+    pub expected_hash: Option<Digest>,
 }
 
 /// The attributes a GET reports, as a HEAD would.
@@ -151,6 +154,7 @@ pub(super) fn relay_metadata(
     mut head: HeadObjectOutput,
     body: Option<&[bytes::Bytes]>,
     algorithm: HashAlgorithm,
+    expected: Option<&Digest>,
 ) -> Result<(HeadObjectOutput, Option<Digest>, ObjectKind)> {
     let stored = Metadata::decode(head.metadata())?;
     client::check_marker_kind(key, size, stored.as_ref())?;
@@ -174,16 +178,13 @@ pub(super) fn relay_metadata(
             }
         }
     };
+    check_expected_kind(expected, metadata.kind)?;
     let mut check = None;
     if matches!(metadata.kind, ObjectKind::File | ObjectKind::Symlink) {
         match (&metadata.hash, body) {
             (Some(stored), Some(body)) => {
                 let algorithm = metadata.hash_algorithm;
-                anyhow::ensure!(
-                    hash_pieces(body, algorithm) == *stored,
-                    "the contents read from the source do not match the {} hash stored with it",
-                    algorithm.as_str()
-                );
+                check_stored_hash(algorithm, stored, &hash_pieces(body, algorithm))?;
             }
             (Some(stored), None) => {
                 check = Some(Digest {
@@ -198,11 +199,40 @@ pub(super) fn relay_metadata(
             (None, _) => {}
         }
     }
+    if let (Some(expected), Some(body)) = (expected, body) {
+        // A file's stored digest was just checked or computed above.
+        let actual = if metadata.hash_algorithm == expected.algorithm {
+            metadata.hash.as_deref().unwrap()
+        } else {
+            &hash_pieces(body, expected.algorithm)
+        };
+        check_mapping_hash(expected, actual)?;
+    }
     let kind = metadata.kind;
     let fields = head.metadata.get_or_insert_with(Default::default);
     fields.retain(|name, _| !name.starts_with("syq-"));
     fields.extend(metadata.encode());
     Ok((head, check, kind))
+}
+
+fn check_mapping_hash(expected: &Digest, actual: &str) -> Result<()> {
+    anyhow::ensure!(
+        actual == expected.value,
+        CopyProblem::Conflict(format!(
+            "source does not match expected hash ({})",
+            expected.algorithm
+        ))
+    );
+    Ok(())
+}
+
+fn check_stored_hash(algorithm: HashAlgorithm, stored: &str, actual: &str) -> Result<()> {
+    anyhow::ensure!(
+        actual == stored,
+        "the contents read from the source do not match the {} hash stored with it",
+        algorithm.as_str()
+    );
+    Ok(())
 }
 
 fn hash_pieces(pieces: &[bytes::Bytes], algorithm: HashAlgorithm) -> String {
@@ -272,7 +302,7 @@ struct Started {
     first: Option<(ByteStream, Reading, tokio::sync::OwnedSemaphorePermit)>,
     /// The parts the destination holds from an earlier run, by their place
     /// in the object.
-    stored: HashMap<u64, CompletedPart>,
+    stored: HashMap<u64, checkpoint::Part>,
 }
 
 /// The multipart upload the parts belong to.
@@ -327,12 +357,12 @@ impl Reading {
 struct Part<'a> {
     source: &'a Source,
     relay: &'a Relay,
+    checkpoints: &'a Checkpoints,
     etag: &'a str,
     index: u64,
     length: u64,
-    /// The part if the destination holds it, which is then read for the hash
-    /// alone.
-    stored: Option<CompletedPart>,
+    /// The saved part, if any, to check against the bytes read for the hash.
+    stored: Option<checkpoint::Part>,
     /// The ID of the upload, once it has begun.
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
 }
@@ -715,8 +745,10 @@ impl Engine {
         let key = relay.key.clone();
         let (algorithm, hash) = (self.relay_checksums(), self.relay_hash());
         let pieces = complete(&held.contents).await?;
+        let expected = relay.expected_hash.take();
         let (head, stored, checksum) = tokio::task::spawn_blocking(move || {
-            let (head, _, kind) = relay_metadata(&key, size, head, Some(&pieces), hash)?;
+            let (head, _, kind) =
+                relay_metadata(&key, size, head, Some(&pieces), hash, expected.as_ref())?;
             Ok::<_, anyhow::Error>((head, kind, digest(&pieces, algorithm)))
         })
         .await??;
@@ -896,8 +928,14 @@ impl Engine {
                 (etag, head, Some((body, reading, room)))
             }
         };
-        let (head, check, stored) =
-            relay_metadata(&relay.key, relay.size, head, None, self.relay_hash())?;
+        let (head, check, stored) = relay_metadata(
+            &relay.key,
+            relay.size,
+            head,
+            None,
+            self.relay_hash(),
+            relay.expected_hash.as_ref(),
+        )?;
         *kind = stored;
         Ok(Started {
             etag,
@@ -1030,14 +1068,20 @@ impl Engine {
         let (Some(etag), Some(head)) = (relay.etag.clone(), relay.head.clone()) else {
             unreachable!("a resumed copy knows its source's attributes")
         };
-        let (head, check, stored) =
-            match relay_metadata(&relay.key, size, head, None, self.relay_hash()) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    let _ = discard().await;
-                    return Err(error);
-                }
-            };
+        let (head, check, stored) = match relay_metadata(
+            &relay.key,
+            size,
+            head,
+            None,
+            self.relay_hash(),
+            relay.expected_hash.as_ref(),
+        ) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = discard().await;
+                return Err(error);
+            }
+        };
         *kind = stored;
         let algorithm = self.relay_checksums();
         let headers = self.relay_headers(&head, relay.tags.as_deref());
@@ -1067,10 +1111,10 @@ impl Engine {
         // saved it: an ETag alone is opaque, and a part listed that no run
         // saved may be one whose upload never finished.
         let mut held = HashMap::new();
-        for (number, part) in &saved.parts {
+        for (number, part) in saved.parts {
             let (Some((listed_etag, listed_checksum, listed_size)), Some(index)) = (
-                listed.get(number),
-                u64::try_from(*number).ok().and_then(|n| n.checked_sub(1)),
+                listed.get(&number),
+                u64::try_from(number).ok().and_then(|n| n.checked_sub(1)),
             ) else {
                 continue;
             };
@@ -1088,17 +1132,9 @@ impl Engine {
                 && *listed_size == Some(length)
                 && part.size == length
                 && same_checksum
+                && (relay.expected_hash.is_none() || part.checksum_sha256.is_some())
             {
-                held.insert(
-                    index,
-                    CompletedPart::builder()
-                        .part_number(*number)
-                        .e_tag(listed_etag)
-                        .set_checksum_sha256(
-                            algorithm.header(Algorithm::Sha256, part.checksum_sha256.as_deref()),
-                        )
-                        .build(),
-                );
+                held.insert(index, part);
             }
         }
         Ok(Some(Started {
@@ -1207,13 +1243,22 @@ impl Engine {
                 beginning = Some(Box::pin(begin));
             }
         }
-        // With a hash to check, the parts pass through it in order once they are
-        // copied.
-        let check = started.check;
-        let mut hasher = check.as_ref().map(|check| check.algorithm.hasher());
+        // Feed each distinct whole-object algorithm the successful parts in order.
+        type Hashers = Vec<(HashAlgorithm, crate::hashing::Hasher)>;
+        let stored_hash = started.check.as_ref();
+        let expected = relay.expected_hash.as_ref();
+        let mut hashers = Hashers::new();
+        for digest in [stored_hash, expected].into_iter().flatten() {
+            let algorithm = digest.algorithm;
+            if !hashers.iter().any(|(a, _)| *a == algorithm) {
+                hashers.push((algorithm, algorithm.hasher()));
+            }
+        }
+        let checking = !hashers.is_empty();
+        let mut hashers = checking.then_some(hashers);
         let mut hashed = 0;
         let mut unhashed = BTreeMap::<u64, Held>::new();
-        let mut hashing = None::<tokio::task::JoinHandle<crate::hashing::Hasher>>;
+        let mut hashing = None::<tokio::task::JoinHandle<Hashers>>;
         let workers = self.relay_workers().max(1);
         // Parts after a slow one stay in memory until they can be hashed. That
         // leaves room for other objects.
@@ -1224,15 +1269,16 @@ impl Engine {
         // as it is written, and hashed.
         let mut room: Option<BoxFuture<'_, (u64, Result<tokio::sync::OwnedSemaphorePermit>)>> =
             None;
-        let mut copying: FuturesUnordered<BoxFuture<'_, Failed<(CompletedPart, Held)>>> =
-            FuturesUnordered::new();
+        type Copied = (u64, checkpoint::Part, Held);
+        let mut copying: FuturesUnordered<BoxFuture<'_, Failed<Copied>>> = FuturesUnordered::new();
         let copy = |index: u64,
-                    stored: Option<CompletedPart>,
+                    stored: Option<checkpoint::Part>,
                     room: tokio::sync::OwnedSemaphorePermit,
                     answer: Option<(ByteStream, Reading)>| {
             let part = Part {
                 source,
                 relay,
+                checkpoints,
                 etag: &etag,
                 index,
                 length: length(index),
@@ -1247,24 +1293,31 @@ impl Engine {
             copying.push(copy(0, None, room, Some((body, reading))));
             next = 1;
         }
+        let algorithm = self.relay_checksums();
+        let completed_part = |index: u64, part: checkpoint::Part| {
+            CompletedPart::builder()
+                .part_number(index as i32 + 1)
+                .e_tag(part.etag)
+                .set_checksum_sha256(
+                    algorithm.header(Algorithm::Sha256, part.checksum_sha256.as_deref()),
+                )
+                .build()
+        };
         let mut parts = Vec::new();
         let mut failure = None;
         loop {
-            // A part the destination holds is not read again, unless the
-            // source stores a hash: then the whole contents pass through it
-            // here, as in a copy that was never interrupted, and a part held
-            // is read for the hash alone.
-            while check.is_none() && next < count {
+            // A whole-object check also needs the bytes of parts already held.
+            while !checking && next < count {
                 let Some(done) = stored.remove(&next) else {
                     break;
                 };
                 self.progress
                     .bytes_unchanged
                     .fetch_add(length(next), Relaxed);
-                parts.push(done);
+                parts.push(completed_part(next, done));
                 next += 1;
             }
-            let admits = copying.len() < workers && (check.is_none() || next - hashed < ahead);
+            let admits = copying.len() < workers && (!checking || next - hashed < ahead);
             if room.is_none() && failure.is_none() && next < count && admits {
                 let index = next;
                 next += 1;
@@ -1275,17 +1328,21 @@ impl Engine {
             if failure.is_some() {
                 // Only what is under way has to come to its end. All else would
                 // keep memory from others, or wait for it.
-                (room, hashing, hasher) = (None, None, None);
+                (room, hashing, hashers) = (None, None, None);
                 unhashed.clear();
             }
             if hashing.is_none() && unhashed.contains_key(&hashed) {
-                if let Some(mut hasher) = hasher.take() {
+                if let Some(mut hashers) = hashers.take() {
                     let held = unhashed.remove(&hashed).unwrap();
                     let pieces = complete(&held.contents).await?;
                     hashing = Some(tokio::task::spawn_blocking(move || {
-                        pieces.iter().for_each(|piece| hasher.update(piece));
+                        for piece in &pieces {
+                            for (_, hasher) in &mut hashers {
+                                hasher.update(piece);
+                            }
+                        }
                         drop((pieces, held));
-                        hasher
+                        hashers
                     }));
                 }
             }
@@ -1305,31 +1362,20 @@ impl Engine {
                     copying.push(copy(index, stored.remove(&index), granted?, None));
                 }
                 Some(copied) = copying.next(), if !copying.is_empty() => match copied {
-                    Ok((completed, held)) => {
-                        if let (Some((_, Some(row))), Some(number), Some(etag)) =
-                            (&*upload, completed.part_number(), completed.e_tag())
-                        {
-                            checkpoints.save_part(
-                                *row,
-                                number,
-                                &checkpoint::Part {
-                                    size: length(number as u64 - 1),
-                                    etag: etag.to_owned(),
-                                    checksum_sha256: completed.checksum_sha256().map(str::to_owned),
-                                },
-                            );
+                    Ok((index, part, held)) => {
+                        if let Some((_, Some(row))) = &*upload {
+                            checkpoints.save_part(*row, index as i32 + 1, &part);
                         }
-                        if hasher.is_some() || hashing.is_some() {
-                            let number = completed.part_number().unwrap_or_default();
-                            unhashed.insert(number as u64 - 1, held);
+                        if hashers.is_some() || hashing.is_some() {
+                            unhashed.insert(index, held);
                         }
-                        parts.push(completed);
+                        parts.push(completed_part(index, part));
                     }
                     Err(stopped) => Stopped::join(&mut failure, stopped),
                 },
                 done = async { hashing.as_mut().unwrap().await }, if hashing.is_some() => {
                     hashing = None;
-                    hasher = Some(done.map_err(anyhow::Error::from)?);
+                    hashers = Some(done.map_err(anyhow::Error::from)?);
                     hashed += 1;
                 }
             }
@@ -1345,15 +1391,18 @@ impl Engine {
             )
             .into());
         }
-        if let Some(check) = check {
-            let hasher = hasher.context("a part was not hashed")?;
-            let computed = Digest::from_hash(check.algorithm, &hasher.finalize()).value;
-            if computed != check.value {
-                return Err(anyhow::anyhow!(
-                    "the contents read from the source do not match the {} hash stored with it",
-                    check.algorithm.as_str()
-                )
-                .into());
+        if checking {
+            if hashed != count {
+                return Err(anyhow::anyhow!("a part was not hashed").into());
+            }
+            for (algorithm, hasher) in hashers.context("a part was not hashed")? {
+                let computed = Digest::from_hash(algorithm, &hasher.finalize()).value;
+                if let Some(check) = stored_hash.filter(|d| d.algorithm == algorithm) {
+                    check_stored_hash(algorithm, &check.value, &computed)?;
+                }
+                if let Some(expected) = expected.filter(|d| d.algorithm == algorithm) {
+                    check_mapping_hash(expected, &computed)?;
+                }
             }
         }
         self.check_cancelled()?;
@@ -1392,7 +1441,7 @@ impl Engine {
         offset: u64,
         room: tokio::sync::OwnedSemaphorePermit,
         mut answer: Option<(ByteStream, Reading)>,
-    ) -> std::result::Result<(CompletedPart, Held), Stopped> {
+    ) -> std::result::Result<(u64, checkpoint::Part, Held), Stopped> {
         let Part { source, relay, .. } = part;
         let mut reading = None;
         let (mut intake, contents) = arriving(part.length);
@@ -1439,11 +1488,20 @@ impl Engine {
             let failure = match tokio::try_join!(read, write) {
                 Ok(((), written)) => {
                     if part.stored.is_some() {
+                        // A whole-file digest of today's source only covers this
+                        // saved part if these are the bytes the earlier run sent.
+                        if relay.expected_hash.is_some()
+                            && checksum(&held.contents, Algorithm::Sha256).await?
+                                != written.checksum_sha256
+                        {
+                            let replaced = self.write_part(&part, &held.contents).await?;
+                            return Ok((part.index, replaced, held));
+                        }
                         self.progress
                             .bytes_unchanged
                             .fetch_add(part.length, Relaxed);
                     }
-                    return Ok((written, held));
+                    return Ok((part.index, written, held));
                 }
                 Err(Failed::Write(stopped)) => return Err(stopped),
                 Err(Failed::Read(failure)) => failure,
@@ -1460,7 +1518,7 @@ impl Engine {
         &self,
         part: &Part<'_>,
         contents: &Arriving,
-    ) -> std::result::Result<CompletedPart, Stopped> {
+    ) -> std::result::Result<checkpoint::Part, Stopped> {
         let (relay, number) = (part.relay, part.index as i32 + 1);
         let algorithm = self.relay_checksums();
         let checksum = checksum(contents, algorithm).await?;
@@ -1529,11 +1587,19 @@ impl Engine {
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);
-        Ok(CompletedPart::builder()
-            .part_number(number)
-            .e_tag(output.e_tag().context("S3 part omitted ETag")?)
-            .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum.as_deref()))
-            .build())
+        drop(slot);
+        let checksum_sha256 = if algorithm.is_sha256() {
+            checksum
+        } else if relay.expected_hash.is_some() && part.checkpoints.saves() {
+            self::checksum(contents, Algorithm::Sha256).await?
+        } else {
+            None
+        };
+        Ok(checkpoint::Part {
+            size: part.length,
+            etag: output.e_tag.context("S3 part omitted ETag")?,
+            checksum_sha256,
+        })
     }
 
     /// Abort the multipart upload that an earlier run left unfinished for an
@@ -1618,7 +1684,7 @@ mod tests {
     fn objects_without_syq_metadata_get_their_time_and_hash() {
         let blake3 = HashAlgorithm::Blake3;
         let (written, check, kind) =
-            relay_metadata("a/file", 3, head(None), Some(&["abc".into()]), blake3).unwrap();
+            relay_metadata("a/file", 3, head(None), Some(&["abc".into()]), blake3, None).unwrap();
         assert!(check.is_none());
         assert_eq!(kind, ObjectKind::File);
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
@@ -1636,6 +1702,7 @@ mod tests {
             head(None),
             Some(&["abc".into()]),
             HashAlgorithm::Sha256,
+            None,
         )
         .unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
@@ -1645,7 +1712,8 @@ mod tests {
             Some(Digest::hash_bytes(HashAlgorithm::Sha256, b"abc").value)
         );
         // A part-by-part copy cannot know the hash before it starts.
-        let (written, check, _) = relay_metadata("a/file", 3, head(None), None, blake3).unwrap();
+        let (written, check, _) =
+            relay_metadata("a/file", 3, head(None), None, blake3, None).unwrap();
         assert!(check.is_none());
         assert!(Metadata::decode(written.metadata())
             .unwrap()
@@ -1653,7 +1721,7 @@ mod tests {
             .hash
             .is_none());
         let (written, _, kind) =
-            relay_metadata("a/dir/", 0, head(None), Some(&["".into()]), blake3).unwrap();
+            relay_metadata("a/dir/", 0, head(None), Some(&["".into()]), blake3, None).unwrap();
         let metadata = Metadata::decode(written.metadata()).unwrap().unwrap();
         assert_eq!(
             (metadata.kind, metadata.mode, kind),
@@ -1672,6 +1740,7 @@ mod tests {
                 head(Some(source.clone())),
                 Some(&["cont".into(), "ents".into()]),
                 HashAlgorithm::Blake3,
+                None,
             )
             .unwrap();
             assert!(check.is_none());
@@ -1682,6 +1751,7 @@ mod tests {
                 head(Some(stored(ObjectKind::File, algorithm, b"other"))),
                 Some(&["cont".into(), "ents".into()]),
                 HashAlgorithm::Blake3,
+                None,
             )
             .unwrap_err();
             assert!(error.to_string().contains("do not match"), "{error:#}");
@@ -1692,6 +1762,7 @@ mod tests {
                 head(Some(stored(ObjectKind::File, algorithm, b"contents"))),
                 None,
                 HashAlgorithm::Blake3,
+                None,
             )
             .unwrap();
             let check = check.unwrap();
@@ -1715,6 +1786,7 @@ mod tests {
             head(Some(link.clone())),
             Some(&["target".into()]),
             HashAlgorithm::Blake3,
+            None,
         )
         .unwrap();
         assert_eq!(kind, ObjectKind::Symlink);
@@ -1732,6 +1804,7 @@ mod tests {
             ))),
             Some(&["target".into()]),
             HashAlgorithm::Blake3,
+            None,
         )
         .unwrap_err();
         assert!(changed.to_string().contains("do not match"), "{changed:#}");
@@ -1744,6 +1817,7 @@ mod tests {
             head(Some(unhashed)),
             Some(&["target".into()]),
             HashAlgorithm::Blake3,
+            None,
         )
         .unwrap();
         assert!(Metadata::decode(written.metadata())
@@ -1768,7 +1842,8 @@ mod tests {
                     0,
                     head(Some(metadata)),
                     Some(&["".into()]),
-                    HashAlgorithm::Blake3
+                    HashAlgorithm::Blake3,
+                    None,
                 )
                 .is_err(),
                 "{key} {kind:?}"
