@@ -5,10 +5,10 @@ use super::{Destination, Download, ObjectKind};
 use crate::cli::WidenDirs;
 use crate::proto::{DirectoryMode, TargetCondition};
 use crate::rooted::RelativePath;
+use crate::sys::absent_or_nondirectory;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -83,13 +83,7 @@ impl TemporaryAccess {
             let found = match destination.root.metadata_optional(&relative) {
                 // Beneath what is not there yet, or no directory, there is
                 // nothing to widen. The download creates it or fails.
-                Err(error)
-                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                    }) =>
-                {
-                    None
-                }
+                Err(error) if absent_or_nondirectory(&error) => None,
                 found => found?,
             };
             if let Some(metadata) = found {
