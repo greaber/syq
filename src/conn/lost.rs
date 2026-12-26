@@ -571,9 +571,9 @@ impl RemoteSpec {
     pub(crate) fn watch(&self, tell: impl Fn(&str, u64) + Send + 'static) -> Option<Watch> {
         let mut new_login = self.for_separate_logins()?;
         // It is to do nothing but answer, and to end soon where syq cannot see to that. ssh
-        // takes the first value that it gets.
+        // takes the first value of an option, but the last of `-k` and `-K`.
+        new_login.rsh.push("-k".into());
         let options = [
-            "-k",
             "-oPermitLocalCommand=no",
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=3",
@@ -642,7 +642,12 @@ impl RemoteSpec {
                         continue;
                     };
                     watched.others_get_answers(asked);
-                    watched.end_lost(looked, answered);
+                    // What this changes must not come after `end` has changed it back.
+                    let over = shared.is_over.lock().unwrap();
+                    if !*over {
+                        watched.end_lost(looked, answered);
+                    }
+                    drop(over);
                     // Who used them can end the copy at once.
                     tell(watched.untold.swap(0, Ordering::Relaxed));
                 }
