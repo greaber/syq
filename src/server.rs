@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 
 mod given_up;
 pub(crate) use given_up::forget as forget_connections;
-mod interfaces;
+pub(crate) mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
 #[cfg(debug_assertions)]
@@ -303,6 +303,8 @@ struct ServeSession<'a> {
     /// A TCP connection's id in its listener's replay set.
     connection_id: Option<&'a TcpConnectionId<'a>>,
     data_socket: Option<DataSocket>,
+    /// The budget for what goes out over that connection, if it has one.
+    pacing: Option<Arc<crate::bwlimit::transport::Budget>>,
     /// Defense-in-depth sandbox outcome to report once when the peer enables
     /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
     sandbox_status: Option<crate::sandbox::SandboxStatus>,
@@ -326,6 +328,7 @@ impl ServeSession<'_> {
             expect_token: None,
             connection_id: None,
             data_socket: None,
+            pacing: None,
             sandbox_status: None,
             capacity: None,
         }
@@ -1185,6 +1188,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         expect_token,
         connection_id,
         data_socket,
+        pacing,
         sandbox_status,
         mut capacity,
     } = session;
@@ -1490,7 +1494,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         pending.store(false, std::sync::atomic::Ordering::Release);
     }
 
+    // Only now is it certain that this is a worker of the copy.
+    if let (Some(budget), Some(socket)) = (pacing, &data_socket) {
+        budget.sends_to(socket.peer());
+    }
     if let Some(budget) = initial_sending_budget {
+        budget.sends_to(interfaces::ssh_addresses().map(|(client, _)| client));
         sending_budget
             .set(budget)
             .map_err(|_| anyhow::anyhow!("sender budget already attached"))?;
@@ -2800,7 +2809,10 @@ fn serve_tcp(
         budget: Arc::new(counted.map_or_else(Default::default, Into::into)),
     };
     let reader = RecordReader::new(counted, rc);
-    let output: Box<dyn Write + Send> = if let Some(budget) = pacing {
+    let output: Box<dyn Write + Send> = if let Some(budget) = pacing.clone() {
+        if budget.looks_at_interface() {
+            crate::conn::keep_little_unsent(&stream);
+        }
         let session = descriptor_session.clone();
         let socket = stream.try_clone()?;
         let source = checker
@@ -2828,6 +2840,7 @@ fn serve_tcp(
             expect_token: Some(token),
             connection_id: Some(&connection_id),
             data_socket: Some(stream.try_clone()?.into()),
+            pacing,
             handshake_pending: Some(handshake_pending.clone()),
             allow_tcp: true,
             checker,
@@ -2976,6 +2989,7 @@ fn serve_pacer<W: Write>(
 ) -> Result<()> {
     // What came before may have taken longer than that waits.
     budget.start_gently();
+    let mut port = interfaces::DataPort::default();
     let mut answer = |request| {
         let at = crate::nice::clock();
         let Request::Pace { rate } = request else {
@@ -2983,7 +2997,13 @@ fn serve_pacer<W: Write>(
         };
         rate.into_iter().for_each(|rate| budget.follow(rate));
         let (sent, received) = (budget.sent(), budget.received());
-        w.write_msg(&Response::Paced { at, sent, received })
+        let port = port.read(budget);
+        w.write_msg(&Response::Paced {
+            at,
+            sent,
+            received,
+            port,
+        })
     };
     let mut result = Ok(());
     while let (Ok(()), Ok(Ok(request))) = (&result, reader.recv()) {
