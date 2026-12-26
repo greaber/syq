@@ -1373,9 +1373,7 @@ fn copy_tree_command(t: &Tmp, remote: bool, flags: &str, extra: &[&str]) -> Comm
 
 #[test]
 fn hash_keeps_matching_files_and_rewrites_only_those_that_differ() {
-    // Remote copies, and same-machine ones that reuse blocks, compare files
-    // in groups. Same-machine copies without block reuse compare each file
-    // on its own, stopping at its first difference.
+    // All compare small files in groups.
     for (remote, extra) in [(false, &[][..]), (false, &["--no-W"]), (true, &[])] {
         let t = Tmp::new();
         let inodes = equal_metadata_tree(&t, 4);
@@ -1387,19 +1385,125 @@ fn hash_keeps_matching_files_and_rewrites_only_those_that_differ() {
             let now = fs::metadata(t.path(&format!("dst/same{n}"))).unwrap().ino();
             assert_eq!(now, *inode, "{case} same{n}");
         }
-        let grouped = remote || !extra.is_empty();
         let observed = tuning_observed(&out);
-        assert_eq!(
-            observed["compared_files"],
-            if grouped { 8 } else { 0 },
-            "{case}"
-        );
-        assert_eq!(
-            observed["kept_files"],
-            if grouped { 4 } else { 0 },
-            "{case}"
-        );
+        assert_eq!(observed["compared_files"], 8, "{case}");
+        assert_eq!(observed["kept_files"], 4, "{case}");
         assert_eq!(observed["range_requests"], 0, "{case}");
+    }
+}
+
+/// On the same machine a group only finds the files to keep. Whatever else
+/// becomes of a file is as if it had been compared on its own.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_local_files_fare_in_groups_as_they_do_alone() {
+    let copy = |alone: bool, extra: &[&str]| {
+        let t = Tmp::new();
+        let both = |name: &str, source: &[u8], destination: &[u8], mode: u32| {
+            for (side, data, mode, time) in [
+                ("src", source, 0o644, 1_600_000_000),
+                ("dst", destination, mode, 1_500_000_000),
+            ] {
+                let path = t.path(&format!("{side}/{name}"));
+                write(&path, data);
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                set_mtime(&path, time);
+            }
+        };
+        let limit = 64 << 10;
+        both("same", &prng(limit, 1), &prng(limit, 1), 0o600);
+        both("larger", &prng(limit + 1, 2), &prng(limit + 1, 2), 0o600);
+        both("differs", &prng(3000, 3), &prng(3000, 4), 0o600);
+        both("empty", b"", b"", 0o600);
+        both("linked", b"linked", b"linked", 0o600);
+        fs::hard_link(t.path("dst/linked"), t.path("other-name")).unwrap();
+        both("unreadable", b"the same", b"the same", 0);
+        both("unreadable-differs", b"one", b"two", 0);
+        both("no-source", b"the same", b"the same", 0o600);
+        let no_source = t.path("src/no-source");
+        fs::set_permissions(&no_source, fs::Permissions::from_mode(0)).unwrap();
+        // The kernel copies the hole.
+        both("hole", &[], &[1; 48 << 10], 0o600);
+        let hole = OpenOptions::new().write(true).open(t.path("src/hole"));
+        hole.unwrap().set_len(48 << 10).unwrap();
+        set_mtime(&t.path("src/hole"), 1_600_000_000);
+
+        let inode = |name: &str| fs::metadata(t.path(&format!("dst/{name}"))).unwrap().ino();
+        let names = ["same", "larger", "differs", "empty", "linked", "hole"];
+        let before = names.map(inode);
+        let mut command = copy_tree_command(&t, false, "-rtc", extra);
+        command.args(["-p", "-v"]);
+        if alone {
+            command.env("SYQ_TEST_PER_FILE_COMPARISON", "1");
+        }
+        let out = command.run().unwrap();
+        let observed = tuning_observed(&out);
+        let kept: Vec<_> = std::iter::zip(names, before)
+            .filter(|&(name, before)| inode(name) == before)
+            .map(|(name, _)| name)
+            .collect();
+        let files = names.map(|name| {
+            let path = t.path(&format!("dst/{name}"));
+            let metadata = fs::metadata(&path).unwrap();
+            assert_eq!(read(&path), read(&t.path(&format!("src/{name}"))), "{name}");
+            (metadata.mode(), metadata.mtime(), metadata.blocks())
+        });
+        assert_eq!(read(&t.path("other-name")), b"linked");
+        assert!(partial_files(&t.path("dst")).is_empty());
+        let mut messages: Vec<_> = stderr_of(&out)
+            .lines()
+            .filter(|line| line.contains("readable") || line.contains("no-source"))
+            .map(str::to_owned)
+            .collect();
+        messages.sort();
+        let mut listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| names.contains(line))
+            .map(str::to_owned)
+            .collect();
+        listed.sort();
+        let grouped = observed["compared_files"].as_u64().unwrap();
+        assert_eq!(grouped > 0, !alone, "{observed}");
+        // Neither the empty nor the larger file, nor the kept ones.
+        assert_eq!(observed["small_batches"], 0, "{observed}");
+        (
+            out.status.code(),
+            observed["local_whole_files"].clone(),
+            (kept, files, messages, listed),
+        )
+    };
+    for extra in [&[][..], &["--inplace"], &["-H"]] {
+        let grouped = copy(false, extra);
+        assert_eq!(grouped, copy(true, extra), "{extra:?}");
+        let (kept, ..) = &grouped.2;
+        assert!(kept.starts_with(&["same", "larger"]), "{kept:?}");
+    }
+}
+
+/// A file that changes between its comparison and its being kept is compared
+/// again.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_small_local_file_written_after_its_comparison_is_copied() {
+    for side in ["src", "dst"] {
+        let t = Tmp::new();
+        for n in 0..3 {
+            for side in ["src", "dst"] {
+                write(&t.path(&format!("{side}/file{n}")), &prng(5000, n));
+            }
+            set_mtime(&t.path(&format!("dst/file{n}")), 1);
+        }
+        let (ready, go_on) = (t.path("hashed"), t.path("continue"));
+        let mut child = copy_tree_command(&t, false, "-ac", &["--performance-tuning=workers=1"])
+            .env("SYQ_TEST_SMALL_HASHED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &go_on)
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the comparison");
+        write(&t.path(&format!("{side}/file1")), &prng(5000, 10));
+        release_confinement_barrier(&go_on);
+        assert!(child.wait().unwrap().success(), "{side}");
+        assert_same_tree(&t.path("src"), &t.path("dst"));
     }
 }
 

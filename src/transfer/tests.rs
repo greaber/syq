@@ -801,7 +801,8 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
         worker.in_place_group_limit(),
         compact.0.min(MAX_DIFFERING_FILE_BYTES)
     );
-    Arc::get_mut(&mut worker.opts).unwrap().same_host = true;
+    Arc::get_mut(&mut worker.opts).unwrap().transfer_strategy =
+        crate::cli::TransferStrategy::WholeFile;
     assert_eq!(worker.in_place_group_limit(), COMPACT_PATCH_BYTES);
     assert_eq!(compact.1, COMPACT_PATCH_BYTES);
     // Compact windows change the group budget but keep the per-file limit.

@@ -213,6 +213,11 @@ const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
 /// once, where a group's source waits for the destination's hashes: on a
 /// fast link, larger files take longer in groups.
 const PROTECTED_MAX_FILE: u64 = 512 << 10;
+/// Files up to this size are compared in groups on the same host without block
+/// reuse. For small ones the per-file path mostly passes requests back and
+/// forth. From about four times this size on it is as fast, as it hashes both
+/// files at once.
+const LOCAL_MAX_FILE: u64 = 64 << 10;
 /// Comparison block of the grouped path unless one is configured. A small
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
@@ -391,6 +396,8 @@ struct Group {
     published: Vec<(usize, u64, u64)>,
     /// Changed bytes carried by this group's publication request.
     inline_bytes: u64,
+    /// `Worker::only_keeps`.
+    only_keeps: bool,
 }
 
 impl Worker {
@@ -436,6 +443,13 @@ impl Worker {
         (self.compact_windows || self.automatic_upload())
             && !self.opts.restricted_source
             && !(self.opts.restricted_receiver && self.opts.inplace)
+    }
+
+    /// Whether groups only find the files to keep. The per-file path deals with
+    /// all others: it reports those that cannot be read, and on the same host
+    /// it copies in the kernel.
+    fn only_keeps(&self) -> bool {
+        self.opts.protects_existing_contents() || self.compares_whole_here()
     }
 
     /// A file the copy may not replace needs no contents. With whole-file
@@ -484,6 +498,8 @@ impl Worker {
         };
         let file = if self.opts.protects_existing_contents() {
             PROTECTED_MAX_FILE
+        } else if self.compares_whole_here() {
+            LOCAL_MAX_FILE
         } else {
             PATCH_MAX_FILE
         };
@@ -947,7 +963,7 @@ impl Worker {
                         block: self.patch_block(),
                         files: existing,
                         batch: compare_batch,
-                        check_only: self.opts.protects_existing_contents(),
+                        check_only: self.only_keeps(),
                     })?;
                     destination.push_back((groups.len(), Stage::Hash, std::time::Instant::now()));
                     groups.push(Group {
@@ -1755,8 +1771,7 @@ impl Worker {
                     Err(_) => Vec::new(),
                 };
                 for &i in &group.files {
-                    let protected = self.opts.protects_existing_contents();
-                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() || protected {
+                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() || self.only_keeps() {
                         Compared::ComparePerFile
                     } else {
                         Compared::Differs
@@ -1798,11 +1813,9 @@ impl Worker {
                         }
                         continue;
                     }
-                    // A protected file that is no longer the one planned
-                    // for is compared again on its own.
-                    if self.opts.protects_existing_contents()
-                        && basis.is_none_or(|basis| basis.len != job.entry.size)
-                    {
+                    // One that cannot be read, or is no longer the one planned
+                    // for, is compared again on its own.
+                    if self.only_keeps() && basis.is_none_or(|basis| basis.len != job.entry.size) {
                         continue;
                     }
                     // A comparison that sends no payload only decides
@@ -1916,9 +1929,11 @@ impl Worker {
                     // than one reply carries. A compact in-place update
                     // sends its pieces on this connection after the group.
                     let streamed = !compare_only && data.is_empty() && matching.contains(&false);
-                    if matching.len() as u64 != job.entry.size.div_ceil(block)
-                        || (compare_only && matching.iter().any(|same| !same))
-                    {
+                    if matching.len() as u64 != job.entry.size.div_ceil(block) {
+                        continue;
+                    }
+                    if compare_only && matching.contains(&false) {
+                        outcomes[i] = Some(Compared::Differs);
                         continue;
                     }
                     // A streamed patch's file is not checked against an
@@ -1988,6 +2003,7 @@ impl Worker {
                         continue;
                     }
                     self.limit(sent);
+                    group.only_keeps = patch.keep_only;
                     patches.push(patch);
                     group.inline_bytes += sent;
                     group.published.push((i, sent, reused));
@@ -2031,7 +2047,7 @@ impl Worker {
             // An existing file the planner found it could
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
-            keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
+            keep_only: job.dst_entry.is_some() && self.only_keeps(),
             expected_hash: self.opts.expected_hashes_for(job),
             replace: self.replaces_representative(job),
         }
@@ -2071,7 +2087,9 @@ impl Worker {
                     replaced,
                 },
                 Err(error) if error.retried() => {
-                    if error.stale_condition {
+                    if group.only_keeps {
+                        Compared::ComparePerFile
+                    } else if error.stale_condition {
                         Compared::StaleCondition
                     } else {
                         Compared::Differs
