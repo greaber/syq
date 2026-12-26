@@ -117,6 +117,11 @@ impl KeptLogin {
         self.state().key.is_some() && crate::persistence::socket_is_ready(socket).unwrap_or(true)
     }
 
+    /// Whether the login of this command is one for `key`.
+    pub(super) fn is_for(&self, key: &Option<String>) -> bool {
+        key.is_some() && self.state().key == *key
+    }
+
     /// Take over a login for `key` at `socket`. If there is none, the login
     /// that this command then makes can go on to another one.
     pub(super) fn take(&self, key: Option<String>, socket: &Path) -> bool {
@@ -418,17 +423,27 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
             "identityfile" | "certificatefile" => ["", ".pub", "-cert", "-cert.pub"]
                 .map(|part| format!("{value}{part}"))
                 .to_vec(),
-            name if TRUST.contains(&name) => value.split(' ').map(str::to_owned).collect(),
+            // Several files, or one with spaces in its name: ssh prints no quotes.
+            name if TRUST.contains(&name) => std::iter::once(value)
+                .chain(value.split(' '))
+                .map(str::to_owned)
+                .collect(),
             _ => Vec::new(),
         })
         .map(|path| match (path.strip_prefix("~/"), &home) {
             (Some(path), Some(home)) => home.join(path.trim_start_matches('/')),
             _ => PathBuf::from(path),
-        });
+        })
+        // Not `none`.
+        .filter(|path| path.is_absolute());
     for file in files {
         let found = std::fs::metadata(file).ok();
         let of = |file: std::fs::Metadata| {
-            let changed = [file.mtime() as u64, file.mtime_nsec() as u64];
+            // On macOS, whatever is written to `/dev/null` changes that.
+            let changed = match file.is_file() {
+                true => [file.ctime() as u64, file.ctime_nsec() as u64],
+                false => [0; 2],
+            };
             [file.dev(), file.ino(), changed[0], changed[1]]
         };
         for number in found.map_or([0; 4], of) {

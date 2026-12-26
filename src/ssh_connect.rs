@@ -740,7 +740,7 @@ fn program() -> Option<String> {
 
 /// Whether `program` is OpenSSH itself. A script or another program under its
 /// name can take connections elsewhere, for instance through a proxy.
-fn is_openssh(program: &OsStr) -> bool {
+pub(crate) fn is_openssh(program: &OsStr) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_SSH_SCRIPT").is_some() {
         return true;

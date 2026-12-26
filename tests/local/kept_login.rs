@@ -40,6 +40,8 @@ if '-G' in words:
     setup = 'syq-helper-target' in arguments[-1] or 'install_umask=' in arguments[-1]
     if setup and os.path.exists(root + '/setup-config'):
         print(open(root + '/setup-config').read())
+    if 'nohup' in arguments[-1] and os.path.exists(root + '/detached-config'):
+        print(open(root + '/detached-config').read())
     print(open(root + '/config').read())
     for at, word in enumerate(words):
         if word == '-i':
@@ -907,7 +909,24 @@ fn a_command_with_other_settings_logs_in_itself() {
             assert_eq!(server.copy(|_| ()), [KEPT], "{name}");
             assert_eq!(server.copy(|_| ()), ["joins"], "{name}");
         }
+        // Without the right to read it, ssh accepts no server or knows none.
+        let unreadable = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+        fs::set_permissions(server.t.path(&names[0]), unreadable).unwrap();
+        assert_eq!(server.copy(|_| ()), [KEPT], "{setting}");
     }
+    // A single file, whose directory's name ends with a space.
+    let file = server.t.path("directory /hosts");
+    server.configure(&format!("userknownhostsfile {}", file.display()));
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    write(&file, b"a key");
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    // On macOS, whatever is written to `/dev/null` changes its time, as with this.
+    let device = server.t.path("device");
+    fs::create_dir(&device).unwrap();
+    server.configure(&format!("userknownhostsfile {}", device.display()));
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    write(&device.join("written"), b"");
+    assert_eq!(server.copy(|_| ()), ["joins"]);
     // One that ssh forwards but does not log in with.
     server.configure("identityagent none\nforwardagent yes");
     assert_eq!(agent("agent1"), [KEPT]);
@@ -1026,6 +1045,57 @@ fn a_copy_between_servers_uses_no_login_that_setup_made_with_other_settings() {
     let setup = ["another login", "another login"];
     let copy = [OWN, "another login"];
     assert_eq!(log, [&[OWN][..], &setup, &copy].concat());
+}
+
+/// It checks the helper before, and that login has the settings for another
+/// command. OpenSSH's `Match command` can choose the user by that.
+#[test]
+fn a_detached_copy_uses_no_login_that_was_made_with_other_settings() {
+    let server = Server::new();
+    write(&server.t.path("source"), b"payload");
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    let detached = |name: &str| {
+        let mut syq = server.syq(&["cp", "--no-tcp", "--detach"]);
+        syq.args(["--peer-auth", "own-credentials", "--syq-path"])
+            .args([env!("CARGO_BIN_EXE_syq"), "--from", "one"])
+            .arg(server.t.path("source"))
+            .args(["--to", "two", "--as"])
+            .arg(server.t.path(name));
+        assert_output_ok(&syq.capture_output().unwrap());
+        wait_for("the copy", Duration::from_secs(30), || {
+            fs::read(server.t.path(name)).is_ok_and(|copy| copy == b"payload")
+        });
+        // The last one is the server's own.
+        let mut log = server.logged();
+        assert_eq!(log.pop().as_deref(), Some("another login"), "{log:?}");
+        log
+    };
+    assert_eq!(detached("same"), [KEPT, "joins"]);
+    write(&server.t.path("detached-config"), b"user operator");
+    assert_eq!(detached("other"), ["joins", "another login"]);
+}
+
+/// Such a script can look for its files in another directory.
+#[test]
+fn a_script_around_ssh_gets_its_options_as_they_are() {
+    let server = Server::new();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec ssh \"$@\"\n",
+        server.t.s("options")
+    );
+    executable(&server.t.path("bin/job-ssh"), script.as_bytes());
+    for name in ["source", "job.conf"] {
+        write(&server.t.path(name), b"");
+    }
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    let mut syq = server.syq(&["cp", "--no-tcp", "--rsh", "job-ssh -F job.conf"]);
+    syq.args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "source"])
+        .args(["--to", "server", "--as", &server.t.s("copy")])
+        .env_remove("SYQ_TEST_SSH_SCRIPT");
+    assert_output_ok(&syq.capture_output().unwrap());
+    let options = fs::read_to_string(server.t.path("options")).unwrap();
+    assert!(options.contains("-F job.conf"), "{options}");
+    assert!(!options.contains("/job.conf"), "{options}");
 }
 
 #[test]

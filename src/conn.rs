@@ -3970,10 +3970,20 @@ impl RemoteSpec {
         let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
             let mut login = self.ssh_command(SshConnection::Control, false);
             login.arg(remote_command);
-            // It ends with the coordinator. If that has to be installed first,
-            // the next login does all the rest.
-            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
-                kept.note(self.login_key(&login, None));
+            if let Some(kept) = &mux.kept {
+                if !mux.login_is_open() {
+                    // It ends with the coordinator. If that has to be installed
+                    // first, the next login does all the rest.
+                    kept.note(self.login_key(&login, None));
+                } else {
+                    // `Match command` can give this command another user, for
+                    // instance, than the one that the open login was made for.
+                    let mut own = self.ssh_command(SshConnection::Independent, false);
+                    own.arg(remote_command);
+                    if !kept.is_for(&self.login_key(&own, None)) {
+                        return self.start_login(SshConnection::Independent, separate(), redirect);
+                    }
+                }
             }
             (SshConnection::Control, login)
         } else {
