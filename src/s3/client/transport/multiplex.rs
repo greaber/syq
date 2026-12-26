@@ -382,9 +382,6 @@ impl Pools {
         };
         // A square pool gives 16 paths for 256 requests and 64 for 4096.
         // When the peer allows fewer streams, open enough for its limit.
-        // A callback batch has no initial listing. The first requests
-        // already need their own connections. Offer HTTP/2 on those
-        // sockets so the next round can use their warm TCP windows.
         let paths = state.ready.len() + state.opening;
         // The initial limit of one lets a connection send the first
         // request safely. Until SETTINGS or a reply confirms a limit,
@@ -408,8 +405,15 @@ impl Pools {
         };
         let spread = paths.saturating_mul(paths) < state.active;
         let grow = if state.ready.is_empty() {
-            (list || state.active > INDEPENDENT)
-                && (state.opening == 0 || (callback() && paths < MAX_CALLBACK_PROBES))
+            // A callback batch has no initial listing. Offer HTTP/2 on the
+            // sockets the first requests need, but first reuse connections
+            // from metadata checks. Cap the estimate since some may be gone.
+            if state.active > INDEPENDENT && callback() {
+                let connected = self.connect.ahead.connections(request.uri());
+                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
+            } else {
+                (list || state.active > INDEPENDENT) && state.opening == 0
+            }
         } else if spread {
             true
         } else if let Some(limit) = limit {

@@ -622,10 +622,42 @@ async fn a_callback_burst_can_negotiate_a_pool_without_a_listing() {
             .map(|_| pools.choose(&put(4096)).unwrap())
             .collect::<Vec<_>>();
         assert!(turns[..INDEPENDENT].iter().all(|t| t.opening.is_none()));
-        assert!(turns[INDEPENDENT..64].iter().all(|t| t.opening.is_some()));
-        assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), 64);
+        assert!(turns[INDEPENDENT..INDEPENDENT + 64]
+            .iter()
+            .all(|t| t.opening.is_some()));
+        assert!(turns[INDEPENDENT + 64..]
+            .iter()
+            .all(|t| t.opening.is_none()));
     })
     .await;
+}
+
+#[tokio::test]
+async fn callbacks_use_existing_connections_before_making_offers() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let get = Request::get("https://example.test/a")
+        .header("range", "bytes=0-4095")
+        .body(SdkBody::empty())
+        .unwrap();
+    let other = "https://other.test/a".parse().unwrap();
+    for (uri, count, reuse) in [
+        (&other, 32, INDEPENDENT),
+        (get.uri(), 32, 32),
+        (get.uri(), 64, 64),
+    ] {
+        for _ in 0..count {
+            ahead.connected(uri, Duration::from_millis(150));
+        }
+        callback_request(true, async {
+            let turns = (0..=reuse)
+                .map(|_| pools.choose(&get).unwrap())
+                .collect::<Vec<_>>();
+            assert!(turns[..reuse].iter().all(|t| t.opening.is_none()));
+            assert!(turns[reuse].opening.is_some());
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
