@@ -73,6 +73,7 @@ impl Session {
             Some(&mut slot.parents),
             ops,
             check_cancelled,
+            |_| {},
         );
         if let Some(file) = file {
             slot.entries.insert(entry, file);
@@ -259,6 +260,7 @@ impl FileSession {
             Some(parents),
             ops,
             check_cancelled,
+            |_| {},
         )? {
             anyhow::ensure!(
                 !matches!(item.action, Action::Put { .. }),
@@ -303,6 +305,7 @@ impl FileSession {
             None,
             ops,
             check_cancelled,
+            |_| {},
         )?;
         Ok(outcome)
     }
@@ -420,6 +423,7 @@ impl FileSession {
         mut parents: Option<&mut parents::Parents>,
         ops: &mut crate::fsops::FsOps,
         check_cancelled: impl Fn() -> Result<()>,
+        preview: impl FnOnce(&PinnedPath),
     ) -> Result<Response> {
         let result = (|| match operation {
             Operation::Batch(_) | Operation::Abort(_) => {
@@ -508,6 +512,7 @@ impl FileSession {
                 };
                 if *dry_run || skipped {
                     if *write && !skipped {
+                        preview(&selected);
                         if let Some(id) = placement.admission {
                             parents
                                 .context("missing stream admissions")?
@@ -705,7 +710,7 @@ impl FileSession {
 #[derive(Debug)]
 pub(crate) enum StreamWrite {
     Skipped,
-    Preview,
+    Preview { reason: &'static str },
     Written(u64),
 }
 
@@ -753,13 +758,27 @@ pub(crate) fn write_local_stream(
         metadata,
         source_meta,
     };
-    if let Response::DescriptorInspected { skipped, .. } =
-        FileSession::handle(&mut slot, &open, None, None, &mut ops, &check_cancelled)?
-    {
+    // Report the same entry the preview inspected, without a second path lookup.
+    let mut reason = "content_differs";
+    if let Response::DescriptorInspected { skipped, .. } = FileSession::handle(
+        &mut slot,
+        &open,
+        None,
+        None,
+        &mut ops,
+        &check_cancelled,
+        |selected| {
+            if matches!(selected, PinnedPath::Missing(_)) {
+                reason = "destination_missing";
+            } else if matches!(selected, PinnedPath::Leaf(leaf) if leaf.metadata().is_symlink()) {
+                reason = "type_differs";
+            }
+        },
+    )? {
         return Ok(if skipped {
             StreamWrite::Skipped
         } else {
-            StreamWrite::Preview
+            StreamWrite::Preview { reason }
         });
     }
     let stage = slot.as_mut().context("missing local download stage")?;
@@ -789,6 +808,7 @@ pub(crate) fn write_local_stream(
         None,
         &mut ops,
         check_cancelled,
+        |_| {},
     )?;
     Ok(StreamWrite::Written(size))
 }

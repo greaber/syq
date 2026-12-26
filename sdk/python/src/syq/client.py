@@ -782,6 +782,9 @@ def _copy_arguments(
             contents_count += appended
     if from_ is not None:
         argv.extend(("--from", _text_arg(from_, label="from_")))
+        # A download URL selects the file itself, with no separate path.
+        if command == "cp" and from_[:8].lower().startswith(("http://", "https://")):
+            source_count += 1
     if cwd is not None and root is not None:
         raise SyqInvocationError("cwd and root are mutually exclusive")
     if cwd is not None:

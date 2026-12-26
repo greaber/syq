@@ -2848,6 +2848,25 @@ fn http_source_url(copy: &NativeCopyFields) -> Result<Option<url::Url>> {
     Ok(Some(url))
 }
 
+/// The switches that can follow an HTTP source, also for shell completion.
+pub(crate) fn http_copy_option(id: &str) -> bool {
+    placement_option(id).is_some()
+        || matches!(
+            id,
+            "dry_run"
+                | "quiet"
+                | "no_progress"
+                | "verbose"
+                | "if_exists"
+                | "existing"
+                | "follow_dst"
+                | "results"
+                | "results_fd"
+                | "stats"
+                | "resource_limits_arg"
+        )
+}
+
 fn parse_http_copy(
     parsed: NativeCopyCommand,
     matches: &clap::ArgMatches,
@@ -2856,18 +2875,8 @@ fn parse_http_copy(
     for argument in NativeCopyCommand::command().get_arguments() {
         let id = argument.get_id().as_str();
         if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
-            && !matches!(
-                id,
-                "from"
-                    | "dry_run"
-                    | "quiet"
-                    | "no_progress"
-                    | "verbose"
-                    | "if_exists"
-                    | "existing"
-                    | "follow_dst"
-            )
-            && placement_option(id).is_none()
+            && id != "from"
+            && !http_copy_option(id)
             && source_selector(id).is_none()
         {
             bail!(
@@ -2877,6 +2886,7 @@ fn parse_http_copy(
         }
     }
     let copy = parsed.copy;
+    validate_native_results_fd(copy.results_output.results_fd)?;
     let (option, path) = PLACEMENT_OPTIONS
         .iter()
         .zip(copy.placements())
@@ -2913,7 +2923,14 @@ fn parse_http_copy(
     });
     args.native.interface = Interface::NativeCp;
     args.native.follow_dst = copy.follow_dst;
+    args.output.results = copy.results_output.into_target();
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
+    if let Some(limits) = &args.transfer.resource_limits {
+        anyhow::ensure!(
+            limits.workers.is_none() && limits.nice.is_none(),
+            "HTTP downloads only support the bandwidth key of --resource-limits"
+        );
+    }
     args.times = false; // Last-Modified is optional.
     Ok(args)
 }

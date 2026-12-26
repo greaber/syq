@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -173,10 +174,19 @@ class Download:
     def finish(self, content=CONTENT):
         """Run it to the end, and return what the server sent for that."""
         self.case.pace = 64 * MIB
-        process = self.start()
-        output = process.communicate(timeout=60)[1]
+        process = self.start('--results-fd=1')
+        records, output = process.communicate(timeout=60)
         assert process.returncode == 0, (self.name, output)
         assert self.target.read_bytes() == content, f'{self.name}: wrong content'
+        events = [json.loads(line) for line in records.splitlines()]
+        result = events[-1]
+        assert result['type'] == 'result' and result['status'] == 'success'
+        assert result['bytes_transferred'] + result['bytes_unchanged'] == len(content), result
+        if self.name == 'interrupted':
+            assert 0 < result['bytes_unchanged'] < SIZE, result
+            assert result['bytes_transferred'] == asked(self), result
+        if self.name == 'refused':
+            assert result['bytes_unchanged'] == 0, result
         assert self.partials() == [], (self.name, self.partials())
         assert self.records() == [], (self.name, self.records())
         self.server.finish()
