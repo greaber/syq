@@ -53,21 +53,29 @@ fn keep_other_spellings(
         return Ok(());
     }
     let mut alike = crate::transfer::spelling::Alike::new();
-    let mut extras: HashMap<u64, Vec<&[u8]>> = HashMap::new();
+    let mut extras: HashMap<u64, Vec<&Candidate>> = HashMap::new();
     // Also what stays for what is in it, but would lose the rest.
     for extra in found.iter().filter(|c| !plan.shields(&c.path)) {
         let number = alike.path(&extra.path);
-        extras.entry(number).or_default().push(&extra.path);
+        extras.entry(number).or_default().push(extra);
     }
     if extras.is_empty() {
         return Ok(());
     }
     let mut same = Vec::new();
+    let mut above = HashSet::new();
     for claim in plan.claimed_paths().filter(unseen) {
-        if let Some(extras) = extras.get(&alike.path(claim)) {
-            if claimed_entry(root, claim)?.is_some() {
-                let shields = plan.shields(claim);
-                same.extend(extras.iter().map(|path| (*path, shields)));
+        // A key does not claim the directories that it is in, but goes there.
+        let ends = claim.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+        let parents = ends.map(|(end, _)| (&claim[..end], true));
+        let parents = parents.filter(|(path, _)| above.insert(*path) && unseen(path));
+        for (path, parent) in parents.chain([(claim, false)]) {
+            let extras = extras.get(&alike.path(path)).into_iter().flatten();
+            let extras = extras.filter(|extra| !parent || extra.kind == "dir");
+            let extras: Vec<_> = extras.map(|extra| &extra.path[..]).collect();
+            if !extras.is_empty() && claimed_entry(root, path)?.is_some() {
+                let shields = plan.shields(path);
+                same.extend(extras.into_iter().map(|path| (path, shields)));
             }
         }
     }
@@ -468,9 +476,17 @@ impl Engine {
         if local.is_some() && found.iter().all(|c| plan.keeps(&c.path)) {
             return Ok((Vec::new(), unwritable, before));
         }
-        // Claims that the walk did not come across can still have aliases there.
+        // Claims that the walk did not come across can still have aliases there. What is
+        // only copied after this is not looked up: a mount can then remember a directory
+        // in another spelling that this removes.
         if let Some((dst, _)) = local {
-            for path in plan.claimed_paths().filter(|path| !seen.contains(*path)) {
+            let later = |path: &[u8]| {
+                let mut scopes = plan.scopes.iter();
+                self.args.copy_policy.prune_before
+                    && scopes.any(|scope| prune::beneath(path, scope).is_some())
+            };
+            let unseen = |path: &&[u8]| !seen.contains(*path) && !later(path);
+            for path in plan.claimed_paths().filter(unseen) {
                 if let Some(meta) = claimed_entry(&dst.root, path)? {
                     note(&mut identities, &meta, plan.shields(path));
                 }
@@ -807,6 +823,30 @@ mod spelling_tests {
             "skipped/file",
         ];
         assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn the_directory_that_a_claim_goes_to_is_kept_in_any_spelling() {
+        let directory = crate::test_support::tempdir().unwrap();
+        // Stands for a file system that ignores case, before the copy.
+        std::fs::create_dir_all(directory.path().join("k/sub")).unwrap();
+        let root = Root::open(directory.path()).unwrap();
+        for (kind, kept) in [("dir", true), ("file", false)] {
+            let mut plan = Plan::default();
+            plan.scope(b"k");
+            plan.claim_file(b"k/sub/new");
+            plan.claim_file(b"k/away/new");
+            let walked = [("k/SUB", kind), ("k/SUB/old", "file"), ("k/AWAY", "dir")];
+            let found = walked.map(|(path, kind)| Candidate {
+                kind,
+                ..Candidate::object(path.into(), 0, false)
+            });
+            let seen = walked.map(|(path, _)| path.as_bytes().to_vec()).into();
+            keep_other_spellings(&mut plan, &root, &found, &seen).unwrap();
+            let keeps = walked.map(|(path, _)| plan.keeps(path.as_bytes()));
+            // What is no directory has to make room for one.
+            assert_eq!(keeps, [kept, false, false], "{kind}");
+        }
     }
 
     #[test]

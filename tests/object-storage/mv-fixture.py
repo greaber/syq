@@ -674,6 +674,7 @@ def pruned_places(s3):
         (('other/foo', 'more/bar'), ('FOO', 'old'), ('--srcs-in', 'other', '--srcs-in', 'more'), ('bar', 'foo')),
         # What is not copied would be beneath a file, which says nothing about the rest.
         (('k/new', 'k/parent/file'), ('k/parent', 'k/old'), ('--where', 'src.size < 9B', 'k'), ('k/new', 'k/parent')),
+        (('k/new', 'k/sub/file'), ('k/SUB', 'k/old'), ('--where', 'src.size < 9B', 'k'), ('k/new',)),
         # Another link of an ignored file is extra. But all that is in an ignored directory stays.
         (('k/new',), ('k/keep', 'k/extra=k/keep'), ('--ignore=keep', 'k'), ('k/keep', 'k/new')),
         (('live/new', 'in/other'), ('Live/old',), ('--ignore=/Live/', 'live', '--srcs-in', 'in'),
