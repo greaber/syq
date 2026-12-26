@@ -2463,29 +2463,45 @@ fn a_new_file_with_its_own_name_resumes_an_earlier_partial() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_file_disconnect_reuses_the_received_prefix() {
-    let t = Tmp::new();
-    let data = prng((8 << 20) + 17, 6753);
-    write(&t.path("src/file"), &data);
-    let marker = t.path("dropped");
-    let (request, count) = {
+    for route in ["tcp", "udp", "ssh"] {
+        let t = Tmp::new();
+        let data = prng((8 << 20) + 17, 6753);
+        write(&t.path("src/file"), &data);
+        let (marker, looked) = (t.path("dropped"), t.path("looked"));
+        let mut command = automatic_new_files(&t, false, route != "ssh");
+        if route == "udp" {
+            command
+                .env_remove("SYQ_TEST_REQUIRE_TCP")
+                .env("SYQ_TEST_UDP", "1")
+                .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+                .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
+        }
         // Four pieces leave the first default block available for reuse.
-        ("patch-data", "4")
-    };
-    let out = automatic_new_files(&t, false, true)
-        .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
-        .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", count)
-        .env("SYQ_TEST_DROP_MARKER", &marker)
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert!(marker.exists(), "{}", stderr_of(&out));
-    assert_eq!(read(&t.path("dst/file")), data);
-    assert!(
-        stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
-        "{}",
-        stderr_of(&out)
-    );
-    assert!(partial_files(&t.path("dst")).is_empty());
+        let out = command
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "patch-data")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "4")
+            .env("SYQ_TEST_DROP_MARKER", &marker)
+            .env("SYQ_TEST_DESTINATION_HASHES", &looked)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let log = format!("{route}: {}", stderr_of(&out));
+        assert!(marker.exists(), "{log}");
+        // Only over TCP is the receiver asked for a partial first.
+        let looked = fs::read_to_string(&looked).unwrap_or_default();
+        assert_eq!(
+            looked.contains("existing 0"),
+            route == "tcp",
+            "{log}{looked}"
+        );
+        assert_eq!(log.contains("over UDP"), route == "udp", "{log}");
+        assert_eq!(read(&t.path("dst/file")), data);
+        assert!(
+            stats_bytes(&out, "bytes unchanged or reused") >= 4 << 20,
+            "{log}"
+        );
+        assert!(partial_files(&t.path("dst")).is_empty());
+    }
 }
 
 #[cfg(debug_assertions)]
