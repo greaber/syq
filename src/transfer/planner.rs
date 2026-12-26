@@ -6573,6 +6573,12 @@ impl Planner<'_> {
             if directories.unnumbered {
                 walk.unmatched = walk.seen.keys().collect();
             }
+            if walk.reaches_all {
+                // It can be a source's own file that a claim leads to and so keeps.
+                for extra in &walk.entries {
+                    refuse_pruning_source(&source_paths, &root, &extra.path)?;
+                }
+            }
             if self.opts.may_suggest_directory_access() {
                 access_candidates.extend(
                     walk.entries

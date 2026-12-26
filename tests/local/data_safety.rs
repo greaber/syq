@@ -665,6 +665,42 @@ fn prune_keeps_the_files_of_every_source_mounted_in_one_place() {
     }
 }
 
+/// If a source is mounted in two places, what looks extra in one is a copied file in the
+/// other, and stays. It must still tell that the copy would write into its source.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_a_source_that_is_mounted_in_two_places_of_the_destination() {
+    for (options, status) in [
+        (&["--prune-before"][..], 1),
+        (&["--prune-before", "--widen-dirs=all"], 1),
+        (&["--prune-before", "-n"], 1),
+        (&["--prune", "-n"], 23),
+    ] {
+        let t = Tmp::new();
+        // The first `two` would replace the second.
+        let sources = ["src/a/one", "src/a/two", "src/b/two", "src/b/only"];
+        for path in sources {
+            write(&t.path(path), path.as_bytes());
+        }
+        for place in ["dst/a", "dst/b"] {
+            fs::create_dir_all(t.path(place)).unwrap();
+        }
+        let mounts = [("src/b", "dst/a"), ("src/b", "dst/b")];
+        let copied = ["--srcs-in", "src", "--into", "dst"];
+        let args = [&["cp"], options, &copied].concat();
+        let Some(out) = syq_with_mounts(&t, &mounts, &args) else {
+            return;
+        };
+        assert_eq!(out.status.code(), Some(status), "{options:?}: {out:?}");
+        let refused = stderr_of(&out).contains("the copy also reads from");
+        assert!(refused, "{options:?}: {out:?}");
+        for path in sources {
+            assert_eq!(read(&t.path(path)), path.as_bytes(), "{options:?}");
+        }
+        assert!(!t.path("src/b/one").exists(), "{options:?}");
+    }
+}
+
 /// Several directories are searched together for what to prune. If that fails in
 /// one, what was found in those before it still counts: the copy must not go on
 /// and overwrite a source.
