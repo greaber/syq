@@ -1298,6 +1298,8 @@ struct Place {
     /// of its own.
     accepted: bool,
     shared_read: bool,
+    /// An SDK retry or a retry of the body reuses this permit.
+    attempts: u8,
     /// How often it was refused, and if that is why it is judged apart, what is
     /// known there about the last time it was sent. And what it does, and what was
     /// known before it was last sent.
@@ -1342,7 +1344,16 @@ pub(super) fn sends(method: &str) {
         let mut place = turn.place.lock().unwrap();
         place.kind = apart::Kind::of(method);
         place.shared_read = false;
+        place.attempts = place.attempts.saturating_add(1);
     });
+}
+
+/// A callback retries on the ordinary pool even if the service offered
+/// HTTP/2. This also covers a version or checksum fallback.
+pub(super) fn callback_retry() -> bool {
+    CURRENT
+        .try_with(|turn| turn.place.lock().unwrap().attempts > 1)
+        .unwrap_or(false)
 }
 
 /// This attempt got its answer while another request shared the connection.
@@ -1826,6 +1837,7 @@ impl Budget {
             since: now,
             accepted: false,
             shared_read: false,
+            attempts: 0,
             refusals: 0,
             apart: None,
             kind: Default::default(),

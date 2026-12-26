@@ -5517,7 +5517,7 @@ impl RemoteSpec {
             let (output, input): (Box<dyn Write + Send>, Box<dyn Read + Send>) =
                 match transport.records {
                     Some((sending, receiving)) => (
-                        Box::new(RecordWriter::new(output, sending)),
+                        Box::new(RecordWriter::tcp(output, sending)),
                         Box::new(RecordReader::new(input, receiving)),
                     ),
                     None => (output, Box::new(input)),

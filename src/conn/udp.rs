@@ -2,8 +2,8 @@
 //!
 //! The UDP listener is asked for along with the TCP one, and probed along with
 //! the TCP routes, so neither costs a round trip. An answer over UDP comes with
-//! that over TCP, or soon after if a packet is lost. The first worker waits that
-//! long, but no longer than another TCP connection would take to open.
+//! that over TCP, or soon after if a packet is lost. Verifying a different
+//! client address for firewall traversal can take one more round trip.
 //!
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
@@ -118,6 +118,22 @@ impl UdpListener {
         round_trip + self.grace() + Duration::from_millis(15)
     }
 
+    /// Only a route that answered and is now checking our return address
+    /// gets one further round trip. Start it at the decision or the
+    /// original deadline, whichever comes first.
+    fn wait_for_validation(
+        &self,
+        probes: &udp::Probes,
+        addresses: &[SocketAddr],
+        deadline: Instant,
+    ) -> Option<udp::Route> {
+        let extra = probes.validation_time(addresses, self.shortest);
+        probes.first(
+            addresses,
+            validation_deadline(deadline, Instant::now(), extra),
+        )
+    }
+
     /// Whether this is a test that needs the answer, however busy the machine is.
     fn answers_in_test(&self) -> bool {
         let answers = forced().is_some_and(|how| how != "impatient");
@@ -148,6 +164,12 @@ impl UdpListener {
         }
         listening
     }
+}
+
+/// A ready TCP socket can shorten the normal wait. Add at most one round
+/// trip to the point where we would actually have decided, even then.
+fn validation_deadline(deadline: Instant, deciding: Instant, extra: Duration) -> Instant {
+    deadline.min(deciding) + extra.min(TCP_PROBE_CEILING)
 }
 
 /// An answer over UDP that this copy no longer waits for.
@@ -385,7 +407,10 @@ impl UdpRoute {
         ssh: Vec<SocketAddr>,
     ) -> Option<Self> {
         // A firewall that refuses TCP does so before there can be an answer.
-        let route = probes.first(addresses, since + listener.answer_time());
+        let deadline = since + listener.answer_time();
+        let route = probes
+            .first(addresses, deadline)
+            .or_else(|| listener.wait_for_validation(probes, addresses, deadline));
         let route = route.filter(|route| listener.is_long(route.round_trip))?;
         let choice = Choice::udp(route, probes);
         Some(Self::with(listener, Instead::Ssh(ssh), choice))
@@ -413,13 +438,28 @@ impl UdpRoute {
     /// Settle the choice if a probe is answered by `deadline`, or in any case
     /// if this is the `last` chance.
     fn choose(&self, deadline: Instant, last: bool) {
-        let mut choice = self.choice.lock().unwrap();
-        let (Choice::Open(probes), Instead::Tcp(addresses)) = (&*choice, &self.instead) else {
+        let Instead::Tcp(addresses) = &self.instead else {
             return;
         };
+        let probes = match &*self.choice.lock().unwrap() {
+            Choice::Open(probes) => probes.clone(),
+            _ => return,
+        };
         let listening = self.listener.at(addresses.iter().copied());
-        *choice = match probes.first(&listening, deadline) {
-            Some(route) if self.listener.is_long(route.round_trip) => Choice::udp(route, probes),
+        // Any worker can commit the copy to TCP, even one that opened its
+        // own socket. Wait for address verification outside the choice lock.
+        let mut answer = probes.first(&listening, deadline);
+        if last && answer.is_none() {
+            let (since, rtt) = self.probed;
+            let by = since + self.listener.answer_time_after(rtt);
+            answer = self.listener.wait_for_validation(&probes, &listening, by);
+        }
+        let mut choice = self.choice.lock().unwrap();
+        if !matches!(*choice, Choice::Open(_)) {
+            return;
+        }
+        *choice = match answer {
+            Some(route) if self.listener.is_long(route.round_trip) => Choice::udp(route, &probes),
             // SSH takes longer, over a detour or because the server is busy.
             Some(route) => Choice::Near(route),
             None if last => {
@@ -1507,6 +1547,29 @@ mod tests {
         assert!(started.elapsed() < 4 * HELLO_WAIT, "{error:#}");
         assert_eq!(conn.unopened().unwrap().0, Unopened::Udp);
         assert!(!info.udp.unwrap().works());
+    }
+
+    #[test]
+    fn verification_adds_at_most_one_turn_to_the_actual_transport_decision() {
+        let server = Server::silent(true);
+        let began = Instant::now();
+        let ms = Duration::from_millis;
+        // TCP is ready at 8 ms. After 2 ms of grace, the worker can wait
+        // another 8 ms, so even a failed verification ends by 26 ms.
+        let short = server.listener(8, 8);
+        let by = began + short.answer_time();
+        let deciding = (began + ms(8) + short.grace() + ms(8)).min(by);
+        assert_eq!(validation_deadline(by, deciding, ms(8)), began + ms(26));
+        assert_eq!(validation_deadline(by, deciding, ms(0)), deciding);
+        // With TCP ready at 80 ms, the reply from the new port at 162 ms
+        // still qualifies. Workers arriving late get no new budget.
+        let long = server.listener(80, 8);
+        let by = began + long.answer_time();
+        assert_eq!(by, began + ms(100));
+        let until = validation_deadline(by, by, ms(80));
+        assert_eq!(until, began + ms(180));
+        assert!(began + ms(162) < until);
+        assert_eq!(validation_deadline(by, began + ms(220), ms(80)), until);
     }
 
     /// A worker with a TCP connection at hand waits. That does not hold up others that ask

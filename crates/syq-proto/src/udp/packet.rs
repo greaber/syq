@@ -87,6 +87,16 @@ impl Keys {
             .ok()
             .map(|plain| &*plain)
     }
+
+    pub(super) fn reply(&self, datagram: &mut [u8]) -> Option<(Time, Option<Proof>)> {
+        let (NO_CONNECTION, _) = header(datagram)? else {
+            return None;
+        };
+        let Packet::ProbeReply { sent, challenge } = parse(self.open(datagram)?)? else {
+            return None;
+        };
+        Some((sent, challenge))
+    }
 }
 
 pub(super) fn push_header(out: &mut Vec<u8>, connection: u32, number: u64) {
@@ -112,8 +122,37 @@ const KIND_RESET: u8 = 6;
 const KIND_PROBE: u8 = 7;
 const KIND_PROBE_REPLY: u8 = 8;
 const KIND_LET_IN: u8 = 9;
+const KIND_CHALLENGE: u8 = 10;
+const KIND_PROOF: u8 = 11;
+
 /// Added to a kind of data packet: something seems to hold the sender back.
 const HELD_BACK: u8 = 0x80;
+
+pub(super) type Challenge = [u8; 16];
+/// The shortest probe whose reply can carry a challenge without growing.
+pub(super) const CHALLENGE_SIZE: usize = HEADER + 1 + 8 + 8 + size_of::<Challenge>() + TAG;
+
+/// Keep the newest challenge when replies arrive out of order, including
+/// when a router has changed our source port during setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Proof {
+    /// The client's request number. A delayed request from an old
+    /// address can have a newer server reply number.
+    pub(super) number: u64,
+    pub(super) value: Challenge,
+}
+
+impl Proof {
+    /// Only a new value needs an immediate answer.
+    pub(super) fn remember(self, saved: &mut Option<Self>) -> bool {
+        if saved.is_some_and(|old| old.number >= self.number) {
+            return false;
+        }
+        saved
+            .replace(self)
+            .is_none_or(|old| old.value != self.value)
+    }
+}
 
 /// What follows the stream bytes of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,11 +206,13 @@ pub(super) enum Packet<'a> {
     },
     ProbeReply {
         sent: Time,
+        challenge: Option<Proof>,
     },
     /// The client is going to send from this port too, and asks the server to
     /// have its firewall let that in.
     LetIn {
         port: u16,
+        proof: Option<Challenge>,
     },
 }
 
@@ -222,12 +263,25 @@ pub(super) fn push_reset(out: &mut Vec<u8>) {
 /// The connection id of packets that belong to none.
 pub(super) const NO_CONNECTION: u32 = 0;
 
-/// A sealed probe, or the reply to one sent at `sent`, of `length` bytes.
-pub(super) fn probe(keys: &Keys, number: u64, sent: Time, reply: bool, length: usize) -> Vec<u8> {
+pub(super) enum Probe {
+    Ask,
+    Reply(Option<Proof>),
+}
+
+/// A sealed probe or its reply. A challenge fits in the reply's padding.
+pub(super) fn probe(keys: &Keys, number: u64, sent: Time, kind: Probe, length: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(length);
     push_header(&mut out, NO_CONNECTION, number);
-    out.push(if reply { KIND_PROBE_REPLY } else { KIND_PROBE });
+    out.push(match kind {
+        Probe::Ask => KIND_PROBE,
+        Probe::Reply(None) => KIND_PROBE_REPLY,
+        Probe::Reply(Some(_)) => KIND_CHALLENGE,
+    });
     out.extend_from_slice(&sent.to_be_bytes());
+    if let Probe::Reply(Some(proof)) = kind {
+        out.extend_from_slice(&proof.number.to_be_bytes());
+        out.extend_from_slice(&proof.value);
+    }
     // Only packets of this length show that the path takes them.
     out.resize(out.len().max(length.saturating_sub(TAG)), 0);
     keys.seal(&mut out, 0);
@@ -235,11 +289,29 @@ pub(super) fn probe(keys: &Keys, number: u64, sent: Time, reply: bool, length: u
 }
 
 /// A sealed request to let in what comes from `port`.
-pub(super) fn let_in(keys: &Keys, number: u64, port: u16) -> Vec<u8> {
+pub(super) fn let_in(
+    keys: &Keys,
+    number: u64,
+    port: u16,
+    proof: Option<Challenge>,
+    retry: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     push_header(&mut out, NO_CONNECTION, number);
-    out.push(KIND_LET_IN);
+    out.push(if proof.is_some() {
+        KIND_PROOF
+    } else {
+        KIND_LET_IN
+    });
     out.extend_from_slice(&port.to_be_bytes());
+    if let Some(proof) = proof {
+        out.extend_from_slice(&proof);
+    }
+    // Leave room for a fresh challenge if the return address changed
+    // during setup or when a later worker retries.
+    if retry || proof.is_some() {
+        out.resize(CHALLENGE_SIZE - TAG, 0);
+    }
     keys.seal(&mut out, 0);
     out
 }
@@ -320,11 +392,24 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
         KIND_PROBE => Packet::Probe {
             sent: take_u64(&mut rest)?,
         },
-        KIND_PROBE_REPLY => Packet::ProbeReply {
+        KIND_PROBE_REPLY | KIND_CHALLENGE => Packet::ProbeReply {
             sent: take_u64(&mut rest)?,
+            challenge: if kind == KIND_CHALLENGE {
+                Some(Proof {
+                    number: take_u64(&mut rest)?,
+                    value: take(&mut rest)?,
+                })
+            } else {
+                None
+            },
         },
-        KIND_LET_IN => Packet::LetIn {
+        KIND_LET_IN | KIND_PROOF => Packet::LetIn {
             port: u16::from_be_bytes(take(&mut rest)?),
+            proof: if kind == KIND_PROOF {
+                Some(take(&mut rest)?)
+            } else {
+                None
+            },
         },
         _ => return None,
     })
@@ -476,7 +561,7 @@ mod tests {
             let len = rng.below(80) as usize;
             let mut plain: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
-                *kind = rng.below(10) as u8;
+                *kind = rng.below(u64::from(KIND_PROOF) + 1) as u8;
             }
             if let Some(Packet::Ack(_, mut ranges)) = parse(&plain) {
                 let mut below = u64::MAX;

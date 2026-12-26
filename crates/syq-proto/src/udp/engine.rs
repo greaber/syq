@@ -24,10 +24,19 @@ pub(super) enum Received {
     Known(usize, bool),
     /// It opened a new connection, now in this slot.
     Opened(usize),
-    /// It asks whether this server can be reached. This is the answer.
-    Probe(Vec<u8>),
+    /// The client's probe number, when it sent it and how large a reply it wants.
+    Probe((u64, Time, usize)),
     /// It asks to let in what its sender sends from this port.
-    LetIn(u16),
+    LetIn(PortRequest),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PortRequest {
+    pub(super) number: u64,
+    pub(super) port: u16,
+    pub(super) proof: Option<packet::Challenge>,
+    /// A worker left space for a challenge if its address changed.
+    pub(super) can_challenge: bool,
 }
 
 /// The most threads that share one end's connections.
@@ -293,7 +302,7 @@ impl Engine {
         };
         let accepting = self.side == Side::Server && self.thread == 0;
         if id == packet::NO_CONNECTION && accepting {
-            return self.answer(datagram);
+            return self.answer(number, datagram);
         }
         let known = self.slots.get(&id).copied();
         if known.is_none() && (!accepting || self.used.contains(&id)) {
@@ -330,17 +339,36 @@ impl Engine {
     }
 
     /// What a server does with a packet that belongs to no connection.
-    fn answer(&mut self, datagram: &mut [u8]) -> Received {
+    fn answer(&mut self, number: u64, datagram: &mut [u8]) -> Received {
         let length = datagram.len();
         let keys = &self.common.keys;
         match keys.open(datagram).and_then(packet::parse) {
-            Some(Packet::Probe { sent }) => {
-                self.probes += 1;
-                Received::Probe(packet::probe(keys, self.probes, sent, true, length))
-            }
-            Some(Packet::LetIn { port }) => Received::LetIn(port),
+            Some(Packet::Probe { sent }) => Received::Probe((number, sent, length)),
+            Some(Packet::LetIn { port, proof }) => Received::LetIn(PortRequest {
+                number,
+                port,
+                proof,
+                can_challenge: length >= packet::CHALLENGE_SIZE,
+            }),
             _ => Received::Ignored,
         }
+    }
+
+    pub(super) fn probe_reply(
+        &mut self,
+        number: u64,
+        sent: Time,
+        length: usize,
+        challenge: Option<packet::Challenge>,
+    ) -> Vec<u8> {
+        self.probes += 1;
+        packet::probe(
+            &self.common.keys,
+            self.probes,
+            sent,
+            packet::Probe::Reply(challenge.map(|value| packet::Proof { number, value })),
+            length,
+        )
     }
 
     /// Fill `out` with the next packets to send, all for the connection whose
@@ -533,6 +561,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_late_request_from_an_old_address_cannot_replace_the_new_challenge() {
+        let client = packet::Keys::new(&[2; 32], Side::Client);
+        let mut server = Engine::new(Side::Server, &[2; 32], 0, None, SMALL_SEGMENT);
+        let mut old = packet::probe(&client, 10, 5, packet::Probe::Ask, SMALL_SEGMENT);
+        let mut new = packet::let_in(&client, 11, 40001, None, true);
+        // The new address's request reaches the server first. Both
+        // mappings can still deliver replies to the same client socket.
+        let Received::LetIn(request) = server.receive(12, 12, &mut new) else {
+            panic!("a port request");
+        };
+        let mut first = server.probe_reply(request.number, 0, new.len(), Some([7; 16]));
+        let Received::Probe((number, sent, size)) = server.receive(13, 13, &mut old) else {
+            panic!("a size probe");
+        };
+        let mut second = server.probe_reply(number, sent, size, Some([6; 16]));
+        assert!(packet::header(&second).unwrap().1 > packet::header(&first).unwrap().1);
+        let mut saved = None;
+        let (0, Some(fresh)) = client.reply(&mut first).unwrap() else {
+            panic!("a challenge for the port request");
+        };
+        assert!(fresh.remember(&mut saved));
+        let (5, Some(stale)) = client.reply(&mut second).unwrap() else {
+            panic!("a challenge for the size probe");
+        };
+        assert!(!stale.remember(&mut saved));
+        assert_eq!(saved.unwrap().value, [7; 16]);
+    }
+
+    #[test]
     fn only_one_of_a_servers_engines_takes_connections_and_probes() {
         let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
         let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
@@ -542,7 +599,7 @@ mod tests {
         client.connection(0).write(b"hello".to_vec());
         let mut packet = Vec::new();
         client.transmit(0, &mut packet);
-        let probe = packet::probe(&client.common.keys, 1, 5, false, 200);
+        let probe = packet::probe(&client.common.keys, 1, 5, packet::Probe::Ask, 200);
         // They get there when an address that a helper serves is used again.
         for stray in [&packet, &probe] {
             assert_eq!(helper.receive(1, 1, &mut stray.clone()), Received::Ignored);

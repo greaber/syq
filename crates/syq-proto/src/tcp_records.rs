@@ -2,6 +2,11 @@
 //! when encryption is off. Records are `u32 len | body`; for the encrypted
 //! variant the body is ciphertext + 16-byte tag and the nonce is
 //! `direction(1) | conn_id(3) | counter(8)`.
+//!
+//! On encrypted TCP links, pad short records to the next multiple of 16
+//! before sealing. The high bit of the length marks padding and is authenticated
+//! as associated data. A padded record and an unpadded one can both contain
+//! 1024 bytes before the tag. Records inside tunnels don't need padding.
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use std::io::{self, Read, Write};
@@ -10,6 +15,15 @@ pub const RECORD_MAX: usize = 256 * 1024;
 pub const KEY_LEN: usize = 32;
 /// The wire ID is four bytes, but only three bytes enter the nonce.
 pub const CONNECTION_ID_MAX: u32 = 0x00ff_ffff;
+
+const PADDED: u32 = 1 << 31;
+const PAD_BELOW: usize = 1024;
+const BLOCK: usize = 16;
+
+fn record_aad(padded: bool) -> Aad<&'static [u8]> {
+    let bytes: &[u8] = if padded { b"\x80" } else { b"" };
+    Aad::from(bytes)
+}
 
 pub struct Cipher {
     aead: LessSafeKey,
@@ -40,13 +54,17 @@ impl Cipher {
         n
     }
     pub fn seal_in_place(&mut self, buffer: &mut Vec<u8>) {
+        self.seal(buffer, false);
+    }
+
+    fn seal(&mut self, buffer: &mut Vec<u8>, padded: bool) {
         let nonce = Nonce::assume_unique_for_key(self.nonce());
         self.aead
-            .seal_in_place_append_tag(nonce, Aad::empty(), buffer)
+            .seal_in_place_append_tag(nonce, record_aad(padded), buffer)
             .expect("encrypt");
     }
     pub fn open_in_place(&mut self, buffer: &mut Vec<u8>) -> io::Result<()> {
-        match self.open_buffer(buffer) {
+        match self.open_buffer(buffer, false) {
             Ok(len) => {
                 buffer.truncate(len);
                 Ok(())
@@ -58,9 +76,21 @@ impl Cipher {
         }
     }
 
-    fn open_buffer(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    fn open_buffer(&mut self, buffer: &mut [u8], padded: bool) -> io::Result<usize> {
         let nonce = Nonce::assume_unique_for_key(self.nonce());
-        match self.aead.open_in_place(nonce, Aad::empty(), buffer) {
+        match self.aead.open_in_place(nonce, record_aad(padded), buffer) {
+            Ok(plain) if padded => {
+                // read_length has checked the padded size. Never return an
+                // empty record, which Read would report as end of stream.
+                let count = plain[plain.len() - 1] as usize;
+                if !(1..=BLOCK).contains(&count) || count >= plain.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bad record padding",
+                    ));
+                }
+                Ok(plain.len() - count)
+            }
             Ok(plain) => Ok(plain.len()),
             Err(_) => {
                 // The backend may modify the buffer before reporting failure.
@@ -78,6 +108,7 @@ impl Cipher {
 pub struct RecordWriter<W: Write> {
     inner: W,
     cipher: Option<Cipher>,
+    pad_short: bool,
     buf: Vec<u8>,
 }
 
@@ -105,17 +136,39 @@ impl<W: Write> RecordWriter<W> {
             // so allocate lazily and only for small coalesced writes.
             Vec::new()
         };
-        RecordWriter { inner, cipher, buf }
+        RecordWriter {
+            inner,
+            cipher,
+            buf,
+            pad_short: false,
+        }
     }
+
+    /// The record layer directly on a TCP socket. Leave plaintext unchanged.
+    pub fn tcp(inner: W, cipher: Option<Cipher>) -> Self {
+        Self {
+            pad_short: true,
+            ..Self::new(inner, cipher)
+        }
+    }
+
     fn emit(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
+        let padded = self.pad_short && self.cipher.is_some() && self.buf.len() < PAD_BELOW;
         if let Some(cipher) = &mut self.cipher {
-            cipher.seal_in_place(&mut self.buf);
+            if padded {
+                // The final byte counts itself. Keep padding deterministic
+                // because duplicate connections can send the same preamble.
+                let count = BLOCK - self.buf.len() % BLOCK;
+                self.buf.resize(self.buf.len() + count, 0);
+                *self.buf.last_mut().unwrap() = count as u8;
+            }
+            cipher.seal(&mut self.buf, padded);
         }
         // Keep the header and body in one socket write without copying them.
-        let header = (self.buf.len() as u32).to_le_bytes();
+        let header = (self.buf.len() as u32 | if padded { PADDED } else { 0 }).to_le_bytes();
         let mut slices = [io::IoSlice::new(&header), io::IoSlice::new(&self.buf)];
         let result = write_all_vectored(&mut self.inner, &mut slices);
         // A failed record write is fatal to this stream. Retain the allocation,
@@ -189,27 +242,38 @@ impl<R: Read> RecordReader<R> {
             pos: 0,
         }
     }
-    fn read_length(&mut self) -> io::Result<usize> {
+    fn read_length(&mut self) -> io::Result<(usize, bool)> {
         let mut hdr = [0u8; 4];
         self.inner.read_exact(&mut hdr)?;
-        let len = u32::from_le_bytes(hdr) as usize;
-        if len == 0 || len > RECORD_MAX + 64 {
+        let header = u32::from_le_bytes(hdr);
+        let padded = header & PADDED != 0;
+        let len = (header & !PADDED) as usize;
+        let valid = if padded {
+            let tag = AES_256_GCM.tag_len();
+            self.cipher.is_some()
+                && (BLOCK + tag..=PAD_BELOW + tag).contains(&len)
+                && (len - tag).is_multiple_of(BLOCK)
+        } else {
+            (1..=RECORD_MAX + 64).contains(&len)
+        };
+        if !valid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("bad record length {len}"),
             ));
         }
-        Ok(len)
+        Ok((len, padded))
     }
 
-    fn fill(&mut self, len: usize) -> io::Result<()> {
+    fn fill(&mut self, len: usize, padded: bool) -> io::Result<()> {
         self.buf.resize(len, 0);
         // Hide the buffer until both reading and authentication succeed, even
         // if a caller attempts another read after a partial or invalid record.
         self.pos = len;
         self.inner.read_exact(&mut self.buf)?;
         if let Some(cipher) = &mut self.cipher {
-            cipher.open_in_place(&mut self.buf)?;
+            let size = cipher.open_buffer(&mut self.buf, padded)?;
+            self.buf.truncate(size);
         }
         self.pos = 0;
         Ok(())
@@ -222,22 +286,24 @@ impl<R: Read> Read for RecordReader<R> {
             return Ok(0);
         }
         if self.pos >= self.buf.len() {
-            let len = self.read_length()?;
+            let (len, padded) = self.read_length()?;
             if out.len() >= len {
                 // Read and authenticate directly in the caller's initialized
-                // storage. Keep one body read, including the tag, and restore
-                // the destination tail occupied by that tag before returning.
-                let mut tail = [0; 16];
-                let tag_len = if self.cipher.is_some() {
+                // storage. Save enough of the tail to restore what the tag
+                // and padding occupy once we know the authenticated size.
+                let mut tail = [0; 16 + BLOCK];
+                let saved = if padded {
+                    AES_256_GCM.tag_len() + BLOCK
+                } else if self.cipher.is_some() {
                     AES_256_GCM.tag_len().min(len)
                 } else {
                     0
                 };
-                let end = len - tag_len;
-                tail[..tag_len].copy_from_slice(&out[end..len]);
+                let end = len - saved;
+                tail[..saved].copy_from_slice(&out[end..len]);
                 let result = self.inner.read_exact(&mut out[..len]).and_then(|()| {
                     if let Some(cipher) = &mut self.cipher {
-                        cipher.open_buffer(&mut out[..len])
+                        cipher.open_buffer(&mut out[..len], padded)
                     } else {
                         Ok(len)
                     }
@@ -245,10 +311,11 @@ impl<R: Read> Read for RecordReader<R> {
                 if result.is_err() {
                     out[..len].fill(0);
                 }
-                out[end..len].copy_from_slice(&tail[..tag_len]);
+                let keep = result.as_ref().copied().unwrap_or(end);
+                out[keep..len].copy_from_slice(&tail[keep - end..saved]);
                 return result;
             }
-            self.fill(len)?;
+            self.fill(len, padded)?;
         }
         let n = out.len().min(self.buf.len() - self.pos);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
@@ -267,6 +334,128 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::{Cursor, IoSlice};
+
+    #[test]
+    fn encrypted_tcp_pads_only_short_records_and_preserves_the_read_tail() {
+        let cipher = || Some(Cipher::new(&[5; KEY_LEN], 11, 1));
+        let lengths = [1, 15, 16, 17, 1008, 1023, 1024, 1025, RECORD_MAX, 7];
+        let mut wire = Vec::new();
+        {
+            let mut writer = RecordWriter::tcp(&mut wire, cipher());
+            for len in lengths {
+                writer.write_all(&vec![0x42; len]).unwrap();
+                writer.flush().unwrap();
+            }
+        }
+        let mut records = wire.as_slice();
+        for len in lengths {
+            let header = u32::from_le_bytes(records[..4].try_into().unwrap());
+            let expected = if len < 1024 { (len / 16 + 1) * 16 } else { len };
+            assert_eq!(header & PADDED != 0, len < 1024);
+            assert_eq!((header & !PADDED) as usize, expected + 16);
+            records = &records[4 + expected + 16..];
+        }
+        assert!(records.is_empty());
+
+        let mut direct = RecordReader::new(wire.as_slice(), cipher());
+        let mut out = vec![0; RECORD_MAX + 32];
+        for len in lengths {
+            out.fill(0xa5);
+            assert_eq!(direct.read(&mut out).unwrap(), len);
+            assert!(out[..len].iter().all(|&b| b == 0x42));
+            assert!(out[len..].iter().all(|&b| b == 0xa5));
+        }
+        assert_eq!(direct.buf.capacity(), 0);
+
+        let mut buffered = RecordReader::new(wire.as_slice(), cipher());
+        for len in lengths {
+            for part in out[..len].chunks_mut(7) {
+                buffered.read_exact(part).unwrap();
+                assert!(part.iter().all(|&b| b == 0x42));
+            }
+        }
+    }
+
+    #[test]
+    fn plaintext_tcp_and_tunnel_writers_do_not_pad() {
+        let mut plain = Vec::new();
+        let mut writer = RecordWriter::tcp(&mut plain, None);
+        writer.write_all(b"abc").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(plain, b"\x03\0\0\0abc");
+
+        let mut tunnel = Vec::new();
+        let mut writer = RecordWriter::new(&mut tunnel, Some(Cipher::new(&[8; KEY_LEN], 0, 1)));
+        writer.write_all(b"abc").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(u32::from_le_bytes(tunnel[..4].try_into().unwrap()), 3 + 16);
+        assert_eq!(tunnel.len(), 4 + 3 + 16);
+    }
+
+    #[test]
+    fn padding_flag_is_authenticated_even_at_the_cutoff() {
+        for len in [1023, 1024] {
+            let cipher = || Some(Cipher::new(&[9; KEY_LEN], len as u32, 1));
+            let mut wire = Vec::new();
+            let mut writer = RecordWriter::tcp(&mut wire, cipher());
+            writer.write_all(&vec![1; len]).unwrap();
+            writer.flush().unwrap();
+            wire[3] ^= 0x80;
+            for size in [1, 1040] {
+                let mut reader = RecordReader::new(wire.as_slice(), cipher());
+                let mut out = vec![0xa5; size];
+                assert_eq!(
+                    reader.read(&mut out).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert!(out.iter().all(|&b| b == 0 || b == 0xa5));
+                assert_eq!(
+                    reader.read(&mut out).unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_padded_records_cannot_yield_empty_or_partial_data() {
+        for size in [0, 16, 31, 33, 1056, RECORD_MAX as u32] {
+            let header = (PADDED | size).to_le_bytes();
+            let mut reader = RecordReader::new(&header[..], Some(Cipher::new(&[3; KEY_LEN], 0, 1)));
+            assert_eq!(
+                reader.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(reader.buf.capacity(), 0);
+        }
+        let header = (PADDED | 32).to_le_bytes();
+        let mut plain = RecordReader::new(&header[..], None);
+        assert_eq!(
+            plain.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        for count in [0, 16, 17, 255] {
+            let cipher = || Cipher::new(&[4; KEY_LEN], u32::from(count), 1);
+            let mut body = vec![0x42; 16];
+            body[15] = count;
+            cipher().seal(&mut body, true);
+            let wire = [&header[..], &body].concat();
+            for size in [7, 32] {
+                let mut reader = RecordReader::new(wire.as_slice(), Some(cipher()));
+                let mut out = vec![0xa5; size];
+                assert_eq!(
+                    reader.read(&mut out).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert!(out.iter().all(|&b| b == 0xa5));
+                assert_eq!(
+                    reader.read(&mut out).unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+            }
+        }
+    }
 
     #[test]
     fn cipher_preserves_legacy_bytes_at_record_boundaries() {

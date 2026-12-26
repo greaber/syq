@@ -57,10 +57,10 @@ impl ReverseUdp {
         let stopped = pending.clone();
         let coordinator = pending.clone();
         let grant = grant.to_owned();
-        datagrams::serve_with_policy(
+        datagrams::serve_with_ssh_peer(
             listeners,
             &offer.secret,
-            move |ip| ssh.is_some_and(|(client, _)| client == ip),
+            ssh.map(|(client, _)| client),
             Some(datagrams::Coordinator {
                 give_up: Arc::new(move || {
                     crate::destination::tcp::receiving_answers(&grant, udp::HELLO_WAIT)

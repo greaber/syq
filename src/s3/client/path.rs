@@ -93,6 +93,7 @@ fn push_pool(headers: &mut http::HeaderMap, pool: Pool) {
     let value = match pool {
         Pool::Usual => "usual",
         Pool::Small => "small",
+        Pool::Callback => "callback",
         Pool::Fresh => "fresh",
         Pool::Apart => "apart",
     };
@@ -109,6 +110,7 @@ fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
     match choice.as_bytes() {
         b"usual" => Ok(Pool::Usual),
         b"small" => Ok(Pool::Small),
+        b"callback" => Ok(Pool::Callback),
         b"fresh" => Ok(Pool::Fresh),
         b"apart" => Ok(Pool::Apart),
         _ => anyhow::bail!("unknown storage connection choice"),
@@ -583,13 +585,11 @@ pub(crate) fn serve(
                             HttpRequest::try_from(http::Request::from_parts(parts, body))?;
                         let attempt = async {
                             tuning::sends(request.method());
-                            let reply = if pool == Pool::Small {
-                                transport::whole_object(0, async {
-                                    transport.send(request, pool).await
-                                })
-                                .await
-                            } else {
-                                transport.send(request, pool).await
+                            let send = async { transport.send(request, pool).await };
+                            let reply = match pool {
+                                Pool::Small => transport::whole_object(0, send).await,
+                                Pool::Callback => transport::callback_request(true, send).await,
+                                _ => send.await,
                             };
                             let status = reply.as_ref().ok().map(|r| r.status().as_u16());
                             let wait = reply
@@ -829,7 +829,13 @@ mod tests {
 
     #[test]
     fn the_link_preserves_connection_choice_and_all_original_headers() {
-        for pool in [Pool::Usual, Pool::Small, Pool::Fresh, Pool::Apart] {
+        for pool in [
+            Pool::Usual,
+            Pool::Small,
+            Pool::Callback,
+            Pool::Fresh,
+            Pool::Apart,
+        ] {
             for existing in [false, true] {
                 let mut headers = http::HeaderMap::new();
                 if existing {
