@@ -149,14 +149,16 @@ After a failure, or if some files stayed, move the sources that are still there
 once more. Name only those: syq refuses a source that is gone.
 
 `--into-new`, `--as-new` and `--if-exists=error` refuse what the first move left
-at the destination, and `--if-exists=error-if-different` refuses a file there if
-its source was written to since. Look at the destination first. Only if what is in
-the way came from the first move, use `--into` or `--as` without these options.
-Otherwise you would replace files that have nothing to do with this move.
+at the destination, and `--if-exists=error-if-different` refuses a file there
+unless syq can tell that its contents match. Look at the destination first. Only
+if what is in the way came from the first move, use `--into` or `--as` without
+these options. Otherwise you would replace files that have nothing to do with this
+move.
 
-Files that reached the destination already are not copied again if their contents
-match, though `--hash-or-copy` can do that. Don't remove what stayed with `syq rm`
-instead: it can be newer than its copy.
+Files that reached the destination already are not copied again if syq can tell
+that their contents match, as described above. With `--hash-or-copy`, it can copy
+them again all the same. Don't remove what stayed with `syq rm` instead: it can be
+newer than its copy.
 
 <!-- CLI: mv -->
 ```text
