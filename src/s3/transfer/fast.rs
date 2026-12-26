@@ -1154,7 +1154,7 @@ impl Engine {
                 } else {
                     let end = offset + length.saturating_sub(1);
                     let range = (length > 0).then(|| format!("bytes={attempt_offset}-{end}"));
-                    let version = object.version.as_deref();
+                    let version = self.get_version(object);
                     let send = self.source_version.request(version, |version| {
                         self.client
                             .get_object()
