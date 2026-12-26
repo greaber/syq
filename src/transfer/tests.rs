@@ -689,6 +689,7 @@ fn pipeline_worker(
         symlink_times: std::sync::atomic::AtomicBool::new(true),
         inplace: false,
         same_host: false,
+        same_machine: false,
         allow_sequential_nfs_fallback: false,
         src_remote: false,
         dst_remote: true,
@@ -15517,6 +15518,7 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.restricted_source = true,
         |o| o.hardlinks = true,
         |o| o.sparse = true,
+        |o| o.dst_remote = true,
         // A local copy.
         |o| {
             o.src_remote = false;
@@ -15525,13 +15527,8 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
     ] {
         assert!(candidate(set));
     }
-    for set in [
-        (|o| o.restricted_receiver = true) as fn(&mut Opts),
-        |o| o.dst_remote = true,
-        |o| o.dry_run = true,
-    ] {
-        assert!(!candidate(set));
-    }
+    assert!(!candidate(|o| o.restricted_receiver = true));
+    assert!(!candidate(|o| o.dry_run = true));
     // An existing file that is kept for its size and time, or may be once it
     // has been compared, is not looked up first.
     for (set, expected) in [

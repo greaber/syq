@@ -1781,6 +1781,15 @@ pub(crate) fn coordinator_arguments(
             remote.push("--follow-dst".into());
         }
     }
+    for directory in &args.copy_policy.snapshots.link_dest {
+        remote.push(format!(
+            "--link-dest={}",
+            delegated_operand(directory.as_os_str().as_bytes())
+        ));
+    }
+    if args.copy_policy.snapshots.dedupe {
+        remote.push("--dedupe".into());
+    }
     remote.push(format!("--widen-dirs={}", args.widen_dirs.as_str()));
     if args.copy_policy.prune_before {
         remote.push("--prune-before".into());
@@ -2280,7 +2289,6 @@ fn run_remote(
     } else {
         crate::conn::RemoteSpec {
             file_path: None,
-            snapshots: Default::default(),
             local_process: false,
             user: coordinator.user.clone(),
             host: coordinator_host.clone(),

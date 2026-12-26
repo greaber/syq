@@ -146,8 +146,8 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--performance-tuning <KEY=VALUE,...>` | [Workers, request sizes, and copy methods](../tuning.md) |
-| `--link-dest <DIR>` | Link matching files from an earlier snapshot (repeatable, up to 20 directories) |
-| `--dedupe` | Share identical extents with a link-dest file when it cannot be hardlinked (Linux) |
+| `--link-dest <DIR>` | Link matching files from an earlier snapshot on the destination (up to 20 directories) |
+| `--dedupe` | Share identical extents when a snapshot file cannot be hardlinked (Linux destination) |
 | `--transfer-strategy <STRATEGY>` | Choose whether filesystem copies reuse matching blocks of the destination file they replace (default: locality; mounted network filesystems count as local).<br><br>Possible values:<br>- whole-file: Copy selected files without comparing blocks in the final destination<br>- aligned-block: Reuse matching blocks at the same offsets in the corresponding destination file<br>- locality: Whole-file when source and destination are on the same machine, aligned-block when they are on different machines |
 | `--resource-limits <KEY=VALUE,...>` | [Bandwidth and concurrency ceilings](../resource-limits.md) |
 
@@ -341,8 +341,13 @@ source. Syq copies the file instead when the snapshot file needs different
 permissions or other requested metadata, has extended attributes or macOS
 file flags that a new copy wouldn't get, or lacks a security label a new copy
 would get. Attributes your account can't read, such as `trusted.*` attributes
-without root, aren't compared. With a local source, syq also copies a
-snapshot file that is the source file itself rather than linking it.
+without root, aren't compared. When both paths are local or use the same
+SSH login and host, syq makes a separate copy if the snapshot file is the
+source file itself.
+
+Each `--link-dest` directory is on the destination machine. Over SSH,
+quote `'~/snapshots/yesterday'` to use the remote account's home directory.
+The destination must run Linux for `--dedupe`.
 
 A symlink in a `--link-dest` path is followed only with `--follow-dst` or
 `--follow`, as in the destination path, and symlinks inside the earlier

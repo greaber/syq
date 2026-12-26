@@ -2409,6 +2409,9 @@ fn decode_delegated_operands(copy: &mut NativeCopyFields) -> Result<()> {
     for value in copy.placements_mut().into_iter().flatten() {
         decode_one(value)?;
     }
+    for directory in &mut copy.operational.snapshots.link_dest {
+        decode_one(directory.as_mut_os_string())?;
+    }
     Ok(())
 }
 
@@ -4100,19 +4103,11 @@ fn apply_native_copy_operational(
             "--link-dest accepts at most 20 directories"
         );
         anyhow::ensure!(
-            !args.copy_policy.snapshots.dedupe || cfg!(target_os = "linux"),
-            "--dedupe requires Linux"
-        );
-        anyhow::ensure!(
             args.storage.options.is_none()
                 && args.streams.plan.is_none()
                 && args.streams.mapping_fd.is_none()
-                && args
-                    .native
-                    .locations
-                    .last()
-                    .is_some_and(|location| !location.is_remote()),
-            "--link-dest and --dedupe require a named filesystem source and a local filesystem destination"
+                && !args.native.locations.is_empty(),
+            "--link-dest and --dedupe require named filesystem sources and a filesystem destination"
         );
     }
     args.copy_policy.compare = compare;

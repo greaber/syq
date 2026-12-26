@@ -1,5 +1,5 @@
 //! Few requests for a copy with `--link-dest`. A worker looks up many files
-//! at once in the earlier snapshots, which are on its own machine, and holds
+//! at once in the earlier snapshots on the receiver, and holds
 //! the ones that match open. Then it checks all their sources again with one
 //! request, which for a download is one round trip, and links them. The files
 //! without a match are copied as they would be without `--link-dest`.
@@ -66,7 +66,6 @@ impl Worker {
     /// replaced for its metadata, keeps the per-file path.
     pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
-            || self.opts.dst_remote
             || self.opts.restricted_receiver
             || self.opts.dry_run
             || self.opts.src_remote && !self.src.supports_request_pipelining()

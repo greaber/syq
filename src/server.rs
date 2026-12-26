@@ -1793,6 +1793,21 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         }
         match req {
             Request::Shutdown => break,
+            Request::RegisterSnapshots(registration) => {
+                // All the workers of an ordinary receiver run in its private
+                // process. Never install process-wide roots in a shared service.
+                let response = if ordinary && owns_process && is_control {
+                    match crate::fsops::snapshots::configure(registration) {
+                        Ok(roots) => Response::SnapshotDirectories(roots),
+                        Err(error) => Response::EndpointError(crate::fsops::wire_error(&error)),
+                    }
+                } else {
+                    Response::Err(
+                        "snapshots require an ordinary receiver control connection".into(),
+                    )
+                };
+                w.write_msg(&response)?;
+            }
             Request::CreateSendBudget { rate, gently } => {
                 let response = if let Some(source) = &source_authority {
                     match source.sending_budget(&descriptor_session) {

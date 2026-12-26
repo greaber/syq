@@ -2641,9 +2641,17 @@ mod coordinator_argv_roundtrip {
         );
         assert_eq!(*crtimes, original.crtimes, "{}", ctx());
         assert_eq!(*atimes, u8::from(original.atimes > 0), "{}", ctx());
-        assert!(
-            !snapshots.enabled(),
-            "snapshot directories stay on the invoking machine"
+        assert_eq!(
+            snapshots.link_dest,
+            original.copy_policy.snapshots.link_dest,
+            "{}",
+            ctx()
+        );
+        assert_eq!(
+            snapshots.dedupe,
+            original.copy_policy.snapshots.dedupe,
+            "{}",
+            ctx()
         );
         assert_eq!(*hardlinks, original.hardlinks, "{}", ctx());
         assert_eq!(*perms, original.perms, "{}", ctx());
@@ -2959,7 +2967,10 @@ mod coordinator_argv_roundtrip {
         let ignore_input = std::fs::File::open(&ignore_file).unwrap();
         case1.push(ignore_file.into_os_string());
         case1.push(format!("--ignore-from-fd={}", ignore_input.as_raw_fd()).into());
+        case1.push(OsString::from_vec(b"--link-dest=-raw-\xff".to_vec()));
         case1.extend(os(&[
+            "--link-dest=previous copy",
+            "--dedupe",
             "--copy-metadata=mtime,permissions,ownership,specials,hardlinks,acls,xattrs,atimes,crtimes",
             "--sparse",
             "--open-noatime",
@@ -3298,10 +3309,6 @@ mod coordinator_argv_roundtrip {
             "stream-commit-fd",
             "stream-mapping-fd",
             "stream-concurrency",
-            // Snapshot bases need a local destination, which remote-to-remote
-            // copies never have.
-            "dedupe",
-            "link-dest",
             // Kept on the invoking machine's S3 signer, never sent to the server.
             "s3-endpoint",
             "s3-region",

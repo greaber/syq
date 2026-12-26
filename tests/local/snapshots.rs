@@ -256,7 +256,7 @@ fn snapshot_flags_reject_unsupported_endpoints() {
             "--link-dest=old",
             "source",
             "--to",
-            "example.invalid",
+            "s3://bucket",
             "--into",
             "dst",
         ],
@@ -275,7 +275,7 @@ fn snapshot_flags_reject_unsupported_endpoints() {
         assert!(!result.status.success());
         let error = stderr_of(&result);
         assert!(
-            error.contains("local filesystem destination")
+            error.contains("a filesystem destination")
                 || error.contains("descriptor copies")
                 || (args[0] == "--dedupe" && error.contains("--link-dest")),
             "{error}"
@@ -284,10 +284,10 @@ fn snapshot_flags_reject_unsupported_endpoints() {
 }
 
 fn ssh_pull_command(tree: &Tmp, snapshot: &str) -> Command {
-    pull_command(tree, &["--no-tcp", snapshot, "--from", "host"])
+    remote_command(tree, &["--no-tcp", snapshot, "--from", "host"])
 }
 
-fn pull_command(tree: &Tmp, args: &[&str]) -> Command {
+fn remote_command(tree: &Tmp, args: &[&str]) -> Command {
     let rsh = fake_rsh(tree);
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
@@ -324,6 +324,172 @@ fn ssh_pull_links_against_local_snapshot() {
     assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
 }
 
+#[test]
+fn ssh_push_checks_snapshot_paths_on_the_destination_before_writing() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"match");
+    fixture(&tree, "remote-home/old/item", b"match");
+    std::os::unix::fs::symlink("old", tree.path("remote-home/alias")).unwrap();
+    let push = |snapshot: &str, extra: &[&str]| {
+        remote_command(&tree, &["--no-tcp", "--link-dest", snapshot])
+            .args(extra)
+            .args(["src/item", "--to", "host", "--into", "~/today"])
+            .run()
+            .unwrap()
+    };
+    for (path, extra) in [
+        ("~/alias", &[][..]),
+        ("~/old", &["--link-dest=~/missing"][..]),
+    ] {
+        let output = push(path, extra);
+        assert!(!output.status.success());
+        assert!(stderr_of(&output).contains("--link-dest"), "{output:?}");
+        assert!(!tree.path("remote-home/today").exists());
+    }
+    assert_output_ok(&push("~/alias", &["--follow-dst"]));
+    assert_eq!(
+        inode(&tree, "remote-home/today/item"),
+        inode(&tree, "remote-home/old/item")
+    );
+    // An ordinary small upload can finish entirely on the control connection.
+    // It too must first look for a matching snapshot file.
+    fs::remove_file(tree.path("remote-home/today/item")).unwrap();
+    assert_output_ok(&push("~/old", &[]));
+    assert_eq!(
+        inode(&tree, "remote-home/today/item"),
+        inode(&tree, "remote-home/old/item")
+    );
+}
+
+#[test]
+fn ssh_push_checks_dedupe_support_at_the_destination() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"match");
+    fixture(&tree, "remote-home/old/item", b"match");
+    let output = remote_command(&tree, &["--no-tcp", "--link-dest=~/old", "--dedupe"])
+        .env(
+            "SYQ_TEST_PLATFORM",
+            if cfg!(target_os = "linux") {
+                "macos-aarch64"
+            } else {
+                "linux-x86_64"
+            },
+        )
+        .args(["src/item", "--to", "host", "--into", "~/today"])
+        .run()
+        .unwrap();
+    if cfg!(target_os = "linux") {
+        assert_output_ok(&output);
+        assert_eq!(
+            inode(&tree, "remote-home/today/item"),
+            inode(&tree, "remote-home/old/item")
+        );
+    } else {
+        assert!(!output.status.success());
+        assert!(
+            stderr_of(&output).contains("--dedupe requires a Linux destination"),
+            "{output:?}"
+        );
+        assert!(!tree.path("remote-home/today").exists());
+    }
+}
+
+#[test]
+fn ssh_relay_to_the_same_server_never_links_the_source_itself() {
+    let tree = Tmp::new();
+    fixture(&tree, "remote-home/old/item", b"item");
+    let output = remote_command(
+        &tree,
+        &["--no-tcp", "--coordinate-at=local", "--link-dest=~/old"],
+    )
+    .args([
+        "--from",
+        "host",
+        "~/old/item",
+        "--to",
+        "host",
+        "--into",
+        "~/today",
+    ])
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&tree.path("remote-home/today/item")), b"item");
+    assert_ne!(
+        inode(&tree, "remote-home/today/item"),
+        inode(&tree, "remote-home/old/item")
+    );
+}
+
+#[test]
+fn ssh_push_pruning_protects_the_snapshot_even_through_a_destination_symlink() {
+    let tree = Tmp::new();
+    fixture(&tree, "src/item", b"new");
+    fixture(&tree, "remote-home/archive/old/item", b"old");
+    std::os::unix::fs::symlink("archive", tree.path("remote-home/current")).unwrap();
+    for prune in ["--prune", "--prune-before"] {
+        let out = remote_command(
+            &tree,
+            &[
+                "--no-tcp",
+                prune,
+                "--follow-dst",
+                "--link-dest=~/archive/old",
+            ],
+        )
+        .args(["--srcs-in", "src", "--to", "host", "--into", "~/current"])
+        .run()
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr_of(&out).contains("--prune would remove --link-dest"),
+            "{out:?}"
+        );
+        assert_eq!(read(&tree.path("remote-home/archive/old/item")), b"old");
+        assert!(!tree.path("remote-home/archive/item").exists());
+    }
+}
+
+#[test]
+fn ssh_push_reuses_changed_blocks_but_never_follows_a_snapshot_descendant() {
+    let tree = Tmp::new();
+    let data = prng(3 << 20, 92);
+    let mut previous = data.clone();
+    previous[123] ^= 1;
+    fixture(&tree, "src/big", &data);
+    fixture(&tree, "remote-home/old/big", &previous);
+    fixture(&tree, "src/sub/file", b"data");
+    fixture(&tree, "remote-home/outside/file", b"data");
+    std::os::unix::fs::symlink("../outside", tree.path("remote-home/old/sub")).unwrap();
+    let output = remote_command(
+        &tree,
+        &[
+            "--no-tcp",
+            "--compare=hash",
+            "--follow-dst",
+            "--link-dest=~/old",
+        ],
+    )
+    .args(["src", "--to", "host", "--as", "~/today", "--results-fd=1"])
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert!(read(&tree.path("remote-home/today/big")) == data);
+    assert!(read(&tree.path("remote-home/old/big")) == previous);
+    assert_eq!(read(&tree.path("remote-home/today/sub/file")), b"data");
+    assert_ne!(
+        inode(&tree, "remote-home/today/sub/file"),
+        inode(&tree, "remote-home/outside/file")
+    );
+    let last = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(result["bytes_transferred"], (256 << 10) + 4, "{result}");
+}
+
 /// How many source files each request for metadata asks about, when a pull
 /// of 40 files with a match and 40 without runs with one worker, and at most
 /// `open_files` descriptors.
@@ -336,10 +502,10 @@ fn mixed_pull_source_checks(transport: &str, open_files: u64) -> Vec<usize> {
         fixture(&tree, &format!("src/new{i:02}"), b"new!");
     }
     let mut command = if transport == "SSH" {
-        pull_command(&tree, &["--no-tcp", "--from", "host"])
+        remote_command(&tree, &["--no-tcp", "--from", "host"])
     } else {
         let direct = ["--tcp-ports", EPHEMERAL_TCP_PORTS, "--from", "127.0.0.1"];
-        let mut command = pull_command(&tree, &direct);
+        let mut command = remote_command(&tree, &direct);
         command.env("SYQ_TEST_REQUIRE_TCP", "1");
         if transport == "UDP" {
             command
@@ -596,7 +762,7 @@ fn a_pull_that_reconnects_does_not_copy_its_own_files_again() {
                 );
             }
             let drop = tree.path("dropped");
-            let output = pull_command(&tree, &["--no-tcp", "--from", "host"])
+            let output = remote_command(&tree, &["--no-tcp", "--from", "host"])
                 .args(options)
                 .args([
                     policy,

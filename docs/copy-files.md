@@ -344,18 +344,31 @@ from the earlier version, as when it
 [replaces a file](#choose-a-transfer-strategy). It sends files under 1 MiB
 whole.
 
-Relative `--link-dest` directories start at your current working directory.
-Supply up to 20, in the order syq should try them; a missing one stops the
-copy. A matching file whose permissions or other metadata must differ is
-copied instead of linked; on Linux, add `--dedupe` to let a filesystem such
-as XFS or Btrfs share identical ranges of such a copy with the earlier file.
+Give the path to the earlier snapshot **on the destination machine**. A
+relative path starts in your current working directory for a local copy or
+download, and in the SSH login's working directory (usually its home
+directory) for an upload. For example, both snapshots here are on `backup`.
+
+```sh
+syq cp --srcs-in project --to backup --into snapshots/today --link-dest=snapshots/yesterday
+```
+
+Supply up to 20 directories in the order syq should try them. A missing
+one stops the copy. A matching file whose permissions or other metadata
+must differ gets a separate copy. If the destination runs Linux, add
+`--dedupe` to let a filesystem such as XFS or Btrfs share identical ranges
+with the earlier file.
 Where linking or sharing is unavailable, for example because the earlier
 snapshot is on another filesystem, the copy still finishes and says why it
 used more space.
 
-These options apply to named filesystem copies into a local destination,
-including copies from an SSH server. S3 copies, descriptor streams, remote
-destinations and `--in-place` do not support them. See
+These options work with named filesystem sources and a local destination
+or an ordinary SSH login. Between two servers, the default
+[restricted receiver](remote-reference.md#limits-and-unsupported-options)
+has no permission to use an earlier snapshot. You can use
+`--coordinate-at local` to relay the copy through your machine with your
+own logins. S3 copies, descriptor streams and `--in-place` do not support
+these options. See
 [Snapshot links](commands/cp.md#snapshot-links) for which files are linked
 and how symlinks in these paths are treated.
 

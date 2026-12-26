@@ -2860,7 +2860,10 @@ impl Worker {
                 || (self.opts.protects_existing_contents() && job.dst_entry.is_some())
                 || self.sched.jobs.lock().unwrap().has_changed_snapshot(idx),
             hash: None,
-            source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
+            source: self
+                .opts
+                .same_machine
+                .then_some((job.entry.dev, job.entry.ino)),
         }
     }
 

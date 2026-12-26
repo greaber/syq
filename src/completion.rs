@@ -1360,7 +1360,7 @@ fn complete_argument(
 /// Copy options whose path completion also serves sources and destinations,
 /// but whose value must be a directory.
 fn directories_only_id(id: &str) -> bool {
-    matches!(id, "cwd" | "root")
+    matches!(id, "cwd" | "root" | "link_dest")
         || crate::cli::source_selector(id).is_some_and(crate::cli::SourceSelector::directories_only)
         || crate::cli::placement_option(id)
             .is_some_and(crate::cli::PlacementOption::directories_only)
@@ -1413,7 +1413,8 @@ fn value_completion(
             b"--mapping" | b"--results" | b"--ignore-from" => Some(ValueCompletion::LocalPath {
                 directories_only: false,
             }),
-            b"--pscope" | b"--link-dest" => Some(ValueCompletion::LocalPath {
+            b"--link-dest" => Some(ValueCompletion::DestinationPath),
+            b"--pscope" => Some(ValueCompletion::LocalPath {
                 directories_only: true,
             }),
             _ => None,

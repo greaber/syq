@@ -1,5 +1,5 @@
-//! Optional bases on the receiving machine. Only the local child process's
-//! command line can register a snapshot root. Requests carry destination names.
+//! Optional bases on the receiving machine. The ordinary control connection
+//! registers the directories once. Workers supply only destination names.
 use super::*;
 use crate::proto::MAX_HELD_SNAPSHOTS;
 use crate::rooted::HeldParent;
@@ -8,74 +8,17 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default, Parser)]
 pub(crate) struct Options {
-    /// Link matching files from an earlier snapshot (repeatable, up to 20 directories)
+    /// Link matching files from an earlier snapshot on the destination (up to 20 directories)
     #[arg(long, value_name = "DIR")]
     pub link_dest: Vec<PathBuf>,
-    /// Share identical extents with a link-dest file when it cannot be hardlinked (Linux)
+    /// Share identical extents when a snapshot file cannot be hardlinked (Linux destination)
     #[arg(long, requires = "link_dest")]
     pub dedupe: bool,
-    /// Resolve the directories through symlinks, as `--follow` and
-    /// `--follow-dst` let destination paths be.
-    #[arg(skip)]
-    pub follow: bool,
-}
-
-/// The local receiver's arguments: the copy's options, and how its
-/// directories are resolved.
-#[derive(Parser)]
-struct ReceiverOptions {
-    #[command(flatten)]
-    options: Options,
-    #[arg(long)]
-    follow_link_dest: bool,
 }
 
 impl Options {
     pub fn enabled(&self) -> bool {
         !self.link_dest.is_empty()
-    }
-
-    pub fn receiver_args(&self, command: &mut std::process::Command) {
-        for dir in &self.link_dest {
-            let mut arg = OsString::from("--link-dest=");
-            arg.push(dir);
-            command.arg(arg);
-        }
-        if self.dedupe {
-            command.arg("--dedupe");
-        }
-        if self.follow && self.enabled() {
-            command.arg("--follow-link-dest");
-        }
-    }
-
-    /// Open each directory as a destination path is opened: through a
-    /// symlink only with `follow`. The copy opens them before it starts its
-    /// receiver, which opens them again, so that a missing one is reported
-    /// as such.
-    pub fn open_directories(&self) -> Result<Vec<File>> {
-        let policy = if self.follow {
-            OperatorSymlinkPolicy::FollowAll
-        } else {
-            OperatorSymlinkPolicy::Refuse
-        };
-        self.link_dest
-            .iter()
-            .map(|dir| {
-                let pinned = OperatorResolver::resolve_process(
-                    dir.as_os_str().as_bytes(),
-                    policy,
-                    OperatorFinalComponent::Directory,
-                    false,
-                    &mut Vec::new(),
-                )
-                .with_context(|| format!("open --link-dest directory {}", dir.display()))?;
-                let PinnedPath::Directory(directory) = pinned else {
-                    bail!("--link-dest {} is not a directory", dir.display())
-                };
-                Ok(directory.into_parts().0)
-            })
-            .collect()
     }
 }
 
@@ -109,28 +52,79 @@ struct Snapshots {
 
 static SNAPSHOTS: OnceLock<Snapshots> = OnceLock::new();
 
-pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
-    let ReceiverOptions {
-        options: mut opts,
-        follow_link_dest,
-    } = ReceiverOptions::try_parse_from(
-        std::iter::once(OsStr::new("local receiver")).chain(argv.iter().map(OsString::as_os_str)),
-    )?;
-    opts.follow = follow_link_dest;
-    anyhow::ensure!(opts.link_dest.len() <= 20, "too many snapshot directories");
-    let roots = opts
-        .open_directories()?
-        .into_iter()
-        .map(Root::from_directory)
-        .collect::<Result<_>>()?;
+/// Open all the roots before any destination changes. Pruning needs the
+/// identities of these exact directories, even if a copy replaces a symlink
+/// that led to one of them.
+pub(crate) fn configure(registration: SnapshotRegistration) -> Result<Vec<SnapshotDirectory>> {
+    let SnapshotRegistration {
+        directories,
+        expand_home,
+        follow,
+        dedupe,
+        prune,
+    } = registration;
+    anyhow::ensure!(
+        (1..=20).contains(&directories.len()),
+        "expected 1 to 20 snapshot directories"
+    );
+    anyhow::ensure!(
+        !dedupe || cfg!(target_os = "linux"),
+        "--dedupe requires a Linux destination"
+    );
+    let policy = if follow {
+        OperatorSymlinkPolicy::FollowAll
+    } else {
+        OperatorSymlinkPolicy::Refuse
+    };
+    let mut roots = Vec::with_capacity(directories.len());
+    let mut opened = Vec::with_capacity(directories.len());
+    for path in &directories {
+        let dir = if expand_home {
+            resolve(path)
+        } else {
+            PathBuf::from(OsStr::from_bytes(path))
+        };
+        let pinned = OperatorResolver::resolve_process(
+            dir.as_os_str().as_bytes(),
+            policy,
+            OperatorFinalComponent::Directory,
+            false,
+            &mut Vec::new(),
+        )
+        .with_context(|| format!("open --link-dest directory {}", dir.display()))?;
+        let PinnedPath::Directory(directory) = pinned else {
+            bail!("--link-dest {} is not a directory", dir.display())
+        };
+        let directory = directory.into_parts().0;
+        let metadata = directory.metadata()?;
+        let identity = (metadata.dev(), metadata.ino());
+        let ancestors = if prune {
+            let (parents, error) =
+                operator::ancestors_from(open_operator_directory_at(&directory, b".."), identity);
+            if let Some(error) = error {
+                return Err(error).with_context(|| {
+                    format!("check --prune overlap with --link-dest {}", dir.display())
+                });
+            }
+            parents
+        } else {
+            Vec::new()
+        };
+        opened.push(SnapshotDirectory {
+            identity,
+            ancestors,
+        });
+        roots.push(Root::from_directory(directory)?);
+    }
     SNAPSHOTS
         .set(Snapshots {
             roots,
             #[cfg(target_os = "linux")]
-            dedupe: opts.dedupe,
+            dedupe,
             prefix: OnceLock::new(),
         })
-        .map_err(|_| anyhow!("snapshot directories already configured"))
+        .map_err(|_| anyhow!("snapshot directories already configured"))?;
+    Ok(opened)
 }
 
 /// Candidates that the connections of this receiver hold open beyond the
@@ -313,7 +307,7 @@ impl FsOps {
         } = file;
         let snapshots = SNAPSHOTS
             .get()
-            .context("snapshot lookup requires a configured local receiver")?;
+            .context("snapshot lookup requires a configured receiver")?;
         let target = self.destination_mutation_target(path)?;
         // An unknown scan does not show that there are none.
         let partials = self.descriptor_session.partials.contains(&target) != Some(false);
