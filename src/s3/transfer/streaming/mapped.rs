@@ -355,6 +355,8 @@ enum Resolved {
         path: String,
         kind: ObjectKind,
         expected_hash: Option<Digest>,
+        /// A checked file became a non-file, so its upload cannot resume.
+        discard_upload: bool,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
         error: anyhow::Error,
@@ -625,10 +627,11 @@ impl Engine {
         let declared = entry
             .kind
             .and_then(|kind| kind.label().parse::<ObjectKind>().ok());
-        let failed = |error: anyhow::Error| {
+        let failed = |error: anyhow::Error, discard_upload| {
             Ok(Resolved::Failed {
                 kind: declared.unwrap_or(ObjectKind::File),
                 expected_hash: entry.expected_hash.clone(),
+                discard_upload,
                 metadata: entry.metadata,
                 error,
                 key: key.clone(),
@@ -645,7 +648,7 @@ impl Engine {
         let mut source = match self.source_head(&key, false).await {
             Ok(source) => source,
             Err(error) if is_denied(&error) => {
-                return failed(error.context(format!("--mapping line {line}")));
+                return failed(error.context(format!("--mapping line {line}")), false);
             }
             Err(error) => return Err(error),
         };
@@ -653,7 +656,7 @@ impl Engine {
             source = match self.source_head(&format!("{key}/"), false).await {
                 Ok(source) => source,
                 Err(error) if is_denied(&error) => {
-                    return failed(error.context(format!("--mapping line {line}")));
+                    return failed(error.context(format!("--mapping line {line}")), false);
                 }
                 Err(error) => return Err(error),
             };
@@ -662,8 +665,11 @@ impl Engine {
             return failed(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("--mapping line {line}: S3 mapping source object or directory marker is missing"),
-            ).into());
+            ).into(), false);
         };
+        if let Err(error) = check_expected_kind(entry.expected_hash.as_ref(), object.kind()) {
+            return failed(error.context(format!("--mapping line {line}")), true);
+        }
         // A kind S3 does not store, such as `special`, matches no object.
         if entry.kind.is_some() && declared != Some(object.kind()) {
             return failed(
@@ -671,10 +677,8 @@ impl Engine {
                     "--mapping line {line}: S3 source type does not match mapping"
                 ))
                 .into(),
+                false,
             );
-        }
-        if let Err(error) = check_expected_kind(entry.expected_hash.as_ref(), object.kind()) {
-            return failed(error.context(format!("--mapping line {line}")));
         }
         Ok(Resolved::Object(Box::new(Entry {
             path,
@@ -737,6 +741,9 @@ impl Mapping {
         );
         let mut resolved = std::pin::pin!(resolved);
         let mut ended = false;
+        // A small mapping must finish planning before it changes anything,
+        // including the parts the destination holds from an earlier run.
+        let mut discard = Vec::new();
         while let Some(resolved) = resolved.next().await {
             let resolved = resolved?;
             // The reader has checked what it could before its first word.
@@ -756,6 +763,7 @@ impl Mapping {
                     path,
                     kind,
                     expected_hash,
+                    discard_upload,
                     metadata,
                     error,
                 } => {
@@ -769,6 +777,13 @@ impl Mapping {
                         expected_hash.as_ref(),
                         metadata.as_ref(),
                     );
+                    if discard_upload {
+                        if self.held.is_some() {
+                            discard.push((key, path));
+                        } else {
+                            engine.forget_relay(&key, &path).await;
+                        }
+                    }
                 }
                 Resolved::Object(entry) => {
                     self.read += 1;
@@ -779,6 +794,9 @@ impl Mapping {
         anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
         // Every entry of a small mapping is planned: its jobs may begin.
         if let Some(held) = self.held.take() {
+            for (key, path) in discard {
+                engine.forget_relay(&key, &path).await;
+            }
             let count = held.len();
             for (index, job) in held.into_iter().enumerate() {
                 planner

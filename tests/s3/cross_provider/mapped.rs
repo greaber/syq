@@ -1898,9 +1898,9 @@ fn save_first_relay_part(ends: &Ends, mapping: &str) {
 #[test]
 fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() {
     let big = big();
-    // The source's new kind can turn up in a HEAD before copying or
-    // when an absent destination leads straight to resuming the upload.
-    for extra in [false, true] {
+    // The new kind can turn up while planning, in a HEAD before copying,
+    // or when an absent destination leads straight to resuming the upload.
+    for (size, extra) in [(None, false), (Some(BIG), false), (Some(BIG), true)] {
         let temp = crate::test_support::tempdir().unwrap();
         let ends = Ends::new(
             Route::Relay,
@@ -1913,7 +1913,7 @@ fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() 
         );
         let mut mapping = line(
             "big",
-            serde_json::json!({"size": BIG, "expected_hash": expected(&big)}),
+            serde_json::json!({"size": size, "expected_hash": expected(&big)}),
         );
         if extra {
             mapping.push_str(&sized("a", 1));
@@ -1928,11 +1928,22 @@ fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() 
                 .unwrap();
             link.headers = LINK.iter().map(|&(k, v)| (k.into(), v.into())).collect();
         }
+        if size.is_none() {
+            // A later placement conflict fails the whole plan. Nothing
+            // may change, including the parts the destination still holds.
+            let invalid = mapping.clone()
+                + &sized("a", 1)
+                + &entry("a", "a/under", serde_json::json!({"size": 1}));
+            let output = relay_one_part_at_a_time(&ends, &invalid);
+            assert!(!output.status.success());
+            assert!(!ends.destination.log().iter().any(Request::writes));
+            assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+        }
         let output = relay_one_part_at_a_time(&ends, &mapping);
         assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
         assert!(ends.destination.object("backup", "tree/big").is_none());
         let state = ends.destination.state.lock().unwrap();
-        assert_eq!(state.aborted, ["tree/big"], "extra={extra}");
+        assert_eq!(state.aborted, ["tree/big"], "size={size:?} extra={extra}");
         assert!(state.uploads.is_empty());
         assert!(databases(temp.path()).is_empty());
     }
