@@ -1065,7 +1065,7 @@ impl ReceivedResponse {
 
 pub struct RemoteConn {
     batch_receipts: std::sync::Arc<batch_progress::BatchReceipts>,
-    transport_stop: Option<std::sync::Weak<crate::sched::Sched>>,
+    transport_stop: Option<PacedCopy>,
     rpc_observation: Option<RpcObservation>,
     observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
     child: Option<Child>,
@@ -1448,6 +1448,28 @@ impl RemoteConn {
         })
     }
 
+    /// The next reply and when it arrived, unless that takes longer than `time`.
+    pub(crate) fn receive_within(
+        &mut self,
+        time: std::time::Duration,
+    ) -> Result<Option<(Response, std::time::Instant)>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self
+            .rx
+            .as_ref()
+            .expect("reader receiver present")
+            .recv_timeout(time)
+        {
+            Ok(Ok(reply)) => {
+                let arrived = reply.started_at;
+                Ok(Some((reply.into_inner(), arrived)))
+            }
+            Ok(Err(error)) => Err(self.io_err(error.into())),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => bail!("{}: the reader stopped", self.label),
+        }
+    }
+
     /// Pass on the replies to a `ReadTree`.
     fn receive_tree(
         &mut self,
@@ -1486,7 +1508,7 @@ impl RemoteConn {
         self.die();
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
-        let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        let stopped = stop.is_some_and(PacedCopy::is_over);
         let Some(DataSocket::Udp(stream)) = &self.data_socket else {
             return;
         };
@@ -1736,7 +1758,7 @@ impl RemoteConn {
         let response = if let Some(stop) = stop {
             let rx = self.rx.as_ref().context("response reader missing")?;
             loop {
-                if stop.upgrade().is_none_or(|s| s.is_aborted()) {
+                if stop.is_over() {
                     if let Some(socket) = &self.data_socket {
                         socket.shutdown();
                     }
@@ -1781,7 +1803,8 @@ impl Conn for RemoteConn {
         self.w.link().measured(time);
     }
     fn transport_paced(&self) -> bool {
-        self.transport_stop.is_some()
+        let paced = self.transport_stop.as_ref();
+        paced.is_some_and(|paced| paced.is_capped)
     }
     fn pace_outgoing(
         &mut self,
@@ -1806,7 +1829,10 @@ impl Conn for RemoteConn {
             stopped: move || stopped.upgrade().is_none_or(|s| s.is_aborted()),
         });
         self.w = FrameWriter::with_preamble_written(writer, compress).over(link);
-        self.transport_stop = Some(scheduler);
+        self.transport_stop = Some(PacedCopy {
+            scheduler,
+            is_capped: true,
+        });
         Ok(OutgoingPacing(unpaced))
     }
     fn end_outgoing_pacing(&mut self, pacing: OutgoingPacing) {
@@ -2994,6 +3020,20 @@ pub(crate) fn is_overlay_address(address: &str) -> bool {
 
 pub use syq_tune::history::{DataAddressSource, TcpCandidate, TcpProbe};
 
+/// The copy that a paced connection belongs to.
+struct PacedCopy {
+    scheduler: std::sync::Weak<crate::sched::Sched>,
+    /// The user set a limit, and not only how nice the copy is.
+    is_capped: bool,
+}
+
+impl PacedCopy {
+    /// Whether it has been stopped.
+    fn is_over(&self) -> bool {
+        self.scheduler.upgrade().is_none_or(|s| s.is_aborted())
+    }
+}
+
 /// Copy-scoped outgoing budget. Pulls configure its rate on the source helper;
 /// pushes share the local budget across all destination connections.
 #[derive(Clone)]
@@ -3001,7 +3041,11 @@ pub(crate) struct TransportPacing {
     pub(crate) activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) budget: std::sync::Arc<crate::bwlimit::transport::Budget>,
     pub(crate) remote_sender: bool,
-    pub(crate) source_budget: Option<crate::descriptor_broker::DescriptorTicket>,
+    /// The budget at the other end, which paces what that sends or counts what
+    /// arrives there.
+    pub(crate) remote_budget: Option<crate::descriptor_broker::DescriptorTicket>,
+    /// The user set a limit, and not only how nice the copy is.
+    pub(crate) is_capped: bool,
     pub(crate) scheduler: std::sync::Weak<crate::sched::Sched>,
 }
 
@@ -3595,6 +3639,38 @@ impl RemoteSpec {
         Some((command, offer))
     }
 
+    /// One more session on the copy's login, to measure how long messages take
+    /// (`crate::nice`).
+    pub(crate) fn connect_pacer(
+        &self,
+        pacing: &TransportPacing,
+        setups: &std::sync::Arc<WorkerSetups>,
+    ) -> Result<RemoteConn> {
+        anyhow::ensure!(self.can_share_login(), "it is not shared");
+        let budget = pacing.remote_budget.clone();
+        let role = ConnectionRole::Pacer {
+            budget: budget.context("the other end has no budget")?,
+        };
+        self.connect_once(false, SshConnection::Trial, role, false, Some(setups))
+    }
+
+    /// For somebody who may go on for longer than the copy, and has nothing to do with its
+    /// other connections.
+    pub(crate) fn lent(&self) -> Self {
+        if let Some(kept) = self.kept_login() {
+            kept.make_room();
+        }
+        let login = self.ssh_multiplexer.as_ref();
+        Self {
+            ssh_multiplexer: login.map(|login| login.lent().into()),
+            given_up: Default::default(),
+            primed_control: Default::default(),
+            tcp: Default::default(),
+            pacing: Default::default(),
+            ..self.clone()
+        }
+    }
+
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
         // Startup workers can begin on this copy's authenticated transport.
         // The others retain independent cipher processes and TCP streams.
@@ -4105,7 +4181,7 @@ impl RemoteSpec {
         compress: bool,
         role: ConnectionRole,
     ) -> Result<RemoteConn> {
-        let pacing = (!matches!(role, ConnectionRole::Control))
+        let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
             .then(|| self.pacing.lock().unwrap().clone())
             .flatten();
         let transport = Transport {
@@ -4407,11 +4483,11 @@ impl RemoteSpec {
             }
         };
         let mut role = role;
-        let pacing = (!matches!(role, ConnectionRole::Control))
+        let pacing = (!matches!(role, ConnectionRole::Control | ConnectionRole::Pacer { .. }))
             .then(|| self.pacing.lock().unwrap().clone())
             .flatten();
         if let ConnectionRole::SourceWorker { send_budget, .. } = &mut role {
-            *send_budget = pacing.as_ref().and_then(|p| p.source_budget.clone());
+            *send_budget = pacing.as_ref().and_then(|p| p.remote_budget.clone());
         }
         if let Some(setup) = &worker_setup {
             if ssh_connection == SshConnection::Trial {
@@ -4449,6 +4525,9 @@ impl RemoteSpec {
             .map(|copy| kept_login::Opening {
                 copy: copy.clone(),
                 is_open: Default::default(),
+                // Who measures with it says so if it cannot.
+                by: matches!(role, ConnectionRole::Pacer { .. })
+                    .then(|| std::time::Instant::now() + crate::bwlimit::transport::counts()),
             });
         let transport = Transport {
             carried: carried.clone(),
@@ -4688,7 +4767,7 @@ impl RemoteSpec {
         let send_rate = pacing
             .as_ref()
             .filter(|p| p.remote_sender)
-            .map(|p| p.budget.rate());
+            .map(|p| p.budget.limit());
         let reply = ctl.send_pending(Request::TcpListen {
             key: key.clone(),
             token: token.clone(),
@@ -5351,7 +5430,10 @@ impl RemoteSpec {
         }
         let conn = RemoteConn {
             batch_receipts,
-            transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
+            transport_stop: transport.pacing.as_ref().map(|p| PacedCopy {
+                scheduler: p.scheduler.clone(),
+                is_capped: p.is_capped,
+            }),
             observation,
             child: transport.child,
             approved_login: transport.approved_login,
@@ -6658,7 +6740,7 @@ impl Endpoint {
                     ConnectionRole::StreamWorker { ticket, settings } => {
                         conn.ops.initialize_stream(&ticket, settings)?
                     }
-                    ConnectionRole::Control => {}
+                    ConnectionRole::Control | ConnectionRole::Pacer { .. } => {}
                 }
                 Ok(Box::new(conn))
             }

@@ -163,6 +163,8 @@ pub(super) struct Connection {
     /// The first stream offset never sent.
     unsent: u64,
     finished: bool,
+    /// Nothing goes to repeats.
+    sends_once: bool,
     acked: RangeSet,
     resend: RangeSet,
     /// How far the receiver has room, and the acknowledgement that said so.
@@ -237,6 +239,7 @@ impl Connection {
             output: SendBuffer::default(),
             unsent: 0,
             finished: false,
+            sends_once: false,
             acked: RangeSet::default(),
             resend: RangeSet::default(),
             peer_window: INITIAL_WINDOW,
@@ -293,6 +296,11 @@ impl Connection {
     pub(super) fn write(&mut self, chunk: Vec<u8>) {
         assert!(!self.finished, "writing after the end of the stream");
         self.output.push(chunk);
+    }
+
+    /// Whether to send data again only once it seems to be lost.
+    pub(super) fn send_once(&mut self, once: bool) {
+        self.sends_once = once;
     }
 
     /// The stream ends with what was written so far.
@@ -1034,6 +1042,9 @@ impl Connection {
     /// Packets from this one on need no repeat, however long they are on
     /// their way.
     fn repeats_end(&self, path: &Controller) -> Option<u64> {
+        if self.sends_once {
+            return None;
+        }
         let (_, end) = self.outstanding.iter().next_back()?;
         Some(if path.copies() > 1 {
             end

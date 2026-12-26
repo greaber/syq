@@ -969,7 +969,7 @@ impl RemoteSpec {
     }
 
     /// Whether the copy has a login that can take one session more.
-    pub(super) fn can_share_login(&self) -> bool {
+    pub(crate) fn can_share_login(&self) -> bool {
         self.ssh_multiplexer.as_ref().is_some_and(|multiplexer| {
             !multiplexer.existing_only && !multiplexer.workers_rejected.load(Ordering::Relaxed)
         })
@@ -1011,6 +1011,13 @@ impl RemoteSpec {
             crate::output::diagnostic!("syq: {}: data connection via udp {address}", self.label());
         }
         stream.set_read_deadline(Some(Instant::now() + HELLO_WAIT));
+        if info
+            .pacing
+            .as_ref()
+            .is_some_and(|pacing| !pacing.remote_sender)
+        {
+            stream.send_once();
+        }
         let (reader, writer) = stream.clone().split();
         let tested = info.tested.clone();
         let transport = Transport {

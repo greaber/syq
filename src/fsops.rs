@@ -3478,6 +3478,7 @@ impl FsOps {
             | Request::MappingChunk { .. }
             | Request::ConfigurePreservation { .. }
             | Request::CreateSendBudget { .. }
+            | Request::Pace { .. }
             | Request::PatchData { .. }
             | Request::PatchEnd { .. }
             | Request::SnapshotNotices

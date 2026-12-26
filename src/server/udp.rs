@@ -97,6 +97,7 @@ fn serve_connection(
         Some(budget) => {
             let session = descriptor_session.clone();
             let stream = stream.clone();
+            stream.send_once();
             Box::new(crate::bwlimit::transport::PacedWriter {
                 inner: writer,
                 budget,

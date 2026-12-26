@@ -1947,6 +1947,9 @@ mod metadata;
 #[cfg(debug_assertions)]
 #[path = "local/network_directories.rs"]
 mod network_directories;
+#[cfg(debug_assertions)]
+#[path = "local/nice.rs"]
+mod nice;
 #[path = "local/own_files.rs"]
 mod own_files;
 #[path = "local/persistence.rs"]

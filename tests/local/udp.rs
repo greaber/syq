@@ -8,7 +8,7 @@ fn command(t: &Tmp, pull: bool) -> Command {
     command_over(&fake_rsh(t), t, pull)
 }
 
-fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
+pub(super) fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_syq"));
     cmd.args(["cp", "-vv", "--stats", "--no-progress", "--rsh"])
         .arg(shell)
@@ -33,7 +33,7 @@ fn command_over(shell: &Path, t: &Tmp, pull: bool) -> Command {
     cmd
 }
 
-fn paths(t: &Tmp, pull: bool) -> Vec<String> {
+pub(super) fn paths(t: &Tmp, pull: bool) -> Vec<String> {
     let mut args = vec!["--srcs-in".into(), t.s("src")];
     if !pull {
         args.extend(["--to".into(), "127.0.0.1".into()]);
@@ -353,7 +353,7 @@ fn a_copy_goes_on_over_ssh_when_udp_fails() {
 
 /// How often the fake ssh was called for the login of the copy, for a session on
 /// that to see how fast SSH is, and for a login of a worker's own.
-fn logins(t: &Tmp) -> [usize; 3] {
+pub(super) fn logins(t: &Tmp) -> [usize; 3] {
     let log = fs::read_to_string(t.path("rsh.log")).unwrap();
     let count = |what: &str| log.lines().filter(|line| line.contains(what)).count();
     let shares = |line: &&str| line.contains("ProxyCommand=false") && line.contains("-S ");
@@ -407,7 +407,7 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
 }
 
 /// The fake ssh, which does `session` instead of opening another one on the login.
-fn ssh_whose_other_session_is(t: &Tmp, session: &str) -> PathBuf {
+pub(super) fn ssh_whose_other_session_is(t: &Tmp, session: &str) -> PathBuf {
     let ssh = t.path("one-session/ssh");
     let script = format!(
         r#"#!/bin/sh

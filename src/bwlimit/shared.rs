@@ -8,21 +8,56 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 const MAGIC: u64 = 0x5359514257303031;
+
+/// What the senders of one budget share. The atomic fields change while they send.
 #[repr(C, align(64))]
-struct Layout {
+pub(super) struct State {
     magic: u64,
-    rate: u64,
-    next: AtomicU64,
-    closed: AtomicBool,
+    /// Bytes a second that they may send together if nobody sets another rate.
+    pub(super) limit: u64,
+    /// The rate now, whether somebody sets that, and until when it counts then.
+    pub(super) rate: AtomicU64,
+    pub(super) is_followed: AtomicBool,
+    pub(super) waits_until: AtomicU64,
+    /// When the next bytes may go out.
+    pub(super) next: AtomicU64,
+    /// How many bytes were given to the copy's connections, and how many have arrived
+    /// over them.
+    pub(super) sent: AtomicU64,
+    pub(super) received: AtomicU64,
+    pub(super) closed: AtomicBool,
+}
+
+impl State {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            magic: MAGIC,
+            limit,
+            rate: AtomicU64::new(limit),
+            is_followed: AtomicBool::new(false),
+            waits_until: AtomicU64::new(0),
+            next: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(super) struct Shared {
-    address: NonNull<Layout>,
+    address: NonNull<State>,
 }
 // All mutable shared fields are native, aligned, lock-free atomics on syq's
 // supported 64-bit platforms. The mapping stays valid for this object's life.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
+
+impl std::ops::Deref for Shared {
+    type Target = State;
+    fn deref(&self) -> &State {
+        unsafe { self.address.as_ref() }
+    }
+}
 
 impl Shared {
     pub(super) fn create(rate: u64) -> io::Result<(Self, File)> {
@@ -30,28 +65,21 @@ impl Shared {
     }
 
     pub(super) fn create_in(file: File, rate: u64) -> io::Result<(Self, File)> {
-        file.set_len(size_of::<Layout>() as u64)?;
+        file.set_len(size_of::<State>() as u64)?;
         let mapping = Self::map(&file)?;
-        unsafe {
-            mapping.address.as_ptr().write(Layout {
-                magic: MAGIC,
-                rate,
-                next: AtomicU64::new(0),
-                closed: AtomicBool::new(false),
-            });
-        }
+        unsafe { mapping.address.as_ptr().write(State::new(rate)) };
         Ok((mapping, file))
     }
 
     pub(super) fn open(file: &File) -> io::Result<Self> {
-        if file.metadata()?.len() != size_of::<Layout>() as u64 {
+        if file.metadata()?.len() != size_of::<State>() as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid bandwidth budget size",
             ));
         }
         let mapping = Self::map(file)?;
-        if mapping.layout().magic != MAGIC || mapping.layout().rate == 0 {
+        if mapping.magic != MAGIC || mapping.limit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid bandwidth budget header",
@@ -64,7 +92,7 @@ impl Shared {
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                size_of::<Layout>(),
+                size_of::<State>(),
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
@@ -78,19 +106,8 @@ impl Shared {
             address: NonNull::new(address.cast()).expect("mmap returned null"),
         })
     }
-    fn layout(&self) -> &Layout {
-        unsafe { self.address.as_ref() }
-    }
-    pub(super) fn rate(&self) -> u64 {
-        self.layout().rate
-    }
-    pub(super) fn next(&self) -> &AtomicU64 {
-        &self.layout().next
-    }
-    pub(super) fn closed(&self) -> &AtomicBool {
-        &self.layout().closed
-    }
 }
+
 /// An unnamed file for the counter. On Linux it is a memory file, which needs
 /// no filesystem access, so a restricted source confined by Landlock can
 /// still create it. Where `memfd_create` is missing (before Linux 3.17) or a
@@ -126,7 +143,7 @@ fn anonymous_file() -> io::Result<File> {
 impl Drop for Shared {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.address.as_ptr().cast(), size_of::<Layout>());
+            libc::munmap(self.address.as_ptr().cast(), size_of::<State>());
         }
     }
 }
@@ -134,6 +151,7 @@ impl Drop for Shared {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     /// A kernel without `memfd_create`, or a filter that refuses it, still
     /// gets a working counter.
@@ -142,12 +160,10 @@ mod tests {
         let refused = Err(io::Error::from_raw_os_error(libc::ENOSYS));
         let (created, file) = Shared::create_in(or_temporary_file(refused).unwrap(), 7).unwrap();
         let opened = Shared::open(&file).unwrap();
-        assert_eq!(opened.rate(), 7);
-        created
-            .next()
-            .store(3, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(opened.next().load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(opened.limit, 7);
+        created.next.store(3, Ordering::Relaxed);
+        assert_eq!(opened.next.load(Ordering::Relaxed), 3);
         let (ordinary, _) = Shared::create(5).unwrap();
-        assert_eq!(ordinary.rate(), 5);
+        assert_eq!(ordinary.limit, 5);
     }
 }

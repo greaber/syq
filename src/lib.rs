@@ -73,6 +73,7 @@ mod mv;
 mod native_find;
 mod native_map;
 mod native_rm;
+mod nice;
 mod output;
 mod persistence;
 #[cfg_attr(all(target_os = "macos", not(test)), deny(clippy::disallowed_methods))]

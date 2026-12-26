@@ -3165,6 +3165,34 @@ continue_after_receiving
 dd if=/dev/urandom of=/tmp/syq-real-ssh-tuning.bin bs=1M count=9 status=none
 exercise_tuning tuning 1 copy-path=ranges,request-size=2M,pipeline-depth=64,split-min-size=8M 120s
 
+printf 'case: nice copies ask for the time over their login\n'
+continue_after_receiving
+nice=/tmp/syq-real-ssh-nice
+head -c 9437184 /dev/urandom >"$nice"
+syq cp --no-progress "$nice" --to source --as /tmp/syq-real-ssh/nice
+# In one profile the destination takes no other session on a login.
+said=0
+if [ "${SYQ_REAL_SSH_PROFILE:-default}" = max-sessions-1 ]; then said=1; fi
+for route in upload download relay; do
+    case "$route" in
+        upload) set -- "$nice" --to destination --as /tmp/syq-real-ssh/nice-upload ;;
+        download) set -- --from destination /tmp/syq-real-ssh/nice-upload --as "$nice.back" ;;
+        relay)
+            set -- --from source /tmp/syq-real-ssh/nice --to destination \
+                --as /tmp/syq-real-ssh/nice-relay --coordinate-at local --no-tcp
+            ;;
+    esac
+    # The hosts are too near for UDP unless it is asked for.
+    if ! SYQ_TEST_UDP=1 syq cp --no-progress --resource-limits nice=100 "$@" >"$nice.log" 2>&1 ||
+        [ "$(grep -c 'cannot tell when others need the line' "$nice.log")" != "$said" ]; then
+        printf 'a nice copy failed: %s\n' "$route" >&2
+        cat "$nice.log" >&2
+        exit 1
+    fi
+done
+cmp "$nice" "$nice.back"
+ssh destination cat /tmp/syq-real-ssh/nice-relay | cmp "$nice" -
+
 printf 'case: restricted authorization accepts 128 workers\n'
 continue_after_receiving
 syq cp --from source /tmp/syq-real-ssh/tuning-tcp --to destination \

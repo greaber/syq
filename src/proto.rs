@@ -1236,6 +1236,9 @@ pub(crate) enum ConnectionRole {
         destination: Option<DestinationRoot>,
         copy_sources: Vec<RegisteredSourceRoot>,
     },
+    /// Measures how long messages take and sets the rate of the copy's budget
+    /// (`crate::nice`). It may do nothing else.
+    Pacer { budget: DescriptorTicket },
     /// Data workers share one exact file pinned by a stream control session.
     StreamWorker {
         ticket: DescriptorTicket,
@@ -1852,6 +1855,13 @@ pub(crate) enum WireRequest<Data> {
     /// Allocate one source-side budget shared by TCP and independent SSH workers.
     CreateSendBudget {
         rate: u64,
+        /// Begin slowly, since a `ConnectionRole::Pacer` is about to set the rate.
+        gently: bool,
+    },
+    /// Say when this arrived, and set how fast all senders of the budget may send
+    /// together, if they are at that end. Only for a `ConnectionRole::Pacer`.
+    Pace {
+        rate: Option<u64>,
     },
     /// Hash the blocks of existing destination files with the comparison
     /// algorithm.
@@ -2623,6 +2633,13 @@ pub(crate) enum WireResponse<Data> {
         len: u32,
     },
     SendBudget(crate::descriptor_broker::DescriptorTicket),
+    /// When a `Pace` arrived, in microseconds by this end's own clock, and how many
+    /// bytes the copy's workers had sent from here by then or received here.
+    Paced {
+        at: u64,
+        sent: u64,
+        received: u64,
+    },
     /// Aggregate ignore exclusions, sent once before ScanDone when nonzero.
     ScanIgnoredCount(u64),
     ExistingHashes(Vec<std::result::Result<ExistingHashes, WireError>>),

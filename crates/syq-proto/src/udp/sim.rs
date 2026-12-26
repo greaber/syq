@@ -463,8 +463,10 @@ struct Copy {
     stall: Option<(Time, Time)>,
     /// From then on nothing passes on the connection with this id.
     cut: Option<(Time, u32)>,
-    /// Bytes per second the sending program can supply, if limited.
+    /// Bytes per second the sending program can supply, if limited, and whether what it
+    /// leaves is not for repeats.
     writer: Option<f64>,
+    sends_once: bool,
     seed: u64,
     limit: Time,
     /// Print what the sender is doing every tenth of a second.
@@ -508,6 +510,7 @@ impl Copy {
             stall: None,
             cut: None,
             writer: None,
+            sends_once: false,
             seed: 1,
             limit: 600 * SECOND,
             trace: false,
@@ -531,6 +534,7 @@ impl Copy {
             stall,
             cut,
             writer,
+            sends_once,
             seed,
             limit,
             trace,
@@ -546,6 +550,7 @@ impl Copy {
         let skew = 1_000_000 * SECOND;
         for id in 0..connections {
             assert_eq!(engines[0].open(0, id as u32 + 1), id);
+            engines[0].connection(id).send_once(sends_once);
         }
         let mut cubic: Vec<Cubic> = rivals.iter().map(|began| Cubic::new(*began)).collect();
         let mut events = BinaryHeap::new();
