@@ -1,5 +1,7 @@
 //! Sender-side byte pacing, independent of file and request boundaries.
+use crate::server::interfaces;
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 #[path = "shared.rs"]
 mod shared;
@@ -122,6 +124,42 @@ impl Budget {
     /// If nobody tells before long, it goes on as others do.
     pub(crate) fn start_gently(&self) {
         self.set(self.limit().min(crate::nice::START), WAITS.min(counts()));
+        if interfaces::are_counted() {
+            // It also wants to know what else goes through the same network interface.
+            let interface = &self.state().interface;
+            let (from, to) = (shared::NOT_WANTED, shared::NOT_KNOWN);
+            let _ = interface.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the copy wants to know what else goes through its network interface.
+    pub(crate) fn looks_at_interface(&self) -> bool {
+        self.state().interface.load(Ordering::Relaxed) != shared::NOT_WANTED
+    }
+
+    /// The copy sends its data to the first of these addresses that can be reached.
+    pub(crate) fn sends_to(&self, there: impl IntoIterator<Item = IpAddr>) {
+        let interface = &self.state().interface;
+        if interface.load(Ordering::Relaxed) == shared::NOT_KNOWN {
+            let found = there.into_iter().find_map(interfaces::number_towards);
+            // Another connection may have told meanwhile.
+            let (from, to) = (shared::NOT_KNOWN, found.unwrap_or(shared::NOT_FOUND));
+            let _ = interface.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// The number of the network interface through which the data goes, if it is known.
+    pub(crate) fn interface(&self) -> Option<u32> {
+        let number = self.state().interface.load(Ordering::Relaxed);
+        (shared::NOT_WANTED + 1..shared::NOT_FOUND)
+            .contains(&number)
+            .then_some(number)
+    }
+
+    /// Whether data was sent, but no connection has told where to.
+    pub(crate) fn sends_somewhere(&self) -> bool {
+        // In this order, since a connection tells before it sends.
+        self.sent() > 0 && self.state().interface.load(Ordering::Relaxed) == shared::NOT_KNOWN
     }
 
     /// Send so many bytes a second from now on, until the next call or for so long as that
@@ -757,6 +795,29 @@ mod tests {
             let at_once = (0..100).take_while(|_| budget.reserve(now, 25_000).is_zero());
             assert_eq!(at_once.count(), portions, "{since}");
         }
+    }
+
+    /// Only a nice copy wants to know what else goes through its network interface.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_first_connection_of_a_nice_copy_tells_which_interface_it_uses() {
+        let budget = Budget::new(1_000_000);
+        let known = || (budget.interface(), budget.sends_somewhere());
+        // Documentation uses this one, so no computer is there. But there is a way to it, unless
+        // this machine has no network.
+        let far = IpAddr::from([192, 0, 2, 1]);
+        let (sent, way) = (&budget.state().sent, interfaces::number_towards(far));
+        sent.store(1, Ordering::Relaxed);
+        budget.sends_to([far]);
+        assert_eq!(known(), (None, false));
+        budget.start_gently();
+        assert_eq!(known(), (None, true));
+        budget.sends_to([IpAddr::from([127, 0, 0, 1]), far]);
+        assert_eq!(known(), (way, false));
+        // What it does later does not change that.
+        budget.start_gently();
+        budget.sends_to(None);
+        assert_eq!(known(), (way, false));
     }
 
     /// A sender that waits for others does not go on with as much as before that.
