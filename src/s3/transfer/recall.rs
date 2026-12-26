@@ -212,14 +212,28 @@ impl Engine {
                 && seen.same_contents(&object.key, file, false)
         })
     }
+    /// What remembers files, except in a dry run.
+    fn notes(&self) -> Option<&Arc<Seen>> {
+        self.seen.get().filter(|_| !self.args.dry_run)
+    }
+    /// What tells whether a file can be remembered ([`Seen::can_remember`]).
+    pub(super) fn can_remember(
+        &self,
+    ) -> impl Fn(&File, &RootMetadata) -> bool + Clone + Send + use<> {
+        let notes = self.notes().cloned();
+        move |file, known| {
+            let seen = notes.as_ref();
+            seen.is_some_and(|seen| seen.can_remember(file, known))
+        }
+    }
     /// Remember that a file has the contents of an object, though not its time.
     pub(super) fn found_same(&self, key: &str, reported: Option<&Object>, file: &RootMetadata) {
-        if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
+        if let Some(seen) = self.notes() {
             seen.found_same(key, reported, file, self.tuning.service_clock());
         }
     }
     fn found_listed(&self, key: &str, listed: Shown, file: &RootMetadata) {
-        if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
+        if let Some(seen) = self.notes() {
             seen.found_listed(key, listed, file, self.tuning.service_clock());
         }
     }
@@ -358,9 +372,11 @@ impl Engine {
         if !compares {
             return None;
         }
+        let mut remember = false;
         let basis = match source.kind() {
             ObjectKind::File => {
                 let file = source.open().ok()?;
+                remember = self.can_remember()(&file, &source.meta);
                 let same = is_copy(self.seen.get()?, &file, &listed)?;
                 source.check(&file).ok()?;
                 same.then_some(MatchBasis::StoredHash)?
@@ -373,7 +389,7 @@ impl Engine {
             }
             _ => return None,
         };
-        if source.kind() == ObjectKind::File {
+        if remember {
             self.found_listed(&source.key, listed, &source.meta);
         }
         self.progress
@@ -406,11 +422,14 @@ impl Engine {
             return None;
         }
         let file = root.open_regular_read(path).ok()?;
+        let remember = self.can_remember()(&file, &existing);
         if !is_copy(seen, &file, &listed)? {
             return None;
         }
         // It could be another file than the one seen before.
-        if super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing) {
+        if remember
+            && super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing)
+        {
             self.found_listed(&job.key, listed, &existing);
         }
         Some(self.kept(listed.size(), nothing, MatchBasis::StoredHash))

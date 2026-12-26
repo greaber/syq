@@ -342,10 +342,11 @@ with one HEAD request for the bucket itself.
   checksum, and with some kinds of encryption. Large files that syq uploads
   usually have no [stored hash](integrity-checking.md).
 
-  Comparing takes reading the file. On the same machine, syq reads a large file
-  again only after it changed. Elsewhere, such as in a new container, each copy
-  reads it. To avoid that, copy once with `--copy-metadata=mtime`: after that,
-  the times match.
+  Comparing takes reading the file. On Linux, syq reads a large file of yours
+  on ext4, XFS, Btrfs or ZFS again only after it changed, or while a program has
+  it open for writing. Elsewhere, and in a new container, each copy reads it. To
+  avoid that, copy once with `--copy-metadata=mtime`: after that, the times
+  match.
 
   Syq doesn't need a request for each file to find this out. It goes by the
   bucket listing, and by what earlier copies on the same machine found. This

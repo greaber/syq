@@ -1,6 +1,7 @@
 //! What a rerun asks about files that have not changed, and what it notices.
 use super::*;
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd as _;
 use std::sync::{atomic::AtomicI64, Mutex};
 
 #[path = "rechecks/early_start.rs"]
@@ -88,6 +89,9 @@ struct Store {
     divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
+    /// Whether syq takes any later change to a file to show in its times, as it
+    /// can on some filesystems, in debug builds.
+    changes_show: bool,
     /// What the last copy printed.
     said: Mutex<String>,
 }
@@ -458,6 +462,7 @@ impl Store {
             temp: test_support::tempdir().unwrap(),
             divides: "0",
             in_memory: "1",
+            changes_show: true,
             said: Mutex::default(),
         }
     }
@@ -500,6 +505,10 @@ impl Store {
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
+            .envs(
+                self.changes_show
+                    .then_some(("SYQ_TEST_CHANGES_WILL_SHOW", "1")),
+            )
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path());
         command
@@ -1052,6 +1061,55 @@ fn an_upload_goes_on_without_knowing_which_page_is_the_last() {
         }
         assert_eq!(store.state.objects.lock().unwrap().len(), count + 10);
     }
+}
+
+/// A write through a mapping sets a file's times only if the page is not already
+/// waiting to be written back, so for a while after one, another can leave the
+/// times as they are.
+#[test]
+fn a_file_that_a_program_has_mapped_is_compared_again() {
+    let mut store = Store::new();
+    store.in_memory = "0";
+    store.changes_show = false;
+    store.files(20);
+    store.upload(&[]);
+    for object in store.state.objects.lock().unwrap().values_mut() {
+        object.metadata.clear();
+    }
+    store.wait(60);
+    store.forget();
+    let path = store.path("tree/00003");
+    let file = std::fs::File::options().read(true).write(true).open(path);
+    let file = file.unwrap();
+    let length = file.metadata().unwrap().len() as usize;
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: the file keeps its length while it is mapped.
+    let mapped = unsafe {
+        let start = libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            access,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(start, libc::MAP_FAILED);
+        std::slice::from_raw_parts_mut(start.cast::<u8>(), length)
+    };
+    drop(file);
+    mapped.copy_from_slice(b"contents 3");
+    thread::sleep(SETTLES);
+    store.compared();
+    // The others are remembered where that filesystem allows it.
+    for reads in [&[20][..], &[1, 20]] {
+        assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+        let read = store.compared();
+        assert!(reads.contains(&read), "{read}");
+    }
+    mapped.copy_from_slice(b"CONTENTS 3");
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+    // SAFETY: nothing uses the mapping any more.
+    unsafe { libc::munmap(mapped.as_mut_ptr().cast(), length) };
 }
 
 /// Builds and checkouts often write the same files again. What a request says
