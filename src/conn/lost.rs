@@ -545,9 +545,15 @@ impl RemoteSpec {
     /// None if syq cannot log in to it again without asking anybody.
     pub(crate) fn watch(&self, tell: impl Fn(&str, u64) + Send + 'static) -> Option<Watch> {
         let mut new_login = self.for_separate_logins()?;
-        // It is to do nothing but answer.
-        let nothing_else = ["-k", "-o", "PermitLocalCommand=no"].map(String::from);
-        new_login.rsh.extend(nothing_else);
+        // It is to do nothing but answer, and to end soon where syq cannot see to that. ssh
+        // takes the first value that it gets.
+        let options = [
+            "-k",
+            "-oPermitLocalCommand=no",
+            "-oServerAliveInterval=5",
+            "-oServerAliveCountMax=3",
+        ];
+        new_login.rsh.splice(1..1, options.map(String::from));
         let (watched, server) = (self.connections.watched.clone(), self.label());
         let shared = Arc::new(Shared::default());
         let watch = Watch(shared.clone());

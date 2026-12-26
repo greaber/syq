@@ -3412,7 +3412,7 @@ pub(crate) fn rerun_advice(args: &Args) -> String {
             _ => "--into instead of --into-new if it has created the target",
         });
     }
-    if args.inplace {
+    if args.inplace && !args.checksum && !args.hash_or_copy {
         // Such a file can have its size and time already.
         changes.push(if native {
             "--compare hash to find files that are half written"

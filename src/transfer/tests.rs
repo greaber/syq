@@ -12,6 +12,9 @@ fn an_unfinished_copy_says_how_to_finish_it() {
         "cp --srcs-in src --to box --into dst",
         "cp --from box src --as dst --if-exists=error-if-different --prune",
         "rsync -a src box:dst",
+        // These find half-written files.
+        "cp src --to box --into dst --in-place=new --hash-or-copy",
+        "cp src --to box --into dst --in-place=new --compare hash",
     ] {
         let expected = "Run the same command again: it goes on where this one stopped.";
         assert_eq!(advice(command), expected, "{command}");
