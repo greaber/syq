@@ -166,7 +166,8 @@ fn sparse_resume_reuses_dense_parts_and_clears_a_rejected_part() {
 fn open_noatime_applies_to_upload_comparison_and_retry() {
     for (fault, size) in [
         ("single-upload-nohash", 65536),
-        ("upload-timeout-code-once", 10),
+        // A streamed single PUT must be read from the file again after a timeout.
+        ("upload-timeout-code-once", 9 << 20),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start(fault);
@@ -178,8 +179,9 @@ fn open_noatime_applies_to_upload_comparison_and_retry() {
             .set_times(std::fs::FileTimes::new().set_accessed(accessed))
             .unwrap();
         let output = server
-            .command_with_retries(temp.path(), 1)
+            .command_with_part_size(temp.path(), 1, false)
             .args([
+                "--performance-tuning=s3-part-size=16M",
                 "--s3-endpoint",
                 &server.address,
                 "--open-noatime",

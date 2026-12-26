@@ -100,6 +100,7 @@ struct FileSession {
 struct Destination {
     root: std::sync::Arc<Root>,
     target: RelativePath,
+    sparse: bool,
     /// The stage, at its partial name, and its device and inode.
     temporary: RelativePath,
     identity: (u64, u64),
@@ -310,7 +311,7 @@ impl FileSession {
     fn open(
         selected: PinnedPath,
         write: bool,
-        open_noatime: bool,
+        settings: Settings,
         metadata: super::metadata::Policy,
         source_meta: Option<crate::proto::Meta>,
         ops: &mut crate::fsops::FsOps,
@@ -360,6 +361,7 @@ impl FileSession {
                 Some(Destination {
                     root,
                     target,
+                    sparse: settings.sparse,
                     temporary,
                     identity: (created.dev(), created.ino()),
                     mode: if preserved {
@@ -386,7 +388,7 @@ impl FileSession {
                 bail!("stream source must be one regular file");
             }
             let file = leaf.open_read()?;
-            crate::inode_metadata::prepare_read(&file, open_noatime);
+            crate::inode_metadata::prepare_read(&file, settings.open_noatime);
             let original = file.metadata()?;
             if original.len() == 0
                 && crate::fsops::file_system_of(&file)
@@ -539,7 +541,7 @@ impl FileSession {
                 let mut stream = Self::open(
                     selected,
                     *write,
-                    settings.open_noatime,
+                    *settings,
                     policy,
                     source_meta.clone(),
                     ops,
@@ -570,6 +572,10 @@ impl FileSession {
                     "stream completion length mismatch"
                 );
                 if let Some(destination) = &stream.destination {
+                    if destination.sparse {
+                        // All workers, including separate logins, have finished.
+                        crate::sparse::finish_stream(&stream.file, *size, &check_cancelled)?;
+                    }
                     let protected = matches!(
                         destination.metadata.if_exists,
                         Some(crate::cli::IfExists::ErrorIfDifferent | crate::cli::IfExists::Error)
@@ -1005,6 +1011,58 @@ impl FileWorker {
 mod tests {
     use super::*;
     use crate::{descriptor_broker::DescriptorSessionSlot, proto::Request};
+
+    #[test]
+    fn sparse_stream_reclaims_another_workers_trailing_hole_and_short_pieces() {
+        let file = tempfile::tempfile().unwrap();
+        let worker = || {
+            FileWorker::new(
+                file.try_clone().unwrap(),
+                true,
+                Settings {
+                    sparse: true,
+                    ..Settings::default()
+                },
+            )
+            .unwrap()
+        };
+        let (first, second) = (worker(), worker());
+        let hole = 4 << 20;
+        // Model XFS reserving the next extent beyond a growing file's EOF.
+        #[cfg(target_os = "linux")]
+        if crate::fsops::file_system_of(&file).unwrap().magic()
+            == syq_rooted::fs_caps::XFS_SUPER_MAGIC
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the live temporary file is writable and the range fits off_t.
+            assert_eq!(
+                unsafe {
+                    libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, hole as i64)
+                },
+                0
+            );
+        }
+        first.write_sparse(&vec![0; hole], 0).unwrap();
+        first.check_writes().unwrap();
+        // The first worker is finished before another extends the file on APFS.
+        second.write_sparse(b"end", hole as u64).unwrap();
+        let mut size = hole as u64 + 3;
+        for _ in 0..2048 {
+            second.write_sparse(&[0; 512], size).unwrap();
+            size += 512;
+        }
+        second.check_writes().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size);
+        crate::sparse::finish_stream(&file, size, || Ok(())).unwrap();
+        file.sync_all().unwrap();
+        let allocated = file.metadata().unwrap().blocks() * 512;
+        assert!(allocated < size / 8, "{allocated} bytes still allocated");
+        let mut contents = vec![1; size as usize];
+        file.read_exact_at(&mut contents, 0).unwrap();
+        assert_eq!(&contents[hole..hole + 3], b"end");
+        contents[hole..hole + 3].fill(0);
+        assert!(contents.iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn parallel_workers_are_confined_and_publication_waits_for_finish() {

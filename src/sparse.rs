@@ -561,6 +561,69 @@ pub(crate) fn write_at(
     plan(file, data, offset, clear_existing)?.apply(file)
 }
 
+/// All workers have stopped growing this private stage. XFS can leave
+/// speculative, unwritten extents inside it when later writes extend EOF.
+/// Only XFS needs this pass on Linux. Its extent map distinguishes those
+/// gaps from data, including dirty pages that have not reached disk yet.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_stream(
+    file: &File,
+    size: u64,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if crate::fsops::file_system_of(file)?.magic() != syq_rooted::fs_caps::XFS_SUPER_MAGIC {
+        return Ok(());
+    }
+    let mut offset = 0;
+    while offset < size {
+        check()?;
+        let start = seek_extent(file, offset, libc::SEEK_HOLE)?;
+        if start >= size {
+            break;
+        }
+        let end = match seek_extent(file, start, libc::SEEK_DATA) {
+            Ok(data) => data.min(size),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => size,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(start >= offset && end > start, "invalid stream extent map");
+        punch(file, start, end - start)?;
+        offset = end;
+    }
+    Ok(())
+}
+
+/// One SSH worker cannot know which trailing holes another worker's
+/// extending write allocated on APFS. Once the length is final, check
+/// allocated blocks together, including ones split across short requests.
+#[cfg(target_os = "macos")]
+pub(crate) fn finish_stream(
+    file: &File,
+    size: u64,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let block = block_size(file)?;
+    let mut buffer = vec![0; (1_u64 << 20).next_multiple_of(block) as usize];
+    let mut extents = SourceExtents::default();
+    let mut offset = 0;
+    while offset < size {
+        check()?;
+        let end = size.min(offset + buffer.len() as u64);
+        if !matches!(extents.scan(file, offset, end)?, ExtentScan::Sparse(data) if data.is_empty())
+        {
+            let data = &mut buffer[..(end - offset) as usize];
+            file.read_exact_at(data, offset)?;
+            for request in plan(file, data, offset, true)?.requests {
+                if let Request::Punch(range) = request {
+                    punch(file, offset + range.start as u64, range.len() as u64)?;
+                }
+            }
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
 /// A private, sequential stream has only one possible gap to carry
 /// between pieces. Even if the prefix is extended with set_len, APFS
 /// can allocate its trailing hole when the next piece writes data.

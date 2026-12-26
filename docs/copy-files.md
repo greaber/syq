@@ -645,10 +645,13 @@ new file on another filesystem or machine still needs room for its whole length 
 first.
 
 `--sparse` turns runs of zeros into holes when syq writes a named destination
-file, including downloads from S3 and copies from a pipe or descriptor. The
-destination filesystem must support holes, or the copy can fail. Short or
-unaligned runs can still take up space. Files that syq skips keep their
-existing layout.
+file, including downloads from S3 and copies from a pipe or descriptor. Syq
+doesn't reserve space for the whole file up front. The destination filesystem
+must support holes, or the copy can fail. Short or unaligned runs can still take
+up space, and blocks cloned from an existing file can keep their allocation.
+Files that syq skips keep their existing layout. On a Mac, syq checks written
+blocks again at the end of a descriptor copy to free space allocated as the
+file grew.
 
 Both options work on files here or on an SSH server. Neither applies to the
 descriptor itself, to stream mappings or to copies between buckets.
