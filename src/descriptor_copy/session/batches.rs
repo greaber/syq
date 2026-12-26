@@ -225,6 +225,9 @@ fn a_buffered_entry_gets_the_error_from_an_earlier_batch() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "unresponsive helper");
+    // As in Session::batches, also finish any group already sent if
+    // this thread was descheduled past the coalescing deadline.
+    fail(pending.into_iter().flatten(), &error);
     assert_eq!(result.try_recv().unwrap().unwrap_err(), error.to_string());
 }
 

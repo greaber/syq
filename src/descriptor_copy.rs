@@ -76,6 +76,8 @@ pub(crate) struct Plan {
 pub(crate) struct StreamPlacement {
     pub name: Option<Vec<u8>>,
     pub existence: crate::cli::Existence,
+    /// The path is relative to the mapping's checked destination directory.
+    pub in_mapping: bool,
     /// A callback already selected this file's parent on the control session.
     pub(crate) admission: Option<u64>,
 }

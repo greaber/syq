@@ -283,6 +283,52 @@ for i in range(12):
             self.assertEqual(list(folder.iterdir()), [])
             self.assertFalse((self.root / f"failed-{size}").exists())
 
+    def test_batch_does_not_take_an_intervening_into_new_directory(self):
+        destination = self.root / "new"
+        def produce(out):
+            destination.mkdir(exist_ok=True)
+            out.write(b"payload")
+        entries = [syq.MappingEntry(syq.StreamSource(produce), name) for name in ("first", "second")]
+        result = self.client.cp(mapping=entries, into_new=destination, check=False)
+        self.assertEqual((result.files_transferred, result.errors), (0, 2))
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def test_batched_writes_use_the_directory_created_by_the_pathname_phase(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "new"
+        entries = [syq.MappingEntry("source", "ordinary")]
+        for size in (4096, 65536):
+            entries.append(syq.MappingEntry(
+                syq.StreamSource(lambda out, n=size: out.write(b"x" * n), size=size),
+                f"nested/{size}",
+            ))
+        result = self.client.cp(mapping=entries, cwd=source, into_new=destination)
+        self.assertEqual(result.files_transferred, 3)
+        self.assertEqual((destination / "ordinary").read_bytes(), b"ordinary")
+        for size in (4096, 65536):
+            self.assertEqual((destination / f"nested/{size}").read_bytes(), b"x" * size)
+
+    def test_batch_selects_the_pathname_directory_before_starting_the_producer(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "new"
+        moved = self.root / "moved"
+        def produce(out):
+            destination.rename(moved)
+            destination.mkdir()
+            out.write(b"payload")
+        self.client.cp(mapping=[
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry("source", syq.StreamDestination(lambda reader: reader.read())),
+            syq.MappingEntry(syq.StreamSource(produce), "nested/item"),
+        ], cwd=source, into_new=destination)
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertEqual((moved / "ordinary").read_bytes(), b"ordinary")
+        self.assertEqual((moved / "nested/item").read_bytes(), b"payload")
+
     def test_batch_refuses_a_missing_parent_that_becomes_a_link(self):
         elsewhere = self.root / "other"
         elsewhere.mkdir()

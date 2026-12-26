@@ -267,7 +267,12 @@ impl FileSession {
                 !matches!(item.action, Action::Put { .. }),
                 "stream destination changed after producer admission"
             );
-            if !skipped && item.admission.is_some_and(|id| !parents.contains(id)) {
+            if !skipped
+                && item
+                    .placement
+                    .admission
+                    .is_some_and(|id| !parents.contains(id))
+            {
                 return Ok(Outcome::Stream);
             }
             return Ok(Outcome::Inspected { skipped });
@@ -465,7 +470,27 @@ impl FileSession {
                         parents
                             .as_deref_mut()
                             .context("missing stream admissions")?
-                            .take(id)?
+                            .take(id, ops, placement)?
+                    } else if placement.in_mapping {
+                        let Some(selected) = parents::Parents::mapped(
+                            ops,
+                            path,
+                            placement,
+                            !*dry_run && !*only_existing,
+                        )?
+                        else {
+                            if let Some(id) = placement.admission.filter(|_| !*only_existing) {
+                                parents
+                                    .context("missing stream admissions")?
+                                    .save_in_mapping(id, path)?;
+                            }
+                            return Ok(Response::DescriptorInspected {
+                                skipped: *only_existing,
+                                size: None,
+                                metadata: None,
+                            });
+                        };
+                        selected
                     } else {
                         resolve_destination(path, *follow, placement, !check_only)?
                     }

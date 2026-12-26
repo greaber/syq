@@ -546,6 +546,9 @@ fn validate(args: &Args, manifest: &manifest::Manifest) -> Result<()> {
 
 #[derive(Default)]
 struct Sessions {
+    /// With a pathname phase, it can have created the checked destination
+    /// itself before the first callback write.
+    create_new_directory: bool,
     object_window: usize,
     prepared: std::sync::Mutex<
         std::collections::HashMap<u64, Result<crate::s3::stream::Prepared, String>>,
@@ -645,6 +648,8 @@ impl Sessions {
                 let session = self.files[&identity(destination)].clone();
                 let path = destination.path.clone();
                 let existence = args.native.target_existence;
+                self.create_new_directory =
+                    existence == Existence::New && manifest.paths.entries.is_empty();
                 let follow = args.follows_native_destination_paths();
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     let response = crate::conn::ok(
@@ -799,7 +804,8 @@ impl Sessions {
                 .or(args.native.source_cwd.as_deref())
         };
         let mut location = location.clone();
-        location.path = if !upload && args.native.source_root.is_some() {
+        let in_mapping = upload && payload.batched() && !stored(&location);
+        location.path = if in_mapping || (!upload && args.native.source_root.is_some()) {
             path.to_vec()
         } else {
             join(base.unwrap_or(b"."), path)
@@ -844,7 +850,15 @@ impl Sessions {
                 args.follows_native_source_paths()
             },
             root: (!upload).then(|| args.native.source_root.clone()).flatten(),
-            placement: Default::default(),
+            placement: copy::StreamPlacement {
+                in_mapping,
+                existence: if in_mapping && self.create_new_directory {
+                    Existence::New
+                } else {
+                    Existence::Any
+                },
+                ..Default::default()
+            },
         };
         if payload.batched() {
             return Box::pin(copy::batch::execute(

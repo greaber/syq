@@ -1466,6 +1466,45 @@ impl FsOps {
         Ok(anchor)
     }
 
+    /// Callback batches share the directory retained by CheckOperatorDirectory.
+    /// Only a write may create it. Never retry by name after losing a newly
+    /// created directory, even if a later entry could open its replacement.
+    pub(crate) fn stream_mapping_directory(
+        &mut self,
+        create: bool,
+        require_absent: bool,
+    ) -> Result<Option<&File>> {
+        let selection = self
+            .operator_selection
+            .as_mut()
+            .context("missing checked mapping destination directory")?;
+        if create && !selection.missing.is_empty() {
+            if let Err(error) = selection.create_missing(0o777, require_absent) {
+                if error.is::<NewDirectoryLost>() {
+                    self.operator_selection = None;
+                }
+                return Err(error);
+            }
+        } else if !create {
+            // A preceding pathname phase may have created the directory.
+            // Pin it before inspecting its children or starting a producer.
+            while let Some(component) = selection.missing.front() {
+                if require_absent {
+                    return Ok(None);
+                }
+                match open_operator_directory_at(&selection.directory, component) {
+                    Ok(directory) => selection.directory = directory,
+                    Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                selection.missing.pop_front();
+            }
+        }
+        Ok(self.operator_selection.as_ref().map(|s| &s.directory))
+    }
+
     fn check_operator_directory_ancestry(
         &self,
         checks: &[DirectoryAncestryCheck],

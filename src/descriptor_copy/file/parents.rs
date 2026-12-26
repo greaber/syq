@@ -10,10 +10,15 @@ enum Key {
     Private(u64),
 }
 
-struct Ticket {
-    directory: Arc<File>,
-    key: Key,
-    name: Vec<u8>,
+enum Ticket {
+    Pinned {
+        directory: Arc<File>,
+        key: Key,
+        name: Vec<u8>,
+    },
+    /// The mapping directory did not exist yet. All these names will use
+    /// the same directory once the first write creates it.
+    InMapping(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -35,20 +40,47 @@ impl Parents {
     fn remove(&mut self, id: u64) -> Option<Ticket> {
         let ticket = self.entries.remove(&id)?;
         // Only this ticket and the directory table still hold the handle.
-        if Arc::strong_count(&ticket.directory) == 2 {
-            self.directories.remove(&ticket.key);
+        if let Ticket::Pinned { directory, key, .. } = &ticket {
+            if Arc::strong_count(directory) == 2 {
+                self.directories.remove(key);
+            }
         }
         Some(ticket)
+    }
+
+    fn has_room(&self, id: u64) -> Result<bool> {
+        anyhow::ensure!(!self.contains(id), "duplicate stream admission");
+        // A producer can fail while this control turn is still admitting
+        // others. Its cancellation travels on the next turn. Use a normal
+        // range open for overflow, as for a tight descriptor budget.
+        Ok(self.entries.len() < batch::WINDOW)
+    }
+
+    /// Inspect a relative entry through the container checked at the start
+    /// of the mapping. An uncreated container needs no per-entry descriptor.
+    pub fn mapped(
+        ops: &mut crate::fsops::FsOps,
+        path: &[u8],
+        placement: &StreamPlacement,
+        create: bool,
+    ) -> Result<Option<PinnedPath>> {
+        let exclusive = placement.existence == crate::cli::Existence::New;
+        ops.stream_mapping_directory(create, exclusive)?
+            .map(|directory| resolve(directory, path))
+            .transpose()
+    }
+
+    pub fn save_in_mapping(&mut self, id: u64, path: &[u8]) -> Result<()> {
+        if self.has_room(id)? {
+            self.entries.insert(id, Ticket::InMapping(path.to_vec()));
+        }
+        Ok(())
     }
 
     /// When pinning an additional directory would take the space of
     /// active workers, leave this entry for the ordinary stream open.
     pub fn save(&mut self, id: u64, selection: PinnedPath) -> Result<()> {
-        anyhow::ensure!(!self.contains(id), "duplicate stream admission");
-        // A producer can fail while this control turn is still admitting
-        // others. Its cancellation travels on the next turn. Use a normal
-        // range open for overflow, as for a tight descriptor budget.
-        if self.entries.len() >= batch::WINDOW {
+        if !self.has_room(id)? {
             return Ok(());
         }
         let (directory, name) = match selection {
@@ -100,7 +132,7 @@ impl Parents {
         };
         self.entries.insert(
             id,
-            Ticket {
+            Ticket::Pinned {
                 directory: parent,
                 name,
                 key,
@@ -111,18 +143,100 @@ impl Parents {
 
     /// Recheck placement beneath the pinned directory. A missing component
     /// that appeared during the callback must not redirect the write.
-    pub fn take(&mut self, id: u64) -> Result<PinnedPath> {
-        let Ticket {
-            directory, name, ..
-        } = self.remove(id).context("unknown stream admission")?;
-        OperatorResolver::beneath(&directory, true, OperatorSymlinkPolicy::Refuse)?.resolve(
-            &name,
-            OperatorFinalComponent::UnpinnedEntry {
-                follow_symlink: false,
-            },
-            true,
-            &mut Vec::new(),
-        )
+    pub fn take(
+        &mut self,
+        id: u64,
+        ops: &mut crate::fsops::FsOps,
+        placement: &StreamPlacement,
+    ) -> Result<PinnedPath> {
+        match self.remove(id).context("unknown stream admission")? {
+            Ticket::Pinned {
+                directory, name, ..
+            } => resolve(&directory, &name),
+            Ticket::InMapping(path) => Self::mapped(ops, &path, placement, true)?
+                .context("missing mapping destination directory"),
+        }
+    }
+}
+
+fn resolve(directory: &File, name: &[u8]) -> Result<PinnedPath> {
+    OperatorResolver::beneath(directory, true, OperatorSymlinkPolicy::Refuse)?.resolve(
+        name,
+        OperatorFinalComponent::UnpinnedEntry {
+            follow_symlink: false,
+        },
+        true,
+        &mut Vec::new(),
+    )
+}
+
+#[test]
+fn admitted_and_later_writes_share_the_new_mapping_directory() {
+    use crate::proto::Request;
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("new");
+    let moved = tmp.path().join("moved");
+    let mut ops = crate::fsops::FsOps::new();
+    assert!(matches!(
+        ops.handle(&Request::CheckOperatorDirectory {
+            path: crate::fsops::path_bytes(&path),
+            allow_missing: true,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: false,
+        }),
+        Response::DirectorySelection(None)
+    ));
+    let item = |id, inspect| {
+        let mut item = batch::Item::read_for_test();
+        item.path = format!("file-{id}").into_bytes();
+        item.placement.in_mapping = true;
+        item.placement.existence = crate::cli::Existence::New;
+        item.placement.admission = Some(id);
+        item.action = if inspect {
+            Action::Inspect
+        } else {
+            Action::Put {
+                data: vec![42],
+                hash: item.hash(&[42]),
+            }
+        };
+        item
+    };
+    let mut batch = |items| {
+        let response = ops.handle(&Request::DescriptorCopy(Operation::Batch(items)));
+        let Response::DescriptorBatch(replies) = response else {
+            panic!("unexpected batch response: {response:?}");
+        };
+        replies.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+    };
+    assert!(matches!(
+        batch(vec![item(1, true), item(2, true)]).as_slice(),
+        [
+            Outcome::Inspected { skipped: false },
+            Outcome::Inspected { skipped: false }
+        ]
+    ));
+    assert!(!path.exists());
+    assert!(matches!(
+        batch(vec![item(1, false)]).as_slice(),
+        [Outcome::Published]
+    ));
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        batch(vec![item(2, false), item(3, true), item(3, false)]).as_slice(),
+        [
+            Outcome::Published,
+            Outcome::Inspected { skipped: false },
+            Outcome::Published
+        ]
+    ));
+    assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+    for id in 1..=3 {
+        assert_eq!(
+            std::fs::read(moved.join(format!("file-{id}"))).unwrap(),
+            [42]
+        );
     }
 }
 
@@ -179,7 +293,7 @@ fn pending_cancellations_do_not_reject_the_next_admission() {
     for id in 0..batch::WINDOW as u64 {
         parents.entries.insert(
             id,
-            Ticket {
+            Ticket::Pinned {
                 directory: dir.clone(),
                 key: Key::Private(id),
                 name: id.to_string().into_bytes(),
