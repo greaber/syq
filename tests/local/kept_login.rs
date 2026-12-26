@@ -895,23 +895,22 @@ fn a_command_with_other_settings_logs_in_itself() {
         assert_eq!(server.copy(|_| ()), ["joins"], "{name}");
     }
     // What a new login would no longer accept, or only now.
-    for setting in [
-        "revokedhostkeys",
-        "userknownhostsfile",
-        "globalknownhostsfile",
+    for (setting, names) in [
+        ("revokedhostkeys", &["revoked"][..]),
+        ("userknownhostsfile", &["hosts1", "hosts2"]),
+        ("globalknownhostsfile", &["hosts3", "hosts4"]),
     ] {
-        let names = ["hosts1", "hosts2"].map(|name| format!("{setting}-{name}"));
-        let files = names.each_ref().map(|name| server.t.s(name));
+        let files: Vec<_> = names.iter().map(|name| server.t.s(name)).collect();
         server.configure(&format!("{setting} {}", files.join(" ")));
         assert_eq!(server.copy(|_| ()), [KEPT], "{setting}");
-        for name in &names {
+        for name in names {
             write(&server.t.path(name), b"a key");
             assert_eq!(server.copy(|_| ()), [KEPT], "{name}");
             assert_eq!(server.copy(|_| ()), ["joins"], "{name}");
         }
         // Without the right to read it, ssh accepts no server or knows none.
         let unreadable = std::os::unix::fs::PermissionsExt::from_mode(0o000);
-        fs::set_permissions(server.t.path(&names[0]), unreadable).unwrap();
+        fs::set_permissions(server.t.path(names[0]), unreadable).unwrap();
         assert_eq!(server.copy(|_| ()), [KEPT], "{setting}");
     }
     // A single file, whose directory's name ends with a space.
@@ -1072,7 +1071,7 @@ fn a_detached_copy_uses_no_login_that_was_made_with_other_settings() {
     };
     assert_eq!(detached("same"), [KEPT, "joins"]);
     write(&server.t.path("detached-config"), b"user operator");
-    assert_eq!(detached("other"), ["joins", "another login"]);
+    assert_eq!(detached("other"), ["joins", "is told to end", OWN]);
 }
 
 /// Such a script can look for its files in another directory.
