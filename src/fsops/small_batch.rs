@@ -1995,11 +1995,12 @@ impl FsOps {
     }
 
     pub(super) fn put_small_batch(&mut self, puts: &mut [SmallPut]) -> Vec<SmallOutcome> {
-        if !puts.iter().any(|put| self.needs_free_name(put)) {
+        if !puts.iter().any(|put| self.can_be_repeated(put)) {
             return self.put_small_sources(puts, &[], false);
         }
         // The answer to these can get lost, and they are sent again. This is before
         // the receiver chooses modes, which it records in the puts.
+        let new: Vec<_> = puts.iter().map(|put| self.needs_free_name(put)).collect();
         let requests: Vec<_> = puts.iter().map(|put| self.put_request(put)).collect();
         let answers = stages::answers(&requests);
         let mut results = Vec::with_capacity(puts.len());
@@ -2008,29 +2009,42 @@ impl FsOps {
             let (these, others) = std::mem::take(&mut rest).split_at_mut(alike.len());
             rest = others;
             if alike[0].is_some() {
-                self.repeated
-                    .extend(results.len()..results.len() + alike.len());
-                results.extend(alike.iter().flatten().copied().map(Ok));
+                for (put, answer) in these.iter().zip(alike.iter().flatten()) {
+                    // It can have been damaged on its way like any other.
+                    let intact = self.check_payload(&put.data, put.hash);
+                    if intact.is_ok() {
+                        self.repeated.push(results.len());
+                    }
+                    results.push(intact.map(|()| *answer).map_err(|error| wire_error(&error)));
+                }
             } else {
                 results.extend(self.put_small_sources(these, &[], false));
             }
         }
-        let answered = requests.into_iter().zip(&results).zip(&answers);
+        let answered = requests.into_iter().zip(&results).zip(&answers).zip(new);
         let answered = answered
-            .filter(|(_, before)| before.is_none())
-            .filter_map(|((request, result), _)| Some((request?, *result.as_ref().ok()?)));
+            .filter(|((_, before), new)| *new && before.is_none())
+            .filter_map(|(((request, result), _), _)| Some((request?, *result.as_ref().ok()?)));
         stages::remember(self.stage_scope, self.stage_connection, answered.collect());
         results
     }
 
-    /// What stands for `put` if it is to go to a name that has to be free: the copy,
-    /// the name, the contents and the metadata.
+    /// Whether `put` can be one that this copy has sent before to a name that had to
+    /// be free then. Under a grant that keeps files, the copy may replace what it has
+    /// published itself. But it sends a file in a batch only once, or the same again.
+    fn can_be_repeated(&self, put: &SmallPut) -> bool {
+        let replaces_own = self.grant_keeps_files && put.condition == TargetCondition::Any;
+        self.needs_free_name(put) || (replaces_own && put.clone_of.is_none())
+    }
+
+    /// What stands for `put` if it `can_be_repeated`: the copy, the name, the contents
+    /// and the metadata.
     fn put_request(&self, put: &SmallPut) -> Option<stages::PutRequest> {
-        if !self.needs_free_name(put) {
+        if !self.can_be_repeated(put) {
             return None;
         }
         let root = self.destination_root.as_ref()?.identity();
-        // It is checked before the file is published.
+        // It is checked before the file is published, or answered for again.
         let contents = if self.hash_policy.transfer_integrity {
             put.hash
         } else {
@@ -3090,6 +3104,24 @@ mod tests {
             assert_eq!(send(&another, &first), (false, 0));
             assert_eq!(send(&scope, &first), (true, 1));
             assert_eq!(fs::read(temporary.path().join("file")).unwrap(), b"data");
+            // Damaged on its way, one that has the first one's hash is refused.
+            if integrity {
+                let mut ops = receiver(temporary.path());
+                ops.set_stage_scope(scope.get());
+                ops.hash_policy.transfer_integrity = true;
+                let intact = SmallPut {
+                    hash: content_digest(b"data"),
+                    ..first.clone()
+                };
+                let mut damaged = intact.clone();
+                damaged.data = b"dama".to_vec();
+                let results = ops.put_small_batch(&mut [damaged, intact]);
+                let error = results[0].as_ref().unwrap_err();
+                let corrupted = wire_error(&CorruptedInTransit.into());
+                assert_eq!(error.message, corrupted.message);
+                assert!(results[1].is_ok(), "{results:?}");
+                assert_eq!(ops.take_repeated(), [1]);
+            }
             // One that failed is not remembered, and can succeed later.
             let mut damaged = new_put("later", b"data");
             fs::create_dir(temporary.path().join("later")).unwrap();
@@ -3099,6 +3131,34 @@ mod tests {
             damaged.data = b"other".to_vec();
             fs::remove_file(temporary.path().join("later")).unwrap();
             assert_eq!(send(&scope, &damaged), (true, 0));
+        }
+    }
+
+    /// What was repeated is known until the next request, on every receiver.
+    #[test]
+    fn each_request_says_only_of_its_own_files_that_they_were_repeated() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let scope = StageScope::new();
+        let mut ops = receiver(temporary.path());
+        ops.set_stage_scope(scope.get());
+        let batch = |names: &[&str]| {
+            let put = |name: &&str| new_put(&format!("logical/{name}"), b"data");
+            Request::PutSmallBatch(names.iter().map(put).collect())
+        };
+        for (names, repeated) in [
+            (&["a", "b"][..], &[][..]),
+            (&["a", "b"], &[0, 1]),
+            (&["c", "b"], &[1]),
+            (&["c"], &[0]),
+            (&["d"], &[]),
+        ] {
+            let response = ops.handle(&batch(names));
+            assert!(
+                matches!(&response, Response::PublishedBatch(results)
+                    if results.iter().all(Result::is_ok)),
+                "{response:?}"
+            );
+            assert_eq!(ops.repeated, repeated, "{names:?}");
         }
     }
 

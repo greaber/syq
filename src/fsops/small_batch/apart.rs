@@ -1001,6 +1001,9 @@ mod tests {
         ] {
             let tree = crate::test_support::tempdir().unwrap();
             let (mut ops, root) = receiver(tree.path());
+            // Each is another copy, even if two directories have one inode number.
+            let scope = StageScope::new();
+            ops.set_stage_scope(scope.get());
             root.assume_profile_for_test(Profile {
                 atomic_no_replace_rename: false,
                 ..Profile::LOCAL

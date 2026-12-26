@@ -1682,7 +1682,10 @@ impl RestrictedAuthority {
             self.settled.notify_all();
         }
         for creation in creations {
-            if creation.persist && !failed(creation.index) && !kept_in_place(creation.index) {
+            // The earlier request made it this grant's own. A later one can have put
+            // something else at the name since.
+            let made = !is_repeated(creation.index) && !kept_in_place(creation.index);
+            if creation.persist && made && !failed(creation.index) {
                 state.created.insert(creation.path);
             }
         }
@@ -2525,6 +2528,7 @@ impl RestrictedAuthority {
         ops.install_restricted_destination(self.root.clone(), &self.root_path);
         ops.settle_listings(&self.settled_listings);
         ops.set_planning_lookups(self.lookups.clone());
+        ops.grant_keeps_files = self.creation_policy(false) == ExistingDestinationPolicy::Skip;
     }
 
     /// An executor set up as one of this copy's connections, for tests.

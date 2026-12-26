@@ -175,7 +175,8 @@ pub(super) type PutRequest = u128;
 pub(super) type PutAnswer = Option<(u64, u64)>;
 
 /// What stands for a request that has all these `parts`. It takes less room than they
-/// do, and nobody outside this process can make up two that share it.
+/// do. Two different requests share it only by a chance of one in 2^128, or if they
+/// differ in nothing but a part that is a digest itself, and share that.
 pub(super) fn put_request(parts: impl std::hash::Hash) -> PutRequest {
     static HASHERS: OnceLock<[std::hash::RandomState; 2]> = OnceLock::new();
     let [high, low] = HASHERS
@@ -589,10 +590,12 @@ pub(super) fn remember(scope: u64, connection: u64, answered: Vec<(PutRequest, P
     }
     let last = registry.answered.entry((scope, connection)).or_default();
     for (request, answer) in answered {
-        // Each is in one queue once, so forgetting it there takes no other along.
-        if registry.answers.insert(request, answer).is_some() {
+        // The first answer stays. And each request is in one queue once, so
+        // forgetting it there takes no other along.
+        if registry.answers.contains_key(&request) {
             continue;
         }
+        registry.answers.insert(request, answer);
         if last.len() == REMEMBERED_PUTS {
             if let Some(oldest) = last.pop_front() {
                 registry.answers.remove(&oldest);
@@ -720,8 +723,9 @@ mod tests {
         // Another connection's files make no room for these.
         carry_out(scope, 1, 0..1);
         carry_out(scope, 2, 1..3);
-        // One that is remembered stays where it is.
-        carry_out(scope, 3, 1..2);
+        // One that is remembered stays where it is, with its first answer.
+        remember(scope, 3, vec![(request(scope, 1), Some((9, 9)))]);
+        assert_eq!(answers(&[Some(request(scope, 1))]), [Some(None)]);
         assert!(
             !registry().answered.contains_key(&(scope, 3))
                 || registry().answered[&(scope, 3)].is_empty()

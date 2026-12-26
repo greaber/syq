@@ -4441,6 +4441,7 @@ impl FsOps {
         let _handling = self
             .operation
             .span(crate::transfer_observations::Stage::Handling);
+        self.repeated.clear();
         if self.stream_ticket.is_some() {
             let result = match req {
                 Request::BindStream(Some((ticket, settings))) => self
