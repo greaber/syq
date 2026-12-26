@@ -256,7 +256,13 @@ pub(super) fn probe(keys: &Keys, number: u64, sent: Time, kind: Probe, length: u
 }
 
 /// A sealed request to let in what comes from `port`.
-pub(super) fn let_in(keys: &Keys, number: u64, port: u16, proof: Option<Challenge>) -> Vec<u8> {
+pub(super) fn let_in(
+    keys: &Keys,
+    number: u64,
+    port: u16,
+    proof: Option<Challenge>,
+    retry: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     push_header(&mut out, NO_CONNECTION, number);
     out.push(if proof.is_some() {
@@ -267,6 +273,11 @@ pub(super) fn let_in(keys: &Keys, number: u64, port: u16, proof: Option<Challeng
     out.extend_from_slice(&port.to_be_bytes());
     if let Some(proof) = proof {
         out.extend_from_slice(&proof);
+    }
+    // A worker retry doubles as a probe in case its address changed
+    // since setup. Leave room for a challenge of the same size.
+    if retry {
+        out.resize(CHALLENGE_SIZE - TAG, 0);
     }
     keys.seal(&mut out, 0);
     out

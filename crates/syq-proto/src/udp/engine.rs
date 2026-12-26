@@ -27,7 +27,15 @@ pub(super) enum Received {
     /// When the client sent the probe and how large a reply it wants.
     Probe((Time, usize)),
     /// It asks to let in what its sender sends from this port.
-    LetIn((u16, Option<packet::Challenge>)),
+    LetIn(PortRequest),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PortRequest {
+    pub(super) port: u16,
+    pub(super) proof: Option<packet::Challenge>,
+    /// A worker left space for a challenge if its address changed.
+    pub(super) can_challenge: bool,
 }
 
 /// The most threads that share one end's connections.
@@ -335,7 +343,11 @@ impl Engine {
         let keys = &self.common.keys;
         match keys.open(datagram).and_then(packet::parse) {
             Some(Packet::Probe { sent }) => Received::Probe((sent, length)),
-            Some(Packet::LetIn { port, proof }) => Received::LetIn((port, proof)),
+            Some(Packet::LetIn { port, proof }) => Received::LetIn(PortRequest {
+                port,
+                proof,
+                can_challenge: length >= packet::CHALLENGE_SIZE,
+            }),
             _ => Received::Ignored,
         }
     }

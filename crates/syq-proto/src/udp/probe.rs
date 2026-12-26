@@ -322,7 +322,13 @@ impl Asker<'_> {
             self.probe(other, to, 0);
             let next = of(&sockets.next).map(UdpSocket::local_addr);
             if let (Some(Ok(next)), None) = (next, candidate.next_at) {
-                let packet = packet::let_in(self.keys, self.number(), next.port(), candidate.proof);
+                let packet = packet::let_in(
+                    self.keys,
+                    self.number(),
+                    next.port(),
+                    candidate.proof,
+                    false,
+                );
                 Self::send(let_in, to, &packet);
             }
         }
@@ -528,6 +534,50 @@ mod tests {
         let route = probes.first(&[address], Instant::now()).unwrap();
         assert!(route.guarded);
         assert_eq!(route.round_trip, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn time_to_find_a_guarded_route_with_delay_reordering_and_loss() {
+        let address = SocketAddr::from(([192, 0, 2, 1], 47600));
+        for rtt in [8, 40, 80, 200, 600].map(|ms| ms * MILLISECOND) {
+            for new_ip in [false, true] {
+                // How much later the first request arrives than usual.
+                // None means it was lost. Subsequent requests get through.
+                for delay in [Some(0), Some(MILLISECOND), Some(5 * MILLISECOND), None] {
+                    let mut path = Candidate::new(address);
+                    let proof = new_ip.then_some([5; 16]);
+                    path.answered(Port::LetIn, SMALL_SEGMENT, rtt, 0, proof);
+                    let start = if new_ip { rtt } else { 0 };
+                    let mut time = start;
+                    let mut allowed_at = Time::MAX;
+                    // Times at the firewall omit the common one-way delay.
+                    loop {
+                        let (ask, test, due) = path.tries.due(time);
+                        if ask {
+                            assert_eq!(path.proof, proof);
+                            let lag = if time == start { delay } else { Some(0) };
+                            if let Some(lag) = lag {
+                                allowed_at = allowed_at.min(time + lag);
+                            }
+                        }
+                        if test && allowed_at <= time {
+                            path.answered(Port::Next, 37, time + rtt, time, None);
+                            break;
+                        }
+                        assert_ne!(due, Time::MAX);
+                        time = due;
+                    }
+                    let retry = delay.is_none_or(|lag| lag > AHEAD);
+                    let ready = if retry {
+                        start + rtt + REPEATS[1] + AHEAD
+                    } else {
+                        (start + rtt + AHEAD).max(rtt + GRACE)
+                    };
+                    assert_eq!(path.known_from(), Some(ready));
+                    assert_eq!(path.round_trip, rtt);
+                }
+            }
+        }
     }
 
     #[test]

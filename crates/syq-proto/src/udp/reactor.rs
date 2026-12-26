@@ -3,7 +3,7 @@
 use super::connection::{Broken, Connection, STUCK};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
-use super::packet::Side;
+use super::packet::{Side, CHALLENGE_SIZE};
 use super::peers::Peers;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
@@ -328,7 +328,6 @@ impl Reactor {
                 continue;
             }
             if now >= outside.since + shut_out {
-                doorbell.refresh(now);
                 // A router at this end can have given this port another number,
                 // and then the server had the wrong one let in. Try a new one.
                 if let Ok(new) = own.peer_addr().and_then(socket::connected) {
@@ -339,7 +338,7 @@ impl Reactor {
             let due = REPEATS.get(outside.asked);
             if due.is_some_and(|after| now >= outside.since + after) {
                 if let Ok(own) = own.local_addr() {
-                    doorbell.ring(own.port(), now);
+                    doorbell.ring(own.port(), now, outside.asked > 0);
                 }
                 outside.asked += 1;
             }
@@ -555,7 +554,7 @@ impl Reactor {
         for watched in ready.iter().filter(|watched| watched.revents != 0) {
             if let Some(doorbell) = &mut self.doorbell {
                 if doorbell.socket.as_raw_fd() == watched.fd {
-                    doorbell.empty(&mut self.receiver);
+                    doorbell.receive(&mut self.receiver);
                     continue;
                 }
             }
@@ -627,7 +626,7 @@ impl Reactor {
                 match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
                     Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
-                    Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
+                    Received::LetIn(request) => callers.extend(from.map(|from| (request, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
                     Received::Known(slot, from_peer) => {
                         if from_peer {
@@ -644,18 +643,23 @@ impl Reactor {
         for ((sent, length), from) in replies {
             let challenge = policy
                 .as_mut()
-                .filter(|_| length >= super::packet::CHALLENGE_SIZE)
+                .filter(|_| length >= CHALLENGE_SIZE)
                 .and_then(|peers| peers.challenge(from.address));
             let reply = engine.probe_reply(sent, length, challenge);
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
         if let Some(peers) = policy {
-            for ((port, proof), from) in callers {
-                if !peers.allow(from.address, proof) {
-                    continue;
+            for (request, from) in callers {
+                if peers.allow(from.address, request.proof) {
+                    let address = SocketAddr::new(from.address.ip(), request.port);
+                    let _ = socket::let_in(socket, &Peer { address, ..from });
+                } else if request.can_challenge {
+                    // This is a worker, so there is no probe timestamp to echo.
+                    if let Some(challenge) = peers.challenge(from.address) {
+                        let reply = engine.probe_reply(0, CHALLENGE_SIZE, Some(challenge));
+                        let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
+                    }
                 }
-                let address = SocketAddr::new(from.address.ip(), port);
-                let _ = socket::let_in(socket, &Peer { address, ..from });
             }
         }
         if let (Err(error), Some(slot)) = (&result, slot) {

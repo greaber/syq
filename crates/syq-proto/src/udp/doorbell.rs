@@ -63,9 +63,9 @@ impl Doorbell {
     }
 
     /// Ask the server to let in what comes from this `port`.
-    pub(super) fn ring(&mut self, port: u16, now: Time) {
+    pub(super) fn ring(&mut self, port: u16, now: Time, retry: bool) {
         self.number += 1;
-        let packet = packet::let_in(&self.keys, self.number, port, self.proof);
+        let packet = packet::let_in(&self.keys, self.number, port, self.proof, retry);
         self.send(&packet, now);
     }
 
@@ -79,22 +79,8 @@ impl Doorbell {
         self.rung_at + KEEPALIVE
     }
 
-    /// If this socket now reaches the server from another address, leave
-    /// room for a challenge in the reply.
-    pub(super) fn refresh(&mut self, now: Time) {
-        self.number += 1;
-        let probe = packet::probe(
-            &self.keys,
-            self.number,
-            now,
-            packet::Probe::Ask,
-            packet::CHALLENGE_SIZE,
-        );
-        self.send(&probe, now);
-    }
-
-    /// Ignore ordinary keepalive answers.
-    pub(super) fn empty(&mut self, receiver: &mut Receiver) {
+    /// Keep a challenge for the next retry if the return address changed.
+    pub(super) fn receive(&mut self, receiver: &mut Receiver) {
         let _ = receiver.receive(&self.socket, |data, _| {
             if packet::header(data).is_some_and(|(id, _)| id == packet::NO_CONNECTION) {
                 if let Some(packet::Packet::ProbeReply {
