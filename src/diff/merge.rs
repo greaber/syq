@@ -91,10 +91,7 @@ impl Mode {
             // The time that syq stored may be another than the listed one.
             Self::Metadata => {
                 let same_time = matches!(&b.value, Value::File(file) if file.mtime == listed.mtime);
-                // A kind check or filter may already have established that
-                // the object is a link or has a different stored timestamp.
-                let known = a.storage.as_ref().is_some_and(|s| s.has_metadata());
-                (known || same_size && !same_time).then_some(Details {
+                (same_size && !same_time).then_some(Details {
                     digest: false,
                     target,
                 })

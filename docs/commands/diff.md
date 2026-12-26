@@ -93,7 +93,9 @@ Both endpoints must allow listing.
 
 Syq reads the whole mapping locally before connecting. Use `--mapping-fd 0`
 for standard input. An empty mapping still checks the bases but verifies
-no entries. [Check that the generator succeeded](../mappings.md#check-the-producer-before-copying)
+no entries. For that check a nonempty S3 prefix needs at least one key,
+which can be a directory marker.
+[Check that the generator succeeded](../mappings.md#check-the-producer-before-copying)
 before relying on the result. The mapping takes the place of path arguments,
 `--srcs-in` and `--as`. Leave out unwanted rows or use `--where` on the
 source instead of ignore patterns. As in `cp`, directories always remain.
@@ -116,6 +118,9 @@ names. For a few names in a large directory, it can finish by looking up
 their individual prefixes. If the bucket allows only the exact prefix you
 gave, syq can list all the objects under that prefix. A declared source
 `kind` can require a metadata request even when comparing by size or ETag.
+When comparing mapped files in a bucket with files on a filesystem,
+`--compare metadata` looks up each paired object's type and stored time
+even when the listing time matches. This can add one request per object.
 
 <!-- CLI: diff -->
 ```text

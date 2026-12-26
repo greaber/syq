@@ -1096,6 +1096,64 @@ fn mapped_bucket_pairs_check_only_selected_names_and_declared_kinds() {
 }
 
 #[test]
+fn mapped_open_failure_does_not_wait_for_a_bucket_listing() {
+    let dir = test_support::tempdir().unwrap();
+    let pairs = (0..34)
+        .map(|i| {
+            let name = serde_json::json!({"encoding":"utf-8","value":format!("item{i}")});
+            format!("{}\n", serde_json::json!({"src":name,"dst":name}))
+        })
+        .collect::<String>();
+    std::fs::write(dir.path().join("pairs"), pairs).unwrap();
+    let s = Server::start("compare-stalled-listing");
+    let start = std::time::Instant::now();
+    let error = invoke(
+        &s,
+        dir.path(),
+        &[
+            "diff",
+            "-C",
+            "absent",
+            "--mapping",
+            "pairs",
+            "--to",
+            "s3://bucket",
+        ],
+        2,
+    );
+    s.gate.0.store(true, Ordering::SeqCst);
+    assert!(start.elapsed() < Duration::from_secs(30));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("absent"));
+}
+
+#[test]
+fn mapped_metadata_uses_one_object_kind_for_all_its_destinations() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-kind");
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    let file = std::fs::File::create(dir.path().join("regular")).unwrap();
+    file.set_len(6).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        .unwrap();
+    let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+    let pair = |dst: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"src":path("dir/blob"),"dst":path(dst)})
+        )
+    };
+    std::fs::write(dir.path().join("pairs"), pair("link") + &pair("regular")).unwrap();
+    let out = invoke(
+        &service,
+        dir.path(),
+        &["diff", "--from", "s3://first", "--mapping", "pairs"],
+        1,
+    );
+    assert_eq!(out.stdout, b"kind-changed\tregular\n");
+    assert_eq!(service.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn repeated_mapped_s3_sources_share_content_reads() {
     let dir = test_support::tempdir().unwrap();
     let service = Server::start("compare-kind");

@@ -114,10 +114,6 @@ impl Answer {
 }
 
 impl Stored {
-    pub(crate) fn has_metadata(&self) -> bool {
-        self.known.is_some()
-    }
-
     async fn answer(self, reader: &Reader, wanted: Details) -> Result<Value> {
         let listed = self.object;
         let found = reader.describe(&listed, self.known, wanted).await;

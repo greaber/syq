@@ -47,6 +47,7 @@ impl Mapped {
         names: impl Iterator<Item = &'a [u8]>,
         algorithm: HashAlgorithm,
         rehash: bool,
+        mut failure: tokio::sync::watch::Receiver<Option<String>>,
     ) -> Result<Self> {
         let prefix = Self::prefix(operand)?;
         let mut wanted = BTreeSet::new();
@@ -59,9 +60,20 @@ impl Mapped {
             wanted.insert(path);
         }
         let runtime = crate::s3::runtime()?;
-        let reader = runtime.block_on(connect(&operand.args, algorithm, rehash))?;
-        let store = reader.store();
-        let entries = runtime.block_on(list(&store, &prefix, &wanted))?;
+        let open = async {
+            let reader = connect(&operand.args, algorithm, rehash).await?;
+            let entries = list(&reader.store(), &prefix, &wanted).await?;
+            Ok((reader, entries))
+        };
+        let (reader, entries) = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                Ok(error) = failure.wait_for(Option::is_some) => {
+                    Err(anyhow::anyhow!("{}", error.as_deref().unwrap()))
+                }
+                opened = open => opened,
+            }
+        })?;
         Ok(Self {
             entries,
             reader,

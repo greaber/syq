@@ -177,11 +177,12 @@ impl Endpoint {
         names: impl Iterator<Item = &'a [u8]>,
         algorithm: HashAlgorithm,
         rehash: bool,
+        failure: tokio::sync::watch::Receiver<Option<String>>,
     ) -> Result<Self> {
         let args = &operand.args;
         if args.storage.options.is_some() {
             return Ok(Self::Bucket(Box::new(Mapped::open(
-                operand, names, algorithm, rehash,
+                operand, names, algorithm, rehash, failure,
             )?)));
         }
         let location = &args.native.locations[0];
@@ -227,6 +228,20 @@ impl Endpoint {
     }
 }
 
+// All copies of an object must use the same kind and timestamp. In a
+// mixed comparison these come from metadata, even if a listing happens
+// to match one copy. Bucket-to-bucket listing and size modes stay cheap.
+fn details(mode: Mode, entry: &Entry, other: &Entry) -> Option<Details> {
+    let asks = mode.asks(entry, other);
+    if entry.storage.is_none() {
+        return asks.filter(|ask| ask.digest);
+    }
+    if mode == Mode::Metadata && !matches!(other.value, Value::Directory) {
+        return Some(asks.unwrap_or_default());
+    }
+    asks
+}
+
 // Neither the connection nor the digest requests depend on the other
 // endpoint's reply. As in a tree comparison both can be in flight together.
 fn both<T: Send, U>(
@@ -251,24 +266,17 @@ pub(super) fn compare(
     let input = crate::mapping::read_input(&left.args)?;
     let mut pairs = crate::mapping::read_mapping_manifest(input)?.entries;
     pairs.sort_unstable_by(|(_, a), (_, b)| a.dst.cmp(&b.dst));
-    let (mut a, mut b) = both(
-        || {
-            Endpoint::open(
-                left,
-                pairs.iter().map(|(_, m)| m.src.as_slice()),
-                algorithm,
-                rehash,
-            )
-        },
-        || {
-            Endpoint::open(
-                right,
-                pairs.iter().map(|(_, m)| m.dst.as_slice()),
-                algorithm,
-                rehash,
-            )
-        },
-    )?;
+    // Drop an in-flight S3 listing as soon as the other endpoint fails.
+    let (failure, _) = tokio::sync::watch::channel(None);
+    let open = |operand: &Operand, path: fn(&crate::mapping::ManifestEntry) -> &[u8]| {
+        let names = pairs.iter().map(|(_, m)| path(m));
+        let result = Endpoint::open(operand, names, algorithm, rehash, failure.subscribe());
+        if let Err(error) = &result {
+            failure.send_replace(Some(format!("{error:#}")));
+        }
+        result
+    };
+    let (mut a, mut b) = both(|| open(left, |m| &m.src), || open(right, |m| &m.dst))?;
     let mut different = false;
     // Bound both the number of lookups and the encoded paths in each
     // helper request, including mappings with unusually long names.
@@ -312,7 +320,7 @@ pub(super) fn compare(
         let (mut first, mut second) = (Vec::new(), Vec::new());
         for ((_, source), target) in selected.iter_mut().zip(&mut targets) {
             if let (Lookup::Found(src), Lookup::Found(dst)) = (source, target) {
-                let asks = (mode.asks(src, dst), mode.asks(dst, src));
+                let asks = (details(mode, src, dst), details(mode, dst, src));
                 first.extend(asks.0.map(|details| (src, details)));
                 second.extend(asks.1.map(|details| (dst, details)));
             }
