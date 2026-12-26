@@ -551,6 +551,7 @@ impl Workers {
         self.ready.notify_one();
         if self.args.verbose > 1 && !self.args.quiet {
             let transport = match &self.session.endpoint {
+                Endpoint::Remote(spec) if spec.file_path.is_some() => "explicit data path".into(),
                 Endpoint::Remote(spec) => format!("{:?}", spec.data_transport()),
                 Endpoint::Local { .. } => "local".into(),
             };
