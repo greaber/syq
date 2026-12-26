@@ -75,6 +75,36 @@ class BatchFraming(unittest.TestCase):
                     await asyncio.to_thread(batch.close)
         asyncio.run(run())
 
+    def test_interruption_after_admission_stops_queued_workers_and_tasks(self):
+        async def run():
+            called = []
+            async def consumer(reader):
+                called.append(reader)
+            callbacks = Callbacks({
+                0: syq.MappingEntry("one", syq.StreamDestination(called.append)),
+                1: syq.MappingEntry("two", syq.StreamDestination(consumer)),
+            }, None, loop=asyncio.get_running_loop())
+            self.addCleanup(callbacks.close, abort=False)
+            queued = []
+            callbacks._submit = queued.append
+            client, peer = socket.socketpair()
+            with peer:
+                batch = Batch(callbacks, client.detach())
+                batch.loop = callbacks.loop
+                try:
+                    reader = asyncio.StreamReader()
+                    reader.feed_data(struct.pack("!QIQI", 0, 0, 1, 0))
+                    reader.feed_eof()
+                    await batch._receive(reader)
+                    self.assertEqual((len(queued), len(batch._tasks)), (1, 1))
+                    callbacks._interrupted = True
+                    queued[0]()
+                    await asyncio.gather(*batch._tasks)
+                    self.assertEqual(called, [])
+                finally:
+                    batch.close()
+        asyncio.run(run())
+
     def test_bad_requests_never_invoke_the_callback(self):
         for index, length in [(0, 16385), (1, 0), (0, 0xffffffff)]:
             with self.subTest(index=index, length=length):
@@ -97,14 +127,15 @@ class BatchFraming(unittest.TestCase):
                         batch.close()
 
     def test_control_end_cannot_hide_a_malformed_final_frame(self):
-        for data in (struct.pack("!QI", 0, 16385), b"short"):
+        for data in (struct.pack("!QI", 0, 16385), b"short", None):
             called = []
             entry = syq.MappingEntry("file", syq.StreamDestination(called.append))
             callbacks = Callbacks({0: entry, 1: entry}, None)
             self.addCleanup(callbacks.close, abort=False)
             client, peer = socket.socketpair()
             with peer:
-                peer.sendall(data)
+                if data is not None:
+                    peer.sendall(data)
                 peer.shutdown(socket.SHUT_WR)
                 messages = [
                     ({"type": "hello", "version": 1}, []),
@@ -112,7 +143,11 @@ class BatchFraming(unittest.TestCase):
                     ({"type": "end"}, []),
                 ]
                 with patch("syq._callback_runtime.receive", side_effect=messages):
-                    callbacks._serve()
+                    if data is None:
+                        with patch.object(Batch, "_receive", side_effect=ConnectionResetError):
+                            callbacks._serve()
+                    else:
+                        callbacks._serve()
             with self.assertRaises(syq.SyqProtocolError):
                 callbacks.raise_error()
             self.assertEqual(called, [])
@@ -454,23 +489,31 @@ class CallbackBatches(unittest.TestCase):
         asyncio.run(run())
 
     def test_interrupt_in_a_download_frame_keeps_the_native_result(self):
-        # Stop after the first payload byte, regardless of how much the
-        # kernel could buffer before the signal reached the sender.
-        original = Batch._receive
+        # Deliver a truncated or complete frame after the control thread
+        # has seen the interrupt. Neither may start a consumer.
+        original, close = Batch._receive, Batch.close
+        def ended(batch, **kwargs):
+            ending.set()
+            return close(batch, **kwargs)
         async def interrupt(batch, reader):
-            partial = asyncio.StreamReader()
-            partial.feed_data(await reader.readexactly(13))
+            delayed = asyncio.StreamReader()
+            delayed.feed_data(await reader.readexactly(12 + size))
             batch.owner._process.send_signal(signal.SIGTERM)
             await reader.read()
-            partial.feed_eof()
-            await original(batch, partial)
+            self.assertTrue(await asyncio.to_thread(ending.wait, 3))
+            self.assertTrue(batch.owner._interrupted)
+            delayed.feed_eof()
+            await original(batch, delayed)
+            self.assertFalse(batch.owner._started)
         (self.root / "file").write_bytes(b"x" * 16384)
         called = []
-        with patch.object(Batch, "_receive", interrupt):
-            result = self.client.cp(mapping=[
-                syq.MappingEntry("file", syq.StreamDestination(called.append)) for _ in range(2)
-            ], cwd=self.root, check=False)
-        self.assertEqual((result.exit_code, result.errors), (23, 2))
+        with patch.object(Batch, "_receive", interrupt), patch.object(Batch, "close", ended):
+            for size in (1, 16384):
+                ending = threading.Event()
+                result = self.client.cp(mapping=[
+                    syq.MappingEntry("file", syq.StreamDestination(called.append)) for _ in range(2)
+                ], cwd=self.root, check=False)
+                self.assertEqual((result.exit_code, result.errors), (23, 2))
         self.assertEqual(called, [])
 
     def test_late_async_cleanup_cannot_enqueue_work_after_cancel(self):

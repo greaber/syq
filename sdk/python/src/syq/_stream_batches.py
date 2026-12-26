@@ -94,14 +94,13 @@ class Batch:
         try:
             reader, self.writer = await asyncio.open_unix_connection(sock=self.socket)
             await self._receive(reader)
-        except asyncio.IncompleteReadError:
+        except (asyncio.IncompleteReadError, ConnectionError) as error:
             # Defer this error until the control message and exit status
-            # can distinguish interruption from truncation.
-            self.owner._incomplete_batch = SyqProtocolError("truncated callback batch frame")
-        except ConnectionError as error:
-            # The peer can exit while callbacks are still processing a
-            # rejected entry. Its status travels on the results channel.
-            if self.writer is None and not self._closed:
+            # can distinguish interruption from truncation. A peer that
+            # closes with unread replies can produce a reset instead of EOF.
+            if self.writer is not None:
+                self.owner._incomplete_batch = SyqProtocolError("callback batch connection ended unexpectedly")
+            elif not self._closed:
                 self.owner._fail(error)
         except BaseException as error:
             # Record protocol errors before cleanup yields to the loop.
@@ -122,6 +121,12 @@ class Batch:
                 except (ConnectionError, asyncio.CancelledError):
                     pass
 
+    def accepting(self):
+        # Check again when a queued worker or task actually starts. The
+        # control thread can receive an interrupted end in the meantime.
+        return not (self._stopping or self._closed or self.owner._interrupted
+                    or self.owner._cancelled.is_set())
+
     async def _receive(self, reader):
         while True:
             try:
@@ -137,8 +142,8 @@ class Batch:
                 data = await reader.readexactly(size)
             else:
                 raise SyqProtocolError("invalid callback batch length")
-            if self._stopping or self.owner._cancelled.is_set():
-                return
+            if not self.accepting():
+                continue  # Validate remaining frames without invoking user code.
             direction = "produce" if data is None else "consume"
             endpoint = self.owner._claim(index, direction)
             transfer = _Transfer(self, index, endpoint, data)
@@ -312,7 +317,7 @@ class _Transfer:
 
     def _finish_locked(self, success):
         try:
-            if self._promoting or self.batch._stopping or self.batch.owner._cancelled.is_set():
+            if self._promoting or not self.batch.accepting():
                 return
             if not success:
                 # Closing an uncommitted pipe means failure. An inline
@@ -355,7 +360,7 @@ class _Transfer:
     def invoke(self):
         complete = False
         try:
-            if not self.batch.owner._cancelled.is_set():
+            if self.batch.accepting():
                 self.batch.owner._invoke_sync(self.function, self.stream)
                 complete = True
         except BaseException as error:
@@ -377,7 +382,7 @@ class _AsyncView(AsyncPayload):
 
     async def invoke(self):
         try:
-            if not self.transfer.batch.owner._cancelled.is_set():
+            if self.transfer.batch.accepting():
                 await self.transfer.function(self)
                 self.success = True
         except BaseException as error:

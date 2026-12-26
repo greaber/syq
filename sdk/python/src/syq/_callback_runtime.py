@@ -224,7 +224,7 @@ class Callbacks:
             self._work.put((function, args))
 
     def _descriptor(self, endpoint, state, payload, commit):
-        if self._cancelled.is_set():
+        if self._interrupted or self._cancelled.is_set():
             os.close(payload)
             os.close(commit)
         else:
