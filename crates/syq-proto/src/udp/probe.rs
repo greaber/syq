@@ -2,7 +2,7 @@
 
 use super::doorbell::{AHEAD, KEEPALIVE, REPEATS};
 use super::engine::{LARGEST_SEGMENT, SMALL_SEGMENT};
-use super::packet::{self, Keys, Packet, Side};
+use super::packet::{self, Keys, Proof, Side};
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::{Time, MILLISECOND};
 use std::io;
@@ -184,7 +184,7 @@ struct Candidate {
     next_at: Option<Time>,
     /// It answers a port that it does not know.
     open: bool,
-    proof: Option<packet::Challenge>,
+    proof: Option<Proof>,
     tries: Attempts,
 }
 
@@ -222,11 +222,13 @@ impl Candidate {
         size: usize,
         at: Time,
         sent: Time,
-        challenge: Option<packet::Challenge>,
+        challenge: Option<Proof>,
     ) {
         // Time each probe on its own, even when reaching the next port took
         // two round trips. This estimate also sets the initial sending rate.
-        self.round_trip = self.round_trip.min(at.saturating_sub(sent).max(1));
+        if size != packet::CHALLENGE_SIZE {
+            self.round_trip = self.round_trip.min(at.saturating_sub(sent).max(1));
+        }
         if port == Port::Next {
             self.next_at.get_or_insert(at);
             return;
@@ -235,16 +237,16 @@ impl Candidate {
         self.open |= port == Port::Other;
         if size >= SMALL_SEGMENT {
             self.segment = self.segment.max(size);
-            if let Some(proof) =
-                challenge.filter(|_| port == Port::LetIn && !self.open && self.next_at.is_none())
-            {
-                if self.proof.is_none() {
-                    // Send the proof now, even if the original retries are
-                    // over. Give it the same head start as the first request.
-                    self.tries = Attempts::default();
-                }
-                self.proof = Some(proof);
-            }
+        }
+        if port == Port::LetIn
+            && !self.open
+            && self.next_at.is_none()
+            && self.segment > 0
+            && challenge.is_some_and(|proof| proof.remember(&mut self.proof))
+        {
+            // Send the proof now, even if the original retries are over.
+            // Give it the same head start as the first request.
+            self.tries = Attempts::default();
         }
     }
 
@@ -326,7 +328,7 @@ impl Asker<'_> {
                     self.keys,
                     self.number(),
                     next.port(),
-                    candidate.proof,
+                    candidate.proof.map(|p| p.value),
                     false,
                 );
                 Self::send(let_in, to, &packet);
@@ -408,12 +410,7 @@ fn run(
                     from.is_some_and(|from| same(from.address, candidate.address))
                 });
                 let Some(candidate) = known else { return };
-                if packet::header(datagram).is_none_or(|(id, _)| id != packet::NO_CONNECTION) {
-                    return;
-                }
-                let Some(Packet::ProbeReply { sent, challenge }) =
-                    keys.open(datagram).and_then(packet::parse)
-                else {
+                let Some((sent, challenge)) = keys.reply(datagram) else {
                     return;
                 };
                 candidate.answered(port, size, at, sent, challenge);
@@ -500,7 +497,10 @@ mod tests {
         let probes = probes();
         let rtt = 80 * MILLISECOND;
         let minimum = Duration::from_millis(8);
-        let proof = Some([5; 16]);
+        let proof = Some(Proof {
+            number: 1,
+            value: [5; 16],
+        });
         path.answered(Port::LetIn, SMALL_SEGMENT, rtt, 0, proof);
         assert_eq!(path.tries.due(rtt), (true, false, rtt + AHEAD));
         assert_eq!(path.proof, proof);
@@ -537,6 +537,56 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_source_port_during_setup_gets_a_fresh_proof() {
+        use super::super::peers::Peers;
+        let server = SocketAddr::from(([192, 0, 2, 1], 47600));
+        let before = SocketAddr::from(([192, 0, 2, 2], 40000));
+        let after = SocketAddr::new(before.ip(), 41000);
+        let mut path = Candidate::new(server);
+        let mut peers = Peers::copy(None);
+        let first = Proof {
+            number: 1,
+            value: peers.challenge(before).unwrap(),
+        };
+        path.answered(
+            Port::LetIn,
+            LARGEST_SEGMENT,
+            80 * MILLISECOND,
+            0,
+            Some(first),
+        );
+        assert!(path.tries.due(80 * MILLISECOND).0);
+        let returned = path.proof.map(|p| p.value);
+        assert!(!peers.allow(after, returned));
+        let keys = Keys::new(&[5; 32], Side::Client);
+        let request = packet::let_in(&keys, 1, 40001, returned, false);
+        assert_eq!(request.len(), packet::CHALLENGE_SIZE);
+        let second = Proof {
+            number: 3,
+            value: peers.challenge(after).unwrap(),
+        };
+        path.answered(
+            Port::LetIn,
+            request.len(),
+            160 * MILLISECOND,
+            0,
+            Some(second),
+        );
+        // A delayed answer to the original probe must not replace it.
+        path.answered(
+            Port::LetIn,
+            LARGEST_SEGMENT,
+            161 * MILLISECOND,
+            0,
+            Some(first),
+        );
+        let at = 161 * MILLISECOND;
+        assert_eq!(path.tries.due(at), (true, false, at + AHEAD));
+        assert!(peers.allow(after, path.proof.map(|p| p.value)));
+        assert_eq!(path.round_trip, 80 * MILLISECOND);
+    }
+
+    #[test]
     fn time_to_find_a_guarded_route_with_delay_reordering_and_loss() {
         let address = SocketAddr::from(([192, 0, 2, 1], 47600));
         for rtt in [8, 40, 80, 200, 600].map(|ms| ms * MILLISECOND) {
@@ -545,7 +595,10 @@ mod tests {
                 // None means it was lost. Subsequent requests get through.
                 for delay in [Some(0), Some(MILLISECOND), Some(5 * MILLISECOND), None] {
                     let mut path = Candidate::new(address);
-                    let proof = new_ip.then_some([5; 16]);
+                    let proof = new_ip.then_some(Proof {
+                        number: 1,
+                        value: [5; 16],
+                    });
                     path.answered(Port::LetIn, SMALL_SEGMENT, rtt, 0, proof);
                     let start = if new_ip { rtt } else { 0 };
                     let mut time = start;
@@ -600,7 +653,10 @@ mod tests {
                 SMALL_SEGMENT,
                 82 * MILLISECOND,
                 0,
-                Some([5; 16]),
+                Some(Proof {
+                    number: 1,
+                    value: [5; 16],
+                }),
             );
             if !other_first {
                 path.answered(Port::Other, 37, 83 * MILLISECOND, 0, None);

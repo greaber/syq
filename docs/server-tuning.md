@@ -69,11 +69,13 @@ sends, so syq has the server send first. Your machine tells syq on the server wh
 UDP ports it will use, starting with one over SSH. The server sends a few tiny
 packets toward those ports at the address your SSH connection comes from.
 They travel at most five hops, usually far enough to pass the server's
-firewall. It then takes the copy's data for the answer. Syq on the server
+firewall. It then takes the copy's data for the answer and usually forgets
+the opening a few minutes after the copy. Syq on the server
 ignores packets that aren't encrypted with the copy's own keys.
 
-If SSH and UDP take different routes, as with an SSH jump host, the first
-UDP port must already get through. Syq can then
+If SSH and UDP come from different addresses, as with an SSH jump host,
+a firewall that allows only replies will usually block even the first UDP
+packet. If one UDP port can already get through, syq can
 [check the new address](security.md#network-security)
 and ask the server to send to more ports there. This can take one extra
 round trip while syq chooses how to send the data, even if the check fails.

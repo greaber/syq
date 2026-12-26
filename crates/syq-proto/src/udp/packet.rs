@@ -87,6 +87,16 @@ impl Keys {
             .ok()
             .map(|plain| &*plain)
     }
+
+    pub(super) fn reply(&self, datagram: &mut [u8]) -> Option<(Time, Option<Proof>)> {
+        let (NO_CONNECTION, number) = header(datagram)? else {
+            return None;
+        };
+        let Packet::ProbeReply { sent, challenge } = parse(self.open(datagram)?)? else {
+            return None;
+        };
+        Some((sent, challenge.map(|value| Proof { number, value })))
+    }
 }
 
 pub(super) fn push_header(out: &mut Vec<u8>, connection: u32, number: u64) {
@@ -121,6 +131,26 @@ const HELD_BACK: u8 = 0x80;
 pub(super) type Challenge = [u8; 16];
 /// The shortest probe whose reply can carry a challenge without growing.
 pub(super) const CHALLENGE_SIZE: usize = HEADER + 1 + 8 + size_of::<Challenge>() + TAG;
+
+/// Keep the newest challenge when replies arrive out of order, including
+/// when a router has changed our source port during setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Proof {
+    pub(super) number: u64,
+    pub(super) value: Challenge,
+}
+
+impl Proof {
+    /// Only a new value needs an immediate answer.
+    pub(super) fn remember(self, saved: &mut Option<Self>) -> bool {
+        if saved.is_some_and(|old| old.number >= self.number) {
+            return false;
+        }
+        saved
+            .replace(self)
+            .is_none_or(|old| old.value != self.value)
+    }
+}
 
 /// What follows the stream bytes of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,9 +304,9 @@ pub(super) fn let_in(
     if let Some(proof) = proof {
         out.extend_from_slice(&proof);
     }
-    // A worker retry doubles as a probe in case its address changed
-    // since setup. Leave room for a challenge of the same size.
-    if retry {
+    // Leave room for a fresh challenge if the return address changed
+    // during setup or when a later worker retries.
+    if retry || proof.is_some() {
         out.resize(CHALLENGE_SIZE - TAG, 0);
     }
     keys.seal(&mut out, 0);
@@ -525,7 +555,7 @@ mod tests {
             let len = rng.below(80) as usize;
             let mut plain: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
             if let Some(kind) = plain.first_mut() {
-                *kind = rng.below(10) as u8;
+                *kind = rng.below(u64::from(KIND_PROOF) + 1) as u8;
             }
             if let Some(Packet::Ack(_, mut ranges)) = parse(&plain) {
                 let mut below = u64::MAX;

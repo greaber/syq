@@ -127,16 +127,11 @@ impl UdpListener {
         addresses: &[SocketAddr],
         deadline: Instant,
     ) -> Option<udp::Route> {
-        let extra = probes
-            .validation_time(addresses, self.shortest)
-            .min(TCP_PROBE_CEILING);
-        // Check for a route even if validation just finished.
-        let until = if extra.is_zero() {
-            Instant::now()
-        } else {
-            deadline + extra
-        };
-        probes.first(addresses, until)
+        let extra = probes.validation_time(addresses, self.shortest);
+        probes.first(
+            addresses,
+            validation_deadline(deadline, Instant::now(), extra),
+        )
     }
 
     /// Whether this is a test that needs the answer, however busy the machine is.
@@ -169,6 +164,12 @@ impl UdpListener {
         }
         listening
     }
+}
+
+/// A ready TCP socket can shorten the normal wait. Add at most one round
+/// trip to the point where we would actually have decided, even then.
+fn validation_deadline(deadline: Instant, deciding: Instant, extra: Duration) -> Instant {
+    deadline.min(deciding) + extra.min(TCP_PROBE_CEILING)
 }
 
 /// An answer over UDP that this copy no longer waits for.
@@ -1546,6 +1547,29 @@ mod tests {
         assert!(started.elapsed() < 4 * HELLO_WAIT, "{error:#}");
         assert_eq!(conn.unopened().unwrap().0, Unopened::Udp);
         assert!(!info.udp.unwrap().works());
+    }
+
+    #[test]
+    fn verification_adds_at_most_one_turn_to_the_actual_transport_decision() {
+        let server = Server::silent(true);
+        let began = Instant::now();
+        let ms = Duration::from_millis;
+        // TCP is ready at 8 ms. After 2 ms of grace, the worker can wait
+        // another 8 ms, so even a failed verification ends by 26 ms.
+        let short = server.listener(8, 8);
+        let by = began + short.answer_time();
+        let deciding = (began + ms(8) + short.grace() + ms(8)).min(by);
+        assert_eq!(validation_deadline(by, deciding, ms(8)), began + ms(26));
+        assert_eq!(validation_deadline(by, deciding, ms(0)), deciding);
+        // With TCP ready at 80 ms, the reply from the new port at 162 ms
+        // still qualifies. Workers arriving late get no new budget.
+        let long = server.listener(80, 8);
+        let by = began + long.answer_time();
+        assert_eq!(by, began + ms(100));
+        let until = validation_deadline(by, by, ms(80));
+        assert_eq!(until, began + ms(180));
+        assert!(began + ms(162) < until);
+        assert_eq!(validation_deadline(by, began + ms(220), ms(80)), until);
     }
 
     /// A worker with a TCP connection at hand waits. That does not hold up others that ask

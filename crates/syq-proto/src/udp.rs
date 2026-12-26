@@ -245,6 +245,7 @@ pub fn serve_with_policy(
 
 /// Serve a copy set up over SSH. Before letting in extra ports, verify that
 /// the client can receive replies at any address other than its SSH address.
+/// For reverse connections, supply the coordinator as for [`serve_with_policy`].
 pub fn serve_with_ssh_peer(
     listeners: Vec<UdpSocket>,
     secret: &[u8],

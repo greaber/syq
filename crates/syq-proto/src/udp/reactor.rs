@@ -194,7 +194,7 @@ impl Reactor {
         let mut watched = Vec::new();
         while !self.stopped() {
             self.read_messages();
-            self.ring();
+            self.ring(now(), false);
             self.receive(&watched);
             self.send();
             self.drop_failed();
@@ -308,11 +308,10 @@ impl Reactor {
 
     /// Have the server's firewall let in the connections that it has not
     /// answered yet.
-    fn ring(&mut self) {
+    fn ring(&mut self, now: Time, challenged: bool) {
         let Some(doorbell) = &mut self.doorbell else {
             return;
         };
-        let now = now();
         let mut next = doorbell.keep(now);
         let shut_out = SHUT_OUT.max(4 * self.engine.path().round_trip());
         let mut ready = Vec::new();
@@ -327,7 +326,11 @@ impl Reactor {
                 entry.outside = None;
                 continue;
             }
-            if now >= outside.since + shut_out {
+            if challenged {
+                // A fresh challenge can arrive after all the retries.
+                // Answer now on behalf of every pending connection.
+                *outside = Outside::new(now);
+            } else if now >= outside.since + shut_out {
                 // A router at this end can have given this port another number,
                 // and then the server had the wrong one let in. Try a new one.
                 if let Ok(new) = own.peer_addr().and_then(socket::connected) {
@@ -554,7 +557,9 @@ impl Reactor {
         for watched in ready.iter().filter(|watched| watched.revents != 0) {
             if let Some(doorbell) = &mut self.doorbell {
                 if doorbell.socket.as_raw_fd() == watched.fd {
-                    doorbell.receive(&mut self.receiver);
+                    if doorbell.receive(&mut self.receiver) {
+                        self.ring(now(), true);
+                    }
                     continue;
                 }
             }
@@ -654,7 +659,7 @@ impl Reactor {
                     let address = SocketAddr::new(from.address.ip(), request.port);
                     let _ = socket::let_in(socket, &Peer { address, ..from });
                 } else if request.can_challenge {
-                    // This is a worker, so there is no probe timestamp to echo.
+                    // This request has no probe timestamp to echo.
                     if let Some(challenge) = peers.challenge(from.address) {
                         let reply = engine.probe_reply(0, CHALLENGE_SIZE, Some(challenge));
                         let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
@@ -947,6 +952,51 @@ fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_answers_a_challenge_even_after_the_last_retry() {
+        use super::super::packet::{self, Keys, Probe};
+        let server = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        let secret = &[1; 32];
+        let initial = now() - 610 * MILLISECOND;
+        let engine = Engine::new(Side::Client, secret, initial, Some(600 * MILLISECOND), 1200);
+        let mailbox = Mailbox::new().unwrap();
+        let bell = Doorbell::new(
+            socket::unconnected(address).unwrap(),
+            address,
+            secret,
+            now(),
+        )
+        .unwrap();
+        let peer = bell.socket.local_addr().unwrap();
+        let mut reactor = Reactor::new(engine, mailbox.clone(), None, None, Some(bell));
+        let worker = socket::connected(address).unwrap();
+        let shared = Shared::new(1, address, mailbox.clone());
+        mailbox.post(Message::Open(shared, worker));
+        reactor.read_messages();
+        let pending = |reactor: &Reactor| reactor.entries[0].as_ref().unwrap().outside.unwrap();
+        // At 600 ms RTT even the first challenge arrives long after the
+        // last 300 ms retry, but before a change of port at 2400 ms.
+        reactor.entries[0].as_mut().unwrap().outside = Some(Outside {
+            since: initial,
+            asked: REPEATS.len(),
+            sends: true,
+        });
+        let keys = Keys::new(secret, Side::Server);
+        let mut watched = Vec::new();
+        reactor.watch(&mut watched);
+        let challenge = packet::probe(&keys, 1, 0, Probe::Reply(Some([7; 16])), CHALLENGE_SIZE);
+        server.send_to(&challenge, peer).unwrap();
+        socket::wait(&mut watched, 5 * SECOND);
+        reactor.receive(&watched);
+        let answered = pending(&reactor);
+        assert_eq!(answered.asked, 1);
+        assert!(!answered.sends);
+        assert_eq!(reactor.ring_at, answered.since + AHEAD);
+        reactor.ring(reactor.ring_at, false);
+        assert!(pending(&reactor).sends);
+    }
 
     #[test]
     fn a_server_that_nobody_asks_stops() {

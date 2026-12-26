@@ -41,7 +41,7 @@ pub(super) struct Doorbell {
     keys: Keys,
     number: u64,
     rung_at: Time,
-    proof: Option<packet::Challenge>,
+    proof: Option<packet::Proof>,
 }
 
 impl Doorbell {
@@ -65,7 +65,13 @@ impl Doorbell {
     /// Ask the server to let in what comes from this `port`.
     pub(super) fn ring(&mut self, port: u16, now: Time, retry: bool) {
         self.number += 1;
-        let packet = packet::let_in(&self.keys, self.number, port, self.proof, retry);
+        let packet = packet::let_in(
+            &self.keys,
+            self.number,
+            port,
+            self.proof.map(|p| p.value),
+            retry,
+        );
         self.send(&packet, now);
     }
 
@@ -79,19 +85,16 @@ impl Doorbell {
         self.rung_at + KEEPALIVE
     }
 
-    /// Keep a challenge for the next retry if the return address changed.
-    pub(super) fn receive(&mut self, receiver: &mut Receiver) {
+    /// Whether a changed return address needs an immediate retry. Ignore
+    /// keepalive replies and late replies to the initial size probes.
+    pub(super) fn receive(&mut self, receiver: &mut Receiver) -> bool {
+        let mut changed = false;
         let _ = receiver.receive(&self.socket, |data, _| {
-            if packet::header(data).is_some_and(|(id, _)| id == packet::NO_CONNECTION) {
-                if let Some(packet::Packet::ProbeReply {
-                    challenge: Some(proof),
-                    ..
-                }) = self.keys.open(data).and_then(packet::parse)
-                {
-                    self.proof = Some(proof);
-                }
+            if let Some((0, Some(proof))) = self.keys.reply(data) {
+                changed |= proof.remember(&mut self.proof);
             }
         });
+        changed
     }
 
     fn send(&mut self, packet: &[u8], now: Time) {
