@@ -871,6 +871,82 @@ mod tests {
         assert!(lost.is_some_and(|after| after > 90), "{lost:?}");
     }
 
+    /// A worker replaces its connection, so that one is ended sooner.
+    #[test]
+    fn a_connection_that_can_be_replaced_is_lost_after_seconds() {
+        let soon = |asks| {
+            let mut simulated = Simulated::new(asks);
+            simulated.soon = true;
+            simulated
+        };
+        for (asks, within) in [(WAITS(), 36..46), (doubling(0, 200), 10..30)] {
+            let after = soon(asks.clone()).lost(|_| false, |_| true);
+            assert!(
+                after.is_some_and(|after| within.contains(&after)),
+                "{after:?}"
+            );
+            // This machine has joined another network.
+            let after = soon(asks.clone()).lost_with(|_| false, |_| true, |_| false);
+            assert!(
+                after.is_some_and(|after| (4..7).contains(&after)),
+                "{after:?}"
+            );
+            assert_eq!(soon(asks).lost(|_| false, |_| false), None);
+        }
+        for away in [5, 20, 45, 100, 600] {
+            for asks in [WAITS(), doubling(0, 200), doubling(0, 3000)] {
+                let back = |second| second > away;
+                assert_eq!(soon(asks).lost(back, back), None, "{away}");
+            }
+        }
+    }
+
+    /// On a slow line that many connections share, each waits long for its turn.
+    #[test]
+    fn a_connection_is_ended_soon_only_if_all_others_are_silent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect =
+            || DataSocket::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (now, login) = (Instant::now(), Instant::now() + Duration::from_secs(1));
+        let after = |seconds| now + Duration::from_secs(seconds);
+        // The first one of the copy, two others, and one from after the new login.
+        for heard in [None, Some(0), Some(2), Some(3)] {
+            let watched = Watched::default();
+            watched.hold(connect().tcp().unwrap().try_clone().unwrap());
+            let sockets = [connect(), connect(), connect()];
+            sockets.iter().for_each(|socket| watched.add(socket));
+            watched.connections.lock().unwrap()[3].opened = after(9);
+            watched.look(now);
+            let mut index = 0;
+            watched.for_each(|_, silence| {
+                let silence = silence.as_mut().unwrap();
+                (silence.asked, silence.in_vain) = (REPLACEABLE.1, REPLACEABLE.2);
+                if heard == Some(index) || index == 3 {
+                    *silence = Silence::new(after(9), silence.traffic);
+                }
+                index += 1;
+                true
+            });
+            watched.end_lost(after(12), login, now);
+            let lost = watched.untold.load(Ordering::Relaxed);
+            // The first one is never ended so soon.
+            let expected = if matches!(heard, None | Some(3)) {
+                2
+            } else {
+                0
+            };
+            assert_eq!(lost, expected, "{heard:?}");
+        }
+    }
+
+    #[test]
+    fn a_machine_knows_its_way_to_a_server() {
+        let way = |server: &str| way_to(server.parse().unwrap());
+        assert_eq!(way("127.0.0.1:22"), Some("127.0.0.1".parse().unwrap()));
+        // Nobody can be reached there.
+        assert_eq!(way("[100::1]:0").filter(|way| way.is_loopback()), None);
+    }
+
     #[test]
     fn a_connection_is_not_lost_while_nobody_gets_answers() {
         for asks in [WAITS(), doubling(0, 200)] {
