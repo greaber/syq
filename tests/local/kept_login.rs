@@ -892,6 +892,22 @@ fn a_command_with_other_settings_logs_in_itself() {
         assert_eq!(server.copy(|_| ()), [KEPT], "{name}");
         assert_eq!(server.copy(|_| ()), ["joins"], "{name}");
     }
+    // What a new login would no longer accept, or only now.
+    for setting in [
+        "revokedhostkeys",
+        "userknownhostsfile",
+        "globalknownhostsfile",
+    ] {
+        let names = ["hosts1", "hosts2"].map(|name| format!("{setting}-{name}"));
+        let files = names.each_ref().map(|name| server.t.s(name));
+        server.configure(&format!("{setting} {}", files.join(" ")));
+        assert_eq!(server.copy(|_| ()), [KEPT], "{setting}");
+        for name in &names {
+            write(&server.t.path(name), b"a key");
+            assert_eq!(server.copy(|_| ()), [KEPT], "{name}");
+            assert_eq!(server.copy(|_| ()), ["joins"], "{name}");
+        }
+    }
     // One that ssh forwards but does not log in with.
     server.configure("identityagent none\nforwardagent yes");
     assert_eq!(agent("agent1"), [KEPT]);

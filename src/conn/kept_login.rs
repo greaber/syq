@@ -410,22 +410,26 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
         add(&inode.to_be_bytes());
     }
     // The same goes for the keys, and for what ssh looks for next to each: its
-    // public half and its certificate.
+    // public half and its certificate. And a new login would not accept a server
+    // whose key has been revoked, or is no longer known.
     let home = crate::agent_broker::ssh_home();
-    let keys = crate::ssh_config::entries(config)
-        .filter(|(name, _)| matches!(*name, "identityfile" | "certificatefile"))
-        .flat_map(|(_, path)| {
-            ["", ".pub", "-cert", "-cert.pub"].map(|part| format!("{path}{part}"))
+    let files = crate::ssh_config::entries(config)
+        .flat_map(|(name, value)| match name {
+            "identityfile" | "certificatefile" => ["", ".pub", "-cert", "-cert.pub"]
+                .map(|part| format!("{value}{part}"))
+                .to_vec(),
+            name if TRUST.contains(&name) => value.split(' ').map(str::to_owned).collect(),
+            _ => Vec::new(),
         })
         .map(|path| match (path.strip_prefix("~/"), &home) {
             (Some(path), Some(home)) => home.join(path.trim_start_matches('/')),
             _ => PathBuf::from(path),
         });
-    for key in keys {
-        let found = std::fs::metadata(key).ok();
-        let of = |key: std::fs::Metadata| {
-            let changed = [key.mtime() as u64, key.mtime_nsec() as u64];
-            [key.dev(), key.ino(), changed[0], changed[1]]
+    for file in files {
+        let found = std::fs::metadata(file).ok();
+        let of = |file: std::fs::Metadata| {
+            let changed = [file.mtime() as u64, file.mtime_nsec() as u64];
+            [file.dev(), file.ino(), changed[0], changed[1]]
         };
         for number in found.map_or([0; 4], of) {
             add(&number.to_be_bytes());
@@ -529,6 +533,13 @@ fn is_the_same_anywhere(name: &str, value: &str) -> bool {
     }
 }
 
+/// Settings that name the files which say what servers to trust.
+const TRUST: &[&str] = &[
+    "globalknownhostsfile",
+    "revokedhostkeys",
+    "userknownhostsfile",
+];
+
 /// The variable that names a library for security keys.
 const SECURITY_KEYS: &str = "SSH_SK_PROVIDER";
 
@@ -550,11 +561,6 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
         "pkcs11provider",
         "securitykeyprovider",
         "xauthlocation",
-    ];
-    const FILES: &[&str] = &[
-        "globalknownhostsfile",
-        "revokedhostkeys",
-        "userknownhostsfile",
     ];
     // Where a `%` in it leads, only ssh knows.
     let absolute =
@@ -589,7 +595,7 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
             "loglevel" => !value.starts_with("DEBUG") && value != "VERBOSE",
             "logverbose" => value == "none",
             name if FILE.contains(&name) => absolute(value) || special(name, value),
-            name if FILES.contains(&name) => {
+            name if TRUST.contains(&name) => {
                 special(name, value) || value.split(' ').all(absolute)
             }
             _ => true,
