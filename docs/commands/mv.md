@@ -117,6 +117,9 @@ or replaced. They also stay if they were away, or another file was in their
 place, when syq copied the sources. So does every directory that holds one. When
 it finishes, syq says how many of them it came across and names the first 20. The
 copy may have taken them as they were before, as they are now, or not at all.
+Through an SMB mount, a file that was written just before the move can stay as
+well, because the server can still change its time for a moment. Run the same
+command again to move it.
 
 syq looks at each file once more right before it removes it, and goes by the inode
 number, the size and the modification time. It misses a change that leaves these
