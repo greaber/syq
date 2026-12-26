@@ -132,6 +132,9 @@ def main():
         for copy in copies:
             lab.stop(copy.process)
         as_root("iptables-restore", stdin=rules)
+        # Nobody told the destination either, so what it ran for the lost connections
+        # can still be there.
+        as_root("pkill -x syq || true")
 
 
 main()
