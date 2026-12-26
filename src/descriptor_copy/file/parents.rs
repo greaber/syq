@@ -1,5 +1,5 @@
-//! Keep the destination directory selected before a producer starts. A
-//! directory serves many entries, but each reservation is good only once.
+//! Keep the nearest existing directory selected before a producer starts.
+//! A directory serves many entries, but each reservation is good only once.
 use super::*;
 use crate::rooted::OpenDirectoryKey;
 use std::{collections::HashMap, sync::Arc};
@@ -57,16 +57,16 @@ impl Parents {
                 (parent, name.into_bytes())
             }
             PinnedPath::Missing(missing) => {
-                let (mut parent, mut components) = missing.into_parts();
-                if components.len() > 1 {
-                    let path = RelativePath::new(&components.make_contiguous().join(&b'/'))?;
-                    let root = Root::from_nearest_directory(parent, &path, false)?;
-                    parent = root
-                        .resolve_parent_creating(&path, 0o777)?
-                        .directory()
-                        .try_clone()?;
-                }
-                let name = components.pop_back().context("missing stream filename")?;
+                let (parent, mut components) = missing.into_parts();
+                // Inspection can run far ahead of the producers. Keep the
+                // missing suffix and let the actual open create its parents.
+                let name = if components.len() > 1 {
+                    let suffix = components.make_contiguous().join(&b'/');
+                    RelativePath::new(&suffix)?;
+                    suffix
+                } else {
+                    components.pop_back().context("missing stream filename")?
+                };
                 (parent, name)
             }
             _ => bail!("expected a stream file or an absent path"),
@@ -109,8 +109,8 @@ impl Parents {
         Ok(())
     }
 
-    /// Inspect the leaf again to enforce the placement policy at the
-    /// actual write, beneath the very same directory as before.
+    /// Recheck placement beneath the pinned directory. A missing component
+    /// that appeared during the callback must not redirect the write.
     pub fn take(&mut self, id: u64) -> Result<PinnedPath> {
         let Ticket {
             directory, name, ..
@@ -123,6 +123,35 @@ impl Parents {
             true,
             &mut Vec::new(),
         )
+    }
+}
+
+#[test]
+fn inspection_never_creates_directories_even_when_the_cache_is_full() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let directory = File::open(tmp.path()).unwrap();
+    let resolver =
+        OperatorResolver::beneath(&directory, true, OperatorSymlinkPolicy::Refuse).unwrap();
+    for limit in [0, 1] {
+        let mut parents = Parents {
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let selected = resolver
+            .resolve(
+                b"missing/nested/file",
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                true,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        parents.save(1, selected).unwrap();
+        assert_eq!(parents.contains(1), limit == 1);
+        assert!(!tmp.path().join("missing").exists());
+        parents.cancel(1);
+        assert!(parents.directories.is_empty());
     }
 }
 

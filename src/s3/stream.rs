@@ -974,6 +974,9 @@ async fn upload(
             break;
         }
     }
+    // EOF ends our use of the payload descriptor. The last parts, the
+    // producer's commit and publication can each take much longer.
+    drop(input);
     while let Some(part) = pending.try_next().await? {
         completed.push(part);
     }

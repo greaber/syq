@@ -530,7 +530,8 @@ mod tests {
         assert_eq!(resources.workers.available_permits(), 12);
     }
 
-    struct Unresponsive {
+    #[derive(Default)]
+    pub(super) struct Unresponsive {
         reads: Arc<AtomicU64>,
     }
     impl Conn for Unresponsive {
@@ -540,6 +541,9 @@ mod tests {
         fn recv(&mut self) -> Result<Response> {
             self.reads.fetch_add(1, Relaxed);
             anyhow::bail!("unresponsive helper")
+        }
+        fn try_recv_with_arrival(&mut self) -> Option<Result<(Response, std::time::Instant)>> {
+            Some(self.recv().map(|reply| (reply, std::time::Instant::now())))
         }
         fn scan(
             &mut self,
@@ -611,6 +615,22 @@ mod tests {
         assert_eq!(finishes.join().unwrap(), "stream cancelled");
         assert_eq!(reads.load(Relaxed), 0);
     }
+    #[tokio::test]
+    async fn the_first_batch_entry_gets_the_abort_error() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let session = upload_to(dir.path());
+        session.control.lock().unwrap().connection = Box::<Unresponsive>::default();
+        session.abandon(1);
+        let error = session
+            .submit(
+                crate::descriptor_copy::batch::Item::read_for_test(),
+                &Arc::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unresponsive helper");
+    }
+
     #[test]
     fn abandoned_entry_does_not_wait_for_a_control_reply() {
         let dir = crate::test_support::tempdir().unwrap();

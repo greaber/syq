@@ -74,7 +74,11 @@ impl Session {
             .turn
             .wait_while(self.control.lock().unwrap(), |_| waiting())
             .unwrap();
-        control.flush_aborts(self.abandoned())?;
+        if let Err(error) = control.flush_aborts(self.abandoned()) {
+            control.connection.abandon();
+            fail([first.answer], &error);
+            return Err(error);
+        }
         let connection = &mut *control.connection;
         let depth = self
             .args
@@ -89,11 +93,16 @@ impl Session {
             // An unaccounted-for reply must never be taken as another
             // operation's success. Never replay a possibly published put.
             connection.abandon();
-            for answer in pending.into_iter().flatten() {
-                let _ = answer.send(Err(format!("{error:#}")));
-            }
+            fail(pending.into_iter().flatten(), error);
         }
         result
+    }
+}
+
+fn fail(answers: impl IntoIterator<Item = Answer>, error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    for answer in answers {
+        let _ = answer.send(Err(message.clone()));
     }
 }
 
@@ -151,7 +160,12 @@ fn pump(
             } else if pending.is_empty() || waiting() || Instant::now() >= until {
                 break;
             } else if let Some(reply) = connection.try_recv_with_arrival() {
-                deliver(pending, reply?.0)?;
+                if let Err(error) = reply.and_then(|(response, _)| deliver(pending, response)) {
+                    // These jobs are no longer in the queue, but their
+                    // batch has not joined the pending replies yet.
+                    fail(answers, &error);
+                    return Err(error);
+                }
                 continue;
             } else {
                 // A range worker can arrive during recv_timeout. Account
@@ -188,6 +202,30 @@ fn pump(
         deliver(pending, connection.recv()?)?;
     }
     Ok(())
+}
+
+#[test]
+fn a_buffered_entry_gets_the_error_from_an_earlier_batch() {
+    let (_queue, receive) = mpsc::channel();
+    let (sent, _result) = oneshot::channel();
+    let mut pending = VecDeque::from([vec![sent]]);
+    let (answer, mut result) = oneshot::channel();
+    let first = Submission {
+        item: Item::read_for_test(),
+        cancelled: Arc::default(),
+        answer,
+    };
+    let error = pump(
+        &mut super::tests::Unresponsive::default(),
+        first,
+        &receive,
+        &mut pending,
+        2,
+        || false,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "unresponsive helper");
+    assert_eq!(result.try_recv().unwrap().unwrap_err(), error.to_string());
 }
 
 #[test]

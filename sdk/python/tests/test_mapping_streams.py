@@ -262,6 +262,41 @@ for i in range(12):
         self.assertEqual(downloaded.bytes_transferred, sum(sizes))
         self.assertEqual(received, dict(enumerate(contents)))
 
+    def test_batch_inspection_leaves_missing_parents_for_the_write(self):
+        for size in (4096, 65536):
+            folder = self.root / str(size)
+            moved = self.root / f"moved-{size}"
+            folder.mkdir()
+            def produce(out):
+                self.assertFalse((folder / "missing").exists())
+                folder.rename(moved)
+                folder.mkdir()
+                out.write(b"x" * size)
+            result = self.client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(produce), f"{size}/missing/nested/payload"),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"bad")),
+                                 f"failed-{size}/nested/payload",
+                                 expected_hash=syq.Hash("sha256", "0" * 64)),
+            ], into=self.root, check=False)
+            self.assertEqual((result.files_transferred, result.errors), (1, 1))
+            self.assertEqual((moved / "missing/nested/payload").read_bytes(), b"x" * size)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse((self.root / f"failed-{size}").exists())
+
+    def test_batch_refuses_a_missing_parent_that_becomes_a_link(self):
+        elsewhere = self.root / "other"
+        elsewhere.mkdir()
+        def produce(out):
+            (self.root / "missing").symlink_to(elsewhere, target_is_directory=True)
+            out.write(b"content")
+        result = self.client.cp(mapping=[
+            syq.MappingEntry(syq.StreamSource(produce), "missing/file"),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ok")), "sibling"),
+        ], into=self.root, check=False)
+        self.assertEqual((result.files_transferred, result.errors), (1, 1))
+        self.assertEqual((self.root / "sibling").read_bytes(), b"ok")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_batch_pins_directory_before_callback_even_when_upload_grows(self):
         for size in (4096, 65536):
             folder = self.root / str(size)
