@@ -1925,7 +1925,7 @@ fn closed_results_reader_warns_once_and_leaves_the_copy_running() {
 
 #[test]
 fn rejected_json_shorthand_points_to_the_results_stream() {
-    for command in ["cp", "rm", "clean-partials"] {
+    for command in ["cp", "mv", "rm", "clean-partials"] {
         let out = Command::new(env!("CARGO_BIN_EXE_syq"))
             .args([command, "--json"])
             .run()

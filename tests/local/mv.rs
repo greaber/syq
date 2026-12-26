@@ -3188,6 +3188,9 @@ fn mv_results_leave_removal_unstarted_when_the_copy_omits_a_source() {
     assert_eq!(result["removal_status"], "not_started");
     assert_eq!(result["files_excluded"], 1);
     assert_eq!(result["errors"], 1);
+    assert!(records
+        .iter()
+        .any(|r| r["type"] == "error" && r["phase"] == "copy"));
     assert_eq!(read(&t.path("tree/a")), b"a");
     assert!(t.path("tree/pipe").exists());
     assert_eq!(read(&t.path("dest/tree/a")), b"a");
@@ -3311,7 +3314,21 @@ fn mv_results_cannot_overwrite_the_copy_after_removing_the_source() {
         let status = command.status().unwrap();
         assert!(!status.success());
         assert_eq!(read(&t.path("tree/sub/file")), b"irreplaceable");
-        assert_eq!(read(&t.path(log)), b"");
+        if descriptor {
+            assert_eq!(read(&t.path(log)), b"");
+        } else {
+            assert!(!t.path(log).exists());
+        }
+    }
+    let t = Tmp::new();
+    write(&t.path("tree/source"), b"keep");
+    for log in ["tree/log", "dest"] {
+        let out = verb(&t, &["mv", "tree", "--as", "dest", "--results", log, "-n"])
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert!(!t.path(log).exists());
+        assert_eq!(read(&t.path("tree/source")), b"keep");
     }
 }
 
@@ -3342,4 +3359,132 @@ fn mv_results_report_partial_copy_without_removing_anything() {
     assert_eq!(read(&t.path("tree/a")), b"a");
     assert_eq!(read(&t.path("tree/sub/b")), b"b");
     assert_eq!(read(&t.path("dest/tree/a")), b"a");
+}
+
+#[test]
+fn mv_results_include_deferred_renames_on_failed_preview() {
+    let t = Tmp::new();
+    write(&t.path("note"), b"keep");
+    fs::create_dir_all(t.path("tree")).unwrap();
+    fs::create_dir_all(t.path("dest/tree")).unwrap();
+    let pipe = std::ffi::CString::new(t.path("tree/pipe").into_os_string().into_vec()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let out = verb(
+        &t,
+        &[
+            "mv",
+            "note",
+            "tree",
+            "--into",
+            "dest",
+            "--results-fd=1",
+            "-n",
+        ],
+    )
+    .run()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let records = move_records(&out.stdout, 1);
+    assert!(records.iter().any(|r| r["type"] == "rename_result"
+        && r["src"]["value"] == "note"
+        && r["disposition"] == "not_attempted"));
+    assert_eq!(records.last().unwrap()["removal_status"], "not_started");
+    assert_eq!(read(&t.path("note")), b"keep");
+}
+
+// A small pipe fills while the child can still fit its terminal record in
+// the private pipe. Let the caller read again after the missing-record timeout.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_results_wait_for_a_slow_reader_after_copy_or_removal() {
+    use std::os::fd::AsRawFd;
+    let runs = [false, true].map(|unchanged| {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        for index in 0..40 {
+            write(&t.path(&format!("tree/{index}")), b"data");
+            if unchanged {
+                write(&t.path(&format!("dest/tree/{index}")), b"data");
+            }
+        }
+        let (reader, writer) = process::with_inheritance_guard(std::io::pipe).unwrap();
+        assert!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
+        let child = verb(
+            &t,
+            &["mv", "tree", "--into", "dest", "--results-fd=1", "-q"],
+        )
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        (t, child, reader)
+    });
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    for (t, child, mut reader) in runs {
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        let records = move_records(&bytes, 0);
+        let result = records.last().unwrap();
+        assert_eq!(result["copy_status"], "success");
+        assert_eq!(result["removal_status"], "success");
+        assert_eq!(result["entries_removed"], 41);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["type"] == "removal_result")
+                .count(),
+            41
+        );
+        assert!(!t.path("tree").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_results_stop_on_a_signal_even_when_the_reader_stalls() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    for mixed in [false, true] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let mut command = verb(&t, &["mv", "tree"]);
+        for index in 0..80 {
+            if mixed {
+                let name = format!("file-{index}");
+                write(&t.path(&name), b"rename");
+                command.arg(name);
+            } else {
+                write(&t.path(&format!("tree/{index}")), b"copy");
+            }
+        }
+        write(&t.path("tree/a"), b"keep");
+        let (reader, writer) = process::with_inheritance_guard(std::io::pipe).unwrap();
+        assert!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } > 0);
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command
+            .args(["--into", "dest", "--results-fd=1", "-q"])
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let marker = if mixed { "dest/file-0" } else { "dest/tree/0" };
+        wait_for_confinement_marker(&mut child, &t.path(marker), "copy or rename");
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGTERM),
+            "{}",
+            stderr_of(&out)
+        );
+        assert_eq!(read(&t.path("tree/a")), b"keep");
+        drop(reader);
+    }
 }

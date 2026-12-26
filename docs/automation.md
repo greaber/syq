@@ -89,7 +89,7 @@ record. A crash or interruption can leave the terminal record missing.
 |---|---|---|
 | `0` | `success` | Requested operation succeeded |
 | `1` | `failed` / `aborted`, or no stream | Fatal failure or abort; with no stream, the results sink could not be opened |
-| `2` | No stream | Invalid arguments |
+| `2` | No stream or `failed` | Invalid arguments. A move can already have opened its stream when the copy or removal rejects an option |
 | `23` | `partial` | Per-entry failures; independent work finished |
 | `25` | `refused` | A safety cap refused deletions |
 
@@ -285,7 +285,7 @@ removal.
 | `rename_result` | One source and its destination, including a directory moved as a unit |
 | `trace`, `operation_result` | Planned or completed copy work, as for `cp` |
 | `selection_result`, `removal_trace`, `removal_result` | Source removal after copying, as for `rm` |
-| `source_kept` | The tagged `path` of an entry the removal found outside the set both listed before the copy and seen by it |
+| `source_kept` | The tagged `path` of an entry left in place because it was added, replaced or away while the move ran |
 
 A `rename_result` has tagged `src` and `dst` paths, a `kind`, and a
 `disposition` of `would_rename`, `renamed`, `failed`, or `not_attempted`.

@@ -49,8 +49,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An invalid command line, reported with status 2 as other commands do.
 #[derive(Debug)]
@@ -1620,7 +1621,7 @@ fn rename(plan: Plan, copy: &Args, report: &mut Report) -> Result<Option<i32>> {
         }) {
             let message = "syq mv: the destination directory changed while some sources were copied, so nothing was renamed";
             crate::output::diagnostic!("{message}");
-            report.error(message);
+            report.error(message, None);
             report.skipped(&plan.renames);
             return Ok(Some(1));
         }
@@ -1680,7 +1681,7 @@ fn rename(plan: Plan, copy: &Args, report: &mut Report) -> Result<Option<i32>> {
         );
         crate::output::diagnostic!("{message}");
         report.rename(rename, "failed", None);
-        report.error(&message);
+        report.error(&message, None);
         report.skipped(&plan.renames[index + 1..]);
         if index > 0 {
             crate::output::diagnostic!(
@@ -1765,7 +1766,9 @@ fn copy_then_remove(
     report: &mut Report,
 ) -> Result<i32> {
     let forwarding = signals::forward()?;
+    report.forwarding = true;
     let result = run_children(argv, request, renames, report);
+    report.forwarding = false;
     // Every child has ended and been reaped.
     if let Some(signal) = signals::received() {
         drop(forwarding);
@@ -1835,8 +1838,14 @@ fn run_children(
         Some(plan) => Ok(rename(plan, &request.copy, report)?.unwrap_or(1)),
         None => anyhow::Ok(0),
     };
+    let skipped = |report: &mut Report| {
+        if let Some(plan) = &renames {
+            report.skipped(&plan.renames);
+        }
+    };
     if request.copy.dry_run {
         if let Some(code) = copy(argv, request, None, report)? {
+            skipped(report);
             return Ok(code);
         }
         if !request.copy.quiet {
@@ -1847,6 +1856,7 @@ fn run_children(
         return if code == 0 {
             rename_others(renames, report)
         } else {
+            skipped(report);
             Ok(code)
         };
     }
@@ -1864,16 +1874,15 @@ fn run_children(
         let status = remover.cancel()?;
         let message = "syq mv: could not list the sources, so nothing was copied or removed";
         crate::output::diagnostic!("{message}");
-        report.error(message);
+        report.error(message, Some("removal"));
+        skipped(report);
         return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
     }
     let control = remover.control.as_ref().map(UnixStream::try_clone);
     let control = control.transpose().context("reach the source removal")?;
     if let Some(code) = copy(argv, request, control, report)? {
         let _ = remover.cancel();
-        if let Some(plan) = &renames {
-            report.skipped(&plan.renames);
-        }
+        skipped(report);
         return Ok(code);
     }
     if signals::received().is_some() {
@@ -1916,7 +1925,7 @@ fn finish_removal(
         status.code().filter(|code| *code != 0).unwrap_or(1)
     };
     if let Some(records) = records {
-        let outcome = finish_records(records);
+        let outcome = records.finish()?;
         if code == 0
             && (outcome.status.as_deref() != Some("success")
                 || outcome.errors != Some(0)
@@ -1926,6 +1935,9 @@ fn finish_removal(
             bail!("the removal did not report complete success; check which sources remain");
         }
         report.removal(&outcome, code);
+        if code != 0 && outcome.errors.unwrap_or(0) == 0 {
+            report.error("source removal did not finish", Some("removal"));
+        }
     }
     Ok(code)
 }
@@ -1991,14 +2003,14 @@ fn copy(
     let status = process
         .wait()
         .inspect_err(|_| report.copy(&Outcome::default(), 1))?;
-    let outcome = finish_records(records);
+    let outcome = records.finish()?;
     if !status.success() {
         let code = status.code().unwrap_or(1);
         let message = "syq mv: the copy did not finish, so no source was removed";
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, code);
         if outcome.errors.unwrap_or(0) == 0 {
-            report.error(message);
+            report.error(message, Some("copy"));
         }
         return Ok(Some(code));
     }
@@ -2006,14 +2018,48 @@ fn copy(
         let message = format!("syq mv: {reason}, so no source was removed");
         crate::output::diagnostic!("{message}");
         report.copy(&outcome, 1);
-        report.error(&message);
+        report.error(&message, Some("copy"));
         return Ok(Some(1));
     }
     report.copy(&outcome, 0);
     Ok(None)
 }
 
-type Records = std::sync::mpsc::Receiver<Outcome>;
+struct Records {
+    done: std::sync::mpsc::Receiver<Outcome>,
+    // Odd during a write to the caller. A changed value also tells us
+    // we were draining the pipe rather than waiting for missing evidence.
+    writes: Arc<AtomicU64>,
+}
+
+impl Records {
+    fn finish(self) -> Result<Outcome> {
+        use std::sync::mpsc::RecvTimeoutError;
+        // A helper that outlives the child can hold the private pipe open.
+        // Bound time waiting for a missing terminal record, never time
+        // spent delivering results. Leave a stalled writer alone on
+        // interruption: copy_then_remove reaps the children and re-raises.
+        let mut last = self.writes.load(Relaxed);
+        let mut since = Instant::now();
+        loop {
+            if signals::received().is_some() {
+                bail!("interrupted while reading move results");
+            }
+            match self.done.recv_timeout(Duration::from_millis(100)) {
+                Ok(outcome) => return Ok(outcome),
+                Err(RecvTimeoutError::Disconnected) => return Ok(Outcome::default()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = self.writes.load(Relaxed);
+            if now != last || now % 2 == 1 {
+                last = now;
+                since = Instant::now();
+            } else if since.elapsed() >= Duration::from_secs(10) {
+                return Ok(Outcome::default());
+            }
+        }
+    }
+}
 
 fn read_records(
     reader: io::PipeReader,
@@ -2022,23 +2068,17 @@ fn read_records(
     phase: &'static str,
 ) -> Records {
     let writer = report.writer.clone();
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let writes = Arc::new(AtomicU64::new(0));
+    let progress = writes.clone();
+    let (sender, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(read_outcome(
             reader,
             removal,
-            writer.as_deref().map(|w| (w, phase)),
+            writer.as_deref().map(|w| (w, phase, &*progress)),
         ));
     });
-    receiver
-}
-
-fn finish_records(records: Records) -> Outcome {
-    // A helper that outlived the child could hold the stream open; the
-    // terminal record arrives before the child exits.
-    records
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_default()
+    Records { done, writes }
 }
 
 /// What `syq mv` does with SIGINT, SIGTERM and SIGHUP while its children
@@ -2174,7 +2214,7 @@ mod signals {
 fn read_outcome(
     reader: io::PipeReader,
     mut removal: Option<UnixStream>,
-    relay: Option<(&crate::results::ResultsWriter, &str)>,
+    relay: Option<(&crate::results::ResultsWriter, &str, &AtomicU64)>,
 ) -> Outcome {
     let mut kept = 0;
     let mut told_sources = false;
@@ -2202,7 +2242,7 @@ fn read_outcome(
                 kept,
                 ..Outcome::from_record(record)
             };
-        } else if let Some((writer, phase)) = relay {
+        } else if let Some((writer, phase, writes)) = relay {
             match (phase, record["type"].as_str()) {
                 (_, Some("error" | "progress")) => record["phase"] = phase.into(),
                 ("copy", Some("operation_result" | "trace")) => {}
@@ -2210,7 +2250,9 @@ fn read_outcome(
                 ("removal", Some("source_kept")) => kept += 1,
                 _ => continue,
             }
+            writes.fetch_add(1, Relaxed);
             writer.emit_value(record);
+            writes.fetch_add(1, Relaxed);
         }
     }
     Outcome {

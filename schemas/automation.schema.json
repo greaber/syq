@@ -2095,6 +2095,18 @@
       "allOf": [
         {
           "$ref": "#/$defs/envelope"
+        },
+        {
+          "if": {
+            "properties": {
+              "disposition": {
+                "enum": ["would_rename", "renamed"]
+              }
+            }
+          },
+          "then": {
+            "required": ["replaces"]
+          }
         }
       ],
       "type": "object",
