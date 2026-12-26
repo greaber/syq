@@ -105,11 +105,10 @@ check the metadata of objects whose files already exist.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
-(up to 16 KiB). This works both directly and through a storage helper.
-If metadata checks have already opened connections to the service, syq
-can reuse those before opening more. Large transfers, retries of callback
-requests, other ranged reads, empty uploads and uploads streamed from disk
-use HTTP/1.1.
+(up to 16 KiB), even if the object is larger. This works both directly and
+through a storage helper. Syq can reuse connections opened for metadata
+checks before opening more. Other ranged reads, retries of these callback
+requests, large or empty uploads and uploads streamed from disk use HTTP/1.1.
 
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant
