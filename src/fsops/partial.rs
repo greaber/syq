@@ -5256,6 +5256,7 @@ impl FsOps {
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
+            | Request::RegisterSnapshots(_)
             | Request::Pace { .. }
             | Request::ApplyAfterFiles { .. }
             | Request::Applies(_)

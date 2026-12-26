@@ -734,6 +734,10 @@ pub(crate) fn root_existence_for(existence: Existence) -> RootExistence {
 }
 
 pub(crate) fn validate_restricted_args(args: &Args) -> Result<()> {
+    ensure!(
+        !args.copy_policy.snapshots.enabled(),
+        "--link-dest and --dedupe need an ordinary destination login. A restricted receiver has no permission to use earlier snapshots"
+    );
     if let Some(input) = &args.mapping.contents {
         input.validate_restricted_bounds()?;
     }

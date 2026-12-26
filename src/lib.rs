@@ -456,9 +456,6 @@ fn run() {
         let local_receiver = argv.get(1).and_then(|arg| arg.to_str()) == Some("--server")
             && argv.get(2).and_then(|arg| arg.to_str()) == Some("--local-receiver");
         let run = || {
-            if local_receiver && argv.len() > 3 {
-                fsops::snapshots::configure(&argv[3..])?;
-            }
             let hello = match argv.get(2..4) {
                 Some([flag, hello]) if flag == "--hello" => {
                     Some(conn::decoded_hello(&hello.to_string_lossy())?)
