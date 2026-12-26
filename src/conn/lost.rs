@@ -240,8 +240,9 @@ struct OwnConnection {
 
 impl OwnConnection {
     /// End ssh if nothing came from it for as long as it takes to lose a connection, and
-    /// another one to the same server that is `lost` went silent at about the same time.
-    /// False once it has ended.
+    /// another one to the same server that is `lost` went silent at about the same time,
+    /// also that long ago. Without its address, that one can have been lost sooner, while
+    /// this one just had nothing to say. False once it has ended.
     fn look(&mut self, now: Instant, lost: Option<Instant>) -> bool {
         let Some(ssh) = self.ssh.upgrade() else {
             return false;
@@ -251,8 +252,8 @@ impl OwnConnection {
             self.since = now;
         }
         // While a connection is idle, its last answer can be that old, or a little older.
-        let together = lost.is_some_and(|lost| self.since <= lost + QUIET_FOR + 5 * LOOK);
-        let is_lost = now - self.since >= LOST.0 && together;
+        let together = |lost| now - lost >= LOST.0 && self.since <= lost + QUIET_FOR + 5 * LOOK;
+        let is_lost = now - self.since >= LOST.0 && lost.is_some_and(together);
         if is_lost {
             end_ssh(&ssh, false);
         }
@@ -262,8 +263,8 @@ impl OwnConnection {
 
 /// A connection that syq has made to a server. It ends when its user drops it.
 enum Connection {
-    /// And whether it was found lost, for whoever uses it.
-    Tcp(Weak<TcpStream>, Option<Silence>, Arc<AtomicBool>),
+    /// And whether it was found lost, for whoever can replace it, if anybody can.
+    Tcp(Weak<TcpStream>, Option<Silence>, Option<Arc<AtomicBool>>),
     /// This finds out by itself (`udp::Client`). Here, it only shows whether the
     /// server can be reached: what it has received, and since when no more.
     Udp(syq_proto::udp::Stream, u64, Option<Instant>),
@@ -306,31 +307,33 @@ impl<R: Read> Read for OutputOf<R> {
 }
 
 impl Watched {
-    /// Returns what tells whether it was found lost.
-    pub(super) fn add(&self, socket: &DataSocket) -> Arc<AtomicBool> {
-        let is_lost = Arc::new(AtomicBool::new(false));
+    fn watch(&self, socket: &DataSocket, is_lost: Option<Arc<AtomicBool>>) {
         let connection = match socket {
-            DataSocket::Tcp(connection) => {
-                Connection::Tcp(Arc::downgrade(connection), None, is_lost.clone())
-            }
+            DataSocket::Tcp(tcp) => Connection::Tcp(Arc::downgrade(tcp), None, is_lost),
             DataSocket::Udp(stream) => Connection::Udp(stream.clone(), 0, None),
         };
         let mut watched = self.connections.lock().unwrap();
         watched.retain(Connection::is_used);
         watched.push(connection);
+    }
+
+    /// Watch one that a copy can replace. Returns what tells whether it was found lost.
+    pub(super) fn add(&self, socket: &DataSocket) -> Arc<AtomicBool> {
+        let is_lost = Arc::<AtomicBool>::default();
+        self.watch(socket, Some(is_lost.clone()));
         is_lost
     }
 
-    /// The same for the first one, and for others that nothing replaces, for as long as
-    /// there is this list.
+    /// Watch the first one, or another that nothing replaces, for as long as there is
+    /// this list.
     pub(crate) fn hold(&self, connection: TcpStream) {
         let socket = DataSocket::from(connection);
-        self.add(&socket);
+        self.watch(&socket, None);
         let connection = socket.tcp().cloned();
         self.held.lock().unwrap().extend(connection);
     }
 
-    /// The same for an `ssh` that may make its own, and that a copy can replace.
+    /// Watch an `ssh` that may make its own, and that a copy can replace.
     pub(super) fn add_ssh(&self, ssh: &Ssh, counter: &Arc<AtomicU64>) {
         self.own.lock().unwrap().push(OwnConnection {
             ssh: Arc::downgrade(&ssh.id),
@@ -338,11 +341,6 @@ impl Watched {
             received: 0,
             since: Instant::now(),
         });
-    }
-
-    fn is_replaceable(&self, connection: &TcpStream) -> bool {
-        let held = self.held.lock().unwrap();
-        !held.iter().any(|held| std::ptr::eq(&**held, connection))
     }
 
     /// Whether this machine lacks the address of any of them.
@@ -366,8 +364,10 @@ impl Watched {
         way_to(server?)
     }
 
-    fn note_lost(&self, since: Instant, is_lost: &AtomicBool) {
-        is_lost.store(true, Ordering::Relaxed);
+    fn note_lost(&self, since: Instant, is_lost: Option<&AtomicBool>) {
+        if let Some(is_lost) = is_lost {
+            is_lost.store(true, Ordering::Relaxed);
+        }
         *self.lost.lock().unwrap() = Some(since);
         self.untold.fetch_add(1, Ordering::Relaxed);
     }
@@ -378,7 +378,10 @@ impl Watched {
     }
 
     /// For each over TCP, which it is of no use to watch any longer if `act` says no.
-    fn for_each(&self, mut act: impl FnMut(&TcpStream, &mut Option<Silence>, &AtomicBool) -> bool) {
+    fn for_each(
+        &self,
+        mut act: impl FnMut(&TcpStream, &mut Option<Silence>, Option<&AtomicBool>) -> bool,
+    ) {
         // The last user may drop one meanwhile. It is closed after the lock is free.
         let mut in_use = Vec::new();
         let mut watched = self.connections.lock().unwrap();
@@ -389,7 +392,7 @@ impl Watched {
             let connection = connection.upgrade();
             let goes_on = connection
                 .as_ref()
-                .is_some_and(|tcp| act(tcp, silence, is_lost));
+                .is_some_and(|tcp| act(tcp, silence, is_lost.as_deref()));
             in_use.extend(connection);
             goes_on
         });
@@ -482,7 +485,7 @@ impl Watched {
     fn end_lost(&self, now: Instant, then: Instant) {
         self.for_each(|connection, silence, is_lost| {
             let Some(silence) = silence else { return true };
-            if silence.is_lost(now, self.is_replaceable(connection)) {
+            if silence.is_lost(now, is_lost.is_some()) {
                 self.note_lost(silence.since, is_lost);
                 shut_down(connection);
                 return false;
@@ -927,8 +930,8 @@ mod tests {
         watched.hold(connect());
         watched.add(&other);
         let mut found = Vec::new();
-        watched.for_each(|connection, _, _| {
-            found.push(watched.is_replaceable(connection));
+        watched.for_each(|_, _, is_lost| {
+            found.push(is_lost.is_some());
             true
         });
         assert_eq!(found, [false, true]);
@@ -1141,11 +1144,12 @@ mod tests {
         let after = |seconds| begun + Duration::from_secs(seconds);
         let waits = std::thread::spawn(move || ssh.wait().unwrap());
         // Something came from it, then nothing for a minute. Another one that was lost had
-        // been silent for longer, or for a little longer.
+        // been silent for longer, for less than a minute, or for a little longer.
         for (second, received, lost) in [
             (30, 9, None),
             (89, 9, None),
             (95, 9, Some(9)),
+            (95, 9, Some(40)),
             (89, 9, Some(10)),
         ] {
             assert!(!waits.is_finished() && id.lock().unwrap().is_some());

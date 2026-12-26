@@ -515,15 +515,15 @@ the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
 If your laptop joins another network during a copy, its connections die
-without notice. Syq finds out within seconds, or within about a minute if the
-laptop keeps its address or the data goes over SSH:
+without notice. Syq mostly finds out within seconds. It can take about a minute
+if the laptop keeps its address or the data goes over SSH. Then:
 
 - A download finishes over new connections. But it stops like an upload if syq was
   still looking for the files to copy, if it moves files or copies hard links, or if
   the server is a Mac and sends the data over SSH.
-- An upload still sends its files, but stops before the end and asks you to run the
-  command again, which takes a moment. So does a copy between two servers that goes
-  through your laptop.
+- An upload still sends its files, but stops before the end, up to about a minute
+  later, and asks you to run the command again, which takes a moment. So does a copy
+  between two servers that goes through your laptop.
 - If the two servers copy directly, the command stops and says so. The copy can go
   on without you.
 
@@ -541,7 +541,7 @@ rerun the command. This happens when:
 - an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy;
 - other machines [carry the data](#choose-where-the-data-travels);
 - a copy started within seconds of another command, whose login it shares;
-- syq was still installing itself on the server;
+- syq was still connecting, or installing itself on the server;
 - the copy reads or writes [a pipe](#shell-pipelines-and-file-descriptors).
 
 For connections over SSH, `ServerAliveInterval 15` in your SSH configuration makes
