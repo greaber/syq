@@ -337,6 +337,9 @@ fn run_callback_phase(
                 next = entries.next() => next,
                 _ = &mut signal, if !*cancel.borrow() => {
                     cancel.send_replace(true);
+                    if let Some(batch) = &shared.channel.short {
+                        batch.cancel();
+                    }
                     for session in shared.sessions.objects.values() {
                         session.interrupt();
                     }

@@ -41,7 +41,7 @@ pub(super) struct Channel {
     /// Opt in separately from pipelining. Older callback pools cannot
     /// necessarily run additional producer/consumer pairs concurrently.
     pub maximum: Option<usize>,
-    pub short: Option<tokio::sync::OnceCell<super::batch::Batch>>,
+    pub short: Option<super::batch::Batch>,
 }
 
 #[cfg(test)]
@@ -119,7 +119,7 @@ impl Channel {
         channel.pipeline = hello.pipeline.unwrap_or(false);
         channel.batch = hello.pipeline.is_some();
         if hello.short_batches && channel.pipeline {
-            channel.short = Some(tokio::sync::OnceCell::new());
+            channel.short = Some(super::batch::Batch::default());
         }
         if let Some(maximum) = hello.max_callbacks {
             ensure!(

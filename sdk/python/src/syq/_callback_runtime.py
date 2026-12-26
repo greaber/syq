@@ -73,8 +73,10 @@ class Callbacks:
         self._started: set[tuple[int, str]] = set()
         self._threads: list[threading.Thread] = []
         self._work = queue.SimpleQueue()
+        self._workers_closed = False
         self._active = 0
         self._async_tasks: set = set()
+        self._batch: Batch | None = None
         self._process: subprocess.Popen | None = None
         self._error: BaseException | None = None
         self._cancelled = threading.Event()
@@ -94,6 +96,9 @@ class Callbacks:
         with self._lock:
             process = self._process
             tasks = tuple(self._async_tasks)
+            batch = self._batch
+        if batch is not None and batch.app_loop is not None:
+            batch.app_loop.call_soon_threadsafe(batch.cancel)
         for task in tasks:
             task.cancel()
         if process is not None and process.poll() is None:
@@ -153,6 +158,8 @@ class Callbacks:
                         if not reply.get("short_batches") or batch is not None or len(fds) != 1:
                             raise SyqProtocolError("unexpected stream mapping batch")
                         batch = Batch(self, fds.pop())
+                        with self._lock:
+                            self._batch = batch
                         batch.start()
                         continue
                     index = record.get("entry")
@@ -189,20 +196,27 @@ class Callbacks:
         finally:
             for state in self._states.values():
                 state.settle("stream mapping session ended before transfer completion")
-            if batch is not None:
-                batch.close()
-            for _ in self._threads:
-                self._work.put(None)
+            try:
+                if batch is not None:
+                    batch.close()
+            finally:
+                with self._lock:
+                    self._batch = None
+                    self._workers_closed = True
+                    for _ in self._threads:
+                        self._work.put(None)
 
     def _submit(self, function, *args):
         # A paired producer and consumer must be able to run together.
         with self._lock:
+            if self._workers_closed:
+                raise ValueError("I/O after the stream callback returned")
             self._active += 1
             if len(self._threads) < min(self._active, self._workers):
                 thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
                 thread.start()
                 self._threads.append(thread)
-        self._work.put((function, args))
+            self._work.put((function, args))
 
     def _descriptor(self, endpoint, state, payload, commit):
         if self._cancelled.is_set():

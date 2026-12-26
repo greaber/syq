@@ -1,5 +1,4 @@
 //! Callback admission and completion, independent of byte-stream EOF.
-use super::batch::Batch;
 use super::channel::{Channel, Message};
 use super::{Slot, Slots};
 use crate::descriptor_copy::fd::Descriptor;
@@ -49,15 +48,20 @@ impl Payload {
     pub(crate) fn pipelined(&self) -> bool {
         self.batched() && self.channel.pipeline
     }
+
+    pub(crate) fn short_batches(&self) -> bool {
+        self.pipelined() && self.channel.short.is_some()
+    }
+
     async fn exchange(&self, data: Option<Bytes>, cancelled: &AtomicBool) -> Result<Option<Bytes>> {
-        let Some(cell) = self.channel.short.as_ref().filter(|_| self.pipelined()) else {
+        let Some(batch) = self.channel.short.as_ref().filter(|_| self.pipelined()) else {
             return Ok(None);
         };
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-        let batch = cell
-            .get_or_try_init(|| async { Batch::connect(&self.channel) })
-            .await?;
-        let data = batch.request(self.id, data, cancelled).await?;
+        if !batch.offer(data.is_none()) {
+            return Ok(None);
+        }
+        let data = batch.request(&self.channel, self.id, data).await?;
         if data.is_none() {
             // The client is waiting for descriptors. Even if opening
             // the pipe fails, send its terminal error.

@@ -1424,8 +1424,6 @@ async fn download(
     controls.report.ready();
     head.e_tag().context("S3 omitted ETag")?;
     let part_size = window::download_part(&plan.options, size);
-    let mut check = controls.expected.start();
-    let mut ready = VecDeque::<Bytes>::new();
     if pipeline && prefix.is_empty() && size > 0 && size <= (SHORT as u64).min(part_size) {
         let share = plan.session.window.enter();
         // One reusable buffer size for small objects of every length.
@@ -1437,22 +1435,23 @@ async fn download(
         Some(callback) => callback.admit().await,
         None => None,
     };
-    // The entire small object has already been checked by the transport.
-    // Keep callbacks with an additional expected digest on the descriptor
-    // path so a validation error still reaches the reader at EOF.
-    if let Some(callback) = callback.filter(|_| {
-        pipeline
+    // Only offer complete, verified objects. A failed digest still takes
+    // the pipe path, which delivers the validation error at the reader's EOF.
+    if let Some(callback) = callback.filter(|payload| {
+        payload.short_batches()
             && prefix.len() as u64 == size
             && size <= SHORT as u64
             && controls.metadata.preserve == 0
-            && controls.expected.hash.is_none()
-            && controls.expected.size.is_none()
     }) {
-        if callback.consume(prefix.clone(), &cancelled).await? {
+        let mut check = controls.expected.start();
+        check.add(&prefix)?;
+        if check.finish().is_ok() && callback.consume(prefix.clone(), &cancelled).await? {
             controls.add_bytes(size);
             return Ok(());
         }
     }
+    let mut check = controls.expected.start();
+    let mut ready = VecDeque::<Bytes>::new();
     let offset = prefix.len() as u64;
     let count = size.div_ceil(part_size);
     if offset != 0 {

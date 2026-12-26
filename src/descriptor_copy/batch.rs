@@ -189,7 +189,8 @@ pub(crate) async fn execute(
                 None
             };
             let (data, commit) = if let Some(data) = inline {
-                (data, None)
+                // The shared socket allocated exactly the reported length.
+                (Vec::from(data), None)
             } else {
                 let (input, commit) = payload.open(true, cancelled.clone())?;
                 let (mut input, data) = input.read_chunk(limit + 1).await?;
@@ -212,7 +213,9 @@ pub(crate) async fn execute(
                     }
                     return result;
                 }
-                (data, Some(commit))
+                // Don't retain the pipe's entire probe buffer for each
+                // short upload waiting for publication.
+                (data.to_vec(), Some(commit))
             };
             let mut check = controls.expected.start();
             check.add(&data)?;
@@ -226,10 +229,9 @@ pub(crate) async fn execute(
                 &controls,
                 Action::Put {
                     hash: controls.settings.hash(&data),
-                    data: data.to_vec(),
+                    data,
                 },
             );
-            drop(data);
             let result = session.submit(item, &cancelled).await?;
             admission.as_mut().unwrap().consumed();
             ensure!(

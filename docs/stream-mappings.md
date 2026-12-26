@@ -19,9 +19,9 @@ syq cp --mapping entries.jsonl --stream-mapping-fd FD \
 `FD` must be above 2 and differ from both the results descriptor and any
 mapping input descriptor.
 `--stream-concurrency` sets how many entries are active at once, from 1 to 256
-(default 4 unless the client requests automatic tuning). Each entry can have a producer, a
-consumer, or both, with its own descriptors. Keep reading the control
-connection and results while they run.
+(default 4 unless the client requests automatic tuning). Each entry can have
+a producer, a consumer, or both. By default, each has its own descriptors.
+Keep reading the control connection and results while they run.
 
 To let syq read ahead and send completed uploads together, reply to the
 handshake with `{"version":1,"pipeline":true}`. With this option the limit
@@ -30,8 +30,9 @@ Once a small producer commits and closes both descriptors, another entry can
 start while its upload is still in flight. For filesystem entries syq can
 queue up to 128 MiB of short payloads besides the range buffers. For object
 storage the ceiling is 64 MiB besides the part buffers. The space in use
-depends on the entries in flight. You still receive a separate
-`transferred` message and result for each started entry.
+depends on the entries in flight. Entries using descriptors receive a
+`transferred` message. Every entry has an individual result, including
+those that [share a socket](#share-a-socket-for-small-entries).
 With `--stream-concurrency 1`, syq finishes each entry before starting the next.
 
 To let syq adjust how many entries run callbacks as the copy proceeds, omit
@@ -90,7 +91,8 @@ receiving a descriptor and marking it close-on-exec.
 Syq first sends `{"type":"hello","version":1}` without descriptors, and the
 client replies `{"version":1}` the same way. Reject an unsupported version
 before producing bytes. Syq changes the version for any incompatible change.
-Older versions ignore the optional `pipeline` and `max_callbacks` fields.
+Older versions ignore the optional `pipeline`, `max_callbacks`, and
+`short_batches` fields they don't support.
 If your client can handle fewer than four entries at once, also pass that
 limit with `--stream-concurrency` when running an older syq.
 Ignore unknown optional JSON fields, but reject unknown message types and
@@ -136,14 +138,16 @@ automatically; regenerate the entry.
 
 Reply to `hello` with `{"version":1,"pipeline":true,"short_batches":true}`
 to exchange small payloads over one socket. You can include `max_callbacks`
-as usual. The Python SDK requests this automatically for multiple entries
+as usual. The Python SDK requests this automatically for multiple callback entries
 unless you set `stream_concurrency`.
 
 Syq can then send one `{"type":"batch"}` control message with a single
 connected Unix stream socket. Read and write that socket concurrently and
 keep servicing the control connection. Any entry can still start with
-`start`, including all entries when using an older syq. Clients that omit
-`short_batches` never receive `batch`.
+`start`, including all entries when using an older syq. If callbacks
+repeatedly need descriptors, syq starts most of them with descriptors
+directly and periodically tries the shared socket again. Clients that
+omit `short_batches` never receive `batch`.
 
 Each frame on the shared socket has an unsigned 64-bit entry number followed
 by an unsigned 32-bit value, both big-endian. A length from 0 to 16,384

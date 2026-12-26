@@ -8,21 +8,18 @@ use bytes::Bytes;
 use std::{
     collections::HashMap,
     os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Mutex,
-    },
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify, OnceCell},
 };
 
 // A request without data asks the client to produce bytes. The same code
 // in a reply asks for a conventional start (without restarting the callback).
 const STREAM: u32 = u32::MAX;
 const REFUSE: u32 = STREAM - 1;
+const GROUP: usize = 16;
 const _: () = assert!(BYTES == 16384);
 type Reply = oneshot::Sender<Result<Option<Bytes>>>;
 struct Request {
@@ -30,10 +27,49 @@ struct Request {
     data: Option<Bytes>,
     reply: Reply,
 }
-pub(super) struct Batch(mpsc::Sender<Request>);
+// If a whole group asked for descriptors, trying every entry twice is
+// expensive. Sample one per group until a callback completes inline. Keep
+// producers and consumers separate, since only producers can outgrow us.
+#[derive(Default)]
+struct Offers {
+    switched: usize,
+    skip: usize,
+}
+impl Offers {
+    fn offer(&mut self) -> bool {
+        if self.skip != 0 {
+            self.skip -= 1;
+            return false;
+        }
+        // Don't open a wave of probes before the first reply arrives.
+        if self.switched >= GROUP {
+            self.skip = GROUP - 1;
+        }
+        true
+    }
+
+    fn replied(&mut self, switched: bool) {
+        if !switched {
+            *self = Self::default();
+        } else {
+            self.switched += 1;
+            if self.switched == GROUP {
+                self.skip = GROUP - 1;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    sender: OnceCell<mpsc::Sender<Request>>,
+    stop: Arc<Notify>,
+    producers: Mutex<Offers>,
+    consumers: Mutex<Offers>,
+}
 
 impl Batch {
-    pub(super) fn connect(channel: &Channel) -> Result<Self> {
+    fn connect(&self, channel: &Channel) -> Result<mpsc::Sender<Request>> {
         let (socket, peer) = crate::process::with_inheritance_guard(UnixStream::pair)?;
         socket.set_nonblocking(true)?;
         let socket = tokio::net::UnixStream::from_std(socket)?;
@@ -41,23 +77,65 @@ impl Batch {
         // Each live callback holds one slot until the reply. A failed
         // connection drops all outstanding senders and prevents new work.
         let (tx, rx) = mpsc::channel(256);
+        let stop = self.stop.clone();
         tokio::spawn(async move {
-            let _ = exchange(socket, rx).await;
+            let _ = exchange(socket, rx, stop).await;
         });
-        Ok(Self(tx))
+        Ok(tx)
+    }
+
+    pub(super) fn cancel(&self) {
+        // A single notification also covers a signal before connect.
+        self.stop.notify_one();
+    }
+
+    fn offers(&self, produce: bool) -> &Mutex<Offers> {
+        if produce {
+            &self.producers
+        } else {
+            &self.consumers
+        }
+    }
+
+    pub(super) fn offer(&self, produce: bool) -> bool {
+        self.offers(produce).lock().unwrap().offer()
+    }
+
+    pub(super) async fn request(
+        &self,
+        channel: &Channel,
+        entry: u64,
+        data: Option<Bytes>,
+    ) -> Result<Option<Bytes>> {
+        let produce = data.is_none();
+        let tx = self
+            .sender
+            .get_or_try_init(|| async { self.connect(channel) })
+            .await?;
+        let (reply, response) = oneshot::channel();
+        tx.send(Request { entry, data, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("callback batch connection lost"))?;
+        let result = response.await.context("callback batch connection lost")??;
+        self.offers(produce)
+            .lock()
+            .unwrap()
+            .replied(result.is_none());
+        Ok(result)
     }
 }
 
 async fn exchange(
     mut socket: tokio::net::UnixStream,
     mut requests: mpsc::Receiver<Request>,
+    stop: Arc<Notify>,
 ) -> Result<()> {
     let (read, mut write) = socket.split();
     let pending = Mutex::new(HashMap::new());
     let send = async {
         let mut batch = Vec::new();
         let mut bytes = Vec::new();
-        while requests.recv_many(&mut batch, 16).await > 0 {
+        while requests.recv_many(&mut batch, GROUP).await > 0 {
             bytes.clear();
             for Request { entry, data, reply } in batch.drain(..) {
                 let size = data.as_ref().map_or(STREAM, |data| data.len() as u32);
@@ -112,6 +190,7 @@ async fn exchange(
     let result = tokio::select! {
         result = send => result,
         result = receive => result,
+        _ = stop.notified() => Err(anyhow::anyhow!("stream cancelled")),
     };
     if let Err(error) = &result {
         for (_, reply) in pending.into_inner().unwrap().into_values() {
@@ -119,29 +198,6 @@ async fn exchange(
         }
     }
     result
-}
-
-impl Batch {
-    pub(super) async fn request(
-        &self,
-        entry: u64,
-        data: Option<Bytes>,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<Bytes>> {
-        let (reply, mut response) = oneshot::channel();
-        self.0
-            .send(Request { entry, data, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("callback batch connection lost"))?;
-        loop {
-            match tokio::time::timeout(Duration::from_millis(100), &mut response).await {
-                Ok(result) => {
-                    return result.context("callback batch connection lost")?;
-                }
-                Err(_) => ensure!(!cancelled.load(Relaxed), "stream cancelled"),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -153,12 +209,12 @@ mod tests {
     };
 
     async fn submit(
-        batch: &Batch,
+        batch: &mpsc::Sender<Request>,
         entry: u64,
         data: Option<Bytes>,
     ) -> oneshot::Receiver<Result<Option<Bytes>>> {
         let (reply, result) = oneshot::channel();
-        batch.0.send(Request { entry, data, reply }).await.unwrap();
+        batch.send(Request { entry, data, reply }).await.unwrap();
         result
     }
 
@@ -170,9 +226,8 @@ mod tests {
     #[tokio::test]
     async fn mixed_batch_replies_can_arrive_in_any_order() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let (send, receive) = mpsc::channel(16);
-        let batch = Batch(send);
-        let reader = tokio::spawn(exchange(socket, receive));
+        let (batch, receive) = mpsc::channel(GROUP);
+        let reader = tokio::spawn(exchange(socket, receive, Arc::default()));
         let upload = submit(&batch, 8, None).await;
         let download = submit(&batch, 27, Some(Bytes::from_static(b"abc"))).await;
         let reject = submit(&batch, 10, None).await;
@@ -203,9 +258,8 @@ mod tests {
     async fn broken_batch_never_commits_a_partial_or_unrelated_reply() {
         for (entry, size) in [(1, 2), (1, 16385), (2, 1), (3, 0)] {
             let (socket, mut peer) = UnixStream::pair().unwrap();
-            let (send, receive) = mpsc::channel(16);
-            let batch = Batch(send);
-            let reader = tokio::spawn(exchange(socket, receive));
+            let (batch, receive) = mpsc::channel(GROUP);
+            let reader = tokio::spawn(exchange(socket, receive, Arc::default()));
             let upload = submit(&batch, 1, None).await;
             let download = submit(&batch, 2, Some(Bytes::new())).await;
             peer.read_exact(&mut [0; 24]).await.unwrap();
@@ -220,22 +274,40 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn cancellation_releases_a_callback_waiting_for_its_reply() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let (send, receive) = mpsc::channel(16);
-        let batch = Batch(send);
-        let reader = tokio::spawn(exchange(socket, receive));
-        let cancelled = AtomicBool::new(false);
-        let request = batch.request(3, None, &cancelled);
-        let stop = async {
-            peer.read_exact(&mut [0; 12]).await.unwrap();
-            cancelled.store(true, Relaxed);
-            tokio::time::advance(Duration::from_millis(100)).await;
-        };
-        let (result, ()) = tokio::join!(request, stop);
-        assert!(result.unwrap_err().to_string().contains("cancelled"));
-        drop(batch);
-        reader.await.unwrap().unwrap();
+        let (tx, receive) = mpsc::channel(GROUP);
+        let batch = Batch::default();
+        let reader = tokio::spawn(exchange(socket, receive, batch.stop.clone()));
+        let request = submit(&tx, 3, None).await;
+        peer.read_exact(&mut [0; 12]).await.unwrap();
+        batch.cancel();
+        assert!(request
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled"));
+        assert!(reader.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn repeated_switches_skip_offers_only_until_small_callbacks_return() {
+        let batch = Batch::default();
+        for _ in 0..GROUP {
+            assert!(batch.offer(true));
+            batch.producers.lock().unwrap().replied(true);
+        }
+        for _ in 1..GROUP {
+            assert!(!batch.offer(true));
+            assert!(batch.offer(false));
+        }
+        assert!(batch.offer(true));
+        assert!(!batch.offer(true));
+        batch.producers.lock().unwrap().replied(false);
+        for _ in 0..GROUP {
+            assert!(batch.offer(true));
+        }
     }
 }

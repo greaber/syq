@@ -11,6 +11,7 @@ import threading
 
 from ._callback_io import AsyncPayload, Reader, Writer, _TransferError
 from ._payload_io import OwnedPayload
+from ._stream_endpoints import StreamDestination, StreamSource
 from .errors import SyqProtocolError
 
 _LIMIT = 16384
@@ -20,7 +21,8 @@ _HEADER = struct.Struct("!QI")
 
 
 class Batch:
-    """The socket runs on the application loop, or a private loop for Client.
+    """Use the application loop for async callbacks and a private loop
+    for mappings containing only blocking callbacks.
 
     The control reader stays independent: a callback can request a pipe
     while ordinary starts, completions and other callbacks keep flowing.
@@ -28,29 +30,58 @@ class Batch:
 
     def __init__(self, owner, fd):
         self.owner = owner
+        # A mapping of blocking functions can progress even when the
+        # AsyncClient application is doing other work on its loop.
+        self.app_loop = owner.loop
+        if self.app_loop is not None and not any(
+            owner._is_async(endpoint)
+            for entry in owner.entries.values()
+            for endpoint in (entry.src, entry.dst)
+            if isinstance(endpoint, (StreamSource, StreamDestination))
+        ):
+            self.app_loop = None
         self.socket = socket.socket(fileno=fd)
         self.socket.setblocking(False)
         self._lock = threading.Lock()
         self._waiting: dict[int, tuple[str, Future]] = {}
         self._closed = False
-        self._tasks = set()
+        self._tasks: dict[asyncio.Task, _AsyncView] = {}
+        self._stopping = False
         self._out = bytearray()
         self._thread = None
         self._pump = None
         self._reader = None
 
     def start(self):
-        if self.owner.loop is None:
-            self._thread = threading.Thread(target=self._serve, name="syq-mapping-batch", daemon=True)
-            self._thread.start()
+        if self.app_loop is None:
+            thread = threading.Thread(target=self._serve, name="syq-mapping-batch", daemon=True)
+            thread.start()
+            self._thread = thread
         else:
-            self._pump = asyncio.run_coroutine_threadsafe(self._run(), self.owner.loop)
+            self._pump = asyncio.run_coroutine_threadsafe(self._run(), self.app_loop)
 
     def _serve(self):
         try:
             asyncio.run(self._run())
         except BaseException as error:
             self.owner._fail(error)
+
+    def cancel(self):
+        # Called on the loop both for explicit abort and when syq has
+        # finished, possibly with an entry error before callback return.
+        with self._lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            # A request to switch can already be in flight. Wake the
+            # worker now and recognize any late descriptors on control.
+            for _, pending in self._waiting.values():
+                pending.set_exception(_TransferError("stream mapping session ended"))
+        for task, view in self._tasks.items():
+            # Retire pipe I/O immediately. A callback can have arbitrary
+            # async cleanup that outlives the session and its worker pool.
+            view.finish()
+            task.cancel()
 
     async def _run(self):
         self.loop = asyncio.get_running_loop()
@@ -62,39 +93,20 @@ class Batch:
         try:
             reader, self.writer = await asyncio.open_unix_connection(sock=self.socket)
             try:
-                while True:
-                    try:
-                        header = await reader.readexactly(_HEADER.size)
-                    except asyncio.IncompleteReadError as error:
-                        if error.partial:
-                            raise SyqProtocolError("truncated callback batch header") from error
-                        break
-                    index, size = _HEADER.unpack(header)
-                    if size == _STREAM:
-                        data = None
-                    elif size <= _LIMIT:
-                        try:
-                            data = await reader.readexactly(size)
-                        except asyncio.IncompleteReadError as error:
-                            raise SyqProtocolError("truncated callback batch payload") from error
-                    else:
-                        raise SyqProtocolError("invalid callback batch length")
-                    if self.owner._cancelled.is_set():
-                        return
-                    direction = "produce" if data is None else "consume"
-                    endpoint = self.owner._claim(index, direction)
-                    transfer = _Transfer(self, index, endpoint, data)
-                    if self.owner._is_async(endpoint):
-                        task = self.loop.create_task(transfer.invoke_async())
-                        self._tasks.add(task)
-                        task.add_done_callback(self._tasks.discard)
-                    else:
-                        self.owner._submit(transfer.invoke)
+                await self._receive(reader)
+            except ConnectionError:
+                # The peer can exit while callbacks are still processing a
+                # rejected entry. Its status travels on the results channel.
+                pass
             finally:
-                for task in self._tasks:
-                    task.cancel()
-                self.writer.close()
-                await self.writer.wait_closed()
+                self.cancel()
+                # All successful replies have already been read by syq.
+                # Never wait for buffered data if the peer stopped reading.
+                self.writer.transport.abort()
+                try:
+                    await self.writer.wait_closed()
+                except ConnectionError:
+                    pass
         except BaseException as error:
             if not self._closed and not self.owner._cancelled.is_set():
                 self.owner._fail(error)
@@ -102,36 +114,74 @@ class Batch:
             with self._lock:
                 self._reader = None
 
-    def _queue(self, frame):
-        if not self._out:
-            self.loop.call_soon(self._flush)
-        self._out.extend(frame)
+    async def _receive(self, reader):
+        while True:
+            try:
+                header = await reader.readexactly(_HEADER.size)
+            except asyncio.IncompleteReadError as error:
+                if error.partial:
+                    raise SyqProtocolError("truncated callback batch header") from error
+                break
+            index, size = _HEADER.unpack(header)
+            if size == _STREAM:
+                data = None
+            elif size <= _LIMIT:
+                try:
+                    data = await reader.readexactly(size)
+                except asyncio.IncompleteReadError as error:
+                    raise SyqProtocolError("truncated callback batch payload") from error
+            else:
+                raise SyqProtocolError("invalid callback batch length")
+            if self._stopping or self.owner._cancelled.is_set():
+                return
+            direction = "produce" if data is None else "consume"
+            endpoint = self.owner._claim(index, direction)
+            transfer = _Transfer(self, index, endpoint, data)
+            if self.app_loop is not None and self.owner._is_async(endpoint):
+                view = _AsyncView(transfer)
+                task = self.loop.create_task(view.invoke())
+                self._tasks[task] = view
+                task.add_done_callback(self._tasks.pop)
+            else:
+                self.owner._submit(transfer.invoke)
+
+    def _queue(self, index, size, data=b""):
+        # Coalesce worker replies too. Only the first wakes the loop.
+        with self._lock:
+            if self._stopping or self._closed:
+                return
+            if not self._out:
+                if threading.current_thread() is self._loop_thread:
+                    self.loop.call_soon(self._flush)
+                else:
+                    self.loop.call_soon_threadsafe(self._flush)
+            self._out.extend(_HEADER.pack(index, size))
+            self._out.extend(data)
 
     def _flush(self):
         # The native callback slots also bound the unacknowledged bytes.
+        with self._lock:
+            data, self._out = self._out, bytearray()
         try:
-            self.writer.write(bytes(self._out))
+            if not self._stopping and not self._closed:
+                self.writer.write(data)
+        except ConnectionError:
+            self.writer.close()
         except Exception as error:
             if not self._closed and not self.owner._cancelled.is_set():
                 self.owner._fail(error)
-        finally:
-            self._out.clear()
 
     def reply(self, index, data):
-        frame = _HEADER.pack(index, _REFUSE) if data is None else _HEADER.pack(index, len(data)) + data
-        if threading.current_thread() is self._loop_thread:
-            self._queue(frame)
-        else:
-            self.loop.call_soon_threadsafe(self._queue, frame)
+        self._queue(index, _REFUSE if data is None else len(data), data or b"")
 
     def promote(self, index, produce):
         # Called from a worker only. Register before sending the request.
         with self._lock:
-            if self._closed:
+            if self._stopping or self._closed:
                 raise _TransferError("stream mapping session ended")
             result = Future()
             self._waiting[index] = ("produce" if produce else "consume", result)
-        self.loop.call_soon_threadsafe(self._queue, _HEADER.pack(index, _STREAM))
+        self._queue(index, _STREAM)
         return result.result()
 
     def resume(self, index, direction, state, fds):
@@ -141,7 +191,11 @@ class Batch:
             if self._waiting[index][0] != direction:
                 raise SyqProtocolError("wrong stream direction for batch continuation")
             _, pending = self._waiting.pop(index)
-        pending.set_result((state, *fds))
+        if pending.done():
+            for fd in fds:
+                os.close(fd)
+        else:
+            pending.set_result((state, *fds))
         return True
 
     def reject(self, index, error):
@@ -149,22 +203,20 @@ class Batch:
             pending = self._waiting.pop(index, None)
         if pending is None:
             return False
-        pending[1].set_exception(_TransferError(error))
+        if not pending[1].done():
+            pending[1].set_exception(_TransferError(error))
         return True
 
     def close(self):
         with self._lock:
             self._closed = True
-            waiting = self._waiting
-            self._waiting = {}
             if self._reader is not None:
                 self.loop.call_soon_threadsafe(self._reader.cancel)
-        for _, pending in waiting.values():
-            pending.set_exception(_TransferError("stream mapping session ended"))
         if self._thread is not None:
             self._thread.join()
         if self._pump is not None:
             self._pump.result()
+        self._waiting.clear()
         self.socket.close()
 
 
@@ -245,7 +297,7 @@ class _Transfer:
 
     def _finish(self, success):
         try:
-            if self._promoting or self.batch.owner._cancelled.is_set():
+            if self._promoting or self.batch._stopping or self.batch.owner._cancelled.is_set():
                 return
             if not success:
                 # Closing an uncommitted pipe means failure. An inline
@@ -257,6 +309,8 @@ class _Transfer:
                 self.stream.close()
             else:
                 self.stream.finish()
+            if self.batch.owner._cancelled.is_set():
+                return
             if self.commit is None:
                 self.batch.reply(self.index, self.buffer.getvalue() if self.produce else b"")
             else:
@@ -273,31 +327,26 @@ class _Transfer:
             if self.commit is not None:
                 os.close(self.commit)
 
+    def failed(self, error):
+        # Record the application's error before letting the native peer
+        # see refusal or EOF. Otherwise its result can win the race.
+        if isinstance(error, _TransferError):
+            return
+        if self.batch._stopping and isinstance(error, asyncio.CancelledError):
+            return
+        if not self.batch.owner._cancelled.is_set():
+            self.batch.owner._fail(error)
+
     def invoke(self):
         complete = False
         try:
             if not self.batch.owner._cancelled.is_set():
                 self.batch.owner._invoke_sync(self.function, self.stream)
                 complete = True
+        except BaseException as error:
+            self.failed(error)
         finally:
             self._finish(complete)
-
-    async def invoke_async(self):
-        view = _AsyncView(self)
-        try:
-            try:
-                if not self.batch.owner._cancelled.is_set():
-                    await self.function(view)
-                    view.success = True
-            finally:
-                view.finish()
-                if not view.worker:
-                    self._finish(view.success)
-        except _TransferError:
-            pass
-        except BaseException as error:
-            if not self.batch.owner._cancelled.is_set():
-                self.batch.owner._fail(error)
 
 
 class _AsyncView(AsyncPayload):
@@ -310,6 +359,22 @@ class _AsyncView(AsyncPayload):
         self.transfer = transfer
         self.worker = False
         self.success = False
+
+    async def invoke(self):
+        try:
+            if not self.transfer.batch.owner._cancelled.is_set():
+                await self.transfer.function(self)
+                self.success = True
+        except BaseException as error:
+            self.transfer.failed(error)
+        finally:
+            if not self._finished:
+                self.finish()
+            if not self.worker:
+                try:
+                    self.transfer._finish(self.success)
+                except BaseException as error:
+                    self.transfer.failed(error)
 
     async def _call(self, operation, *args, closing=False):
         if not self.worker and not self._finished:
