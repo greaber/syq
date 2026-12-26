@@ -667,6 +667,20 @@ fn others_at_the_same_interface_get_faster_at_their_own_pace() {
             let used = parts(21..51, |ours, others| ours + others);
             assert!(used > 0.8, "{used:.2} {line:?}");
         }
+        // Also if it has nothing to send now and then.
+        for gaps in [(1000, 500), (3000, 1000), (5000, 2000)] {
+            let line = Line {
+                gaps: Some(gaps),
+                connections: Some(16.0),
+                drops: true,
+                ..Line::new(megabits, round_trip, 100.0)
+            };
+            let others = mean(|shift| {
+                let line = line.beside(&[(20.1 + shift, 120.0)]);
+                line.run(100, None, 80).others(60..80)
+            });
+            assert!(others > 0.8, "{others:.2} {line:?}");
+        }
     }
 }
 
@@ -762,7 +776,9 @@ fn several_nice_copies_use_an_interface_together() {
             let parts = parts_of_copies(count, claims, counts_every);
             let log = format!("{parts:.2?} {claims} {counts_every}");
             assert!(parts.iter().sum::<f64>() > 0.88, "{log}");
-            assert!(parts.iter().all(|part| *part > 0.02), "{log}");
+            // None of them is left with much less than the others.
+            let least = 0.2 / count as f64;
+            assert!(parts.iter().all(|part| *part > least), "{log}");
         }
     }
 }

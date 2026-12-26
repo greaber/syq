@@ -391,8 +391,13 @@ impl Port {
         self.left = self.room.unwrap_or(0.0) * own;
         let mut free = (FILLED * self.speed - all - self.left) / OVERHEAD;
         if free > 0.0 {
-            // It may have sent less than it was allowed, for a moment or now and then.
-            let had = (self.most - ours).clamp(0.0, free);
+            // It may have sent less than it was allowed, for a moment or now and then. But while
+            // others get faster, that is theirs.
+            let had = if self.seem_faster && self.most.is_finite() {
+                0.0
+            } else {
+                (self.most - ours).clamp(0.0, free)
+            };
             free = had + STEP * (free - had);
         }
         // It can have all if nobody else is there. But they may only pause.
