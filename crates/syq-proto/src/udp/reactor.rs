@@ -470,6 +470,7 @@ impl Reactor {
         if state.finished {
             connection.finish();
         }
+        connection.send_once(state.sends_once);
         connection.recycle(state.spare.drain(..));
         let mut arrived = false;
         if connection.delivery().is_some_and(|at| at <= now) {

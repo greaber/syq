@@ -30,6 +30,8 @@ pub(super) struct State {
     pub(super) outgoing: VecDeque<Vec<u8>>,
     /// The writer is done.
     pub(super) finished: bool,
+    /// It leaves some of the path to others.
+    pub(super) sends_once: bool,
     /// Bytes written that have not been sent even once, and how many are
     /// enough to keep the network busy.
     pub(super) unsent: usize,
@@ -72,6 +74,7 @@ impl Shared {
             state: Mutex::new(State {
                 outgoing: VecDeque::new(),
                 finished: false,
+                sends_once: false,
                 unsent: 0,
                 enough: 4 * PIECE,
                 incoming: VecDeque::new(),
@@ -254,6 +257,14 @@ impl Stream {
     pub fn abort(&self) {
         let mut state = self.0.state();
         state.aborted = true;
+        self.0.notify(state);
+    }
+
+    /// Send data again only once it seems to be lost, and not as soon as the writer has nothing
+    /// to send. This is for writers that send less than they could on purpose.
+    pub fn send_once(&self) {
+        let mut state = self.0.state();
+        state.sends_once = true;
         self.0.notify(state);
     }
 

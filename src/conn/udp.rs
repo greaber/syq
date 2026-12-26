@@ -1011,6 +1011,13 @@ impl RemoteSpec {
             crate::output::diagnostic!("syq: {}: data connection via udp {address}", self.label());
         }
         stream.set_read_deadline(Some(Instant::now() + HELLO_WAIT));
+        if info
+            .pacing
+            .as_ref()
+            .is_some_and(|pacing| !pacing.remote_sender)
+        {
+            stream.send_once();
+        }
         let (reader, writer) = stream.clone().split();
         let tested = info.tested.clone();
         let transport = Transport {
