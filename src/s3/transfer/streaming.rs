@@ -814,18 +814,22 @@ impl Engine {
             // Only what is all of a small copy is divided further.
             self.tuning.usual_parts();
         }
-        // A sample of small server copies can allow more connections than
-        // later objects need. Go back to the usual ceiling before admitting
-        // a larger one, which can itself have many parts.
+        // Count the larger objects as they are admitted, including the sample.
+        // Return to the usual ceiling before the first multipart copy or
+        // when there is too much work to treat these as small copies.
+        let mut larger_bytes = 0u64;
         let mut small = self.options.route.is_server_copy()
             && workers.requests.is_some()
             && workers.objects > fast::PARTS_IN_PROGRESS;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             if small && work.job.size > fast::SMALL_PAYLOAD {
-                small = false;
-                let usual = fast::PARTS_IN_PROGRESS;
-                self.tuning.ahead().wait_for_pool(false);
-                self.tuning.requests.fit(usual, usual);
+                larger_bytes = larger_bytes.saturating_add(work.job.size);
+                if !self.small_server_copies(work.job.size, larger_bytes) {
+                    small = false;
+                    let usual = fast::PARTS_IN_PROGRESS;
+                    self.tuning.ahead().wait_for_pool(false);
+                    self.tuning.requests.fit(usual, usual);
+                }
             }
             let engine = self.clone();
             let started = started.clone();
@@ -849,15 +853,7 @@ impl Engine {
                     .copy_object(&mut job, listed)
                     .await
                     .map_err(|error| engine.copy_error(error));
-                let metadata = job.metadata();
-                engine.settle_mapped(
-                    job.key.as_bytes(),
-                    &job.path,
-                    job.kind,
-                    &result,
-                    None,
-                    metadata.as_ref(),
-                );
+                engine.settle_copy(&job, &result);
                 if let Some(refusals) = &refusals {
                     refusals.answered(&result)?;
                 }

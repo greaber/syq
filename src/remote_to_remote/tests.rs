@@ -1104,11 +1104,27 @@ fn requester_loss_counts_only_input_that_ends_after_the_marker() {
     ] {
         let description = format!("{reads:?}");
         assert_eq!(
-            wait_for_requester_loss(&mut Reads(reads.into()), None),
+            wait_for_requester_loss(&mut Reads(reads.into()), None, false),
             lost,
             "{description}"
         );
     }
+}
+
+#[test]
+fn a_routed_engine_recognizes_requester_loss_even_before_the_marker() {
+    let mut input = &b"manifest"[..];
+    input.read_exact(&mut [0; 8]).unwrap();
+    assert!(wait_for_requester_loss(&mut input, None, true));
+
+    // A known attachment still consumes the marker before signing bytes.
+    let (mut signer, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut input = &[REQUESTER_MARKER, 42][..];
+    assert!(wait_for_requester_loss(&mut input, Some(&engine), true));
+    drop(engine);
+    let mut bytes = Vec::new();
+    signer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, [42]);
 }
 
 /// `ssh -G` output for a destination, as this machine's own configuration
@@ -2281,7 +2297,7 @@ mod storage_signing {
             })
         });
         let lost = std::thread::spawn(move || {
-            let lost = wait_for_requester_loss(&mut server_input, Some(&remote));
+            let lost = wait_for_requester_loss(&mut server_input, Some(&remote), false);
             let _ = remote.shutdown(std::net::Shutdown::Both);
             lost
         });

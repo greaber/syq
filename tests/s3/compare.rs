@@ -28,6 +28,27 @@ pub(super) fn serve(
     if fault.starts_with("compare-needless") {
         return serve_needless(socket, fault, method, target);
     }
+    if matches!(fault, "compare-mapping" | "compare-sparse") {
+        let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
+        let prefix = url.query_pairs().find(|(k, _)| k == "prefix").unwrap().1;
+        let keys: &[&str] = match (fault, prefix.as_ref()) {
+            ("compare-mapping", "empty/") => &[],
+            ("compare-mapping", "base/") => {
+                &["base/sub/clash", "base/sub/clash/child", "base/sub/file"]
+            }
+            ("compare-sparse", "base/") if !target.contains("continuation-token=") => &["base/aaa"],
+            ("compare-sparse", "base/file") => &["base/file"],
+            _ => return reply(socket, 403, &[], b"", false),
+        };
+        let more = if fault == "compare-sparse" && prefix == "base/" {
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken>"
+        } else {
+            "<IsTruncated>false</IsTruncated>"
+        };
+        let entries = keys.iter().map(|key| format!(r#"<Contents><Key>{key}</Key><LastModified>2020-01-01T00:00:00Z</LastModified><ETag>"object"</ETag><Size>1</Size></Contents>"#)).collect::<String>();
+        let listing = format!("<ListBucketResult>{more}{entries}</ListBucketResult>");
+        return reply(socket, 200, &[], listing.as_bytes(), false);
+    }
     if let Some(side) = fault.strip_prefix("compare-prefix-") {
         let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
         let credential = format!("Credential={side}-key/");
@@ -999,4 +1020,274 @@ fn a_digest_in_order_reads_ranges_side_by_side() {
     let digest = Sha256::digest(data(0, (24 << 20) + 17));
     let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert!(manifest.contains(&digest));
+}
+
+#[test]
+fn mapped_bucket_pairs_check_only_selected_names_and_declared_kinds() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-kind");
+    let pair = |src: &str, dst: &str, kind: &str| {
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        let row = serde_json::json!({"src":path(src),"dst":path(dst),"kind":kind});
+        std::fs::write(dir.path().join("pairs"), row.to_string()).unwrap();
+    };
+    let compare = |args: &[&str], code| {
+        invoke(
+            &service,
+            dir.path(),
+            &[&["diff", "--mapping", "pairs"][..], args].concat(),
+            code,
+        )
+    };
+    std::fs::create_dir(dir.path().join("renamed")).unwrap();
+    pair("dir", "renamed", "dir");
+    compare(
+        &["--from", "s3://first", "--into", ".", "--compare", "hash"],
+        0,
+    );
+    assert!(!service.gate.0.load(Ordering::SeqCst) && !service.gate.1.load(Ordering::SeqCst));
+    pair("dir/blob", "other", "file");
+    compare(&["--from", "s3://first", "--into", "."], 2);
+    // A listing timestamp matching the file's cannot hide a known symlink.
+    let file = std::fs::File::create(dir.path().join("regular")).unwrap();
+    file.set_len(6).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        .unwrap();
+    pair("dir/blob", "regular", "symlink");
+    let out = compare(&["--from", "s3://first", "--into", "."], 1);
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tregular\n");
+    compare(
+        &["--from", "s3://first", "--into", ".", "--compare", "size"],
+        0,
+    );
+    pair("dir/blob", "regular", "file");
+    let out = compare(&["--from", "s3://second", "--into", "."], 1);
+    assert_eq!(out.stdout, b"modified\tdir/blob\tregular\n");
+    pair("dir/blob", "link", "symlink");
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    compare(
+        &[
+            "--from",
+            "s3://first",
+            "--into",
+            ".",
+            "--compare",
+            "hash,rehash",
+        ],
+        0,
+    );
+    pair("link", "dir/blob", "symlink");
+    compare(&["--to", "s3://first", "--compare", "hash"], 0);
+    pair("dir/blob", "dir/blob", "symlink");
+    let out = compare(
+        &[
+            "--from",
+            "s3://first",
+            "--to",
+            "s3://second",
+            "--compare",
+            "hash",
+        ],
+        1,
+    );
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tdir/blob\n");
+    pair("dir/blob", "missing", "file");
+    let out = compare(&["--from", "s3://second", "--to", "s3://first"], 1);
+    assert_eq!(out.stdout, b"only-left\tdir/blob\tmissing\n");
+}
+
+#[test]
+fn mapped_open_failure_does_not_wait_for_a_bucket_listing() {
+    let dir = test_support::tempdir().unwrap();
+    let pairs = (0..34)
+        .map(|i| {
+            let name = serde_json::json!({"encoding":"utf-8","value":format!("item{i}")});
+            format!("{}\n", serde_json::json!({"src":name,"dst":name}))
+        })
+        .collect::<String>();
+    std::fs::write(dir.path().join("pairs"), pairs).unwrap();
+    let s = Server::start("compare-stalled-listing");
+    let start = std::time::Instant::now();
+    let error = invoke(
+        &s,
+        dir.path(),
+        &[
+            "diff",
+            "-C",
+            "absent",
+            "--mapping",
+            "pairs",
+            "--to",
+            "s3://bucket",
+        ],
+        2,
+    );
+    s.gate.0.store(true, Ordering::SeqCst);
+    assert!(start.elapsed() < Duration::from_secs(30));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("absent"));
+}
+
+#[test]
+fn mapped_metadata_uses_one_object_kind_for_all_its_destinations() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-kind");
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    let file = std::fs::File::create(dir.path().join("regular")).unwrap();
+    file.set_len(6).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        .unwrap();
+    let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+    let pair = |dst: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"src":path("dir/blob"),"dst":path(dst)})
+        )
+    };
+    std::fs::write(dir.path().join("pairs"), pair("link") + &pair("regular")).unwrap();
+    let out = invoke(
+        &service,
+        dir.path(),
+        &["diff", "--from", "s3://first", "--mapping", "pairs"],
+        1,
+    );
+    assert_eq!(out.stdout, b"kind-changed\tdir/blob\tregular\n");
+    assert_eq!(service.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn repeated_mapped_s3_sources_share_content_reads() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-kind");
+    let mut pairs = String::new();
+    for dst in ["first", "second", "third"] {
+        std::os::unix::fs::symlink("target", dir.path().join(dst)).unwrap();
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        let mut row = serde_json::json!({"src":path("dir/blob"),"dst":path(dst)});
+        if dst != "first" {
+            row["kind"] = "symlink".into();
+        }
+        pairs.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(dir.path().join("pairs"), pairs).unwrap();
+    invoke(
+        &service,
+        dir.path(),
+        &[
+            "diff",
+            "--from",
+            "s3://first",
+            "--mapping",
+            "pairs",
+            "--compare",
+            "hash,rehash",
+        ],
+        0,
+    );
+    // Both typed rows share a HEAD. Its metadata also serves the untyped
+    // row that sorts first. One listing, one HEAD and one GET in all.
+    assert_eq!(service.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn empty_mapping_checks_s3_access_without_requiring_a_directory_marker() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-mapping");
+    std::fs::write(dir.path().join("pairs"), b"").unwrap();
+    for (url, code) in [("s3://bucket/empty", 0), ("s3://bucket/denied", 2)] {
+        invoke(
+            &service,
+            dir.path(),
+            &["diff", "--to", url, "--mapping", "pairs"],
+            code,
+        );
+    }
+    assert_eq!(service.requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mapped_s3_listing_respects_source_selection_and_the_allowed_prefix() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-mapping");
+    let args = [
+        "diff",
+        "--to",
+        "s3://bucket/base",
+        "--mapping",
+        "pairs",
+        "--compare",
+        "size",
+    ];
+    for path in ["keep", "skip"] {
+        std::fs::write(dir.path().join(path), b"a").unwrap();
+    }
+    let pair = |src: &str, dst: &str| {
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        format!("{}\n", serde_json::json!({"src":path(src),"dst":path(dst)}))
+    };
+    let mapping = dir.path().join("pairs");
+    std::fs::write(
+        &mapping,
+        pair("keep", "sub/file") + &pair("skip", "sub/clash"),
+    )
+    .unwrap();
+    invoke(
+        &service,
+        dir.path(),
+        &[&args[..], &["--where", "src.path = 'keep'"]].concat(),
+        0,
+    );
+    invoke(&service, dir.path(), &args, 2);
+    std::fs::write(&mapping, pair("keep", "file")).unwrap();
+    // The directory spans many pages. A single key lookup can settle this.
+    let service = Server::start("compare-sparse");
+    invoke(&service, dir.path(), &args, 0);
+    assert_eq!(service.requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mapped_pairs_require_a_complete_listing() {
+    let dir = test_support::tempdir().unwrap();
+    let service = Server::start("compare-out-of-order");
+    std::fs::write(
+        dir.path().join("pairs"),
+        br#"{"src":{"encoding":"utf-8","value":"z"},"dst":{"encoding":"utf-8","value":"missing"}}"#,
+    )
+    .unwrap();
+    let out = invoke(
+        &service,
+        dir.path(),
+        &["diff", "--from", "s3://bucket", "--mapping", "pairs"],
+        2,
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out-of-order S3 key"));
+}
+
+#[test]
+fn mapped_file_hashes_use_the_named_object_in_each_direction() {
+    let dir = test_support::tempdir().unwrap();
+    let s = Server::start("compare");
+    std::fs::write(dir.path().join("local"), data(0, LENGTH)).unwrap();
+    for (src, dst, side) in [
+        ("local", "dir/blob", "--to"),
+        ("dir/blob", "local", "--from"),
+    ] {
+        let path = |value: &str| serde_json::json!({"encoding":"utf-8","value":value});
+        let row = serde_json::json!({"src":path(src),"dst":path(dst)});
+        std::fs::write(dir.path().join("pairs"), row.to_string()).unwrap();
+        invoke(
+            &s,
+            dir.path(),
+            &[
+                "diff",
+                "--mapping",
+                "pairs",
+                side,
+                "s3://bucket",
+                "--compare",
+                "sha256,rehash",
+            ],
+            0,
+        );
+    }
+    assert!(s.gate.1.load(Ordering::SeqCst));
 }

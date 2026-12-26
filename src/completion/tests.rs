@@ -403,6 +403,11 @@ fn url_selects_a_single_source_for_local_copy() {
         for forbidden in ["--to", "--from", "--srcs-in", "--prune", "--compare"] {
             assert!(!options.iter().any(|name| name == forbidden.as_bytes()));
         }
+        for option in ["--stats", "--results", "--results-fd", "--resource-limits"] {
+            let flag = option.as_bytes();
+            let names = values(filesystem_command_candidates("cp", &args, flag).unwrap());
+            assert!(names.iter().any(|name| name == flag), "{option}");
+        }
         assert!(filesystem_command_candidates("cp", &args, b"")
             .unwrap()
             .is_empty());

@@ -80,6 +80,13 @@ syq map --srcs-in src | jq -c '.dst.value |= ascii_downcase' > m.ndjson \
 
 Add `--dry-run -v` to `cp` to preview placement.
 
+To [check the renamed files](commands/diff.md#check-a-renamed-copy) after
+the copy, reuse the saved mapping and the same directories.
+
+```sh
+syq diff --mapping m.ndjson -C src --to nas --into /pub --compare hash
+```
+
 ## The format
 
 A manifest contains one JSON object per line (NDJSON):

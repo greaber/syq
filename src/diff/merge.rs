@@ -27,7 +27,7 @@ pub(super) enum Change {
     Modified,
 }
 
-fn difference(a: &Value, b: &Value, mode: Mode) -> Result<Option<Change>> {
+pub(super) fn difference(a: &Value, b: &Value, mode: Mode) -> Result<Option<Change>> {
     Ok(match (a, b) {
         (Value::Directory, Value::Directory) => None,
         (Value::Symlink { target: a }, Value::Symlink { target: b }) => {
@@ -75,7 +75,7 @@ const AHEAD: usize = 1 << 14;
 impl Mode {
     /// What to ask about `a` before it is compared with `b`, if that depends on
     /// more than a tree has said about its entries so far.
-    fn asks(self, a: &Entry, b: &Entry) -> Option<Details> {
+    pub(super) fn asks(self, a: &Entry, b: &Entry) -> Option<Details> {
         let Value::File(listed) = &a.value else {
             return None;
         };

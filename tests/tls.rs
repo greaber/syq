@@ -275,6 +275,34 @@ fn credentials_and_s3_load_the_certificates_once() {
 }
 
 #[test]
+fn http_source_omits_host_names_from_certificate_errors() {
+    let temp = test_support::tempdir().unwrap();
+    let server = Server::start("wrong.example");
+    let ca = temp.path().join("ca.pem");
+    std::fs::write(&ca, &server.ca).unwrap();
+    let output = server
+        .command(temp.path(), &ca)
+        .args([
+            "cp",
+            &format!("{}/file?signature=private", server.url()),
+            "--as",
+            "copy",
+            "--results-fd=1",
+        ])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(text.contains("certificate"), "{text}");
+        for secret in ["wrong.example", "127.0.0.1", "private"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn http_source_refuses_https_downgrade_before_sending_another_request() {
     let temp = test_support::tempdir().unwrap();
     let server = Server::start("127.0.0.1");

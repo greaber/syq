@@ -39,6 +39,7 @@ fn once(mapping: &str, window: usize) -> (Result<()>, Handed) {
     let read = read_once(
         Cursor::new(mapping.as_bytes()),
         window,
+        true,
         &AtomicBool::new(false),
         |read| handed.take(read),
     );
@@ -50,6 +51,7 @@ fn twice(mapping: &str, window: usize) -> (Result<()>, Handed) {
     let read = read_twice(
         Cursor::new(mapping.as_bytes()),
         window,
+        true,
         &AtomicBool::new(false),
         |read| handed.take(read),
     );
@@ -98,7 +100,7 @@ fn a_mapping_within_the_window_is_checked_whole_before_any_entry_is_handed_over(
             ),
             (
                 line("a", "h", r#","expected_hash":{"algorithm":"md5","value":"900150983cd24fb0d6963f7d28e17f72"}"#),
-                "mapping expected hashes require reading object contents",
+                "server-side S3 copies do not support mapping expected hashes",
             ),
         ] {
             let mapping = lines(3).replace(r#""size":1"#, r#""size":1,"kind":"file""#) + &bad;
@@ -167,7 +169,7 @@ fn the_checks_hold_no_more_than_the_window() {
             line("a", &format!("d/{index:05}"), "").trim_end(),
         )
         .unwrap();
-        checks.entry(index + 1, &entry).unwrap();
+        checks.entry(index + 1, &entry, true).unwrap();
         assert!(checks.recent.len() <= 16 && checks.seen.len() <= 16);
     }
     assert!(checks.whole.is_none());
@@ -178,11 +180,17 @@ fn the_checks_hold_no_more_than_the_window() {
 fn reading_stops_when_the_copy_is_cancelled() {
     let cancelled = AtomicBool::new(false);
     let mut seen = 0;
-    let result = read_once(Cursor::new(lines(100).as_bytes()), 8, &cancelled, |_| {
-        seen += 1;
-        cancelled.store(seen == 20, Relaxed);
-        Ok(())
-    });
+    let result = read_once(
+        Cursor::new(lines(100).as_bytes()),
+        8,
+        true,
+        &cancelled,
+        |_| {
+            seen += 1;
+            cancelled.store(seen == 20, Relaxed);
+            Ok(())
+        },
+    );
     assert_eq!(result.unwrap_err().to_string(), "S3 copy cancelled");
     assert!(seen < 100);
 }
@@ -211,7 +219,7 @@ fn a_reader_waits_while_the_plan_has_all_it_takes_ahead() {
             1,
             Counted(Cursor::new(mapping.into_bytes()), counted),
         );
-        read_once(input, 8, &AtomicBool::new(false), |read| {
+        read_once(input, 8, true, &AtomicBool::new(false), |read| {
             sender
                 .blocking_send(read)
                 .map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
@@ -328,7 +336,7 @@ fn a_file_that_changed_between_its_two_readings_is_refused() {
             again: Cursor::new(again.into_bytes()),
             rewound: false,
         });
-        let read = read_twice(input, window, &AtomicBool::new(false), |read| {
+        let read = read_twice(input, window, true, &AtomicBool::new(false), |read| {
             handed.take(read)
         });
         (read, handed)

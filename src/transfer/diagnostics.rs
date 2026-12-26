@@ -151,6 +151,20 @@ pub(super) fn print_small_copy_diagnostics(args: &Args, dst_ep: &Endpoint) {
 
 pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
     print_remote_control_diagnostics(spec, args);
+    if spec.file_path.is_some() {
+        crate::output::diagnostic!("  transport: explicit data path");
+    } else {
+        print_direct_transport(spec, args);
+    }
+    if args.hashing.transfer_integrity {
+        crate::output::diagnostic!(
+            "  payload checks: {}",
+            args.hashing.transfer_hash_type.unwrap_or_default().as_str()
+        );
+    }
+}
+
+fn print_direct_transport(spec: &RemoteSpec, args: &Args) {
     let diagnostics = spec.diagnostics();
     if let Some(probe) = &diagnostics.tcp_probe {
         for line in candidate_lines(&spec.host, probe) {
@@ -212,12 +226,6 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
                 crate::output::diagnostic!("  transport: SSH {route_state}");
             }
         }
-    }
-    if args.hashing.transfer_integrity {
-        crate::output::diagnostic!(
-            "  payload checks: {}",
-            args.hashing.transfer_hash_type.unwrap_or_default().as_str()
-        );
     }
 }
 
