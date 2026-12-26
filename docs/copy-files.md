@@ -518,7 +518,8 @@ In some cases syq can't tell, and a copy whose connection is lost waits just as
 long, or rarely for half an hour. If you don't want to wait, interrupt it and
 rerun the command. This happens when:
 
-- logging in again needs a password, a jump host or other special SSH options;
+- logging in again needs a password, the touch of a security key, a jump host or
+  other special SSH options;
 - an [enrolled receiver](remote-to-remote.md) or your laptop approved the copy;
 - other machines [carry the data](#choose-where-the-data-travels);
 - a copy started within seconds of another command, whose login it shares;
