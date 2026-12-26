@@ -1855,7 +1855,7 @@ fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> 
     let status = status?;
     if sent.is_err() || !status.success() {
         crate::output::diagnostic!(
-            "syq mv: everything was copied, but removing the sources failed; the copies are complete, and the sources that remain can be removed with syq rm"
+            "syq mv: the copy is complete, but removing the sources failed; what remains can be newer than its copy, so move it again rather than removing it"
         );
         return Ok(status.code().filter(|code| *code != 0).unwrap_or(1));
     }

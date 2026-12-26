@@ -88,13 +88,14 @@ pub(crate) fn source_key(
     source: &[u8],
     relative: &[u8],
     (dev, ino, mode): (u64, u64, u32),
+    looks: Looks,
 ) -> EntryKey {
     let identity = Identity {
         dev,
         ino,
         file_type: mode & MODE_TYPE_MASK,
     };
-    listed_key(identity, &source_label(source, relative))
+    listed_key(identity, looks, &source_label(source, relative))
 }
 
 /// The `lookalike_key` of the same.
@@ -127,18 +128,11 @@ pub(crate) fn object_key(key: &str) -> EntryKey {
 }
 
 /// An entry's key in a `Listed`: a hash of its path, as removal outcomes
-/// spell it, and of the device, inode and file type it had. A file edited
-/// in place keeps its key; an entry replaced by another, such as a symlink
-/// by a file or a directory by a new directory, counts as new.
-fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&identity.dev.to_le_bytes());
-    hasher.update(&identity.ino.to_le_bytes());
-    hasher.update(&identity.file_type.to_le_bytes());
-    hasher.update(path);
-    let mut key = [0; 16];
-    key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    key
+/// spell it, of the device, inode and file type it had, and of a file's looks.
+/// So a file that has changed counts as new, as does an entry replaced by
+/// another, such as a symlink by a file or a directory by a new directory.
+fn listed_key(identity: Identity, looks: Looks, path: &[u8]) -> EntryKey {
+    hashed_key(&identity.ino.to_le_bytes(), identity, looks, path)
 }
 
 /// What else tells a file from another one: its size, and its modification time in
@@ -146,18 +140,22 @@ fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
 pub(crate) type Looks = (u64, (i64, u32));
 
 /// The key of a file or directory that can get another inode number while nobody
-/// has it open, as on a memory card (`fs_caps::renumbers_files`). It goes by what a
-/// file looks like instead. A directory has only its name, since its time changes
-/// with what it holds. Nothing else has such a key: a memory card holds nothing
-/// else, and another symlink of the same age can lead anywhere.
+/// has it open, as on a memory card (`fs_caps::renumbers_files`). It goes without
+/// that. Nothing else has such a key: a memory card holds nothing else, and another
+/// symlink of the same age can lead anywhere.
 fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> Option<EntryKey> {
+    let has_one = matches!(identity.file_type, MODE_REGULAR | MODE_DIRECTORY);
+    has_one.then(|| hashed_key(b"looks\0", identity, looks, path))
+}
+
+/// Only the `looks` of a file count: a directory's time changes with what it holds.
+fn hashed_key(number: &[u8], identity: Identity, looks: Looks, path: &[u8]) -> EntryKey {
     let (size, (seconds, nanoseconds)) = match identity.file_type {
         MODE_REGULAR => looks,
-        MODE_DIRECTORY => Looks::default(),
-        _ => return None,
+        _ => Looks::default(),
     };
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"looks\0");
+    hasher.update(number);
     hasher.update(&identity.dev.to_le_bytes());
     hasher.update(&size.to_le_bytes());
     hasher.update(&seconds.to_le_bytes());
@@ -166,7 +164,7 @@ fn lookalike_key(identity: Identity, looks: Looks, path: &[u8]) -> Option<EntryK
     hasher.update(path);
     let mut key = [0; 16];
     key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-    Some(key)
+    key
 }
 
 impl Listed {
@@ -195,7 +193,7 @@ impl Listed {
     }
 
     fn holds(&self, identity: Identity, looks: Looks, path: &[u8]) -> bool {
-        self.contains(&listed_key(identity, path))
+        self.contains(&listed_key(identity, looks, path))
             || lookalike_key(identity, looks, path).is_some_and(|key| self.contains(&key))
     }
 }
@@ -733,12 +731,7 @@ impl DirectoryJob {
         identity: Identity,
         looks: Looks,
     ) -> NativeRemoveOutcome {
-        would_remove(
-            self.selector,
-            label,
-            identity,
-            self.renumbers().then_some(looks),
-        )
+        would_remove(self.selector, label, identity, looks, self.renumbers())
     }
 
     fn renumbers(&self) -> bool {
@@ -901,8 +894,9 @@ impl Iterator for Directories {
 }
 
 enum Task {
-    /// Remove a selected entry that is not a directory.
-    Leaf(PinnedLeaf),
+    /// Remove a selected entry that is not a directory. For `syq mv`, a file that
+    /// has changed since it was found stays.
+    Leaf(PinnedLeaf, bool),
     /// Empty an open directory, and then remove it if it is to go.
     Scan(Arc<DirectoryJob>),
     /// Do that with a directory found in another one.
@@ -1085,16 +1079,17 @@ fn removal_outcome(
 }
 
 /// A dry run's outcome for `identity` at `path`, with the keys that limit a
-/// later removal to that same entry: also by its `looks`, if it can get another
-/// inode number.
+/// later removal to that same entry: also by its `looks` alone, if it can get
+/// another inode number.
 fn would_remove(
     selector: u64,
     path: PathBytes,
     identity: Identity,
-    looks: Option<Looks>,
+    looks: Looks,
+    renumbers: bool,
 ) -> NativeRemoveOutcome {
-    let other = looks.and_then(|looks| lookalike_key(identity, looks, &path));
-    let listed_keys = Some((listed_key(identity, &path), other));
+    let other = renumbers.then(|| lookalike_key(identity, looks, &path));
+    let listed_keys = Some((listed_key(identity, looks, &path), other.flatten()));
     NativeRemoveOutcome {
         listed_keys,
         ..removal_outcome(
@@ -1267,7 +1262,7 @@ pub(crate) fn remove_listed(
     });
     let tasks = resolved.into_iter().map(|selected| match selected {
         ResolvedSelection::Missing => unreachable!(),
-        ResolvedSelection::Leaf(leaf) => Task::Leaf(leaf),
+        ResolvedSelection::Leaf(leaf) => Task::Leaf(leaf, shared.listed.is_some()),
         ResolvedSelection::Directory(directory) => Task::Scan(Arc::new(DirectoryJob {
             selector: directory.selector,
             partials_only: directory.partials_only,
@@ -1309,7 +1304,7 @@ fn do_task(worker: &mut Worker, task: Task) {
     if pool.is_cancelled() {
         // Only count it as done.
         return match task {
-            Task::Leaf(_) => {}
+            Task::Leaf(..) => {}
             Task::Scan(job) => parts_done(worker, job, 1),
             Task::Directory { parent, .. } => parts_done(worker, parent, 1),
             Task::Directories(rest) => parts_done(worker, rest.parent, rest.found.len()),
@@ -1317,19 +1312,15 @@ fn do_task(worker: &mut Worker, task: Task) {
         };
     }
     match task {
-        Task::Leaf(PinnedLeaf {
-            selector,
-            name,
-            label,
-            ..
-        }) => {
+        Task::Leaf(leaf, moves) => {
+            let (selector, name, label) = (leaf.selector, leaf.name, leaf.label);
             let kind = name.identity.kind();
             worker.report(if pool.dry_run {
                 let renumbers = syq_rooted::fs_caps::renumbers_files(name.parent.file());
-                let looks = renumbers.then_some(name.looks);
-                would_remove(selector, label, name.identity, looks)
+                would_remove(selector, label, name.identity, name.looks, renumbers)
             } else {
-                match unlink_pinned(&name, false) {
+                let looks = (moves && kind == Kind::File).then_some(name.looks);
+                match unlink_pinned(&name, false, looks) {
                     Ok(removed) => removal_outcome(selector, label, kind, removed.into(), Some(1)),
                     Err(error) => failed_outcome(selector, label, Some(kind), 1, error),
                 }
@@ -1389,7 +1380,10 @@ fn look_up(
             }
         };
         let current = identity_from_root(metadata);
-        if prepared == Some(current) {
+        // Other removals also take a file that is being written to.
+        let moves = job.shared.listed.is_some();
+        let looked = (current, moves.then(|| looks_from_root(metadata)));
+        if prepared == Some(looked) {
             return Some(metadata);
         }
         if !current.is_dir() && !job.selects(name.to_bytes(), current.file_type) {
@@ -1405,10 +1399,10 @@ fn look_up(
             return Some(metadata);
         }
         // To find out whether `syq mv` has copied it takes a moment as well.
-        if !prepare(worker, &metadata) && job.shared.listed.is_none() {
+        if !prepare(worker, &metadata) && !moves {
             return Some(metadata);
         }
-        prepared = Some(current);
+        prepared = Some(looked);
         #[cfg(test)]
         if job.shared.listed.is_some() {
             tests::before_unlink(job.directory.as_raw_fd(), name);
@@ -1761,6 +1755,8 @@ fn finish_directory(worker: &mut Worker, job: Arc<DirectoryJob>) -> bool {
 enum RemovePinnedOutcome {
     Removed,
     AlreadyAbsent,
+    /// It stays, since it no longer looks as it has to.
+    Changed,
 }
 
 impl From<RemovePinnedOutcome> for NativeRemoveDisposition {
@@ -1768,6 +1764,7 @@ impl From<RemovePinnedOutcome> for NativeRemoveDisposition {
         match outcome {
             RemovePinnedOutcome::Removed => Self::Removed,
             RemovePinnedOutcome::AlreadyAbsent => Self::AlreadyAbsent,
+            RemovePinnedOutcome::Changed => Self::Kept,
         }
     }
 }
@@ -1779,18 +1776,26 @@ impl From<RemovePinnedOutcome> for NativeRemoveDisposition {
 /// removed handles; those cannot prove that a concurrent rename did not
 /// leave the directory elsewhere.
 fn remove_directory(removal: &PinnedName, directory: &File) -> Result<RemovePinnedOutcome> {
-    let outcome = unlink_pinned(removal, true)?;
+    let outcome = unlink_pinned(removal, true, None)?;
     require_unlinked_directory(directory)?;
     Ok(outcome)
 }
 
-/// Remove a name from its parent if it still is what was found there.
-fn unlink_pinned(name: &PinnedName, directory: bool) -> Result<RemovePinnedOutcome> {
+/// Remove a name from its parent if it still is what was found there, and still has
+/// these `looks`, if any are given.
+fn unlink_pinned(
+    name: &PinnedName,
+    directory: bool,
+    looks: Option<Looks>,
+) -> Result<RemovePinnedOutcome> {
     let parent = name.parent.file();
     match look_at(parent, &name.name) {
         Ok(current) => {
-            let current = identity_from_root(current);
-            require_same_identity(name.identity, current, "removal target")?;
+            let identity = identity_from_root(current);
+            require_same_identity(name.identity, identity, "removal target")?;
+            if looks.is_some_and(|looks| looks != looks_from_root(current)) {
+                return Ok(RemovePinnedOutcome::Changed);
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(RemovePinnedOutcome::AlreadyAbsent)

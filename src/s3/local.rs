@@ -367,7 +367,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     let mut found = Vec::new();
     let mut find = |label: &[u8], identity, looks| {
         if crate::results::tells_sources(args) {
-            found.push(source_key(label, b"", identity));
+            found.push(source_key(label, b"", identity, looks));
             // Whether inode numbers last here is not worth asking for this.
             found.extend(source_lookalike_key(label, b"", identity, looks));
         }
@@ -1225,7 +1225,7 @@ mod tests {
             let meta = std::fs::symlink_metadata(label).unwrap();
             let identity = (meta.dev(), meta.ino(), meta.mode());
             let looks = (meta.len(), (meta.mtime(), meta.mtime_nsec() as u32));
-            let key = source_key(label.as_bytes(), b"", identity);
+            let key = source_key(label.as_bytes(), b"", identity, looks);
             // Only a file and a directory have the other one.
             let other = source_lookalike_key(label.as_bytes(), b"", identity, looks);
             assert_eq!(other.is_some(), relative != "link");

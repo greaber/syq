@@ -1552,7 +1552,7 @@ impl Planner<'_> {
                         let other = (!pl.opts.numbers_files(entry.dev)).then(|| {
                             source_lookalike_key(src_root, path, identity, Default::default())
                         });
-                        let key = source_key(src_root, path, identity);
+                        let key = source_key(src_root, path, identity, Default::default());
                         std::iter::once(key).chain(other.flatten())
                     }));
                 }
