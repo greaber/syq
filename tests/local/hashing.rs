@@ -1462,9 +1462,9 @@ fn small_local_files_fare_in_groups_as_they_do_alone() {
             .map(str::to_owned)
             .collect();
         listed.sort();
-        let grouped = observed["compared_files"].as_u64().unwrap();
-        assert_eq!(grouped > 0, !alone, "{observed}");
-        // Neither the empty nor the larger file, nor the kept ones.
+        // All but the larger one.
+        let grouped = if alone { 0 } else { 8 };
+        assert_eq!(observed["compared_files"], grouped, "{observed}");
         assert_eq!(observed["small_batches"], 0, "{observed}");
         (
             out.status.code(),

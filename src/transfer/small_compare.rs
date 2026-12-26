@@ -396,8 +396,6 @@ struct Group {
     published: Vec<(usize, u64, u64)>,
     /// Changed bytes carried by this group's publication request.
     inline_bytes: u64,
-    /// `Worker::only_keeps`.
-    only_keeps: bool,
 }
 
 impl Worker {
@@ -2003,7 +2001,6 @@ impl Worker {
                         continue;
                     }
                     self.limit(sent);
-                    group.only_keeps = patch.keep_only;
                     patches.push(patch);
                     group.inline_bytes += sent;
                     group.published.push((i, sent, reused));
@@ -2087,9 +2084,7 @@ impl Worker {
                     replaced,
                 },
                 Err(error) if error.retried() => {
-                    if group.only_keeps {
-                        Compared::ComparePerFile
-                    } else if error.stale_condition {
+                    if error.stale_condition {
                         Compared::StaleCondition
                     } else {
                         Compared::Differs
