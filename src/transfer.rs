@@ -6,7 +6,7 @@ use crate::cli::{
     Location, Placement, SourceSelection, WidenDirs,
 };
 use crate::conn::{
-    change_ok, data_address, endpoint_error, ok, parse_ports, ChangeFailed, Conn,
+    change_ok, data_address, endpoint_error, ok, parse_ports, ChangeFailed, Conn, ControlLost,
     DataAddressSource, DataTransport, Endpoint, RemoteSpec, SshMultiplexer, TcpCandidate,
     TcpPairStats,
 };
@@ -3364,18 +3364,16 @@ pub fn run(mut args: Args) -> Result<i32> {
     let unfinished = |server: &str| {
         format!("the connection to {server} was lost before the copy was finished. {advice}")
     };
-    if let Some(server) = progress.lost_server.get() {
+    let error = outcome.as_ref().err();
+    if let Some((error, lost)) = error.and_then(|e| Some((e, e.downcast_ref::<ControlLost>()?))) {
+        // What ssh says can have another reason.
+        error.chain().skip(1).for_each(|cause| {
+            progress.eprintln(&format!("syq: {cause}"));
+        });
+        outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
+    } else if let Some(server) = progress.lost_server.get() {
         // It has said what went wrong.
         progress.eprintln(&format!("syq: {}", unfinished(server)));
-    }
-    if let Err(error) = &outcome {
-        if let Some(lost) = error.downcast_ref::<crate::conn::ControlLost>() {
-            // What ssh says can have another reason.
-            error.chain().skip(1).for_each(|cause| {
-                progress.eprintln(&format!("syq: {cause}"));
-            });
-            outcome = Err(anyhow::anyhow!(unfinished(&lost.server)));
-        }
     }
     // Keep early failures inspectable even if the worker path never started.
     if !matches!(outcome, Ok(0)) {

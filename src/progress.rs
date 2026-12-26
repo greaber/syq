@@ -532,7 +532,6 @@ impl Progress {
         crate::output::emit_human_stdout(format_args!("{line}"));
     }
 
-    /// Print diagnostics through the same output lock as the live bar.
     /// Note it if `error` says that a connection was lost that the copy needs until its
     /// end.
     pub(crate) fn note_lost_server(&self, error: &anyhow::Error) {
@@ -541,6 +540,7 @@ impl Progress {
         }
     }
 
+    /// Print diagnostics through the same output lock as the live bar.
     pub fn eprintln(&self, line: &str) {
         crate::output::diagnostic!("{line}");
     }
