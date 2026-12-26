@@ -4,7 +4,16 @@ use crate::s3::tuning;
 #[tokio::test]
 async fn server_copies_fit_a_larger_object_after_the_sample() {
     crate::raise_nofile();
-    for (last, fixed) in [(4096, false), (8 << 30, false), (8 << 30, true)] {
+    // The last object in the sample and those that arrive afterwards
+    // share one allowance. The sample must count exactly once.
+    for (sample, later, fixed, drops) in [
+        (4096, &[4096][..], false, false),
+        (4096, &[8 << 30], false, true),
+        (4096, &[8 << 30], true, false),
+        (4096, &[960 << 10], false, false),
+        (8 << 20, &[8 << 20], false, false),
+        (8 << 20, &[8 << 20, 65 << 10], false, true),
+    ] {
         let mut args = vec![
             "cp", "--from", "s3://src", "tree", "--to", "s3://dst", "--as", "tree",
         ];
@@ -13,8 +22,11 @@ async fn server_copies_fit_a_larger_object_after_the_sample() {
         }
         let engine = Arc::new(super::super::tests::engine(&args));
         engine.tuning.observe_control(Duration::from_millis(150));
-        let (sender, receiver) = mpsc::channel(SAMPLE + 1);
-        for size in std::iter::repeat_n(4096, SAMPLE).chain([last]) {
+        let (sender, receiver) = mpsc::channel(SAMPLE + later.len());
+        for size in std::iter::repeat_n(4096, SAMPLE - 1)
+            .chain([sample])
+            .chain(later.iter().copied())
+        {
             let job = Download {
                 expression_path: String::new(),
                 expression_destination_path: String::new(),
@@ -45,7 +57,7 @@ async fn server_copies_fit_a_larger_object_after_the_sample() {
         let capacity = engine.tuning.request_capacity();
         if fixed {
             assert_eq!(capacity, 512);
-        } else if last > fast::SMALL_PAYLOAD {
+        } else if drops {
             assert_eq!(capacity, 256);
         } else if tuning::initial_memory() >= 3 << 30 {
             let room = tuning::small_object_capacity(0).unwrap();
