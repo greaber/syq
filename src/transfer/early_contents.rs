@@ -48,7 +48,13 @@ pub(super) fn wanted(
     }
     let since = last.and_then(last_listing::LastListing::latest_change);
     let since = since.filter(|_| !nothing);
-    let needed = (nothing || since.is_some()) && !opts.leaves_out_scanned();
+    // What has changed is not needed if the copy keeps what is there.
+    let changes = since.is_some() && !opts.ignore_existing && !opts.protects_existing_contents();
+    let needed = (nothing || changes) && !opts.leaves_out_scanned();
+    // To read them can change their access times.
+    if !needed && opts.inode_preservation.atimes {
+        return None;
+    }
     Some(ContentsAhead {
         bytes: match needed {
             true => bytes,
@@ -62,6 +68,9 @@ pub(super) fn wanted(
             false => u64::MAX,
         }
         .min(opts.max_size.unwrap_or(u64::MAX)),
+        // `rsync` skips a directory without `--recursive`.
+        only_sources: !opts.recursive,
+        one_link: opts.hardlinks,
     })
 }
 
@@ -84,6 +93,8 @@ fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> Option<bool>
     let has_to_exist = existence == Existence::Existing;
     match FsOps::look_in_operator_directory(&directory, name.as_deref(), policy) {
         Ok(FoundThere::NoDirectory) => (!has_to_exist).then_some(true),
+        // Nor may there be an empty directory where a new one is to go.
+        Ok(FoundThere::Nothing) if !exact && existence == Existence::New => None,
         Ok(FoundThere::Nothing) => (!(exact && has_to_exist)).then_some(true),
         Ok(FoundThere::Something) => (existence != Existence::New).then_some(false),
         // `rsync` can replace a file at the destination itself.

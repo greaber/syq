@@ -1487,6 +1487,9 @@ impl Planner<'_> {
             sub,
         } = source;
         let dst_root = destination.path;
+        if self.opts.src_remote {
+            self.latest_change.begin_source();
+        }
         let mut first = true;
         let mut sub = sub.to_vec();
         let mut skip_all = false;

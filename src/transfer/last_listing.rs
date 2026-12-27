@@ -31,8 +31,10 @@ pub(super) struct LatestChange {
     /// Later times are wrong, and would hide every change until then.
     until: i64,
     found: Option<Time>,
+    /// Of this source.
     entries: usize,
     most: usize,
+    too_many: bool,
 }
 
 impl LatestChange {
@@ -46,11 +48,18 @@ impl LatestChange {
             found: None,
             entries: 0,
             most,
+            too_many: false,
         }
+    }
+
+    /// What comes next is another source, which may have as many.
+    pub(super) fn begin_source(&mut self) {
+        self.entries = 0;
     }
 
     pub(super) fn see(&mut self, entry: &super::Entry) {
         self.entries += 1;
+        self.too_many |= self.entries >= self.most;
         let time = (entry.ctime, entry.ctime_nsec);
         if entry.kind == super::Kind::File && entry.ctime <= self.until {
             self.found = self.found.max(Some(time));
@@ -58,7 +67,7 @@ impl LatestChange {
     }
 
     pub(super) fn found(&self) -> Option<Time> {
-        self.found.filter(|_| self.entries < self.most)
+        self.found.filter(|_| !self.too_many)
     }
 }
 
@@ -74,12 +83,12 @@ pub(super) struct LastListing {
 
 impl LastListing {
     /// The last listing for a copy from the `sources`, below `base`, on that server
-    /// to the local `destination`.
+    /// to the local `destination`, with these `rules` about what it copies.
     pub(super) fn of_download(
         server: &crate::conn::RemoteSpec,
         (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
-        exact: bool,
+        (exact, rules): (bool, &str),
     ) -> Option<Self> {
         let root = super::clean_root(&destination.path);
         let destination = |source: &super::Location| {
@@ -97,7 +106,7 @@ impl LastListing {
         let copy = (
             (&server.rsh, &server.user, &server.host, server.port),
             (base, sources.iter().map(source).collect::<Vec<_>>()),
-            &destinations,
+            (&destinations, rules),
         );
         let copy = format!("{copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
@@ -110,7 +119,7 @@ impl LastListing {
         server: &crate::conn::RemoteSpec,
         (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
-        exact: bool,
+        (exact, rules): (bool, &str),
     ) -> Option<Self> {
         let base = base.map(crate::fsops::resolve).unwrap_or_default();
         let source = |source: &super::Location| {
@@ -120,7 +129,7 @@ impl LastListing {
         let copy = (
             sources.iter().map(source).collect::<Option<Vec<_>>>()?,
             (&server.rsh, &server.user, &server.host, server.port),
-            (&destination.path, exact),
+            (&destination.path, exact, rules),
         );
         let copy = format!("to {copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
@@ -182,6 +191,15 @@ impl LastListing {
     /// Whether the copy can have been of this file, or of a directory that holds
     /// it.
     fn is_part_of(&self, destination: &Path) -> bool {
+        // It can also have been of a symlink with this name.
+        let place = |path: &Path| {
+            Some((
+                path.parent()?.canonicalize().ok()?,
+                path.file_name()?.to_owned(),
+            ))
+        };
+        let is_itself =
+            place(&self.directory.join(NAME)).is_some_and(|it| place(destination) == Some(it));
         // `rsync` can have taken a name for that of the file itself.
         let destination = destination.canonicalize().or_else(|error| {
             let file = destination.parent().filter(|file| file.is_file());
@@ -195,10 +213,10 @@ impl LastListing {
             return true;
         };
         let is_name = |part| matches!(part, std::path::Component::Normal(_));
+        let memory = directory.join(rest).join(NAME);
         !rest.components().all(is_name)
-            || destination.map_or(true, |copied| {
-                directory.join(rest).join(NAME).starts_with(copied)
-            })
+            || destination.map_or(true, |copied| memory.starts_with(copied))
+            || is_itself
     }
 
     /// The records, those of the last copies first.
@@ -248,9 +266,16 @@ mod tests {
         entry.ctime = 8;
         latest.see(&entry);
         assert_eq!(latest.found().unwrap().0, 7);
-        for _ in 0..1000 {
-            latest.see(&entry);
+        // Each source can have as many.
+        for _ in 0..2 {
+            latest.begin_source();
+            for _ in 0..999 {
+                latest.see(&entry);
+            }
+            assert_eq!(latest.found().unwrap().0, 7);
         }
+        latest.see(&entry);
+        latest.begin_source();
         assert_eq!(latest.found(), None);
     }
 

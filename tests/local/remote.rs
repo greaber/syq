@@ -974,46 +974,57 @@ fn pull_scans_of_files_directories_and_symlinks_go_together() {
 #[cfg(debug_assertions)]
 #[test]
 fn mixed_pull_scans_stop_at_a_replaced_file() {
-    let t = Tmp::new();
-    let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
-    for path in [
-        "left/a",
-        "right/b",
-        "tree/nested",
-        "left/c",
-        "right/d",
-        "left/e",
-    ] {
-        write(&t.path(path), b"payload");
+    for paced in [false, true] {
+        let t = Tmp::new();
+        let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
+        for path in [
+            "left/a",
+            "right/b",
+            "tree/nested",
+            "left/c",
+            "right/d",
+            "left/e",
+        ] {
+            write(&t.path(path), b"payload");
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let ready = t.path("ready");
+        let release = t.path("continue");
+        let mut child = named_file_pull(&t)
+            .args(names.map(|name| t.path(name)))
+            .args(["--into-existing", &t.s("dst")])
+            .args(paced.then_some(PACED).into_iter().flatten())
+            .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
+            .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "selector validation");
+        fs::rename(t.path("right/b"), t.path("saved")).unwrap();
+        write(&t.path("right/b"), b"replacement");
+        fs::remove_file(t.path("left/c")).unwrap();
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        if !paced {
+            // They were read before, as they were registered.
+            assert_output_ok(&out);
+            assert_eq!(windows, "registered\n");
+            for name in ["a", "b", "tree/nested", "c", "d", "e"] {
+                assert_eq!(read(&t.path("dst").join(name)), b"payload");
+            }
+            continue;
+        }
+        assert!(!out.status.success());
+        assert!(
+            stderr_of(&out).contains("registered source leaf changed identity"),
+            "{out:?}"
+        );
+        assert_eq!(windows, "6\n");
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
     }
-    fs::create_dir(t.path("dst")).unwrap();
-    let ready = t.path("ready");
-    let release = t.path("continue");
-    let mut child = named_file_pull(&t)
-        .args(names.map(|name| t.path(name)))
-        .args(["--into-existing", &t.s("dst")])
-        // Otherwise they were scanned before.
-        .args(PACED)
-        .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
-        .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "selector validation");
-    fs::rename(t.path("right/b"), t.path("saved")).unwrap();
-    write(&t.path("right/b"), b"replacement");
-    fs::remove_file(t.path("left/c")).unwrap();
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("registered source leaf changed identity"),
-        "{out:?}"
-    );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
-    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
 #[cfg(debug_assertions)]

@@ -1190,6 +1190,8 @@ struct ContentsAlong {
     /// Those of the sources before, by the index of each.
     listed: Vec<(u32, RegisteredPath, crate::proto::Entry)>,
     source: u32,
+    /// The files that have several links, if one is enough.
+    linked: std::collections::HashSet<(u64, u64)>,
 }
 
 impl ContentsAlong {
@@ -1198,6 +1200,7 @@ impl ContentsAlong {
             wanted,
             listed: Vec::new(),
             source: 0,
+            linked: Default::default(),
         }
     }
 
@@ -1205,12 +1208,19 @@ impl ContentsAlong {
     /// now, so that none are to be sent.
     fn add(&mut self, source: &RegisteredPath, entries: &[crate::proto::Entry]) -> bool {
         let files = entries.iter().filter(|entry| self.wanted.includes(entry));
-        let files = files.map(|entry| (self.source, source.clone(), entry.clone()));
-        self.listed.extend(files);
+        let is_another = |entry: &&crate::proto::Entry| {
+            let linked = self.wanted.one_link && entry.nlink > 1;
+            !linked || self.linked.insert((entry.dev, entry.ino))
+        };
+        let files: Vec<_> = files.filter(is_another).collect();
+        let before = self.listed.iter().map(|(.., entry)| entry);
+        let all = self.wanted.admits(before.chain(files.iter().copied()));
+        if all {
+            let files = files.into_iter();
+            let files = files.map(|entry| (self.source, source.clone(), entry.clone()));
+            self.listed.extend(files);
+        }
         self.source += 1;
-        let all = self
-            .wanted
-            .admits(self.listed.iter().map(|(.., entry)| entry));
         #[cfg(debug_assertions)]
         if !all {
             let _ =
@@ -1756,7 +1766,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             mut roots,
             follow_root,
             ignore,
-            refuses_directory,
             contents: wanted,
         } = req
         {
@@ -1768,14 +1777,15 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             };
             // A directory is registered by itself, anything else by its name.
             let is_directory = |source: &RegisteredPath| source.relative().is_empty();
-            if refuses_directory && sources.iter().any(is_directory) {
+            let mut refusals = roots.iter().zip(&sources);
+            if refusals.any(|((_, refuses), source)| *refuses && is_directory(source)) {
                 w.write_msg(&Response::ScanDone)?;
                 continue;
             }
             // An approved source is charged for what it reads.
             let wanted = wanted.filter(|_| source_permit.is_none());
             contents = wanted.map(ContentsAlong::new);
-            req = if let [root] = &mut roots[..] {
+            req = if let [(root, _)] = &mut roots[..] {
                 Request::Scan {
                     root: std::mem::take(root),
                     source: sources.pop(),
@@ -1787,6 +1797,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 Request::Scans {
                     roots: roots
                         .into_iter()
+                        .map(|(root, _)| root)
                         .zip(sources.into_iter().map(Some))
                         .collect(),
                     ignore,

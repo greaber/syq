@@ -288,8 +288,13 @@ const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 /// new stream only delays them: from 0.3 to 120 ms, 256 KiB came sooner over
 /// the login, and 512 KiB sometimes later. So did an update of 256 KiB, which
 /// over TCP starts up to sixteen workers.
-fn control_copy_bytes(download: bool, tcp: bool, replaces: bool) -> u64 {
-    match (tcp, download) {
+///
+/// Copies with some options wait for the route for data first unless they take less
+/// than what three round trips bring over the login: UDP is faster then.
+fn control_copy_bytes(opts: &Opts, tcp: bool, replaces: bool) -> u64 {
+    let waits = opts.inplace || opts.sparse || opts.hardlinks || opts.source_removals.is_some();
+    match (tcp, opts.src_remote) {
+        (true, true) if waits => 48 << 10,
         (true, false) if replaces => 32 << 10,
         (true, false) => 128 << 10,
         (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
@@ -312,7 +317,7 @@ fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, opts: &Opts, 
     let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
     let replaced = replaced.count();
     replaced <= CONTROL_COPY_REPLACEMENTS
-        && bytes <= control_copy_bytes(opts.src_remote, tcp, replaced > 0)
+        && bytes <= control_copy_bytes(opts, tcp, replaced > 0)
         && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
 }
 
@@ -922,6 +927,17 @@ impl Opts {
         let name = crate::cli::native_basename(root);
         let excludes = rules.zip(name);
         excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
+    }
+
+    /// Whether the patterns or rules leave out a source itself.
+    fn leaves_out_source(&self, source: &Location, directory: bool) -> Result<bool> {
+        if self.rsync_filter.is_some() {
+            let contents = source.copies_contents();
+            return Ok(self.filter_excludes(&source.path, contents, directory));
+        }
+        let matcher = crate::scan::build_ignore(&self.ignore)?;
+        let ignored = || crate::scan::selected_file_is_ignored(matcher.as_ref(), &source.path);
+        Ok(!directory && ignored())
     }
 
     /// Whether a preview reports what it cannot look up. Previews never change
@@ -1566,18 +1582,19 @@ fn destination_operator_symlink_policy(
     }
 }
 
-/// Whether a copy passes over the files that have the size and time of their source,
-/// as those have after a copy.
-fn passes_over_unchanged(args: &Args, opts: &Opts) -> bool {
+/// Whether a copy passes over the files that have the size of their source, and its
+/// time if that counts, as they have after a copy.
+fn passes_over_unchanged(opts: &Opts) -> bool {
     opts.trusts_size_and_time()
-        && opts.flags & flags::TIMES != 0
-        && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
+        && (opts.size_only || opts.flags & flags::TIMES != 0)
+        && opts.expressions.update.is_none()
 }
 
 /// Whether a copy replaces just those files that differ in size or time from
 /// their source, once it has compared their contents.
 fn replaces_by_size_and_time(args: &Args, opts: &Opts) -> bool {
-    passes_over_unchanged(args, opts)
+    passes_over_unchanged(opts)
+        && !opts.size_only
         && !opts.dry_run
         && !opts.inplace
         && !opts.ignore_existing
@@ -4404,9 +4421,7 @@ fn run_transfer(
         && !is_paced
         // Nothing in a source that the rules leave out is to be read.
         && !srcs.iter().any(|source| {
-            let leaves_out = |directory| {
-                opts.filter_excludes(&source.path, source.copies_contents(), directory)
-            };
+            let leaves_out = |directory| opts.leaves_out_source(source, directory).unwrap_or(true);
             leaves_out(true) || leaves_out(false)
         })
         && !opts.snapshots.enabled()
@@ -4416,8 +4431,6 @@ fn run_transfer(
     let contents_ahead = scans_registered
         && !opts.dry_run
         && !opts.existing
-        // `rsync` skips a directory without `--recursive`.
-        && (opts.recursive || !srcs.iter().any(Location::copies_contents))
         && args.transfer.tuning_options.is_none();
     // The same goes the other way along with the request that prepares the
     // destination (`ahead`).
@@ -4487,17 +4500,26 @@ fn run_transfer(
         // What has changed since the last copy is all that a download needs then, and
         // all that an upload replaces. The cache can be on a network filesystem. A
         // new destination is copied to once.
-        let needs_changes = contents_ahead && passes_over_unchanged(&args, &opts)
+        let needs_changes = contents_ahead && passes_over_unchanged(&opts)
             || uploads_whole && replaces_by_size_and_time(&args, &opts);
         if needs_changes && args.native.target_existence != Existence::New {
             let base = opts.source_base.as_deref();
-            let exact = args.native.placement == Placement::As;
+            // What one copy leaves alone can be news to another one.
+            let rules = format!(
+                "{:?}",
+                (
+                    (&opts.ignore, opts.min_size, opts.max_size),
+                    &args.selection.where_expression,
+                    (opts.update, opts.ignore_existing, opts.if_exists),
+                )
+            );
+            let how = (args.native.placement == Placement::As, &rules[..]);
             last_listing = match (contents_ahead, &src_ep, &dst_ep) {
                 (true, Endpoint::Remote(server), _) => {
-                    last_listing::LastListing::of_download(server, (base, srcs), dst, exact)
+                    last_listing::LastListing::of_download(server, (base, srcs), dst, how)
                 }
                 (false, _, Endpoint::Remote(server)) => {
-                    last_listing::LastListing::of_upload(server, (base, srcs), dst, exact)
+                    last_listing::LastListing::of_upload(server, (base, srcs), dst, how)
                 }
                 _ => None,
             };
@@ -5313,7 +5335,7 @@ fn run_transfer(
                 requested("scan")?;
                 // What one worker would receive over this connection anyway.
                 // Larger files are not copied in a batch.
-                let bytes = control_copy_bytes(true, tcp_ports.is_some(), false)
+                let bytes = control_copy_bytes(&opts, tcp_ports.is_some(), false)
                     .min(fast_file_size_limit(&opts, None));
                 let contents = if contents_ahead {
                     let last = last_listing.as_ref();
@@ -5322,13 +5344,16 @@ fn run_transfer(
                     None
                 };
                 let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
-                let is_file =
-                    |source: &Location| source.selection == crate::cli::SourceSelection::File;
+                let only_file = |source: &Location| {
+                    (
+                        source.path.clone(),
+                        source.selection == crate::cli::SourceSelection::File,
+                    )
+                };
                 src_ctl.scan_registered(
-                    srcs.iter().map(|source| source.path.clone()).collect(),
+                    srcs.iter().map(only_file).collect(),
                     srcs.iter().any(follows_source),
                     &opts.ignore,
-                    srcs.iter().all(is_file),
                     contents,
                 )?;
             }
@@ -5731,7 +5756,7 @@ fn run_transfer(
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
-            bytes: control_copy_bytes(false, use_tcp, !is_new),
+            bytes: control_copy_bytes(&opts, use_tcp, !is_new),
             is_new,
             prunes: opts.delete,
         });
@@ -7158,8 +7183,8 @@ fn run_transfer(
             2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
             CONTROL_COPY_FILES,
             (
-                control_copy_bytes(opts.src_remote, uses_tcp(), false),
-                control_copy_bytes(opts.src_remote, uses_tcp(), true),
+                control_copy_bytes(&opts, uses_tcp(), false),
+                control_copy_bytes(&opts, uses_tcp(), true),
             ),
         );
     }
@@ -7315,7 +7340,7 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            let exceeds = |replaces| planned > control_copy_bytes(opts.src_remote, true, replaces);
+            let exceeds = |replaces| planned > control_copy_bytes(&opts, true, replaces);
             exceeds(false)
                 || sched.outgrew_control()
                 || (exceeds(true) && {

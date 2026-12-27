@@ -712,6 +712,10 @@ pub(crate) struct ContentsAhead {
     pub since: Option<(i64, u32)>,
     /// Only those of files that are no larger.
     pub largest: u64,
+    /// Only those of the sources that are files themselves, not of files in one.
+    pub only_sources: bool,
+    /// Only those of the first of several links of a file. The others are linked.
+    pub one_link: bool,
 }
 
 impl SmallBlock {
@@ -2037,12 +2041,11 @@ pub(crate) enum WireRequest<Data> {
     /// `Scan`, and so is `follow_root`, which is only for a single one. If there are
     /// several, the replies are as for `Scans`.
     ScanRegistered {
-        roots: Vec<PathBytes>,
+        /// Each with whether the sender refuses it if it is a directory. If one
+        /// is, nothing is read, and the reply is `ScanDone` alone.
+        roots: Vec<(PathBytes, bool)>,
         follow_root: bool,
         ignore: Vec<String>,
-        /// The sender refuses a directory, so nothing is to be read if there is
-        /// one. The reply is then `ScanDone` alone.
-        refuses_directory: bool,
         /// Also send the contents of files (`ScanContents`), no more than that of
         /// all sources together. If it would take long to read them, some or none.
         contents: Option<ContentsAhead>,

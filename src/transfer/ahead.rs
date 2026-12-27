@@ -134,6 +134,8 @@ impl Offer<'_> {
                 bytes: bytes.min(u64::from(u32::MAX)) as u32,
                 since: None,
                 largest: u64::MAX,
+                only_sources: false,
+                one_link: false,
             },
             directories,
             finish,

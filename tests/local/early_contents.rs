@@ -141,7 +141,7 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     std::os::unix::fs::symlink("empty-too", t.path("link")).unwrap();
     let args = ["rsync", "-t", "--syq-no-tcp", &rsync, "skipped"];
     assert_output_ok(&pull(&t, &args, &[]));
-    assert_eq!(counts(&t), (None, 0, 0));
+    assert_eq!(counts(&t), (Some(0), 0, 0));
     write(&t.path("src/f3"), b"changed");
     for into in [
         ["--srcs-in", &src, "--into", "link"],
@@ -255,11 +255,19 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     assert_eq!(copy_with(&[checked], &damage), ((Some(1), 0, 1), true));
     assert!(t.path("damaged").exists());
 
-    // Whichever rule says which of these are copied. If it does not go by the time,
-    // others are needed too.
+    // It would be compared by every copy now.
+    write(&t.path("src/d3/f3"), &prng(3000, 400));
+    assert_eq!(copy(&[]), ((Some(1), 1, 0), true));
+
+    // A copy that leaves them alone does not make another one take them for old.
     write(&t.path("src/d1/f1"), b"again");
     assert_eq!(copy(&["--dry-run"]), ((None, 0, 0), false));
-    assert_eq!(copy(&["--if-exists=keep"]), ((Some(1), 0, 0), false));
+    for _ in 0..2 {
+        assert_eq!(copy(&["--if-exists=keep"]), ((Some(0), 0, 0), false));
+    }
+    assert_eq!(copy(&["--ignore=f1"]).0 .0, Some(0));
+    assert_eq!(copy(&[]), ((Some(1), 1, 0), true));
+    // Without going by the time, others are needed as well.
     write(&t.path("src/d1/f1"), b"once more");
     assert_eq!(copy(&["--compare", "hash"]).0 .0, Some(0));
     // `rsync` can name the file itself, there or not.
@@ -368,11 +376,111 @@ fn what_a_copy_leaves_out_does_not_come_along() {
         assert_eq!(fs::read_to_string(windows).is_ok(), scanned, "{option}");
         let expected = scanned.then_some(sent);
         assert_eq!(counts(&t), (expected, copied.len(), 0), "{option}");
-        for name in ["file", "other.tmp"] {
-            let there = t.path("dst/tree").join(name).exists();
-            assert_eq!(there, copied.contains(&name), "{option}");
+        for (name, contents) in [("file", b"file" as &[u8]), ("other.tmp", b"other")] {
+            let expected = copied.contains(&name).then(|| contents.to_vec());
+            let there = fs::read(t.path("dst/tree").join(name)).ok();
+            assert_eq!(there, expected, "{option}");
         }
     }
+}
+
+/// Several links of a file are one file with `-H`, and nothing is needed of files
+/// that have the same size if only that counts.
+#[test]
+fn no_contents_come_twice_or_in_vain() {
+    let t = Tmp::new();
+    write(&t.path("src/a/first"), &prng(5000, 1));
+    for i in 0..5 {
+        fs::hard_link(t.path("src/a/first"), t.path(&format!("src/a/link{i}"))).unwrap();
+    }
+    fs::create_dir(t.path("src/b")).unwrap();
+    fs::hard_link(t.path("src/a/first"), t.path("src/b/link")).unwrap();
+    write(&t.path("src/b/other"), b"other");
+    write(&t.path("dst/kept"), b"kept");
+    let [a, b] = ["a", "b"].map(|name| format!("host:{}", t.s(&format!("src/{name}"))));
+    let args = ["rsync", "-aH", "--syq-no-tcp", &a, &b, "dst/"];
+    assert_output_ok(&pull(&t, &args, &[]));
+    assert_eq!(counts(&t), (Some(2), 2, 0));
+    let inode = |path: &str| fs::metadata(t.path(path)).unwrap().ino();
+    assert_eq!(inode("dst/a/first"), inode("dst/b/link"));
+    assert_same(&t, "src/a", "dst/a");
+    assert_same(&t, "src/b", "dst/b");
+
+    let src = t.s("src/b");
+    let args = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
+    let args = [&args[..], &["--into", "by-size", "--compare=size"]].concat();
+    for expected in [(Some(2), 2, 0), (Some(0), 0, 0)] {
+        assert_output_ok(&pull(&t, &args, &[]));
+        assert_eq!(counts(&t), expected);
+    }
+}
+
+/// Nor is a source that is left out or refused itself, or a file that is kept.
+#[test]
+fn what_a_copy_does_not_take_is_not_read() {
+    let t = Tmp::new();
+    write(&t.path("src/a.tmp"), b"ignored");
+    write(&t.path("src/file"), b"file");
+    write(&t.path("src/dir/inner"), b"inner");
+    for i in 0..5 {
+        write(&t.path(&format!("many/f{i}")), &prng(4000, i));
+    }
+    fs::create_dir(t.path("empty")).unwrap();
+    let [ignored, file, dir, many] =
+        ["src/a.tmp", "src/file", "src/dir", "many"].map(|name| t.s(name));
+    let remote = |path: &str| format!("host:{path}");
+    let (remote_file, remote_dir) = (remote(&file), remote(&dir));
+    let from = ["cp", "--from", "host", "--no-tcp"];
+    let keep = [&from[..], &["--if-exists=keep", "--srcs-in", &many]].concat();
+    let keep = [&keep[..], &["--into", "kept"]].concat();
+    assert_output_ok(&pull(&t, &keep, &[]));
+    for i in 0..5 {
+        write(&t.path(&format!("many/f{i}")), &prng(4000, 100 + i));
+    }
+    let cp = |args: &[&'static str], sources: [&String; 2]| -> Vec<String> {
+        let mut all: Vec<_> = from.iter().map(|it| it.to_string()).collect();
+        for word in args {
+            all.push(match *word {
+                "1" => sources[0].clone(),
+                "2" => sources[1].clone(),
+                word => word.to_string(),
+            });
+        }
+        all
+    };
+    let ignores = ["1", "2", "--ignore=*.tmp", "--into", "dst-0"];
+    let refuses = ["--src-non-dir", "1", "--src", "2", "--into", "dst-1"];
+    let new = ["1", "--into-new", "empty"];
+    let skips = [
+        "rsync",
+        "-t",
+        "--syq-no-tcp",
+        &remote_dir,
+        &remote_file,
+        "dst-2/",
+    ];
+    for (args, status, expected) in [
+        (cp(&ignores, [&ignored, &file]), true, (None, 0, 1)),
+        (cp(&refuses, [&dir, &file]), false, (None, 0, 0)),
+        (cp(&new, [&file, &file]), false, (None, 0, 0)),
+        (skips.map(String::from).to_vec(), true, (Some(1), 1, 0)),
+        (
+            keep.iter().map(|it| it.to_string()).collect(),
+            true,
+            (Some(0), 0, 0),
+        ),
+    ] {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let output = pull(&t, &args, &[]);
+        assert_eq!(output.status.success(), status, "{args:?}: {output:?}");
+        assert_eq!(counts(&t), expected, "{args:?}");
+    }
+    for copied in ["dst-0", "dst-2"] {
+        let names: Vec<_> = fs::read_dir(t.path(copied)).unwrap().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert_eq!(read(&t.path(copied).join("file")), b"file");
+    }
+    assert_eq!(read(&t.path("kept/f0")), prng(4000, 0));
 }
 
 /// Whoever copies such a file, for whatever reason, gets that and no other.
@@ -410,6 +518,16 @@ fn a_copy_of_the_memory_itself_is_left_alone() {
         let copied = read(&t.path("cache/syq/last-listings"));
         assert_eq!(copied, b"theirs", "{all:?}");
     }
+    // So does whoever copies a link of that name.
+    write(&t.path("links/other"), b"other");
+    std::os::unix::fs::symlink("other", t.path("links/last-listings")).unwrap();
+    let names = ["last-listings", "other"]
+        .map(|name| format!("host:{}", t.s("links").clone() + "/" + name));
+    let args = ["rsync", "-a", "--syq-no-tcp", &*names[0], &*names[1], &*syq];
+    assert_output_ok(&pull(&t, &args, &[]));
+    let link = fs::read_link(t.path("cache/syq/last-listings")).unwrap();
+    assert_eq!(link, Path::new("other"));
+    fs::remove_file(t.path("cache/syq/last-listings")).unwrap();
     // Its directory is as it was copied as well, or is not there.
     let cache = format!("{cache}/");
     let from = format!("host:{tree}/");

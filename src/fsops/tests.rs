@@ -526,6 +526,8 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         bytes,
         since: None,
         largest: u64::MAX,
+        only_sources: false,
+        one_link: false,
     };
     let listed: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
     let files = worker.read_listed(&listed, &wanted(100)).unwrap();
@@ -576,6 +578,8 @@ fn only_files_with_a_later_change_are_read_ahead() {
             bytes,
             since,
             largest,
+            only_sources: false,
+            one_link: false,
         };
         let files: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
         let files = worker.read_listed(&files, &wanted).unwrap();

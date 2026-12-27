@@ -333,18 +333,18 @@ pub trait Conn: Send {
     fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
-    /// Start the scans of all sources that a request before registers, unless one is a directory and the caller `refuses_directory`.
-    /// Only a single one can be followed. Once they are registered the caller
-    /// says which sources they are (`registered_scans_are_of`) and scans them
-    /// next, in this order, or abandons the connection. The scans put the
-    /// contents that it asks for along with that where it is told. A connection
-    /// that cannot does nothing.
+    /// Start the scans of all sources that a request before registers. Each comes
+    /// with whether the caller refuses it if it is a directory: then none is
+    /// scanned. Only a single one can be followed. Once they are registered the
+    /// caller says which sources they are (`registered_scans_are_of`) and scans them
+    /// next, in this order, or abandons the connection. The scans put the contents
+    /// that it asks for along with that where it is told. A connection that cannot
+    /// does nothing.
     fn scan_registered(
         &mut self,
-        _roots: Vec<PathBytes>,
+        _roots: Vec<(PathBytes, bool)>,
         _follow_root: bool,
         _ignore: &[String],
-        _refuses_directory: bool,
         _contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         Ok(())
@@ -2340,10 +2340,9 @@ impl Conn for RemoteConn {
     }
     fn scan_registered(
         &mut self,
-        roots: Vec<PathBytes>,
+        roots: Vec<(PathBytes, bool)>,
         follow_root: bool,
         ignore: &[String],
-        refuses_directory: bool,
         contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         let (wanted, contents) = contents.unzip();
@@ -2359,10 +2358,9 @@ impl Conn for RemoteConn {
             roots: roots.clone(),
             follow_root,
             ignore: ignore.to_vec(),
-            refuses_directory,
             contents: wanted,
         })?;
-        let scans = roots.into_iter().map(|root| QueuedScan {
+        let scans = roots.into_iter().map(|(root, _)| QueuedScan {
             root,
             source: None,
             follow_root,
@@ -2391,6 +2389,7 @@ impl Conn for RemoteConn {
         let reply = self.receive_response()?;
         if let Response::Err(error) = reply.value {
             self.deferred.scans.clear();
+            self.deferred.contents = None;
             bail!("{}: scan: {error}", self.label);
         }
         self.deferred.scan_reply = Some(reply);
@@ -2566,7 +2565,8 @@ impl Conn for RemoteConn {
                     let awaited = self.deferred.contents.take().unwrap();
                     let bytes = files.iter().map(|(.., it)| it.bytes_with_attributes());
                     anyhow::ensure!(
-                        bytes.sum::<u64>() <= awaited.bytes,
+                        files.len() <= crate::fsops::LISTED_FILES
+                            && bytes.sum::<u64>() <= awaited.bytes,
                         "{}: remote scan sent more contents than it was asked for",
                         self.label
                     );
@@ -2588,6 +2588,7 @@ impl Conn for RemoteConn {
                 Response::Err(e) => {
                     // It ends the others that were queued as well.
                     self.deferred.scans.clear();
+                    self.deferred.contents = None;
                     bail!("{}: scan: {e}", self.label)
                 }
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),

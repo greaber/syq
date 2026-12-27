@@ -9,7 +9,7 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// The most files that are read as they are listed (`FsOps::read_listed`),
 /// which a receiver would have copied with one worker, and how long that may
 /// delay the listing. Several workers read faster where it takes this long.
-const LISTED_FILES: usize = 128;
+pub(crate) const LISTED_FILES: usize = 128;
 const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
 
 impl ContentsAhead {
@@ -17,6 +17,7 @@ impl ContentsAhead {
     pub(crate) fn includes(&self, entry: &Entry) -> bool {
         entry.kind == Kind::File
             && entry.size <= self.largest
+            && (entry.path.is_empty() || !self.only_sources)
             && self.since < Some((entry.ctime, entry.ctime_nsec))
     }
 
