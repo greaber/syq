@@ -133,7 +133,7 @@ impl HttpConnector for Connector {
                 .map_err(|e| ConnectorError::user(e.into()))?;
             let queue = queue.filter(|_| bulk::eligible(&request, pool));
             let _ticket = queue.as_ref().map(bulk::Queue::enter);
-            if let Some(queue) = queue.filter(bulk::Queue::busy) {
+            if let Some(queue) = queue.as_ref().filter(|queue| queue.busy()) {
                 return queue.submit(request, pool).await;
             }
             let (mut parts, body) = request.into_parts();

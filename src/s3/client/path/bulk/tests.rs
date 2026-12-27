@@ -225,6 +225,105 @@ fn short_bodies_and_callback_ranges_are_eligible_but_fresh_retries_are_not() {
     assert!(!eligible(&request, Pool::Small));
 }
 
+#[test]
+fn grouping_only_accepts_a_short_whole_object_or_the_first_callback_read() {
+    let url = "https://objects.example/bucket/file";
+    let get = |range| {
+        Request::get(url)
+            .header(header::RANGE, range)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    assert!(!eligible(&get("bytes=0-4095"), Pool::Small));
+    for range in ["bytes=0-", "bytes=0-16384", "bytes=1-9", "bytes=0-2,3-4"] {
+        assert!(!eligible(&get(range), Pool::Callback), "{range}");
+    }
+    let mut get = get("bytes=0-4095");
+    get.headers_mut()
+        .append(header::RANGE, "bytes=0-4095".parse().unwrap());
+    assert!(!eligible(&get, Pool::Callback));
+    for field in [
+        "connection",
+        "transfer-encoding",
+        "x-amz-copy-source",
+        "expect",
+        "trailer",
+    ] {
+        let mut req = put(url);
+        req.headers_mut().insert(field, "x".parse().unwrap());
+        assert!(!eligible(&req, Pool::Small), "{field}");
+    }
+    assert!(!eligible(
+        &put(&format!("{url}?partNumber=2&uploadId=opaque")),
+        Pool::Small
+    ));
+}
+
+#[tokio::test]
+async fn cancelled_waiters_do_not_collect_uploads_or_queue_a_group() {
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let room = queue.0.grouped.acquire_many(CAPACITY as u32).await.unwrap();
+    let mut call = Box::pin(queue.submit(put("https://objects.example/bucket/file"), Pool::Small));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    assert!(queue.0.pending.lock().unwrap().is_none());
+    drop(call);
+    drop(room);
+    assert_eq!(queue.0.grouped.available_permits(), CAPACITY);
+    assert!(streams.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
+    let (client, mut streams) = link().await;
+    let connector = Connector {
+        queue: Some(Queue::new(client.clone())),
+        channel: client,
+    };
+    let mut uploads = Vec::new();
+    // Poll each future once before yielding. This also covers the switch
+    // from ordinary streams when the link has several requests pending.
+    for i in 0..8 + COUNT + 2 {
+        let req =
+            HttpRequest::try_from(put(&format!("https://objects.example/bucket/{i}"))).unwrap();
+        let mut upload = Box::pin(transport::whole_object(4096, async {
+            connector.call(req).await
+        }));
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        uploads.push(upload);
+    }
+    let mut lengths = Vec::new();
+    let mut ordinary = 0;
+    for _ in 0..10 {
+        let (request, mut response) = streams.recv().await.unwrap();
+        if request.method() == METHOD {
+            let mut input = request.into_body();
+            let data = wire::Reader::default()
+                .next(&mut input, wire::REQUEST)
+                .await
+                .unwrap()
+                .unwrap();
+            let commands: Vec<wire::Command<'_>> = wire::unpack(&data).unwrap();
+            assert!(commands.iter().all(|c| c.put && c.data.len() == 4096));
+            lengths.push(commands.len());
+            response.send_reset(PROVIDER_TIMEOUT.into());
+        } else {
+            assert_eq!(request.method(), Method::PUT);
+            ordinary += 1;
+            response.send_reset(PROVIDER_TIMEOUT.into());
+        }
+    }
+    lengths.sort_unstable();
+    assert_eq!(lengths, [2, COUNT]);
+    assert_eq!(ordinary, 8);
+    for upload in uploads {
+        let Err(error) = upload.await else {
+            panic!("unexpected success")
+        };
+        assert!(error.is_timeout(), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
     // Drive the helper half explicitly. Send all of one request's initial

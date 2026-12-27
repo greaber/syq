@@ -9,7 +9,7 @@ use super::*;
 use anyhow::ensure;
 use http::{header, Method, Request};
 use std::sync::atomic::AtomicUsize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub(super) use provider::serve;
 pub(super) const METHOD: &str = "SYQ-BATCH";
@@ -28,7 +28,7 @@ pub(super) struct Queue(Arc<Shared>);
 struct Shared {
     channel: SendRequest<Bytes>,
     waiting: AtomicUsize,
-    grouped: tokio::sync::Semaphore,
+    grouped: Arc<Semaphore>,
     pending: Mutex<Option<Group>>,
 }
 
@@ -38,10 +38,10 @@ impl std::fmt::Debug for Queue {
     }
 }
 
-pub(super) struct Ticket(Queue);
-impl Drop for Ticket {
+pub(super) struct Ticket<'a>(&'a AtomicUsize);
+impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        self.0 .0.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -102,6 +102,7 @@ struct Group {
     calls: Vec<Call>,
     control: mpsc::UnboundedSender<u8>,
     updates: mpsc::UnboundedReceiver<u8>,
+    room: OwnedSemaphorePermit,
 }
 
 struct Cancel {
@@ -121,14 +122,14 @@ impl Queue {
         Self(Arc::new(Shared {
             channel,
             waiting: AtomicUsize::new(0),
-            grouped: tokio::sync::Semaphore::new(CAPACITY),
+            grouped: Arc::new(Semaphore::new(CAPACITY)),
             pending: Mutex::new(None),
         }))
     }
 
-    pub(super) fn enter(&self) -> Ticket {
+    pub(super) fn enter(&self) -> Ticket<'_> {
         self.0.waiting.fetch_add(1, Ordering::Relaxed);
-        Ticket(self.clone())
+        Ticket(&self.0.waiting)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -140,6 +141,10 @@ impl Queue {
         request: Request<SdkBody>,
         pool: Pool,
     ) -> Result<HttpResponse, ConnectorError> {
+        // Wait inside the caller's future, before collecting a body. A
+        // cancelled waiter leaves neither a buffered PUT nor a detached
+        // task behind. Keep its place through any replies still in flight.
+        let room = self.0.grouped.clone().acquire_owned().await.unwrap();
         let (parts, body) = request.into_parts();
         let data = http_body_util::Limited::new(body, SHORT)
             .collect()
@@ -157,11 +162,14 @@ impl Queue {
             ));
         }
         let (answer, response) = oneshot::channel();
-        let mut cancel = self.push(Call {
-            request,
-            pool,
-            answer,
-        });
+        let mut cancel = self.push(
+            room,
+            Call {
+                request,
+                pool,
+                answer,
+            },
+        );
         let result = response
             .await
             .map_err(|_| Permanent::connector("the storage data path closed"))?;
@@ -170,16 +178,23 @@ impl Queue {
         HttpResponse::try_from(result?).map_err(|e| ConnectorError::other(e.into(), None))
     }
 
-    fn push(&self, call: Call) -> Cancel {
+    fn push(&self, room: OwnedSemaphorePermit, call: Call) -> Cancel {
         let mut pending = self.0.pending.lock().unwrap();
-        let group = pending.get_or_insert_with(|| {
-            let (control, updates) = mpsc::unbounded_channel();
-            Group {
-                calls: Vec::new(),
-                control,
-                updates,
+        let group = match pending.as_mut() {
+            Some(group) => {
+                group.room.merge(room);
+                group
             }
-        });
+            None => {
+                let (control, updates) = mpsc::unbounded_channel();
+                pending.insert(Group {
+                    calls: Vec::new(),
+                    control,
+                    updates,
+                    room,
+                })
+            }
+        };
         let cancel = Cancel {
             id: group.calls.len() as u8,
             control: group.control.clone(),
@@ -198,13 +213,13 @@ impl Queue {
                         .unwrap()
                         .take_if(|g| g.control.same_channel(&control));
                     if let Some(group) = group {
-                        group.run(queue).await;
+                        group.run(queue.0.channel.clone()).await;
                     }
                 });
             }
             COUNT => {
                 let group = pending.take().unwrap();
-                tokio::spawn(group.run(self.clone()));
+                tokio::spawn(group.run(self.0.channel.clone()));
             }
             _ => {}
         }
@@ -246,14 +261,7 @@ impl Group {
         wire::pack(&commands, wire::REQUEST).map(Some)
     }
 
-    async fn run(self, queue: Queue) {
-        let _slots = queue
-            .0
-            .grouped
-            .acquire_many(self.calls.len() as u32)
-            .await
-            .unwrap();
-        let channel = queue.0.channel.clone();
+    async fn run(self, channel: SendRequest<Bytes>) {
         // No diagnostics here: commands can contain signed URLs.
         let Ok(mut channel) = channel.ready().await else {
             return;
@@ -274,6 +282,7 @@ impl Group {
             calls,
             control,
             mut updates,
+            room: _room,
         } = self;
         let send = async {
             mux::send(&mut sender, bytes, false).await?;
