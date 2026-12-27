@@ -186,7 +186,12 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     file_upload,
                 )?;
                 if file_upload {
-                    sessions.check_directory(args, expected)?;
+                    // Keep even serial uploads with the ordinary files. When
+                    // there is no directory to pin or create, inspect the
+                    // operator path as given (e.g. new/.).
+                    let present = sessions.check_directory(args, expected)?;
+                    let can_create = !args.dry_run && !args.existing;
+                    sessions.use_mixed_directory = present || can_create;
                 }
             }
             let callbacks = Callbacks {
@@ -584,6 +589,7 @@ fn open_files(live: usize, others: usize, objects: usize) -> usize {
 
 #[derive(Default)]
 struct Sessions {
+    use_mixed_directory: bool,
     object_window: usize,
     prepared: std::sync::Mutex<
         std::collections::HashMap<u64, Result<crate::s3::stream::Prepared, String>>,
@@ -695,7 +701,9 @@ impl Sessions {
         }
         Ok(())
     }
-    fn check_directory(&self, args: &Args, expected: Option<(u64, u64)>) -> Result<()> {
+
+    /// Return whether the receiver could pin the directory itself.
+    fn check_directory(&self, args: &Args, expected: Option<(u64, u64)>) -> Result<bool> {
         let destination = args.native.locations.last().unwrap();
         let session = &self.files[&identity(destination)];
         let existence = args.native.target_existence;
@@ -717,7 +725,7 @@ impl Sessions {
         };
         if let Some(expected) = expected {
             ensure!(
-                anchor.map(|d| (d.dev, d.ino)) == Some(expected),
+                anchor.as_ref().map(|d| (d.dev, d.ino)) == Some(expected),
                 "mapping destination directory changed during the copy"
             );
         } else {
@@ -726,7 +734,7 @@ impl Sessions {
                 "destination container already exists"
             );
         }
-        Ok(())
+        Ok(anchor.is_some())
     }
 
     async fn prepare_storage(&self, args: &Args, entries: &[Entry], pipeline: bool) -> Result<()> {
@@ -854,7 +862,8 @@ impl Sessions {
                 .or(args.native.source_cwd.as_deref())
         };
         let mut location = location.clone();
-        let in_mapping = upload && payload.batched() && !stored(&location);
+        let in_mapping =
+            upload && (payload.batched() || self.use_mixed_directory) && !stored(&location);
         location.path = if in_mapping || (!upload && args.native.source_root.is_some()) {
             path.to_vec()
         } else {
