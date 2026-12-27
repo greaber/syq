@@ -1207,6 +1207,8 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
 #[test]
 fn a_queue_is_not_taken_for_waiting_for_a_turn() {
     for (megabits, times, copies, cubic) in [
+        // Each packet takes 6 ms.
+        (2.0, (10, 100), 2, 0),
         (10.0, (12, 100), 2, 0),
         (100.0, (10, 100), 3, 0),
         (50.0, (20, 80), 1, 4),
@@ -1528,25 +1530,46 @@ fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
     check_slower_path(100.0, 10.0, 1.0, 150);
 }
 
-/// Nor while packets wait for their turn.
-#[test]
-fn a_path_that_becomes_much_slower_is_not_flooded_while_packets_wait() {
-    let shares: Vec<Shares> = std::thread::scope(|scope| {
+/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
+fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+    std::thread::scope(|scope| {
         let runs = (0..16).map(|seed| {
-            let mut crowd = falls(300.0, 20.0, 4.0, 20);
-            (crowd.there.turns, crowd.back.turns) = (100 * MILLISECOND, 100 * MILLISECOND);
+            let mut crowd = crowd.clone();
+            (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
             crowd.seed += seed;
             scope.spawn(|| crowd.run())
         });
         let runs: Vec<_> = runs.collect();
         runs.into_iter().map(|run| run.join().unwrap()).collect()
-    });
+    })
+}
+
+/// Nor while packets wait for their turn.
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_while_packets_wait() {
+    let shares = run_with_waits(&falls(300.0, 20.0, 4.0, 20), 100);
     for shares in &shares {
         let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
         assert!(dropped < 2.0, "{dropped:.1} MB dropped");
     }
     let used = mean(shares.iter().map(|shares| shares.copies[0])) / 20.0;
     assert!(used > 0.8, "{used:.2} of the path");
+}
+
+/// What had to wait arrives together, and must not pass for what the path carries.
+#[test]
+fn an_outage_does_not_flood_a_path_while_packets_wait() {
+    let mut crowd = falls(300.0, 300.0, 4.0, 20);
+    crowd.there.outage = Some((9400 * MILLISECOND, 10 * SECOND));
+    crowd.back.outage = crowd.there.outage;
+    (crowd.counted, crowd.time) = (10 * SECOND, 12 * SECOND);
+    let shares = run_with_waits(&crowd, 20);
+    for shares in &shares {
+        let dropped = shares.dropped * shares.offered / 8.0 * 2.0;
+        assert!(dropped < 2.0, "{dropped:.1} MB dropped");
+    }
+    let used = mean(shares.iter().map(|shares| shares.copies[0])) / 300.0;
+    assert!(used > 0.6, "{used:.2} of the path");
 }
 
 /// A network that limits what a copy sends to a small part of what the link

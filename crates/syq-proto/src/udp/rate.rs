@@ -527,6 +527,10 @@ impl Controller {
     }
 
     fn start_rate(&self, measured: f64) -> f64 {
+        if self.takes_turns() {
+            // What is measured may be too much already.
+            return 2.0 * measured;
+        }
         let first = self.first_rate();
         let leap = if measured > 2.0 * first {
             LEAP
@@ -577,7 +581,8 @@ impl Controller {
         };
         let in_time = |time: Time| self.rate() * time as f64 / SECOND as f64;
         let mut slack = in_time(BUNCH_TIME);
-        if self.takes_turns() || self.waits(self.waited_at[1]) {
+        let bunched = self.waited_at.iter().any(|at| self.waits(*at));
+        if bunched && self.phase != Phase::Start {
             // Both can wait for so long.
             slack = slack.max(2.0 * self.bunches.most().min(in_time(MOST_BUNCHED)));
         }
@@ -881,10 +886,14 @@ impl Controller {
         self.arrived_at = self.arrived_at.max(ack.arrival);
         let trip = ack.arrival.wrapping_sub(at) as i64;
         self.trip.add(now, trip);
-        // Waits that are short for this path do no harm.
+        // Waits that are short for this path do no harm. Where it is slow, a few packets take as
+        // long.
+        let few = 4.0 * PACKET as f64 / self.measured_rate().max(MIN_RATE);
         let much = BUNCH_TIME.max(self.min_round_trip / 4);
+        let much = much.max((few * SECOND as f64) as Time);
         self.turns[0].add(at, trip, much);
-        self.turns[1].add(ack.arrival, round_trip as i64 - trip, much);
+        let back = (round_trip as i64).wrapping_sub(trip);
+        self.turns[1].add(ack.arrival, back, much);
         if let Some(tally) = self.tallies.iter_mut().rev().find(|t| t.since <= at) {
             tally.trip = Some(tally.trip.map_or(trip, |shortest| shortest.min(trip)));
         }
@@ -1033,7 +1042,9 @@ impl Controller {
     /// Before that, some connections' data could count as having arrived
     /// later than it did.
     pub(super) fn caught_up(&mut self) {
-        if !std::mem::take(&mut self.arrivals_due) {
+        // Those that waited for their turn arrive together, so over a short time they seem to
+        // come at a multiple of the rate.
+        if !std::mem::take(&mut self.arrivals_due) || self.takes_turns() {
             return;
         }
         // Growing waits a round trip for every step already. Do not wait
@@ -1559,7 +1570,9 @@ struct Bunches {
 impl Bunches {
     fn add(&mut self, round: u64, now: Time, delivered: u64, rate: f64) {
         let explained = |since: Time| rate * (now - since) as f64 / SECOND as f64;
-        if (self.delivered - self.before) as f64 <= explained(self.since) {
+        // If the rate has fallen since, it would never explain what came before.
+        let is_old = now >= self.since + MOST_BUNCHED;
+        if is_old || (self.delivered - self.before) as f64 <= explained(self.since) {
             (self.since, self.before) = (now, self.delivered);
         }
         self.delivered = delivered;
@@ -1727,7 +1740,8 @@ impl ShortestTrip {
     }
 
     fn begin_round(&mut self, now: Time) {
-        self.rounds = [None, self.rounds[0].or(self.rounds[1])];
+        let is_old = now >= self.since + 2 * LOOK_TIME;
+        self.rounds = [None, self.rounds[0].filter(|_| !is_old)];
         self.since = now;
     }
 
@@ -1918,11 +1932,31 @@ mod tests {
         let mut delivered = 1500;
         bunches.add(0, 0, delivered, 1.25e6);
         // As much as the path carries, but all of it every 20 ms.
-        for at in 1..20 {
+        for at in 1..5 {
             delivered += 25_000;
             bunches.add(0, at * 20 * MILLISECOND, delivered, 1.25e6);
         }
         assert_eq!(bunches.most(), 25_000.0);
+        // Then the path becomes slower, and what it carries comes evenly.
+        for at in 0..200 {
+            delivered += 500;
+            bunches.add(at / 5, (100 + at) * MILLISECOND, delivered, 5e5);
+        }
+        assert!(bunches.most() < 5000.0, "{}", bunches.most());
+    }
+
+    #[test]
+    fn the_quickest_trips_count_for_a_moment() {
+        let mut trips = ShortestTrip::default();
+        let queues = [(0, 10), (150, 90), (300, 90), (450, 90), (600, 90)].map(|(at, trip)| {
+            trips.add(at * MILLISECOND, trip * MILLISECOND as i64);
+            trips.queue_in_rounds() / MILLISECOND
+        });
+        assert_eq!(queues, [0, 0, 0, 0, 80]);
+        // Nothing arrives for a while, as if the path became much slower.
+        trips.add(700 * MILLISECOND, 10 * MILLISECOND as i64);
+        trips.add(1200 * MILLISECOND, 500 * MILLISECOND as i64);
+        assert_eq!(trips.queue_in_rounds(), 490 * MILLISECOND);
     }
 
     #[test]
