@@ -12,7 +12,7 @@ impl Slot {
         &mut self,
         id: u8,
         reply: Reply<'_>,
-        control: &mpsc::UnboundedSender<u8>,
+        control: &mpsc::UnboundedSender<Update>,
         headers: &mut wire::Template,
     ) -> Result<()> {
         match (std::mem::replace(self, Slot::Closed), reply) {
@@ -40,9 +40,8 @@ impl Slot {
                     ensure!(data.len() <= SHORT);
                     SdkBody::from(Bytes::copy_from_slice(data))
                 } else {
-                    let writer = Writer::default();
-                    let shared = writer.shared.clone();
-                    *self = Self::Reading(writer);
+                    let shared = Arc::new(Mutex::new(Buffer::default()));
+                    *self = Self::Reading(Writer(Arc::downgrade(&shared)));
                     SdkBody::from_body_1_x(Download {
                         shared,
                         consumed: 0,
@@ -73,7 +72,7 @@ impl Slot {
 
 pub(super) async fn responses(
     calls: Vec<Call>,
-    control: mpsc::UnboundedSender<u8>,
+    control: mpsc::UnboundedSender<Update>,
     response: h2::client::ResponseFuture,
 ) -> Result<()> {
     let mut slots: Vec<_> = calls
@@ -89,7 +88,18 @@ pub(super) async fn responses(
             let slot = slots
                 .get_mut(id as usize)
                 .context("invalid storage response number")?;
+            let finished = matches!(
+                reply,
+                Reply::Head {
+                    complete: Some(_),
+                    ..
+                } | Reply::End
+                    | Reply::Reset(_)
+            );
             slot.apply(id, reply, &control, &mut headers)?;
+            if finished {
+                let _ = control.send(Update::Finished(id));
+            }
         }
         anyhow::Ok(())
     }
@@ -125,14 +135,16 @@ struct Buffer {
     reader: Option<Waker>,
 }
 
-#[derive(Default)]
-struct Writer {
-    shared: Arc<Mutex<Buffer>>,
-}
+// Only the reader owns the buffer. A cancelled download releases its
+// queued bytes even if a sibling keeps the group alive.
+struct Writer(std::sync::Weak<Mutex<Buffer>>);
 
 impl Writer {
     fn push(&mut self, reply: Reply<'_>) -> Result<bool> {
-        let mut buf = self.shared.lock().unwrap();
+        let Some(shared) = self.0.upgrade() else {
+            return Ok(false);
+        };
+        let mut buf = shared.lock().unwrap();
         match reply {
             Reply::Data(bytes) if buf.trailers.is_none() => {
                 ensure!(bytes.len() <= SHORT && buf.bytes.len() + bytes.len() <= WINDOW);
@@ -158,7 +170,10 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        let mut buf = self.shared.lock().unwrap();
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        let mut buf = shared.lock().unwrap();
         // An interrupted stream must never look like a clean EOF.
         buf.end.get_or_insert(false);
         let reader = buf.reader.take();
@@ -194,7 +209,7 @@ impl Body for Download {
             this.consumed += n;
             if this.consumed >= SHORT {
                 this.consumed -= SHORT;
-                let _ = cancel.control.send(cancel.id | wire::CREDIT);
+                let _ = cancel.control.send(Update::Credit(cancel.id));
             }
             return Poll::Ready(Some(Ok(Frame::data(bytes))));
         }
@@ -202,17 +217,13 @@ impl Body for Download {
             buf.reader = Some(cx.waker().clone());
             return Poll::Pending;
         };
-        // Some readers treat trailers as EOF. Only expose them after End.
-        if complete {
-            if let Some(fields) = buf.trailers.take() {
-                return Poll::Ready(Some(Ok(Frame::trailers(fields))));
-            }
-        }
+        let trailers = buf.trailers.take();
         drop(buf);
         let mut cancel = this.cancel.take().unwrap();
         if complete {
+            // The SDK treats trailers as EOF and may never poll again.
             cancel.disarm();
-            Poll::Ready(None)
+            Poll::Ready(trailers.map(|fields| Ok(Frame::trailers(fields))))
         } else {
             Poll::Ready(Some(Err(std::io::Error::other(
                 "storage response interrupted",
@@ -223,4 +234,24 @@ impl Body for Download {
     fn is_end_stream(&self) -> bool {
         self.cancel.is_none()
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn the_sdk_can_finish_at_trailers_without_withdrawing_the_request() {
+    let (control, mut updates) = mpsc::unbounded_channel();
+    let mut fields = http::HeaderMap::new();
+    fields.insert("x-result", "ok".parse().unwrap());
+    let body = SdkBody::from_body_1_x(Download {
+        shared: Arc::new(Mutex::new(Buffer {
+            trailers: Some(fields),
+            end: Some(true),
+            ..Buffer::default()
+        })),
+        consumed: 0,
+        cancel: Some(Cancel { id: 0, control }),
+    });
+    let bytes = aws_smithy_types::byte_stream::ByteStream::new(body);
+    assert!(bytes.collect().await.unwrap().into_bytes().is_empty());
+    assert!(updates.recv().await.is_none());
 }

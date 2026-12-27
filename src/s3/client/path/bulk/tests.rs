@@ -869,8 +869,13 @@ async fn successful_neighbors_keep_their_own_headers_and_bodies() {
     assert!(streams.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
+enum LastCall {
+    Cancel,
+    FinishFirst,
+    FinishLast,
+}
+
+async fn withdraw_without_credit(last: LastCall) {
     let (client, mut streams) = link().await;
     let queue = Queue::new(client);
     let mut pending = Vec::new();
@@ -880,7 +885,7 @@ async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
         assert!(futures_util::poll!(&mut call).is_pending());
         pending.push(call);
     }
-    let (request, _response) = streams.recv().await.unwrap();
+    let (request, mut response) = streams.recv().await.unwrap();
     let mut input = request.into_body();
     let mut data = input.data().await.unwrap().unwrap().to_vec();
     let end = 5 + u32::from_be_bytes(*data.first_chunk::<4>().unwrap()) as usize;
@@ -898,11 +903,77 @@ async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
         data.extend_from_slice(&input.data().await.unwrap().unwrap());
     }
     assert_eq!(data.last(), Some(&wire::START));
-    drop(pending.remove(0));
-    tokio::task::yield_now().await;
-    drop(pending);
-    let reset = input.data().await.unwrap().unwrap_err();
+    let mut output = response
+        .send_response(http::Response::new(()), false)
+        .unwrap();
+    let first = pending.remove(0);
+    let late = matches!(last, LastCall::FinishLast);
+    let finish = async {
+        let fields = http::HeaderMap::new();
+        if late {
+            // A withdrawn request may still get a reply. Counting this
+            // twice would cut off the response for the one remaining call.
+            let reset = wire::Reply::Reset(h2::Reason::CANCEL.into());
+            output
+                .send_data(wire::pack(&(1_u8, reset), wire::REPLY).unwrap(), false)
+                .unwrap();
+        }
+        let reply = wire::Reply::Head {
+            status: 200,
+            fields: (&fields).into(),
+            complete: (!late).then(|| serde_bytes::Bytes::new(&[])),
+        };
+        output
+            .send_data(wire::pack(&(0_u8, reply), wire::REPLY).unwrap(), false)
+            .unwrap();
+        let body = first.await.unwrap().try_into_http1x().unwrap().into_body();
+        if late {
+            output
+                .send_data(
+                    wire::pack(&(0_u8, wire::Reply::End), wire::REPLY).unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        assert!(body.collect().await.unwrap().to_bytes().is_empty());
+    };
+    match last {
+        LastCall::Cancel => {
+            drop(finish);
+            tokio::task::yield_now().await;
+            drop(pending);
+        }
+        LastCall::FinishFirst => {
+            finish.await;
+            drop(pending);
+        }
+        LastCall::FinishLast => {
+            drop(pending);
+            tokio::task::yield_now().await;
+            finish.await;
+        }
+    }
+    let reset = tokio::time::timeout(std::time::Duration::from_secs(3), input.data())
+        .await
+        .expect("reset must not wait for HTTP/2 credit")
+        .unwrap()
+        .unwrap_err();
     assert_eq!(reset.reason(), Some(h2::Reason::CANCEL));
+}
+
+#[tokio::test]
+async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
+    withdraw_without_credit(LastCall::Cancel).await;
+}
+
+#[tokio::test]
+async fn withdrawing_the_remaining_calls_after_a_reply_resets_a_stalled_stream() {
+    withdraw_without_credit(LastCall::FinishFirst).await;
+}
+
+#[tokio::test]
+async fn the_last_reply_after_withdrawals_resets_a_stalled_stream() {
+    withdraw_without_credit(LastCall::FinishLast).await;
 }
 
 #[tokio::test]

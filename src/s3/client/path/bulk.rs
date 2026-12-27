@@ -115,19 +115,26 @@ struct Call {
 struct Group {
     calls: Vec<Call>,
     bytes: usize,
-    control: mpsc::UnboundedSender<u8>,
-    updates: mpsc::UnboundedReceiver<u8>,
+    control: mpsc::UnboundedSender<Update>,
+    updates: mpsc::UnboundedReceiver<Update>,
     room: OwnedSemaphorePermit,
+}
+
+// These messages are local. Only withdrawals and credit cross the wire.
+enum Update {
+    Withdraw(u8),
+    Finished(u8),
+    Credit(u8),
 }
 
 struct Cancel {
     id: u8,
-    control: mpsc::UnboundedSender<u8>,
+    control: mpsc::UnboundedSender<Update>,
 }
 impl Drop for Cancel {
     fn drop(&mut self) {
         if self.id < COUNT as u8 {
-            let _ = self.control.send(self.id);
+            let _ = self.control.send(Update::Withdraw(self.id));
         }
     }
 }
@@ -358,11 +365,12 @@ impl Group {
 async fn transmit(
     sender: &mut SendStream<Bytes>,
     mut packet: BytesMut,
-    updates: &mut mpsc::UnboundedReceiver<u8>,
+    updates: &mut mpsc::UnboundedReceiver<Update>,
     mut live: usize,
 ) -> Result<()> {
     let mut dispatched = false;
-    let mut withdrawn = [false; COUNT];
+    let mut finished = [false; COUNT];
+    let mut abandoned = false;
     packet.extend_from_slice(&[wire::START]);
     loop {
         // try_recv cannot spuriously report an empty queue, even with
@@ -381,27 +389,42 @@ async fn transmit(
                 }
             }
         } else {
-            let n = packet.len().min(sender.capacity());
-            sender.send_data(packet.split_to(n).freeze(), false)?;
-            dispatched |= packet.is_empty();
+            let bytes = if packet.len() <= sender.capacity() {
+                // Release the command allocation with the last slice.
+                dispatched = true;
+                std::mem::take(&mut packet)
+            } else {
+                packet.split_to(sender.capacity())
+            };
+            sender.send_data(bytes.freeze(), false)?;
             continue;
         };
-        if update & wire::CREDIT == 0 {
-            if std::mem::replace(&mut withdrawn[update as usize], true) {
+        let id = match update {
+            Update::Credit(id) => {
+                ensure!(dispatched);
+                packet.extend_from_slice(&[id | wire::CREDIT]);
                 continue;
             }
-            live -= 1;
-            if live == 0 {
-                sender.send_reset(h2::Reason::CANCEL);
-                return Ok(());
+            Update::Withdraw(id) | Update::Finished(id) => id,
+        };
+        // A dropped reader can race with its last reply. Count each call
+        // once, regardless of which event reaches this task first.
+        if std::mem::replace(&mut finished[id as usize], true) {
+            continue;
+        }
+        live -= 1;
+        if matches!(update, Update::Withdraw(_)) {
+            abandoned = true;
+            if dispatched {
+                packet.extend_from_slice(&[id]);
+            } else {
+                packet.truncate(packet.len() - 1);
+                packet.extend_from_slice(&[id, wire::START]);
             }
         }
-        if dispatched {
-            packet.extend_from_slice(&[update]);
-        } else {
-            ensure!((update as usize) < COUNT);
-            packet.truncate(packet.len() - 1);
-            packet.extend_from_slice(&[update, wire::START]);
+        if live == 0 && abandoned {
+            sender.send_reset(h2::Reason::CANCEL);
+            return Ok(());
         }
     }
 }
