@@ -665,8 +665,10 @@ Use [`--data-via`](copy-files.md#choose-where-the-data-travels) to make
 storage requests from a server that can reach the service with low latency.
 This can help with many small files over a long-distance connection. The
 helper shares one connection to syq across many requests and can open
-multiple connections to storage. Each key still has its own request and
-each object retains its own name and contents.
+multiple connections to storage. syq can send several small reads or
+buffered uploads together over the long connection. Each object keeps
+its name and contents and still has its own request to storage.
+
 The extra login and forwarding work can make a short copy slower.
 Without a path, syq keeps its usual direct connections.
 

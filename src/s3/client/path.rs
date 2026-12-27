@@ -1,7 +1,8 @@
 //! Multiplex signed requests on one syq data path. The endpoint still
 //! uses syq's ordinary HTTP/1.1 and HTTP/2 pools to reach the provider.
-//! HTTP/2 between the two syq processes supplies independent streams,
-//! cancellation, framing, and connection and per-stream flow control.
+//! Small objects can share a stream in either direction. A group never
+//! shares credentials, outcomes or the provider's request slots.
+mod bulk;
 use super::transport::{self, Pool};
 use crate::{
     bwlimit::BandwidthLimit,
@@ -73,9 +74,11 @@ impl Gateway {
                     .take()
                     .context("storage data path already closed")?;
                 let send = mux::client(pipe).await?;
-                Ok::<_, anyhow::Error>(http_client_fn(move |_, _| {
-                    SharedHttpConnector::new(Connector(send.clone()))
-                }))
+                let connector = SharedHttpConnector::new(Connector {
+                    queue: (!self.paced).then(|| bulk::Queue::new(send.clone())),
+                    channel: send,
+                });
+                Ok::<_, anyhow::Error>(http_client_fn(move |_, _| connector.clone()))
             })
             .await
             .cloned()
@@ -83,7 +86,10 @@ impl Gateway {
 }
 
 #[derive(Clone, Debug)]
-struct Connector(SendRequest<Bytes>);
+struct Connector {
+    channel: SendRequest<Bytes>,
+    queue: Option<bulk::Queue>,
+}
 
 // Private to the exact-build link. Append our value last and remove just
 // that value before contacting storage, preserving any signed namesake.
@@ -118,36 +124,50 @@ fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
 }
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let channel = self.0.clone();
+        let channel = self.channel.clone();
+        let queue = self.queue.clone();
         let pool = Pool::current();
         HttpConnectorFuture::new(async move {
             let request = request
                 .try_into_http1x()
                 .map_err(|e| ConnectorError::user(e.into()))?;
-            let (mut parts, body) = request.into_parts();
-            // The request is already signed. No profile, service credentials,
-            // or permission to sign another request goes over the wire.
-            parts.version = http::Version::HTTP_2;
-            push_pool(&mut parts.headers, pool);
-            for (name, value) in &mut parts.headers {
-                if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
-                    value.set_sensitive(true);
-                }
+            let queue = queue.filter(|_| bulk::eligible(&request, pool));
+            let _ticket = queue.as_ref().map(bulk::Queue::enter);
+            if let Some(queue) = queue.as_ref().filter(|queue| queue.busy()) {
+                return queue.submit(request, pool).await;
             }
-            let end = body.is_end_stream();
-            let mut channel = channel.ready().await.map_err(link_error)?;
-            let (response, sender) = channel
-                .send_request(http::Request::from_parts(parts, ()), end)
-                .map_err(link_error)?;
-            let result = if end {
-                response.await.map_err(link_error)?
-            } else {
-                upload(response, body, sender).await?
-            };
-            HttpResponse::try_from(result.map(incoming))
-                .map_err(|e| ConnectorError::other(e.into(), None))
+            let result = individual(channel, request, pool).await?;
+            HttpResponse::try_from(result).map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
+}
+
+async fn individual(
+    channel: SendRequest<Bytes>,
+    request: http::Request<SdkBody>,
+    pool: Pool,
+) -> Result<http::Response<SdkBody>, ConnectorError> {
+    let (mut parts, body) = request.into_parts();
+    // The request is already signed. No profile, service credentials,
+    // or permission to sign another request goes over the wire.
+    parts.version = http::Version::HTTP_2;
+    push_pool(&mut parts.headers, pool);
+    for (name, value) in &mut parts.headers {
+        if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
+            value.set_sensitive(true);
+        }
+    }
+    let end = body.is_end_stream();
+    let mut channel = channel.ready().await.map_err(link_error)?;
+    let (response, sender) = channel
+        .send_request(http::Request::from_parts(parts, ()), end)
+        .map_err(link_error)?;
+    let result = if end {
+        response.await.map_err(link_error)?
+    } else {
+        upload(response, body, sender).await?
+    };
+    Ok(result.map(incoming))
 }
 
 async fn upload(
@@ -211,26 +231,28 @@ fn link_error(error: h2::Error) -> ConnectorError {
         // The helper session cannot be reopened midway through a copy.
         return Permanent::connector("the storage data path closed");
     }
-    match error.reason().map(u32::from) {
-        Some(ACCEPTED_EARLY) => Permanent::connector(
+    reset_error(error.reason().unwrap_or(h2::Reason::INTERNAL_ERROR))
+}
+
+fn reset_error(reason: h2::Reason) -> ConnectorError {
+    match u32::from(reason) {
+        ACCEPTED_EARLY => Permanent::connector(
             "storage accepted an upload before all of it was sent by the helper",
         ),
-        Some(PROVIDER_TLS) => {
+        PROVIDER_TLS => {
             Permanent::connector("the storage helper could not establish TLS with the service")
         }
-        Some(PROVIDER_REJECTED) => {
-            Permanent::connector("the storage helper could not send the request")
-        }
-        Some(PROVIDER_DNS) => {
+        PROVIDER_REJECTED => Permanent::connector("the storage helper could not send the request"),
+        PROVIDER_DNS => {
             ConnectorError::io("the storage helper could not resolve the service name".into())
         }
-        Some(PROVIDER_TIMEOUT) => {
+        PROVIDER_TIMEOUT => {
             ConnectorError::timeout("the storage helper timed out contacting the service".into())
         }
-        Some(PROVIDER_IO) => ConnectorError::io(
+        PROVIDER_IO => ConnectorError::io(
             "the storage helper lost its connection to the service or could not connect".into(),
         ),
-        _ if error.reason() == Some(h2::Reason::REFUSED_STREAM) => Permanent::connector(
+        _ if reason == h2::Reason::REFUSED_STREAM => Permanent::connector(
             "the storage helper refused a request outside the selected service",
         ),
         _ => ConnectorError::io("the storage helper interrupted this request".into()),
@@ -519,6 +541,153 @@ impl ProviderRequests {
     }
 }
 
+/// Both kinds of WAN stream use the same provider admission, pacing, connection
+/// pools and early-success check. Only the helper counts provider service time.
+struct Provider {
+    target: Option<Origin>,
+    limit: Option<Arc<BandwidthLimit>>,
+    room: ProviderRequests,
+    transport: transport::Transport,
+    grouped: tokio::sync::Semaphore,
+}
+
+struct Receipt {
+    // A short error response still occupies the storage connection. Hold
+    // admission until its body is done, but count only successful transfers.
+    slot: Option<tuning::Permit>,
+    transferred: Option<u64>,
+}
+
+impl Receipt {
+    fn complete(self) {
+        if let (Some(mut slot), Some(bytes)) = (self.slot, self.transferred) {
+            slot.completed(bytes);
+        }
+    }
+}
+
+impl Provider {
+    fn allows<B>(&self, request: &http::Request<B>) -> bool {
+        self.target
+            .as_ref()
+            .is_none_or(|target| target.allows(request))
+    }
+
+    async fn individual(
+        &self,
+        mut request: http::Request<SdkBody>,
+        pool: Pool,
+    ) -> Result<(http::Response<SdkBody>, Receipt)> {
+        // Waiting streams mustn't tie up the WAN receive window. Long
+        // bodies instead use the copy's own part and object admission.
+        let permit = if request.body().is_end_stream() {
+            Some(self.room.acquire().await)
+        } else if content_length(request.headers()).is_some_and(|n| n <= tuning::PATH_BUFFER) {
+            let body = std::mem::replace(request.body_mut(), SdkBody::empty());
+            let data = http_body_util::Limited::new(body, tuning::PATH_BUFFER as usize)
+                .collect()
+                .await
+                .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
+            *request.body_mut() = SdkBody::from_body_1_x(data);
+            Some(self.room.acquire().await)
+        } else {
+            None
+        };
+        self.request(request, pool, permit).await
+    }
+
+    async fn request(
+        &self,
+        request: http::Request<SdkBody>,
+        pool: Pool,
+        mut permit: Option<tuning::Permit>,
+    ) -> Result<(http::Response<SdkBody>, Receipt)> {
+        let (mut parts, body) = request.into_parts();
+        parts.version = http::Version::HTTP_11;
+        let length = content_length(&parts.headers);
+        let (body, delivered) = outgoing(paced(body, self.limit.as_ref()), length);
+        let request = HttpRequest::try_from(http::Request::from_parts(parts, body))?;
+        let attempt = async {
+            tuning::sends(request.method());
+            let send = async { self.transport.send(request, pool).await };
+            let reply = match pool {
+                Pool::Small => transport::whole_object(0, send).await,
+                Pool::Callback => transport::callback_request(true, send).await,
+                _ => send.await,
+            };
+            let status = reply.as_ref().ok().map(|r| r.status().as_u16());
+            let wait = reply
+                .as_ref()
+                .ok()
+                .filter(|_| matches!(status, Some(429 | 503)))
+                .and_then(crate::s3::retry::server_delay)
+                .unwrap_or_default();
+            tuning::attempted(status, wait);
+            reply.map_err(anyhow::Error::from)
+        };
+        let reply = match &permit {
+            Some(slot) => slot.run(attempt).await?,
+            None => attempt.await?,
+        };
+        let (mut parts, body) = reply.try_into_http1x()?.into_parts();
+        let bytes = length
+            .unwrap_or_default()
+            .saturating_add(if body.is_end_stream() {
+                0
+            } else {
+                content_length(&parts.headers).unwrap_or_default()
+            });
+        let success = parts.status.is_success();
+        if success && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire)) {
+            return Err(transport::AcceptedEarly::error().into());
+        }
+        // Large responses have their own range slots. A slow WAN must not
+        // leave subsequent requests waiting here past their header deadline.
+        if bytes > tuning::PATH_BUFFER {
+            permit.take();
+        }
+        parts.version = http::Version::HTTP_2;
+        strip_hop_headers(&mut parts.headers);
+        let response = http::Response::from_parts(parts, paced(body, self.limit.as_ref()));
+        Ok((
+            response,
+            Receipt {
+                slot: permit,
+                transferred: success.then_some(bytes),
+            },
+        ))
+    }
+
+    async fn single(
+        &self,
+        request: http::Request<RecvStream>,
+        response: &mut h2::server::SendResponse<Bytes>,
+    ) -> Result<()> {
+        let mut request = request.map(incoming);
+        let pool = pop_pool(request.headers_mut())?;
+        let (reply, receipt) = tokio::select! {
+            biased;
+            _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
+            outcome = self.individual(request, pool) => outcome?,
+        };
+        let (parts, body) = reply.into_parts();
+        let end = body.is_end_stream();
+        let sender = response.send_response(http::Response::from_parts(parts, ()), end)?;
+        if !end {
+            send_body(body, sender).await?;
+        }
+        receipt.complete();
+        Ok(())
+    }
+}
+
+fn failure(error: &anyhow::Error) -> h2::Reason {
+    // Don't report a provider URL, which may itself grant access.
+    error
+        .downcast_ref::<ConnectorError>()
+        .map_or(h2::Reason::INTERNAL_ERROR, provider_error)
+}
+
 pub(crate) fn serve(
     mut pipe: Pipe,
     target: Option<Target>,
@@ -538,120 +707,26 @@ pub(crate) fn serve(
         // A WAN's worth of requests queued over one link need far fewer
         // connections close to the provider. Use the same adaptive budget
         // as a copy made at this end and count only time at the provider.
-        let room = Arc::new(ProviderRequests::new(capacity, callback_batch));
-        let transport = transport::transport(Default::default(), None, false);
+        let provider = Arc::new(Provider {
+            target,
+            limit,
+            room: ProviderRequests::new(capacity, callback_batch),
+            transport: transport::transport(Default::default(), None, false),
+            grouped: tokio::sync::Semaphore::new(bulk::CAPACITY),
+        });
         while let Some(request) = connection.accept().await {
             let (request, mut response) = request?;
-            if target
-                .as_ref()
-                .is_some_and(|target| !target.allows(&request))
-            {
+            let group = request.method().as_str() == bulk::METHOD;
+            if !group && !provider.allows(&request) {
                 response.send_reset(h2::Reason::REFUSED_STREAM);
                 continue;
             }
-            let room = room.clone();
-            let transport = transport.clone();
-            let limit = limit.clone();
+            let provider = provider.clone();
             tokio::spawn(async move {
-                let forward = async {
-                    // Dropping the SDK request drops its provider connection
-                    // too. In particular a reset while waiting for room must
-                    // not start a PUT or DELETE later.
-                    let provider = async {
-                        let (mut parts, stream) = request.into_parts();
-                        parts.version = http::Version::HTTP_11;
-                        let pool = pop_pool(&mut parts.headers)?;
-                        let length = content_length(&parts.headers);
-                        let mut body = incoming(stream);
-                        // Queued streams must never tie up the HTTP/2
-                        // connection's entire receive window. Read a short
-                        // body before it waits. Larger bodies stream under
-                        // the copy's own part and object admission limits.
-                        let permit = if body.is_end_stream() {
-                            Some(room.acquire().await)
-                        } else if length.is_some_and(|n| n <= tuning::PATH_BUFFER) {
-                            let data =
-                                http_body_util::Limited::new(body, tuning::PATH_BUFFER as usize)
-                                    .collect()
-                                    .await
-                                    .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
-                            body = SdkBody::from_body_1_x(data);
-                            Some(room.acquire().await)
-                        } else {
-                            None
-                        };
-                        let (body, sent) = outgoing(paced(body, limit.as_ref()), length);
-                        let request =
-                            HttpRequest::try_from(http::Request::from_parts(parts, body))?;
-                        let attempt = async {
-                            tuning::sends(request.method());
-                            let send = async { transport.send(request, pool).await };
-                            let reply = match pool {
-                                Pool::Small => transport::whole_object(0, send).await,
-                                Pool::Callback => transport::callback_request(true, send).await,
-                                _ => send.await,
-                            };
-                            let status = reply.as_ref().ok().map(|r| r.status().as_u16());
-                            let wait = reply
-                                .as_ref()
-                                .ok()
-                                .filter(|_| matches!(status, Some(429 | 503)))
-                                .and_then(crate::s3::retry::server_delay)
-                                .unwrap_or_default();
-                            tuning::attempted(status, wait);
-                            reply.map_err(anyhow::Error::from)
-                        };
-                        let reply = match &permit {
-                            Some(slot) => slot.run(attempt).await?,
-                            None => attempt.await?,
-                        };
-                        anyhow::Ok((permit, reply, length.unwrap_or_default(), sent))
-                    };
-                    let (mut permit, reply, sent, delivered) = tokio::select! {
-                        biased;
-                        _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
-                        outcome = provider => outcome?,
-                    };
-                    let reply = reply.try_into_http1x()?;
-                    let (mut parts, body) = reply.into_parts();
-                    let bytes = sent.saturating_add(if body.is_end_stream() {
-                        0
-                    } else {
-                        content_length(&parts.headers).unwrap_or_default()
-                    });
-                    let success = parts.status.is_success();
-                    if success && delivered.is_some_and(|sent| !sent.load(Ordering::Acquire)) {
-                        response.send_reset(ACCEPTED_EARLY.into());
-                        return Ok(());
-                    }
-                    // This is the near-service small-object budget. A large
-                    // response already occupies one of the copy's range
-                    // slots. It can take longer than the header deadline of
-                    // the next request to cross a slow link.
-                    if bytes > tuning::PATH_BUFFER {
-                        permit.take();
-                    }
-                    parts.version = http::Version::HTTP_2;
-                    strip_hop_headers(&mut parts.headers);
-                    let end = body.is_end_stream();
-                    let sender =
-                        response.send_response(http::Response::from_parts(parts, ()), end)?;
-                    if !end {
-                        send_body(paced(body, limit.as_ref()), sender).await?;
-                    }
-                    if let Some(mut slot) = permit.filter(|_| success) {
-                        slot.completed(bytes);
-                    }
-                    Ok::<_, anyhow::Error>(())
-                };
-                if let Err(error) = forward.await {
-                    // A reset is scoped to this request. A signed URI or
-                    // provider error containing one must not reach stderr.
-                    response.send_reset(
-                        error
-                            .downcast_ref::<ConnectorError>()
-                            .map_or(h2::Reason::INTERNAL_ERROR, provider_error),
-                    );
+                if group {
+                    let _ = bulk::serve(provider, request.into_body(), response).await;
+                } else if let Err(error) = provider.single(request, &mut response).await {
+                    response.send_reset(failure(&error));
                 }
             });
         }

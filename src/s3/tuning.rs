@@ -150,8 +150,8 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
-/// The largest request buffered at a storage helper before it opens a
-/// provider connection. A full window of 4,096 fits in 64 MiB.
+/// Maximum body buffered per short request before storage admission.
+/// A group can also keep its command packet until the last reply.
 pub(super) const PATH_BUFFER: u64 = 16 << 10;
 /// Requests in flight when a download of objects of a few megabytes, up to
 /// `FAR_AVERAGE` on average, starts from a far endpoint. A new connection is
