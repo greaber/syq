@@ -585,7 +585,7 @@ fn native_detach_does_not_report_an_immediate_setup_failure_as_started() {
         stderr_of(&out)
     );
     assert!(!t.path("dst").exists());
-    let jobs = fs::read_dir(t.path("remote-home/.local/state/jobs")).unwrap();
+    let jobs = fs::read_dir(t.path("remote-home/.local/state/syq/jobs")).unwrap();
     assert_eq!(jobs.count(), 0, "a copy that did not start left a job");
 }
 

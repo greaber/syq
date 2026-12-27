@@ -8,9 +8,12 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, Read as _};
 use std::process::{Child, Command, Stdio};
 
+pub(crate) use serve::HERE;
+
 /// The exit status of a server that does not have the program yet.
 pub(crate) const MISSING: i32 = 125;
-/// The same, if there are no jobs either, so that only `run` needs the program there.
+/// The same as an answer, which begins with [`HERE`], if there are no jobs either. So only
+/// `run` needs the program there.
 pub(crate) const NEVER: i32 = 124;
 /// That of an `ssh` that has no connection, or lost it.
 pub(crate) const NO_CONNECTION: i32 = 255;
@@ -23,6 +26,10 @@ const AGAIN: Duration = Duration::from_secs(3);
 pub(crate) trait Servers: Sync {
     /// Runs the program there with `args`. It must not ask the user anything if `silent`.
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command>;
+    /// Whether this exit status says that the program has to be put there.
+    fn is_missing(&self, code: Option<i32>) -> bool {
+        code == Some(MISSING)
+    }
     /// Put the program there. This prints nothing where answers go.
     fn install(&self, server: &str, silent: bool) -> Result<()>;
 }
@@ -76,8 +83,9 @@ pub(crate) struct Which {
 
 /// What this program needs to know about itself.
 pub(crate) struct Front<'a> {
-    /// How to run this program's own [`serve::main`], up to its `args`.
-    pub(crate) me: Vec<OsString>,
+    /// How to run this program's own [`serve::main`], up to its `args`, for jobs on this
+    /// machine. Without that, [`LOCAL`] is a server like all others.
+    pub(crate) me: Option<Vec<OsString>>,
     pub(crate) servers: &'a dyn Servers,
     /// What messages begin with.
     pub(crate) program: &'static str,
@@ -101,13 +109,15 @@ impl Front<'_> {
     }
 
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command> {
-        if server != LOCAL {
-            let mut command = self.servers.command(server, args, silent)?;
-            command.stdin(Stdio::null());
-            return Ok(command);
-        }
-        let mut command = Command::new(&self.me[0]);
-        command.args(&self.me[1..]).args(args).stdin(Stdio::null());
+        let mut command = match &self.me {
+            Some(me) if server == LOCAL => {
+                let mut command = Command::new(&me[0]);
+                command.args(&me[1..]).args(args);
+                command
+            }
+            _ => self.servers.command(server, args, silent)?,
+        };
+        command.stdin(Stdio::null());
         Ok(command)
     }
 
@@ -121,8 +131,8 @@ impl Front<'_> {
     ) -> Result<(Option<i32>, T)> {
         let first = run(self.command(server, args, silent)?)?;
         let starts = args.first().is_some_and(|what| what == "run");
-        let is_missing = first.0 == Some(MISSING) || first.0 == Some(NEVER) && starts;
-        if !is_missing || server == LOCAL {
+        let is_missing = self.servers.is_missing(first.0) || first.0 == Some(NEVER) && starts;
+        if !is_missing || server == LOCAL && self.me.is_some() {
             return Ok(first);
         }
         self.servers.install(server, silent)?;
@@ -192,7 +202,7 @@ impl Front<'_> {
                 Ok(())
             })
         })?;
-        if code == Some(NEVER) {
+        if code == Some(NEVER) && answer.came {
             return Ok(Vec::new());
         }
         if code != Some(0) || !answer.came {
@@ -472,7 +482,7 @@ impl Answer {
     /// Fails if that is not what the server itself has said.
     fn check(&self, server: &str, code: Option<i32>) -> Result<()> {
         match code {
-            Some(NEVER) => bail!("there are no jobs on {server}"),
+            Some(NEVER) if self.came => bail!("there are no jobs on {server}"),
             Some(NO_CONNECTION) => bail!("no connection to {server}"),
             Some(0) if !self.came => bail!("{server} does not answer"),
             _ => Ok(()),
@@ -507,11 +517,14 @@ fn wait_for_more(output: &impl AsRawFd, prints: bool) -> Result<()> {
     }
 }
 
-/// What comes after [`serve::HERE`]. Before that can be what a login shell says.
+/// What comes after the line [`HERE`]. Before that can be what a login shell says. If
+/// ssh was told to use a terminal, that ends all lines in its own way.
 fn answer_in(output: &[u8]) -> Option<&[u8]> {
-    let mut places = output.windows(serve::HERE.len());
-    let at = places.position(|place| place == serve::HERE)?;
-    Some(&output[at + serve::HERE.len()..])
+    let mut places = output.windows(HERE.len());
+    let at = places.position(|place| place == HERE.as_bytes())?;
+    let rest = &output[at + HERE.len()..];
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    Some(&rest[end + 1..])
 }
 
 /// What a server says that was asked to start a job.

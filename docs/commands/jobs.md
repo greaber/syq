@@ -18,7 +18,8 @@ so from another machine, name that server: `syq jobs list hostA`. A server that
 you only reach with `--rsh` is not remembered. Name it, with the same `--rsh`.
 
 A job needs no daemon. Besides the copy itself, one small process runs until the
-copy ends, and only its log and result stay, for 14 days.
+copy ends, and only its log and result stay. After 14 days, syq removes them when it
+next starts or lists jobs on that server.
 
 | State | Meaning |
 |---|---|
@@ -67,9 +68,10 @@ syq jobs [OPTIONS] [COMMAND]
 List jobs, those that began last first. `--json` prints one object per job, for
 scripts, with `job`, `server`, `id`, `name`, `state`, `code` (the exit status),
 `age` and `ended` (seconds since it began and ended), `elsewhere` (the server
-that knows more about an `unknown` one) and `status`, which has the bytes `done`,
-the `total` once syq knows it, and a `note`. What is not known is `null`. If a
-server does not answer, the command says so, lists the others and exits with 1.
+that knows more about an `unknown` one) and `status`. While a copy runs, that has
+the bytes `done`, their `total` (0 until syq has found all files) and a `note`. What
+is not known is `null`. If a server does not answer, the command says so, lists the
+others and exits with 1.
 
 <!-- CLI: jobs list -->
 ```text
@@ -117,7 +119,7 @@ syq jobs log [OPTIONS] <SERVER:JOB>
 
 ## syq jobs wait
 
-Wait until a job ends, and exit with the status of its copy. It is 143 for a
+Wait until a job ends, and exit with the status of its copy. That is never 0 for a
 cancelled one, and 1 for one that was lost.
 
 <!-- CLI: jobs wait -->
@@ -153,8 +155,7 @@ syq jobs cancel <SERVER:JOB>
 
 ## syq jobs remove
 
-Forget a job that has ended, with its log. Those that ended 14 days ago go by
-themselves.
+Forget a job that has ended, with its log, before its 14 days are over.
 
 <!-- CLI: jobs remove -->
 ```text

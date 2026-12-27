@@ -17,6 +17,8 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
+/// Where jobs are, in the home directory.
+const JOBS: &str = ".local/state/jobs";
 /// What asks for the other side, on the machine that has the jobs.
 const HERE: &str = "--here";
 /// The same with all else as letters and digits, which no login shell changes
@@ -64,7 +66,7 @@ fn answer() -> anyhow::Result<i32> {
     }
     let job = Job::parse_from(args);
     let front = Front {
-        me: here,
+        me: Some(here),
         servers: &ssh::Ssh::new(me),
         program: "job",
     };

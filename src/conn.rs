@@ -3967,6 +3967,18 @@ impl RemoteSpec {
             })
     }
 
+    /// A login that runs this over the connection that persistence keeps open.
+    /// None if there is no such connection now.
+    pub(crate) fn on_open_connection(&self, remote_command: &str) -> Option<Command> {
+        let path = &self.ssh_multiplexer.as_ref()?.path;
+        if !crate::persistence::socket_is_ready(path).unwrap_or(false) {
+            return None;
+        }
+        let mut login = self.ssh_command(SshConnection::Control, false);
+        login.arg(remote_command);
+        Some(login)
+    }
+
     /// Start a coordinator on this local connection's selected master. Its
     /// rebuilt remote command does not inherit the local persistence domain.
     /// Without a master, it has a login of its own, `separate`.

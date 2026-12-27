@@ -83,6 +83,8 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                         matches!(arg.get_id().as_str(), "timeout" | "name")
                     }
                     "syq doctor" => matches!(arg.get_id().as_str(), "path" | "json"),
+                    "syq jobs list" => arg.get_id() == "json",
+                    "syq jobs log" => arg.get_id() == "follow",
                     _ => false,
                 };
             arg.hide_short_help(!common)

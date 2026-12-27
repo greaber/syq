@@ -2495,7 +2495,7 @@ fn run_remote(
         let name = format!(
             "{}{more} → {}:{}",
             String::from_utf8_lossy(source),
-            endpoint_display(peer),
+            endpoint_display(dst),
             String::from_utf8_lossy(&dst.path),
         );
         Ok(crate::detached::start_command(
@@ -2600,12 +2600,26 @@ fn run_remote(
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");
+        let options = [
+            ("--rsh", args.rsh.is_some()),
+            ("--syq-path", args.syq_path.is_some()),
+            ("--no-bootstrap", args.no_bootstrap),
+        ];
+        let options = options.iter().filter(|(_, is_given)| *is_given);
+        let options: Vec<_> = options.map(|(option, _)| *option).collect();
+        let how = match &options[..] {
+            [] => "`syq jobs` shows how far it is".to_owned(),
+            options => format!(
+                "`syq jobs list {coordinator_target}` shows how far it is, with the same {}",
+                options.join(" and ")
+            ),
+        };
         // The handoff is the command's result, not chatter: -q trims it to
         // the job's name rather than suppressing it.
         let handoff = if args.quiet {
             job.clone()
         } else {
-            format!("syq: started as job {job}; `syq jobs` shows how far it is")
+            format!("syq: started as job {job}; {how}")
         };
         crate::output::write_stdout(format_args!("{handoff}"))
             .with_context(|| format!("started as job {job}, but writing that to stdout failed"))?;

@@ -1,7 +1,7 @@
 //! Puts this program on servers, and runs it there. It needs nothing there but a shell and
 //! room for one file in the home directory.
 
-use crate::jobs::front::{Servers, MISSING, NEVER};
+use crate::jobs::front::{Servers, HERE, MISSING, NEVER};
 use crate::jobs::run::{encoded, quoted};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -135,12 +135,14 @@ impl Servers for Ssh {
                 known += &format!(r#""{system} {machine}") version={version} ;; "#);
             }
         }
+        let jobs = crate::JOBS;
         let script = format!(
             r#"version=none;
             case "$(uname -s) $(uname -m)" in {known} esac;
             program="$HOME/.local/lib/job/$version/job";
             [ -x "$program" ] && exec "$program" "$@";
-            [ -d "$HOME/.local/state/jobs" ] && exit {MISSING};
+            [ -d "$HOME/{jobs}" ] && exit {MISSING};
+            echo {HERE};
             exit {NEVER}"#
         );
         let args = encoded(args);

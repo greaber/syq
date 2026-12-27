@@ -18,6 +18,8 @@ pub struct Progress {
     pub(crate) tuning_history: std::sync::OnceLock<crate::tune::history::Recorder>,
     pub(crate) observations: crate::transfer_observations::Observations,
     pub enabled: bool,
+    /// Where to say how far this is, if it runs as a job.
+    job_status: Option<std::path::PathBuf>,
     /// Explicit --progress retains the final frame even for very short jobs.
     forced: bool,
     pub(crate) retry_hint: bool,
@@ -312,6 +314,7 @@ impl Progress {
             transfer_finished: AtomicBool::new(false),
             clock: Default::default(),
             copy_last_ns: AtomicU64::new(0),
+            job_status: crate::detached::job_file(crate::jobs::STATUS, "status.json"),
             term: Mutex::new(TermState {
                 samples: VecDeque::from([(Instant::now(), 0)]),
                 last_results: None,
@@ -681,7 +684,7 @@ impl Progress {
                 });
             }
         }
-        if let Some(file) = std::env::var_os(crate::jobs::STATUS) {
+        if let Some(file) = &self.job_status {
             let is_due = |last| now.duration_since(last) >= Duration::from_secs(1);
             if t.last_status.is_none_or(is_due) {
                 t.last_status = Some(now);
@@ -692,7 +695,7 @@ impl Progress {
                     note: format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
                 };
                 // Whoever looks at the job misses that. The copy does not.
-                let _ = crate::jobs::replace(std::path::Path::new(&file), &status);
+                let _ = crate::jobs::replace(file, &status);
             }
         }
         // Do not flash a bar on short jobs. Still sample automation and
@@ -833,7 +836,7 @@ impl Progress {
         if !self.enabled
             && self.results.get().is_none()
             && !self.observations.enabled.load(Relaxed)
-            && std::env::var_os(crate::jobs::STATUS).is_none()
+            && self.job_status.is_none()
         {
             return None;
         }

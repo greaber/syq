@@ -7,9 +7,10 @@
 //! What makes itself a daemon, in a session of its own, does not belong to the job. Many
 //! programs leave such a one that stays for hours, as a cache or an ssh connection.
 //!
-//! The files, in `~/.local/state/jobs/ID`:
+//! The files, in a directory for each job in [`crate::JOBS`]:
 //!
 //! - `job.json`: what it is, where it runs and when it began ([`Job`]);
+//! - `command`: the words of the command, until it runs;
 //! - `lock`: held by the runner for as long as it is there, however it ends;
 //! - `control`: a named pipe on which the runner hears that it is to stop;
 //! - `log`: what the command says;
@@ -24,7 +25,8 @@
 //! [`FORMAT`].
 //!
 //! This is shared by `syq` and the program in `crates/job`, which includes this file by
-//! its path. It uses nothing else of syq.
+//! its path. It uses nothing else of either but [`crate::JOBS`]. Each has its own jobs, so
+//! that nobody stops with one what belongs to the other.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -183,21 +185,14 @@ fn home() -> Result<PathBuf> {
 
 /// Not `XDG_STATE_HOME`, as a login that only runs a command may not have it.
 fn root() -> Result<PathBuf> {
-    Ok(home()?.join(".local/state/jobs"))
+    Ok(home()?.join(crate::JOBS))
 }
 
 /// Makes it if it is not there. What jobs print is for nobody else.
 fn make_root() -> Result<PathBuf> {
     let root = root()?;
-    if !root.is_dir() {
-        let above = root.parent().context("no directory")?;
-        let make = || match fs::DirBuilder::new().mode(0o700).create(&root) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            made => made,
-        };
-        let made = fs::create_dir_all(above).and_then(|()| make());
-        made.with_context(|| format!("create {}", root.display()))?;
-    }
+    let made = (fs::DirBuilder::new().recursive(true).mode(0o700)).create(&root);
+    made.with_context(|| format!("create {}", root.display()))?;
     Ok(root)
 }
 
@@ -370,7 +365,10 @@ impl Dir {
             ended: outcome.map(|outcome| now.saturating_sub(outcome.ended)),
             elsewhere: (state == State::Unknown && job.machine != machine()).then_some(job.host),
             name: job.name,
-            status: read(&self.file("status.json")).ok().flatten(),
+            // Of no use later, as it is never the last word.
+            status: (state == State::Running)
+                .then(|| read(&self.file("status.json")).ok().flatten())
+                .flatten(),
         })
     }
 

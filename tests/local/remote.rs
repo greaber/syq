@@ -5506,6 +5506,7 @@ fn streaming_remote_scan_starts_after_transport_setup() {
             command.arg("--syq-no-tcp");
         }
         if detached {
+            write(&t.path("job.json"), b"");
             command.env("JOB_READY", t.path("ready"));
         }
         let output = command.run().unwrap();

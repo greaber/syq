@@ -1,13 +1,17 @@
 //! `syq jobs`: copies that go on without the command that started them (`cp --detach`).
 //! The server that runs one knows all about it ([`crate::jobs`]).
 
-use crate::conn::RemoteSpec;
+use crate::conn::{RemoteSpec, SshMultiplexer};
 use crate::jobs::front::{self, Front, List, Servers, What};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
+/// Where jobs are, in the home directory. This is state of syq, which receivers protect.
+pub(crate) const JOBS: &str = ".local/state/syq/jobs";
 /// What asks a helper for the server's side.
 pub(crate) const FLAG: &str = "--jobs";
 
@@ -60,7 +64,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32> {
     let matches = command_for_help().try_get_matches_from(words)?;
     let jobs = Jobs::from_arg_matches(&matches)?;
     let front = Front {
-        me: me()?,
+        me: None,
         servers: &jobs.helpers,
         program: "syq jobs",
     };
@@ -72,10 +76,26 @@ impl Helpers {
         let endpoint = crate::cli::parse_native_endpoint(Some(server))?;
         let endpoint = endpoint.context("no server")?;
         let mut rsh = crate::cli::parse_rsh(&self.rsh)?;
+        crate::transfer::ensure_port_reaches_ssh(endpoint.port, &rsh)?;
+        let mut open = None;
         if self.rsh.is_none() {
+            let persistent = || {
+                let scope = crate::persistence::scope_for_implicit_ssh(None)?;
+                let (user, host) = (endpoint.user.as_deref(), &endpoint.host);
+                scope
+                    .map(|scope| {
+                        SshMultiplexer::persistent(&scope, user, host, endpoint.port, None)
+                    })
+                    .transpose()
+            };
+            open = persistent().unwrap_or_else(|error| {
+                crate::output::diagnostic!("syq jobs: warning: cannot use persistent SSH connections ({error:#}); continuing without persistence");
+                None
+            });
             // Whoever only asks for a job need not wait for minutes, or notice much later
             // that the network is gone.
             for option in [
+                "ForwardAgent=no",
                 "ConnectTimeout=10",
                 "ServerAliveInterval=5",
                 "ServerAliveCountMax=3",
@@ -90,6 +110,7 @@ impl Helpers {
             syq_path: self.syq_path.clone(),
             bootstrap_helper: self.syq_path.is_none() && !self.no_bootstrap,
             quiet: silent,
+            ssh_multiplexer: open.map(Arc::new),
             ..RemoteSpec::new(endpoint.user, endpoint.host, endpoint.port, rsh)
         })
     }
@@ -100,15 +121,32 @@ impl Servers for Helpers {
         let spec = self.spec(server, silent)?;
         let words = args.iter().map(|arg| arg.to_string_lossy().into_owned());
         let words: Vec<_> = std::iter::once(FLAG.to_owned()).chain(words).collect();
-        Ok(crate::remote_to_remote::plain_command(
-            &spec,
-            &spec.program_command(&words),
-        ))
+        let command = spec.program_command(&words);
+        let open = spec.on_open_connection(&command);
+        Ok(open.unwrap_or_else(|| crate::remote_to_remote::plain_command(&spec, &command)))
+    }
+
+    fn is_missing(&self, code: Option<i32>) -> bool {
+        let may_install = self.syq_path.is_none() && !self.no_bootstrap;
+        may_install && crate::remote_helper::needs_install(code)
     }
 
     fn install(&self, server: &str, silent: bool) -> Result<()> {
-        self.spec(server, silent)?.install_helper()
+        let mut spec = self.spec(server, silent)?;
+        // It could open a connection that stays, of which nobody would know.
+        spec.ssh_multiplexer = None;
+        spec.install_helper()
     }
+}
+
+/// The file that this `variable` names, if this process runs as a job. Others use such names
+/// as well, and mean something else.
+pub(crate) fn job_file(variable: &str, name: &str) -> Option<PathBuf> {
+    let file = PathBuf::from(std::env::var_os(variable)?);
+    let is_ours = file.is_absolute()
+        && file.file_name().is_some_and(|own| own == name)
+        && file.with_file_name("job.json").is_file();
+    is_ours.then_some(file)
 }
 
 /// It connects to the other server until then, and reads what authorizes that.

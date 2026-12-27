@@ -51,6 +51,7 @@ mod descriptor_copy;
 mod destination;
 mod destination_results;
 mod detached;
+use detached::JOBS;
 mod diff;
 mod directive;
 mod doctor;
@@ -320,6 +321,13 @@ fn run() {
             crate::output::exit_on_error(&error, 1, "syq");
         }
     };
+    // All that this starts is to find the environment as it is.
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some(detached::FLAG) {
+        match detached::serve(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => crate::output::exit_on_error(&error, 1, "syq jobs"),
+        }
+    }
     let environment_options = cli::EnvironmentOptions::take_from_environment();
     raise_nofile();
     fsops::capture_process_umask();
@@ -443,12 +451,6 @@ fn run() {
         }
         return;
     }
-    if argv.get(1).and_then(|arg| arg.to_str()) == Some(detached::FLAG) {
-        match detached::serve(&argv[2..]) {
-            Ok(code) => crate::output::exit(code),
-            Err(error) => crate::output::exit_on_error(&error, 1, "syq jobs"),
-        }
-    }
     if argv.len() == 2 && argv[1] == "--internal-data-hop" {
         if let Err(error) = data_path::serve() {
             crate::output::exit_on_error(&error, 1, "syq data path");
@@ -499,7 +501,7 @@ fn run() {
     // lists a remote directory.
     if matches!(
         argv.get(1).and_then(|arg| arg.to_str()),
-        Some("ssh" | "persist" | "receiver")
+        Some("ssh" | "persist" | "receiver" | "jobs")
     ) {
         agent_socket::repair_from_tmux();
     }

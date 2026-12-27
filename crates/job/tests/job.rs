@@ -656,6 +656,28 @@ fn a_server_that_only_greets_is_no_success() {
     }
 }
 
+/// With `RequestTTY force`, ssh uses one for everything, and each line ends with two bytes.
+#[test]
+fn answers_can_come_through_a_terminal() {
+    let lab = Lab::new(&["one"]);
+    let mut rename = Command::new("/bin/sh");
+    rename.args(["-c", "mv ssh real && cat > ssh && chmod 700 ssh"]);
+    let mut rename = rename.current_dir(lab.path("bin")).stdin(Stdio::piped());
+    rename = rename.stdout(Stdio::null());
+    let mut rename = rename.spawn().unwrap();
+    let ssh = r#"#!/bin/sh
+said=$(mktemp); "${0%/*}/real" "$@" > "$said"; code=$?
+sed "s/\$/$(printf '\r')/" "$said"; rm "$said"; exit $code
+"#;
+    let mut input = rename.stdin.take().unwrap();
+    input.write_all(ssh.as_bytes()).unwrap();
+    drop(input);
+    assert!(rename.wait().unwrap().success());
+    let job = lab.run("exit 6");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(6));
+    assert_eq!(lab.state(&job), "failed");
+}
+
 /// Not even if the job says nothing more for an hour.
 #[test]
 #[cfg(target_os = "linux")]
@@ -683,19 +705,23 @@ fn following_ends_once_nobody_reads() {
 #[test]
 fn a_command_can_say_itself_when_it_is_under_way() {
     let lab = Lab::new(&[]);
+    std::fs::create_dir(lab.path("laptop/there")).unwrap();
     let start = |options: &[&str], script: &str| {
         let mut command = lab.command(&["--here", "run", "--ready"]);
         command.args(options).args(["--", "sh", "-c", script]);
+        // Not in the home directory, as a server can begin elsewhere.
+        command.current_dir(lab.path("laptop/there"));
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         // One that passes nothing on can have ended already.
         let _ = child.stdin.take().unwrap().write_all(b"a key");
         child.wait_with_output().unwrap()
     };
-    let read = |name: &str| std::fs::read_to_string(lab.path("laptop").join(name)).unwrap();
-    let script = "cat > got; touch \"$JOB_READY\"";
+    let read = |name: &str| std::fs::read_to_string(lab.path("laptop/there").join(name)).unwrap();
+    // Nearly as long as one argument can be.
+    let script = format!("cat > got; touch \"$JOB_READY\" # {}", "x".repeat(130_000));
     for (options, got) in [(&["20", "--input"][..], "a key"), (&["20"], "")] {
-        let output = start(options, script);
+        let output = start(options, &script);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(read("got"), got, "{options:?}");
     }
@@ -707,7 +733,7 @@ fn a_command_can_say_itself_when_it_is_under_way() {
         errors.contains("so far") && errors.contains("was not under way after 1 s"),
         "{errors}"
     );
-    for file in ["laptop/parent", "laptop/child"] {
+    for file in ["laptop/there/parent", "laptop/there/child"] {
         assert!(!is_alive(&lab.path(file)), "{file}");
     }
     // If it ends before that, whoever has started it learns how.

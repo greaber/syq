@@ -40,10 +40,17 @@ impl Servers {
         let args = [&args[..], &["--to", "hostB", "--as", &to], more].concat();
         let output = self.syq(&args).run().unwrap();
         assert_output_ok(&output);
-        let said = text(&output);
-        let job = said.strip_prefix("syq: started as job ");
-        let job = job.and_then(|job| job.strip_suffix("; `syq jobs` shows how far it is"));
-        job.unwrap_or_else(|| panic!("{said}")).to_owned()
+        started(&output)
+    }
+
+    /// The server does this first, as its shell or a wrapper of ssh can.
+    fn at_first(&mut self, script: &str) {
+        // Those that were there before still come after that.
+        let first = PathBuf::from(format!("{}-first", self.rsh.display()));
+        let rsh = self.rsh.display();
+        let script = format!("#!/bin/sh\n{script}\nexec {rsh} \"$@\"\n");
+        executable(&first, script.as_bytes());
+        self.rsh = first;
     }
 
     fn state(&self, job: &str) -> serde_json::Value {
@@ -54,6 +61,18 @@ impl Servers {
         let found = list.find(|entry: &serde_json::Value| entry["job"] == job);
         found.unwrap_or_else(|| panic!("no {job}"))
     }
+}
+
+/// The name of the job. This needs the same options, as nothing else leads to these servers.
+fn started(output: &Output) -> String {
+    let said = text(output);
+    let job = said.strip_prefix("syq: started as job ");
+    let (job, how) = job.and_then(|said| said.split_once("; ")).expect(&said);
+    let server = job.split_once(':').unwrap().0;
+    let options = "with the same --rsh and --syq-path";
+    let expected = format!("`syq jobs list {server}` shows how far it is, {options}");
+    assert_eq!(how, expected);
+    job.to_owned()
 }
 
 fn text(output: &Output) -> String {
@@ -89,7 +108,9 @@ fn a_detached_copy_can_be_watched_and_waited_for() {
 
     assert_output_ok(&servers.jobs(&["wait", &job]));
     assert!(read(&servers.t.path("dst")) == contents);
-    assert_eq!(servers.state(&job)["state"], "done");
+    let entry = servers.state(&job);
+    assert_eq!(entry["state"], "done");
+    assert!(entry["status"].is_null(), "{entry}");
     let log = servers.jobs(&["log", &job]);
     assert!(text(&log).contains("transferred 1 file"), "{}", text(&log));
     assert_output_ok(&servers.jobs(&["remove", &job]));
@@ -121,5 +142,136 @@ fn a_server_behind_a_remote_shell_is_not_asked_without_it() {
     let output = servers.jobs(&[]);
     assert_output_ok(&output);
     assert!(stderr_of(&output).contains("no job was started from here"));
-    assert!(!servers.t.path("home/.local/state/jobs/servers").exists());
+    assert!(!servers
+        .t
+        .path("home/.local/state/syq/jobs/servers")
+        .exists());
+}
+
+/// For syq, that name can lead to another account, as for a copy. And whoever forbids to
+/// install syq gets an error instead.
+#[test]
+fn jobs_are_asked_for_as_copies_are() {
+    let servers = Servers::new();
+    fs::create_dir_all(servers.t.path("remote-home")).unwrap();
+    assert_output_ok(&servers.jobs(&["list", "localhost"]));
+    let logins = fs::read_to_string(servers.t.path("rsh.log")).unwrap();
+    assert!(logins.contains("--jobs list"), "{logins}");
+
+    let mut jobs = Command::new(env!("CARGO_BIN_EXE_syq"));
+    jobs.args(["jobs", "--no-bootstrap", "--rsh"])
+        .arg(&servers.rsh);
+    jobs.args(["list", "hostA"]);
+    jobs.env("HOME", servers.t.path("home"))
+        .env("FAKE_REMOTE_HOME", servers.t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", servers.t.path("remote-bin"));
+    let output = jobs.run().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!servers.t.path("remote-home/.local/lib/syq").exists());
+}
+
+/// A detached copy does what an attached one does, whatever the server is set up to do.
+#[test]
+fn a_detached_copy_finds_what_an_attached_one_finds() {
+    let mut servers = Servers::new();
+    for (name, contents) in [("work/src", "right"), ("remote-home/src", "wrong")] {
+        fs::create_dir_all(servers.t.path(name).parent().unwrap()).unwrap();
+        write(&servers.t.path(name), contents.as_bytes());
+    }
+    let work = servers.t.s("work");
+    servers.at_first(&format!("cd '{work}'"));
+    let to = servers.t.s("dst");
+    let args = [
+        "cp", "--no-tcp", "--detach", "--from", "hostA", "--src", "src", "--to", "hostB", "--as",
+        &to,
+    ];
+    let output = servers.syq(&args).run().unwrap();
+    assert_output_ok(&output);
+    assert_output_ok(&servers.jobs(&["wait", &started(&output)]));
+    assert_eq!(read(&servers.t.path("dst")), b"right");
+
+    fs::remove_file(servers.t.path("dst")).unwrap();
+    servers.at_first("export SYQ_CP_OPTIONS=--dry-run");
+    let output = servers.syq(&args).run().unwrap();
+    assert_output_ok(&output);
+    assert_output_ok(&servers.jobs(&["wait", &started(&output)]));
+    assert!(!servers.t.path("dst").exists());
+}
+
+/// The limit is that of one argument, 128 KiB.
+#[test]
+fn a_detached_copy_can_have_many_sources() {
+    let servers = Servers::new();
+    fs::create_dir(servers.t.path("many")).unwrap();
+    let mut args: Vec<String> = ["cp", "--no-tcp", "--detach", "--from", "hostA"]
+        .map(String::from)
+        .into();
+    for number in 0..700 {
+        let name = format!("many/{number:0>90}");
+        write(&servers.t.path(&name), b"x");
+        args.extend(["--src".into(), servers.t.s(&name)]);
+    }
+    args.extend([
+        "--to".into(),
+        "hostB".into(),
+        "--into".into(),
+        servers.t.s("all"),
+    ]);
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = servers.syq(&args).run().unwrap();
+    assert_output_ok(&output);
+    let job = started(&output);
+    assert_output_ok(&servers.jobs(&["wait", &job]));
+    assert_eq!(fs::read_dir(servers.t.path("all")).unwrap().count(), 700);
+}
+
+/// GitHub Actions, for one, has a `job.status` that many put into a variable of that name.
+#[test]
+fn variables_of_others_name_no_file() {
+    let t = Tmp::new();
+    write(&t.path("src"), b"contents");
+    for name in ["success", "status.json", "ready"] {
+        write(&t.path(name), b"mine");
+        for file in [name.to_owned(), t.s(name)] {
+            let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+            copy.args(["cp", "--src", "src", "--as", "dst"])
+                .current_dir(t.path(""));
+            copy.env("JOB_STATUS", &file).env("JOB_READY", &file);
+            assert_output_ok(&copy.run().unwrap());
+            assert_eq!(read(&t.path(name)), b"mine", "{file}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_its_destination_runs_is_named_after_that() {
+    let servers = Servers::new();
+    write(&servers.t.path("src"), b"contents");
+    let output = servers
+        .syq(&[
+            "cp",
+            "--no-tcp",
+            "--detach",
+            "--coordinate-at",
+            "dst",
+            "--from",
+            "hostA",
+            "--src",
+            &servers.t.s("src"),
+            "--to",
+            "hostB",
+            "--as",
+            &servers.t.s("dst"),
+        ])
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let job = started(&output);
+    assert!(job.starts_with("hostB:"), "{job}");
+    assert_output_ok(&servers.jobs(&["wait", &job]));
+    let list = text(&servers.jobs(&["list", "--json", "hostB"]));
+    assert!(
+        list.contains(&format!("src → hostB:{}", servers.t.s("dst"))),
+        "{list}"
+    );
 }
