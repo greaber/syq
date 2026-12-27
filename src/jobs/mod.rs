@@ -365,10 +365,7 @@ impl Dir {
             ended: outcome.map(|outcome| now.saturating_sub(outcome.ended)),
             elsewhere: (state == State::Unknown && job.machine != machine()).then_some(job.host),
             name: job.name,
-            // Of no use later, as it is never the last word.
-            status: (state == State::Running)
-                .then(|| read(&self.file("status.json")).ok().flatten())
-                .flatten(),
+            status: read(&self.file("status.json")).ok().flatten(),
         })
     }
 

@@ -3974,7 +3974,7 @@ impl RemoteSpec {
         if !crate::persistence::socket_is_ready(path).unwrap_or(false) {
             return None;
         }
-        let mut login = self.ssh_command(SshConnection::Control, false);
+        let mut login = self.ssh_command(SshConnection::Worker, false);
         login.arg(remote_command);
         Some(login)
     }

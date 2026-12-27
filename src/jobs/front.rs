@@ -30,6 +30,11 @@ pub(crate) trait Servers: Sync {
     fn is_missing(&self, code: Option<i32>) -> bool {
         code == Some(MISSING)
     }
+    /// Whether [`NEVER`] is an answer. Otherwise it can come from anything on the way, such as
+    /// `timeout`.
+    fn says_never(&self) -> bool {
+        false
+    }
     /// Put the program there. This prints nothing where answers go.
     fn install(&self, server: &str, silent: bool) -> Result<()>;
 }
@@ -129,14 +134,18 @@ impl Front<'_> {
         args: &[OsString],
         mut run: impl FnMut(Command) -> Result<(Option<i32>, T)>,
     ) -> Result<(Option<i32>, T)> {
-        let first = run(self.command(server, args, silent)?)?;
+        let known = |(code, answer): (Option<i32>, T)| match code {
+            Some(NEVER) if !self.servers.says_never() => (Some(1), answer),
+            code => (code, answer),
+        };
+        let first = known(run(self.command(server, args, silent)?)?);
         let starts = args.first().is_some_and(|what| what == "run");
         let is_missing = self.servers.is_missing(first.0) || first.0 == Some(NEVER) && starts;
         if !is_missing || server == LOCAL && self.me.is_some() {
             return Ok(first);
         }
         self.servers.install(server, silent)?;
-        run(self.command(server, args, silent)?)
+        Ok(known(run(self.command(server, args, silent)?)?))
     }
 
     fn list(&self, list: &List) -> Result<i32> {

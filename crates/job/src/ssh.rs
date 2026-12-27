@@ -151,6 +151,10 @@ impl Servers for Ssh {
         Ok(self.ssh(server, silent, &script, &args))
     }
 
+    fn says_never(&self) -> bool {
+        true
+    }
+
     fn install(&self, server: &str, silent: bool) -> Result<()> {
         let errors = || match silent {
             true => Stdio::null(),

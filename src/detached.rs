@@ -153,10 +153,7 @@ impl Servers for Helpers {
     }
 
     fn install(&self, server: &str, silent: bool) -> Result<()> {
-        let mut spec = self.spec(server, silent)?;
-        // It could open a connection that stays, of which nobody would know.
-        spec.ssh_multiplexer = None;
-        spec.install_helper()
+        self.spec(server, silent)?.install_helper()
     }
 }
 

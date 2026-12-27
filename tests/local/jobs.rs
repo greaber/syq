@@ -111,7 +111,9 @@ fn a_detached_copy_can_be_watched_and_waited_for() {
     assert!(read(&servers.t.path("dst")) == contents);
     let entry = servers.state(&job);
     assert_eq!(entry["state"], "done");
-    assert!(entry["status"].is_null(), "{entry}");
+    // The last word is that all is there, and not how fast it was a second ago.
+    let all = serde_json::json!({"done": contents.len(), "total": contents.len(), "note": ""});
+    assert_eq!(entry["status"], all);
     let log = servers.jobs(&["log", &job]);
     assert!(text(&log).contains("transferred 1 file"), "{}", text(&log));
     assert_output_ok(&servers.jobs(&["remove", &job]));

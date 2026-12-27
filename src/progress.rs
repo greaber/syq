@@ -686,16 +686,17 @@ impl Progress {
         }
         if let Some(file) = &self.job_status {
             let is_due = |last| now.duration_since(last) >= Duration::from_secs(1);
-            if t.last_status.is_none_or(is_due) {
+            if status.is_some() || t.last_status.is_none_or(is_due) {
                 t.last_status = Some(now);
                 let left = eta.map(|eta| format!(", {} left", hms(eta)));
+                // It has ended, or still looks for files.
+                let is_still = status.is_some() || done == 0;
                 let status = crate::jobs::Status {
                     done,
                     total: if scan_done { total } else { 0 },
-                    note: match done {
-                        // It still looks for files, or does something else.
-                        0 => String::new(),
-                        _ => format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
+                    note: match is_still {
+                        true => String::new(),
+                        false => format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
                     },
                 };
                 // Whoever looks at the job misses that. The copy does not.

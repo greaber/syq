@@ -65,13 +65,20 @@ syq jobs [OPTIONS] [COMMAND]
 
 ## syq jobs list
 
-List jobs, those that began last first. `--json` prints one object per job, for
-scripts, with `job`, `server`, `id`, `name`, `state`, `code` (the exit status),
-`age` and `ended` (seconds since it began and ended), `elsewhere` (the server
-that knows more about an `unknown` one) and `status`. While a copy runs, that has
-the bytes `done`, their `total` (0 until syq has found all files) and a `note`. What
-is not known is `null`. If a server does not answer, the command says so, lists the
-others and exits with 1.
+List jobs, those that began last first. If a server does not answer, the command
+says so, lists the others and exits with 1.
+
+`--json` prints one object per job, for scripts. What is not known is `null`.
+
+| Field | Contents |
+|---|---|
+| `job` | The name for the other commands: `server`, a colon and `id` |
+| `name` | What is copied to where |
+| `state` | As in the table above |
+| `code` | The exit status of the copy |
+| `age`, `ended` | Seconds since it began and ended |
+| `status` | How far it is, or came: the bytes `done`, their `total` (0 until syq has found all files) and a `note` |
+| `elsewhere` | The server that knows more, if the state is `unknown` |
 
 <!-- CLI: jobs list -->
 ```text
