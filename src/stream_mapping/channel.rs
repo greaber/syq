@@ -11,6 +11,7 @@ use std::{
 
 const VERSION: u64 = 1;
 const MAX_FRAME: usize = 65536;
+pub(super) const BATCH_RECEIPT: bool = cfg!(target_os = "macos");
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -40,6 +41,8 @@ struct Hello {
     max_callbacks: Option<usize>,
     #[serde(default)]
     short_batches: bool,
+    #[serde(default)]
+    batch_receipt: bool,
 }
 
 pub(super) struct Channel {
@@ -132,7 +135,7 @@ impl Channel {
         drop(socket);
         channel.pipeline = hello.pipeline.unwrap_or(false);
         channel.batch = hello.pipeline.is_some();
-        if hello.short_batches && channel.pipeline {
+        if hello.short_batches && channel.pipeline && (!BATCH_RECEIPT || hello.batch_receipt) {
             channel.short = Some(super::batch::Batch::default());
         }
         if let Some(maximum) = hello.max_callbacks {

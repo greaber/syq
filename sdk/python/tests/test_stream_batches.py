@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import socket
 import struct
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -19,8 +20,38 @@ from syq._callback_runtime import Callbacks
 from syq._stream_batches import Batch, _Transfer
 from syq._stream_channel import receive, send
 
+_BATCH_FDS = 2 if sys.platform == "darwin" else 1
+
 
 class BatchFraming(unittest.TestCase):
+    def test_receipt_pipe_closes_before_the_first_request(self):
+        entry = syq.MappingEntry("file", syq.StreamDestination(lambda reader: reader.read()))
+        callbacks = Callbacks({0: entry, 1: entry}, None)
+        self.addCleanup(callbacks.close, abort=False)
+        callbacks.child.settimeout(3)
+        client, peer = socket.socketpair()
+
+        def messages():
+            yield {"type": "hello", "version": 1}, []
+            reply, fds = receive(callbacks.child)
+            self.assertTrue(reply["batch_receipt"])
+            self.assertEqual(fds, [])
+            read, write = os.pipe()
+            with os.fdopen(read, "rb", buffering=0) as receipt:
+                os.set_blocking(read, False)
+                yield {"type": "batch"}, [client.detach(), write]
+                self.assertEqual(receipt.read(1), b"")
+            peer.shutdown(socket.SHUT_WR)
+            yield {"type": "end"}, []
+
+        with (
+            client, peer,
+            patch("syq._callback_runtime.sys", platform="darwin"),
+            patch("syq._callback_runtime.receive", side_effect=messages()),
+        ):
+            callbacks._serve()
+        callbacks.raise_error()
+
     def test_disconnect_releases_a_worker_waiting_for_a_pipe(self):
         stopped = threading.Event()
         def produce(out):
@@ -264,7 +295,7 @@ class CallbackBatches(unittest.TestCase):
 
         self.client.cp(mapping=[syq.MappingEntry(str(i), consumer(i)) for i in range(len(data))], cwd=self.root)
         self.assertEqual(received, dict(enumerate(data)))
-        self.assertEqual(self.batches, [1, 1])
+        self.assertEqual(self.batches, [_BATCH_FDS, _BATCH_FDS])
         self.assertEqual(self.starts, [])
 
     def test_growth_and_descriptor_access_continue_once_at_the_right_offset(self):
@@ -295,7 +326,7 @@ class CallbackBatches(unittest.TestCase):
                                 syq.MappingEntry("parts", syq.StreamDestination(lambda reader: reader.read(1)))],
                        cwd=self.root)
         self.assertEqual(self.starts, [0])
-        self.assertEqual(self.batches, [1, 1])
+        self.assertEqual(self.batches, [_BATCH_FDS, _BATCH_FDS])
 
     def test_close_then_raise_never_commits(self):
         refused_before_failure = []
@@ -395,6 +426,25 @@ class CallbackBatches(unittest.TestCase):
         self.assertCountEqual(self.starts, [0, 0, 1, 0, 1])
         self.assertEqual(self.batches, [])
 
+    def test_batch_client_without_receipt_support_can_still_copy(self):
+        def old_reply(channel, reply):
+            self.assertTrue(reply["short_batches"])
+            reply.pop("batch_receipt", None)
+            send(channel, reply)
+
+        entries = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ok")), str(i))
+                   for i in range(2)]
+        with patch("syq._callback_runtime.send", old_reply):
+            self.client.cp(mapping=entries, into=self.root)
+        if sys.platform == "darwin":
+            self.assertEqual(self.batches, [])
+            self.assertCountEqual(self.starts, [0, 1])
+        else:
+            self.assertEqual(self.batches, [1])
+            self.assertEqual(self.starts, [])
+        for i in range(2):
+            self.assertEqual((self.root / str(i)).read_bytes(), b"ok")
+
     def test_async_short_callbacks_do_not_need_a_pipe_worker(self):
         async def run():
             client = syq.AsyncClient(**self.config)
@@ -418,7 +468,7 @@ class CallbackBatches(unittest.TestCase):
                 await client.cp(mapping=[syq.MappingEntry(source(i), str(i)) for i in range(9)], into=self.root)
                 await client.cp(mapping=[syq.MappingEntry(str(i), destination(i)) for i in range(9)], cwd=self.root)
         asyncio.run(run())
-        self.assertEqual(self.batches, [1, 1])
+        self.assertEqual(self.batches, [_BATCH_FDS, _BATCH_FDS])
         self.assertEqual(self.starts, [])
 
     def test_mixed_async_growth_and_blocking_callbacks(self):
@@ -454,7 +504,7 @@ class CallbackBatches(unittest.TestCase):
                     for i in range(8)
                 ], into=self.root)
         asyncio.run(run())
-        self.assertEqual(self.batches, [1])
+        self.assertEqual(self.batches, [_BATCH_FDS])
         for i in range(8):
             self.assertEqual((self.root / str(i)).read_bytes(), b"ok")
 

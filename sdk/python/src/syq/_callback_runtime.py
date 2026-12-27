@@ -11,6 +11,7 @@ import resource
 import signal
 import socket
 import subprocess
+import sys
 import threading
 
 from ._payload_io import OwnedPayload
@@ -168,6 +169,8 @@ class Callbacks:
                 reply["max_callbacks"] = self._maximum
                 if len(self.entries) > 1:
                     reply["short_batches"] = True
+                    if sys.platform == "darwin":
+                        reply["batch_receipt"] = True
             send(self.channel, reply)
             while True:
                 record, fds = receive(self.channel)
@@ -178,6 +181,9 @@ class Callbacks:
                         self._interrupted = record.get("interrupted") is True
                         return
                     if kind == "batch":
+                        if reply.get("batch_receipt") and len(fds) == 2:
+                            # The socket is ours now. Let syq drop its copy.
+                            os.close(fds.pop())
                         if not reply.get("short_batches") or batch is not None or len(fds) != 1:
                             raise SyqProtocolError("unexpected stream mapping batch")
                         batch = Batch(self, fds.pop())

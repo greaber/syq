@@ -875,7 +875,8 @@ for i in range(12):
                         expected_hash=syq.Hash("sha256", hashlib.sha256(data).hexdigest()) if int(key) % 2 else None)
                         for key, data in contents.items()],
                         from_="s3://bucket", **options)
-                self.assertEqual(admissions, [("batch", 1), ("batch", 1)])
+                batch = ("batch", 2 if sys.platform == "darwin" else 1)
+                self.assertEqual(admissions, [batch, batch])
                 self.assertEqual(received, contents)
                 self.assertEqual(heads, [])
                 self.assertCountEqual(requests, [(f"/bucket/{k}", 0, 16383) for k in contents])
