@@ -103,9 +103,35 @@ fn child(arguments: Vec<OsString>, inherit: Vec<RawFd>) -> io::Result<Command> {
 }
 
 pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
+    // The SDK validates our pipe before writing the caller's file. Its
+    // private prefix lends us that file on stdin for the same overlap check.
+    // Restore the SDK's empty stdin before parsing or starting any helpers.
+    let (argv, sink) = match argv.split_first() {
+        Some((flag, args)) if flag == "--sdk-results-on-stdin" => {
+            let file = crate::cli::InputFd(libc::STDIN_FILENO).reader()?;
+            let null = File::open("/dev/null")?;
+            // SAFETY: null stays open across dup2. Only the SDK uses this
+            // prefix, before any consumer of stdin. The duplicate held in
+            // file is close-on-exec and dropped after the check.
+            if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+                return Err(io::Error::last_os_error()).context("restore empty SDK input");
+            }
+            (args, Some(file))
+        }
+        _ => (argv, None),
+    };
     let request = crate::cli::mv::parse(argv).map_err(usage)?;
     let copy = &request.copy;
     check_same_endpoint(copy).map_err(usage)?;
+    if let Some(sink) = sink {
+        if !matches!(
+            copy.output.results,
+            Some(crate::cli::ResultsTarget::Descriptor(_))
+        ) {
+            bail!("SDK results require a separate results pipe");
+        }
+        check_results_file(copy, &sink)?;
+    }
     let mut report = Report::start(copy)?;
     let result = execute(argv, &request, &mut report);
     report.finish(&result);

@@ -60,11 +60,17 @@ impl Parents {
         ops: &mut crate::fsops::FsOps,
         path: &[u8],
         placement: &StreamPlacement,
+        follow: bool,
         create: bool,
     ) -> Result<Option<PinnedPath>> {
+        if follow {
+            // Only a followed link can lead outside the checked directory.
+            // The mapping entry itself must still name a descendant.
+            crate::mapping::validate_manifest_path(path, "dst")?;
+        }
         let exclusive = placement.existence == crate::cli::Existence::New;
         ops.stream_mapping_directory(create, exclusive)?
-            .map(|directory| resolve(directory, path))
+            .map(|directory| resolve(directory, path, follow))
             .transpose()
     }
 
@@ -150,15 +156,20 @@ impl Parents {
         match self.remove(id).context("unknown stream admission")? {
             Ticket::Pinned {
                 directory, name, ..
-            } => resolve(&directory, &name),
-            Ticket::InMapping(path) => Self::mapped(ops, &path, placement, true)?
+            } => resolve(&directory, &name, false),
+            Ticket::InMapping(path) => Self::mapped(ops, &path, placement, false, true)?
                 .context("missing mapping destination directory"),
         }
     }
 }
 
-fn resolve(directory: &File, name: &[u8]) -> Result<PinnedPath> {
-    OperatorResolver::beneath(directory, true, OperatorSymlinkPolicy::Refuse)?.resolve(
+fn resolve(directory: &File, name: &[u8], follow: bool) -> Result<PinnedPath> {
+    let policy = if follow {
+        OperatorSymlinkPolicy::FollowAll
+    } else {
+        OperatorSymlinkPolicy::Refuse
+    };
+    OperatorResolver::beneath(directory, !follow, policy)?.resolve(
         name,
         OperatorFinalComponent::UnpinnedEntry {
             follow_symlink: false,
@@ -166,6 +177,26 @@ fn resolve(directory: &File, name: &[u8]) -> Result<PinnedPath> {
         true,
         &mut Vec::new(),
     )
+}
+
+#[test]
+fn following_links_still_requires_a_relative_mapping_entry() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("new");
+    let mut ops = crate::fsops::FsOps::new();
+    assert!(matches!(
+        ops.handle(&crate::proto::Request::CheckOperatorDirectory {
+            path: crate::fsops::path_bytes(&path),
+            allow_missing: true,
+            symlink_policy: OperatorSymlinkPolicy::FollowAll,
+            require_search: false,
+        }),
+        Response::DirectorySelection(None)
+    ));
+    for name in [b"../other".as_slice(), b"/other", b"dir/../../other"] {
+        assert!(Parents::mapped(&mut ops, name, &StreamPlacement::default(), true, true).is_err());
+        assert!(!path.exists());
+    }
 }
 
 #[test]

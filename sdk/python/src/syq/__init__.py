@@ -35,6 +35,9 @@ from .models import (
     IgnoreFrom,
     MappingEntry,
     MappingStreamResult,
+    MovePhase,
+    MovePhaseStatus,
+    MvResult,
     DestinationMetadata,
     OperationAction,
     OperationResult,
@@ -52,12 +55,16 @@ from .models import (
     RemovalDisposition,
     RemovalResult,
     RemovalTrace,
+    RenameDisposition,
+    RenameResult,
+    SourceKept,
     TraceEvent,
     TraceReason,
 )
 
 _default_client = Client()
 cp = _default_client.cp
+mv = _default_client.mv
 rm = _default_client.rm
 map = _default_client.map
 find = _default_client.find
@@ -98,6 +105,9 @@ __all__ = [
     "MapStream",
     "MappingEntry",
     "MappingStreamResult",
+    "MovePhase",
+    "MovePhaseStatus",
+    "MvResult",
     "DestinationMetadata",
     "OperationAction",
     "OperationResult",
@@ -116,6 +126,9 @@ __all__ = [
     "RemovalDisposition",
     "RemovalResult",
     "RemovalTrace",
+    "RenameDisposition",
+    "RenameResult",
+    "SourceKept",
     "SyqInstallError",
     "SyqInvocationError",
     "SyqOperationError",
@@ -129,6 +142,7 @@ __all__ = [
     "ls",
     "managed_executable",
     "map",
+    "mv",
     "rm",
     "run",
     "version",

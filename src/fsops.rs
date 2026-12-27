@@ -1468,7 +1468,7 @@ impl FsOps {
         Ok(anchor)
     }
 
-    /// Callback batches share the directory retained by CheckOperatorDirectory.
+    /// Callback uploads share the directory retained by CheckOperatorDirectory.
     /// Only a write may create it. Never retry by name after losing a newly
     /// created directory, even if a later entry could open its replacement.
     pub(crate) fn stream_mapping_directory(

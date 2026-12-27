@@ -481,6 +481,7 @@ impl FileSession {
                             ops,
                             path,
                             placement,
+                            *follow,
                             !*dry_run && !*only_existing,
                         )?
                         else {

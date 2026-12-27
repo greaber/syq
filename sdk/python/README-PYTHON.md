@@ -112,6 +112,25 @@ syq.cp(srcs_in="project", into="backup",
 See [Select entries with expressions](https://greaber.github.io/syq/expressions.html)
 for the fields and operators.
 
+## Move files
+
+Preview a move before changing the source or destination.
+
+```python
+preview = syq.mv("data", into="archive", dry_run=True)
+print(preview.renames_planned, preview.files_transferred, preview.entries_planned)
+```
+
+Omit `dry_run=True` to move the files. A local rename can move a whole tree
+without copying files. Otherwise syq copies first and removes sources only
+after a successful copy. Read `result.entries_kept` even on success. A file
+that changed during the move may still be at the source.
+
+If the call raises `syq.SyqOperationError`, check `error.result.copy_status`
+and `error.result.removal_status` separately. After a successful copy and a
+failed removal, [move what is left](https://greaber.github.io/syq/commands/mv.html#moving-what-is-left)
+so you keep any newer contents. See the [move reference](https://greaber.github.io/syq/python-operations.html#mv).
+
 ## Remove files
 
 ```python

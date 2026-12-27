@@ -4033,9 +4033,11 @@ mod native_sdk_inventory_tests {
         follow_up: Vec<String>,
     }
 
-    fn long_options(command: clap::Command) -> BTreeSet<String> {
+    fn long_options(name: &str, command: clap::Command) -> BTreeSet<String> {
         command
             .get_arguments()
+            // mv inherits the copy parser, including hidden options it rejects.
+            .filter(|argument| name != "mv" || !argument.is_hide_set())
             .filter_map(|argument| argument.get_long().map(str::to_owned))
             .collect()
     }
@@ -4048,6 +4050,7 @@ mod native_sdk_inventory_tests {
         assert_eq!(inventory.schema, 1);
         let commands = [
             ("cp", NativeCopyCommand::command()),
+            ("mv", mv::command()),
             ("rm", NativeRmCommand::command()),
             ("clean-partials", CleanPartialsCommand::command()),
             ("map", NativeMapCommand::command()),
@@ -4084,7 +4087,7 @@ mod native_sdk_inventory_tests {
             }
             assert_eq!(
                 declared,
-                long_options(command),
+                long_options(name, command),
                 "update sdk/python/native-api.json whenever the native CLI changes"
             );
         }

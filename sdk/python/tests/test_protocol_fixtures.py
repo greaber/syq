@@ -149,6 +149,7 @@ class AutomationFixtureTests(unittest.TestCase):
             "partial.ndjson": ("cp", False, True, False, 23, None),
             "refused.ndjson": ("cp", True, False, False, 25, None),
             "success.ndjson": ("cp", False, True, False, 0, None),
+            "mv.ndjson": ("mv", False, False, False, 0, None),
             "rm-dry-partial.ndjson": ("rm", False, False, True, 23, 1),
             "rm-dry-run.ndjson": ("rm", False, False, True, 0, 1),
             "rm-failed.ndjson": ("rm", False, False, False, 1, 1),
@@ -157,7 +158,7 @@ class AutomationFixtureTests(unittest.TestCase):
         }
         self.assertEqual(
             {path.name for path in FIXTURES.glob("*.ndjson")},
-            set(cases) | {"mv.ndjson"},
+            set(cases),
             "classify every committed automation fixture",
         )
 
@@ -195,7 +196,7 @@ class AutomationFixtureTests(unittest.TestCase):
                 self.assertIsInstance(events[0], syq.RunEvent)
                 self.assertIs(events[-1], result)
                 self.assertIsInstance(
-                    result, syq.CpResult if mode == "cp" else syq.RmResult
+                    result, {"cp": syq.CpResult, "mv": syq.MvResult, "rm": syq.RmResult}[mode]
                 )
                 if mode == "cp" and dry_run:
                     self.assertEqual(result.bytes_transferred, 8)
