@@ -853,10 +853,6 @@ impl Mapping {
         anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
         // Every entry of a small mapping is planned: its jobs may begin.
         if let Some(held) = self.held.take() {
-            for (key, path) in discard {
-                engine.check_cancelled()?;
-                engine.forget_relay(&key, &path).await;
-            }
             let count = held.len();
             for (index, job) in held.into_iter().enumerate() {
                 planner
@@ -864,7 +860,14 @@ impl Mapping {
                     .await?;
             }
         }
-        planner.begin_lookup(0, true).await
+        // Sending the first jobs can still fail if the destination
+        // refuses a required listing. Leave saved parts alone then.
+        planner.begin_lookup(0, true).await?;
+        for (key, path) in discard {
+            engine.check_cancelled()?;
+            engine.forget_relay(&key, &path).await;
+        }
+        Ok(())
     }
 
     /// Check the destination's existence, once, as a plan made first does
@@ -917,15 +920,6 @@ impl Mapping {
             &path,
             &self.target,
         )?;
-        if judged.excluded() {
-            progress.files_excluded.fetch_add(1, Relaxed);
-            return Ok(());
-        }
-        let selection::Judged {
-            expression_path,
-            expression_destination_path,
-            ..
-        } = judged;
         if directory {
             if let Some((file, path)) = engine.former_file_upload(&key, &path).await {
                 if self.held.is_some() {
@@ -935,6 +929,15 @@ impl Mapping {
                 }
             }
         }
+        if judged.excluded() {
+            progress.files_excluded.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        let selection::Judged {
+            expression_path,
+            expression_destination_path,
+            ..
+        } = judged;
         if kind == ObjectKind::Dir
             && engine.options.directory_markers == super::super::super::DirectoryMarkers::None
         {

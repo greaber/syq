@@ -3851,6 +3851,9 @@ impl Engine {
                     &path,
                     destination_prefix,
                 )?;
+                if mapped && directory {
+                    discard_uploads.extend(self.former_file_upload(&key, &path).await);
+                }
                 if judged.selected == Some(false) {
                     self.progress.files_excluded.fetch_add(1, Relaxed);
                     continue;
@@ -3867,9 +3870,6 @@ impl Engine {
                 }
                 if track_empty_markers {
                     undecided_where.push(judged.selected.is_none());
-                }
-                if mapped && directory {
-                    discard_uploads.extend(self.former_file_upload(&key, &path).await);
                 }
                 out.push(Download {
                     expression_path: judged.expression_path,
