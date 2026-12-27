@@ -1089,7 +1089,7 @@ fn an_upload_that_deletes_looks_only_once() {
     }
 }
 
-/// Nothing is looked for in directories that the copy has created. That also holds
+/// Nothing is looked for in a destination that the copy has created. That also holds
 /// if its files are too large to go along.
 #[test]
 fn nothing_is_there_to_delete_in_a_new_directory() {
@@ -1097,11 +1097,11 @@ fn nothing_is_there_to_delete_in_a_new_directory() {
     change(&t, "src/sub/file", &prng(300_000, 77), 1_600_000_000);
     set_mtime(&t.path("src/sub"), 1_600_000_000);
     set_mtime(&t.path("src"), 1_600_000_000);
-    for (index, (source, target, looks)) in [
-        ("src/", "missing/", false),
-        ("src", "missing/", false),
-        ("src", "", false),
-        ("src/", "", true),
+    for (index, (source, target, looks, removes)) in [
+        ("src/", "missing/", false, false),
+        ("src", "missing/", false, false),
+        ("src", "", true, false),
+        ("src/", "", true, true),
     ]
     .into_iter()
     .enumerate()
@@ -1116,13 +1116,56 @@ fn nothing_is_there_to_delete_in_a_new_directory() {
         let requests = fs::read_to_string(t.path("requests")).unwrap();
         let stats = requests.lines().filter(|line| line.starts_with("stat "));
         assert_eq!(stats.count() > 0, looks, "{source} {target}: {requests}");
-        assert_eq!(t.path(&format!("{base}/other")).exists(), !looks);
+        assert_eq!(t.path(&format!("{base}/other")).exists(), !removes);
         let copied = match source.ends_with('/') {
             true => target,
             false => format!("{target}src"),
         };
         assert_same(&t, "src", &copied, true);
     }
+}
+
+/// Deletions need a look at everything, also at a directory that is only thought to
+/// be new.
+#[test]
+fn nothing_is_deleted_if_a_new_directory_cannot_be_listed() {
+    let t = Tmp::new();
+    for path in ["src/a", "src/b", "there/a"] {
+        fs::create_dir_all(t.path(path)).unwrap();
+    }
+    write(&t.path("there/a/old"), b"old");
+    let sources = ["src/a", "src/b"].map(|path| t.s(path));
+    let there = t.s("there");
+    let args = ["cp", &sources[0], &sources[1], "--prune", "--into", &there];
+    // The owner may write into a new directory, and not read it.
+    let env = [("FAKE_REMOTE_UMASK", "0422")];
+    let (output, _) = push(&t, &args, &env);
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert!(stderr_of(&output).contains("skipping deletions"));
+    assert!(t.path("there/a/old").exists());
+}
+
+/// The metadata of the directories is sent along with the deletions, and not
+/// applied if the receiver refuses those.
+#[test]
+fn directories_are_not_changed_after_refused_deletions() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    write(&t.path("dst/old"), b"old");
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(t.path("src"), mode(0o755)).unwrap();
+    fs::set_permissions(t.path("dst"), mode(0o700)).unwrap();
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", "--delete", &t.s("src/"), &destination];
+    let (output, _) = push(&t, &args, &[("SYQ_TEST_SPOIL_APPLY", "refuse old")]);
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("injected refusal"));
+    assert!(t.path("dst/old").exists());
+    let found = fs::metadata(t.path("dst")).unwrap().mode();
+    assert_eq!(found & 0o777, 0o700);
+    assert_output_ok(&push(&t, &args, &[]).0);
+    assert!(!t.path("dst/old").exists());
+    assert_same(&t, "src", "dst", true);
 }
 
 /// Files that differ in the fraction of a second are the same to `rsync`.

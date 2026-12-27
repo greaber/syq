@@ -2671,9 +2671,11 @@ impl Planner<'_> {
         // These sets exist only to validate and apply mapped scan entries.
         // Jobs already own the source spelling needed by workers. Deletion
         // alone still needs the destination claims.
-        let created = std::mem::take(&mut self.created_dirs);
-        // There is nothing to delete where the copy has created the directory.
-        self.delete_roots.retain(|root| !created.contains(root));
+        self.created_dirs = std::collections::HashSet::new();
+        // There is nothing to delete in a destination that this copy created.
+        if self.destination_root_known_missing {
+            self.delete_roots = Vec::new();
+        }
         self.missing_dirs = std::collections::HashSet::new();
         self.blocked_directory_paths = std::collections::HashSet::new();
         // Dry-run traces need every directory identity. Live copies only need
@@ -7086,8 +7088,10 @@ impl Planner<'_> {
                         "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
                         format_args!("{} {unanswered}", ops.len()),
                     )?;
-                    match self.dst.send_pending(Request::Apply { ops }) {
-                        Ok(reply) => behind = Some(reply),
+                    // The receiver does not apply it either if it refuses one of
+                    // the requests before.
+                    match self.dst.send_applies(vec![ops]) {
+                        Ok(mut reply) => behind = reply.pop(),
                         Err(error) => failure = Some(error),
                     }
                 }

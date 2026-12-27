@@ -433,7 +433,8 @@ impl FsOps {
         names: &PlannedNames,
         directories: &[PathBytes],
     ) -> Option<ListedAhead> {
-        if self.holds_only(names, directories) {
+        // The sender reports what goes wrong as it scans them itself.
+        if !self.holds_others(names, directories).ok()?? {
             return Some(ListedAhead::Nothing);
         }
         let all: HashSet<&[u8]> = directories.iter().map(Vec::as_slice).collect();
@@ -453,12 +454,13 @@ impl FsOps {
             let mut scan = self.named_roots(roots, (&[], true), batches, false).ok()?;
             let mut found = Vec::new();
             let mut sink = |batch: Vec<Entry>| {
-                let bytes = batch.iter().map(|it| it.path.len() + LISTED_ENTRY_BYTES);
+                let bytes = batch.iter().map(|it| {
+                    it.path.len() + it.link.as_ref().map_or(0, Vec::len) + LISTED_ENTRY_BYTES
+                });
                 left = left.checked_sub(bytes.sum()).context("too many")?;
                 found.extend(batch);
                 Ok(())
             };
-            // The sender reports what goes wrong as it scans it itself.
             let mut failed = false;
             let mut warn = |_| failed = true;
             scan.scan_next(&mut sink, None, &mut |_| Ok(()), &mut warn)
@@ -471,43 +473,47 @@ impl FsOps {
         Some(ListedAhead::All(listed))
     }
 
-    /// Whether nothing is in the copy's `directories` but its `names`.
-    fn holds_only(&self, names: &PlannedNames, directories: &[PathBytes]) -> bool {
-        let check = || -> Result<bool> {
-            let root = self.destination_root.as_ref().context("no destination")?;
-            let others = names
-                .others
-                .iter()
-                .map(|path| self.destination_relative(path));
-            let others = others.collect::<Result<Vec<_>>>()?;
-            let mut held: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
-            for path in directories
-                .iter()
-                .chain(&others)
-                .filter(|path| !path.is_empty())
-            {
-                let at = path.iter().rposition(|&byte| byte == b'/');
-                let (parent, name) =
-                    at.map_or((&b""[..], &path[..]), |at| (&path[..at], &path[at + 1..]));
-                held.entry(parent).or_default().insert(name);
+    /// Whether anything is in the copy's `directories` besides its `names`. None if
+    /// they hold so much that their entries need not be looked at.
+    fn holds_others(
+        &self,
+        names: &PlannedNames,
+        directories: &[PathBytes],
+    ) -> Result<Option<bool>> {
+        let root = self.destination_root.as_ref().context("no destination")?;
+        let others = names
+            .others
+            .iter()
+            .map(|path| self.destination_relative(path));
+        let others = others.collect::<Result<Vec<_>>>()?;
+        let mut held: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+        for path in directories
+            .iter()
+            .chain(&others)
+            .filter(|path| !path.is_empty())
+        {
+            let at = path.iter().rposition(|&byte| byte == b'/');
+            let (parent, name) =
+                at.map_or((&b""[..], &path[..]), |at| (&path[..at], &path[at + 1..]));
+            held.entry(parent).or_default().insert(name);
+        }
+        let nothing = HashSet::new();
+        let (mut all, mut unknown) = (0, false);
+        for path in directories {
+            let known = held.get(&path[..]).unwrap_or(&nothing);
+            let directory = root.open_directory(&RelativePath::new(path)?)?;
+            // More than that need not be read.
+            let most = known.len().max(LISTED_BYTES / LISTED_ENTRY_BYTES);
+            let listing = root.start_listing(&directory, most + 1)?;
+            if !listing.is_finished() {
+                return Ok(None);
             }
-            let nothing = HashSet::new();
-            for path in directories {
-                let known = held.get(&path[..]).unwrap_or(&nothing);
-                let directory = root.open_directory(&RelativePath::new(path)?)?;
-                // More than that need not be read.
-                let listing = root.start_listing(&directory, known.len() + 1)?;
-                if !listing.is_finished() {
-                    return Ok(false);
-                }
-                let found = root.finish_listing(listing)?;
-                if !found.iter().all(|entry| known.contains(&entry.name[..])) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        check().unwrap_or(false)
+            let found = root.finish_listing(listing)?;
+            all += found.len();
+            unknown |= !found.iter().all(|entry| known.contains(&entry.name[..]));
+        }
+        let too_many = unknown && all > LISTED_BYTES / LISTED_ENTRY_BYTES;
+        Ok((!too_many).then_some(unknown))
     }
 
     fn finish_ahead(
