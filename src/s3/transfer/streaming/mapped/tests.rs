@@ -194,7 +194,7 @@ async fn cancellation_interrupts_the_whole_plan_while_its_input_is_still_open() 
     let mut collecting = Box::pin(engine.whole_remote_mapping());
     assert!(futures_util::poll!(&mut collecting).is_pending());
     engine.cancel();
-    let error = collecting.await.err().expect("cancelled mapping must fail");
+    let error = collecting.await.expect_err("cancelled mapping must fail");
     assert!(error.to_string().contains("cancelled"), "{error:#}");
     drop(writer);
 }
