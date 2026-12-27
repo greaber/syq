@@ -96,6 +96,8 @@ def run(directory, upload, options, payloads, *, abort=False, skipped=False, pip
                         assert message['type'] == 'transferred' and not fds
                         assert index in started and index not in completed
                         completed.add(index)
+                        if together is not None and together.broken:
+                            raise AssertionError(f'Timed out waiting for two TCP streams to overlap: {message}')
                         assert bool(message['error']) == abort, message
                 for job in jobs:
                     job.result(timeout=10)
@@ -131,11 +133,12 @@ def main():
             download = ['--from', host, '--cwd', prefix, '--into', '.', *common]
             for options, sending in [(upload, True), (download, False)]:
                 # Without overlap, a single TCP connection can serve all four
-                # entries. Hold each pair open past the first I/O. At 4 KiB
-                # per request, a 2 MiB file won't fit in the 1 MiB pipe plus
-                # the download worker's queue of 64 replies.
+                # entries. Flush more than the 1 MiB pipe can hold before
+                # either producer closes it. On download, pause after one byte
+                # and use small requests so the pipe and 64 queued replies
+                # cannot hold the whole 2 MiB file.
                 together = Barrier(2, timeout=15) if name == 'tcp' else None
-                tuning = workers + (',request-size=4K' if together else '')
+                tuning = workers + (',request-size=4K' if together and not sending else '')
                 diagnostic = run(directory, sending, [*options, tuning], payloads, together=together)
                 expected = b'EncryptedTcp' if name == 'tcp' else b'Ssh'
                 # A short entry can finish before its second worker gets shared
