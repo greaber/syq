@@ -435,8 +435,7 @@ async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
     }
 }
 
-#[tokio::test]
-async fn a_truncated_reply_is_never_an_empty_success() {
+async fn truncated_reply(trailers: bool) {
     let (client, mut streams) = link().await;
     let queue = Queue::new(client);
     let request = Request::get("https://objects.example/bucket/file")
@@ -467,11 +466,36 @@ async fn a_truncated_reply_is_never_an_empty_success() {
     output
         .send_data(wire::pack(&(0_u8, head), wire::REPLY).unwrap(), false)
         .unwrap();
-    output
-        .send_data(Bytes::from_static(&[0, 0, 9]), true)
-        .unwrap();
+    if trailers {
+        let mut fields = http::HeaderMap::new();
+        fields.insert("x-result", "ok".parse().unwrap());
+        let reply = wire::Reply::Trailers((&fields).into());
+        output
+            .send_data(wire::pack(&(0_u8, reply), wire::REPLY).unwrap(), true)
+            .unwrap();
+    } else {
+        output
+            .send_data(Bytes::from_static(&[0, 0, 9]), true)
+            .unwrap();
+    }
     let body = call.await.unwrap().try_into_http1x().unwrap().into_body();
-    assert!(body.collect().await.is_err());
+    if trailers {
+        // The SDK treats trailers as EOF. The missing End must win.
+        let bytes = aws_smithy_types::byte_stream::ByteStream::new(body);
+        assert!(bytes.collect().await.is_err());
+    } else {
+        assert!(body.collect().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_reply_is_never_an_empty_success() {
+    truncated_reply(false).await;
+}
+
+#[tokio::test]
+async fn trailers_cannot_hide_a_missing_end_from_the_sdk() {
+    truncated_reply(true).await;
 }
 
 #[tokio::test]

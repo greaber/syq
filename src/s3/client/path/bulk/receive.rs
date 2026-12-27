@@ -52,7 +52,10 @@ impl Slot {
                         }),
                     })
                 };
-                let _ = tx.send(Ok(head.map(|_| body)));
+                if tx.send(Ok(head.map(|_| body))).is_err() {
+                    // The caller disappeared while we built the response.
+                    *self = Self::Closed;
+                }
             }
             // If headers have arrived, a reset is a body error. Closing the
             // writer without an explicit End makes the reader observe it.
