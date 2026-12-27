@@ -198,11 +198,17 @@ async fn a_cancelled_call_identifies_only_its_own_request() {
         .send_response(http::Response::new(()), false)
         .unwrap();
     let reset = wire::pack(&(1_u8, wire::Reply::Reset(ACCEPTED_EARLY)), wire::REPLY).unwrap();
-    output.send_data(reset, true).unwrap();
+    output.send_data(reset, false).unwrap();
     let Err(e) = b.await else {
         panic!("accepted early")
     };
     assert!(retry::marked_permanent(&e));
+    // The helper has already received the withdrawal. A separate EOF
+    // after the last reply must not race a reset from the client.
+    output.send_data(Bytes::new(), true).unwrap();
+    while let Some(data) = body.data().await {
+        assert!(data.unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -870,6 +876,7 @@ async fn successful_neighbors_keep_their_own_headers_and_bodies() {
 }
 
 enum LastCall {
+    CancelBeforeHeaders,
     Cancel,
     FinishFirst,
     FinishLast,
@@ -903,12 +910,15 @@ async fn withdraw_without_credit(last: LastCall) {
         data.extend_from_slice(&input.data().await.unwrap().unwrap());
     }
     assert_eq!(data.last(), Some(&wire::START));
-    let mut output = response
-        .send_response(http::Response::new(()), false)
-        .unwrap();
+    let mut output = (!matches!(last, LastCall::CancelBeforeHeaders)).then(|| {
+        response
+            .send_response(http::Response::new(()), false)
+            .unwrap()
+    });
     let first = pending.remove(0);
     let late = matches!(last, LastCall::FinishLast);
     let finish = async {
+        let output = output.as_mut().unwrap();
         let fields = http::HeaderMap::new();
         if late {
             // A withdrawn request may still get a reply. Counting this
@@ -938,7 +948,7 @@ async fn withdraw_without_credit(last: LastCall) {
         assert!(body.collect().await.unwrap().to_bytes().is_empty());
     };
     match last {
-        LastCall::Cancel => {
+        LastCall::CancelBeforeHeaders | LastCall::Cancel => {
             drop(finish);
             tokio::task::yield_now().await;
             drop(pending);
@@ -964,6 +974,11 @@ async fn withdraw_without_credit(last: LastCall) {
 #[tokio::test]
 async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
     withdraw_without_credit(LastCall::Cancel).await;
+}
+
+#[tokio::test]
+async fn withdrawing_every_call_before_reply_headers_resets_a_stalled_stream() {
+    withdraw_without_credit(LastCall::CancelBeforeHeaders).await;
 }
 
 #[tokio::test]

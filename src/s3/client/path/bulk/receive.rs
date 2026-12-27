@@ -219,10 +219,10 @@ impl Body for Download {
         };
         let trailers = buf.trailers.take();
         drop(buf);
-        let mut cancel = this.cancel.take().unwrap();
+        // Trailers and errors can both be the reader's last poll. The
+        // response has already ended, so neither needs a withdrawal.
+        this.cancel.take().unwrap().disarm();
         if complete {
-            // The SDK treats trailers as EOF and may never poll again.
-            cancel.disarm();
             Poll::Ready(trailers.map(|fields| Ok(Frame::trailers(fields))))
         } else {
             Poll::Ready(Some(Err(std::io::Error::other(

@@ -370,7 +370,6 @@ async fn transmit(
 ) -> Result<()> {
     let mut dispatched = false;
     let mut finished = [false; COUNT];
-    let mut abandoned = false;
     packet.extend_from_slice(&[wire::START]);
     loop {
         // try_recv cannot spuriously report an empty queue, even with
@@ -402,7 +401,9 @@ async fn transmit(
         let id = match update {
             Update::Credit(id) => {
                 ensure!(dispatched);
-                packet.extend_from_slice(&[id | wire::CREDIT]);
+                if !finished[id as usize] {
+                    packet.extend_from_slice(&[id | wire::CREDIT]);
+                }
                 continue;
             }
             Update::Withdraw(id) | Update::Finished(id) => id,
@@ -413,18 +414,23 @@ async fn transmit(
             continue;
         }
         live -= 1;
-        if matches!(update, Update::Withdraw(_)) {
-            abandoned = true;
+        let withdraw = matches!(update, Update::Withdraw(_));
+        // Once the helper has received all withdrawals, let the last
+        // reply and EOF arrive separately. Reset only if a withdrawal
+        // still needs credit, including in a partially sent control packet.
+        if live == 0
+            && (withdraw || !dispatched || packet.iter().any(|byte| byte & wire::CREDIT == 0))
+        {
+            sender.send_reset(h2::Reason::CANCEL);
+            return Ok(());
+        }
+        if withdraw {
             if dispatched {
                 packet.extend_from_slice(&[id]);
             } else {
                 packet.truncate(packet.len() - 1);
                 packet.extend_from_slice(&[id, wire::START]);
             }
-        }
-        if live == 0 && abandoned {
-            sender.send_reset(h2::Reason::CANCEL);
-            return Ok(());
         }
     }
 }
