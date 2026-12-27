@@ -1960,6 +1960,18 @@ mod tests {
     }
 
     #[test]
+    fn the_quickest_trip_shows_the_queue_where_packets_wait() {
+        let mut path = crowded(1000.0, &[]);
+        // One came just in time for its turn, and all later ones had to wait.
+        for trip in [10, 110, 110, 110, 110, 110, 110, 110, 110] {
+            path.trip.add(0, trip * MILLISECOND as i64);
+        }
+        assert_eq!(path.queue(), 100 * MILLISECOND);
+        path.waited_at[0] = Some(0);
+        assert_eq!(path.queue(), 0);
+    }
+
+    #[test]
     fn a_sender_makes_up_only_for_time_that_it_lost() {
         // So many packets are due every millisecond, so many of those is a round trip, and for
         // so many packets it makes up at once.
