@@ -3474,6 +3474,34 @@ fn mv_results_report_partial_renames_and_the_unattempted_remainder() {
 }
 
 #[test]
+fn mv_results_refuse_another_link_to_a_nested_source_or_destination() {
+    let t = Tmp::new();
+    write(&t.path("tree/sub/file"), b"irreplaceable");
+    write(&t.path("dest/tree/sub/file"), b"previous");
+    fs::hard_link(t.path("tree/sub/file"), t.path("preview")).unwrap();
+    fs::hard_link(t.path("dest/tree/sub/file"), t.path("live")).unwrap();
+
+    // Both results paths are outside the trees. Opening them for append
+    // leaves their contents intact until syq writes its first record.
+    for script in [
+        r#"exec "$1" mv tree --into dest -n --results-fd 1 >>preview"#,
+        r#"exec "$1" mv tree --into dest --in-place=update --results-fd 3 3>>live"#,
+    ] {
+        let out = Command::new("/bin/sh")
+            .current_dir(&t.0)
+            .args(["-c", script, "sh", env!("CARGO_BIN_EXE_syq")])
+            .env("SYQ_NO_UPDATE_CHECK", "1")
+            .run()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+        assert_eq!(read(&t.path("tree/sub/file")), b"irreplaceable");
+        assert_eq!(read(&t.path("dest/tree/sub/file")), b"previous");
+        assert_eq!(read(&t.path("preview")), b"irreplaceable");
+        assert_eq!(read(&t.path("live")), b"previous");
+    }
+}
+
+#[test]
 fn mv_results_cannot_overwrite_the_copy_after_removing_the_source() {
     for descriptor in [true, false] {
         let t = Tmp::new();

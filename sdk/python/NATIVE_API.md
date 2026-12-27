@@ -867,7 +867,8 @@ phase: MovePhase | None
 ### TraceEvent
 
 One planned change in a dry run, and the `reason` for it. `dst` is relative
-to the destination directory, and `src` is the mapping source when available.
+to the destination directory. For mapping entries and S3 copies, `src` gives
+the source path when available.
 A filesystem or S3 preview sets `ownership_conditional` to `True` when the receiver
 must try an ownership change to know whether it will succeed. For a matching
 symlink that can mean a possible replacement. The field is `None` if omitted.
@@ -902,9 +903,18 @@ class_: ErrorClass
 
 ### OperationResult
 
-The outcome of one copy change. `src` is present for mapping entries when
-available, and error fields when known. Outcomes reported by a restricted
-receiver have no `src`, `attempts`, or `retryable`.
+The outcome of one copy operation. An S3 copy preview can report a failed
+operation for an individual entry, for example if syq cannot inspect its
+destination or finds a directory where a file would go.
+
+A failed preview can have no `OperationResult` events, for example if syq
+stops before checking individual entries. With `check=False`, `cp` returns
+the partial or failed `CpResult`. By default, the same result is available
+on `SyqOperationError.result`.
+
+The event includes `src` when available for mapping entries and S3 copies,
+and error fields when known. A restricted receiver reports no `src`,
+`attempts`, or `retryable`.
 
 `protocol.type = "operation_result"`:
 
