@@ -1018,3 +1018,68 @@ fn an_unavailable_udp_link_cannot_skip_a_helper_or_override_a_requirement() {
         }
     }
 }
+
+#[test]
+fn noninteractive_data_helpers_start_together_and_keep_their_order() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"through both helpers");
+    let shell = t.path("parallel-rsh");
+    executable(
+        &shell,
+        br#"#!/bin/sh
+set -eu
+if [ "$1" = -l ]; then
+    # The first login cannot finish until the second one has started.
+    i=0
+    while [ ! -f "$READY" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 200 ]; then exit 1; fi
+        sleep 0.05
+    done
+else
+    touch "$READY"
+fi
+exec "$LOGIN" "$@"
+"#,
+    );
+    let mut copy = command_over(&shell, &t, false);
+    // SAFETY: setsid is async-signal-safe and acts only on this child.
+    unsafe {
+        copy.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = copy
+        .env("READY", t.path("ready"))
+        .env("LOGIN", fake_rsh(&t))
+        .env_remove("SSH_ASKPASS")
+        .env_remove("SSH_ASKPASS_REQUIRE")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("SYQ_TEST_REQUIRE_TCP")
+        .args([
+            "--data-via",
+            "first@127.0.0.1",
+            "--link",
+            "src->first@127.0.0.1,transport=ssh",
+            "--link",
+            "first@127.0.0.1->dst,transport=udp",
+        ])
+        .args(paths(&t, false))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("data link between . and first@127.0.0.1: SSH"),
+        "{log}"
+    );
+    assert!(
+        log.contains("data link between first@127.0.0.1 and 127.0.0.1: encrypted UDP"),
+        "{log}"
+    );
+}

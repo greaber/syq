@@ -619,32 +619,87 @@ impl Remote {
         Ok(spec)
     }
 
-    fn launch(args: &Args, host: &NativeEndpoint) -> Result<Self> {
-        let spec = Self::spec(args, host)?;
-        let remote = spec.with_helper(
-            |_| {
-                let mut login = Login(
-                    spec.helper_command(&["--internal-data-hop".into()])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .spawn_guarded()?,
-                );
-                if identify_helper(&mut login.0)?.is_some() {
-                    return Ok(None);
+    fn spawn(spec: &crate::conn::RemoteSpec) -> Result<Login> {
+        Ok(Login(
+            spec.helper_command(&["--internal-data-hop".into()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn_guarded()?,
+        ))
+    }
+
+    fn launch(args: &Args, hops: &[(Hop, Link)]) -> Result<Vec<Self>> {
+        // Start independent logins before waiting for their greetings.
+        // Bound simultaneous authentication even when aliases share an
+        // sshd. Never let multiple logins compete for a password prompt.
+        let batch = if hops.len() == 1 || may_prompt() {
+            1
+        } else {
+            4
+        };
+        let mut nodes = Vec::with_capacity(hops.len());
+        for group in hops.chunks(batch) {
+            let mut opening = Vec::new();
+            for (hop, _) in group {
+                if let Hop::Server(host) = hop {
+                    let spec = Self::spec(args, host)?;
+                    let login = Self::spawn(&spec)
+                        .with_context(|| format!("start data helper {}", host.label()))?;
+                    opening.push((spec, login));
                 }
-                Ok(Some(Self {
-                    login,
+            }
+            // Check identities and bootstrap missing helpers one at a time
+            // in the original order. Login reaps even unexamined children.
+            let mut opening = opening.into_iter();
+            for (hop, _) in group {
+                let Hop::Server(host) = hop else {
+                    nodes.push(Self::here()?);
+                    continue;
+                };
+                let (spec, login) = opening.next().unwrap();
+                let mut first = Some(login);
+                let login = spec
+                    .with_helper(
+                        |_| {
+                            let mut login = match first.take() {
+                                Some(login) => login,
+                                None => Self::spawn(&spec)?,
+                            };
+                            Ok(identify_helper(&mut login.0)?.is_none().then_some(login))
+                        },
+                        |result| matches!(result, Ok(None)),
+                    )
+                    .with_context(|| format!("start data helper {}", host.label()))?;
+                nodes.push(Self {
                     host: host.clone(),
-                }))
-            },
-            |result| matches!(result, Ok(None)),
-        )?;
-        remote.context("syq data helper unavailable")
+                    login: login.context("syq data helper unavailable")?,
+                });
+            }
+        }
+        Ok(nodes)
     }
 
     fn call(&mut self, message: CommandMessage) -> Result<Option<Address>> {
         call(&mut self.login.0, message)
     }
+}
+
+fn may_prompt() -> bool {
+    // ssh can read its controlling terminal even with stdin piped.
+    [
+        "SSH_ASKPASS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SSH_ASKPASS_REQUIRE",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+        || !std::fs::File::open("/dev/tty").is_err_and(|e| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::ENXIO | libc::ENODEV | libc::ENOENT)
+            )
+        })
 }
 
 fn identify(child: &mut Child) -> Result<()> {
@@ -663,6 +718,11 @@ fn identify_within(child: &mut Child, timeout: Duration) -> Result<()> {
 }
 
 fn call(child: &mut Child, message: CommandMessage) -> Result<Option<Address>> {
+    let deadline = request(child, message)?;
+    answer(child, deadline)
+}
+
+fn request(child: &mut Child, message: CommandMessage) -> Result<Instant> {
     let deadline = Instant::now() + CONTROL_TIMEOUT;
     write_framed(
         &mut until(child.stdin.as_mut().unwrap(), deadline),
@@ -670,6 +730,10 @@ fn call(child: &mut Child, message: CommandMessage) -> Result<Option<Address>> {
         CONTROL_LIMIT,
         "data path request",
     )?;
+    Ok(deadline)
+}
+
+fn answer(child: &mut Child, deadline: Instant) -> Result<Option<Address>> {
     let reply: Answer = read_framed(
         &mut until(child.stdout.as_mut().unwrap(), deadline),
         CONTROL_LIMIT,
@@ -919,16 +983,7 @@ fn establish(
     service: Service,
     mut engine: Option<(&mut Child, &NativeEndpoint)>,
 ) -> Result<Start> {
-    let mut nodes = hops
-        .iter()
-        .map(|(hop, _)| {
-            let Hop::Server(host) = hop else {
-                return Remote::here();
-            };
-            Remote::launch(args, host)
-                .with_context(|| format!("start data helper {}", host.label()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut nodes = Remote::launch(args, hops)?;
     let mut local = State::default();
     let first = *hops
         .first()
@@ -988,12 +1043,21 @@ fn establish(
         service,
         key: key.clone(),
     });
+    // Every link has committed. Send all start requests before waiting
+    // for the replies, even when the logins had to be interactive.
+    let mut deadlines = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate().rev() {
-        node.call(CommandMessage::Run {
-            role: end.take().unwrap_or(Role::Forward),
-            stdio: (i == 0 && stdio).then_some(first.bwlimit),
-            path_rate,
-        })?;
+        deadlines.push(request(
+            &mut node.login.0,
+            CommandMessage::Run {
+                role: end.take().unwrap_or(Role::Forward),
+                stdio: (i == 0 && stdio).then_some(first.bwlimit),
+                path_rate,
+            },
+        )?);
+    }
+    for (node, deadline) in nodes.iter_mut().rev().zip(deadlines) {
+        answer(&mut node.login.0, deadline)?;
     }
     if let Some((child, _)) = engine {
         call(
