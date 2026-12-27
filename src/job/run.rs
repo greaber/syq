@@ -50,8 +50,9 @@ type Me = [OsString];
 #[derive(Serialize, Deserialize)]
 struct Start {
     id: String,
-    /// The job ended before it was under way: the exit status, and what it said last.
-    failed: Option<(i32, String)>,
+    /// None as long as nobody knows. A job that ended before it was under way has its exit
+    /// status here, and what it said last.
+    came: Option<std::result::Result<(), (i32, String)>>,
 }
 
 /// Start a job. Returns its ID, or the exit status if the command ended before it was under
@@ -70,8 +71,8 @@ pub(super) fn start(
     // That this fails is no reason not to start another one.
     let _ = forget_old();
     let known = order.start.as_ref().map(|start| start_file(&root, start));
-    let note = |id: String, failed| match &known {
-        Some(known) => replace(known, &Start { id, failed }),
+    let note = |id: String, came| match &known {
+        Some(known) => replace(known, &Start { id, came }),
         None => Ok(()),
     };
     if let Some(starts) = known.as_ref().and_then(|known| known.parent()) {
@@ -79,11 +80,10 @@ pub(super) fn start(
         made.with_context(|| format!("create {}", starts.display()))?;
     }
     let (dir, lock) = make(&root, order)?;
-    // In this order: a job that is gone, and has not failed, looks as if it had begun.
-    let fail = |code, said| match note(dir.id(), Some((code, said))) {
-        Ok(()) => dir.remove(),
-        // Then the job itself tells.
-        Err(_) => Ok(()),
+    let fail = |code, said| {
+        // Without that, nobody can tell. This is no reason to keep the job.
+        let _ = note(dir.id(), Some(Err((code, said))));
+        dir.remove()
     };
     if let Err(error) = note(dir.id(), None) {
         dir.remove()?;
@@ -103,6 +103,8 @@ pub(super) fn start(
         // In this order: one that has ended by now can have been under way before.
         let is_over = runner.try_wait()?.is_some();
         if is_under_way(&dir) {
+            // The job itself tells as well, as long as it is there.
+            let _ = note(dir.id(), Some(Ok(())));
             return Ok(Ok(dir.id()));
         }
         let is_late = !is_over && since.elapsed() > limit;
@@ -148,24 +150,19 @@ pub(super) fn begun(
     let known = start_file(&root, start);
     let since = Instant::now();
     while since.elapsed() < LOGIN {
-        let Some(Start { id, .. }) = read(&known)? else {
+        let Some(Start { id, came }) = read(&known)? else {
             break;
         };
-        let dir = Dir(root.join(&id));
-        // The user can have removed it since it was under way.
-        let has_begun = is_under_way(&dir) || dir.job()?.is_none();
-        // In this order: this is written before a job goes that was never under way.
-        match read::<Start>(&known)? {
-            Some(Start { failed: None, .. }) if has_begun => return Ok(Some(Ok(id))),
-            Some(Start { failed: None, .. }) => {}
-            Some(Start { failed, .. }) => {
-                let (code, said) = failed.unwrap_or_default();
+        match came {
+            Some(Ok(())) => return Ok(Some(Ok(id))),
+            Some(Err((code, said))) => {
                 errors.write_all(said.as_bytes())?;
                 return Ok(Some(Err(code)));
             }
-            None => break,
+            // Whoever started it may be gone by now.
+            None if is_under_way(&Dir(root.join(&id))) => return Ok(Some(Ok(id))),
+            None => std::thread::sleep(Duration::from_millis(100)),
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     Ok(None)
 }

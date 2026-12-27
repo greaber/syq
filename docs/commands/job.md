@@ -150,6 +150,10 @@ log out: most Linux desktops, and servers with `KillUserProcesses` of systemd. A
 job survives that only if you are allowed to linger, which
 `loginctl enable-linger` sets.
 
+If a service of your own systemd starts a job, that gets a scope of its own and goes
+on when the service ends. Limits of the service do not apply to it, but those of its
+slice do.
+
 ## syq job list
 
 If a server does not answer, the command says so, lists the others and exits with
