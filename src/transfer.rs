@@ -2658,6 +2658,7 @@ fn attempt_small_copy(
             }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
+                crate::open_files::explain_wire(&error);
                 let error = endpoint_error(error);
                 progress.entry_error_classified(
                     &format!("syq: {error}"),
@@ -3630,6 +3631,12 @@ fn permission_error_message(
     }
 }
 
+/// A change that the receiver could not make, for the user.
+fn failed_change_message(error: &WireError, hint: Option<&str>) -> String {
+    crate::open_files::explain_wire(error);
+    permission_error_message(error.to_string(), error.io_kind, hint)
+}
+
 /// What a copy reports about a failed operation, including a deletion.
 pub(crate) struct CopyFailure {
     pub(crate) class: &'static str,
@@ -3642,7 +3649,6 @@ impl CopyFailure {
     /// Data corrupted in transit is retryable. A policy conflict needs a
     /// change before retrying. Other I/O errors may or may not persist.
     pub(crate) fn of(error: &anyhow::Error, hint: Option<&str>) -> Self {
-        crate::open_files::explain(error);
         if crate::fsops::corrupted_in_transit(error) {
             return Self {
                 class: "integrity",
@@ -3667,6 +3673,7 @@ impl CopyFailure {
 
 /// A copy failure, with `hint` when it is one the hint is for.
 fn copy_error_message(error: &anyhow::Error, hint: Option<&str>) -> String {
+    crate::open_files::explain(error);
     let kind = crate::conn::wire_error_of(error).and_then(|error| error.io_kind);
     permission_error_message(format!("{error:#}"), kind, hint)
 }
@@ -3807,16 +3814,16 @@ impl Opts {
     }
 
     fn wire_error_message(&self, error: &WireError) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint())
+        failed_change_message(error, self.failure_hint())
     }
 
     fn wire_error_message_at(&self, error: &WireError, path: &[u8]) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint_at(path))
+        failed_change_message(error, self.failure_hint_at(path))
     }
 
     /// A failure only `needed` would have avoided.
     fn wire_error_message_needing(&self, error: &WireError, needed: WidenDirs) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.hint_for(needed))
+        failed_change_message(error, self.hint_for(needed))
     }
 }
 
@@ -9543,6 +9550,7 @@ fn scan_into_planner(
             }
         } else {
             warned.set(true);
+            crate::open_files::explain_wire(&w.error);
             progress.error_classified(&format!("syq: {w}"), Some("io"), wire_os_kind(&w.error));
         }
     };

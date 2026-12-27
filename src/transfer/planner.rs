@@ -2054,6 +2054,7 @@ impl Planner<'_> {
                                 look_ahead.then_some(&mut upcoming as crate::scan::Upcoming<'_>),
                                 &mut |w| {
                                     warned.set(true);
+                                    crate::open_files::explain_wire(&w.error);
                                     progress.error_classified(
                                         &format!("syq: {w}"),
                                         Some("io"),

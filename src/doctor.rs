@@ -262,7 +262,7 @@ impl Report {
             if count < crate::open_files::PLENTY {
                 let more = match self.open_files.hard {
                     #[cfg(target_os = "linux")]
-                    Limit::Count(hard) if hard <= count => format!("This is the hard limit, which syq can't raise itself. {}", crate::open_files::HOW_TO_RAISE),
+                    Limit::Count(hard) if hard <= count => format!("This is the hard limit, which syq can't raise itself. {}", crate::open_files::how_to_raise()),
                     #[cfg(not(target_os = "linux"))]
                     Limit::Count(hard) if hard <= count => "syq already raises its limit to the hard limit, which only an administrator can raise".to_owned(),
                     hard => format!("The system caps it below the hard limit ({}). An administrator can raise the cap (kern.maxfilesperproc on macOS)", hard.show()),

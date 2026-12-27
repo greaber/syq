@@ -1,4 +1,5 @@
 //! What to tell users whose limit on open files gets in the way.
+use crate::proto::WireError;
 use std::{
     io,
     sync::{
@@ -46,14 +47,15 @@ pub(crate) fn too_few(limit: u64, to: &str, or: &str) -> String {
 }
 
 /// The first time that an `error` is due to a limit on open files, say which.
+/// It is for errors that the user sees, not for those of optional steps.
 pub(crate) fn explain(error: &anyhow::Error) {
-    static EXPLAINED: AtomicBool = AtomicBool::new(false);
     if let Some(reached) = reached(error) {
-        if !EXPLAINED.swap(true, Relaxed) {
-            let limit = crate::fsops::nofile_limits().map_or(0, |limits| limits.rlim_cur);
-            let unknown = !reached.here && ELSEWHERE.load(Relaxed);
-            crate::output::diagnostic!("{}", explanation(reached.by_all, unknown, limit));
-        }
+        reached.say();
+    }
+}
+pub(crate) fn explain_wire(error: &WireError) {
+    if let Some(reached) = Reached::elsewhere(error) {
+        reached.say();
     }
 }
 
@@ -77,6 +79,25 @@ struct Reached {
     /// In this process.
     here: bool,
 }
+impl Reached {
+    /// Both numbers are the same on Linux and macOS.
+    fn with(code: i32, here: bool) -> Option<Self> {
+        let by_all = code == libc::ENFILE;
+        (by_all || code == libc::EMFILE).then_some(Self { by_all, here })
+    }
+    /// Perhaps, as this process can also report its own errors so.
+    fn elsewhere(error: &WireError) -> Option<Self> {
+        Self::with(error.raw_os_error?, false)
+    }
+    fn say(&self) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let limit = crate::fsops::nofile_limits().map_or(0, |limits| limits.rlim_cur);
+            let unknown = !self.here && ELSEWHERE.load(Relaxed);
+            crate::output::diagnostic!("{}", explanation(self.by_all, unknown, limit));
+        }
+    }
+}
 
 fn reached(error: &anyhow::Error) -> Option<Reached> {
     // An error can hold another one that its `source` skips.
@@ -84,30 +105,27 @@ fn reached(error: &anyhow::Error) -> Option<Reached> {
         let inner = || error.get_ref()?.downcast_ref().and_then(code);
         error.raw_os_error().or_else(inner)
     }
-    let of = |code, here| match code {
-        libc::EMFILE => Some(Reached {
-            by_all: false,
-            here,
-        }),
-        libc::ENFILE => Some(Reached { by_all: true, here }),
-        _ => None,
-    };
-    let here = error
+    let mut codes = error
         .chain()
-        .filter_map(|cause| cause.downcast_ref().and_then(code))
-        .find_map(|code| of(code, true));
-    // Both numbers are the same on Linux and macOS.
-    here.or_else(|| of(crate::conn::wire_error_of(error)?.raw_os_error?, false))
+        .filter_map(|cause| cause.downcast_ref().and_then(code));
+    codes
+        .find_map(|code| Reached::with(code, true))
+        .or_else(|| Reached::elsewhere(crate::conn::wire_error_of(error)?))
 }
 
-/// How to raise the hard limit, which `syq` runs with.
+/// How to raise the hard limit, which syq runs with. 65536 is less than the
+/// kernel allows by default. More than that can prevent logins.
 #[cfg(target_os = "linux")]
-pub(crate) const HOW_TO_RAISE: &str =
-    "Raise it where it is set, then log in again or restart the service or container:
+pub(crate) fn how_to_raise() -> String {
+    let user = crate::restricted::current_account_name().unwrap_or_else(|| "USER".into());
+    format!(
+        "Raise it where it is set, then log in again, restart the service or create the container again:
   Shell startup file: `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
-  Logins: add `* hard nofile 524288` to /etc/security/limits.conf, and for root the same with `root`
-  systemd system service: set LimitNOFILE=1024:524288
-  Container: start it with --ulimit nofile=1024:524288";
+  Logins: add `{user} hard nofile {PLENTY}` to /etc/security/limits.conf as root. Test a new login before you end this one
+  systemd system service: set LimitNOFILE=1024:{PLENTY}
+  Container: create it with --ulimit nofile=1024:{PLENTY}"
+    )
+}
 
 /// How many files all programs have open together, and may have.
 #[cfg(target_os = "linux")]
@@ -131,7 +149,7 @@ mod tests {
             Err::<(), _>(error).context("open").unwrap_err()
         };
         let wire = |code| {
-            let mut error = crate::proto::WireError::from("open");
+            let mut error = WireError::from("open");
             error.raw_os_error = Some(code);
             anyhow::Error::from(error).context("remote")
         };

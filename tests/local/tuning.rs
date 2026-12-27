@@ -385,7 +385,7 @@ fn a_low_open_file_limit_is_explained() {
             128,
             &tree[..],
             &["--performance-tuning", "workers=64"][..],
-            "the limit is 128; set fewer workers, or raise that limit",
+            "the limit is 128; let syq choose the number of workers, or raise that limit",
         ),
         (24, &tree[..], &[][..], "the limit is 24; raise that limit"),
     ] {
@@ -596,7 +596,7 @@ fn source_fd_preflight_rejects_shared_worker_boundary_before_destination_creatio
     let output = command.run().unwrap();
     assert!(!output.status.success(), "unexpected success: {output:?}");
     let stderr = stderr_of(&output);
-    let advice = "; set fewer workers, or raise that limit (`syq doctor` on";
+    let advice = "; let syq choose the number of workers, or raise that limit (`syq doctor` on";
     assert!(stderr.contains(advice), "{stderr}");
     // Conservatively budget every selector as parent + exact object for the
     // registry and for all connections together, plus worker/cache reserve.
