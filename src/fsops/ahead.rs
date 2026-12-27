@@ -13,11 +13,13 @@
 //!   `PutSmallBatch`.
 //! - None is written if the sender would first change the mode or group of a
 //!   directory that was there, so that nobody can reach the contents who may not.
+//! - Nothing is deleted. But if nothing else is left to do, the receiver looks
+//!   whether there is anything to delete (`prunes`).
 //! - Directories get their final metadata only if every file of the copy then
-//!   looks like its source, and if none that was there needs more than its time:
-//!   the sender can have more to do in it before others may reach it. Nor do they
-//!   if one of them then hides what is in it from its owner, as the sender
-//!   changes that after those within.
+//!   looks like its source, if there is nothing to delete, and if none that was
+//!   there needs more than its time: the sender can have more to do in it before
+//!   others may reach it. Nor do they if one of them then hides what is in it from
+//!   its owner, as the sender changes that after those within.
 //!
 //! The reply holds what the lookups found before that, and what was done. The
 //! sender plans with the first, and takes the second for the replies to what it
@@ -25,6 +27,12 @@
 
 use super::*;
 use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+
+/// About what the entries that are listed for a copy that prunes take at most, so
+/// that TCP sends them before it waits for an answer, and what one takes besides
+/// its name.
+const LISTED_BYTES: usize = 12 << 10;
+const LISTED_ENTRY_BYTES: usize = 40;
 
 /// The directories of a copy, before anything was done ahead.
 pub(crate) struct Directories<'a> {
@@ -339,7 +347,12 @@ impl FsOps {
             && there.iter().all(only_times)
             && last.iter().all(searchable)
         {
-            done.directories = self.finish_ahead(&directories, &last);
+            if ahead.prunes {
+                done.listed = self.list_ahead(names, &paths);
+            }
+            if !ahead.prunes || matches!(done.listed, Some(ListedAhead::Nothing)) {
+                done.directories = self.finish_ahead(&directories, &last);
+            }
         }
         #[cfg(debug_assertions)]
         let _ = record_test_event(
@@ -411,6 +424,90 @@ impl FsOps {
             clone_of: None,
             expected_hash: None,
         })
+    }
+
+    /// What is in the copy's `directories` besides its `names`, if that is known
+    /// without reading much.
+    fn list_ahead(
+        &mut self,
+        names: &PlannedNames,
+        directories: &[PathBytes],
+    ) -> Option<ListedAhead> {
+        if self.holds_only(names, directories) {
+            return Some(ListedAhead::Nothing);
+        }
+        let all: HashSet<&[u8]> = directories.iter().map(Vec::as_slice).collect();
+        let is_within = |path: &[u8]| {
+            let parents = path.iter().rposition(|&byte| byte == b'/');
+            let parent = parents.map_or(&b""[..], |at| &path[..at]);
+            !path.is_empty() && all.contains(parent)
+        };
+        let mut left = LISTED_BYTES;
+        let mut listed = Vec::new();
+        for (index, path) in directories.iter().enumerate() {
+            if is_within(path) {
+                continue;
+            }
+            let roots = vec![(names.directories[index].clone(), None)];
+            let batches = crate::scan::Batching::Normal;
+            let mut scan = self.named_roots(roots, (&[], true), batches, false).ok()?;
+            let mut found = Vec::new();
+            let mut sink = |batch: Vec<Entry>| {
+                let bytes = batch.iter().map(|it| it.path.len() + LISTED_ENTRY_BYTES);
+                left = left.checked_sub(bytes.sum()).context("too many")?;
+                found.extend(batch);
+                Ok(())
+            };
+            // The sender reports what goes wrong as it scans it itself.
+            let mut failed = false;
+            let mut warn = |_| failed = true;
+            scan.scan_next(&mut sink, None, &mut |_| Ok(()), &mut warn)
+                .ok()?;
+            if failed {
+                return None;
+            }
+            listed.push((index as u32, found));
+        }
+        Some(ListedAhead::All(listed))
+    }
+
+    /// Whether nothing is in the copy's `directories` but its `names`.
+    fn holds_only(&self, names: &PlannedNames, directories: &[PathBytes]) -> bool {
+        let check = || -> Result<bool> {
+            let root = self.destination_root.as_ref().context("no destination")?;
+            let others = names
+                .others
+                .iter()
+                .map(|path| self.destination_relative(path));
+            let others = others.collect::<Result<Vec<_>>>()?;
+            let mut held: HashMap<&[u8], HashSet<&[u8]>> = HashMap::new();
+            for path in directories
+                .iter()
+                .chain(&others)
+                .filter(|path| !path.is_empty())
+            {
+                let at = path.iter().rposition(|&byte| byte == b'/');
+                let (parent, name) =
+                    at.map_or((&b""[..], &path[..]), |at| (&path[..at], &path[at + 1..]));
+                held.entry(parent).or_default().insert(name);
+            }
+            let nothing = HashSet::new();
+            for path in directories {
+                let known = held.get(&path[..]).unwrap_or(&nothing);
+                let directory = root.open_directory(&RelativePath::new(path)?)?;
+                // More than that need not be read.
+                let listing = root.start_listing(&directory, known.len() + 1)?;
+                if !listing.is_finished() {
+                    return Ok(false);
+                }
+                let found = root.finish_listing(listing)?;
+                if !found.iter().all(|entry| known.contains(&entry.name[..])) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        check().unwrap_or(false)
     }
 
     fn finish_ahead(

@@ -7554,6 +7554,7 @@ fn run_transfer(
         hardlinks: Default::default(),
         job_roots: Default::default(),
         early_lookups: early_lookups::EarlyLookups::new(foreseen),
+        behind_removals: None,
     };
 
     let mut scan_err = None;
