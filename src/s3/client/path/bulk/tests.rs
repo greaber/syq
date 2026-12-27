@@ -146,7 +146,7 @@ async fn cancellation_received_with_a_group_prevents_a_late_put() {
         )
         .unwrap();
     let mut data = wire::pack(&commands, wire::REQUEST).unwrap().to_vec();
-    data.push(0);
+    data.extend_from_slice(&[0, wire::START]);
     sender.send_data(data.into(), false).unwrap();
     let (r, s) = streams.recv().await.unwrap();
     let relay = serve(provider(&endpoint, false), r.into_body(), s);
@@ -183,13 +183,15 @@ async fn a_cancelled_call_drops_only_its_own_provider_request() {
     assert!(futures_util::poll!(&mut b).is_pending());
     let (request, mut response) = streams.recv().await.unwrap();
     let mut body = request.into_body();
-    let data = wire::Reader::default()
+    let mut reader = wire::Reader::default();
+    let data = reader
         .next(&mut body, wire::REQUEST)
         .await
         .unwrap()
         .unwrap();
     let commands: Vec<wire::Command<'_>> = wire::unpack(&data).unwrap();
     assert_eq!(commands.len(), 2);
+    assert_eq!(reader.start(&mut body).await.unwrap(), [false; COUNT]);
     drop(a);
     assert_eq!(body.data().await.unwrap().unwrap().as_ref(), [0]);
     let mut output = response
@@ -305,6 +307,7 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
                 .unwrap();
             let commands: Vec<wire::Command<'_>> = wire::unpack(&data).unwrap();
             assert!(commands.iter().all(|c| c.put && c.data.len() == 4096));
+            assert!(data.len() + 4 + 1 <= mux::FRAME as usize);
             lengths.push(commands.len());
             response.send_reset(PROVIDER_TIMEOUT.into());
         } else {
@@ -314,7 +317,9 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
         }
     }
     lengths.sort_unstable();
-    assert_eq!(lengths, [2, COUNT]);
+    assert_eq!(lengths.len(), 2);
+    assert!(lengths[1] < COUNT);
+    assert_eq!(lengths.iter().sum::<usize>(), COUNT + 2);
     assert_eq!(ordinary, 8);
     for upload in uploads {
         let Err(error) = upload.await else {
@@ -409,6 +414,8 @@ async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
     output
         .send_data(send(0, wire::Reply::Trailers((&trailers).into())), false)
         .unwrap();
+    // Only the data consumes credit. Trailers never wait for another trip.
+    output.send_data(send(0, wire::Reply::End), false).unwrap();
     assert_eq!(
         first
             .frame()
@@ -419,8 +426,6 @@ async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
             .unwrap(),
         trailers
     );
-    // Only the data consumes credit. Trailers never wait for another trip.
-    output.send_data(send(0, wire::Reply::End), false).unwrap();
     assert!(first.frame().await.is_none());
     output.send_data(Bytes::new(), true).unwrap();
     // An ordinary completed stream has two EOFs. A reset on each batch
@@ -439,6 +444,9 @@ async fn a_truncated_reply_is_never_an_empty_success() {
         .unwrap();
     let mut call = Box::pin(queue.submit(request, Pool::Small));
     assert!(futures_util::poll!(&mut call).is_pending());
+    let mut sibling =
+        Box::pin(queue.submit(put("https://objects.example/bucket/second"), Pool::Small));
+    assert!(futures_util::poll!(&mut sibling).is_pending());
     let (request, mut response) = streams.recv().await.unwrap();
     let mut input = request.into_body();
     let mut reader = wire::Reader::default();
@@ -499,7 +507,13 @@ async fn the_first_range_can_arrive_in_many_pieces_before_the_caller_reads() {
             .await
             .unwrap();
     };
-    let (response, (), ()) = tokio::join!(queue.submit(get, Pool::Callback), relay, service);
+    let (response, denied, (), ()) = tokio::join!(
+        queue.submit(get, Pool::Callback),
+        queue.submit(put(&format!("{endpoint}/bucket/other")), Pool::Small),
+        relay,
+        service
+    );
+    assert!(denied.is_err());
     let response = response.unwrap().try_into_http1x().unwrap();
     assert_eq!(response.status(), 206);
     assert_eq!(response.headers()["content-range"], "bytes 0-4095/8192");
@@ -532,7 +546,13 @@ async fn a_provider_body_failure_keeps_the_received_status() {
             .await
             .unwrap();
     };
-    let (response, (), ()) = tokio::join!(queue.submit(get, Pool::Small), relay, service);
+    let (response, denied, (), ()) = tokio::join!(
+        queue.submit(get, Pool::Small),
+        queue.submit(put(&format!("{endpoint}/bucket/other")), Pool::Small),
+        relay,
+        service
+    );
+    assert!(denied.is_err());
     let response = response.unwrap().try_into_http1x().unwrap();
     assert_eq!(response.status(), 503);
     assert_eq!(response.headers()["retry-after"], "2");
@@ -589,6 +609,238 @@ async fn read_only_groups_check_the_method_and_every_host_separately() {
             panic!("disallowed request reached storage")
         };
         assert!(retry::marked_permanent(&error));
+    }
+    assert!(streams.try_recv().is_err());
+}
+
+async fn withhold_credit(cancel_everything: bool) {
+    // The test HTTP/2 link starts with 65,535 bytes of credit. Pack more
+    // than that in one stream and withhold the first window update.
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let mut pending = Vec::new();
+    for i in 0..20 {
+        let request = put(&format!("https://objects.example/bucket/{i}"));
+        let mut call = Box::pin(queue.submit(request, Pool::Small));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        pending.push(call);
+    }
+    let (request, mut response) = streams.recv().await.unwrap();
+    let mut input = request.into_body();
+    let first = input.data().await.unwrap().unwrap();
+    let end = 4 + u32::from_be_bytes(*first.first_chunk::<4>().unwrap()) as usize;
+    assert!(end > 65535 && end < mux::FRAME as usize);
+    if cancel_everything {
+        drop(pending);
+        // No more credit is needed to abandon a wholly cancelled group.
+        while let Some(frame) = input.data().await {
+            if let Err(e) = frame {
+                assert_eq!(e.reason(), Some(h2::Reason::CANCEL));
+                return;
+            }
+        }
+        panic!("cancelled uploads were sent");
+    }
+    drop(pending.remove(0));
+    let mut data = first.to_vec();
+    input.flow_control().release_capacity(first.len()).unwrap();
+    while data.len() <= end || data.last() != Some(&wire::START) {
+        let chunk = input.data().await.unwrap().unwrap();
+        input.flow_control().release_capacity(chunk.len()).unwrap();
+        data.extend_from_slice(&chunk);
+    }
+    assert_eq!(&data[end..], &[0, wire::START]);
+    response.send_reset(PROVIDER_TIMEOUT.into());
+    for call in pending {
+        let Err(error) = call.await else {
+            panic!("unexpected success")
+        };
+        assert!(error.is_timeout(), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_put_is_withdrawn_before_a_blocked_group_can_start() {
+    withhold_credit(false).await;
+}
+
+#[tokio::test]
+async fn a_fully_cancelled_group_stops_even_with_no_send_credit() {
+    withhold_credit(true).await;
+}
+
+#[tokio::test]
+async fn a_stalled_storage_error_body_keeps_its_admission_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut near = provider(&endpoint, true);
+    Arc::get_mut(&mut near).unwrap().room = ProviderRequests::new(1, false);
+    let get = Request::get(format!("{endpoint}/bucket/key"))
+        .body(SdkBody::empty())
+        .unwrap();
+    let service = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        let _ = header(&mut conn).await;
+        conn.write_all(b"HTTP/1.1 404 Missing\r\ncontent-length: 3\r\n\r\n")
+            .await
+            .unwrap();
+        conn
+    };
+    let (mut conn, reply) = tokio::join!(service, near.individual(get, Pool::Small));
+    let (response, receipt) = reply.unwrap();
+    assert_eq!(response.status(), 404);
+    let mut next = Box::pin(near.room.acquire());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    conn.write_all(b"err").await.unwrap();
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "err"
+    );
+    receipt.complete();
+    drop(next.await);
+}
+
+#[tokio::test]
+async fn a_request_ready_by_itself_uses_an_individual_stream() {
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let mut call = Box::pin(queue.submit(put("https://objects.example/bucket/only"), Pool::Small));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    let (mut request, mut response) = streams.recv().await.unwrap();
+    assert_eq!(request.method(), Method::PUT);
+    assert_eq!(request.uri().path(), "/bucket/only");
+    assert!(matches!(
+        pop_pool(request.headers_mut()).unwrap(),
+        Pool::Small
+    ));
+    assert_eq!(request.headers().get_all("syq-pool").iter().count(), 2);
+    let mut input = request.into_body();
+    let mut body = Vec::new();
+    while let Some(frame) = input.data().await {
+        body.extend_from_slice(&frame.unwrap());
+    }
+    assert_eq!(body, vec![7; 4096]);
+    response
+        .send_response(http::Response::new(()), true)
+        .unwrap();
+    assert!(call.await.is_ok());
+}
+
+async fn missing_replies(outer_headers: bool, reset: bool) {
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let mut pending = Vec::new();
+    for _ in 0..20 {
+        let request = put("https://objects.example/bucket/key");
+        let mut call = Box::pin(queue.submit(request, Pool::Small));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        pending.push(call);
+    }
+    let (request, mut response) = streams.recv().await.unwrap();
+    let mut input = request.into_body();
+    let mut reader = wire::Reader::default();
+    assert_eq!(reader.count(&mut input).await.unwrap(), pending.len());
+    if !outer_headers {
+        response.send_reset(PROVIDER_IO.into());
+    } else {
+        // Deliberately consume the entire command, so the sender sees a
+        // normal write followed by a response-stream failure.
+        reader
+            .next(&mut input, wire::REQUEST)
+            .await
+            .unwrap()
+            .unwrap();
+        reader.start(&mut input).await.unwrap();
+        let mut sender = response
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let fields = http::HeaderMap::new();
+        let head = wire::Reply::Head {
+            status: 201,
+            fields: (&fields).into(),
+            complete: Some(serde_bytes::Bytes::new(&[])),
+        };
+        sender
+            .send_data(wire::pack(&(0u8, head), wire::REPLY).unwrap(), false)
+            .unwrap();
+        assert_eq!(pending.remove(0).await.unwrap().status().as_u16(), 201);
+        if reset {
+            sender.send_reset(PROVIDER_IO.into());
+        } else {
+            sender.send_data(Bytes::new(), true).unwrap();
+        }
+    }
+    for call in pending {
+        let Err(error) = call.await else {
+            panic!("missing reply accepted")
+        };
+        assert!(error.is_io() && !retry::marked_permanent(&error), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn early_provider_reset_during_a_blocked_send_is_retryable() {
+    missing_replies(false, true).await;
+}
+
+#[tokio::test]
+async fn missing_replies_after_outer_headers_are_retryable() {
+    missing_replies(true, true).await;
+    missing_replies(true, false).await;
+}
+
+#[tokio::test]
+async fn successful_neighbors_keep_their_own_headers_and_bodies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let request = |key| {
+        Request::get(format!("{endpoint}/bucket/{key}"))
+            .header("x-key", key)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let handle = async || {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        let head = header(&mut conn).await;
+        let key = if head.starts_with("GET /bucket/a ") {
+            "a"
+        } else {
+            assert!(head.starts_with("GET /bucket/b "));
+            "b"
+        };
+        assert!(head.contains(&format!("x-key: {key}\r\n")));
+        let reply = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 1\r\nx-test: common\r\nx-test: {key}\r\n\r\n{key}");
+        conn.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let relay = async {
+        let (r, s) = streams.recv().await.unwrap();
+        assert_eq!(r.method(), METHOD);
+        serve(provider(&endpoint, true), r.into_body(), s)
+            .await
+            .unwrap();
+    };
+    let (a, b, (), (), ()) = tokio::join!(
+        queue.submit(request("a"), Pool::Small),
+        queue.submit(request("b"), Pool::Small),
+        handle(),
+        handle(),
+        relay,
+    );
+    for (response, key) in [(a, "a"), (b, "b")] {
+        let response = response.unwrap().try_into_http1x().unwrap();
+        assert_eq!(response.status(), 200);
+        let values = response
+            .headers()
+            .get_all("x-test")
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["common", key]);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            key
+        );
     }
     assert!(streams.try_recv().is_err());
 }

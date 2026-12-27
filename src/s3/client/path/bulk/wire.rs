@@ -7,11 +7,15 @@ use bytes::{Buf, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use serde::{Deserialize, Serialize};
 
+pub(super) const START: u8 = 0x40;
 pub(super) const CREDIT: u8 = 0x80;
 // The usual request is much shorter. Keep oversized headers or paths on
 // individual streams. Allow the same response headers as the HTTP/2 link.
 pub(super) const COMMAND: usize = 32 << 10;
-pub(super) const REQUEST: usize = COMMAND * COUNT + 1;
+// One length prefix, one count byte, at most one cancellation per member
+// and one dispatch marker. The link can still split a frame for flow control.
+pub(super) const GROUP: usize = crate::data_path::mux::FRAME as usize - 4 - 1 - COUNT - 1;
+pub(super) const REQUEST: usize = GROUP + 1;
 pub(super) const REPLY: usize = crate::data_path::mux::HEADERS as usize + SHORT + 64;
 
 // Within one group only, refer back to the same position in the first
@@ -37,6 +41,17 @@ fn sensitive(name: &HeaderName) -> bool {
         name.as_str(),
         "authorization" | "proxy-authorization" | "x-amz-security-token" | "cookie" | "set-cookie"
     )
+}
+
+// The per-record limit also includes room for a body. Check the decoded
+// header size separately, before using it as a template for other requests.
+pub(super) fn check_headers(map: &HeaderMap) -> Result<()> {
+    let size = map
+        .iter()
+        .map(|(k, v)| k.as_str().len() + v.len() + 32)
+        .sum::<usize>();
+    ensure!(size <= crate::data_path::mux::HEADERS as usize);
+    Ok(())
 }
 
 fn ordered(map: &HeaderMap) -> Vec<(&HeaderName, &HeaderValue)> {
@@ -201,29 +216,38 @@ pub(super) fn unpack<'a, T: Deserialize<'a>>(data: &'a [u8]) -> Result<T> {
 }
 
 #[derive(Default)]
-pub(super) struct Reader(Bytes);
+pub(super) struct Reader {
+    data: Bytes,
+    tail: Bytes,
+}
 impl Reader {
     // When a frame holds the record, split it in place. Otherwise allocate
     // once for the known size. Release flow control even on partial records.
     async fn need(&mut self, stream: &mut RecvStream, size: usize) -> Result<bool> {
         let mut pieces = BytesMut::new();
-        while pieces.len() + self.0.len() < size {
-            if !self.0.is_empty() {
+        while pieces.len() + self.data.len() < size {
+            if !self.data.is_empty() {
                 if pieces.is_empty() {
                     pieces.reserve(size);
                 }
-                pieces.extend_from_slice(&self.0);
+                pieces.extend_from_slice(&self.data);
+            }
+            if !self.tail.is_empty() {
+                self.data = std::mem::take(&mut self.tail);
+                continue;
             }
             let Some(bytes) = stream.data().await else {
                 ensure!(pieces.is_empty(), "incomplete record");
                 return Ok(false);
             };
-            self.0 = bytes?;
-            stream.flow_control().release_capacity(self.0.len())?;
+            self.data = bytes?;
+            stream.flow_control().release_capacity(self.data.len())?;
         }
         if !pieces.is_empty() {
-            pieces.extend_from_slice(&self.0);
-            self.0 = pieces.freeze();
+            // The final frame can hold several more replies. Keep them
+            // in place instead of copying a whole frame for a few bytes.
+            pieces.extend_from_slice(&self.data.split_to(size - pieces.len()));
+            self.tail = std::mem::replace(&mut self.data, pieces.freeze());
         }
         Ok(true)
     }
@@ -232,7 +256,7 @@ impl Reader {
         // Postcard encodes a list of at most COUNT (< 128) with a single
         // count byte. Check it before receiving or allocating the full list.
         ensure!(self.need(stream, 5).await?);
-        let count = self.0[4] as usize;
+        let count = self.data[4] as usize;
         ensure!((1..=COUNT).contains(&count));
         Ok(count)
     }
@@ -245,15 +269,29 @@ impl Reader {
         if !self.need(stream, 4).await? {
             return Ok(None);
         }
-        let n = u32::from_be_bytes(*self.0.first_chunk::<4>().unwrap()) as usize;
+        let n = u32::from_be_bytes(*self.data.first_chunk::<4>().unwrap()) as usize;
         ensure!(n <= limit);
         ensure!(self.need(stream, n + 4).await?);
-        self.0.advance(4);
-        Ok(Some(self.0.split_to(n)))
+        self.data.advance(4);
+        Ok(Some(self.data.split_to(n)))
+    }
+
+    pub(super) async fn start(&mut self, stream: &mut RecvStream) -> Result<[bool; COUNT]> {
+        let mut cancelled = [false; COUNT];
+        loop {
+            ensure!(self.need(stream, 1).await?);
+            let id = self.data.get_u8();
+            if id == START {
+                return Ok(cancelled);
+            }
+            ensure!((id as usize) < COUNT && !std::mem::replace(&mut cancelled[id as usize], true));
+        }
     }
 
     pub(super) fn remaining(self) -> Bytes {
-        self.0
+        // Called immediately after consuming the one-byte START marker.
+        debug_assert!(self.tail.is_empty());
+        self.data
     }
 }
 

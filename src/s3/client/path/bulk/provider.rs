@@ -1,5 +1,4 @@
 use super::{wire::Reply, *};
-use bytes::BytesMut;
 use tokio::sync::{Notify, Semaphore};
 
 struct Control {
@@ -23,6 +22,28 @@ impl Response<'_> {
         Ok(())
     }
 
+    async fn head(
+        &self,
+        status: u16,
+        headers: &http::HeaderMap,
+        complete: Option<&[u8]>,
+    ) -> Result<()> {
+        wire::check_headers(headers)?;
+        // Reserve before locking. The first header block must enter the
+        // queue before any reference to it, even on cancellation.
+        let slot = self.records.reserve().await?;
+        let mut table = self.response_headers.lock().unwrap();
+        let reply = Reply::Head {
+            status,
+            fields: table.encode(headers),
+            complete: complete.map(serde_bytes::Bytes::new),
+        };
+        let bytes = wire::pack(&(self.id, reply), wire::REPLY)?;
+        table.first(headers);
+        slot.send(bytes);
+        Ok(())
+    }
+
     async fn forward(
         &self,
         provider: &Provider,
@@ -32,6 +53,7 @@ impl Response<'_> {
     ) -> Result<()> {
         let (pool, request) = command.decode(packet, self.request_headers)?;
         if !provider.allows(&request) || !short(&request, pool, request.body().len()) {
+            permit.unused();
             return self
                 .emit(Reply::Reset(h2::Reason::REFUSED_STREAM.into()))
                 .await;
@@ -69,20 +91,8 @@ impl Response<'_> {
                 None => None,
             }
         };
-        {
-            // Reserve before locking. The first header block must enter the
-            // queue before any reference to it, even on cancellation.
-            let slot = self.records.reserve().await?;
-            let mut table = self.response_headers.lock().unwrap();
-            let reply = Reply::Head {
-                status,
-                fields: table.encode(&head.headers),
-                complete: complete.as_deref().map(serde_bytes::Bytes::new),
-            };
-            let bytes = wire::pack(&(self.id, reply), wire::REPLY)?;
-            table.first(&head.headers);
-            slot.send(bytes);
-        }
+        self.head(status, &head.headers, complete.as_deref())
+            .await?;
         if complete.is_none() {
             loop {
                 let frame = if let Some(frame) = first.take() {
@@ -104,6 +114,7 @@ impl Response<'_> {
                         self.emit(Reply::Data(chunk)).await?;
                     }
                 } else if let Some(fields) = frame.trailers_ref() {
+                    wire::check_headers(fields)?;
                     self.emit(Reply::Trailers(fields.into())).await?;
                 }
             }
@@ -185,10 +196,11 @@ pub(in super::super) async fn serve(
         return Ok(());
     };
     let data = reader
-        .next(&mut input, count * wire::COMMAND + 1)
+        .next(&mut input, (count * wire::COMMAND + 1).min(wire::REQUEST))
         .await?
         .context("missing storage requests")?;
-    let commands: Vec<wire::Command<'_>> = wire::unpack(&data)?;
+    let mut commands: Vec<wire::Command<'_>> = wire::unpack(&data)?;
+    let cancelled = reader.start(&mut input).await?;
     let mut seen = [false; COUNT];
     let mut request_headers = wire::Template::default();
     let response_headers = Mutex::new(wire::Template::default());
@@ -208,6 +220,8 @@ pub(in super::super) async fn serve(
             credit: Semaphore::new(WINDOW),
         })
         .collect();
+    // A cancelled first member may still supply the header template.
+    commands.retain(|cmd| !cancelled[cmd.id as usize]);
     let (records, queue) = mpsc::channel(COUNT);
     let work = futures_util::future::join_all(commands.into_iter().map(|command| {
         Response {
@@ -241,4 +255,53 @@ pub(in super::super) async fn serve(
         input.flow_control().release_capacity(chunk?.len())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_oversized_header_block_cannot_become_a_neighbors_template() {
+        let (records, mut queue) = mpsc::channel(2);
+        let control = Control {
+            cancel: Notify::new(),
+            credit: Semaphore::new(WINDOW),
+        };
+        let request = wire::Template::default();
+        let response = Mutex::new(wire::Template::default());
+        let make = |id| Response {
+            id,
+            control: &control,
+            records: records.clone(),
+            request_headers: &request,
+            response_headers: &response,
+        };
+        let mut map = http::HeaderMap::new();
+        let value = http::HeaderValue::from_bytes(&vec![b'a'; mux::HEADERS as usize]).unwrap();
+        map.insert("x-result", value);
+        let large = make(0);
+        let err = large.head(200, &map, None).await.unwrap_err();
+        large
+            .emit(Reply::Reset(failure(&err).into()))
+            .await
+            .unwrap();
+        map.insert("x-result", "small".parse().unwrap());
+        make(1).head(200, &map, Some(b"ok")).await.unwrap();
+        let record = queue.recv().await.unwrap();
+        let (id, reply): (u8, Reply<'_>) = wire::unpack(&record[4..]).unwrap();
+        assert_eq!(id, 0);
+        assert!(matches!(reply, Reply::Reset(_)));
+        let record = queue.recv().await.unwrap();
+        let (id, reply): (u8, Reply<'_>) = wire::unpack(&record[4..]).unwrap();
+        assert_eq!(id, 1);
+        let Reply::Head {
+            fields, complete, ..
+        } = reply
+        else {
+            panic!("missing reply")
+        };
+        assert_eq!(fields.decode(&wire::Template::default()).unwrap(), map);
+        assert_eq!(complete.unwrap().as_ref(), b"ok");
+    }
 }

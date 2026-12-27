@@ -136,30 +136,38 @@ impl HttpConnector for Connector {
             if let Some(queue) = queue.as_ref().filter(|queue| queue.busy()) {
                 return queue.submit(request, pool).await;
             }
-            let (mut parts, body) = request.into_parts();
-            // The request is already signed. No profile, service credentials,
-            // or permission to sign another request goes over the wire.
-            parts.version = http::Version::HTTP_2;
-            push_pool(&mut parts.headers, pool);
-            for (name, value) in &mut parts.headers {
-                if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
-                    value.set_sensitive(true);
-                }
-            }
-            let end = body.is_end_stream();
-            let mut channel = channel.ready().await.map_err(link_error)?;
-            let (response, sender) = channel
-                .send_request(http::Request::from_parts(parts, ()), end)
-                .map_err(link_error)?;
-            let result = if end {
-                response.await.map_err(link_error)?
-            } else {
-                upload(response, body, sender).await?
-            };
-            HttpResponse::try_from(result.map(incoming))
-                .map_err(|e| ConnectorError::other(e.into(), None))
+            let result = individual(channel, request, pool).await?;
+            HttpResponse::try_from(result).map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
+}
+
+async fn individual(
+    channel: SendRequest<Bytes>,
+    request: http::Request<SdkBody>,
+    pool: Pool,
+) -> Result<http::Response<SdkBody>, ConnectorError> {
+    let (mut parts, body) = request.into_parts();
+    // The request is already signed. No profile, service credentials,
+    // or permission to sign another request goes over the wire.
+    parts.version = http::Version::HTTP_2;
+    push_pool(&mut parts.headers, pool);
+    for (name, value) in &mut parts.headers {
+        if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
+            value.set_sensitive(true);
+        }
+    }
+    let end = body.is_end_stream();
+    let mut channel = channel.ready().await.map_err(link_error)?;
+    let (response, sender) = channel
+        .send_request(http::Request::from_parts(parts, ()), end)
+        .map_err(link_error)?;
+    let result = if end {
+        response.await.map_err(link_error)?
+    } else {
+        upload(response, body, sender).await?
+    };
+    Ok(result.map(incoming))
 }
 
 async fn upload(
@@ -544,14 +552,16 @@ struct Provider {
 }
 
 struct Receipt {
+    // A short error response still occupies the storage connection. Hold
+    // admission until its body is done, but count only successful transfers.
     slot: Option<tuning::Permit>,
-    bytes: u64,
+    transferred: Option<u64>,
 }
 
 impl Receipt {
     fn complete(self) {
-        if let Some(mut slot) = self.slot {
-            slot.completed(self.bytes);
+        if let (Some(mut slot), Some(bytes)) = (self.slot, self.transferred) {
+            slot.completed(bytes);
         }
     }
 }
@@ -642,8 +652,8 @@ impl Provider {
         Ok((
             response,
             Receipt {
-                slot: permit.filter(|_| success),
-                bytes,
+                slot: permit,
+                transferred: success.then_some(bytes),
             },
         ))
     }

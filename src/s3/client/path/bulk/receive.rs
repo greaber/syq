@@ -1,5 +1,4 @@
 use super::{wire::Reply, *};
-use bytes::BytesMut;
 use std::task::Waker;
 
 enum Slot {
@@ -33,6 +32,9 @@ impl Slot {
                     .version(http::Version::HTTP_2)
                     .body(())?;
                 fields.remember(headers)?;
+                if tx.is_closed() {
+                    return Ok(());
+                }
                 *head.headers_mut() = fields.decode(headers)?;
                 let body = if let Some(data) = complete {
                     ensure!(data.len() <= SHORT);
@@ -53,7 +55,7 @@ impl Slot {
                 let _ = tx.send(Ok(head.map(|_| body)));
             }
             // If headers have arrived, a reset is a body error. Closing the
-            // queue without an explicit End makes the reader observe it.
+            // writer without an explicit End makes the reader observe it.
             (Slot::Reading(_), Reply::Reset(_)) | (Slot::Closed, _) => {}
             (Slot::Reading(mut writer), reply) => {
                 if writer.push(reply)? {
@@ -76,26 +78,37 @@ pub(super) async fn responses(
         .map(|call| Slot::Awaiting(call.answer))
         .collect();
     let mut headers = wire::Template::default();
-    let mut stream = match response.await {
-        Ok(r) => r.into_body(),
-        Err(e) => {
-            if let Some(reason) = e.reason().filter(|_| e.is_reset()) {
-                for slot in &mut slots {
-                    slot.apply(0, Reply::Reset(reason.into()), &control, &mut headers)?;
-                }
-            }
-            return Err(e.into());
+    let read = async {
+        let mut stream = response.await?.into_body();
+        let mut reader = wire::Reader::default();
+        while let Some(data) = reader.next(&mut stream, wire::REPLY).await? {
+            let (id, reply): (u8, Reply<'_>) = wire::unpack(&data)?;
+            let slot = slots
+                .get_mut(id as usize)
+                .context("invalid storage response number")?;
+            slot.apply(id, reply, &control, &mut headers)?;
         }
-    };
-    let mut reader = wire::Reader::default();
-    while let Some(data) = reader.next(&mut stream, wire::REPLY).await? {
-        let (id, reply): (u8, Reply<'_>) = wire::unpack(&data)?;
-        let slot = slots
-            .get_mut(id as usize)
-            .context("invalid storage response number")?;
-        slot.apply(id, reply, &control, &mut headers)?;
+        anyhow::Ok(())
     }
-    Ok(())
+    .await;
+    // A stream reset can occur after the outer headers. It affects
+    // unanswered requests only. A clean EOF without a reply is also an
+    // interrupted operation, not evidence that the whole session died.
+    let reset = match &read {
+        Ok(()) => Some(h2::Reason::INTERNAL_ERROR),
+        Err(e) => e
+            .downcast_ref::<h2::Error>()
+            .filter(|e| e.is_reset())
+            .map(|e| e.reason().unwrap_or(h2::Reason::INTERNAL_ERROR)),
+    };
+    if let Some(reason) = reset {
+        for slot in &mut slots {
+            if matches!(slot, Slot::Awaiting(_)) {
+                slot.apply(0, Reply::Reset(reason.into()), &control, &mut headers)?;
+            }
+        }
+    }
+    read
 }
 
 // Keep one bounded byte buffer per unfinished response. Reserving queue
@@ -112,20 +125,18 @@ struct Buffer {
 #[derive(Default)]
 struct Writer {
     shared: Arc<Mutex<Buffer>>,
-    trailers: bool,
 }
 
 impl Writer {
     fn push(&mut self, reply: Reply<'_>) -> Result<bool> {
         let mut buf = self.shared.lock().unwrap();
         match reply {
-            Reply::Data(bytes) if !self.trailers => {
+            Reply::Data(bytes) if buf.trailers.is_none() => {
                 ensure!(bytes.len() <= SHORT && buf.bytes.len() + bytes.len() <= WINDOW);
                 buf.bytes.extend_from_slice(bytes);
             }
-            Reply::Trailers(fields) if !self.trailers => {
+            Reply::Trailers(fields) if buf.trailers.is_none() => {
                 buf.trailers = Some(fields.decode(&wire::Template::default())?);
-                self.trailers = true;
             }
             Reply::End => {
                 buf.end = Some(true);
@@ -184,13 +195,16 @@ impl Body for Download {
             }
             return Poll::Ready(Some(Ok(Frame::data(bytes))));
         }
-        if let Some(fields) = buf.trailers.take() {
-            return Poll::Ready(Some(Ok(Frame::trailers(fields))));
-        }
         let Some(complete) = buf.end else {
             buf.reader = Some(cx.waker().clone());
             return Poll::Pending;
         };
+        // Some readers treat trailers as EOF. Only expose them after End.
+        if complete {
+            if let Some(fields) = buf.trailers.take() {
+                return Poll::Ready(Some(Ok(Frame::trailers(fields))));
+            }
+        }
         drop(buf);
         let mut cancel = this.cancel.take().unwrap();
         if complete {

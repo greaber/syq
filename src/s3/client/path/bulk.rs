@@ -7,6 +7,7 @@ mod wire;
 
 use super::*;
 use anyhow::ensure;
+use bytes::BytesMut;
 use http::{header, Method, Request};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -85,13 +86,23 @@ pub(super) fn eligible(r: &Request<SdkBody>, pool: Pool) -> bool {
     if !short(r, pool, length) || (*r.method() == Method::GET && !body.is_end_stream()) {
         return false;
     }
-    // Reserve room for postcard lengths and the method, pool, and id.
+    bound(r, length) <= wire::COMMAND
+}
+
+// Include postcard lengths, method, pool and id. Reserve space by the
+// uncompressed size, independent of which requests are cancelled later.
+fn bound<B>(r: &Request<B>, length: usize) -> usize {
     let fields = r
         .headers()
         .iter()
         .map(|(n, v)| n.as_str().len() + v.as_bytes().len() + 10)
         .sum::<usize>();
-    32 + fields + r.uri().to_string().len() + length <= wire::COMMAND
+    let uri = r.uri();
+    32 + fields
+        + length
+        + uri.scheme_str().map_or(0, str::len)
+        + uri.authority().map_or(0, |v| v.as_str().len())
+        + uri.path_and_query().map_or(0, |v| v.as_str().len())
 }
 
 type Answer = Result<http::Response<SdkBody>, ConnectorError>;
@@ -103,6 +114,7 @@ struct Call {
 }
 struct Group {
     calls: Vec<Call>,
+    bytes: usize,
     control: mpsc::UnboundedSender<u8>,
     updates: mpsc::UnboundedReceiver<u8>,
     room: OwnedSemaphorePermit,
@@ -182,7 +194,14 @@ impl Queue {
     }
 
     fn push(&self, room: OwnedSemaphorePermit, call: Call) -> Cancel {
+        let size = bound(&call.request, call.request.body().len());
         let mut pending = self.0.pending.lock().unwrap();
+        // Keep a full group in one DATA frame on the normal link. With a
+        // split packet, every other stream can get a turn before storage
+        // sees even the first complete group.
+        if let Some(full) = pending.take_if(|g| g.bytes + size > wire::GROUP) {
+            tokio::spawn(full.run(self.0.channel.clone()));
+        }
         let group = match pending.as_mut() {
             Some(group) => {
                 group.room.merge(room);
@@ -192,6 +211,7 @@ impl Queue {
                 let (control, updates) = mpsc::unbounded_channel();
                 pending.insert(Group {
                     calls: Vec::new(),
+                    bytes: 0,
                     control,
                     updates,
                     room,
@@ -202,6 +222,7 @@ impl Queue {
             id: group.calls.len() as u8,
             control: group.control.clone(),
         };
+        group.bytes += size;
         group.calls.push(call);
         match group.calls.len() {
             1 => {
@@ -237,7 +258,7 @@ impl Cancel {
 }
 
 impl Group {
-    fn commands(&self) -> Result<Option<Bytes>> {
+    fn commands(&self) -> Result<Option<BytesMut>> {
         let names: Vec<_> = self
             .calls
             .iter()
@@ -266,10 +287,28 @@ impl Group {
         if commands.is_empty() {
             return Ok(None);
         }
-        wire::pack(&commands, wire::REQUEST).map(Some)
+        let data = wire::pack(&commands, wire::REQUEST)?;
+        Ok(Some(data.into()))
     }
 
-    async fn run(self, channel: SendRequest<Bytes>) {
+    async fn run(mut self, channel: SendRequest<Bytes>) {
+        // A busy link can still receive isolated requests. One request
+        // benefits from the existing HTTP/2 header table and flow control.
+        if self.calls.len() == 1 {
+            let Call {
+                pool,
+                request,
+                mut answer,
+            } = self.calls.pop().unwrap();
+            tokio::select! {
+                biased;
+                _ = answer.closed() => {}
+                result = super::individual(channel, request.map(SdkBody::from), pool) => {
+                    let _ = answer.send(result);
+                }
+            }
+            return;
+        }
         // No diagnostics here: commands can contain signed URLs.
         let Ok(mut channel) = channel.ready().await else {
             return;
@@ -291,21 +330,83 @@ impl Group {
             control,
             mut updates,
             room: _room,
+            ..
         } = self;
-        let send = async {
-            mux::send(&mut sender, bytes, false).await?;
-            while let Some(control) = updates.recv().await {
-                mux::send(&mut sender, Bytes::copy_from_slice(&[control]), false).await?;
+        let count = calls.len();
+        let receive = receive::responses(calls, control, response);
+        tokio::pin!(receive);
+        {
+            let send = async {
+                if !dispatch(&mut sender, bytes, &mut updates, count).await? {
+                    return anyhow::Ok(());
+                }
+                while let Some(control) = updates.recv().await {
+                    let mut data = BytesMut::from(&[control][..]);
+                    while data.len() < COUNT {
+                        let Ok(next) = updates.try_recv() else { break };
+                        data.extend_from_slice(&[next]);
+                    }
+                    mux::send(&mut sender, data.freeze(), false).await?;
+                }
+                Ok(())
+            };
+            tokio::select! {
+                biased;
+                result = &mut receive => if result.is_err() {return},
+                _ = send => {
+                    // A reset may have arrived after the first poll. Preserve
+                    // the helper error instead of reporting a dead session.
+                    let _ = receive.now_or_never();
+                    return;
+                }
+            }
+        }
+        let _ = sender.send_data(Bytes::new(), true);
+    }
+}
+
+// A blocked command packet is still revocable. Keep a final dispatch
+// byte in the unsent tail and insert any cancellations ahead of it. This
+// normally takes one frame and never needs an acknowledgement from the peer.
+async fn dispatch(
+    sender: &mut SendStream<Bytes>,
+    mut packet: BytesMut,
+    updates: &mut mpsc::UnboundedReceiver<u8>,
+    mut live: usize,
+) -> Result<bool> {
+    packet.extend_from_slice(&[wire::START]);
+    while !packet.is_empty() {
+        sender.reserve_capacity(packet.len());
+        let writable = async {
+            if sender.capacity() == 0 {
+                std::future::poll_fn(|cx| sender.poll_capacity(cx))
+                    .await
+                    .context("storage stream closed")??;
             }
             anyhow::Ok(())
         };
         tokio::select! {
             biased;
-            result = receive::responses(calls, control, response) => if result.is_err() {return},
-            _ = send => return,
+            Some(id) = updates.recv() => {
+                ensure!((id as usize) < COUNT);
+                live -= 1;
+                if live == 0 {
+                    sender.send_reset(h2::Reason::CANCEL);
+                    return Ok(false);
+                }
+                packet.truncate(packet.len() - 1);
+                packet.extend_from_slice(&[id, wire::START]);
+            }
+            result = writable => {
+                result?;
+                let n = packet.len().min(sender.capacity());
+                if n != 0 {
+                    sender.send_data(packet.split_to(n).freeze(), false)?;
+                }
+            }
         }
-        let _ = sender.send_data(Bytes::new(), true);
     }
+    Ok(true)
 }
 
 #[cfg(test)]

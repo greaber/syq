@@ -9,7 +9,7 @@ use std::future::poll_fn;
 const CONNECTION_WINDOW: u32 = 64 << 20;
 const STREAM_WINDOW: u32 = 8 << 20;
 const STREAMS: u32 = 8192;
-const FRAME: u32 = 128 << 10;
+pub(crate) const FRAME: u32 = 128 << 10;
 pub(crate) const HEADERS: u32 = 256 << 10;
 
 /// HTTP/2 exposes a DATA frame only once the entire frame has arrived.
