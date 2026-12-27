@@ -174,6 +174,12 @@ fn refusals(route: Route) -> &'static [Refusal] {
 
 /// Refuse the options `route` cannot carry, with its message.
 pub(crate) fn refuse_options(route: Route, args: &Args) -> Result<()> {
+    // These are approvals on another machine. They do not establish the
+    // caller's explicit links on which nice would have to run.
+    if args.route.path.is_some() {
+        args.transfer
+            .refuse_nice("copies approved by another machine")?;
+    }
     for refusal in refusals(route) {
         if refusal.options.iter().any(|option| option.given(args)) {
             bail!(refusal.message);

@@ -121,9 +121,11 @@ long paths lower that number. A restricted copy's signed command holds at most
 server that runs the copy, which holds 128 KiB, or about 90 characters for
 each of 1,024 paths.
 
-Restricted copies cannot use `--performance-tuning workers=N` above 128 or
-`--resource-limits nice=N`, and `syq rm` cannot go through the receiver; use a
-normal SSH login for those.
+Restricted copies cannot use `--performance-tuning workers=N` above 128,
+and `syq rm` cannot go through the receiver. Use a normal SSH login for those.
+To [give way to other traffic](resource-limits.md#give-way-to-other-traffic)
+with `--resource-limits nice=N` on a restricted copy between two SSH servers,
+choose the data path with `--link` or `--data-via`.
 The restricted receiver also cannot use
 [`--link-dest` or `--dedupe`](copy-files.md#make-a-snapshot-from-an-earlier-copy).
 The approval gives it no access to earlier snapshots.
@@ -205,10 +207,20 @@ SSH access to the same account that runs syq there. Syq doesn't forward
 your agent for this.
 
 Syq authenticates each link before sending file data. Use `-vv` to see
-the transport on each link. Once the copy starts, a link keeps its
-transport. These links don't remember slow UDP routes between copies.
-If UDP is slow, rerun with `--no-udp`. If a link breaks, the copy fails
-without skipping a helper.
+which transport each link starts with. Syq numbers links from 1 at the
+source, in the order the data travels.
+
+On an automatic UDP link, syq can keep one TCP connection to the same
+neighbor open. If UDP looks throttled, syq tries sending file data over
+encrypted TCP and tells you which link is trying it. Traffic in the other
+direction stays on UDP. Syq switches back unless TCP is clearly faster.
+A link's bandwidth limit applies throughout the comparison.
+
+The machine that made the connection remembers the result for 24 hours
+for that link, direction and pair of network addresses. If UDP wins,
+syq can skip the next comparison. If TCP wins, syq can start on TCP.
+You can still require either transport with `--link`. If an active link
+breaks, the copy fails without skipping a helper.
 
 With the default restricted copy between two SSH servers, your machine
 logs in to both and to the named helpers. The source still needs the

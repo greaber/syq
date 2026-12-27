@@ -215,6 +215,9 @@ syq cp --from hostA --srcs-in data --data-via west --data-via east \
 - You can also set `--link 'src->dst,bwlimit=100M'` without a helper.
   A limit alone leaves syq free to choose the transport.
   If syq cannot use a link, the copy fails. It never skips a helper.
+- On filesystem copies, `--resource-limits nice=100` lets each link
+  [give way to other traffic](resource-limits.md#give-way-to-other-traffic)
+  independently.
 
 The route says where file data travels. The machine you type the command
 on can still set up connections, authorize work and collect results.

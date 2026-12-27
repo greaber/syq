@@ -46,7 +46,7 @@ impl Drop for Login {
 #[derive(Default)]
 pub(crate) struct Lifetime {
     pub(super) logins: Vec<Login>,
-    pub(super) sockets: Vec<TcpStream>,
+    pub(super) socket: Option<Arc<TcpStream>>,
     pub(super) handoff: Option<UnixStream>,
     // Dropping the client or listener stops its reactor, including when
     // the reader and writer have been handed off to the pump threads.
@@ -191,7 +191,7 @@ fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        for socket in &self.sockets {
+        if let Some(socket) = &self.socket {
             let _ = socket.shutdown(Shutdown::Both);
         }
         if let Some(control) = self.handoff.take() {
@@ -207,6 +207,8 @@ pub(crate) struct Pipe {
     /// The slowest syq edge, for sizing buffers. Only the two ends of
     /// each individual link pace their writes.
     pub path_rate: u64,
+    // Framing added by the selected transport to each application write.
+    pub(super) header: usize,
     login_deadline: Option<Deadline>,
 }
 
@@ -239,6 +241,7 @@ impl Pipe {
             output: Box::new(output),
             lifetime: Lifetime::default(),
             path_rate: 0,
+            header: 0,
             login_deadline: None,
         }
     }
@@ -271,7 +274,7 @@ impl Pipe {
             RecordReader::new(stream.try_clone()?, Some(receive)),
             RecordWriter::tcp(stream.try_clone()?, Some(send)),
         );
-        pipe.lifetime.sockets.push(stream);
+        pipe.lifetime.socket = Some(Arc::new(stream));
         Ok(pipe)
     }
 
@@ -282,6 +285,10 @@ impl Pipe {
         pipe
     }
 
+    pub(super) fn udp_stream(&self) -> &udp::Stream {
+        &self.lifetime.udp.as_ref().expect("UDP link").0
+    }
+
     pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
         let (receive, send) = key.ciphers(initiator);
         self.input = Box::new(RecordReader::new(self.input, Some(receive)));
@@ -289,21 +296,37 @@ impl Pipe {
         self
     }
 
-    pub(super) fn paced(mut self, rate: u64, copy_paced: bool) -> Self {
+    pub(super) fn paced(mut self, rate: u64, copy_paced: bool, nice: Option<u8>) -> Result<Self> {
         // The copy's budget is enforced at the endpoints. Suppress eager
         // duplicates on the link without charging that budget again.
-        if copy_paced || rate != 0 {
+        if copy_paced || rate != 0 || nice.is_some() {
             if let Some((stream, _)) = &self.lifetime.udp {
                 stream.send_once();
             }
         }
-        if rate != 0 {
+        if let Some(nice) = nice.filter(|_| crate::nice::link::can_slow(rate)) {
+            // Only use the interface towards this link's data peer. The
+            // control login may come from a different machine altogether.
+            let peer = if let Some((stream, _)) = &self.lifetime.udp {
+                Some(stream.peer().ip())
+            } else if let Some(socket) = self.lifetime.socket.as_ref() {
+                crate::conn::keep_little_unsent(socket);
+                socket.peer_addr().ok().map(|addr| addr.ip())
+            } else {
+                None
+            };
+            let (input, output) =
+                crate::nice::link::pace(self.input, self.output, nice, rate, peer, self.header)?;
+            self.input = Box::new(input);
+            self.output = Box::new(output);
+        } else if rate != 0 {
             self.output = Box::new(Paced {
                 inner: self.output,
                 budget: BandwidthLimit::new(rate),
+                header: self.header,
             });
         }
-        self
+        Ok(self)
     }
 
     pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {
@@ -313,7 +336,7 @@ impl Pipe {
         if let Some(deadline) = &self.login_deadline {
             *deadline.lock().unwrap() = value.map(|after| Instant::now() + after);
         }
-        for socket in &self.lifetime.sockets {
+        if let Some(socket) = &self.lifetime.socket {
             socket.set_read_timeout(value)?;
             socket.set_write_timeout(value)?;
         }
@@ -410,11 +433,16 @@ fn pump(mut input: impl Read, mut output: impl Write, chunk: usize) -> io::Resul
 struct Paced {
     inner: Output,
     budget: BandwidthLimit,
+    header: usize,
 }
 impl Write for Paced {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(self.budget.request_bytes() as usize);
-        self.budget.wait(n as u64);
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let max = (self.budget.request_bytes() as usize).min(RECORD_MAX);
+        let n = data.len().min(max - self.header);
+        self.budget.wait((n + self.header) as u64);
         self.inner.write_all(&data[..n])?;
         if n < data.len() {
             // Forwarders may coalesce data from several incoming records.

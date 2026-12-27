@@ -17,7 +17,7 @@ pub(super) enum Way {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct SlowUdp {
+pub(crate) struct SlowUdp {
     mark: Mark,
 }
 
@@ -59,16 +59,31 @@ impl SlowUdp {
         }
     }
 
-    pub(super) fn is_remembered(&self) -> bool {
+    /// Explicit paths remember only this ordered pair of neighbours,
+    /// separately from copies using ordinary worker connections.
+    pub(crate) fn path(sender: &std::net::TcpStream, link: &[u8; 32], winner: &str) -> Self {
+        let (Ok(here), Ok(peer)) = (sender.local_addr(), sender.peer_addr()) else {
+            return Self::default();
+        };
+        Self::look_up(
+            &format!("link {link:?} {winner}"),
+            (0, 0),
+            &[peer],
+            here.ip(),
+            Way::ToServer,
+        )
+    }
+
+    pub(crate) fn is_remembered(&self) -> bool {
         self.mark.counts
     }
 
     /// Returns whether later copies will know.
-    pub(super) fn remember(&self) -> bool {
+    pub(crate) fn remember(&self) -> bool {
         self.mark.set()
     }
 
-    pub(super) fn forget(&self) {
+    pub(crate) fn forget(&self) {
         self.mark.remove();
     }
 }

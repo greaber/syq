@@ -57,6 +57,8 @@ pub(super) struct State {
     /// The reactor will look at this connection anyway.
     pub(super) listed: bool,
     pub(super) report: Report,
+    pub(super) held_back: bool,
+    pub(super) acknowledged: u64,
 }
 
 pub(super) struct Shared {
@@ -93,6 +95,8 @@ impl Shared {
                 failed: None,
                 listed: false,
                 report: Report::default(),
+                held_back: false,
+                acknowledged: 0,
             }),
             readable: Condvar::new(),
             writable: Condvar::new(),
@@ -286,6 +290,14 @@ impl Stream {
     pub fn is_closed(&self) -> bool {
         let state = self.0.state();
         state.ended || state.failed.is_some()
+    }
+
+    // Internal to syq's explicit data links. Sample the file direction
+    // alone. The bidirectional totals in Report also include peer requests.
+    #[doc(hidden)]
+    pub fn take_link_sample(&self) -> (bool, u64) {
+        let mut state = self.0.state();
+        (std::mem::take(&mut state.held_back), state.acknowledged)
     }
 
     pub fn report(&self) -> Report {

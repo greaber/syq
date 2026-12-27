@@ -119,3 +119,21 @@ fn routes_refuse_their_options() {
         }
     }
 }
+
+#[test]
+fn naming_a_link_cannot_add_nice_to_another_machines_approval() {
+    for words in [
+        &["notes", "--to", "server"][..],
+        &["--from", "server", "notes", "--into", "/out"],
+        &["--from", "a", "notes", "--to", "b"],
+    ] {
+        let route = [
+            "--link",
+            "src->dst,transport=auto",
+            "--resource-limits=nice=100",
+        ];
+        let args = parse(&[words, &route].concat());
+        let error = refuse_options(classify(&args), &args).unwrap_err();
+        assert!(error.to_string().contains("nice"), "{error}");
+    }
+}

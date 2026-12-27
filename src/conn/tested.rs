@@ -66,21 +66,25 @@ impl Tested {
         let place = kept.iter().position(|one| one.address == address)?;
         let one = kept.swap_remove(place);
         drop(kept);
-        if one.opened.elapsed() >= USABLE {
-            return None;
-        }
-        // It does not block yet. The server says nothing before it is asked, so
-        // whatever there is to read is the end.
-        let stream = TcpStream::from(one.socket);
-        let waits = std::io::ErrorKind::WouldBlock;
-        let is_open = matches!(stream.peek(&mut [0]), Err(error) if error.kind() == waits);
-        (is_open && stream.set_nonblocking(false).is_ok()).then_some(stream)
+        usable(one.socket, one.opened)
     }
 
     /// Nothing goes over TCP.
     pub(super) fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+}
+
+pub(super) fn usable(socket: socket2::Socket, opened: Instant) -> Option<TcpStream> {
+    if opened.elapsed() >= USABLE {
+        return None;
+    }
+    // It does not block yet. The server says nothing before it is asked, so
+    // whatever there is to read is the end.
+    let stream = TcpStream::from(socket);
+    let waits = std::io::ErrorKind::WouldBlock;
+    let is_open = matches!(stream.peek(&mut [0]), Err(error) if error.kind() == waits);
+    (is_open && stream.set_nonblocking(false).is_ok()).then_some(stream)
 }
 
 /// A connection that a probe has opened.

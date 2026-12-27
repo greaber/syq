@@ -774,7 +774,11 @@ pub(crate) fn validate_restricted_args(args: &Args) -> Result<()> {
             usize::from(delegation::MAX_CONNECTIONS)
         );
     }
-    args.transfer.refuse_nice("restricted copies")?;
+    // Explicit links exchange timing messages outside the receiver. They
+    // need no extra session or access under the signed directive.
+    if args.route.path.is_none() {
+        args.transfer.refuse_nice("restricted copies")?;
+    }
     crate::conn::parse_ports(&args.tcp_ports)?;
     if let Some(maximum) = args.max_size.as_deref() {
         crate::cli::parse_size(maximum)?;

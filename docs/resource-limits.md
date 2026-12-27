@@ -79,8 +79,21 @@ This works in both directions, whether data goes over UDP, TCP or SSH. It is onl
 about the network, so it changes nothing for local copies.
 
 The copy sees that others want bandwidth when packets begin to queue somewhere on
-the way. It measures that with small messages over one more session on its SSH
-connection. So keep in mind:
+the way. Usually it measures that with small messages over one more session on
+its SSH connection.
+
+With [`--data-via` or `--link`](copy-files.md#choose-where-the-data-travels),
+each pair of neighbors measures delays on its own data connection and gives
+way independently. This needs no extra SSH session. Both the copy's
+`bandwidth` limit and each link's `bwlimit` still apply.
+
+For example, to give way on a direct copy between two servers, name the
+link and let syq choose the transport.
+
+```sh
+syq cp --from hostA data --to hostB --into backup \
+  --link 'src->dst,transport=auto' --resource-limits nice=100
+```
 
 - It begins slowly, and takes about a second to reach its full speed.
 - With `nice=100`, traffic that was there first keeps nearly all of its speed. With
@@ -95,24 +108,25 @@ connection. So keep in mind:
 - If the tightest spot is the network card of the sending computer, as on many
   servers, the copy watches how much that card sends in all. This works only on
   Linux, if all of the copy goes through one card, and if that card's speed is
-  known, which it often isn't in virtual machines. It doesn't work for uploads over
-  SSH with `ProxyJump` or `ProxyCommand`. Otherwise the copy takes as much as any
-  other there. Several nice copies at one card make room for each other as well, and
-  leave about a tenth of it unused.
+  known, which it often isn't in virtual machines. Several nice copies at one
+  card make room for each other as well, and leave about a tenth of it unused.
+  On SSH links with `--link` or `--data-via`, and on SSH uploads with `ProxyJump`
+  or `ProxyCommand`, syq can only measure delays.
 - Where the speed of the network changes all the time, as over some wireless
   networks, it doesn't use all that is left. On networks of several gigabits per
   second, it can also be slower than an ordinary copy, above all over SSH, since a
   busy computer delays the messages as well.
-- Sometimes it can't open that session, for example because the server allows only
-  one on a connection (`MaxSessions 1`), or with a remote shell other than `ssh`. Or
-  it gets no answers for ten seconds. Then syq says so and copies as it would without
-  `nice`.
+- A copy that needs the extra SSH session might be unable to open it. For
+  example, the server may allow only one session per connection (`MaxSessions 1`),
+  or you may use a remote shell other than `ssh`. If that happens or that session
+  gets no answers for ten seconds, syq says so and copies as it would without `nice`.
 
-Copies to or from S3, streams, copies with `--data-via` or `--link` and
-[restricted copies](remote-reference.md#limits-and-unsupported-options) refuse
-`nice`, and so do copies straight between two servers that you start on a third
-machine. Run such a copy on one of the two servers, or send its data through your
-machine with `--coordinate-at local`.
+S3 copies and URL downloads refuse `nice`. For a stream to or from a file on
+a server, or a copy straight between two servers that you start on a third
+machine, use `--data-via` or `--link` to give way. This also works with a
+[restricted destination](remote-reference.md#limits-and-unsupported-options)
+between two SSH servers. A receiving machine named as `@NAME` or asked to
+approve a filesystem login can't authorize such a path.
 
 ## Concurrency ceilings
 

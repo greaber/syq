@@ -10,7 +10,9 @@ use std::{
 pub(crate) fn validate_controls(args: &mut Args) -> Result<()> {
     let tuning = args.transfer.tuning_options.unwrap_or_default();
     tuning.validate()?;
-    args.transfer.refuse_nice("streams")?;
+    if args.route.path.is_none() {
+        args.transfer.refuse_nice("streams")?;
+    }
     let s3 = args.storage.options.is_some();
     // `Args::apply_advanced` checked the keys of S3 and filesystem copies;
     // a filesystem stream uses fewer.
