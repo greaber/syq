@@ -49,7 +49,7 @@ syq doctor [OPTIONS]
 | Line | Meaning |
 |---|---|
 | System | Kernel or macOS version, architecture, and how many CPUs syq can use |
-| Open files | The open-file limit syq runs with: syq raises its own limit as far as the hard limit allows when it starts |
+| Open files | The open-file limit syq runs with: syq raises its own limit as far as the hard limit allows when it starts. If that is low, a note says [how to raise it](../resource-limits.md#raise-the-open-file-limit) |
 | TCP | Whether TCP connections report round-trip times and retransmissions for [performance measurements](../performance-measurements.md#tcp-counters); on Linux, the default and available [congestion control](../server-tuning.md#test-congestion-control) |
 | Kernel | Linux only: whether the kernel offers Landlock, with its ABI version, and seccomp, which syq's receivers use to [confine themselves](../security.md#destination-permissions) |
 | SSH | The first `ssh` on `PATH`, or on the system search path when `PATH` is unset |

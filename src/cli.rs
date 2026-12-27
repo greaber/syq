@@ -2937,7 +2937,7 @@ fn parse_http_copy(
         placement: crate::descriptor_copy::StreamPlacement {
             name,
             existence: option.existence,
-            admission: None,
+            ..Default::default()
         },
     });
     args.native.interface = Interface::NativeCp;
@@ -4330,6 +4330,9 @@ fn apply_internal_native_direct(
         })
         .transpose()?;
     args.output.plan_source_host = utf8("SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST")?;
+    if let Some(host) = &args.output.plan_source_host {
+        crate::open_files::runs_at(host);
+    }
     if args.route.delegated {
         args.receiver.max_delete_from_approver |=
             utf8(crate::remote_to_remote::MAX_DELETE_FROM_APPROVER)?.as_deref() == Some("1");

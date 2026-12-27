@@ -15,7 +15,7 @@ const _: () = assert!(ITEMS * BYTES <= crate::proto::MAX_READ_BYTES as usize);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Item {
     pub(super) path: Vec<u8>,
-    pub(super) admission: Option<u64>,
+    pub(super) placement: super::StreamPlacement,
     root: Option<Vec<u8>>,
     follow: bool,
     only_new: bool,
@@ -55,7 +55,7 @@ impl Item {
     pub(super) fn read_for_test() -> Self {
         Self {
             path: b"item".to_vec(),
-            admission: None,
+            placement: Default::default(),
             root: None,
             follow: false,
             only_new: false,
@@ -69,7 +69,7 @@ impl Item {
     fn new(plan: &Plan, controls: &Controls, action: Action) -> Self {
         Self {
             path: plan.location.as_ref().unwrap().path.clone(),
-            admission: plan.placement.admission,
+            placement: plan.placement.clone(),
             root: plan.root.clone(),
             follow: plan.follow,
             only_new: controls.report.only_new,
@@ -90,10 +90,7 @@ impl Item {
             write: !matches!(self.action, Action::Read),
             follow: self.follow,
             root: self.root.clone(),
-            placement: super::StreamPlacement {
-                admission: self.admission,
-                ..Default::default()
-            },
+            placement: self.placement.clone(),
             settings: self.settings,
             metadata: self.metadata,
             source_meta: None,
@@ -102,6 +99,7 @@ impl Item {
 
     pub(super) fn size_hint(&self) -> usize {
         self.path.len()
+            + self.placement.name.as_ref().map_or(0, Vec::len)
             + self.root.as_ref().map_or(0, Vec::len)
             + 256
             + match &self.action {
@@ -312,7 +310,7 @@ fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
     };
     let items = [&old, &new].map(|path| Item {
         path: path.as_os_str().as_bytes().to_vec(),
-        admission: None,
+        placement: Default::default(),
         root: None,
         follow: false,
         only_new: false,
@@ -326,7 +324,10 @@ fn failed_close_keeps_the_old_file_and_the_rest_of_the_batch_finishes() {
     });
     let crate::proto::Response::DescriptorBatch(replies) = super::file::Session::handle(
         &mut Default::default(),
-        &Operation::Batch(items.into()),
+        &Operation::Batch {
+            abort: vec![],
+            items: items.into(),
+        },
         &Default::default(),
         &mut Default::default(),
     )

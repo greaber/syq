@@ -687,7 +687,7 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
         let mut pipe = child.stdin.take().unwrap();
         let told = || {
             let told = fs::read_to_string(&stderr).unwrap();
-            told.matches("open-file limits restrict").count()
+            told.matches(" files at once, which is room for ").count()
         };
         let most = "SELECT coalesce(max(json_extract(data, '$.data.active')), 0) FROM events";
         // Before this is there, a reader could disturb syq as it sets it up.
