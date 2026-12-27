@@ -647,11 +647,15 @@ fn a_source_that_goes_away_leaves_no_new_directory() {
     ];
     // Not enough to read a larger one ahead.
     let large = prng(300_000, 90);
-    for (count, option, contents) in [
-        (2, "--into-new", &b"one"[..]),
-        (2, "--into", b"one"),
-        (2, "--into-new", &large),
-        (1, "--into-new", b"one"),
+    for (count, option, contents, replaced) in [
+        (2, "--into-new", &b"one"[..], false),
+        (2, "--into", b"one", false),
+        (2, "--into-new", &large, false),
+        (1, "--into-new", b"one", false),
+        (1, "--into-new", &large, false),
+        (2, "--into-new", b"one", true),
+        (2, "--into-new", &large, true),
+        (1, "--into-new", &large, true),
     ] {
         change(&t, "src/one", contents, 1_600_000_000);
         for file in [&ready, &proceed] {
@@ -667,7 +671,12 @@ fn a_source_that_goes_away_leaves_no_new_directory() {
                 std::time::Duration::from_secs(30),
                 || Path::new(&ready).exists(),
             );
-            fs::remove_file(&sources[0]).unwrap();
+            if replaced {
+                change(&t, "src/another", contents, 1_600_000_000);
+                fs::rename(t.path("src/another"), &sources[0]).unwrap();
+            } else {
+                fs::remove_file(&sources[0]).unwrap();
+            }
             release_confinement_barrier(Path::new(&proceed));
             copy.join().unwrap()
         });

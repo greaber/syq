@@ -5730,9 +5730,9 @@ fn run_transfer(
         };
         let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, goes_on));
         let ahead = ahead.transpose().and_then(|ahead| {
-            // Not all are read.
-            if is_new && several {
-                confirm_sources(src_ctl, srcs, roots, &args, true)?;
+            // Not all of them are read, and the same command could not be used again.
+            if is_new {
+                confirm_sources(src_ctl, srcs, roots, &args, false)?;
             }
             Ok(ahead.flatten())
         });
