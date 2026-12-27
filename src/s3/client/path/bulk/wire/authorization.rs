@@ -5,6 +5,7 @@ use super::{Bytes, HeaderValue, Result};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
+const PREFIX: &str = "AWS4-HMAC-SHA256 Credential=";
 const NAMES_START: &str = ", SignedHeaders=";
 const NAMES_END: &str = ", Signature=";
 
@@ -14,14 +15,19 @@ const NAMES: &[&str] = &[
     "accept-encoding",
     "amz-sdk-invocation-id",
     "amz-sdk-request",
+    "cache-control",
+    "content-disposition",
     "content-encoding",
+    "content-language",
     "content-length",
     "content-md5",
     "content-type",
+    "expires",
     "host",
     "if-match",
     "if-none-match",
     "range",
+    "x-amz-acl",
     "x-amz-checksum-crc32",
     "x-amz-checksum-crc32c",
     "x-amz-checksum-mode",
@@ -44,27 +50,32 @@ const NAMES: &[&str] = &[
     "x-amz-sdk-checksum-algorithm",
     "x-amz-security-token",
     "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-bucket-key-enabled",
+    "x-amz-server-side-encryption-context",
+    "x-amz-server-side-encryption-customer-algorithm",
+    "x-amz-server-side-encryption-customer-key",
+    "x-amz-server-side-encryption-customer-key-md5",
     "x-amz-storage-class",
+    "x-amz-tagging",
     "x-amz-trailer",
     "x-amz-user-agent",
+    "x-amz-website-redirect-location",
 ];
 const _: () = assert!(NAMES.len() < u64::BITS as usize);
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Encoded<'a> {
     #[serde(borrow)]
-    prefix: &'a serde_bytes::Bytes,
+    credential: &'a serde_bytes::Bytes,
     fields: u64,
     suffix: &'a serde_bytes::Bytes,
 }
 
 impl<'a> Encoded<'a> {
     pub(super) fn encode(value: &'a HeaderValue) -> Option<Self> {
-        let v = value.to_str().ok()?;
-        if !v.starts_with("AWS4-HMAC-SHA256 Credential=") {
-            return None;
-        }
-        let (prefix, rest) = v.split_once(NAMES_START)?;
+        let rest = value.to_str().ok()?.strip_prefix(PREFIX)?;
+        let (credential, rest) = rest.split_once(NAMES_START)?;
         let (names, suffix) = rest.split_once(NAMES_END)?;
         // Advance only. A duplicate, reordered or unknown name must leave
         // the entire value literal to preserve the signed bytes.
@@ -75,7 +86,7 @@ impl<'a> Encoded<'a> {
             fields |= 1 << i;
         }
         Some(Self {
-            prefix: serde_bytes::Bytes::new(prefix.as_bytes()),
+            credential: serde_bytes::Bytes::new(credential.as_bytes()),
             fields,
             suffix: serde_bytes::Bytes::new(suffix.as_bytes()),
         })
@@ -87,17 +98,32 @@ impl<'a> Encoded<'a> {
             fields != 0 && fields >> NAMES.len() == 0,
             "invalid signed header names"
         );
-        // Even a full set expands to at most one copy of each public name.
-        let mut value = Vec::with_capacity(self.prefix.len() + self.suffix.len() + 256);
-        value.extend_from_slice(self.prefix);
-        value.extend_from_slice(NAMES_START.as_bytes());
-        while fields != 0 {
+        // A bit expands once. Count the bytes before allocating so a long
+        // list of metadata fields still needs only one allocation.
+        let names = std::iter::from_fn(move || {
+            if fields == 0 {
+                return None;
+            }
             let name = NAMES[fields.trailing_zeros() as usize];
-            value.extend_from_slice(name.as_bytes());
             fields &= fields - 1;
-            if fields != 0 {
+            Some(name)
+        });
+        let name_bytes = names.clone().map(|name| name.len() + 1).sum::<usize>() - 1;
+        let size = PREFIX.len()
+            + self.credential.len()
+            + NAMES_START.len()
+            + name_bytes
+            + NAMES_END.len()
+            + self.suffix.len();
+        let mut value = Vec::with_capacity(size);
+        value.extend_from_slice(PREFIX.as_bytes());
+        value.extend_from_slice(self.credential);
+        value.extend_from_slice(NAMES_START.as_bytes());
+        for (i, name) in names.enumerate() {
+            if i != 0 {
                 value.push(b';');
             }
+            value.extend_from_slice(name.as_bytes());
         }
         value.extend_from_slice(NAMES_END.as_bytes());
         value.extend_from_slice(self.suffix);
