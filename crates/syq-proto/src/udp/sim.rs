@@ -70,6 +70,9 @@ struct Link {
     /// Packets arrive together, this long after those before, as over a wireless
     /// network.
     batch: Time,
+    /// Packets wait for their turn, up to this long by chance, as on a busy wireless network.
+    /// Then all that wait follow each other closely, and those that come meanwhile go along.
+    turns: Time,
     /// Nothing passes between these times.
     outage: Option<(Time, Time)>,
     /// From then on, larger datagrams than this vanish.
@@ -103,6 +106,7 @@ impl Link {
             policer: None,
             allowance: 0.0,
             batch: 0,
+            turns: 0,
             outage: None,
             narrow: None,
             busy_until: 0,
@@ -181,9 +185,13 @@ impl Link {
         if self.reorder {
             return Some(arrival);
         }
+        let next = self.last_arrival + MILLISECOND / 100;
         self.last_arrival = if self.batch > 0 {
-            let together = arrival.next_multiple_of(self.batch);
-            together.max(self.last_arrival + MILLISECOND / 100)
+            arrival.next_multiple_of(self.batch).max(next)
+        } else if self.turns > 0 && arrival > next {
+            arrival + rng.below(self.turns)
+        } else if self.turns > 0 {
+            next
         } else {
             self.last_arrival.max(arrival)
         };

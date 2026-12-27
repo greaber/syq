@@ -417,6 +417,39 @@ fn late_timers_hardly_slow_a_copy_down() {
     }
 }
 
+/// On busy wireless networks, packets wait for their turn, often for longer than a round trip
+/// takes otherwise. That is no queue. TCP hardly notices that either.
+#[test]
+fn a_copy_is_fast_where_packets_wait_for_their_turn() {
+    // How fast the path is, for how long it was slower before, the round trip, how long the queue
+    // may get, and how long packets wait both ways.
+    let paths = [
+        (50.0, 0, 20, 80, 40),
+        (50.0, 0, 20, 80, 100),
+        (100.0, 0, 5, 50, 40),
+        (200.0, 0, 60, 60, 100),
+        (300.0, 0, 5, 50, 20),
+        (300.0, 3, 5, 50, 40),
+    ];
+    let runs = paths.map(|(megabits, slow, round_trip, queue, waits)| {
+        (0..8).map(move |seed| {
+            let times = [round_trip, queue].map(|time| time * MILLISECOND);
+            let mut copy = Copy::new(1 << 40, megabits, times[0], times[1]);
+            copy.there.rates = vec![(0, 1e6), (slow * SECOND, megabits * 125_000.0)];
+            (copy.there.turns, copy.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
+            (copy.seed, copy.limit) = (seed + 1, (slow + 10) * SECOND);
+            copy
+        })
+    });
+    let outcomes = run_all(runs.into_iter().flatten().collect());
+    for (path, runs) in paths.iter().zip(outcomes.chunks(8)) {
+        let (megabits, slow, ..) = *path;
+        let arrived = mean(runs.iter().map(|run| run.rate * run.seconds)) - slow as f64 * 1e6;
+        let share = arrived / 10.0 / best(megabits, 0.0);
+        assert!(share > 0.6, "{path:?}: {share:.2}");
+    }
+}
+
 #[test]
 fn a_copy_outlasts_a_long_interruption() {
     // As when a router restarts.
