@@ -1113,8 +1113,6 @@ fn explicit_links_change_transport_in_order_and_remember_only_the_faster_directi
             assert!(read(&t.path(&format!("{dst}/file"))) == data);
             stderr_of(&out).to_owned()
         };
-        let log = copy("tcp-loses", pull, Some("udp"), "auto");
-        assert!(log.contains("data link 1: returning to UDP"), "{log}");
         let start = std::time::Instant::now();
         let log = copy("tcp-wins", pull, Some("tcp"), "auto");
         assert!(
@@ -1140,6 +1138,11 @@ fn explicit_links_change_transport_in_order_and_remember_only_the_faster_directi
             forgotten.contains("127.0.0.1: encrypted UDP"),
             "{forgotten}"
         );
+        let log = copy("tcp-loses", pull, Some("udp"), "auto");
+        assert!(log.contains("data link 1: returning to UDP"), "{log}");
+        let log = copy("keep-udp", pull, Some("tcp"), "auto");
+        assert!(log.contains("127.0.0.1: encrypted UDP"), "{log}");
+        assert!(!log.contains("trying encrypted TCP"), "{log}");
     }
 }
 

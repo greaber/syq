@@ -180,7 +180,7 @@ impl<W: Write> Write for Writer<W> {
         }
         let bytes = self
             .link
-            .wait(data.len().min(RECORD_MAX - HEADER) + HEADER + self.overhead)?;
+            .wait(data.len().min(RECORD_MAX - HEADER - self.overhead) + HEADER + self.overhead)?;
         // can_slow guarantees even the smallest budget chunk fits a header.
         let n = bytes - HEADER - self.overhead;
         let mark = if self.link.ask(self.sent) { ASK } else { 0 };

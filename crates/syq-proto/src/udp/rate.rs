@@ -412,13 +412,13 @@ impl Controller {
     }
 
     /// A single stream may have too few bursts to estimate the link
-    /// speed. Substantial loss without a growing queue also warrants a
-    /// comparison if this sender is busy. Count lost packets, not eager
-    /// duplicates. This hint does not affect the congestion controller.
+    /// speed. Look for heavy losses without a growing queue. Occasional
+    /// losses alone are common on paths where TCP fares worse. Count lost
+    /// packets, not eager duplicates. This does not affect worker policy.
     pub(super) fn compare_link(&self) -> bool {
         self.is_held_back()
-            || (self.recent >= 512
-                && self.recent_lost * 50 >= self.recent
+            || (self.recent >= 256
+                && self.recent_lost * 10 >= self.recent
                 && !self.is_crowded()
                 && self.trip.queue() <= self.small_queue())
     }
@@ -1631,11 +1631,13 @@ mod tests {
     #[test]
     fn one_stream_can_suggest_a_comparison_without_changing_worker_policy() {
         let mut path = Controller::new(0, Some(40 * MILLISECOND));
-        for n in 0..511 {
-            path.count(n % 40 == 0);
+        for n in 0..512 {
+            path.count(n % 30 == 0);
         }
-        assert!(!path.compare_link());
-        path.count(false);
+        assert!(!path.compare_link(), "modest random loss");
+        for n in 0..512 {
+            path.count(n % 5 == 0);
+        }
         assert!(path.compare_link());
         assert!(!path.is_held_back());
         for _ in 0..1024 {

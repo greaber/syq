@@ -45,7 +45,7 @@ pub(crate) fn path_connection(
         let probes = datagrams::Probes::start(addresses.clone(), &secret, wait, Vec::new())?;
         Ok((Arc::new(probes), addresses, secret))
     });
-    let accepted = if tcp.is_some() {
+    let mut accepted = if tcp.is_some() {
         let over_udp = |tx| {
             if let Some(Ok((probes, asked, _))) = &probes {
                 // On a single path even nearby UDP can be the only way
@@ -77,15 +77,18 @@ pub(crate) fn path_connection(
     // Keep every accepted address on comparable NICs, including both
     // families of a dual-stack host. Only one may answer over UDP.
     let eligible = selected
-        .clone()
         .flat_map(|(_, addresses)| addresses)
         .copied()
         .filter(|address| accepted.iter().any(|a| a.address == *address))
         .collect::<Vec<_>>();
-    let tested = tested::Tested::keep(selected, accepted);
-    let stream = chosen
-        .iter()
-        .find_map(|candidate| tested.take(&candidate.address));
+    // A name can resolve to several selected interfaces. Keep the
+    // other probes until we know which address answered over UDP.
+    let mut take = |address: SocketAddr| {
+        let i = accepted.iter().position(|a| a.address == address)?;
+        let probe = accepted.swap_remove(i);
+        tested::usable(probe.socket, probe.opened)
+    };
+    let stream = eligible.iter().copied().find_map(&mut take);
 
     if let Some(probes) = probes {
         let open = || -> Result<_> {
@@ -122,12 +125,18 @@ pub(crate) fn path_connection(
                 let (client, udp, address) = result?;
                 // Only retain a probe to the same interface. In particular,
                 // don't let a comparison pick a different network card.
-                let spare = stream.filter(|tcp| {
-                    tcp.peer_addr().is_ok_and(|mut peer| {
-                        peer.set_port(address.port());
-                        peer == address
+                let spare = stream
+                    .filter(|tcp| {
+                        tcp.peer_addr().is_ok_and(|mut peer| {
+                            peer.set_port(address.port());
+                            peer == address
+                        })
                     })
-                });
+                    .or_else(|| {
+                        let mut peer = address;
+                        peer.set_port(tcp?);
+                        eligible.contains(&peer).then(|| take(peer)).flatten()
+                    });
                 return Ok(PathConnection::Udp(client, udp, spare));
             }
         }

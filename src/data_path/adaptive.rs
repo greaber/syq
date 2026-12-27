@@ -60,11 +60,30 @@ impl Policy {
     }
 }
 
+#[derive(Default)]
+pub(super) struct History {
+    pub tcp: SlowUdp,
+    pub udp: SlowUdp,
+}
+
+impl History {
+    pub fn new(socket: &TcpStream, policy: Policy) -> Self {
+        Self {
+            tcp: SlowUdp::path(socket, &policy.id, "tcp"),
+            udp: SlowUdp::path(socket, &policy.id, "udp"),
+        }
+    }
+}
+
+// Exercise a data-sized TCP segment before entrusting any file bytes
+// to the probe. Small greetings can cross a path with a broken MTU.
+const PROBE: [u8; 12 << 10] = [0; 12 << 10];
+
 pub(super) struct Spare {
     tcp: Pipe,
     policy: Policy,
     // The dialler looks up the same choice at setup on the next copy.
-    history: Option<SlowUdp>,
+    history: Option<History>,
 }
 
 impl Spare {
@@ -72,7 +91,7 @@ impl Spare {
         socket: TcpStream,
         key: Key,
         policy: Policy,
-        history: Option<SlowUdp>,
+        history: Option<History>,
     ) -> Result<Self> {
         crate::conn::keep_little_unsent(&socket);
         let mut tcp = Pipe::tcp(socket, None, key, history.is_some())?;
@@ -122,7 +141,24 @@ impl Spare {
     fn ask(&mut self) -> Result<()> {
         self.tcp.timeout(Some(Duration::from_secs(2)))?;
         self.tcp.check()?;
-        self.tcp.hello()?;
+        // Pay for the probe at the slowest configured rate before sending
+        // it. The application budget still covers every byte of file data.
+        if self.policy.ceiling != u64::MAX {
+            let cost = Duration::from_secs_f64(PROBE.len() as f64 / self.policy.ceiling as f64);
+            let start = Instant::now();
+            while start.elapsed() < cost {
+                anyhow::ensure!(
+                    !crate::process::signals::operation_is_cancelled(),
+                    "cancelled"
+                );
+                syq_proto::pause(
+                    cost.saturating_sub(start.elapsed())
+                        .min(Duration::from_millis(100)),
+                );
+            }
+        }
+        self.tcp.output.write_all(&PROBE)?;
+        self.tcp.output.flush()?;
         self.socket().set_nonblocking(true)?;
         Ok(())
     }
@@ -147,14 +183,17 @@ impl Spare {
     fn answer(&mut self) -> Result<()> {
         self.tcp.timeout(Some(Duration::from_secs(2)))?;
         self.tcp.check()?;
-        self.tcp.check()?;
+        let mut probe = [0; PROBE.len()];
+        self.tcp.input.read_exact(&mut probe)?;
+        anyhow::ensure!(probe == PROBE, "bad comparison probe");
         self.tcp.hello()?;
         self.tcp.timeout(None)
     }
 
-    fn remember(&self) {
+    fn remember(&self, tcp: bool) {
         if let Some(history) = &self.history {
-            history.remember();
+            let winner = if tcp { &history.tcp } else { &history.udp };
+            winner.remember();
         }
     }
 }
@@ -185,6 +224,12 @@ struct Sender {
     previous: u64,
     #[cfg(debug_assertions)]
     forced: Option<String>,
+}
+
+fn as_io(error: anyhow::Error) -> io::Error {
+    error
+        .downcast::<io::Error>()
+        .unwrap_or_else(io::Error::other)
 }
 
 fn marker(out: &mut Output, word: u32) -> io::Result<()> {
@@ -240,6 +285,12 @@ impl Sender {
                 self.phase = Phase::Asking(rate);
             }
             Phase::Asking(rate) => {
+                // A vanished spare must not make every subsequent write
+                // poll a dead socket. Data continues on UDP in the meantime.
+                if elapsed > Duration::from_secs(120) {
+                    self.phase = Phase::Back;
+                    return Ok(());
+                }
                 match self.spare.answered() {
                     Ok(false) => return Ok(()),
                     Err(_) => {
@@ -255,6 +306,10 @@ impl Sender {
                     );
                 }
                 marker(&mut self.udp, CHANGE)?;
+                // Drain the *old* link before starting the TCP clock.
+                // At a low UDP rate, even its last 256 KiB may take longer
+                // than the entire trial. CHANGE commits the switch.
+                self.spare.tcp.check().map_err(as_io)?;
                 let rtt = Duration::from_nanos(self.stream.report().shortest_round_trip);
                 // Give TCP time to ramp up, but avoid a minute-long sample
                 // on a high-latency path when TCP proves slower.
@@ -264,17 +319,21 @@ impl Sender {
                 self.bytes = 0;
             }
             Phase::Trying(udp, trial) => {
-                if test.is_none() && elapsed < trial || self.bytes < 65536 {
+                // Even bytes accepted by the kernel fall far short. Stop
+                // early rather than spending the full sample on a bad path.
+                let behind = elapsed >= Duration::from_secs(2)
+                    && (self.bytes as f64) < udp * elapsed.as_secs_f64() / 2.;
+                if !behind && (test.is_none() && elapsed < trial || self.bytes < 65536) {
                     return Ok(());
                 }
                 // Include draining the socket in the sample. In particular
                 // a fast write to a large send buffer proves nothing.
                 marker(&mut self.spare.tcp.output, MEASURE)?;
-                self.spare.tcp.check().map_err(io::Error::other)?;
+                self.spare.tcp.check().map_err(as_io)?;
                 let rate = self.bytes as f64 / self.since.elapsed().as_secs_f64();
                 if test.map_or(rate > udp * 1.2, |faster| faster == "tcp") {
                     marker(&mut self.spare.tcp.output, KEEP)?;
-                    self.spare.remember();
+                    self.spare.remember(true);
                     if !policy.quiet {
                         crate::output::diagnostic!(
                             "syq: data link {}: keeping encrypted TCP because it was faster",
@@ -290,6 +349,7 @@ impl Sender {
                         );
                     }
                     marker(&mut self.spare.tcp.output, CHANGE)?;
+                    self.spare.remember(false);
                     self.phase = Phase::Back;
                 }
             }
@@ -359,14 +419,18 @@ impl Read for Receiver {
                     }
                 }
                 (Phase::Udp, CHANGE) if self.ready => {
+                    self.spare.tcp.hello().map_err(as_io)?;
                     self.phase = Phase::Trying(0.0, Duration::ZERO)
                 }
-                (Phase::Trying(..), MEASURE) => self.spare.tcp.hello().map_err(io::Error::other)?,
+                (Phase::Trying(..), MEASURE) => self.spare.tcp.hello().map_err(as_io)?,
                 (Phase::Trying(..), KEEP) => {
-                    self.spare.remember();
+                    self.spare.remember(true);
                     self.phase = Phase::Tcp;
                 }
-                (Phase::Trying(..), CHANGE) => self.phase = Phase::Back,
+                (Phase::Trying(..), CHANGE) => {
+                    self.spare.remember(false);
+                    self.phase = Phase::Back;
+                }
                 (_, n) if (1..=RECORD_MAX).contains(&(n as usize)) => self.left = n as usize,
                 _ => {
                     return Err(io::Error::new(
@@ -405,7 +469,7 @@ mod tests {
         };
         let key = Key::fresh();
         let mut sender =
-            Spare::open(socket, key.clone(), policy, Some(SlowUdp::default())).unwrap();
+            Spare::open(socket, key.clone(), policy, Some(History::default())).unwrap();
         let mut receiver = Spare::open(peer, key, policy.reverse(), None).unwrap();
         sender.ask().unwrap();
         // The probe's old greeting cannot authorize a switch. UDP can

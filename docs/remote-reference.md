@@ -216,10 +216,11 @@ encrypted TCP and tells you which link is trying it. Traffic in the other
 direction stays on UDP. Syq switches back unless TCP is clearly faster.
 A link's bandwidth limit applies throughout the comparison.
 
-When TCP wins, the machine that made the connection remembers the choice
-for 24 hours for that link, network and direction. You can still require
-either transport with `--link`. If a link breaks, the copy fails without
-skipping a helper.
+The machine that made the connection remembers the result for 24 hours
+for that link, direction and pair of network addresses. If UDP wins,
+syq can skip the next comparison. If TCP wins, syq can start on TCP.
+You can still require either transport with `--link`. If an active link
+breaks, the copy fails without skipping a helper.
 
 With the default restricted copy between two SSH servers, your machine
 logs in to both and to the named helpers. The source still needs the

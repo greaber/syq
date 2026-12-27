@@ -2,7 +2,7 @@
 //! introduces neighbours. Only the adjacent machines carry payloads. Control
 //! messages stay off the data connections, including during negotiation.
 use super::{
-    adaptive::{Policy, Spare},
+    adaptive::{History, Policy, Spare},
     pipe::{Key, Login, Pipe},
     Hop, Link, Transport,
 };
@@ -245,9 +245,9 @@ impl State {
                         ),
                         PathConnection::Udp(client, stream, spare) => {
                             if let Some((socket, policy)) = spare.zip(compare) {
-                                let history = crate::conn::SlowUdp::path(&socket, &policy.id);
-                                if history.is_remembered() {
-                                    self.remembered = Some(history);
+                                let history = History::new(&socket, policy);
+                                if history.tcp.is_remembered() {
+                                    self.remembered = Some(history.tcp);
                                     #[cfg(debug_assertions)]
                                     if std::env::var_os("SYQ_TEST_REMEMBERED_TCP_FAILS").is_some() {
                                         bail!("injected remembered TCP setup failure");
@@ -259,8 +259,10 @@ impl State {
                                     }
                                     (Pipe::tcp(socket, None, key, true)?, Transport::Tcp)
                                 } else {
-                                    self.spare =
-                                        Spare::open(socket, key, policy, Some(history)).ok();
+                                    if !history.udp.is_remembered() {
+                                        self.spare =
+                                            Spare::open(socket, key, policy, Some(history)).ok();
+                                    }
                                     (Pipe::udp(stream, client), Transport::Udp)
                                 }
                             } else {
@@ -280,7 +282,7 @@ impl State {
                 transport,
                 compare,
             } => {
-                let listeners = std::mem::take(&mut self.listeners);
+                let mut listeners = std::mem::take(&mut self.listeners);
                 let udp = self.udp.take();
                 let mut pipe = match transport {
                     Transport::Ssh => self
@@ -288,10 +290,13 @@ impl State {
                         .take()
                         .context("missing SSH login")?
                         .accept(SETUP_TIMEOUT)?
-                        .encrypted(key, false),
-                    Transport::Tcp => {
-                        Pipe::tcp(accept(listeners)?, congestion.as_deref(), key, false)?
-                    }
+                        .encrypted(key.clone(), false),
+                    Transport::Tcp => Pipe::tcp(
+                        accept(std::mem::take(&mut listeners))?,
+                        congestion.as_deref(),
+                        key.clone(),
+                        false,
+                    )?,
                     Transport::Udp => {
                         let udp = udp.context("missing UDP listener")?;
                         let stream = udp.accept(SETUP_TIMEOUT)?;
@@ -299,19 +304,19 @@ impl State {
                         if std::env::var_os("SYQ_TEST_UDP_CONNECT_FAILS").is_some() {
                             bail!("injected UDP setup failure");
                         }
-                        if let Some(policy) = compare {
-                            // Only keep the spare if its greeting is already
-                            // here. Never wait for TCP to use working UDP.
-                            self.spare = accept_within(listeners, Duration::ZERO)
-                                .and_then(|socket| Spare::open(socket, key, policy, None))
-                                .ok();
-                        }
                         Pipe::udp(stream, udp)
                     }
                     Transport::Auto => bail!("missing selected transport"),
                 };
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
                 pipe.check()?;
+                // The TCP greeting went out before the UDP greeting. Give
+                // it that flight to arrive, without adding a wait for TCP.
+                if let Some(policy) = compare.filter(|_| transport == Transport::Udp) {
+                    self.spare = accept_within(listeners, Duration::ZERO)
+                        .and_then(|socket| Spare::open(socket, key, policy, None))
+                        .ok();
+                }
                 pipe.hello()?;
                 self.pending = Some(pipe);
                 return Ok(self.spare.as_ref().map(|_| Address::Spare));
@@ -709,24 +714,29 @@ impl Remote {
                     let spec = Self::spec(args, host)?;
                     let login = Self::spawn(&spec)
                         .with_context(|| format!("start data helper {}", host.label()))?;
-                    opening.push((spec, login));
+                    opening.push((host, spec, login));
                 }
             }
             // Let the whole batch authenticate before retrying a dropped
             // login. Multiple names may share an sshd with MaxStartups=1.
             let parallel = opening.len() > 1;
             let mut ready = Vec::new();
-            for (spec, mut login) in opening {
+            for (host, spec, mut login) in opening {
                 let first = match identify_helper(&mut login.0) {
-                    Ok(status) => Ok(Some(status.is_none().then_some(login))),
+                    Ok(None) => Some(Some(login)),
+                    Ok(Some(_)) if spec.bootstrap_helper => Some(None),
+                    Ok(Some(_)) => bail!("syq data helper unavailable on {}", host.label()),
                     Err(_)
                         if parallel
                             && login.0.try_wait()?.and_then(|s| s.code()) == Some(255)
                             && !crate::process::signals::operation_is_cancelled() =>
                     {
-                        Ok(None)
+                        None
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("start data helper {}", host.label()))
+                    }
                 };
                 ready.push((spec, first));
             }
@@ -737,9 +747,7 @@ impl Remote {
                     nodes.push(Self::here()?);
                     continue;
                 };
-                let (spec, first) = ready.next().unwrap();
-                let mut first =
-                    first.with_context(|| format!("start data helper {}", host.label()))?;
+                let (spec, mut first) = ready.next().unwrap();
                 let login = spec
                     .with_helper(
                         |_| {

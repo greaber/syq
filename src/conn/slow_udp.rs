@@ -61,12 +61,12 @@ impl SlowUdp {
 
     /// Explicit paths remember only this ordered pair of neighbours,
     /// separately from copies using ordinary worker connections.
-    pub(crate) fn path(sender: &std::net::TcpStream, link: &[u8; 32]) -> Self {
+    pub(crate) fn path(sender: &std::net::TcpStream, link: &[u8; 32], winner: &str) -> Self {
         let (Ok(here), Ok(peer)) = (sender.local_addr(), sender.peer_addr()) else {
             return Self::default();
         };
         Self::look_up(
-            &format!("link {link:?}"),
+            &format!("link {link:?} {winner}"),
             (0, 0),
             &[peer],
             here.ip(),
