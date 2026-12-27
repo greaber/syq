@@ -372,12 +372,17 @@ impl Progress {
         timings
     }
 
+    /// When file work began, if it has.
+    pub fn transfer_started(&self) -> Option<Instant> {
+        self.transfer_start.get().copied()
+    }
+
     /// Setup before file work began, in whole milliseconds as the results
     /// count them, for the timing line. The results' `setup_ms` also counts
     /// connections added while copying.
     pub fn setup_before_transfer_ms(&self) -> u64 {
         self.clock
-            .setup_before(self.start, self.transfer_start.get().copied())
+            .setup_before(self.start, self.transfer_started())
             .as_millis() as u64
     }
 

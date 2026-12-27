@@ -2030,6 +2030,17 @@ impl Gate {
     }
 
     pub fn mark_ready(&self, id: usize) {
+        self.mark_connected(id);
+        let mut slots = self.slots.lock().unwrap();
+        slots[id].phase = SlotPhase::Ready;
+        self.cv.notify_all();
+        drop(slots);
+        self.record_slot(id, "ready");
+    }
+
+    /// The worker's setup took until now. What it still waits for before it is
+    /// ready says nothing about the next ones.
+    pub fn mark_connected(&self, id: usize) {
         let mut slots = self.slots.lock().unwrap();
         grow_to(&mut slots, id + 1);
         if let Some(started) = slots[id].setup_started.take() {
@@ -2039,10 +2050,6 @@ impl Gate {
             }
             setups.push_back((self.now(), self.since(started)));
         }
-        slots[id].phase = SlotPhase::Ready;
-        self.cv.notify_all();
-        drop(slots);
-        self.record_slot(id, "ready");
     }
 
     /// Begin connection setup, preserving the start across retries/backoff.

@@ -1411,6 +1411,38 @@ fn a_distant_server_is_told_once_per_connection_that_it_is() {
 }
 
 #[test]
+fn waiting_for_a_timed_reply_ends_with_it_or_a_failure_or_in_time() {
+    use std::time::{Duration, Instant};
+    let long = Duration::from_secs(60);
+    let short = Duration::from_millis(5);
+    let configure = || Request::ConfigureHashing(Default::default());
+    let (mut conn, mut replies, requests) = connection_with_peer();
+    conn.send_expecting_ok(Request::Shutdown, "first").unwrap();
+    conn.send_timing_ok(configure(), "second").unwrap();
+    assert_eq!(conn.wait_for_timed_round_trip(short).unwrap(), None);
+    replies.write_msg(&Response::Ok).unwrap();
+    assert_eq!(conn.wait_for_timed_round_trip(short).unwrap(), None);
+    replies.write_msg(&Response::Ok).unwrap();
+    assert!(conn.wait_for_timed_round_trip(long).unwrap().unwrap() >= short * 2);
+    assert!(conn.take_timed_round_trip().is_none());
+    // A refusal is no round trip, and ends the wait at once.
+    let began = Instant::now();
+    conn.send_timing_ok(configure(), "third").unwrap();
+    replies.write_msg(&Response::Err("refused".into())).unwrap();
+    let error = conn.wait_for_timed_round_trip(long).unwrap_err();
+    assert!(is_deferred_request_error(&error), "{error:#}");
+    assert!(!conn.is_dead());
+    // So does the end of the connection.
+    let (mut conn, replies, others) = connection_with_peer();
+    conn.send_timing_ok(configure(), "fourth").unwrap();
+    drop((requests, replies, others));
+    let error = conn.wait_for_timed_round_trip(long).unwrap_err();
+    assert!(!is_deferred_request_error(&error), "{error:#}");
+    assert!(conn.is_dead());
+    assert!(began.elapsed() < long);
+}
+
+#[test]
 fn rejected_worker_initialization_is_not_a_retryable_transport_error() {
     let error: anyhow::Error = WorkerInitializationError("destination changed".into()).into();
     assert!(is_worker_initialization_error(&error));
@@ -4403,7 +4435,7 @@ fn setup_capacity_belongs_only_to_the_configuration_reply() {
 fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
     let mut conn = connection_replaying(&[Response::Ok, Response::Ok, Response::Stats(vec![])]);
-    conn.send_expecting_ok(configure(), "first").unwrap();
+    conn.send_expecting_ok(Request::Shutdown, "first").unwrap();
     conn.send_expecting_ok(configure(), "second").unwrap();
     assert!(matches!(
         conn.call(Request::Shutdown).unwrap(),
@@ -4416,7 +4448,7 @@ fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
         Response::Ok,
         Response::Ok,
     ]);
-    conn.send_expecting_ok(configure(), "first").unwrap();
+    conn.send_expecting_ok(Request::Shutdown, "first").unwrap();
     conn.send_expecting_ok(configure(), "second").unwrap();
     conn.send_expecting_ok(configure(), "third").unwrap();
     for _ in 0..2 {

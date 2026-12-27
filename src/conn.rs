@@ -205,6 +205,14 @@ pub trait Conn: Send {
     fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// `take_timed_round_trip`, waiting so long for the reply. Fails at once if
+    /// the connection is lost, or if that request or one before it was refused.
+    fn wait_for_timed_round_trip(
+        &mut self,
+        _most: std::time::Duration,
+    ) -> Result<Option<std::time::Duration>> {
+        Ok(self.take_timed_round_trip())
+    }
     /// A round trip took this long. The connections of this copy to the same
     /// server choose how they compress by the first that they are told.
     fn set_round_trip(&mut self, _time: std::time::Duration) {}
@@ -1757,9 +1765,7 @@ impl RemoteConn {
         configure: bool,
         reply: ReceivedResponse,
     ) {
-        if let Some(sent) = timed {
-            self.deferred.round_trip = Some(reply.started_at.saturating_duration_since(sent));
-        }
+        let round_trip = timed.map(|sent| reply.started_at.saturating_duration_since(sent));
         let response = reply.into_inner();
         if configure {
             self.deferred.capacity = match response {
@@ -1767,9 +1773,12 @@ impl RemoteConn {
                 _ => crate::resources::Capacity::default(),
             };
         }
-        if let Err(error) = ok(response, what) {
-            self.deferred.pending.clear();
-            self.deferred.failed = Some(format!("{error:#}"));
+        match ok(response, what) {
+            Ok(_) => self.deferred.round_trip = round_trip.or(self.deferred.round_trip),
+            Err(error) => {
+                self.deferred.pending.clear();
+                self.deferred.failed = Some(format!("{error:#}"));
+            }
         }
     }
 
@@ -1796,10 +1805,12 @@ impl RemoteConn {
             Ok(Ok(response)) => Ok(Some(response)),
             Ok(Err(error)) => Err(self.io_err(error.into())),
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(self.io_err(
-                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "reader stopped").into(),
-            )),
+            Err(TryRecvError::Disconnected) => Err(self.reader_stopped()),
         }
+    }
+
+    fn reader_stopped(&mut self) -> anyhow::Error {
+        self.io_err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "reader stopped").into())
     }
 
     fn receive_next_response(&mut self) -> Result<ReceivedResponse> {
@@ -2082,6 +2093,45 @@ impl Conn for RemoteConn {
             }
         }
         self.deferred.round_trip
+    }
+    fn wait_for_timed_round_trip(
+        &mut self,
+        most: std::time::Duration,
+    ) -> Result<Option<std::time::Duration>> {
+        let by = std::time::Instant::now() + most;
+        loop {
+            let time = self.take_timed_round_trip();
+            if let Some(error) = self.deferred.refused.take() {
+                return Err(error);
+            }
+            if let Some(failure) = &self.deferred.failed {
+                return Err(match self.dead {
+                    true => anyhow::anyhow!("{}: {failure}", self.label),
+                    false => DeferredRequestError(failure.clone()).into(),
+                });
+            }
+            let left = by.saturating_duration_since(std::time::Instant::now());
+            if time.is_some() || left.is_zero() {
+                return Ok(time);
+            }
+            anyhow::ensure!(self.timed_reply_is_next(), "no timed reply is on its way");
+            use std::sync::mpsc::RecvTimeoutError;
+            let rx = self.rx.as_ref().context("response reader missing")?;
+            let reply = match rx.recv_timeout(left) {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) => return Err(self.io_err(error.into())),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.reader_stopped()),
+            };
+            if let Some(Deferred::Ok {
+                what,
+                timed,
+                configure,
+            }) = self.deferred.pending.pop_front()
+            {
+                self.check_deferred_ok(what, timed, configure, reply);
+            }
+        }
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);

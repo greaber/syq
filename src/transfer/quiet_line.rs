@@ -28,13 +28,16 @@ const RECENT: usize = 8;
 /// Linux looks for round trips that take longer than the shortest by an eighth,
 /// or by this much.
 const LONGER: (Duration, Duration) = (Duration::from_millis(4), Duration::from_millis(16));
-/// How often to look for a reply.
-const PAUSE: Duration = Duration::from_millis(1);
+/// How often to look whether the login is still needed.
+const LOOK: Duration = Duration::from_millis(20);
 /// On a shorter line, a slow start is soon over.
 const NEAR: Duration = Duration::from_millis(2);
 /// After this time a login may start anyway if half of the copy is still to come.
-/// Then it has the time to become fast, and the line may just have changed.
+/// Then it has the time to become fast, and the line may just have changed. A
+/// server that has not answered by then does not answer any more.
 const LONG: Duration = Duration::from_secs(10);
+/// If no data has arrived for this long, others do not fill the line.
+const IDLE: Duration = Duration::from_secs(1);
 /// Files that are this large on average.
 const LARGE: u64 = 4 << 20;
 
@@ -43,19 +46,15 @@ const LARGE: u64 = 4 << 20;
 pub(super) struct QuietLine {
     /// Of the first login before any data.
     round_trip: Duration,
-    /// When the first worker was ready to send or receive.
-    busy_since: Instant,
 }
 
 impl QuietLine {
-    /// None if a login that is ready now needs no wait. One that comes later in
-    /// a copy has more time to become fast.
-    pub(super) fn of(round_trip: Duration, busy_since: Instant) -> Option<Self> {
-        let begins = round_trip..round_trip * RAMP;
-        (round_trip >= NEAR && begins.contains(&busy_since.elapsed())).then_some(Self {
-            round_trip,
-            busy_since,
-        })
+    /// None if a login that is ready now, so long after the first, needs no wait.
+    pub(super) fn of(round_trip: Duration, after: Duration, progress: &Progress) -> Option<Self> {
+        let bytes = progress.bytes_total.load(Relaxed);
+        let is_large = bytes / progress.files_total.load(Relaxed).max(1) >= LARGE;
+        let waits = round_trip >= NEAR && after >= round_trip && is_large;
+        waits.then_some(Self { round_trip })
     }
 
     /// Whether the line has room, by the `recent` round trips, oldest first.
@@ -66,11 +65,14 @@ impl QuietLine {
         if recent.len() >= QUIET && recent.iter().rev().take(QUIET).all(|&time| time <= limit) {
             return true;
         }
+        if recent.len() < RECENT {
+            return false;
+        }
         let mut sorted = recent.to_vec();
         sorted.sort_unstable();
-        // Leave out the odd one on both sides.
-        let (low, high) = (sorted[sorted.len() / 4], sorted[sorted.len() * 3 / 4]);
-        recent.len() == RECENT && low <= limit + (high - low)
+        // A gap on a full line is shorter than this.
+        let (low, high) = (sorted[QUIET - 1], sorted[RECENT - 2]);
+        low <= limit + (high - low)
     }
 
     /// Wait on the new `login` until it may carry data, as long as that is
@@ -82,59 +84,51 @@ impl QuietLine {
         progress: &Progress,
         needed: impl Fn() -> bool,
     ) -> Result<bool> {
-        let bytes = || progress.bytes_total.load(Relaxed);
-        if bytes() / progress.files_total.load(Relaxed).max(1) < LARGE {
-            return Ok(true);
-        }
-        let has_time = || progress.bytes_done.load(Relaxed) < bytes() / 2;
-        // This ends early with the copy.
-        let pause = |time: Duration| {
-            let _ = setups.sleep(time.min(Duration::from_millis(20)));
-        };
+        let done = || progress.bytes_done.load(Relaxed);
         let began = Instant::now();
-        let ramp = self.busy_since + self.round_trip * RAMP;
         let mut recent = Vec::with_capacity(RECENT);
+        let mut last = (done(), began);
         let has_room = loop {
             if !needed() {
                 break false;
             }
-            if began.elapsed() >= LONG && has_time() {
+            let now = Instant::now();
+            if done() != last.0 {
+                last = (done(), now);
+            }
+            let is_idle = now - last.1 >= IDLE.max(self.round_trip * RAMP);
+            let has_time = done() < progress.bytes_total.load(Relaxed) / 2;
+            if is_idle || now - began >= LONG && has_time {
                 break true;
             }
-            let now = Instant::now();
+            // From when the others can have begun to send.
+            let ramp = progress.transfer_started().unwrap_or(now) + self.round_trip * RAMP;
             if now < ramp {
-                pause(ramp - now);
+                // This ends early with the copy.
+                let _ = setups.sleep((ramp - now).min(LOOK));
                 continue;
             }
-            // It has this setting already, and answers at once.
+            // It has this setting already, or gets the same again, and answers
+            // at once.
             login.take_timed_round_trip();
             let request = Request::ConfigureHashing(policy);
             let mut time = login.send_timing_ok(request, "configure hashing")?;
-            let round_trip = loop {
-                time = time.or_else(|| login.take_timed_round_trip());
-                if time.is_some() {
-                    break time;
-                }
-                if login.is_dead() || now.elapsed() >= LONG {
-                    // This says what is wrong with it.
-                    configure_hashing(login, policy)?;
-                    break Some(now.elapsed());
-                }
-                if !needed() {
-                    break None;
-                }
-                pause(PAUSE);
-            };
-            let Some(round_trip) = round_trip else {
+            while time.is_none() && needed() {
+                ensure!(now.elapsed() < LONG, "the server does not answer");
+                time = login.wait_for_timed_round_trip(LOOK)?;
+            }
+            let Some(time) = time else {
                 break false;
             };
             if recent.len() == RECENT {
                 recent.remove(0);
             }
-            recent.push(round_trip);
+            recent.push(time);
             if self.has_room(&recent) {
                 break true;
             }
+            // One that answers at once would be asked all the time.
+            let _ = setups.sleep(NEAR.saturating_sub(time));
         };
         if debug() {
             crate::output::diagnostic!(
@@ -149,31 +143,38 @@ impl QuietLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     const fn ms(time: u64) -> Duration {
         Duration::from_millis(time)
     }
 
-    fn line(round_trip: u64) -> QuietLine {
-        QuietLine {
-            round_trip: ms(round_trip),
-            busy_since: Instant::now() - ms(round_trip) * RAMP,
-        }
+    const LINE: QuietLine = QuietLine { round_trip: ms(30) };
+
+    /// Of a copy of ten files of this size.
+    fn progress(size: u64) -> std::sync::Arc<Progress> {
+        let progress = Progress::new(false, false, None);
+        progress.files_total.store(10, Relaxed);
+        progress.bytes_total.store(10 * size, Relaxed);
+        progress
     }
 
     #[test]
     fn a_full_line_has_no_room_and_an_unsteady_one_may_have() {
         let has_room = |times: &[u64]| {
             let times: Vec<_> = times.iter().copied().map(ms).collect();
-            line(30).has_room(&times)
+            LINE.has_room(&times)
         };
+        assert!(!has_room(&[]));
         assert!(has_room(&[30, 31, 30, 33]));
         assert!(!has_room(&[30, 31, 30]));
         assert!(!has_room(&[30, 31, 30, 40]));
         assert!(has_room(&[47, 46, 31, 30, 30, 30]));
-        // Full, also as a file ends.
+        // Full, also as a file ends, and as the queue grows.
         assert!(!has_room(&[46, 46, 47, 46, 45, 46, 46, 47]));
-        assert!(!has_room(&[46, 46, 30, 30, 45, 46, 46, 47]));
+        assert!(!has_room(&[46, 46, 30, 30, 30, 46, 46, 47]));
+        assert!(!has_room(&[30, 46, 46, 30, 45, 46, 30, 47]));
+        assert!(!has_room(&[36, 38, 40, 43, 45, 47, 48, 50]));
         // These take longer now and then, or never as little as the first.
         assert!(has_room(&[30, 48, 36, 41, 33, 55, 39, 44]));
         assert!(has_room(&[36, 48, 38, 41, 39, 55, 39, 44]));
@@ -181,33 +182,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_login_at_the_beginning_of_a_copy_waits() {
-        let waits = |round_trip: u64, ready: u64| {
-            QuietLine::of(ms(round_trip), Instant::now() - ms(ready)).is_some()
+    fn a_login_waits_for_large_files_on_a_distant_line() {
+        let waits = |round_trip: u64, after: u64, size: u64| {
+            QuietLine::of(ms(round_trip), ms(after), &progress(size)).is_some()
         };
-        assert!(waits(1000, 5000));
-        // Ready with the first one, or late, or not far away.
-        assert!(!waits(1000, 0));
-        assert!(!waits(1000, 500));
-        assert!(!waits(1000, 8000));
-        assert!(!waits(1, 5));
+        assert!(waits(30, 200, LARGE));
+        assert!(waits(30, 5000, LARGE));
+        // Ready with the first one, not far away, and for smaller files.
+        assert!(!waits(30, 0, LARGE));
+        assert!(!waits(30, 29, LARGE));
+        assert!(!waits(1, 200, LARGE));
+        assert!(!waits(30, 200, LARGE - 1));
     }
 
-    /// Takes these times to reply, and is lost after the last.
+    /// Takes these times to reply, and then gives no reply, or is lost.
     struct Login<'a> {
         times: std::iter::Copied<std::slice::Iter<'a, u64>>,
+        is_lost: bool,
         asked: usize,
-        time: Option<Duration>,
-        lost: bool,
+        looked: &'a AtomicUsize,
     }
 
     impl Conn for Login<'_> {
         fn send(&mut self, _request: Request) -> Result<()> {
-            Ok(())
+            unreachable!()
         }
         fn recv(&mut self) -> Result<Response> {
-            assert!(self.lost, "waited for a reply");
-            bail!("lost")
+            unreachable!("waited for a reply without a limit")
         }
         fn send_timing_ok(
             &mut self,
@@ -216,15 +217,14 @@ mod tests {
         ) -> Result<Option<Duration>> {
             assert!(matches!(request, Request::ConfigureHashing(_)));
             self.asked += 1;
-            self.time = self.times.next().map(ms);
-            self.lost = self.time.is_none();
             Ok(None)
         }
-        fn take_timed_round_trip(&mut self) -> Option<Duration> {
-            self.time.take()
-        }
-        fn is_dead(&self) -> bool {
-            self.lost
+        fn wait_for_timed_round_trip(&mut self, _most: Duration) -> Result<Option<Duration>> {
+            self.looked.fetch_add(1, Relaxed);
+            std::thread::sleep(ms(1));
+            let time = self.times.next().map(ms);
+            ensure!(time.is_some() || !self.is_lost, "lost");
+            Ok(time)
         }
         fn scan(
             &mut self,
@@ -254,40 +254,40 @@ mod tests {
         }
     }
 
-    /// What comes of the wait, and how many requests it takes, for a copy of
-    /// ten files of this size that needs the login for so many of them.
-    fn wait(times: &[u64], size: u64, needed: usize) -> (Result<bool>, usize) {
-        let mut login = Login {
-            times: times.iter().copied(),
-            asked: 0,
-            time: None,
-            lost: false,
-        };
-        let progress = Progress::new(false, false, None);
-        progress.files_total.store(10, Relaxed);
-        progress.bytes_total.store(10 * size, Relaxed);
-        let setups = crate::conn::WorkerSetups::default();
-        let calls = std::cell::Cell::new(0);
-        // It is asked before every request.
-        let is_needed = || {
-            calls.set(calls.get() + 1);
-            calls.get() <= needed
-        };
-        let result = line(30).wait(
-            &mut login,
-            (Default::default(), &setups),
-            &progress,
-            is_needed,
-        );
-        (result, login.asked)
-    }
-
     #[test]
-    fn a_login_waits_for_large_files_while_it_is_needed() {
-        let full = [46; 20];
-        assert!(matches!(wait(&[30; 4], LARGE, 100), (Ok(true), 4)));
-        assert!(matches!(wait(&full, LARGE - 1, 100), (Ok(true), 0)));
-        assert!(matches!(wait(&full, LARGE, 10), (Ok(false), 10)));
-        assert!(matches!(wait(&[46; 3], LARGE, 100), (Err(_), 4)));
+    fn a_wait_ends_with_the_need_for_it() {
+        let looked = AtomicUsize::new(0);
+        // What comes of it, and how many requests it takes, if the login is needed
+        // until it has been looked so often for a reply.
+        let wait = |times: &[u64], is_lost: bool, needed: usize, progress: &Progress| {
+            looked.store(0, Relaxed);
+            let mut login = Login {
+                times: times.iter().copied(),
+                is_lost,
+                asked: 0,
+                looked: &looked,
+            };
+            let setups = crate::conn::WorkerSetups::default();
+            let with = (Default::default(), &setups);
+            let result = LINE.wait(&mut login, with, progress, || looked.load(Relaxed) < needed);
+            (result, login.asked)
+        };
+        let copy = progress(LARGE);
+        // Nobody sends anything yet.
+        assert!(matches!(wait(&[30; 4], false, 0, &copy), (Ok(false), 0)));
+        copy.begin_transfer();
+        std::thread::sleep(ms(30) * RAMP);
+        assert!(matches!(wait(&[30; 4], false, 100, &copy), (Ok(true), 4)));
+        assert!(matches!(wait(&[46; 20], false, 10, &copy), (Ok(false), 10)));
+        // It is not needed any more while it owes a reply.
+        assert!(matches!(wait(&[46; 3], false, 10, &copy), (Ok(false), 4)));
+        assert!(matches!(wait(&[46; 3], true, 100, &copy), (Err(_), 4)));
+        // The others may have stopped.
+        let began = Instant::now();
+        assert!(matches!(
+            wait(&[46; 5000], false, 5000, &copy),
+            (Ok(true), _)
+        ));
+        assert!(began.elapsed() >= IDLE);
     }
 }

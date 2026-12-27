@@ -65,6 +65,7 @@ use dry_run::*;
 use itemize::Update;
 use metadata_report::{MetadataChanges, MetadataReport};
 use planner::*;
+use quiet_line::QuietLine;
 use work_budget::{WorkBudget, WorkSize};
 use worker::*;
 
@@ -3175,31 +3176,27 @@ impl WorkerConnector {
         Ok((src, dst))
     }
 
-    /// Wait until the new connections of worker `id` may carry data, if these
-    /// are logins of its own (`quiet_line`). False if they are not needed then.
-    fn wait_for_quiet_line(
-        &self,
-        src: Option<&mut Box<dyn Conn>>,
-        dst: Option<&mut Box<dyn Conn>>,
-        (id, gate): (usize, &Gate),
-        (sched, progress): (&Sched, &Progress),
-    ) -> Result<bool> {
+    /// What a new connection to another machine has to wait for before it carries
+    /// data, if it is a login of a worker's own.
+    fn quiet_line(&self, conn: Option<&dyn Conn>, progress: &Progress) -> Option<QuietLine> {
         let channels = &self.opts.ssh_channels;
-        let busy_since = *channels.busy_since.get_or_init(std::time::Instant::now);
-        let line = channels.setup.get();
-        let line = line.and_then(|&time| quiet_line::QuietLine::of(time, busy_since));
-        let needed = || gate.connection_needed(id) && !sched.finished() && !sched.is_aborted();
-        let logins = [src, dst].into_iter().flatten();
-        for login in logins.filter(|login| login.uses_ssh() && !login.shares_ssh_login()) {
-            let with = (self.opts.hash_policy, sched.worker_setups().as_ref());
-            if let Some(line) = line {
-                if !line.wait(&mut **login, with, progress, needed)? {
-                    login.detach();
-                    return Ok(false);
-                }
-            }
+        let first = *channels.busy_since.get_or_init(std::time::Instant::now);
+        let conn = conn.filter(|conn| conn.uses_ssh() && !conn.shares_ssh_login())?;
+        // One with a small window cannot fill a line that is longer.
+        let is_narrow = |capacity: &crate::resources::Capacity| capacity.narrow_ssh_window;
+        if self.opts.capacity.get().is_some_and(is_narrow) || conn.is_dead() {
+            return None;
         }
-        Ok(true)
+        QuietLine::of(*channels.setup.get()?, first.elapsed(), progress)
+    }
+
+    /// Of these two, the one to the other machine, if just one is.
+    fn remote<'a, T>(&self, src: Option<&'a mut T>, dst: Option<&'a mut T>) -> Option<&'a mut T> {
+        match (self.opts.src_remote, self.opts.dst_remote) {
+            (true, false) => src,
+            (false, true) => dst,
+            _ => None,
+        }
     }
 }
 
@@ -4954,19 +4951,30 @@ fn run_transfer(
                         next = connector.after_unopened(unopened, error);
                         continue;
                     }
-                    let copy = (&*sched, &*progress);
-                    match connector.wait_for_quiet_line(
-                        src.as_mut(),
-                        dst.as_mut(),
-                        (id, &gate),
-                        copy,
-                    ) {
-                        Ok(true) => {}
-                        // The loop returns if there is nothing left to do.
-                        Ok(false) => continue,
-                        Err(error) => {
-                            next.error = Some(error);
-                            continue;
+                    let remote = connector.remote(src.as_mut(), dst.as_mut());
+                    let line =
+                        connector.quiet_line(remote.as_deref().map(|conn| &**conn), &progress);
+                    if let Some((line, login)) = line.zip(remote) {
+                        // Its setup is over, and says how long others take.
+                        drop(setup.take());
+                        gate.mark_connected(id);
+                        let with = (opts.hash_policy, sched.worker_setups().as_ref());
+                        let is_over = || sched.finished() || sched.is_aborted();
+                        let needed = || gate.connection_needed(id) && !is_over();
+                        match line.wait(&mut **login, with, &progress, needed) {
+                            Ok(true) => {}
+                            // The loop returns if there is nothing left to do.
+                            Ok(false) => {
+                                login.detach();
+                                continue;
+                            }
+                            Err(error) if crate::conn::is_deferred_request_error(&error) => {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                next.error = Some(error);
+                                continue;
+                            }
                         }
                     }
                     // The control has already been configured, and has been
@@ -5003,18 +5011,23 @@ fn run_transfer(
                             .register_channel(id, startup, t0.elapsed());
                     let own_login = if on_shared_login {
                         let connector = connector.clone();
-                        let (gate, sched, progress) =
-                            (gate.clone(), sched.clone(), progress.clone());
+                        let (sched, progress) = (sched.clone(), progress.clone());
                         OwnLogin::Unopened(Box::new(move || {
                             let (mut src, mut dst) = connector.own_login(shared.0, shared.1)?;
-                            let copy = (&*sched, &*progress);
-                            let is_needed = connector.wait_for_quiet_line(
-                                src.as_mut(),
-                                dst.as_mut(),
-                                (id, &gate),
-                                copy,
-                            )?;
-                            ensure!(is_needed, "it is not needed any more");
+                            let remote = connector.remote(src.as_mut(), dst.as_mut());
+                            let conn = remote.as_deref().map(|conn| &**conn);
+                            if let Some((line, login)) =
+                                connector.quiet_line(conn, &progress).zip(remote)
+                            {
+                                let with =
+                                    (connector.opts.hash_policy, sched.worker_setups().as_ref());
+                                // The worker may be parked and come back.
+                                let needed = || !sched.finished() && !sched.is_aborted();
+                                if !line.wait(&mut **login, with, &progress, needed)? {
+                                    login.detach();
+                                    bail!("the copy has ended");
+                                }
+                            }
                             Ok((src, dst))
                         }))
                     } else {
