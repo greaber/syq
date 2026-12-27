@@ -255,7 +255,9 @@ impl Dir {
         for entry in entries {
             let entry = entry?;
             // One that is being made has a dot, and `servers` is a file.
-            if entry.path().is_dir() && !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            if entry.file_type()?.is_dir()
+                && !entry.file_name().as_encoded_bytes().starts_with(b".")
+            {
                 all.push(Self(entry.path()));
             }
         }

@@ -548,7 +548,13 @@ pub(crate) fn start(
     server: &str,
     ask: impl FnOnce() -> Result<(Option<i32>, Vec<u8>)>,
 ) -> Result<Started> {
-    remember(server, false)?;
+    if let Err(error) = remember(server, false) {
+        // As with a home directory that is read-only. The user still gets the name of the job.
+        let _ = writeln!(
+            io::stderr(),
+            "{server} is not on the list of servers: {error:#}"
+        );
+    }
     let started = Started::new(ask()?);
     // Whoever looked meanwhile may have found no job there yet, and forgotten the server. If
     // this fails, that did not happen, most likely, and the user needs the name of the job.

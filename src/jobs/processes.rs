@@ -13,22 +13,29 @@ fn is_in(id: pid_t, session: pid_t) -> bool {
     unsafe { libc::getsid(id) == session }
 }
 
+/// What Linux says of a process from its state on, which is field 3 in the manual.
+#[cfg(target_os = "linux")]
+fn fields(id: pid_t) -> Vec<String> {
+    let stat = std::fs::read(format!("/proc/{id}/stat")).unwrap_or_default();
+    let stat = String::from_utf8_lossy(&stat);
+    // The name before that can hold anything.
+    let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
+    fields.split_whitespace().map(str::to_owned).collect()
+}
+
 /// All in the session, but for those that have ended and wait for somebody to notice.
 #[cfg(target_os = "linux")]
 fn all(session: pid_t) -> Result<Vec<pid_t>> {
     let is_over = |id: &pid_t| {
-        let stat = std::fs::read(format!("/proc/{id}/stat")).unwrap_or_default();
-        let stat = String::from_utf8_lossy(&stat);
-        // The name before that can hold anything.
-        let mut words = stat
-            .rsplit(')')
-            .next()
-            .unwrap_or_default()
-            .split(' ')
-            .skip(1);
-        let (state, threads) = (words.next(), words.nth(16));
+        let fields = fields(*id);
+        let has_ended = fields
+            .first()
+            .is_none_or(|state| state == "Z" || state == "X");
         // Others of its threads can go on after the first one.
-        !matches!(state, Some(state) if state != "Z" && state != "X" || threads > Some("1"))
+        has_ended
+            && fields
+                .get(17)
+                .is_none_or(|threads| threads == "0" || threads == "1")
     };
     let mut all = Vec::new();
     for entry in std::fs::read_dir("/proc").context("read /proc")? {
@@ -110,8 +117,13 @@ pub(super) fn boot() -> Result<String> {
     let id = {
         let mut id = std::fs::read("/proc/sys/kernel/random/boot_id").context("read boot_id")?;
         // When the first process began. A container can start again without the machine.
-        let first = std::fs::read_to_string("/proc/1/stat").unwrap_or_default();
-        id.extend(first.split(' ').nth(21).unwrap_or_default().bytes());
+        // Where nobody may see that, only the machine counts.
+        id.extend(
+            fields(1)
+                .get(19)
+                .into_iter()
+                .flat_map(|began| began.bytes()),
+        );
         id
     };
     #[cfg(not(target_os = "linux"))]
