@@ -73,7 +73,8 @@ says so, lists the others and exits with 1.
 
 | Field | Contents |
 |---|---|
-| `job` | The name for the other commands: `server`, a colon and `id` |
+| `job` | The name for the other commands |
+| `server`, `id` | Its two parts |
 | `name` | What is copied to where |
 | `state` | As in the table above |
 | `code` | The exit status of the copy |

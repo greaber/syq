@@ -752,20 +752,14 @@ pub(crate) fn open_connection(
     host: &str,
     port: Option<u16>,
 ) -> Result<Option<PathBuf>> {
-    let domain = Domain::select(None)?;
-    let scope = match domain.explicit_path() {
-        // Selecting an explicit scope has just validated it.
-        Some(scope) => scope.to_path_buf(),
-        None if !domain.enabled()? => return Ok(None),
-        None => {
-            let scope = global_scope_path()?;
-            if scope.symlink_metadata().is_err() {
-                return Ok(None);
-            }
-            validate_scope(&scope)?;
-            scope
-        }
-    };
+    if !global_enabled()? {
+        return Ok(None);
+    }
+    let scope = global_scope_path()?;
+    if scope.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    validate_scope(&scope)?;
     let socket = scope.join(endpoint_key(user, host, port, None));
     Ok(socket_is_ready(&socket)?.then_some(socket))
 }
