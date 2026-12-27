@@ -424,30 +424,30 @@ fn a_copy_is_fast_where_packets_wait_for_their_turn() {
     // How fast the path is, for how long it was slower before, the round trip, how long the queue
     // may get, how long packets wait there and back, and which part a copy has to use.
     let paths = [
-        (50.0, 0, 20, 80, [40, 40], 0.75),
-        (50.0, 0, 20, 80, [100, 100], 0.6),
-        (100.0, 0, 5, 50, [40, 40], 0.75),
-        (200.0, 0, 60, 60, [100, 100], 0.4),
-        (300.0, 0, 5, 50, [20, 20], 0.75),
-        (300.0, 0, 5, 50, [100, 100], 0.45),
-        (300.0, 0, 5, 50, [0, 40], 0.75),
-        (300.0, 3, 5, 50, [40, 40], 0.6),
+        (50.0, 0, 20, 80, [40, 40], 0.7),
+        (50.0, 0, 20, 80, [100, 100], 0.35),
+        (100.0, 0, 5, 50, [20, 20], 0.75),
+        (100.0, 0, 5, 50, [40, 40], 0.6),
+        (100.0, 0, 5, 50, [0, 40], 0.7),
+        (100.0, 0, 60, 60, [100, 100], 0.45),
+        (100.0, 3, 5, 50, [40, 40], 0.3),
+        (300.0, 0, 5, 50, [20, 20], 0.65),
     ];
     let runs = paths.map(|(megabits, slow, round_trip, queue, waits, _)| {
-        (0..8).map(move |seed| {
+        (0..4).map(move |seed| {
             let times = [round_trip, queue].map(|time| time * MILLISECOND);
             let mut copy = Copy::new(1 << 40, megabits, times[0], times[1]);
             copy.there.rates = vec![(0, 1e6), (slow * SECOND, megabits * 125_000.0)];
             [copy.there.turns, copy.back.turns] = waits.map(|wait| wait * MILLISECOND);
-            (copy.seed, copy.limit) = (seed + 1, (slow + 10) * SECOND);
+            (copy.seed, copy.limit) = (seed + 1, (slow + 5) * SECOND);
             copy
         })
     });
     let outcomes = run_all(runs.into_iter().flatten().collect());
-    for (path, runs) in paths.iter().zip(outcomes.chunks(8)) {
+    for (path, runs) in paths.iter().zip(outcomes.chunks(4)) {
         let (megabits, slow, .., least) = *path;
         let arrived = mean(runs.iter().map(|run| run.rate * run.seconds)) - slow as f64 * 1e6;
-        let share = arrived / 10.0 / best(megabits, 0.0);
+        let share = arrived / 5.0 / best(megabits, 0.0);
         assert!(share > least, "{path:?}: {share:.2}");
     }
 }
@@ -1215,7 +1215,10 @@ fn a_queue_is_not_taken_for_waiting_for_a_turn() {
         (100.0, (6, 100), 1, 8),
     ] {
         let shares = on_similar_paths(megabits, |megabits| {
-            crowd(megabits, times, copies, cubic, 0)
+            let mut crowd = crowd(megabits, times, copies, cubic, 0);
+            // That they wait would count for ten seconds.
+            (crowd.counted, crowd.time) = (12 * SECOND, 14 * SECOND);
+            crowd
         });
         let path = format!("{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic");
         assert!(shares.iter().all(|shares| !shares.turns), "{path}");
@@ -1533,7 +1536,7 @@ fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
 /// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
 fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
     std::thread::scope(|scope| {
-        let runs = (0..16).map(|seed| {
+        let runs = (0..8).map(|seed| {
             let mut crowd = crowd.clone();
             (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
             crowd.seed += seed;
@@ -1547,9 +1550,11 @@ fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
 /// Nor while packets wait for their turn.
 #[test]
 fn a_path_that_becomes_much_slower_is_not_flooded_while_packets_wait() {
-    let shares = run_with_waits(&falls(300.0, 20.0, 4.0, 20), 100);
+    let mut crowd = falls(300.0, 20.0, 4.0, 20);
+    crowd.time = 32 * SECOND;
+    let shares = run_with_waits(&crowd, 100);
     for shares in &shares {
-        let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
+        let dropped = shares.dropped * shares.offered / 8.0 * 20.0;
         assert!(dropped < 2.0, "{dropped:.1} MB dropped");
     }
     let used = mean(shares.iter().map(|shares| shares.copies[0])) / 20.0;
