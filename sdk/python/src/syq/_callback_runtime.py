@@ -196,8 +196,9 @@ class Callbacks:
                             try:
                                 os.write(fds[0], b"R")
                             except BrokenPipeError:
-                                # An interrupt can end the exchange before we
-                                # receive the socket. Check end and exit status.
+                                # Stop queued callbacks now. Drain control to
+                                # confirm the interruption with end and exit status.
+                                self._cancelled.set()
                                 self._incomplete_batch = SyqProtocolError("callback batch receipt failed")
                                 continue
                         with self._lock:

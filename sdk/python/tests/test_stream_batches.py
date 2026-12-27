@@ -101,27 +101,43 @@ class BatchFraming(unittest.TestCase):
                     self.assertEqual(peer.recv(1), b"")
 
     def test_broken_receipt_requires_confirmed_interruption(self):
-        called = []
-        entry = syq.MappingEntry("file", syq.StreamDestination(called.append))
-        callbacks = Callbacks({0: entry, 1: entry}, None)
+        called, queued = [], []
+        callbacks = Callbacks({
+            0: syq.MappingEntry("file", syq.StreamDestination(called.append)),
+            1: syq.MappingEntry(syq.StreamSource(called.append), "other"),
+            2: syq.MappingEntry(syq.StreamSource(called.append), "last"),
+        }, None)
         self.addCleanup(callbacks.close, abort=False)
+        callbacks._submit = lambda function, *args: queued.append((function, args))
         client, peer = socket.socketpair()
         read, write = os.pipe()
         os.close(read)
-        messages = [
-            ({"type": "hello", "version": 1}, []),
-            ({"type": "batch"}, [client.detach(), write]),
-            ({"type": "end", "interrupted": True}, []),
-        ]
+        data, payload = os.pipe()
+        done, commit = os.pipe()
+
+        def messages():
+            yield {"type": "hello", "version": 1}, []
+            yield {"type": "start", "entry": 1, "direction": "produce"}, [payload, commit]
+            yield {"type": "batch"}, [client.detach(), write]
+            # A second start is already buffered when the receipt fails.
+            yield {"type": "start", "entry": 2, "direction": "produce"}, [os.dup(payload), os.dup(commit)]
+            # Release the queued worker before the interrupted end arrives.
+            for function, args in queued:
+                function(*args)
+            yield {"type": "end", "interrupted": True}, []
+
         with (
-            peer,
+            peer, os.fdopen(data, "rb"), os.fdopen(done, "rb", buffering=0) as commits,
             patch("syq._callback_runtime.sys", platform="darwin"),
-            patch("syq._callback_runtime.receive", side_effect=messages),
+            patch("syq._callback_runtime.receive", side_effect=messages()),
         ):
             peer.sendall(struct.pack("!QI", 0, 0))
             peer.shutdown(socket.SHUT_WR)
             callbacks._serve()
-        self.assertEqual(called, [])
+            self.assertEqual(called, [])
+            self.assertEqual(len(queued), 1)
+            os.set_blocking(done, False)
+            self.assertEqual(commits.read(1), b"")
         with patch.object(callbacks, "_process") as process:
             process.returncode = 0
             with self.assertRaises(syq.SyqProtocolError):
