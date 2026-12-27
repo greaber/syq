@@ -316,6 +316,16 @@ fn a_job_that_cannot_be_read_is_not_over() {
         );
     }
     std::fs::rename(&away, &lock).unwrap();
+    // As if a newer version had started it.
+    let file = lab.directory(&job).join("job.json");
+    let known = std::fs::read_to_string(&file).unwrap();
+    let newer = known.replace(r#""format":1"#, r#""format":2"#);
+    assert_ne!(newer, known);
+    std::fs::write(&file, newer).unwrap();
+    assert_eq!(lab.state(&job), "unknown");
+    let output = lab.output(&["wait", &job]);
+    assert!(text(&output.stderr).contains("can tell"), "{output:?}");
+    std::fs::write(&file, known).unwrap();
     assert_eq!(lab.state(&job), "running");
     lab.job(&["cancel", &job]);
 }

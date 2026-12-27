@@ -281,13 +281,16 @@ impl Front<'_> {
             return Ok(1);
         }
         let entry: Entry = serde_json::from_slice(&answer.borrow()).context("no answer")?;
-        entry.code.ok_or_else(|| match &entry.elsewhere {
-            Some(host) => anyhow!("only {} can tell how {} is", plain(host), job.job),
-            None => anyhow!(
-                "{} ended without saying how. It was killed, or the machine restarted",
-                job.job
-            ),
-        })
+        entry
+            .code
+            .ok_or_else(|| match (&entry.elsewhere, entry.state) {
+                (Some(host), _) => anyhow!("only {} can tell how {} is", plain(host), job.job),
+                (None, State::Unknown) => anyhow!("nothing there can tell how {} is", job.job),
+                (None, _) => anyhow!(
+                    "{} ended without saying how. It was killed, or the machine restarted",
+                    job.job
+                ),
+            })
     }
 }
 
@@ -427,20 +430,17 @@ impl Answer {
         };
         let mut child = Stopped(command.stdout(Stdio::piped()).stderr(errors).spawn()?);
         let (send, said) = std::sync::mpsc::channel();
-        if let Some(errors) = child.0.stderr.take() {
-            // Nothing waits until somebody has read them.
-            std::thread::spawn(move || {
-                for line in io::BufReader::new(errors)
-                    .split(b'\n')
-                    .map_while(Result::ok)
-                {
-                    let line = String::from_utf8_lossy(&line).trim().to_owned();
-                    if !line.is_empty() && send.send(line).is_err() {
-                        break;
-                    }
+        let errors = child.0.stderr.take();
+        // Nothing waits until somebody has read them.
+        std::thread::spawn(move || {
+            let lines = errors.map(|errors| io::BufReader::new(errors).split(b'\n'));
+            for line in lines.into_iter().flatten().map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).trim().to_owned();
+                if !line.is_empty() && send.send(line).is_err() {
+                    break;
                 }
-            });
-        }
+            }
+        });
         let mut output = child.0.stdout.take().context("no output")?;
         let (mut some, mut before) = (vec![0; 1 << 16], Some(Vec::new()));
         loop {

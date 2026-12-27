@@ -295,8 +295,8 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     course.is_over = true;
     if course.was_told && !course.was_cancelled {
         // Whoever looks for it finds that it was lost, as if nothing had been written down
-        // in time.
-        return Ok(());
+        // in time. There is nothing to look for in the session.
+        return Ok(fs::remove_file(dir.file("session.json"))?);
     }
     let code = status.code();
     let code = code.unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
