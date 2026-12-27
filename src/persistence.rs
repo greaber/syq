@@ -745,6 +745,25 @@ pub(crate) fn scope_for_implicit_ssh(
     }
 }
 
+/// The control socket that a copy to this endpoint would use, if a connection
+/// is open there now. Whoever only asks makes no scope and no record.
+pub(crate) fn open_connection(
+    user: Option<&str>,
+    host: &str,
+    port: Option<u16>,
+) -> Result<Option<PathBuf>> {
+    if !global_enabled()? {
+        return Ok(None);
+    }
+    let scope = global_scope_path()?;
+    if scope.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    validate_scope(&scope)?;
+    let socket = scope.join(endpoint_key(user, host, port, None));
+    Ok(socket_is_ready(&socket)?.then_some(socket))
+}
+
 /// A scope this command has already checked, with [`Domain::select`] or
 /// [`Domain::ensure_runtime`]: its directory and marker, and that it was not
 /// closing. The command's

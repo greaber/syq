@@ -1,0 +1,25 @@
+[package]
+name = "job"
+# There are no releases of it. A version of its own keeps it out of those of syq.
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Commands on any machine you can log in to with SSH, that go on without you and without a daemon"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

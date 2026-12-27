@@ -531,8 +531,8 @@ fn native_detach_waits_for_coordinator_readiness() {
         .run()
         .expect("launch detached native transfer");
     assert_output_ok(&out);
-    let log_target = String::from_utf8(out.stdout).unwrap();
-    assert!(log_target.starts_with("hostA:"), "{log_target}");
+    let job = String::from_utf8(out.stdout).unwrap();
+    assert!(job.starts_with("hostA:"), "{job}");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !t.path("dst").exists() && std::time::Instant::now() < deadline {
@@ -545,12 +545,6 @@ fn native_detach_waits_for_coordinator_readiness() {
         !log.contains("SYQ_INTERNAL_NATIVE_REQUESTER_STDIN"),
         "{log}"
     );
-    let ready_files = fs::read_dir(t.path("remote-home/.syq"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".ready"))
-        .count();
-    assert_eq!(ready_files, 0, "launcher left its readiness marker behind");
 }
 
 #[test]
@@ -586,11 +580,13 @@ fn native_detach_does_not_report_an_immediate_setup_failure_as_started() {
     );
     assert!(stderr_of(&out).contains("source"), "{}", stderr_of(&out));
     assert!(
-        !stderr_of(&out).contains("detached coordinator did not become ready"),
+        !stderr_of(&out).contains("was not under way"),
         "setup failure took the readiness-timeout path: {}",
         stderr_of(&out)
     );
     assert!(!t.path("dst").exists());
+    let jobs = fs::read_dir(t.path("remote-home/.local/state/syq/jobs")).unwrap();
+    assert_eq!(jobs.count(), 0, "a copy that did not start left a job");
 }
 
 #[test]
@@ -632,11 +628,8 @@ fn native_detach_broken_stdout_reports_running_job_without_panicking() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("job started on hostA, log "), "{stderr}");
-    assert!(
-        stderr.contains("writing its location to stdout failed"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("started as job hostA:"), "{stderr}");
+    assert!(stderr.contains("writing that to stdout failed"), "{stderr}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while fs::read(t.path("dst")).ok().as_deref() != Some(b"detached".as_slice())
         && std::time::Instant::now() < deadline

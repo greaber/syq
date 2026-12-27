@@ -155,10 +155,11 @@ A copy that finishes transferring always emits a final progress record.
 
 ### `trace`
 
-In a dry run, one record for each planned change, with its action,
-destination, source for mapping entries, kind and bytes where applicable, and a
-`reason`: `destination_missing`, `type_differs`, `content_differs`,
-`metadata_differs`, or `destination_only`.
+In a dry run, each planned change has a record with its action, destination,
+kind and, where applicable, byte count. For mapping entries and S3 copies,
+`src` gives the source path when available. The `reason` is
+`destination_missing`, `type_differs`, `content_differs`, `metadata_differs`,
+or `destination_only`.
 
 For regular files in filesystem copies, `content_differs` means the sizes or
 compared hashes differ; `metadata_differs` also covers files selected by the

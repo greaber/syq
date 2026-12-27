@@ -128,7 +128,7 @@ jobs:
       # one failure does not hide others until the next run. On a task branch the
       # first failure ends the job, because the merge gate does not see a failure
       # in a job that is still running.
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
         id: lint
       - name: Native tests
         id: native-tests
@@ -137,7 +137,7 @@ jobs:
           # Many tests mostly wait, so run twice as many at once as the runner
           # has cores (3 on macos-26).
           NEXTEST_TEST_THREADS: "6"
-        run: cargo nextest run --locked --all-targets
+        run: cargo nextest run --locked --workspace --all-targets
       # These ignored tests need the runner's live network or root. Nightly and
       # manual suites run them; post-merge runs skip them.
       - name: Tests that need a live network or root

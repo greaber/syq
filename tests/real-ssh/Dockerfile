@@ -7,14 +7,15 @@ FROM rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506
 ENV CARGO_INCREMENTAL=0
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/job/Cargo.toml crates/job/Cargo.toml
 COPY crates/syq-expr/Cargo.toml crates/syq-expr/Cargo.toml
 COPY crates/syq-proto/Cargo.toml crates/syq-proto/Cargo.toml
 COPY crates/syq-rooted/Cargo.toml crates/syq-rooted/Cargo.toml
 COPY crates/syq-tune/Cargo.toml crates/syq-tune/Cargo.toml
 # Compile the locked dependencies against stub targets. This layer changes
 # only with the manifests, lock file or build script, so CI can cache it.
-RUN mkdir -p src crates/syq-expr/src crates/syq-proto/src crates/syq-rooted/src crates/syq-tune/src \
-    && printf 'fn main() {}\n' > src/main.rs \
+RUN mkdir -p src crates/job/src crates/syq-expr/src crates/syq-proto/src crates/syq-rooted/src crates/syq-tune/src \
+    && printf 'fn main() {}\n' | tee src/main.rs > crates/job/src/main.rs \
     && : > src/lib.rs \
     && for crate in syq-expr syq-proto syq-rooted syq-tune; do : > "crates/$crate/src/lib.rs"; done \
     && cargo build --locked --bin syq \
