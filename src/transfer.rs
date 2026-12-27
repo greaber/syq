@@ -4956,8 +4956,10 @@ fn run_transfer(
                     }
                     let setup_elapsed = t0.elapsed();
                     let remote = connector.remote(src.as_mut(), dst.as_mut());
-                    let line =
-                        connector.quiet_line(remote.as_deref().map(|conn| &**conn), &progress);
+                    let line = connector
+                        .quiet_line(remote.as_deref().map(|conn| &**conn), &progress)
+                        // The tuner finds out by itself whether more would help.
+                        .filter(|_| gate.allowed(id));
                     if let Some((line, login)) = line.zip(remote) {
                         // Its setup is over, and says how long others take.
                         drop(setup.take());
