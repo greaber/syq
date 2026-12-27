@@ -5617,7 +5617,6 @@ fn run_transfer(
         if !opts.recursive
             || !opts.takes_whole_sources()
             || check_native_sources(&args, srcs, source_roots.get()?).is_err()
-            || args.native.target_existence == Existence::New
             || opts.inode_preservation.any()
             || defer_destination_mutations
             || args.files_from.is_some()
@@ -5632,20 +5631,6 @@ fn run_transfer(
         } else {
             join(&operator_dst_root, &source.basename())
         };
-        // The planner receives a scan in other batches if memory is short,
-        // which it knows once it knows the destination
-        // (`Sched::scan_batches`). Then this one reads less ahead.
-        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
-            let (estimate, room) = local_estimate();
-            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
-        };
-        src_ctl.set_scan_batches(if short {
-            crate::scan::Batching::Remote
-        } else {
-            crate::scan::Batching::Normal
-        });
-        // What a worker compares by blocks before it replaces it.
-        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
         let sends_ahead = sends_ahead
@@ -5668,10 +5653,31 @@ fn run_transfer(
         let sends_ahead = sends_ahead
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        // Nothing is in a new directory, so this only serves to send something
+        // along, and only if nothing but a new one can take it.
+        let is_new = args.native.target_existence == Existence::New;
+        if is_new && !(sends_ahead && root_create_condition == TargetCondition::Absent) {
+            return None;
+        }
+        // The planner receives a scan in other batches if memory is short,
+        // which it knows once it knows the destination
+        // (`Sched::scan_batches`). Then this one reads less ahead.
+        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+            let (estimate, room) = local_estimate();
+            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
+        };
+        src_ctl.set_scan_batches(if short {
+            crate::scan::Batching::Remote
+        } else {
+            crate::scan::Batching::Normal
+        });
+        // What a worker compares by blocks before it replaces it.
+        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
-            bytes: control_copy_bytes(false, use_tcp, true),
+            bytes: control_copy_bytes(false, use_tcp, !is_new),
+            is_new,
             prunes: opts.delete,
         });
         let (mut names, chosen) = foreseen::scan_ahead(
@@ -5690,6 +5696,9 @@ fn run_transfer(
             },
         )?;
         let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
+        if is_new && ahead.is_none() {
+            return None;
+        }
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
         #[cfg(debug_assertions)]
@@ -5754,7 +5763,7 @@ fn run_transfer(
             let (names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
-            let directories = ahead.as_ref().map(|ahead| ahead.directories.clone());
+            let told = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5768,19 +5777,28 @@ fn run_transfer(
                 (names.clone(), ahead),
             )
             .map(|mut prepared| {
-                let done = prepared.selected.as_mut().and_then(|selected| {
-                    let created = matches!(selected.created, Some(Ok(_)));
-                    Some((created, selected.ahead.take()?))
-                });
+                let selected = prepared.selected.as_mut();
+                let done = selected.and_then(|selected| selected.ahead.take());
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
-                if found.is_none() && matches!(done, Some((false, _))) {
+                let created = match prepared.selected.as_ref().map(|s| &s.created) {
+                    Some(Some(Ok(created))) => Some(&created.entry),
+                    _ => None,
+                };
+                if found.is_none() && created.is_none() && done.is_some() {
                     root_before.clone_from(&prepared.entry);
                 }
-                if let (Some(names), Some(directories), Some(done), Some(sent)) =
-                    (&names, directories, done, dst_ctl.requests_sent())
+                if let (Some(names), Some(told), Some(done), Some(sent)) =
+                    (&names, told, done, dst_ctl.requests_sent())
                 {
-                    let before = (found.as_ref(), prepared.entry.as_ref());
-                    opts.done_ahead.keep(names, directories, done, before, sent);
+                    let there = created.or(prepared.entry.as_ref());
+                    let root = (&operator_dst_root[..], created.is_some(), there);
+                    let found = found.as_ref();
+                    let directories =
+                        crate::fsops::ahead::Directories::new(&names.directories, root, found);
+                    if let Some(directories) = directories {
+                        let directories = (directories, &told[..]);
+                        opts.done_ahead.keep(names, directories, done, found, sent);
+                    }
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);

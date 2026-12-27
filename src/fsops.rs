@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod ahead;
+pub(crate) mod ahead;
 mod apply;
 mod basis_copy;
 mod partial_index;
@@ -1872,11 +1872,10 @@ impl FsOps {
         {
             return Ok(Response::BatchPlanDeferred);
         }
-        let safe_to_stat_others = dir_entries.iter().all(|entry| {
-            entry
-                .as_ref()
-                .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
-        });
+        let safe_to_stat_others = dir_entries
+            .iter()
+            .flatten()
+            .all(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700);
         let others = if safe_to_stat_others {
             let mut entries = if strict_metadata {
                 self.prune_lookup(others)?

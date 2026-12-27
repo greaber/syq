@@ -3167,9 +3167,9 @@ impl Planner<'_> {
         {
             return Ok(false);
         }
-        // This lookup leaves out all leaves if a directory is missing. Several
-        // sources can only go together if it is known what each of them is, so
-        // ask for those that are no directories by themselves.
+        // This lookup leaves out all leaves if something else is in the place of
+        // a directory. Several sources can only go together if it is known what
+        // each of them is, so ask for those that are no directories by themselves.
         let joins = batches.len() > 1 && !self.opts.dry_run;
         let by_itself = |batch: &Mapped| joins && batch.dirs.is_empty();
         let (mut directories, mut others, mut named) = (Vec::new(), Vec::new(), Vec::new());
@@ -4485,18 +4485,7 @@ impl Planner<'_> {
             if !created && opts.done_ahead.has_given(path, &meta, flags) {
                 continue;
             }
-            let mut early_flags = 0;
-            // A new directory's starting group is unknown here; an existing
-            // one needs a change only if its group differs.
-            let group_changes =
-                flags & flags::GROUP != 0 && existing.is_none_or(|d| d.gid != meta.gid);
-            if group_changes {
-                early_flags |= flags & (flags::GROUP | flags::REQUIRE_GROUP);
-                // Ownership changes in one call, so move the owner along.
-                if existing.is_none_or(|d| d.uid != meta.uid) {
-                    early_flags |= flags & (flags::OWNER | flags::REQUIRE_OWNER);
-                }
-            }
+            let mut early_flags = crate::fsops::ahead::early_ownership(&meta, flags, existing);
             let private_root = created && path == &self.dst_root && self.private_root.is_some();
             let acl = crate::fsops::has_acl(entry.inode_metadata.as_deref());
             let mut mode = 0;
@@ -4506,11 +4495,8 @@ impl Planner<'_> {
                     if acl {
                         // It waits privately for its ACL.
                     } else if flags & flags::MODE != 0 {
-                        // Keep the setgid bit it inherited until its own
-                        // subdirectories have inherited it too.
-                        mode = (self.final_directory_mode(dst_rel, entry) & 0o777)
-                            | 0o700
-                            | (current & 0o2000);
+                        let last = self.final_directory_mode(dst_rel, entry);
+                        mode = crate::fsops::ahead::private_root_mode(last, d);
                         early_flags |= flags::MODE;
                     } else if flags & flags::GROUP != 0 {
                         // After its group change it is open, with owner
@@ -4540,26 +4526,11 @@ impl Planner<'_> {
             if early_flags == 0 {
                 continue;
             }
-            let op = Op::SetMeta {
-                path: path.clone(),
-                meta: Meta {
-                    mode,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                    mtime: 0,
-                    mtime_nsec: 0,
-                    inode_metadata: None,
-                },
-                flags: early_flags,
-                condition: existing.map_or_else(
-                    || self.metadata_condition_for(path),
-                    |d| TargetCondition::Matches {
-                        dev: d.dev,
-                        ino: d.ino,
-                    },
-                ),
-                directory: true,
-            };
+            let mut op =
+                crate::fsops::ahead::early_change(path.clone(), mode, &meta, early_flags, existing);
+            if let (Op::SetMeta { condition, .. }, None) = (&mut op, existing) {
+                *condition = self.metadata_condition_for(path);
+            }
             // A private root changes group only after this batch's
             // subdirectories have inherited its starting group, as they would
             // have from a root created with its default mode.
@@ -4648,6 +4619,20 @@ impl Planner<'_> {
         else {
             return Ok(false);
         };
+        if root_default.is_none() && self.opts.done_ahead.has_made(&mkdirs, &created_metadata) {
+            let targets = mkdir_targets(&mkdirs);
+            self.record_new_directories(
+                &targets,
+                vec![None; targets.len()],
+                dst_root,
+                crate::results::ReceiverListing::Listed,
+            )?;
+            if !leaves.is_empty() {
+                self.plan_leaves(leaves, dst_root, leaf_ops)?;
+                (self.start_streaming)(None);
+            }
+            return Ok(!self.sched.is_aborted());
+        }
         let index: std::collections::HashMap<&[u8], usize> = mkdirs
             .iter()
             .enumerate()
@@ -8071,7 +8056,9 @@ impl Planner<'_> {
         let mut in_flight = std::collections::VecDeque::new();
         if !aborted {
             // It is one request then.
-            let early = behind_files.or_else(|| self.applied_ahead(&d));
+            let is_one = !d.is_empty() && directory_metadata_batch_len(&d) == d.len();
+            let ahead = || self.applied_ahead(&d).filter(|_| is_one);
+            let early = behind_files.or_else(ahead);
             if let Some(response) = early {
                 if let Some((directories, _)) = requests.next() {
                     in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));
@@ -8179,9 +8166,10 @@ pub(super) fn looks_up_strictly(opts: &Opts) -> bool {
     opts.expressions.update.is_some() || opts.strict_preview()
 }
 
-/// A lookup of a whole batch. The receiver answers for the `others` only if all
-/// directories are there, since creating one can change what is found. A
-/// preview creates none, so it asks for everything in the same way.
+/// A lookup of a whole batch. The receiver answers for the `others` only if
+/// nothing else is in the place of a directory, since replacing that can change
+/// what is found. A preview changes nothing, so it asks for everything in the
+/// same way.
 pub(super) fn batch_lookup(
     opts: &Opts,
     directories: &[PathBytes],

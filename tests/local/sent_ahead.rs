@@ -1,9 +1,9 @@
 //! Uploads whose changed files go along with the request that prepares the
 //! destination.
 //!
-//! `SYQ_TEST_SENT_AHEAD` records at the receiver how many of them it wrote, and
-//! whether it also gave the directories their final metadata (`wrote 3 and
-//! finished`).
+//! `SYQ_TEST_SENT_AHEAD` records at the receiver how many of them it wrote, how
+//! many directories it made for them, and whether it also gave the directories
+//! their final metadata (`made 1, wrote 3 and finished`).
 
 use super::*;
 
@@ -30,6 +30,7 @@ fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SENT_AHEAD", t.path("log"))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("requests"))
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
         .env("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", t.path("requests"))
         // However busy the machine is.
         .env("SYQ_TEST_LISTED_READING_MS", "60000")
@@ -42,7 +43,7 @@ fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
 }
 
 /// The last upload has looked at the destination only as it prepared that, and
-/// has not asked for directory metadata later.
+/// has not asked for directories or their metadata later.
 fn assert_asked_once(t: &Tmp) {
     let requests = fs::read_to_string(t.path("requests")).unwrap();
     let mut lines = requests.lines();
@@ -139,7 +140,7 @@ fn a_next_upload_sends_what_has_changed_ahead() {
                 assert_asked_once(&t);
             }
         };
-        copy(40, "");
+        copy(40, "made 4, wrote 0");
         copy(0, &format!("wrote 0{finished}"));
         // Other contents of the same size, shorter, new, and with an old time.
         change(&t, "src/d0/f0", &prng(1000, 100), 1_600_000_001);
@@ -184,11 +185,16 @@ fn a_next_upload_sends_what_has_changed_ahead() {
         copy(13, "wrote 0");
         change_twelve(300, 1_600_000_009);
         copy(12, &format!("wrote 12{finished}"));
-        // A new directory has to be made first.
+        // A new directory is made first.
         change(&t, "src/d4/file", b"new", 1_600_000_010);
         change(&t, "src/d0/f0", b"again", 1_600_000_010);
-        copy(2, "");
+        copy(2, "made 1, wrote 2 and finished");
+        assert_asked_once(&t);
         copy(0, &format!("wrote 0{finished}"));
+        // One that the source has had for longer may be missing as well.
+        fs::remove_dir_all(t.path("dst/d4")).unwrap();
+        change(&t, "src/d0/f0", b"once more", 1_600_000_011);
+        copy(2, "");
     }
 }
 
@@ -237,6 +243,12 @@ fn a_first_upload_of_little_goes_along() {
     assert_asked_once(&t);
     assert_same(&t, "src", "another", true);
     assert_eq!(read(&t.path("other/mine")), b"mine");
+    let destination = format!("host:{}/", t.s("made"));
+    let (output, log) = push(&t, &["rsync", "-a", &t.s("src/"), &destination], &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 5 and finished");
+    assert_asked_once(&t);
+    assert_same(&t, "src", "made", true);
     // More than fits along is copied as usual.
     change(&t, "src/f5", &prng(20_000, 9), 1_600_000_009);
     let (output, log) = copy("larger");
@@ -274,12 +286,271 @@ fn an_upload_into_an_existing_directory_sends_changes_ahead() {
         }
         let (output, log) = push(&t, &args, &[]);
         assert_output_ok(&output);
-        assert!(log.starts_with(expected), "{changed}: {log}");
+        assert_eq!(log, expected);
         assert_asked_once(&t);
         assert_same(&t, "src", "dst", false);
         let files = if changed == 1 { "file" } else { "files" };
         let expected = format!("syq: transferred {changed} {files}");
         assert_eq!(summary(&output), expected);
+    }
+}
+
+/// Directories that are missing are made with the modes that they get otherwise,
+/// in the same request.
+#[test]
+fn new_directories_are_made_ahead() {
+    let t = Tmp::new();
+    let mode = |path: &str, mode| {
+        fs::set_permissions(t.path(path), PermissionsExt::from_mode(mode)).unwrap()
+    };
+    for (i, name) in ["top", "private/key", "open/deep/x", "open/y", "closed/z"]
+        .iter()
+        .enumerate()
+    {
+        change(
+            &t,
+            &format!("src/{name}"),
+            &prng(100, i as u64),
+            1_600_000_000,
+        );
+    }
+    fs::create_dir(t.path("src/empty")).unwrap();
+    mode("src/private/key", 0o600);
+    for (path, bits) in [
+        ("src/open/deep", 0o711),
+        ("src/open", 0o755),
+        ("src/private", 0o700),
+        ("src/closed", 0o555),
+        ("src/empty", 0o2775),
+        ("src", 0o750),
+    ] {
+        mode(path, bits);
+        set_mtime(&t.path(path), 1_600_000_000);
+    }
+    // What there is, with its mode, owner, group and time.
+    let tree = |base: &str| {
+        let mut found = Vec::new();
+        let mut left = vec![PathBuf::new()];
+        while let Some(path) = left.pop() {
+            let full = t.path(base).join(&path);
+            let it = fs::symlink_metadata(&full).unwrap();
+            if it.is_dir() {
+                let entries = fs::read_dir(&full).unwrap();
+                left.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
+            }
+            found.push((path, it.mode(), it.uid(), it.gid(), it.mtime()));
+        }
+        found.sort();
+        found
+    };
+    let (src, contents) = (t.s("src"), t.s("src/"));
+    for (index, (args, inside, made)) in [
+        (&["cp", "--srcs-in", &*src, "--into"][..], "", 5),
+        (&["cp", "--srcs-in", &*src, "--into-new"], "", 5),
+        (&["cp", &*src, "--into"], "/src", 6),
+        (
+            &["cp", "--copy-metadata=permissions,mtime", &*src, "--into"],
+            "/src",
+            6,
+        ),
+        (&["rsync", "-a", &*contents], "", 5),
+        (&["rsync", "-a", &*src], "/src", 6),
+        (&["rsync", "-a", "--delete", &*contents], "", 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Missing, or with something else in it.
+        for there in [false, true] {
+            if there && args.contains(&"--into-new") {
+                continue;
+            }
+            let copy = |name: &str, env: &[(&str, &str)]| {
+                let dst = format!("{name}-{index}-{there}");
+                if there {
+                    change(&t, &format!("{dst}/other"), b"other", 1_600_000_000);
+                    // Closing it to others would come first.
+                    mode(&dst, 0o750);
+                }
+                let target = match args[0] {
+                    "rsync" => format!("host:{}/", t.s(&dst)),
+                    _ => t.s(&dst),
+                };
+                let (output, log) = push(&t, &[args, &[&target]].concat(), env);
+                assert_output_ok(&output);
+                (log, summary(&output), tree(&format!("{dst}{inside}")))
+            };
+            let usual = copy("usual", &[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+            let ahead = copy("ahead", &[]);
+            assert_eq!(usual.0, "");
+            assert_eq!((&ahead.1, &ahead.2), (&usual.1, &usual.2), "{args:?}");
+            if args.contains(&"--delete") {
+                assert_eq!(ahead.0, format!("made {made}, wrote 5"));
+                continue;
+            }
+            assert_eq!(
+                ahead.0,
+                format!("made {made}, wrote 5 and finished"),
+                "{args:?} {there}"
+            );
+            assert_asked_once(&t);
+        }
+    }
+    for closed in fs::read_dir(&t.0).unwrap() {
+        let closed = closed.unwrap().path();
+        for path in ["closed", "src/closed"].map(|path| closed.join(path)) {
+            if path.exists() {
+                fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+    mode("src/closed", 0o755);
+}
+
+/// If a directory has to be new, nothing in one that is there is changed.
+#[test]
+fn nothing_goes_ahead_into_a_directory_that_has_to_be_new() {
+    let t = Tmp::new();
+    change(&t, "src/a", b"new", 1_600_000_001);
+    change(&t, "src/sub/b", b"b", 1_600_000_001);
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let contents = ["cp", "--srcs-in", &*src, "--into-new", &*dst];
+    let by_name = ["cp", &*src, "--into-new", &*dst];
+    for args in [&contents[..], &by_name] {
+        for there in [&["a"][..], &["src/a"], &[]] {
+            let _ = fs::remove_dir_all(t.path("dst"));
+            fs::create_dir(t.path("dst")).unwrap();
+            for name in there {
+                change(&t, &format!("dst/{name}"), b"mine", 1_600_000_000);
+            }
+            set_mtime(&t.path("dst"), 1_600_000_000);
+            let (output, log) = push(&t, args, &[]);
+            assert!(!output.status.success(), "{args:?} {there:?}");
+            assert_eq!(log, "", "{args:?} {there:?}");
+            for name in there {
+                assert_eq!(read(&t.path(&format!("dst/{name}"))), b"mine");
+            }
+            let entries = fs::read_dir(t.path("dst")).unwrap().count();
+            assert_eq!(entries, there.len(), "{args:?} {there:?}");
+            let time = fs::metadata(t.path("dst")).unwrap().mtime();
+            assert_eq!(time, 1_600_000_000, "{args:?} {there:?}");
+        }
+        fs::remove_dir_all(t.path("dst")).unwrap();
+        let (output, log) = push(&t, args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(
+            log,
+            "made 1, wrote 2 and finished".replace('1', if args.len() == 5 { "1" } else { "2" })
+        );
+    }
+}
+
+/// A directory that hides its contents gets that mode after those within.
+#[test]
+fn a_new_directory_that_cannot_be_searched_is_finished_later() {
+    let run = |env: &[(&str, &str)]| {
+        let t = Tmp::new();
+        change(&t, "src/a/b/c/file", b"contents", 1_600_000_000);
+        fs::create_dir(t.path("src/shut")).unwrap();
+        let mode = |path: &str, mode| {
+            fs::set_permissions(t.path(path), PermissionsExt::from_mode(mode)).unwrap()
+        };
+        mode("src/shut", 0o600);
+        set_mtime(&t.path("src/a/b"), 1_600_000_000);
+        let (src, dst) = (t.s("src/"), format!("host:{}/", t.s("dst")));
+        let (output, log) = push(&t, &["rsync", "-a", &src, &dst], env);
+        let found = fs::metadata(t.path("dst/shut")).unwrap().mode() & 0o7777;
+        assert_eq!(found, 0o600);
+        assert_eq!(read(&t.path("dst/a/b/c/file")), b"contents");
+        assert_eq!(
+            fs::metadata(t.path("dst/a/b")).unwrap().mtime(),
+            1_600_000_000
+        );
+        for path in ["src/shut", "dst/shut"] {
+            mode(path, 0o700);
+        }
+        (log, output.status.code())
+    };
+    let usual = run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+    let (log, code) = run(&[]);
+    // Only root can list it.
+    assert_eq!(code, usual.1);
+    assert!(matches!(&*log, "" | "made 4, wrote 1"), "{log}");
+}
+
+/// Files go along even if there are many directories, whether these are there or
+/// not. If there are too many to say how each would be made, they are.
+#[test]
+fn files_go_along_with_many_directories() {
+    for (count, args, missing) in [
+        (250, &["cp", "--srcs-in"][..], true),
+        (250, &["rsync", "-a"], true),
+        (700, &["cp", "--srcs-in"], false),
+        (700, &["rsync", "-rt"], false),
+    ] {
+        let t = Tmp::new();
+        for i in 0..count {
+            fs::create_dir_all(t.path(&format!("src/{i}"))).unwrap();
+        }
+        for i in 0..3 {
+            change(&t, &format!("src/{i}/f"), &prng(20, i), 1_600_000_000);
+        }
+        let rsync = args[0] == "rsync";
+        if !missing && !rsync {
+            // Nor are they told then to a directory that has to be new.
+            let told = t.s("told");
+            let args = ["cp", "--srcs-in", &t.s("src"), "--into-new", &t.s("new")];
+            let (output, log) = push(&t, &args, &[("SYQ_TEST_FORESEEN_LOOKUPS", &told)]);
+            assert_output_ok(&output);
+            assert_eq!(log, "");
+            assert!(!t.path("told").exists());
+        }
+        for there in [true, false] {
+            let dst = format!("dst-{there}");
+            for i in (0..count).filter(|_| there) {
+                fs::create_dir_all(t.path(&format!("{dst}/{i}"))).unwrap();
+            }
+            let (src, native) = (t.s("src/"), t.s(&dst));
+            let remote = format!("host:{native}/");
+            let ends = match rsync {
+                false => vec![&*src, "--into", &*native],
+                true => vec![&*src, &*remote],
+            };
+            let (output, log) = push(&t, &[args, &ends[..]].concat(), &[]);
+            assert_output_ok(&output);
+            let expected = there || missing;
+            assert_eq!(log.contains("wrote 3"), expected, "{args:?} {there} {log}");
+            assert_same(&t, "src", &dst, rsync);
+        }
+    }
+}
+
+/// A directory that cannot be made is reported as without that.
+#[test]
+fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
+    let run = |rsync: bool, env: &[(&str, &str)]| {
+        let t = Tmp::new();
+        for name in ["a", "sub/b", "other/c"] {
+            change(&t, &format!("src/{name}"), b"contents", 1_600_000_000);
+        }
+        let (src, dst) = (t.s("src/"), t.s("dst"));
+        let remote = format!("host:{dst}/");
+        let args = match rsync {
+            false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
+            true => vec!["rsync", "-a", &*src, &*remote],
+        };
+        let env = [&[("SYQ_TEST_FAIL_APPLY_ENOSPC", "dst/sub")], env].concat();
+        let (output, log) = push(&t, &args, &env);
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let errors = errors.replace(&t.s(""), "");
+        let made = t.path("dst/sub").exists();
+        (log, output.status.code(), errors, made)
+    };
+    for rsync in [false, true] {
+        let ahead = run(rsync, &[]);
+        assert_eq!(ahead, run(rsync, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+        assert_ne!(ahead.1, Some(0));
+        assert!(ahead.2.contains("dst/sub"), "{}", ahead.2);
     }
 }
 
@@ -432,12 +703,7 @@ fn a_copy_reports_what_was_done_ahead() {
     // results it records.
     let report = |args: &[&str], there: &[&str], link: bool, ahead: bool| {
         let t = Tmp::new();
-        // All go to an empty directory if there are no others to make.
-        let names = match there.is_empty() {
-            true => &["a", "b"][..],
-            false => &["a", "b", "sub/c"],
-        };
-        for (i, name) in names.iter().enumerate() {
+        for (i, name) in ["a", "b", "sub/c"].iter().enumerate() {
             let contents = prng(100, i as u64);
             change(&t, &format!("src/{name}"), &contents, 1_600_000_000);
         }
@@ -464,6 +730,8 @@ fn a_copy_reports_what_was_done_ahead() {
         let (output, log) = push(&t, &[args, &paths].concat(), env);
         assert_output_ok(&output);
         assert_eq!(log.is_empty(), !ahead, "{args:?} {there:?}");
+        let makes = there.is_empty() && !link && ahead;
+        assert_eq!(log.starts_with("made 1, "), makes, "{args:?} {there:?}");
         assert_same(&t, "src", "dst", args[0] == "rsync");
         let text = String::from_utf8(output.stdout).unwrap();
         let mut lines: Vec<_> = text
@@ -531,14 +799,14 @@ fn one_login_does_for_files_that_went_ahead() {
 /// before that, even if everything goes to one within.
 #[test]
 fn nothing_goes_ahead_into_a_closed_directory() {
-    let run = |env: &[(&str, &str)]| {
+    let run = |closed: u32, env: &[(&str, &str)]| {
         let t = Tmp::new();
         change(&t, "src/a", b"new", 1_600_000_001);
         change(&t, "src/b", b"b", 1_600_000_001);
         change(&t, "dst/src/a", b"old", 1_600_000_000);
         set_mtime(&t.path("src"), 1_600_000_001);
         let mode = |mode| fs::set_permissions(t.path("dst"), PermissionsExt::from_mode(mode));
-        mode(0o555).unwrap();
+        mode(closed).unwrap();
         let (src, dst) = (t.s("src"), format!("host:{}/", t.s("dst")));
         let args = ["rsync", "-a", "-i", "--syq-widen-dirs=all", &src, &dst];
         let (output, log) = push(&t, &args, env);
@@ -553,7 +821,11 @@ fn nothing_goes_ahead_into_a_closed_directory() {
         lines.sort();
         lines
     };
-    assert_eq!(run(&[]), run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+    // Not even what is in it can be looked up in the second one.
+    for closed in [0o555, 0o600] {
+        let usual = run(closed, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+        assert_eq!(run(closed, &[]), usual, "{closed:o}");
+    }
 }
 
 /// A time with fewer digits than that of the source is as good, and a copy that
