@@ -405,6 +405,8 @@ enum Early {
 struct DownloadPlan {
     jobs: Vec<Download>,
     prune: super::prune::Plan,
+    /// File uploads superseded by mapped directory markers.
+    discard_uploads: Vec<(String, String)>,
     // Aligned with jobs when requested; empty otherwise, so ordinary copies
     // do not retain an extra timestamp per object.
     service_times: Vec<Option<(i64, u32)>>,
@@ -3464,6 +3466,7 @@ impl Engine {
         let tells_sources = crate::results::tells_sources(&self.args);
         let mut undecided_where = Vec::new();
         let mut selected_paths = Vec::new();
+        let mut discard_uploads = Vec::new();
         let track_empty_markers = self.options.route.between_buckets()
             && self.options.directory_markers == super::DirectoryMarkers::Empty;
         let mut selector_count = 0usize;
@@ -3865,6 +3868,9 @@ impl Engine {
                 if track_empty_markers {
                     undecided_where.push(judged.selected.is_none());
                 }
+                if mapped && directory {
+                    discard_uploads.extend(self.former_file_upload(&key, &path).await);
+                }
                 out.push(Download {
                     expression_path: judged.expression_path,
                     expression_destination_path: judged.expression_destination_path,
@@ -3930,6 +3936,7 @@ impl Engine {
         Ok(DownloadPlan {
             jobs: out,
             prune,
+            discard_uploads,
             service_times,
             single_object,
             start,

@@ -231,6 +231,29 @@ def data_paths(root, prefix):
         assert checks.request('GET', dest + '/sub/second')[1] == b'two'
         assert len(checks.listing(dest)) == 1
 
+    print('case: two storage helpers check mapping hashes before publishing', flush=True)
+    dest = target + '-checked'
+    checks.request('PUT', dest + '/existing', b'keep this')
+    expected = {'algorithm': 'sha256', 'value': hashlib.sha256(b'one').hexdigest()}
+    entries = [
+        {'src': path('one'), 'dst': path('good'), 'expected_hash': expected},
+        {'src': path('two'), 'dst': path('new'), 'expected_hash': expected},
+        {'src': path('two'), 'dst': path('existing'), 'expected_hash': expected, 'size': 3},
+    ]
+    result = between(pipe, dest, '--results-fd=1', success=False,
+                     stdin=''.join(json.dumps(entry) + '\n' for entry in entries))
+    assert result.returncode == 23, result
+    records = [json.loads(row) for row in result.stdout.splitlines()]
+    outcomes = [r for r in records if r['type'] == 'operation_result']
+    assert sorted((r['dst']['value'], r['disposition']) for r in outcomes) == [
+        (dest + '/existing', 'failed'), (dest + '/good', 'succeeded'), (dest + '/new', 'failed'),
+    ], records
+    assert all(r['expected_hash'] == expected for r in outcomes), records
+    assert all(r['class'] == 'conflict' for r in outcomes if r['disposition'] == 'failed'), records
+    assert checks.request('GET', dest + '/good')[1] == b'one'
+    assert checks.request('GET', dest + '/existing')[1] == b'keep this'
+    absent(dest + '/new')
+
     print('case: metadata, tags and scoped deletion between services', flush=True)
     checks.request('PUT', selected + '/one', b'one', headers={
         'content-type': 'application/x-routed', 'x-amz-meta-kind': 'example', 'x-amz-tagging': 'color=blue',

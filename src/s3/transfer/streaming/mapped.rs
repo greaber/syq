@@ -367,7 +367,7 @@ enum Resolved {
         path: String,
         kind: ObjectKind,
         expected_hash: Option<Digest>,
-        /// A checked file became a non-file, so its upload cannot resume.
+        /// A mapped file became a non-file, so its upload cannot resume.
         discard_upload: bool,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
@@ -734,7 +734,9 @@ impl Engine {
                     "--mapping line {line}: S3 source type does not match mapping"
                 ))
                 .into(),
-                false,
+                self.options.route.is_relay()
+                    && declared == Some(ObjectKind::File)
+                    && object.kind() == ObjectKind::Dir,
             );
         }
         Ok(Resolved::Object(Box::new(Entry {
@@ -844,7 +846,7 @@ impl Mapping {
                 }
                 Resolved::Object(entry) => {
                     self.read += 1;
-                    self.object(planner, *entry).await?;
+                    self.object(planner, *entry, &mut discard).await?;
                 }
             }
         }
@@ -852,6 +854,7 @@ impl Mapping {
         // Every entry of a small mapping is planned: its jobs may begin.
         if let Some(held) = self.held.take() {
             for (key, path) in discard {
+                engine.check_cancelled()?;
                 engine.forget_relay(&key, &path).await;
             }
             let count = held.len();
@@ -875,7 +878,12 @@ impl Mapping {
 
     /// A source object: decide whether it is copied, as `download_plan`
     /// does for a mapping's entry, and queue its job.
-    async fn object(&mut self, planner: &mut Planner, entry: Entry) -> Result<()> {
+    async fn object(
+        &mut self,
+        planner: &mut Planner,
+        entry: Entry,
+        discard: &mut Vec<(String, String)>,
+    ) -> Result<()> {
         let engine = self.engine.clone();
         let progress = &engine.progress;
         let Entry {
@@ -918,6 +926,15 @@ impl Mapping {
             expression_destination_path,
             ..
         } = judged;
+        if directory {
+            if let Some((file, path)) = engine.former_file_upload(&key, &path).await {
+                if self.held.is_some() {
+                    discard.push((file, path));
+                } else {
+                    engine.forget_relay(&file, &path).await;
+                }
+            }
+        }
         if kind == ObjectKind::Dir
             && engine.options.directory_markers == super::super::super::DirectoryMarkers::None
         {
