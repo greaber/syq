@@ -186,10 +186,10 @@ enum Phase {
     Up { began: Time },
     /// Waiting to see how the packets sent between these times fared.
     Settle { began: Time, ended: Time },
-    /// Keeping little in flight to see the round trip without a queue: until
-    /// then, once no more than that is. It had measured this rate by then.
+    /// Keeping little in flight to see the round trip without a queue, since
+    /// no more than that was. It had measured this rate by then.
     Look {
-        until: Option<Time>,
+        since: Option<Time>,
         shortest: Time,
         rate: f64,
     },
@@ -887,8 +887,10 @@ impl Controller {
         let trip = ack.arrival.wrapping_sub(at) as i64;
         self.trip.add(now, trip);
         // Waits that are short for this path do no harm. Where it is slow, a few packets take as
-        // long.
-        let few = 4.0 * PACKET as f64 / self.measured_rate().max(MIN_RATE);
+        // long. But waits can make a copy slow as well, and then the link looks much faster.
+        let link = self.bursts.rate().unwrap_or(0.0);
+        let rate = self.measured_rate().max(link / TOGETHER).max(MIN_RATE);
+        let few = 4.0 * PACKET as f64 / rate;
         let much = BUNCH_TIME.max(self.min_round_trip / 4);
         let much = much.max((few * SECOND as f64) as Time);
         self.turns[0].add(at, trip, much);
@@ -1273,21 +1275,24 @@ impl Controller {
                 }
             }
             Phase::Look {
-                until,
+                since,
                 shortest,
                 rate,
-            } => match until {
+            } => match since {
                 None if self.inflight <= self.cap() => {
                     self.phase = Phase::Look {
-                        until: Some(now + LOOK_TIME.max(self.round_trip)),
+                        since: Some(now),
                         shortest: Time::MAX,
                         rate: self.measured_rate(),
                     };
                 }
-                Some(until) if now >= until && shortest != Time::MAX => {
+                // One round trip as long as it takes now. In a long queue it took seconds.
+                Some(since)
+                    if now >= since + LOOK_TIME.max(self.round_trip) && shortest != Time::MAX =>
+                {
                     self.min_round_trip = shortest;
                     self.near_shortest_at = now;
-                    if self.takes_turns() {
+                    if self.takes_turns() && self.queue() <= MOST_BUNCHED {
                         // The path still carries that. It would take long to find out again.
                         self.rates.add(self.round, now, rate);
                     }
@@ -1311,7 +1316,7 @@ impl Controller {
         self.enter(
             now,
             Phase::Look {
-                until: None,
+                since: None,
                 shortest: Time::MAX,
                 rate: 0.0,
             },
@@ -1355,6 +1360,12 @@ impl Controller {
         self.up_from = self.measured_rate();
         self.up_tried = self.up_gain_now();
         self.up_best = 0.0;
+        // Where hardly more than one packet leaves in a round trip, the next would only leave when
+        // this is over, and the copy would never get faster.
+        let wait = self.next_send.saturating_sub(now);
+        if wait > self.min_round_trip / 4 {
+            self.next_send = now + (wait as f64 / self.up_tried) as Time;
+        }
         self.enter(now, Phase::Up { began: now });
         self.up_tally = Tally::new(now, TallyKind::Other);
     }
@@ -1916,13 +1927,81 @@ mod tests {
             let now = SECOND;
             path.waited_at[0] = waits.then_some(now);
             path.phase = Phase::Look {
-                until: Some(now),
+                since: Some(0),
                 shortest: 100 * MILLISECOND,
                 rate: 1000.0 * PACKET as f64,
             };
             path.advance(now, &Stamp::default());
             let rate = path.measured_rate() / PACKET as f64;
             assert_eq!(rate, if waits { 1000.0 } else { 100.0 });
+        }
+    }
+
+    #[test]
+    fn a_pause_lasts_as_long_as_a_round_trip_takes_now() {
+        // It began when a round trip took three seconds. A little later, it takes 100 ms again.
+        for (now, round_trip, over) in [(1, 3, false), (2, 3, false), (3, 3, true), (1, 0, true)] {
+            let mut path = crowded(100.0, &[1; 31]);
+            path.round_trip = (round_trip * SECOND).max(100 * MILLISECOND);
+            path.phase = Phase::Look {
+                since: Some(0),
+                shortest: 100 * MILLISECOND,
+                rate: 0.0,
+            };
+            path.advance(now * SECOND, &Stamp::default());
+            let looks = matches!(path.phase, Phase::Look { .. });
+            assert_eq!(looks, !over, "after {now} s, round trip {round_trip} s");
+        }
+    }
+
+    #[test]
+    fn a_rate_from_before_a_long_queue_does_not_count() {
+        for (queue, rate) in [(50, 1000.0), (150, 100.0)] {
+            let mut path = crowded(100.0, &[1; 31]);
+            path.waited_at[0] = Some(SECOND);
+            path.trip.add(0, 0);
+            for _ in 0..2 {
+                path.trip.add(SECOND, queue * MILLISECOND as i64);
+                path.trip.begin_round(SECOND);
+            }
+            path.phase = Phase::Look {
+                since: Some(0),
+                shortest: 100 * MILLISECOND,
+                rate: 1000.0 * PACKET as f64,
+            };
+            path.advance(SECOND, &Stamp::default());
+            assert_eq!(path.measured_rate(), rate * PACKET as f64, "{queue} ms");
+        }
+    }
+
+    #[test]
+    fn a_copy_with_one_packet_in_a_round_trip_sends_another_to_get_faster() {
+        // A packet has just left. At this rate, the next leaves after one more round trip.
+        let mut path = crowded(10.0, &[]);
+        path.next_send = SECOND + 100 * MILLISECOND;
+        path.go_up(SECOND);
+        assert!(path.next_send < SECOND + 95 * MILLISECOND);
+        // Where many leave, it makes no difference.
+        path.next_send = SECOND + MILLISECOND;
+        path.go_up(SECOND);
+        assert_eq!(path.next_send, SECOND + MILLISECOND);
+    }
+
+    #[test]
+    fn waits_show_however_slow_they_made_a_copy() {
+        // The copy has got ten packets a second, over a link that carries ten thousand or a hundred.
+        for (spread, show) in [(1, true), (100, false)] {
+            let mut path = crowded(10.0, &[spread; 31]);
+            path.min_round_trip = 10 * MILLISECOND;
+            // One packet waits for its turn, and the one before did not.
+            for (at, trip) in [(0, 5), (1, 35)] {
+                let ack = Ack {
+                    arrival: (at + trip) * MILLISECOND,
+                    ..Ack::default()
+                };
+                path.heard(SECOND, at * MILLISECOND, SECOND, &ack);
+            }
+            assert_eq!(path.turns[0].rounds == 1, show, "{spread}");
         }
     }
 

@@ -1530,18 +1530,22 @@ fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
     check_slower_path(100.0, 10.0, 1.0, 150);
 }
 
-/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
-fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+/// Runs at the same time.
+fn run_crowds(crowds: impl Iterator<Item = Crowd>) -> Vec<Shares> {
     std::thread::scope(|scope| {
-        let runs = (0..16).map(|seed| {
-            let mut crowd = crowd.clone();
-            (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
-            crowd.seed += seed;
-            scope.spawn(|| crowd.run())
-        });
-        let runs: Vec<_> = runs.collect();
+        let runs: Vec<_> = crowds.map(|crowd| scope.spawn(|| crowd.run())).collect();
         runs.into_iter().map(|run| run.join().unwrap()).collect()
     })
+}
+
+/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
+fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+    run_crowds((0..16).map(|seed| {
+        let mut crowd = crowd.clone();
+        (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
+        crowd.seed += seed;
+        crowd
+    }))
 }
 
 /// Nor while packets wait for their turn.
@@ -1570,6 +1574,26 @@ fn an_outage_does_not_flood_a_path_while_packets_wait() {
     }
     let used = mean(shares.iter().map(|shares| shares.copies[0])) / 300.0;
     assert!(used > 0.6, "{used:.2} of the path");
+}
+
+/// As when a laptop is too far from its router for a while.
+#[test]
+fn a_copy_is_soon_fast_again_after_a_path_was_very_slow() {
+    for (megabits, jitter) in [(100.0, 0), (300.0, MILLISECOND)] {
+        let shares = run_crowds((0..8).map(|seed| {
+            let mut crowd = crowd(megabits, (10, 50), 1, 0, 0);
+            let fast = (12 * SECOND + seed * 13 * MILLISECOND, 125_000.0 * megabits);
+            crowd.there.rates.extend([(5 * SECOND, 125_000.0), fast]);
+            (crowd.there.jitter, crowd.back.jitter) = (jitter, jitter);
+            (crowd.counted, crowd.time) = (14 * SECOND, 17 * SECOND);
+            crowd.seed += seed;
+            crowd
+        }));
+        for shares in shares {
+            let used = shares.copies[0] / megabits;
+            assert!(used > 0.85, "{megabits} Mbit/s: {used:.2} of the path");
+        }
+    }
 }
 
 /// A network that limits what a copy sends to a small part of what the link
