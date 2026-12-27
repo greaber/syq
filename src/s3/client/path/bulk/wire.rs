@@ -103,25 +103,37 @@ pub(super) fn unpack<'a, T: Deserialize<'a>>(data: &'a [u8]) -> Result<T> {
 }
 
 #[derive(Default)]
-pub(super) struct Reader(BytesMut);
+pub(super) struct Reader(Bytes);
 impl Reader {
-    async fn read(&mut self, stream: &mut RecvStream) -> Result<bool> {
-        let Some(bytes) = stream.data().await else {
-            ensure!(self.0.is_empty(), "incomplete record");
-            return Ok(false);
-        };
-        let bytes = bytes?;
-        stream.flow_control().release_capacity(bytes.len())?;
-        self.0.extend_from_slice(&bytes);
+    // When a frame holds the record, split it in place. Otherwise allocate
+    // once for the known size. Release flow control even on partial records.
+    async fn need(&mut self, stream: &mut RecvStream, size: usize) -> Result<bool> {
+        let mut pieces = BytesMut::new();
+        while pieces.len() + self.0.len() < size {
+            if !self.0.is_empty() {
+                if pieces.is_empty() {
+                    pieces.reserve(size);
+                }
+                pieces.extend_from_slice(&self.0);
+            }
+            let Some(bytes) = stream.data().await else {
+                ensure!(pieces.is_empty(), "incomplete record");
+                return Ok(false);
+            };
+            self.0 = bytes?;
+            stream.flow_control().release_capacity(self.0.len())?;
+        }
+        if !pieces.is_empty() {
+            pieces.extend_from_slice(&self.0);
+            self.0 = pieces.freeze();
+        }
         Ok(true)
     }
 
     pub(super) async fn count(&mut self, stream: &mut RecvStream) -> Result<usize> {
         // Postcard encodes a list of at most COUNT (< 128) with a single
         // count byte. Check it before receiving or allocating the full list.
-        while self.0.len() < 5 {
-            ensure!(self.read(stream).await?);
-        }
+        ensure!(self.need(stream, 5).await?);
         let count = self.0[4] as usize;
         ensure!((1..=COUNT).contains(&count));
         Ok(count)
@@ -132,22 +144,17 @@ impl Reader {
         stream: &mut RecvStream,
         limit: usize,
     ) -> Result<Option<Bytes>> {
-        loop {
-            if let Some(prefix) = self.0.first_chunk::<4>() {
-                let n = u32::from_be_bytes(*prefix) as usize;
-                ensure!(n <= limit);
-                if self.0.len() >= 4 + n {
-                    self.0.advance(4);
-                    return Ok(Some(self.0.split_to(n).freeze()));
-                }
-            }
-            if !self.read(stream).await? {
-                return Ok(None);
-            }
+        if !self.need(stream, 4).await? {
+            return Ok(None);
         }
+        let n = u32::from_be_bytes(*self.0.first_chunk::<4>().unwrap()) as usize;
+        ensure!(n <= limit);
+        ensure!(self.need(stream, n + 4).await?);
+        self.0.advance(4);
+        Ok(Some(self.0.split_to(n)))
     }
 
     pub(super) fn remaining(self) -> Bytes {
-        self.0.freeze()
+        self.0
     }
 }
