@@ -328,7 +328,7 @@ fn new_directories_are_made_ahead() {
         set_mtime(&t.path(path), 1_600_000_000);
     }
     // What there is, with its mode, owner and group, and whether it has the time
-    // of its source.
+    // of its source or, as a directory that was changed since, a later one.
     let tree = |base: &str| {
         let mut found = Vec::new();
         let mut left = vec![PathBuf::new()];
@@ -339,8 +339,8 @@ fn new_directories_are_made_ahead() {
                 let entries = fs::read_dir(&full).unwrap();
                 left.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
             }
-            let has_time = it.mtime() == 1_600_000_000;
-            found.push((path, it.mode(), it.uid(), it.gid(), has_time));
+            let time = it.mtime().cmp(&1_600_000_000);
+            found.push((path, it.mode(), it.uid(), it.gid(), time));
         }
         found.sort();
         found
