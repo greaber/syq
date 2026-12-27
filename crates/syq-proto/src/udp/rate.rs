@@ -937,6 +937,11 @@ impl Controller {
         self.outage |= now > self.heard_at + 2 * self.round_trip;
     }
 
+    /// When a connection last heard something.
+    pub(super) fn heard_at(&self) -> Time {
+        self.heard_at
+    }
+
     /// Whether no connection has heard anything for `long`.
     pub(super) fn is_silent(&self, now: Time, long: Time) -> bool {
         now >= self.heard_at + long
@@ -1358,7 +1363,7 @@ impl Controller {
         self.up_from = self.measured_rate();
         self.up_tried = self.up_gain_now();
         self.up_best = 0.0;
-        if self.pipe() < 2 * PACKET {
+        if self.inflight < 2 * PACKET {
             // With one packet in a round trip, the next would only leave when this is over, and
             // the copy would never get faster.
             self.next_send = self.next_send.min(now);
@@ -1973,13 +1978,12 @@ mod tests {
 
     #[test]
     fn a_copy_with_one_packet_in_a_round_trip_sends_another_to_get_faster() {
-        // A packet has just left, and the next is due when that has been acknowledged.
-        for (rate, at_once) in [(10.0, true), (30.0, false)] {
-            let mut path = crowded(rate, &[]);
-            let due = SECOND + path.min_round_trip;
-            path.next_send = due;
+        for packets in 0..4 {
+            let mut path = crowded(10.0, &[]);
+            path.inflight = packets * PACKET;
+            path.next_send = SECOND + path.min_round_trip;
             path.go_up(SECOND);
-            assert_eq!(path.next_send, if at_once { SECOND } else { due });
+            assert_eq!(path.next_send == SECOND, packets < 2, "{packets}");
         }
     }
 
