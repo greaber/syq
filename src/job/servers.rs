@@ -1,6 +1,6 @@
 //! How to reach the other side ([`serve`]) on servers, and which of them to ask.
 
-use super::run::guarded;
+use super::run::{guarded, is_id};
 use super::serve::{FAILED, GUARDED, HERE};
 use super::*;
 use crate::conn::{RemoteSpec, SshMultiplexer};
@@ -270,7 +270,7 @@ impl Started {
             code,
             was_reached: answer.is_some(),
             has_failed: id.as_deref() == Some(FAILED),
-            id: id.filter(|id| code == Some(0) && !id.is_empty()),
+            id: id.filter(|id| code == Some(0) && is_id(id)),
         }
     }
 
@@ -306,8 +306,11 @@ pub(crate) fn start(
     let remembered = is_new.then(Remembered::read);
     let (since, mut was_reached) = (Instant::now(), false);
     let mut start = || loop {
-        let mut started = Started::new(ask(was_reached)?);
         let is_news = !was_reached;
+        let mut started = Started::new(match ask(was_reached) {
+            Err(_) if was_reached => (None, Vec::new()),
+            answer => answer?,
+        });
         if was_reached && started.id.is_none() && !started.has_failed {
             // Whatever went wrong now says nothing about the job.
             started.code = None;
@@ -326,10 +329,8 @@ pub(crate) fn start(
         std::thread::sleep(AGAIN);
     };
     let started: Result<Started> = start();
-    let can_have_begun = match &started {
-        Ok(started) => started.id.is_some() || started.has_no_end(),
-        Err(_) => was_reached,
-    };
+    let can_have_begun =
+        (started.as_ref()).is_ok_and(|started| started.id.is_some() || started.has_no_end());
     if is_remembered && can_have_begun {
         // Whoever looked meanwhile may have found no job there yet, and forgotten the server.
         // If this fails, that did not happen, most likely, and the user needs the name of the
@@ -438,4 +439,15 @@ fn change(with: impl FnOnce(&mut Remembered)) -> Result<()> {
     };
     let text: String = now.servers.iter().map(line).collect();
     replace_with(&root.join("servers"), text.as_bytes(), true)
+}
+
+/// Something on the way can hide the exit status.
+#[cfg(test)]
+#[test]
+fn only_the_id_of_a_job_says_that_one_has_begun() {
+    for (says, id) in [("k7wdq\r", Some("k7wdq")), (FAILED, None), ("", None)] {
+        let output = format!("hello\n{HERE}\r\n{says}\n");
+        let started = Started::new((Some(0), output.into_bytes()));
+        assert_eq!(started.id.as_deref(), id, "{says}");
+    }
 }

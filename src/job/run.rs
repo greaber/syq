@@ -148,7 +148,7 @@ pub(super) fn begun(
 ) -> Result<Option<std::result::Result<String, i32>>> {
     let root = root()?;
     let known = start_file(&root, start);
-    let since = Instant::now();
+    let (since, mut has_begun) = (Instant::now(), false);
     while since.elapsed() < LOGIN {
         let Some(Start { id, came }) = read(&known)? else {
             break;
@@ -159,9 +159,15 @@ pub(super) fn begun(
                 errors.write_all(said.as_bytes())?;
                 return Ok(Some(Err(code)));
             }
-            // Whoever started it may be gone by now.
-            None if is_under_way(&Dir(root.join(&id))) => return Ok(Some(Ok(id))),
-            None => std::thread::sleep(Duration::from_millis(100)),
+            None if has_begun => return Ok(Some(Ok(id))),
+            None => {
+                // Whoever started it may be gone by now, so the job tells. If it was just
+                // removed because it has failed, that is written down already.
+                has_begun = is_under_way(&Dir(root.join(&id)));
+                if !has_begun {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
     }
     Ok(None)
@@ -615,7 +621,8 @@ fn is_under_way(dir: &Dir) -> bool {
     // `exec` holds it until the command runs, or cannot.
     // SAFETY: the descriptor is open.
     unsafe { libc::flock(ready.as_raw_fd(), libc::LOCK_SH) };
-    !dir.file("ready.not").exists()
+    // In this order: the job can be removed at any time.
+    !dir.file("ready.not").exists() && dir.file("ready").exists()
 }
 
 /// The word without anything that some login shells change even between quotes. Those of the
