@@ -1364,11 +1364,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 .or_else(|| args.receiver.restricted_grant.clone())
                 .or_else(|| args.receiver.source_directive.clone());
             let mut rsh = parse_rsh(&args.rsh)?;
-            if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
-                bail!(
-                    "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
-                );
-            }
+            ensure_port_reaches_ssh(loc.port, &rsh)?;
             // An --rsh ssh command shares and persists connections like the
             // default ssh, keyed by its options with relative file paths made
             // absolute. A remote-to-remote coordinator's shell was chosen for
@@ -1510,6 +1506,15 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             })
         }
     })
+}
+
+/// Other remote shells have no option for it.
+pub(crate) fn ensure_port_reaches_ssh(port: Option<u16>, rsh: &[String]) -> Result<()> {
+    anyhow::ensure!(
+        port.is_none() || rsh[0].ends_with("ssh"),
+        "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
+    );
+    Ok(())
 }
 
 /// Rsync's `--insecure-links` is local only: it is never sent to the remote
@@ -3277,11 +3282,15 @@ fn no_tcp_route_notice(
     }
 }
 
+/// What a detached copy creates once it is under way.
+fn detached_ready_file() -> Option<std::path::PathBuf> {
+    crate::detached::job_file(crate::jobs::READY, "ready")
+}
+
 fn announce_detached_ready() -> Result<()> {
-    let Some(path) = std::env::var_os("SYQ_INTERNAL_DETACH_READY") else {
+    let Some(path) = detached_ready_file() else {
         return Ok(());
     };
-    let path = std::path::PathBuf::from(path);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -6752,8 +6761,7 @@ fn run_transfer(
     // workers. Let route probes overlap that scan, while preserving the early
     // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
-    let routes_pending =
-        std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none() && !pending_tcp_setups.is_empty();
+    let routes_pending = detached_ready_file().is_none() && !pending_tcp_setups.is_empty();
     let defer_transport_setup =
         defer_destination_mutations && !remote_root_initially_missing && routes_pending;
     drop(planning);

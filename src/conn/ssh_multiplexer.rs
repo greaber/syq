@@ -562,6 +562,13 @@ impl SshMultiplexer {
         }
     }
 
+    /// A connection that is open now, and that others look after.
+    pub(crate) fn open(control: &std::path::Path) -> Self {
+        let mut open = Self::approved(control, None);
+        (open.existing_only, open.session_pool) = (false, false);
+        open
+    }
+
     /// The same login for somebody who may go on for longer than the copy. What becomes of
     /// the login then is up to the copy alone.
     pub(super) fn lent(&self) -> Self {

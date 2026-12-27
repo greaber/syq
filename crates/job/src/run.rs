@@ -42,7 +42,7 @@ impl Run {
         }
         args.push("--".into());
         args.extend(self.command.iter().cloned());
-        let started = start(server, || {
+        let started = start(front.program, server, || {
             front.ask((server, false), &args, |mut command| {
                 let output = command.stderr(Stdio::inherit()).output()?;
                 Ok((output.status.code(), output.stdout))

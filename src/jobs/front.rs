@@ -8,10 +8,14 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, Read as _};
 use std::process::{Child, Command, Stdio};
 
+pub(crate) use serve::HERE;
+
 /// The exit status of a server that does not have the program yet.
 pub(crate) const MISSING: i32 = 125;
-/// The same, if there are no jobs either, so that only `run` needs the program there.
-pub(crate) const NEVER: i32 = 124;
+/// The same if there are no jobs either, so that only `run` needs the program there. This
+/// begins with [`HERE`] like an answer. Nothing else on the way ends like that, as `timeout`
+/// does with 124.
+pub(crate) const NEVER: i32 = 118;
 /// That of an `ssh` that has no connection, or lost it.
 pub(crate) const NO_CONNECTION: i32 = 255;
 /// This machine, which needs no login.
@@ -23,6 +27,10 @@ const AGAIN: Duration = Duration::from_secs(3);
 pub(crate) trait Servers: Sync {
     /// Runs the program there with `args`. It must not ask the user anything if `silent`.
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command>;
+    /// Whether this exit status says that the program has to be put there.
+    fn is_missing(&self, code: Option<i32>) -> bool {
+        code == Some(MISSING)
+    }
     /// Put the program there. This prints nothing where answers go.
     fn install(&self, server: &str, silent: bool) -> Result<()>;
 }
@@ -76,8 +84,9 @@ pub(crate) struct Which {
 
 /// What this program needs to know about itself.
 pub(crate) struct Front<'a> {
-    /// How to run this program's own [`serve::main`], up to its `args`.
-    pub(crate) me: Vec<OsString>,
+    /// How to run this program's own [`serve::main`], up to its `args`, for jobs on this
+    /// machine. Without that, [`LOCAL`] is a server like all others.
+    pub(crate) me: Option<Vec<OsString>>,
     pub(crate) servers: &'a dyn Servers,
     /// What messages begin with.
     pub(crate) program: &'static str,
@@ -101,13 +110,15 @@ impl Front<'_> {
     }
 
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command> {
-        if server != LOCAL {
-            let mut command = self.servers.command(server, args, silent)?;
-            command.stdin(Stdio::null());
-            return Ok(command);
-        }
-        let mut command = Command::new(&self.me[0]);
-        command.args(&self.me[1..]).args(args).stdin(Stdio::null());
+        let mut command = match &self.me {
+            Some(me) if server == LOCAL => {
+                let mut command = Command::new(&me[0]);
+                command.args(&me[1..]).args(args);
+                command
+            }
+            _ => self.servers.command(server, args, silent)?,
+        };
+        command.stdin(Stdio::null());
         Ok(command)
     }
 
@@ -121,8 +132,8 @@ impl Front<'_> {
     ) -> Result<(Option<i32>, T)> {
         let first = run(self.command(server, args, silent)?)?;
         let starts = args.first().is_some_and(|what| what == "run");
-        let is_missing = first.0 == Some(MISSING) || first.0 == Some(NEVER) && starts;
-        if !is_missing || server == LOCAL {
+        let is_missing = self.servers.is_missing(first.0) || first.0 == Some(NEVER) && starts;
+        if !is_missing || server == LOCAL && self.me.is_some() {
             return Ok(first);
         }
         self.servers.install(server, silent)?;
@@ -192,7 +203,7 @@ impl Front<'_> {
                 Ok(())
             })
         })?;
-        if code == Some(NEVER) {
+        if code == Some(NEVER) && answer.came {
             return Ok(Vec::new());
         }
         if code != Some(0) || !answer.came {
@@ -454,7 +465,12 @@ impl Answer {
                 continue;
             };
             greeting.extend_from_slice(&some[..read]);
-            if let Some(answer) = answer_in(greeting) {
+            if let Some((answer, is_as_it_was)) = answer_in(greeting) {
+                // A log that goes on after a new login begins where that many bytes were read.
+                ensure!(
+                    is_as_it_was,
+                    "a terminal on the way changes what the server says. Reach it without one, as ssh -T does"
+                );
                 take(answer)?;
                 before = None;
             }
@@ -472,7 +488,7 @@ impl Answer {
     /// Fails if that is not what the server itself has said.
     fn check(&self, server: &str, code: Option<i32>) -> Result<()> {
         match code {
-            Some(NEVER) => bail!("there are no jobs on {server}"),
+            Some(NEVER) if self.came => bail!("there are no jobs on {server}"),
             Some(NO_CONNECTION) => bail!("no connection to {server}"),
             Some(0) if !self.came => bail!("{server} does not answer"),
             _ => Ok(()),
@@ -507,11 +523,14 @@ fn wait_for_more(output: &impl AsRawFd, prints: bool) -> Result<()> {
     }
 }
 
-/// What comes after [`serve::HERE`]. Before that can be what a login shell says.
-fn answer_in(output: &[u8]) -> Option<&[u8]> {
-    let mut places = output.windows(serve::HERE.len());
-    let at = places.position(|place| place == serve::HERE)?;
-    Some(&output[at + serve::HERE.len()..])
+/// What comes after the line [`HERE`], and whether it comes as it is. Before that can be what a
+/// login shell says. A terminal on the way changes how lines end.
+fn answer_in(output: &[u8]) -> Option<(&[u8], bool)> {
+    let mut places = output.windows(HERE.len());
+    let at = places.position(|place| place == HERE.as_bytes())?;
+    let rest = &output[at + HERE.len()..];
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    Some((&rest[end + 1..], end == 0))
 }
 
 /// What a server says that was asked to start a job.
@@ -525,7 +544,8 @@ pub(crate) struct Started {
 
 impl Started {
     pub(crate) fn new((code, output): (Option<i32>, Vec<u8>)) -> Self {
-        let answer = answer_in(&output);
+        // Of this, a terminal changes nothing that matters. And the job may have begun.
+        let answer = answer_in(&output).map(|(answer, _)| answer);
         let id = String::from_utf8_lossy(answer.unwrap_or_default());
         let id = Some(id.trim().to_owned());
         Self {
@@ -544,7 +564,9 @@ impl Started {
 
 /// Have `server` start a job. `ask` returns the exit status, and what came. The server is
 /// on the list before that, so that the job can be found even if the answer gets lost.
+/// Messages begin with `program`.
 pub(crate) fn start(
+    program: &str,
     server: &str,
     ask: impl FnOnce() -> Result<(Option<i32>, Vec<u8>)>,
 ) -> Result<Started> {
@@ -552,7 +574,7 @@ pub(crate) fn start(
         // As with a home directory that is read-only. The user still gets the name of the job.
         let _ = writeln!(
             io::stderr(),
-            "{server} is not on the list of servers: {error:#}"
+            "{program}: cannot remember {server}, so name it to list its jobs: {error:#}"
         );
     }
     let started = Started::new(ask()?);
@@ -604,12 +626,11 @@ impl Remembered {
 
 /// This makes a new file every time, so that nobody forgets the server who looked before.
 fn remember(server: &str, has_answered: bool) -> Result<()> {
-    let change = change(|now| {
+    change(|now| {
         let known = now.servers.entry(server.to_owned()).or_default();
         *known |= has_answered;
         now.file = None;
-    });
-    change.context("remember the server")
+    })
 }
 
 /// Several can do that at once, and nobody ever sees half of the list.

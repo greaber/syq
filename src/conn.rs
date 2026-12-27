@@ -3967,6 +3967,16 @@ impl RemoteSpec {
             })
     }
 
+    /// A login that runs this over a connection that is open. If that ends
+    /// meanwhile, ssh makes one of its own, which ends with the command.
+    /// None if there was none.
+    pub(crate) fn on_open_connection(&self, remote_command: &str) -> Option<Command> {
+        self.ssh_multiplexer.as_ref()?;
+        let mut login = self.ssh_command(SshConnection::Worker, false);
+        login.arg(remote_command);
+        Some(login)
+    }
+
     /// Start a coordinator on this local connection's selected master. Its
     /// rebuilt remote command does not inherit the local persistence domain.
     /// Without a master, it has a login of its own, `separate`.

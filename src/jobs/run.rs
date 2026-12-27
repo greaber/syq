@@ -14,9 +14,6 @@ use std::time::Instant;
 
 /// If a login takes longer than this, it hangs.
 const LOGIN: Duration = Duration::from_secs(30);
-/// What tells the runner its command. Arguments could be read by everybody on the machine
-/// for as long as the job runs.
-const COMMAND: &str = "JOB_COMMAND";
 /// How a command ends that was told to.
 const TOLD_TO_END: i32 = 128 + libc::SIGTERM;
 
@@ -24,11 +21,12 @@ const TOLD_TO_END: i32 = 128 + libc::SIGTERM;
 #[derive(Clone, Debug, Default)]
 pub(super) struct Order {
     pub(super) name: Option<String>,
-    /// Where, rather than in the home directory.
+    /// Where, rather than in the usual place.
     pub(super) directory: Option<PathBuf>,
     /// The command itself says when it is under way ([`READY`]), and does so within this
-    /// time or never. Otherwise it runs in the environment of a login, and is under way once
-    /// it runs at all.
+    /// time or never. It runs where it was started, with that environment. Otherwise it runs
+    /// in the home directory, in the environment of a login, and is under way once it runs
+    /// at all.
     pub(super) says_ready: Option<Duration>,
     /// The command reads the input of whoever starts it.
     pub(super) takes_input: bool,
@@ -139,6 +137,8 @@ fn fill(dir: &Dir, order: &Order) -> Result<File> {
         return Err(io::Error::last_os_error()).context("lock the job");
     }
     create("log")?;
+    let words = order.command.iter().map(|word| word.as_bytes());
+    create("command")?.write_all(&words.collect::<Vec<_>>().join(&0))?;
     // Room to say how it ended, even if the job itself fills the disk.
     create("result.new")?.write_all(&[b' '; 256])?;
     let control = CString::new(dir.file("control").as_os_str().as_bytes())?;
@@ -162,6 +162,7 @@ fn fill(dir: &Dir, order: &Order) -> Result<File> {
 fn spawn_runner(me: &Me, order: &Order, dir: &Dir, lock: &File) -> Result<Child> {
     let directory = match &order.directory {
         Some(directory) => directory.clone(),
+        None if order.says_ready.is_some() => std::env::current_dir()?,
         None => home()?,
     };
     let lock = lock.as_raw_fd();
@@ -172,7 +173,6 @@ fn spawn_runner(me: &Me, order: &Order, dir: &Dir, lock: &File) -> Result<Child>
         // What people run when they log in can go elsewhere.
         runner.arg(directory);
     }
-    runner.env(COMMAND, encoded(&order.command));
     let log = OpenOptions::new().append(true).open(dir.file("log"))?;
     runner.stdout(log.try_clone()?).stderr(log);
     runner.stdin(if order.takes_input {
@@ -232,8 +232,6 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     let dir = Dir(dir.to_owned());
     // As long as this process is there, and no longer.
     inherit(lock.parse()?, false).context("keep the lock")?;
-    let command = std::env::var_os(COMMAND).context("there is no command")?;
-    let command = decoded(command.as_bytes())?;
     let mut control = OpenOptions::new();
     // As it could write, too, it never sees an end.
     let mut control = control.read(true).write(true).open(dir.file("control"))?;
@@ -250,14 +248,14 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     // If this does not work here, better no job than one that nobody can stop.
     processes::members(session)?;
     let mut child = match directory {
-        Some(directory) => in_login(me, directory, &command),
+        Some(directory) => in_login(me, &dir, directory),
         None => {
+            let command = take_command(&dir.0)?;
             let mut child = Command::new(&command[0]);
             child.args(&command[1..]);
             child
         }
     };
-    child.env_remove(COMMAND);
     child.env(STATUS, dir.file("status.json"));
     child.env(READY, dir.file("ready"));
     // A command that signals its own group, as many scripts do at the end, does not mean
@@ -315,8 +313,20 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     )
 }
 
+/// What [`fill`] has written down. Nobody else needs it. As an argument, everybody on the
+/// machine could read it, and there is a limit to the length of those.
+fn take_command(job: &Path) -> Result<Vec<OsString>> {
+    let file = job.join("command");
+    let words = fs::read(&file).context("read the command")?;
+    fs::remove_file(&file)?;
+    let words = words.split(|byte| *byte == 0);
+    Ok(words
+        .map(|word| OsStr::from_bytes(word).to_owned())
+        .collect())
+}
+
 /// The command as it runs in the environment that people find when they log in.
-fn in_login(me: &Me, directory: &OsStr, command: &[OsString]) -> Command {
+fn in_login(me: &Me, dir: &Dir, directory: &OsStr) -> Command {
     let shell = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute());
     let shell = shell.unwrap_or_else(|| "/bin/sh".into());
     let mut line = OsString::from("exec");
@@ -324,9 +334,11 @@ fn in_login(me: &Me, directory: &OsStr, command: &[OsString]) -> Command {
         line.push(" ");
         line.push(quoted(word));
     }
-    // Every shell has other ideas of what is special in the words of a command.
-    line.push(" exec ");
-    line.push(encoded(&[&[directory.to_owned()], command].concat()));
+    line.push(" exec");
+    for word in [dir.0.as_os_str(), directory] {
+        line.push(" ");
+        line.push(quoted(guarded(word).as_ref()));
+    }
     // All shells take this for a login. Not all allow `-l` beside `-c`.
     let mut name = OsString::from("-");
     name.push(Path::new(&shell).file_name().unwrap_or(&shell));
@@ -414,10 +426,10 @@ pub(super) fn cancel(dir: &Dir) -> Result<bool> {
     Ok(did_run)
 }
 
-/// Become what these `words` say: a directory, and the command to run there. This is in the
-/// environment of a login. [`start`] waits until the command runs.
-pub(super) fn exec(words: &[OsString]) -> Result<std::convert::Infallible> {
-    let (directory, command) = words.split_first().context("there is no directory")?;
+/// Become the command of the `job`, in this directory. This is in the environment of a login.
+/// [`start`] waits until the command runs.
+pub(super) fn exec(job: &Path, directory: &OsStr) -> Result<std::convert::Infallible> {
+    let command = take_command(job)?;
     let name = command.first().context("there is no command to run")?;
     let ready = std::env::var_os(READY).map(PathBuf::from);
     let mut ready = ready.context("this was not started as a job")?;
@@ -454,23 +466,39 @@ fn is_under_way(dir: &Dir) -> bool {
     !dir.file("ready.not").exists()
 }
 
-/// Letters and digits that stand for `words`, and mean nothing special to anybody.
-pub(crate) fn encoded(words: &[OsString]) -> String {
-    let digits = |byte: &u8| format!("{byte:02x}");
-    let words = words.iter();
-    let words = words.map(|word| word.as_bytes().iter().map(digits).collect::<String>() + "x");
-    words.collect()
+/// The word without anything that some login shells change even between quotes. Those of the
+/// server's side come like that ([`unguarded`]).
+pub(crate) fn guarded(word: &OsStr) -> String {
+    use std::fmt::Write as _;
+    let mut guarded = String::new();
+    for part in word.as_bytes().utf8_chunks() {
+        for ch in part.valid().chars() {
+            match ch {
+                '%' | '\'' | '\\' | '!' | '\0'..='\x1f' => {
+                    let _ = write!(guarded, "%{:02x}", u32::from(ch));
+                }
+                ch => guarded.push(ch),
+            }
+        }
+        for byte in part.invalid() {
+            let _ = write!(guarded, "%{byte:02x}");
+        }
+    }
+    guarded
 }
 
-pub(crate) fn decoded(text: &[u8]) -> Result<Vec<OsString>> {
-    let text = std::str::from_utf8(text)?;
-    let text = text.strip_suffix('x').context("nothing to run")?;
-    let word = |word: &str| {
-        let byte = |at| u8::from_str_radix(word.get(at..at + 2).unwrap_or("?"), 16);
-        let bytes = (0..word.len()).step_by(2).map(byte);
-        Ok(OsString::from_vec(bytes.collect::<Result<_, _>>()?))
-    };
-    text.split('x').map(word).collect()
+pub(crate) fn unguarded(word: &OsStr) -> Result<OsString> {
+    let mut parts = word.as_bytes().split(|byte| *byte == b'%');
+    let mut bytes = parts.next().unwrap_or_default().to_vec();
+    for part in parts {
+        let digits = part
+            .get(..2)
+            .and_then(|digits| std::str::from_utf8(digits).ok());
+        let byte = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        bytes.push(byte.context("a word came in a way that this version does not know")?);
+        bytes.extend(&part[2..]);
+    }
+    Ok(OsString::from_vec(bytes))
 }
 
 /// For any shell that people log in with, if there is no `!` and no line break in it.

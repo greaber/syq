@@ -2427,7 +2427,7 @@ if rebuild_output=$(rebuild_detached); then
     exit 1
 fi
 case "$rebuild_output" in
-    *'syq: started on '*) printf '%s\n' "$rebuild_output" >&2; exit 1 ;;
+    *'syq: started as job '*) printf '%s\n' "$rebuild_output" >&2; exit 1 ;;
     *'runs another syq build; run the copy again, which updates it first'*) ;;
     *) printf '%s\n' "$rebuild_output" >&2; exit 1 ;;
 esac
@@ -2436,7 +2436,7 @@ rebuild_output=$(rebuild_detached) || {
     exit 1
 }
 case "$rebuild_output" in
-    *'syq: started on '*) ;;
+    *'syq: started as job '*) ;;
     *) printf '%s\n' "$rebuild_output" >&2; exit 1 ;;
 esac
 rebuild_deadline=$(($(date +%s) + 60))

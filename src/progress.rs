@@ -18,6 +18,8 @@ pub struct Progress {
     pub(crate) tuning_history: std::sync::OnceLock<crate::tune::history::Recorder>,
     pub(crate) observations: crate::transfer_observations::Observations,
     pub enabled: bool,
+    /// Where to say how far this is, if it runs as a job.
+    job_status: Option<std::path::PathBuf>,
     /// Explicit --progress retains the final frame even for very short jobs.
     forced: bool,
     pub(crate) retry_hint: bool,
@@ -139,6 +141,8 @@ impl Drop for CopyingInterval<'_> {
 struct TermState {
     samples: VecDeque<(Instant, u64)>,
     last_results: Option<Instant>,
+    /// When a job last said how far it is.
+    last_status: Option<Instant>,
     last_observation: Option<Instant>,
     observation: Option<crate::transfer_observations::Interval>,
 }
@@ -310,9 +314,11 @@ impl Progress {
             transfer_finished: AtomicBool::new(false),
             clock: Default::default(),
             copy_last_ns: AtomicU64::new(0),
+            job_status: crate::detached::job_file(crate::jobs::STATUS, "status.json"),
             term: Mutex::new(TermState {
                 samples: VecDeque::from([(Instant::now(), 0)]),
                 last_results: None,
+                last_status: None,
                 last_observation: None,
                 observation: None,
             }),
@@ -678,6 +684,25 @@ impl Progress {
                 });
             }
         }
+        if let Some(file) = &self.job_status {
+            let is_due = |last| now.duration_since(last) >= Duration::from_secs(1);
+            if status.is_some() || t.last_status.is_none_or(is_due) {
+                t.last_status = Some(now);
+                let left = eta.map(|eta| format!(", {} left", hms(eta)));
+                // It has ended, or still looks for files.
+                let is_still = status.is_some() || done == 0;
+                let status = crate::jobs::Status {
+                    done,
+                    total: if scan_done { total } else { 0 },
+                    note: match is_still {
+                        true => String::new(),
+                        false => format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
+                    },
+                };
+                // Whoever looks at the job misses that. The copy does not.
+                let _ = crate::jobs::replace(file, &status);
+            }
+        }
         // Do not flash a bar on short jobs. Still sample automation and
         // tuning from the first tick and never wait for the display threshold.
         if !self.enabled
@@ -812,7 +837,11 @@ impl Progress {
     pub fn spawn_ticker(self: &Arc<Self>) -> Option<ProgressTicker> {
         // A results stream needs the ticker too: sampled progress records
         // are emitted from render() even when stderr is not a terminal.
-        if !self.enabled && self.results.get().is_none() && !self.observations.enabled.load(Relaxed)
+        // So does a job, which shows how far it is.
+        if !self.enabled
+            && self.results.get().is_none()
+            && !self.observations.enabled.load(Relaxed)
+            && self.job_status.is_none()
         {
             return None;
         }

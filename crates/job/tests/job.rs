@@ -154,7 +154,7 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     // To look for jobs puts nothing on a server that never had any.
     assert_eq!(lab.job(&["list", "one"]), "");
     assert!(!lab.path("one/.local").exists());
-    let words = ["it's", "a\\b $HOME! \"q\" *", "two\nlines", ""];
+    let words = ["it's 100%25 é", "a\\b $HOME! \"q\" *", "two\nlines", ""];
     let mut run = vec![
         "run",
         "one",
@@ -170,11 +170,11 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(3));
     assert_eq!(
         lab.job(&["log", &job]),
-        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+        "it's 100%25 é|a\\b $HOME! \"q\" *|two\nlines||"
     );
     assert_eq!(
         lab.job(&["log", "-f", &job]),
-        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+        "it's 100%25 é|a\\b $HOME! \"q\" *|two\nlines||"
     );
 
     std::fs::create_dir(lab.path("two/x y")).unwrap();
@@ -259,8 +259,8 @@ fn cancelling_stops_all_that_the_command_has_started() {
     // The second child is in a group of its own, as those of `timeout` are.
     let job = lab.run(
         "sleep 60 & echo $! > child
-        perl -e 'setpgrp; exec \"sleep\", 60' & echo $! > other
-        perl -MPOSIX=setsid -e 'setsid; exec \"sleep\", 60' & echo $! > daemon
+        perl -e 'setpgrp; $| = 1; print \"$$\\n\"; exec \"sleep\", 60' > other &
+        perl -MPOSIX=setsid -e 'setsid; $| = 1; print \"$$\\n\"; exec \"sleep\", 60' > daemon &
         echo $$ > parent; wait",
     );
     lab.has_begun(&["child", "other", "daemon", "parent"]);
@@ -332,6 +332,38 @@ fn a_job_that_cannot_be_read_is_not_over() {
     std::fs::write(&file, known).unwrap();
     assert_eq!(lab.state(&job), "running");
     lab.job(&["cancel", &job]);
+}
+
+/// It has ten seconds.
+#[test]
+fn what_does_not_stop_by_itself_is_killed() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run(
+        "trap '' TERM; (while :; do sleep 0.1; done) & echo $! > child; echo $$ > parent; wait",
+    );
+    lab.has_begun(&["child", "parent"]);
+    lab.job(&["cancel", &job]);
+    assert_eq!(lab.state(&job), "cancelled");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 9));
+    for file in ["one/parent", "one/child"] {
+        assert!(!is_alive(&lab.path(file)), "{file}");
+    }
+}
+
+/// The list of servers only saves typing.
+#[test]
+fn a_job_starts_if_its_server_cannot_be_remembered() {
+    let lab = Lab::new(&["one"]);
+    // Nothing can be written there, as a file is in the way.
+    std::fs::write(lab.path("laptop/.local"), "").unwrap();
+    let output = lab.output(&["run", "one", "--", "true"]);
+    let errors = text(&output.stderr);
+    assert!(
+        errors.contains("job: cannot remember one, so name it"),
+        "{errors}"
+    );
+    let job = text(&output.stdout);
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
 }
 
 /// Many scripts end with that. They mean what they have started, and not the job itself.
@@ -640,6 +672,50 @@ fn a_server_that_only_greets_is_no_success() {
     }
 }
 
+/// Neither a terminal on the way nor a time limit is mistaken for something else. A job that
+/// has begun is named, as somebody would start it again.
+#[test]
+fn what_is_on_the_way_does_not_hide_a_job() {
+    let lab = Lab::new(&["one"]);
+    let wrap = |last: &str| {
+        let ssh = format!(
+            "#!/bin/sh\nsaid=$(mktemp); \"${{0%/*}}/real\" \"$@\" > \"$said\"; code=$?\n{last}\n"
+        );
+        let mut write = Command::new("/bin/sh");
+        write.args([
+            "-c",
+            "[ -e real ] || mv ssh real; cat > new; chmod 700 new; mv new ssh",
+        ]);
+        let mut write = write
+            .current_dir(lab.path("bin"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ssh.as_bytes())
+            .unwrap();
+        assert!(write.wait().unwrap().success());
+    };
+    wrap("sed \"s/\\$/$(printf '\\r')/\" \"$said\"; rm \"$said\"; exit $code");
+    let job = lab.run("exit 6");
+    for args in [&["wait"][..], &["log", "-f"], &["log"]] {
+        let output = lab.output(&[args, &[&job]].concat());
+        let errors = text(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains("a terminal on the way"),
+            "{errors}"
+        );
+    }
+    wrap("cat \"$said\"; rm \"$said\"; exit 124");
+    let output = lab.output(&["list"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    wrap("cat \"$said\"; rm \"$said\"; exit $code");
+    assert_eq!(lab.state(&job), "failed");
+}
+
 /// Not even if the job says nothing more for an hour.
 #[test]
 #[cfg(target_os = "linux")]
@@ -667,19 +743,23 @@ fn following_ends_once_nobody_reads() {
 #[test]
 fn a_command_can_say_itself_when_it_is_under_way() {
     let lab = Lab::new(&[]);
+    std::fs::create_dir(lab.path("laptop/there")).unwrap();
     let start = |options: &[&str], script: &str| {
         let mut command = lab.command(&["--here", "run", "--ready"]);
         command.args(options).args(["--", "sh", "-c", script]);
+        // Not in the home directory, as a server can begin elsewhere.
+        command.current_dir(lab.path("laptop/there"));
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         // One that passes nothing on can have ended already.
         let _ = child.stdin.take().unwrap().write_all(b"a key");
         child.wait_with_output().unwrap()
     };
-    let read = |name: &str| std::fs::read_to_string(lab.path("laptop").join(name)).unwrap();
-    let script = "cat > got; touch \"$JOB_READY\"";
+    let read = |name: &str| std::fs::read_to_string(lab.path("laptop/there").join(name)).unwrap();
+    // Nearly as long as one argument can be.
+    let script = format!("cat > got; touch \"$JOB_READY\" # {}", "x".repeat(130_000));
     for (options, got) in [(&["20", "--input"][..], "a key"), (&["20"], "")] {
-        let output = start(options, script);
+        let output = start(options, &script);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(read("got"), got, "{options:?}");
     }
@@ -691,7 +771,7 @@ fn a_command_can_say_itself_when_it_is_under_way() {
         errors.contains("so far") && errors.contains("was not under way after 1 s"),
         "{errors}"
     );
-    for file in ["laptop/parent", "laptop/child"] {
+    for file in ["laptop/there/parent", "laptop/there/child"] {
         assert!(!is_alive(&lab.path(file)), "{file}");
     }
     // If it ends before that, whoever has started it learns how.

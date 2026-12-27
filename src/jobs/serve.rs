@@ -6,13 +6,19 @@ use anyhow::bail;
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
 
-/// What every answer begins with. Login shells can say something before that.
-pub(super) const HERE: &[u8] = b"job-answers-here\n";
+/// The line that every answer begins with. Login shells can say something before that.
+pub(crate) const HERE: &str = "job-answers-here";
 
 /// `me` runs this again, up to these `args`. Returns the exit status.
 pub(crate) fn main(me: &[OsString], args: &[OsString]) -> Result<i32> {
     let mut out = io::stdout().lock();
     unless_gone(answer(me, args, &mut out))
+}
+
+/// The same for `args` that came through a login shell ([`run::guarded`]).
+pub(crate) fn guarded(me: &[OsString], args: &[OsString]) -> Result<i32> {
+    let args = args.iter().map(|arg| run::unguarded(arg));
+    main(me, &args.collect::<Result<Vec<_>>>()?)
 }
 
 fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i32> {
@@ -21,7 +27,7 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
     let texts: Vec<_> = texts.iter().map(|text| &**text).collect();
     let what = &*what.to_string_lossy();
     if !matches!(what, "runner" | "exec") {
-        out.write_all(HERE)?;
+        writeln!(out, "{HERE}")?;
         out.flush()?;
     }
     match (what, &texts[..]) {
@@ -37,8 +43,9 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         ("runner", [_, lock, ..]) => {
             run::runner(me, Path::new(&args[0]), lock, args.get(2).map(|arg| &**arg))?;
         }
-        ("exec", [command]) => {
-            let Err(error) = run::exec(&run::decoded(command.as_bytes())?);
+        ("exec", [_, _]) => {
+            let (job, directory) = (run::unguarded(&args[0])?, run::unguarded(&args[1])?);
+            let Err(error) = run::exec(Path::new(&job), &directory);
             let _ = writeln!(io::stderr(), "{error:#}");
             return Ok(127);
         }
