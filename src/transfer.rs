@@ -4179,7 +4179,9 @@ fn run_transfer(
         devices: args.devices,
         checksum: args.checksum,
         hash_or_copy: args.hash_or_copy && !args.checksum,
-        size_only: args.copy_policy.compare == crate::cli::CopyCompare::Size,
+        // An interrupted copy can leave a file in place that has its full size already and
+        // only part of its contents.
+        size_only: args.copy_policy.compare == crate::cli::CopyCompare::Size && !args.inplace,
         precise_mtime: !matches!(args.native.placement, Placement::Rsync),
         two_second_mtimes: Default::default(),
         symlink_times: AtomicBool::new(true),

@@ -578,8 +578,11 @@ and which recovery entries need inspection.
 
 With `--compare metadata` (the default), syq skips files whose size and
 modification time match. Use `--compare size` to skip regular files of equal
-size even if their timestamps or contents differ. To detect edits that preserve
-both size and time, select a digest:
+size even if their timestamps or contents differ. With
+[`--in-place`](#in-place-writes), it skips them only if their modification time
+matches too, because an interrupted copy can leave a file that has its full size
+but not all its contents. To detect edits that preserve both size and time, select
+a digest:
 
 ```sh
 syq cp --compare hash --srcs-in project --into backup

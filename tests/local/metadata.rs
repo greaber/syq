@@ -3238,6 +3238,30 @@ fn size_match_repairs_mtime_without_replacing_contents() {
     }
 }
 
+/// An interrupted copy can leave a file in place that has its full size and only part of
+/// its contents. So its size alone is no match there.
+#[test]
+fn a_size_match_needs_the_time_too_in_place() {
+    let t = Tmp::new();
+    let (src, dst) = (t.path("src"), t.path("dst"));
+    let (time, other) = (1_700_000_000, 1_600_000_000);
+    write(&src, b"whole");
+    set_mtime(&src, time);
+    for (place, found, is_copied) in [
+        (Some("--in-place=new"), other, true),
+        (Some("--in-place=update"), other, true),
+        (Some("--in-place=update"), time, false),
+        (None, other, false),
+    ] {
+        write(&dst, b"who\0\0");
+        set_mtime(&dst, found);
+        let mut syq = Command::new(env!("CARGO_BIN_EXE_syq"));
+        syq.args(["cp", "-q", "--compare=size"]).args(place);
+        assert_output_ok(&syq.arg(&src).arg("--as").arg(&dst).run().unwrap());
+        assert_eq!(read(&dst) == b"whole", is_copied, "{place:?} {found}");
+    }
+}
+
 #[test]
 fn matching_contents_still_take_an_exact_mapping_mtime() {
     let t = Tmp::new();
