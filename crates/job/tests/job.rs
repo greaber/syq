@@ -15,6 +15,7 @@ struct Lab {
 
 /// Knows the servers that have a home directory. `down/NAME` cuts all its connections.
 const SSH: &str = r#"#!/bin/sh
+echo "Welcome to a shell that talks"
 while [ "$1" != -- ]; do shift; done
 server=$2; line=$3; lab=${HOME%/*}
 echo "$server" >> "$lab/logins"
@@ -87,6 +88,25 @@ impl Lab {
         text(&output.stdout)
     }
 
+    /// Start this on the server `one`.
+    fn run(&self, script: &str) -> String {
+        self.job(&["run", "one", "--", "sh", "-c", script])
+    }
+
+    /// Say that `files` there have to hold the number of a process, and wait for that.
+    fn has_begun(&self, files: &[&str]) {
+        for file in files {
+            let file = self.path("one").join(file);
+            let is_there = || std::fs::read(&file).is_ok_and(|text| text.ends_with(b"\n"));
+            self.until("it began", is_there);
+        }
+    }
+
+    fn signal(&self, file: &str, signal: libc::c_int) {
+        let id = text(&std::fs::read(self.path("one").join(file)).unwrap());
+        assert_eq!(unsafe { libc::kill(id.parse().unwrap(), signal) }, 0);
+    }
+
     fn list(&self) -> Vec<serde_json::Value> {
         let list = self.job(&["list", "--json"]);
         list.lines()
@@ -116,7 +136,7 @@ impl Lab {
     }
 }
 
-/// The numbers of processes that a job's command has written to a file.
+/// The process whose number a job's command has written to this file.
 fn is_alive(file: &Path) -> bool {
     let id: i32 = text(&std::fs::read(file).unwrap()).parse().unwrap();
     // One that nobody waits for any more is still there on some systems.
@@ -131,7 +151,10 @@ fn is_alive(file: &Path) -> bool {
 fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     let lab = Lab::new(&["one", "two"]);
     assert_eq!(lab.job(&["list"]), "");
-    let words = ["it's", "a\\b $HOME \"q\" *", ""];
+    // To look for jobs puts nothing on a server that never had any.
+    assert_eq!(lab.job(&["list", "one"]), "");
+    assert!(!lab.path("one/.local").exists());
+    let words = ["it's", "a\\b $HOME! \"q\" *", "two\nlines", ""];
     let mut run = vec![
         "run",
         "one",
@@ -145,8 +168,14 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     let job = lab.job(&run);
     assert!(job.starts_with("one:"), "{job}");
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(3));
-    assert_eq!(lab.job(&["log", &job]), "it's|a\\b $HOME \"q\" *||");
-    assert_eq!(lab.job(&["log", "-f", &job]), "it's|a\\b $HOME \"q\" *||");
+    assert_eq!(
+        lab.job(&["log", &job]),
+        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+    );
+    assert_eq!(
+        lab.job(&["log", "-f", &job]),
+        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+    );
 
     std::fs::create_dir(lab.path("two/x y")).unwrap();
     let other = lab.job(&["run", "--name", "where", "-C", "x y", "two", "--", "pwd"]);
@@ -177,6 +206,9 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
 fn a_command_that_cannot_run_leaves_no_job() {
     let lab = Lab::new(&["one"]);
     std::fs::write(lab.path("one/no-program"), "").unwrap();
+    std::fs::write(lab.path("one/no-interpreter"), "#!/no/such/shell\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(lab.path("one/no-interpreter"), mode).unwrap();
     for (args, why) in [
         (
             &["run", "one", "--", "no-such-command"][..],
@@ -184,7 +216,11 @@ fn a_command_that_cannot_run_leaves_no_job() {
         ),
         (
             &["run", "one", "--", "./no-program"],
-            "./no-program: command not found",
+            "run ./no-program: Permission denied",
+        ),
+        (
+            &["run", "one", "--", "./no-interpreter"],
+            "run ./no-interpreter: No such file",
         ),
         (
             &["run", "-C", "nowhere", "one", "--", "true"],
@@ -206,24 +242,33 @@ fn a_command_that_cannot_run_leaves_no_job() {
             "{args:?}: {errors}"
         );
     }
+    // The server that nobody knows is on the list, as a job could have begun there before the
+    // connection was lost. It does not hold up the list of all others for good.
+    let output = lab.output(&["list"]);
+    let errors = text(&output.stderr);
+    assert!(
+        output.status.code() == Some(1) && errors.contains("none never answered"),
+        "{errors}"
+    );
     assert!(lab.list().is_empty());
-    // It does not hold up the list of all others for good.
-    let servers = std::fs::read_to_string(lab.path("laptop/.local/state/jobs/servers"));
-    assert!(!servers.unwrap().contains("none"));
 }
 
 #[test]
 fn cancelling_stops_all_that_the_command_has_started() {
     let lab = Lab::new(&["one"]);
-    let script = "sleep 60 & echo $! > child; echo $$ > parent; wait";
-    let job = lab.job(&["run", "one", "--", "sh", "-c", script]);
-    lab.until("both began", || lab.path("one/parent").exists());
+    // The second child is in a group of its own, as those of `timeout` are.
+    let job = lab.run(
+        "sleep 60 & echo $! > child
+        perl -e 'setpgrp; exec \"sleep\", 60' & echo $! > other
+        echo $$ > parent; wait",
+    );
+    lab.has_begun(&["child", "other", "parent"]);
     assert_eq!(lab.state(&job), "running");
     let output = lab.output(&["remove", &job]);
     assert!(text(&output.stderr).contains("still runs"), "{output:?}");
     lab.job(&["cancel", &job]);
     assert_eq!(lab.state(&job), "cancelled");
-    for file in ["one/parent", "one/child"] {
+    for file in ["one/parent", "one/child", "one/other"] {
         assert!(!is_alive(&lab.path(file)), "{file}");
     }
     // Whoever does it again gets what they want.
@@ -231,57 +276,87 @@ fn cancelling_stops_all_that_the_command_has_started() {
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
 }
 
+/// Many tidy up then, and end as if all was well.
+#[test]
+fn a_cancelled_job_never_looks_as_if_it_had_done_its_work() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run("trap 'exit 0' TERM; echo $$ > it; while :; do sleep 0.1; done");
+    lab.has_begun(&["it"]);
+    lab.job(&["cancel", &job]);
+    assert_eq!(lab.state(&job), "cancelled");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
+}
+
+#[test]
+fn a_job_goes_on_until_what_it_has_left_in_the_background_has_ended() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run(
+        "(while [ ! -e go ]; do sleep 0.05; done; echo last) & echo $! > it
+        echo first; exit 4",
+    );
+    lab.has_begun(&["it"]);
+    lab.until("it said so", || lab.job(&["log", &job]) == "first");
+    // Its own process has had the time to see that the command has ended.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(lab.state(&job), "running");
+    std::fs::write(lab.path("one/go"), "").unwrap();
+    assert_eq!(lab.job(&["log", "-f", &job]), "first\nlast");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(4));
+
+    // A daemon is not part of it, and goes on.
+    let job = lab.run(
+        "perl -MPOSIX=setsid -e 'fork and exit; setsid; $| = 1; print \"$$\\n\";
+            exec \"sleep\", 60' > daemon",
+    );
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
+    lab.has_begun(&["daemon"]);
+    assert!(is_alive(&lab.path("one/daemon")));
+    lab.job(&["remove", &job]);
+    lab.signal("daemon", libc::SIGKILL);
+}
+
 #[test]
 fn a_job_whose_own_process_was_killed_is_seen_and_stopped() {
     let lab = Lab::new(&["one"]);
-    let job = lab.job(&[
-        "run",
-        "one",
-        "--",
-        "sh",
-        "-c",
-        "echo $PPID > runner; echo $$ > it; exec sleep 60",
-    ]);
-    lab.until("it began", || lab.path("one/it").exists());
-    let kill = |file: &str| {
-        let id: i32 = text(&std::fs::read(lab.path(file)).unwrap())
-            .parse()
-            .unwrap();
-        assert_eq!(unsafe { libc::kill(id, libc::SIGKILL) }, 0);
-    };
-    kill("one/runner");
+    let script = "echo $PPID > runner; echo $$ > it; exec sleep 60";
+    let job = lab.run(script);
+    lab.has_begun(&["runner", "it"]);
+    lab.signal("runner", libc::SIGKILL);
     lab.until("it was killed", || !is_alive(&lab.path("one/runner")));
     assert_eq!(lab.state(&job), "running");
     lab.job(&["cancel", &job]);
     assert_eq!(lab.state(&job), "cancelled");
     assert!(!is_alive(&lab.path("one/it")));
 
-    // As if the machine had restarted.
-    let job = lab.job(&[
-        "run",
-        "one",
-        "--",
-        "sh",
-        "-c",
-        "echo $PPID > runner; echo $$ > it; exec sleep 60",
-    ]);
-    lab.until("another one", || is_alive(&lab.path("one/it")));
-    kill("one/runner");
-    kill("one/it");
-    lab.until("nothing holds it", || lab.state(&job) == "lost");
-    let output = lab.output(&["wait", &job]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        text(&output.stderr).contains("without saying how"),
-        "{output:?}"
-    );
+    // As if the machine had lost its power, and as if it had shut down.
+    for (signal, files) in [
+        (libc::SIGKILL, &["runner", "it"][..]),
+        (libc::SIGTERM, &["runner"]),
+    ] {
+        for file in ["one/runner", "one/it"] {
+            std::fs::remove_file(lab.path(file)).unwrap();
+        }
+        let job = lab.run(script);
+        lab.has_begun(&["runner", "it"]);
+        for file in files {
+            lab.signal(file, signal);
+        }
+        lab.until("nothing holds it", || lab.state(&job) == "lost");
+        assert!(!is_alive(&lab.path("one/it")));
+        let output = lab.output(&["wait", &job]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            text(&output.stderr).contains("without saying how"),
+            "{output:?}"
+        );
+    }
 }
 
 #[test]
 fn watching_goes_on_after_the_connection_was_lost() {
     let lab = Lab::new(&["one"]);
     let script = "for i in 1 2 3 4 5 6 7 8 9; do echo $i; sleep 0.3; done; exit 5";
-    let job = lab.job(&["run", "one", "--", "sh", "-c", script]);
+    let job = lab.run(script);
     let watch = |args: &[&str]| {
         let mut command = lab.command(args);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -333,8 +408,9 @@ fn old_jobs_are_forgotten_and_others_are_not() {
     let old = lab.job(&["run", "one", "--", "true"]);
     let recent = lab.job(&["run", "one", "--", "true"]);
     let foreign = lab.job(&["run", "one", "--", "true"]);
+    let lost = lab.job(&["run", "one", "--", "true"]);
     let running = lab.job(&["run", "one", "--", "sleep", "60"]);
-    for job in [&old, &recent, &foreign] {
+    for job in [&old, &recent, &foreign, &lost] {
         assert_eq!(lab.output(&["wait", job]).status.code(), Some(0));
     }
     let change = |job: &str, file: &str, with: &dyn Fn(&mut serde_json::Value)| {
@@ -355,10 +431,27 @@ fn old_jobs_are_forgotten_and_others_are_not() {
         value["host"] = "elsewhere".into();
         days(value, "began", 100);
     });
-    std::fs::remove_file(lab.directory(&foreign).join("result.json")).unwrap();
-    let states = [&old, &recent, &foreign, &running].map(|job| lab.state(job));
-    assert_eq!(states, ["gone", "done", "unknown", "running"]);
-    assert!(lab.job(&["list"]).contains("runs on elsewhere"));
+    change(&lost, "job.json", &|value| days(value, "began", 100));
+    for job in [&foreign, &lost] {
+        std::fs::remove_file(lab.directory(job).join("result.json")).unwrap();
+    }
+    let states = || [&old, &recent, &foreign, &running, &lost].map(|job| lab.state(job));
+    // Nobody could see before that the last one was lost.
+    assert_eq!(states(), ["gone", "done", "unknown", "running", "lost"]);
+    assert!(lab.job(&["list"]).contains("ask elsewhere"));
+    for what in ["cancel", "remove"] {
+        let output = lab.output(&[what, &foreign]);
+        let errors = text(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains("only elsewhere can"),
+            "{errors}"
+        );
+    }
+    let mut touch = Command::new("touch");
+    touch.args(["-t", "202001010000"]);
+    let touched = touch.arg(lab.directory(&lost).join("lost")).status();
+    assert!(touched.unwrap().success());
+    assert_eq!(states(), ["gone", "done", "unknown", "running", "gone"]);
     lab.job(&["cancel", &running]);
 }
 
@@ -392,7 +485,7 @@ fn many_jobs_can_begin_while_others_look() {
 #[test]
 fn whoever_stops_reading_causes_no_error() {
     let lab = Lab::new(&["one"]);
-    let job = lab.job(&["run", "one", "--", "sh", "-c", "yes | head -c 3000000"]);
+    let job = lab.run("yes | head -c 3000000");
     lab.job(&["wait", &job]);
     let mut log = lab.command(&["log", &job]);
     let mut log = log
@@ -406,4 +499,64 @@ fn whoever_stops_reading_causes_no_error() {
         (output.status.code(), text(&output.stderr)),
         (Some(0), String::new())
     );
+}
+
+/// Not even if the job says nothing more for an hour.
+#[test]
+#[cfg(target_os = "linux")]
+fn following_ends_once_nobody_reads() {
+    use std::io::{BufRead, BufReader};
+    let lab = Lab::new(&["one"]);
+    let job = lab.run("echo one line; exec sleep 60");
+    let mut follow = lab.command(&["log", "-f", &job]);
+    let mut follow = follow.stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    let mut output = BufReader::new(follow.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "one line\n");
+    drop(output);
+    let since = Instant::now();
+    while follow.try_wait().unwrap().is_none() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lab.job(&["cancel", &job]);
+}
+
+/// What `syq` needs for its copies, which `job run` does not offer: the command itself says
+/// when it is under way, and it can read what its caller has for it.
+#[test]
+fn a_command_can_say_itself_when_it_is_under_way() {
+    let lab = Lab::new(&[]);
+    let start = |options: &[&str], script: &str| {
+        let mut command = lab.command(&["--here", "run", "--ready"]);
+        command.args(options).args(["--", "sh", "-c", script]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        // One that passes nothing on can have ended already.
+        let _ = child.stdin.take().unwrap().write_all(b"a key");
+        child.wait_with_output().unwrap()
+    };
+    let read = |name: &str| std::fs::read_to_string(lab.path("laptop").join(name)).unwrap();
+    let script = "cat > got; touch \"$JOB_READY\"";
+    for (options, got) in [(&["20", "--input"][..], "a key"), (&["20"], "")] {
+        let output = start(options, script);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(read("got"), got, "{options:?}");
+    }
+    // One that never does is stopped, with all that it has started.
+    let script = "sleep 60 & echo $! > child; echo $$ > parent; echo so far; wait";
+    let output = start(&["1"], script);
+    let errors = text(&output.stderr);
+    assert!(
+        errors.contains("so far") && errors.contains("was not under way after 1 s"),
+        "{errors}"
+    );
+    for file in ["laptop/parent", "laptop/child"] {
+        assert!(!is_alive(&lab.path(file)), "{file}");
+    }
+    // If it ends before that, whoever has started it learns how.
+    assert_eq!(start(&["20"], "exit 78").status.code(), Some(78));
+    let list = lab.job(&["list", "localhost"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
 }

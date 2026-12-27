@@ -21,6 +21,10 @@ A command starts in the environment that you get when you log in, in your home
 directory or the one that you give with `-C`. Without a server, it runs on this
 machine.
 
+A job lasts until its command has ended, and whatever that left running in the
+background. `job cancel` stops all of them. Only what makes itself a daemon is no
+longer part of the job, and goes on.
+
 To show how far it is, a command can write JSON to the file that `$JOB_STATUS`
 names, as often as it likes:
 
@@ -30,9 +34,12 @@ echo '{"done": 30, "total": 40, "note": "0:05 left"}' > "$JOB_STATUS"
 
 `total` and `note` can be left out. `job list --json` is for scripts.
 
-After a restart, the server shows a job as lost. Nothing starts it again. Some
-servers end everything of yours when you log out (`KillUserProcesses` of
-systemd). A job is lost there, too.
+If a job was killed, or its server restarted, the list shows it as lost. Nothing
+starts it again. Some servers end everything of yours when you log out
+(`KillUserProcesses` of systemd). A job is lost there, too.
+
+If several servers share your home directory, each of them lists the jobs of all.
+Only the one where a job runs can say how it is, and cancel it.
 
 ## Install
 

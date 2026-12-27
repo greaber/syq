@@ -9,7 +9,6 @@ members = [
 ]
 default-members = [
     ".",
-    "crates/job",
     "crates/syq-expr",
     "crates/syq-proto",
     "crates/syq-rooted",

@@ -11,28 +11,33 @@ mod run;
 mod ssh;
 
 use clap::Parser;
-use jobs::front::{Front, List, What};
+use jobs::front::{Front, What};
 use run::Run;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 
 /// What asks for the other side, on the machine that has the jobs.
 const HERE: &str = "--here";
+/// The same with all else as letters and digits, which no login shell changes
+/// ([`jobs::run::encoded`]).
+const ENCODED: &str = "--here-encoded";
 
 /// Run commands on any machine that you can log in to with SSH. They go on when you log
 /// out, close the laptop or lose the network. Nothing else runs there.
 #[derive(Debug, clap::Parser)]
-#[command(name = "job", version, args_conflicts_with_subcommands = true)]
+#[command(name = "job", version)]
 struct Job {
     #[command(subcommand)]
-    what: Option<Do>,
-    #[command(flatten)]
-    list: List,
+    what: Do,
 }
 
 #[derive(Debug, clap::Subcommand)]
 enum Do {
     /// Start a command, and print the name of the job
+    ///
+    /// The job runs until the command has ended, and what that has started in the
+    /// background. What makes itself a daemon goes on by itself.
     Run(Run),
     #[command(flatten)]
     Other(What),
@@ -50,16 +55,20 @@ fn answer() -> anyhow::Result<i32> {
     let me = std::env::current_exe()?;
     let here = vec![me.clone().into_os_string(), HERE.into()];
     let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg == HERE) {
-        return jobs::serve::main(&here, &args[2..]);
+    match &args[1..] {
+        [flag, args @ ..] if flag == HERE => return jobs::serve::main(&here, args),
+        [flag, args] if flag == ENCODED => {
+            return jobs::serve::main(&here, &jobs::run::decoded(args.as_bytes())?);
+        }
+        _ => {}
     }
     let job = Job::parse_from(args);
     let front = Front {
         me: here,
-        servers: &ssh::Ssh::new(me)?,
+        servers: &ssh::Ssh::new(me),
         program: "job",
     };
-    match job.what.unwrap_or(Do::Other(What::List(job.list))) {
+    match job.what {
         Do::Run(run) => run.main(&front),
         Do::Other(what) => front.main(&what),
     }

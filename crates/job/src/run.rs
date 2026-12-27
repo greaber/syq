@@ -16,7 +16,7 @@ pub(crate) struct Run {
     /// What the list calls the job, instead of its command
     #[arg(long)]
     pub(crate) name: Option<String>,
-    /// Where to run it, as you would tell ssh. Without it, on this machine
+    /// Where to run it, as you would tell ssh. Without this, on this machine
     #[arg(value_name = "SERVER")]
     pub(crate) server: Option<String>,
     /// The command and its arguments
@@ -50,7 +50,7 @@ impl Run {
         })?;
         let Some(id) = started.id else {
             match started.code {
-                Some(NO_CONNECTION) if started.was_reached => bail!(
+                _ if started.is_unclear() => bail!(
                     "the connection to {server} was lost. `{} list` shows whether the job has begun",
                     front.program
                 ),

@@ -1,18 +1,24 @@
 //! Commands that go on without the terminal that started them, and without a daemon.
 //!
-//! A job is a directory and one small process, the runner. It starts the command, writes
-//! down how that ended, and ends with it. Everybody else only reads the files. Between
-//! jobs, nothing runs. The files, in `~/.local/state/jobs/ID`:
+//! A job is a directory and one small process, the runner. It starts the command, waits
+//! until that and what it has started in the background have ended, writes down how, and
+//! ends as well. Everybody else only reads the files. Between jobs, nothing runs.
+//!
+//! What makes itself a daemon, in a session of its own, does not belong to the job. Many
+//! programs leave such a one that stays for hours, as a cache or an ssh connection.
+//!
+//! The files, in `~/.local/state/jobs/ID`:
 //!
 //! - `job.json`: what it is, where it runs and when it began ([`Job`]);
 //! - `lock`: held by the runner and by what it has started. Whoever can take it knows that
-//!   the job is over, however that ended, so no process number has to be trusted;
+//!   nothing of the job is left, however it ended, so no process number has to be trusted;
 //! - `control`: a named pipe on which the runner hears that it is to stop;
 //! - `log`: what the command says;
 //! - `status.json`: how far it is, if the command says so ([`STATUS`]);
+//! - `processes.json`: whom to stop if the runner was killed ([`Processes`]);
 //! - `ready`: it is under way ([`READY`]);
 //! - `result.json`: how it ended ([`Outcome`]). Without it, a job whose lock is free was
-//!   killed, or its machine restarted.
+//!   killed, or its machine restarted. `lost` is there since somebody first saw that.
 //!
 //! Several versions of the programs that use this can share a home directory. So a reader
 //! ignores fields that it does not know, and a change that it could misread needs another
@@ -24,17 +30,18 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) mod front;
-mod run;
-pub(crate) mod serve;
+use processes::Process;
 
-pub(crate) use run::quoted;
+pub(crate) mod front;
+mod processes;
+pub(crate) mod run;
+pub(crate) mod serve;
 
 /// A command can replace the file that this variable names with a [`Status`] as JSON.
 pub(crate) const STATUS: &str = "JOB_STATUS";
@@ -63,7 +70,8 @@ struct Job {
     format: u32,
     /// What people see.
     name: String,
-    /// Which machine can tell whether it still runs, as several can share these files.
+    /// Only this machine can tell whether it still runs, and stop it. Several can share
+    /// these files.
     machine: String,
     /// What people call that machine.
     host: String,
@@ -72,10 +80,19 @@ struct Job {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Outcome {
-    /// 128 and the signal if one ended it.
+    /// How the command ended: 128 and the signal if one ended it. Never 0 if it was told
+    /// to end, as it had not done what it was to do.
     code: i32,
     cancelled: bool,
     ended: u64,
+}
+
+/// `processes.json`: what can stop a job whose runner was killed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Processes {
+    boot: String,
+    session: libc::pid_t,
+    command: Process,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,14 +128,14 @@ pub(crate) struct Entry {
 /// Whoever wanted the output may not want any more of it, as `head`. That is no failure.
 fn unless_gone(done: Result<i32>) -> Result<i32> {
     match done {
-        Err(error)
-            if (error.downcast_ref::<io::Error>())
-                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            Ok(0)
-        }
+        Err(error) if is_gone(&error) => Ok(0),
         done => done,
     }
+}
+
+fn is_gone(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<io::Error>();
+    error.is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
 }
 
 fn now() -> u64 {
@@ -134,8 +151,14 @@ fn host() -> String {
     String::from_utf8_lossy(&name[..end]).into_owned()
 }
 
-/// Stays the same while a laptop changes networks, which can change its name.
-fn machine() -> String {
+/// Never the same for two machines that share these files. It stays the same while a laptop
+/// changes networks, which can change its name.
+fn machine() -> &'static str {
+    static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MACHINE.get_or_init(this_machine)
+}
+
+fn this_machine() -> String {
     #[cfg(target_os = "macos")]
     {
         let mut id = [0u8; 16];
@@ -150,9 +173,8 @@ fn machine() -> String {
     }
     #[cfg(target_os = "linux")]
     if let Ok(id) = fs::read_to_string("/etc/machine-id") {
-        if !id.trim().is_empty() {
-            return id.trim().to_owned();
-        }
+        // Virtual machines that are copies of each other can have the same.
+        return format!("{} {}", id.trim(), host());
     }
     host()
 }
@@ -173,12 +195,11 @@ fn make_root() -> Result<PathBuf> {
     let root = root()?;
     if !root.is_dir() {
         let above = root.parent().context("no directory")?;
-        let made = fs::create_dir_all(above).and_then(|()| {
-            match fs::DirBuilder::new().mode(0o700).create(&root) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                made => made,
-            }
-        });
+        let make = || match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            made => made,
+        };
+        let made = fs::create_dir_all(above).and_then(|()| make());
         made.with_context(|| format!("create {}", root.display()))?;
     }
     Ok(root)
@@ -186,11 +207,22 @@ fn make_root() -> Result<PathBuf> {
 
 /// Nobody ever sees half of `value`.
 pub(crate) fn replace(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace_with(path, &serde_json::to_vec(value)?, false)
+}
+
+/// The same for these bytes, and for one that is to `last` if the power fails.
+fn replace_with(path: &Path, bytes: &[u8], last: bool) -> Result<()> {
     let new = path.with_extension("new");
-    let mut file = OpenOptions::new();
-    let file = file.write(true).create(true).truncate(true).mode(0o600);
+    let mut options = OpenOptions::new();
+    let options = options.write(true).create(true).truncate(false).mode(0o600);
     let write = || {
-        serde_json::to_writer(file.open(&new)?, value)?;
+        let mut file = options.open(&new)?;
+        // In this order, it can use the room that is there on a disk that is full.
+        file.write_all(bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        if last {
+            file.sync_all()?;
+        }
         fs::rename(&new, path)
     };
     write().with_context(|| format!("write {}", path.display()))
@@ -207,11 +239,8 @@ impl Dir {
     fn open(id: &str) -> Result<Self> {
         let is_plain = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
         let dir = Self(root()?.join(id));
-        ensure!(
-            is_plain && dir.0.is_dir(),
-            "there is no job {id} on {}",
-            host()
-        );
+        let is_there = is_plain && dir.job().is_some();
+        ensure!(is_there, "there is no job {id} on {}", host());
         Ok(dir)
     }
 
@@ -236,87 +265,133 @@ impl Dir {
         self.0.join(name)
     }
 
-    /// Whether the runner, or anything that it has started, still holds the lock.
-    fn is_held(&self) -> bool {
-        let Ok(lock) = File::open(self.file("lock")) else {
-            return false;
-        };
-        // Several can look at once. The job itself has taken its own before anybody could.
-        // SAFETY: the descriptor is open.
-        let taken = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-        taken != 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+    fn job(&self) -> Option<Job> {
+        read(&self.file("job.json"))
     }
 
     fn outcome(&self) -> Option<Outcome> {
         read(&self.file("result.json"))
     }
 
+    /// Whether the runner, or anything that it has started, still holds the lock.
+    fn is_held(&self) -> Result<bool> {
+        let lock = File::open(self.file("lock")).context("open the job's lock")?;
+        // Several can look at once. The job itself has taken its own before anybody could.
+        // SAFETY: the descriptor is open.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => Ok(true),
+            _ => Err(error).context("look at the job's lock"),
+        }
+    }
+
+    /// Whom to stop if the runner cannot. None once the command has ended, as its number can
+    /// be another one's then.
+    fn processes(&self) -> Option<Processes> {
+        let processes: Processes = read(&self.file("processes.json"))?;
+        let is_there = processes.boot == processes::boot() && processes.command.is_there();
+        is_there.then_some(processes)
+    }
+
+    /// Fails if a job that has not ended is on another machine, or was started by a newer
+    /// version. Then nothing here can tell what goes on there.
+    fn is_ours(&self) -> Result<()> {
+        let job = self.job().context("the job was removed")?;
+        ensure!(job.format <= FORMAT, "a newer version has started this job");
+        let is_ours = self.outcome().is_some() || job.machine == machine();
+        ensure!(is_ours, "only {} can do that, where the job is", job.host);
+        Ok(())
+    }
+
+    fn state(&self, job: &Job) -> State {
+        // In this order: the runner says how it ended before it lets go.
+        let is_held = self.is_held();
+        match (self.outcome(), is_held) {
+            _ if job.format > FORMAT => State::Unknown,
+            (Some(outcome), _) if outcome.cancelled => State::Cancelled,
+            (Some(outcome), _) if outcome.code == 0 => State::Done,
+            (Some(_), _) => State::Failed,
+            (None, Ok(true)) => State::Running,
+            // Locks need not reach other machines.
+            (None, _) if job.machine != machine() => State::Unknown,
+            // Some shells and programs close what they do not know, and the lock with it.
+            (None, Ok(false)) if self.processes().is_some() => State::Running,
+            (None, Ok(false)) => State::Lost,
+            (None, Err(_)) => State::Unknown,
+        }
+    }
+
     /// None if somebody has just removed it, or if it is no job.
     fn entry(&self) -> Option<Entry> {
         let now = now();
         let id = self.0.file_name()?.to_string_lossy().into_owned();
-        let job: Job = read(&self.file("job.json"))?;
-        // In this order: the runner says how it ended before it lets go.
-        let is_held = self.is_held();
+        let job = self.job()?;
+        let state = self.state(&job);
         let outcome = self.outcome();
-        let is_foreign = job.format > FORMAT || job.machine != machine();
-        let state = match &outcome {
-            _ if job.format > FORMAT => State::Unknown,
-            Some(outcome) if outcome.cancelled => State::Cancelled,
-            Some(outcome) if outcome.code == 0 => State::Done,
-            Some(_) => State::Failed,
-            None if is_held => State::Running,
-            None if is_foreign => State::Unknown,
-            None => State::Lost,
-        };
+        // Without its files, one that was just removed looks as if it was lost.
+        self.job()?;
         Some(Entry {
             id,
-            name: job.name,
             state,
             code: outcome.as_ref().map(|outcome| outcome.code),
             age: now.saturating_sub(job.began),
             ended: outcome.map(|outcome| now.saturating_sub(outcome.ended)),
-            elsewhere: (state == State::Unknown).then_some(job.host),
+            elsewhere: (state == State::Unknown && job.machine != machine()).then_some(job.host),
+            name: job.name,
             status: read(&self.file("status.json")),
         })
     }
 
     fn is_running(&self) -> bool {
-        (self.entry()).is_some_and(|entry| entry.state == State::Running)
+        (self.job()).is_some_and(|job| self.state(&job) == State::Running)
     }
 
     fn remove(&self) -> Result<()> {
         // Nobody finds it any more while its files go.
         let name = self.0.file_name().context("no name")?.to_string_lossy();
         let hidden = self.0.with_file_name(format!(".old-{name}"));
-        fs::rename(&self.0, &hidden)?;
-        Ok(fs::remove_dir_all(hidden)?)
+        // A disk that is full may have no room for the longer name.
+        let there = fs::rename(&self.0, &hidden).map_or(&self.0, |()| &hidden);
+        Ok(fs::remove_dir_all(there)?)
     }
 }
 
 /// Forget what ended long ago, and what is left of starts and removals that were
-/// interrupted. That this fails is no reason not to do anything else.
-fn forget_old() {
+/// interrupted. That this fails is no reason not to do anything else. Returns the others.
+fn forget_old() -> Vec<Entry> {
+    let is_old = |path: &Path| {
+        let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
+        let age = modified.ok().and_then(|modified| modified.elapsed().ok());
+        age.is_some_and(|age| age > KEPT)
+    };
+    let mut kept = Vec::new();
     for dir in Dir::all().unwrap_or_default() {
         let Some(entry) = dir.entry() else { continue };
-        let since = match entry.state {
-            State::Running | State::Unknown => continue,
-            State::Lost => entry.age,
-            _ => entry.ended.unwrap_or(entry.age),
+        let goes = match entry.state {
+            State::Running | State::Unknown => false,
+            // Nobody knows when it ended. So whoever had it run gets that long to see it.
+            State::Lost if dir.file("lost").exists() => is_old(&dir.file("lost")),
+            State::Lost => {
+                let _ = File::create(dir.file("lost"));
+                false
+            }
+            _ => entry.ended.is_some_and(|ended| ended > KEPT.as_secs()),
         };
-        if since > KEPT.as_secs() && !dir.is_held() {
-            let _ = dir.remove();
+        if !(goes && dir.remove().is_ok()) {
+            kept.push(entry);
         }
     }
-    let Ok(entries) = root().and_then(|root| Ok(fs::read_dir(root)?)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let is_ours = |name: &[u8]| name.starts_with(b".new-") || name.starts_with(b".old-");
-        let modified = entry.metadata().and_then(|metadata| metadata.modified());
-        let age = modified.ok().and_then(|modified| modified.elapsed().ok());
-        if is_ours(entry.file_name().as_encoded_bytes()) && age.is_some_and(|age| age > KEPT) {
+    let entries = root().and_then(|root| Ok(fs::read_dir(root)?));
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let is_rest = name.starts_with(b".new-") || name.starts_with(b".old-");
+        if is_rest && is_old(&entry.path()) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+    kept
 }

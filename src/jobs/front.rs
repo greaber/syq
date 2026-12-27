@@ -2,14 +2,16 @@
 
 use super::*;
 use anyhow::{anyhow, bail};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{Read, Seek, Write};
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
 
 /// The exit status of a server that does not have the program yet.
 pub(crate) const MISSING: i32 = 125;
+/// The same, if there are no jobs either, so that only `run` needs the program there.
+pub(crate) const NEVER: i32 = 124;
 /// That of an `ssh` that has no connection, or lost it.
 pub(crate) const NO_CONNECTION: i32 = 255;
 /// This machine, which needs no login.
@@ -21,7 +23,7 @@ const AGAIN: Duration = Duration::from_secs(3);
 pub(crate) trait Servers: Sync {
     /// Runs the program there with `args`. It must not ask the user anything if `silent`.
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command>;
-    /// Put the program there.
+    /// Put the program there. This prints nothing where answers go.
     fn install(&self, server: &str, silent: bool) -> Result<()>;
 }
 
@@ -37,12 +39,13 @@ pub(crate) enum What {
         #[command(flatten)]
         job: Which,
     },
-    /// Wait until a job ends, and exit with its status
+    /// Wait until a job ends, and exit with the status of its command
     Wait {
         #[command(flatten)]
         job: Which,
     },
-    /// Stop a job and what it has started
+    /// Stop a job, with all that it has started. What does not end by itself within 10
+    /// seconds is killed
     Cancel {
         #[command(flatten)]
         job: Which,
@@ -117,7 +120,9 @@ impl Front<'_> {
         mut run: impl FnMut(Command) -> Result<(Option<i32>, T)>,
     ) -> Result<(Option<i32>, T)> {
         let first = run(self.command(server, args, silent)?)?;
-        if first.0 != Some(MISSING) || server == LOCAL {
+        let starts = args.first().is_some_and(|what| what == "run");
+        let is_missing = first.0 == Some(MISSING) || first.0 == Some(NEVER) && starts;
+        if !is_missing || server == LOCAL {
             return Ok(first);
         }
         self.servers.install(server, silent)?;
@@ -125,8 +130,9 @@ impl Front<'_> {
     }
 
     fn list(&self, list: &List) -> Result<i32> {
-        let servers = match &list.servers[..] {
-            [] => remembered().into_iter().collect(),
+        let list_of_servers = Remembered::read();
+        let servers: Vec<_> = match &list.servers[..] {
+            [] => list_of_servers.servers.keys().cloned().collect(),
             servers => servers.to_vec(),
         };
         if servers.is_empty() {
@@ -136,7 +142,7 @@ impl Front<'_> {
         // The user can answer one ssh, but not several at once.
         let silent = servers.len() > 1;
         let (send, answers) = std::sync::mpsc::channel();
-        let mut code = 0;
+        let (mut code, mut forgotten) = (0, Vec::new());
         std::thread::scope(|scope| {
             for server in &servers {
                 let send = send.clone();
@@ -148,18 +154,27 @@ impl Front<'_> {
                 match entries {
                     Ok(entries) => {
                         if entries.is_empty() {
-                            forget(server);
+                            // It need not be asked again.
+                            forgotten.push(server);
                         }
                         show(server, &entries, list.json)?;
                     }
                     Err(error) => {
                         self.say(&format!("{server}: {error:#}"));
                         code = 1;
+                        if list_of_servers.servers.get(server) == Some(&false) {
+                            // It may not exist at all.
+                            self.say(&format!("{server} never answered, and is not asked again"));
+                            forgotten.push(server);
+                        }
                     }
                 }
             }
             anyhow::Ok(())
         })?;
+        if !forgotten.is_empty() {
+            list_of_servers.forget(&forgotten);
+        }
         Ok(code)
     }
 
@@ -174,12 +189,16 @@ impl Front<'_> {
             let output = command.stderr(errors).output()?;
             Ok((output.status.code(), output))
         })?;
+        if code == Some(NEVER) {
+            return Ok(Vec::new());
+        }
         if code != Some(0) {
             let errors = String::from_utf8_lossy(&output.stderr);
             let last = errors.lines().rfind(|line| !line.trim().is_empty());
             bail!("{}", last.unwrap_or("no answer").trim());
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let answer = answer_in(&output.stdout).context("no answer")?;
+        let text = String::from_utf8_lossy(answer);
         let entries = text.lines().map(serde_json::from_str);
         let mut entries: Vec<Entry> = entries.collect::<Result<_, _>>().context("no list")?;
         entries.sort_by_key(|entry| entry.age);
@@ -190,9 +209,15 @@ impl Front<'_> {
         let (server, id) = job.parts()?;
         let args = [what.into(), id.into()];
         let (code, ()) = self.ask((server, false), &args, |mut command| {
-            Ok((command.status()?.code(), ()))
+            let status = command.stdout(Stdio::null()).status()?;
+            Ok((status.code(), ()))
         })?;
-        Ok(code.unwrap_or(1))
+        match code {
+            Some(0) => Ok(0),
+            Some(NEVER) => bail!("there are no jobs on {server}"),
+            Some(NO_CONNECTION) => bail!("no connection to {server}"),
+            _ => Ok(1),
+        }
     }
 
     /// Ask for an answer that takes long, and give what comes to `take`. It goes on after
@@ -206,37 +231,35 @@ impl Front<'_> {
     ) -> Result<bool> {
         let mut has_answered = false;
         loop {
-            let (code, ()) = self.ask((server, false), &args(), |mut command| {
-                // A lost connection is none of the user's errors once this goes on by itself.
-                let errors = if has_answered {
-                    Stdio::null()
-                } else {
-                    Stdio::inherit()
+            let (code, errors) = self.ask((server, false), &args(), |mut command| {
+                // That there is no connection is no news once this goes on by itself.
+                let errors = match has_answered {
+                    true => Stdio::piped(),
+                    false => Stdio::inherit(),
                 };
-                let mut child = command.stdout(Stdio::piped()).stderr(errors).spawn()?;
-                let mut output = child.stdout.take().context("no output")?;
-                let mut here = vec![0; serve::HERE.len()];
-                if output.read_exact(&mut here).is_ok() && here == serve::HERE {
-                    has_answered = true;
-                    let mut some = vec![0; 1 << 16];
-                    loop {
-                        let read = output.read(&mut some)?;
-                        if read == 0 {
-                            break;
-                        }
-                        take(&some[..read])?;
-                    }
+                let child = command.stdout(Stdio::piped()).stderr(errors).spawn()?;
+                let mut child = Stopped(child);
+                has_answered |= child.read(&mut take)?;
+                let mut errors = String::new();
+                if let Some(mut said) = child.0.stderr.take() {
+                    let _ = said.read_to_string(&mut errors);
                 }
-                Ok((child.wait()?.code(), ()))
+                Ok((child.0.wait()?.code(), errors))
             })?;
             match code {
                 Some(0) => return Ok(true),
+                Some(NEVER) => bail!("there are no jobs on {server}"),
                 Some(NO_CONNECTION) if has_answered => {
                     self.say(&format!("no connection to {server}; trying again"));
                     std::thread::sleep(AGAIN);
                 }
                 Some(NO_CONNECTION) => bail!("no connection to {server}"),
-                _ => return Ok(false),
+                _ => {
+                    for error in errors.lines() {
+                        self.say(error);
+                    }
+                    return Ok(false);
+                }
             }
         }
     }
@@ -374,22 +397,108 @@ fn describe(entry: &Entry) -> (String, String) {
             "began {} ago; killed, or the machine restarted",
             ago(entry.age)
         ),
-        State::Unknown => {
-            let host = entry.elsewhere.as_deref().unwrap_or("another machine");
-            format!("runs on {}", plain(host))
-        }
+        State::Unknown => match &entry.elsewhere {
+            Some(host) => format!("ask {}, where it began {} ago", plain(host), ago(entry.age)),
+            None => "a newer version has started it".into(),
+        },
         _ => format!("{} ago", ago(entry.ended.unwrap_or(0))),
     };
     (state, more)
 }
 
+/// Does not go on without this process, which may have no use for it any more.
+struct Stopped(Child);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Stopped {
+    /// Give what comes to `take`. Returns whether that was an answer.
+    fn read(&mut self, take: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        let mut output = self.0.stdout.take().context("no output")?;
+        let (mut some, mut before) = (vec![0; 1 << 16], Some(Vec::new()));
+        loop {
+            wait_for_more(&output)?;
+            let read = output.read(&mut some)?;
+            if read == 0 {
+                return Ok(before.is_none());
+            }
+            let Some(greeting) = &mut before else {
+                take(&some[..read])?;
+                continue;
+            };
+            greeting.extend_from_slice(&some[..read]);
+            if let Some(answer) = answer_in(greeting) {
+                take(answer)?;
+                before = None;
+            }
+        }
+    }
+}
+
+/// Returns once there is something to read from `output`, or fails once nobody reads what
+/// this process writes. A command that says nothing for hours would not tell.
+fn wait_for_more(output: &impl AsRawFd) -> Result<()> {
+    let poll = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let own = libc::STDOUT_FILENO;
+    let mut both = [poll(output.as_raw_fd(), libc::POLLIN), poll(own, 0)];
+    loop {
+        // SAFETY: there are two of these, and they live throughout the call.
+        let ready = unsafe { libc::poll(both.as_mut_ptr(), 2, -1) };
+        if ready > 0 && both[0].revents == 0 {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
+        if ready > 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+}
+
+/// What comes after [`serve::HERE`]. Before that can be what a login shell says.
+fn answer_in(output: &[u8]) -> Option<&[u8]> {
+    let mut places = output.windows(serve::HERE.len());
+    let at = places.position(|place| place == serve::HERE)?;
+    Some(&output[at + serve::HERE.len()..])
+}
+
 /// What a server says that was asked to start a job.
 pub(crate) struct Started {
-    /// The exit status.
+    /// The exit status. None if ssh was killed.
     pub(crate) code: Option<i32>,
-    /// The job is not known if the connection was lost, but can have begun.
-    pub(crate) was_reached: bool,
+    /// Then the job can have begun even if there is no ID.
+    was_reached: bool,
     pub(crate) id: Option<String>,
+}
+
+impl Started {
+    pub(crate) fn new((code, output): (Option<i32>, Vec<u8>)) -> Self {
+        let answer = answer_in(&output);
+        let id = String::from_utf8_lossy(answer.unwrap_or_default());
+        let id = Some(id.trim().to_owned());
+        Self {
+            code,
+            was_reached: answer.is_some(),
+            id: id.filter(|id| code == Some(0) && !id.is_empty()),
+        }
+    }
+
+    /// Whether nobody can tell if there is a job now.
+    pub(crate) fn is_unclear(&self) -> bool {
+        let was_lost = matches!(self.code, None | Some(NO_CONNECTION));
+        self.id.is_none() && was_lost && self.was_reached
+    }
 }
 
 /// Have `server` start a job. `ask` returns the exit status, and what came. The server is
@@ -398,74 +507,84 @@ pub(crate) fn start(
     server: &str,
     ask: impl FnOnce() -> Result<(Option<i32>, Vec<u8>)>,
 ) -> Result<Started> {
-    let is_new = !remembered().contains(server);
-    remember(server)?;
-    let (code, output) = ask().inspect_err(|_| {
-        if is_new {
-            forget(server);
-        }
-    })?;
-    let answer = output.strip_prefix(serve::HERE);
-    if answer.is_none() && is_new {
-        forget(server);
+    remember(server, false)?;
+    let started = Started::new(ask()?);
+    if started.was_reached {
+        remember(server, true)?;
     }
-    let id = String::from_utf8_lossy(answer.unwrap_or_default())
-        .trim()
-        .to_owned();
-    let id = Some(id).filter(|id| code == Some(0) && !id.is_empty());
-    if id.is_some() {
-        // Somebody may have found no jobs there meanwhile, and forgotten it.
-        remember(server)?;
-    }
-    Ok(Started {
-        code,
-        was_reached: answer.is_some(),
-        id,
-    })
+    Ok(started)
 }
 
-/// Change the list of servers to ask, one per line. Several can do that at once.
-fn change(with: impl FnOnce(&mut BTreeSet<String>)) -> Result<()> {
+/// The servers to ask, and whether each has ever answered.
+struct Remembered {
+    servers: BTreeMap<String, bool>,
+    /// What the file was then. Another one takes its place with every change.
+    file: Option<(u64, i64, i64)>,
+}
+
+impl Remembered {
+    fn read() -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        let read = || {
+            let mut file = File::open(root()?.join("servers"))?;
+            let is = file.metadata()?;
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            anyhow::Ok((text, (is.ino(), is.mtime(), is.mtime_nsec())))
+        };
+        let (text, file) = read().map_or_else(|_| (String::new(), None), |(a, b)| (a, Some(b)));
+        let server = |line: &str| match line.strip_prefix('?') {
+            Some(server) => (server.to_owned(), false),
+            None => (line.to_owned(), true),
+        };
+        let servers = text.lines().filter(|line| !line.is_empty());
+        Self {
+            servers: servers.map(server).collect(),
+            file,
+        }
+    }
+
+    /// Nothing changes if somebody has started a job since this was read, as that can be on
+    /// one of these. That this fails does no harm.
+    fn forget(&self, servers: &[&String]) {
+        let _ = change(|now| {
+            if now.file == self.file {
+                now.servers.retain(|server, _| !servers.contains(&server));
+            }
+        });
+    }
+}
+
+/// This makes a new file every time, so that nobody forgets the server who looked before.
+fn remember(server: &str, has_answered: bool) -> Result<()> {
+    let change = change(|now| {
+        let known = now.servers.entry(server.to_owned()).or_default();
+        *known |= has_answered;
+        now.file = None;
+    });
+    change.context("remember the server")
+}
+
+/// Several can do that at once, and nobody ever sees half of the list.
+fn change(with: impl FnOnce(&mut Remembered)) -> Result<()> {
     let root = make_root()?;
     let mut options = OpenOptions::new();
-    let options = options.read(true).write(true).create(true).truncate(false);
-    let mut file = options.mode(0o600).open(root.join("servers"))?;
+    let options = options.write(true).create(true).truncate(false).mode(0o600);
+    let lock = options.open(root.join("servers.lock"))?;
     // SAFETY: the descriptor is open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let before: BTreeSet<_> = text.lines().map(str::to_owned).collect();
-    let mut servers = before.clone();
-    with(&mut servers);
-    if servers != before {
-        let text: String = servers.iter().map(|server| format!("{server}\n")).collect();
-        file.rewind()?;
-        file.set_len(0)?;
-        file.write_all(text.as_bytes())?;
+    let mut now = Remembered::read();
+    let before = (now.servers.clone(), now.file);
+    with(&mut now);
+    if (&now.servers, now.file) == (&before.0, before.1) {
+        return Ok(());
     }
-    Ok(())
-}
-
-pub(crate) fn remember(server: &str) -> Result<()> {
-    change(|servers| {
-        servers.insert(server.to_owned());
-    })
-    .context("remember the server")
-}
-
-/// One that has no jobs any more need not be asked again. That this fails does no harm.
-fn forget(server: &str) {
-    let _ = change(|servers| {
-        servers.remove(server);
-    });
-}
-
-fn remembered() -> BTreeSet<String> {
-    let text = root().and_then(|root| Ok(fs::read_to_string(root.join("servers"))?));
-    text.unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    let line = |(server, has_answered): (&String, &bool)| match has_answered {
+        true => format!("{server}\n"),
+        false => format!("?{server}\n"),
+    };
+    let text: String = now.servers.iter().map(line).collect();
+    replace_with(&root.join("servers"), text.as_bytes(), true)
 }

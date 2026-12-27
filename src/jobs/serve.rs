@@ -6,8 +6,8 @@ use anyhow::bail;
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
 
-/// What long answers begin with, so that whoever waits for one knows that it reached us.
-pub(super) const HERE: &[u8] = b"here\n";
+/// What every answer begins with. Login shells can say something before that.
+pub(super) const HERE: &[u8] = b"job-answers-here\n";
 
 /// `me` runs this again, up to these `args`. Returns the exit status.
 pub(crate) fn main(me: &[OsString], args: &[OsString]) -> Result<i32> {
@@ -19,40 +19,41 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
     let (what, args) = args.split_first().context("nothing to do")?;
     let texts: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let texts: Vec<_> = texts.iter().map(|text| &**text).collect();
-    match (&*what.to_string_lossy(), &texts[..]) {
+    let what = &*what.to_string_lossy();
+    if !matches!(what, "runner" | "exec") {
+        out.write_all(HERE)?;
+        out.flush()?;
+    }
+    match (what, &texts[..]) {
         ("run", _) => {
             let order = order(args)?;
-            begin(out)?;
             match run::start(me, &order, &mut io::stderr())? {
                 Ok(id) => writeln!(out, "{id}")?,
-                // Other numbers can mean something else to whoever has started this.
-                Err(code) if order.says_ready => return Ok(code.max(1)),
+                // The others mean something else to whoever has started this.
+                Err(code @ 1..=123) if order.says_ready.is_some() => return Ok(code),
                 Err(_) => return Ok(1),
             }
         }
-        ("runner", [_, login, ..]) => {
-            run::runner(me, Path::new(&args[0]), !login.is_empty(), &args[2..])?;
+        ("runner", [_, login @ ..]) => {
+            run::runner(me, Path::new(&args[0]), !login.is_empty())?;
         }
-        ("exec", _) => {
-            let Err(error) = run::exec(args);
+        ("exec", [command]) => {
+            let Err(error) = run::exec(&run::decoded(command.as_bytes())?);
             let _ = writeln!(io::stderr(), "{error:#}");
             return Ok(127);
         }
         ("list", []) => {
-            forget_old();
-            for dir in Dir::all()? {
-                if let Some(entry) = dir.entry() {
-                    writeln!(out, "{}", serde_json::to_string(&entry)?)?;
-                }
+            for entry in forget_old() {
+                writeln!(out, "{}", serde_json::to_string(&entry)?)?;
             }
         }
         ("log", [id, from]) => log(&Dir::open(id)?, from.parse()?, false, out)?,
         ("follow", [id, from]) => log(&Dir::open(id)?, from.parse()?, true, out)?,
         ("wait", [id]) => {
             let dir = Dir::open(id)?;
-            begin(out)?;
+            let mut watcher = Watcher::new();
             while dir.is_running() {
-                pause(Duration::from_millis(300))?;
+                watcher.pause(Duration::from_millis(300))?;
             }
             let entry = dir.entry().context("the job was removed")?;
             writeln!(out, "{}", serde_json::to_string(&entry)?)?;
@@ -64,7 +65,8 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         }
         ("remove", [id]) => {
             let dir = Dir::open(id)?;
-            let is_over = dir.outcome().is_some() || !dir.is_held();
+            dir.is_ours()?;
+            let is_over = dir.outcome().is_some() || !dir.is_running() && !dir.is_held()?;
             ensure!(is_over, "the job {id} still runs. Cancel it first");
             dir.remove()?;
         }
@@ -91,8 +93,9 @@ fn order(args: &[OsString]) -> Result<Order> {
                 order.directory = Some(home()?.join(value));
                 rest
             }
-            [flag, rest @ ..] if flag == "--ready" => {
-                order.says_ready = true;
+            [flag, seconds, rest @ ..] if flag == "--ready" => {
+                let seconds = seconds.to_string_lossy().parse()?;
+                order.says_ready = Some(Duration::from_secs(seconds));
                 rest
             }
             [flag, rest @ ..] if flag == "--input" => {
@@ -104,34 +107,44 @@ fn order(args: &[OsString]) -> Result<Order> {
     }
 }
 
-fn begin(out: &mut impl Write) -> io::Result<()> {
-    out.write_all(HERE)?;
-    out.flush()
+/// Whoever wants an answer that takes long. Once that is gone, so should this process be.
+struct Watcher {
+    parent: libc::pid_t,
 }
 
-/// Wait, unless nobody listens any more. Then this process has nothing left to do either.
-fn pause(long: Duration) -> io::Result<()> {
-    let mut output = libc::pollfd {
-        fd: libc::STDOUT_FILENO,
-        events: 0,
-        revents: 0,
-    };
-    // SAFETY: there is one of these, and it lives throughout the call.
-    if unsafe { libc::poll(&mut output, 1, long.as_millis() as libc::c_int) } > 0 {
-        return Err(io::ErrorKind::BrokenPipe.into());
+impl Watcher {
+    fn new() -> Self {
+        // SAFETY: this has no conditions.
+        let parent = unsafe { libc::getppid() };
+        Self { parent }
     }
-    Ok(())
+
+    fn pause(&mut self, long: Duration) -> io::Result<()> {
+        let mut output = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        // On Linux, this ends once nobody reads any more. macOS says nothing of that. There,
+        // and if several share a connection, the job's next words tell, or its end.
+        // SAFETY: there is one of these, and it lives throughout the call.
+        let is_gone = unsafe { libc::poll(&mut output, 1, long.as_millis() as libc::c_int) } > 0;
+        // SAFETY: this has no conditions.
+        if is_gone || unsafe { libc::getppid() } != self.parent {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
 }
 
 /// What the command has said from this byte on. If it `follows`, until the job ends.
 fn log(dir: &Dir, from: u64, follows: bool, out: &mut impl Write) -> Result<()> {
     let mut log = File::open(dir.file("log")).context("read the log")?;
     log.seek(io::SeekFrom::Start(from))?;
-    begin(out)?;
+    let (mut watcher, mut some) = (Watcher::new(), vec![0; 1 << 16]);
     loop {
         // In this order, or the last words could be missed.
         let goes_on = follows && dir.is_running();
-        let mut some = vec![0; 1 << 16];
         loop {
             let read = log.read(&mut some)?;
             if read == 0 {
@@ -143,6 +156,6 @@ fn log(dir: &Dir, from: u64, follows: bool, out: &mut impl Write) -> Result<()> 
         if !goes_on {
             return Ok(());
         }
-        pause(Duration::from_millis(200))?;
+        watcher.pause(Duration::from_millis(200))?;
     }
 }

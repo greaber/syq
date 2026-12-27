@@ -1,74 +1,102 @@
 //! Puts this program on servers, and runs it there. It needs nothing there but a shell and
 //! room for one file in the home directory.
 
-use crate::jobs::front::{Servers, MISSING};
-use crate::jobs::quoted;
+use crate::jobs::front::{Servers, MISSING, NEVER};
+use crate::jobs::run::{encoded, quoted};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 pub(crate) struct Ssh {
     me: PathBuf,
-    /// Names what is on a server after what is here, so that both are always the same.
+    programs: OnceLock<Vec<Program>>,
+}
+
+/// This program for one platform. It is on servers under the name `version`, so that what is
+/// there is always the same as what is here.
+struct Program {
+    path: PathBuf,
+    system: &'static str,
+    /// What `uname -m` can say.
+    machines: &'static [&'static str],
     version: String,
 }
 
-/// As `uname` calls them, and as Rust does.
-const PLATFORMS: [(&str, &str, &str); 6] = [
-    ("Linux", "x86_64", "linux-x86_64"),
-    ("Linux", "aarch64", "linux-aarch64"),
-    ("Linux", "arm64", "linux-aarch64"),
-    ("Darwin", "x86_64", "macos-x86_64"),
-    ("Darwin", "arm64", "macos-aarch64"),
-    ("Darwin", "aarch64", "macos-aarch64"),
+const PLATFORMS: [(&str, &str, &[&str]); 4] = [
+    ("linux-x86_64", "Linux", &["x86_64"]),
+    ("linux-aarch64", "Linux", &["aarch64", "arm64"]),
+    ("macos-x86_64", "Darwin", &["x86_64"]),
+    ("macos-aarch64", "Darwin", &["arm64", "aarch64"]),
 ];
 
 fn here() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Neither line breaks nor `!` work in every login shell, not even between quotes.
+fn for_any_shell(script: &str) -> String {
+    let lines = script.lines().map(str::trim);
+    let script = lines.collect::<Vec<_>>().join(" ");
+    debug_assert!(!script.contains('!'));
+    script
+}
+
 impl Ssh {
-    pub(crate) fn new(me: PathBuf) -> Result<Self> {
-        let mut ssh = Self {
+    pub(crate) fn new(me: PathBuf) -> Self {
+        Self {
             me,
-            version: String::new(),
-        };
-        let mut sum = Sha256::new();
-        for platform in PLATFORMS.map(|(_, _, platform)| platform) {
-            let program = ssh.program(platform);
-            if program.exists() {
-                sum.update(std::fs::read(program).context("read this program")?);
-            }
+            programs: OnceLock::new(),
         }
-        let sum = sum.finalize();
-        let sum: String = sum[..8].iter().map(|byte| format!("{byte:02x}")).collect();
-        ssh.version = format!("{}-{sum}", env!("CARGO_PKG_VERSION"));
-        Ok(ssh)
     }
 
-    /// This program for that platform: itself, or one beside it.
-    fn program(&self, platform: &str) -> PathBuf {
-        if platform == here() {
-            return self.me.clone();
-        }
-        self.me.with_file_name(format!("job-{platform}"))
+    /// Itself, and those beside it. Reading them takes a moment, so this is only done for
+    /// servers.
+    fn programs(&self) -> &[Program] {
+        self.programs.get_or_init(|| {
+            let program = |(platform, system, machines): (&str, _, _)| {
+                let path = match platform == here() {
+                    true => self.me.clone(),
+                    false => self.me.with_file_name(format!("job-{platform}")),
+                };
+                let sum = Sha256::digest(std::fs::read(&path).ok()?);
+                let sum = sum[..8].iter().map(|byte| format!("{byte:02x}"));
+                Some(Program {
+                    path,
+                    system,
+                    machines,
+                    version: sum.collect(),
+                })
+            };
+            PLATFORMS.into_iter().filter_map(program).collect()
+        })
     }
 
-    fn ssh(&self, server: &str, silent: bool, script: &str, args: &[OsString]) -> Command {
+    fn ssh(&self, server: &str, silent: bool, script: &str, args: &[&OsStr]) -> Command {
         let mut ssh = Command::new("ssh");
         // It ends by itself if the network is gone. A job does not.
-        ssh.args(["-T", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"]);
-        ssh.arg("-oConnectTimeout=10");
+        ssh.args([
+            "-T",
+            "-a",
+            "-x",
+            "-oServerAliveInterval=5",
+            "-oServerAliveCountMax=3",
+        ]);
+        ssh.args([
+            "-oConnectTimeout=10",
+            "-oRemoteCommand=none",
+            "-oClearAllForwardings=yes",
+        ]);
         if silent {
             ssh.arg("-oBatchMode=yes");
         }
-        let script = script.replace("VERSION", &self.version);
+        let script = for_any_shell(script);
         let words = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(&script)];
         let words = words.into_iter().chain([OsStr::new("job")]);
-        let words = words.chain(args.iter().map(OsString::as_os_str));
+        let words = words.chain(args.iter().copied());
         let words: Vec<_> = words.map(quoted).collect();
         let (server, port) = destination(server);
         if let Some(port) = port {
@@ -100,54 +128,80 @@ fn destination(server: &str) -> (String, Option<&str>) {
 
 impl Servers for Ssh {
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command> {
+        let mut known = String::new();
+        for program in self.programs() {
+            for machine in program.machines {
+                let (system, version) = (program.system, &program.version);
+                known += &format!(r#""{system} {machine}") version={version} ;; "#);
+            }
+        }
         let script = format!(
-            r#"program="$HOME/.local/lib/job/VERSION/job"
-[ -x "$program" ] || exit {MISSING}
-exec "$program" "$@""#
+            r#"version=none;
+            case "$(uname -s) $(uname -m)" in {known} esac;
+            program="$HOME/.local/lib/job/$version/job";
+            [ -x "$program" ] && exec "$program" "$@";
+            [ -d "$HOME/.local/state/jobs" ] && exit {MISSING};
+            exit {NEVER}"#
         );
-        let args: Vec<_> = [crate::HERE.into()]
-            .into_iter()
-            .chain(args.iter().cloned())
-            .collect();
+        let args = encoded(args);
+        let args = [OsStr::new(crate::ENCODED), OsStr::new(&args)];
         Ok(self.ssh(server, silent, &script, &args))
     }
 
     fn install(&self, server: &str, silent: bool) -> Result<()> {
-        let mut asks = self.ssh(server, silent, "uname -s && uname -m", &[]);
-        let output = asks
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()?;
+        let errors = || match silent {
+            true => Stdio::null(),
+            false => Stdio::inherit(),
+        };
+        let mark = "job-runs-on:";
+        let mut asks = self.ssh(
+            server,
+            silent,
+            &format!("echo {mark}$(uname -s):$(uname -m)"),
+            &[],
+        );
+        let output = asks.stdin(Stdio::null()).stderr(errors()).output()?;
         ensure!(output.status.success(), "no connection to {server}");
         let text = String::from_utf8_lossy(&output.stdout);
-        let mut words = text.split_whitespace();
-        let (system, machine) = (words.next().unwrap_or("?"), words.next().unwrap_or("?"));
-        let platform = PLATFORMS
-            .iter()
-            .find(|one| (one.0, one.1) == (system, machine));
-        let program = platform.map(|platform| self.program(platform.2));
-        let Some(program) = program.filter(|program| program.exists()) else {
+        // Before that can be what a login shell says.
+        let platform = text
+            .lines()
+            .find_map(|line| line.split_once(mark)?.1.split_once(':'));
+        let (system, machine) = platform.context("the server does not say what it is")?;
+        let mut programs = self.programs().iter();
+        let fits =
+            |program: &&Program| program.system == system && program.machines.contains(&machine);
+        let Some(program) = programs.find(fits) else {
+            let mut platforms = PLATFORMS.iter();
+            let platform = platforms.find(|one| one.1 == system && one.2.contains(&machine));
+            let name = platform
+                .map(|platform| format!(". Put one for it, named job-{}, beside it", platform.0));
+            let here = here();
             bail!(
-                "{server} is {system} {machine}, and this program is for {}. Put one for {} beside it",
-                here(),
-                platform.map_or("that".into(), |platform| format!("it, named job-{},", platform.2)),
+                "{server} is {system} {machine}, and this program is for {here}{}",
+                name.unwrap_or_default()
             );
         };
-        let file = File::open(&program).with_context(|| format!("read {}", program.display()))?;
-        let size = file.metadata()?.len();
+        let file = File::open(&program.path);
+        let file = file.with_context(|| format!("read {}", program.path.display()))?;
+        let (size, version) = (file.metadata()?.len(), &program.version);
         // Others may do the same now. None of them ever finds half of it, and neither does
         // anybody if the connection is lost, which ends `cat` like the end of the file.
+        // What nobody has installed for a month goes. If it is still used, it comes back.
         let script = format!(
-            r#"umask 077
-directory="$HOME/.local/lib/job/VERSION"
-new="$directory/.new-$$"
-mkdir -p "$directory" && cat > "$new" || exit 1
-[ "$(($(wc -c < "$new")))" -eq {size} ] || {{ rm -f "$new"; exit 1; }}
-chmod 700 "$new" && mv -f "$new" "$directory/job""#
+            r#"umask 077;
+            all="$HOME/.local/lib/job"; mkdir -p "$all/{version}" || exit 1;
+            find "$all" -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec rm -rf {{}} +;
+            new=$(mktemp "$all/{version}/.new-XXXXXX") || exit 1;
+            cat > "$new" && [ "$(($(wc -c < "$new")))" -eq {size} ] &&
+            chmod 700 "$new" && mv -f "$new" "$all/{version}/job" && exit 0;
+            rm -f "$new"; exit 1"#
         );
-        let status = self
-            .ssh(server, silent, &script, &[])
+        let mut puts = self.ssh(server, silent, &script, &[]);
+        let status = puts
             .stdin(file)
+            .stdout(Stdio::null())
+            .stderr(errors())
             .status()?;
         ensure!(status.success(), "could not copy this program to {server}");
         Ok(())
