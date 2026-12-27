@@ -352,6 +352,36 @@ def denied_removal(s3):
     check_destination()
 
 
+def linked_results(s3):
+    log = Path(TEMP, 'log')
+    alias = Path(TEMP, 'alias')
+    log.touch()
+    os.link(log, alias)
+    OBJECTS['key'] = b'data'
+    source = ['--from', 's3://bucket', '--src-non-dir', 'key']
+    destination = ['--to', 's3://bucket']
+    with log.open('ab') as output:
+        def move(*args):
+            return subprocess.run([SYQ, 'mv', *s3, *args, '--as', 'saved', '--results-fd=1'],
+                                  stdout=output, stderr=subprocess.PIPE, timeout=30, cwd=TEMP, env=ENV)
+
+        # Either local endpoint needs the check.
+        original = Path(TEMP, 'original')
+        original.write_bytes(b'local')
+        upload = move('original', *destination)
+        assert upload.returncode == 1 and not alias.read_bytes(), upload.stderr
+        assert original.read_bytes() == b'local' and 'saved' not in OBJECTS
+        download = move(*source)
+        assert download.returncode == 1 and not alias.read_bytes(), download.stderr
+        assert OBJECTS['key'] == b'data' and not Path(TEMP, 'saved').exists()
+
+        # Between two remote endpoints the local log cannot be part of the move.
+        remote = move(*source, *destination)
+        assert remote.returncode == 0, remote.stderr
+    assert json.loads(alias.read_bytes().splitlines()[-1])['entries_removed'] == 1
+    assert 'key' not in OBJECTS and OBJECTS['saved'] == b'data'
+
+
 def mv_case(s3):
     tree = Path(TEMP, 'outgoing')
     (tree / 'sub').mkdir(parents=True)
@@ -853,7 +883,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
-     'changed': changed_during_comparison,
+     'changed': changed_during_comparison, 'linked-results': linked_results,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')
