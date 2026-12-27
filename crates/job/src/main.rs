@@ -7,10 +7,12 @@
 // `syq` cannot take this from a crate without having to publish that one, too.
 #[path = "../../../src/jobs/mod.rs"]
 mod jobs;
+mod run;
 mod ssh;
 
 use clap::Parser;
-use jobs::front::{Front, List, Run, What};
+use jobs::front::{Front, List, What};
+use run::Run;
 use std::ffi::OsString;
 use std::io::Write;
 
@@ -37,14 +39,14 @@ enum Do {
 }
 
 fn main() {
-    let code = run().unwrap_or_else(|error| {
+    let code = answer().unwrap_or_else(|error| {
         let _ = writeln!(std::io::stderr(), "job: {error:#}");
         1
     });
     std::process::exit(code);
 }
 
-fn run() -> anyhow::Result<i32> {
+fn answer() -> anyhow::Result<i32> {
     let me = std::env::current_exe()?;
     let here = vec![me.clone().into_os_string(), HERE.into()];
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -58,7 +60,7 @@ fn run() -> anyhow::Result<i32> {
         program: "job",
     };
     match job.what.unwrap_or(Do::Other(What::List(job.list))) {
-        Do::Run(run) => front.run(&run),
+        Do::Run(run) => run.main(&front),
         Do::Other(what) => front.main(&what),
     }
 }

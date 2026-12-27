@@ -439,7 +439,7 @@ pub(super) fn exec(command: &[OsString]) -> Result<std::convert::Infallible> {
 }
 
 /// For any shell that people log in with.
-pub(super) fn quoted(word: &OsStr) -> OsString {
+pub(crate) fn quoted(word: &OsStr) -> OsString {
     let mut quoted = vec![b'\''];
     for byte in word.as_bytes() {
         match byte {

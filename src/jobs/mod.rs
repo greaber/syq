@@ -34,6 +34,8 @@ pub(crate) mod front;
 mod run;
 pub(crate) mod serve;
 
+pub(crate) use run::quoted;
+
 /// A command can replace the file that this variable names with a [`Status`] as JSON.
 pub(crate) const STATUS: &str = "JOB_STATUS";
 /// A command that was started with `run --ready` creates the file that this names once it

@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::{anyhow, bail};
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read, Seek, Write};
 use std::process::{Command, Stdio};
@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 /// The exit status of a server that does not have the program yet.
 pub(crate) const MISSING: i32 = 125;
 /// That of an `ssh` that has no connection, or lost it.
-const NO_CONNECTION: i32 = 255;
+pub(crate) const NO_CONNECTION: i32 = 255;
 /// This machine, which needs no login.
 pub(crate) const LOCAL: &str = "localhost";
 /// How often to try again to reach a server that did answer before.
@@ -71,23 +71,6 @@ pub(crate) struct Which {
     pub(crate) job: String,
 }
 
-#[derive(Debug, clap::Args)]
-pub(crate) struct Run {
-    /// Run the command in this directory. Without it, that is your home directory on a
-    /// server, or the current one on this machine
-    #[arg(short = 'C', long, value_name = "DIR")]
-    pub(crate) directory: Option<PathBuf>,
-    /// What the list calls the job, instead of its command
-    #[arg(long)]
-    pub(crate) name: Option<String>,
-    /// Where to run it, as you would tell ssh. Without it, on this machine
-    #[arg(value_name = "SERVER")]
-    pub(crate) server: Option<String>,
-    /// The command and its arguments
-    #[arg(last = true, required = true, value_name = "COMMAND")]
-    pub(crate) command: Vec<OsString>,
-}
-
 /// What this program needs to know about itself.
 pub(crate) struct Front<'a> {
     /// How to run this program's own [`serve::main`], up to its `args`.
@@ -127,7 +110,7 @@ impl Front<'_> {
 
     /// `run` gets a command and returns its exit status, and what it wants. If the program
     /// is not there yet, it gets another one once it is.
-    fn ask<T>(
+    pub(crate) fn ask<T>(
         &self,
         (server, silent): (&str, bool),
         args: &[OsString],
@@ -139,43 +122,6 @@ impl Front<'_> {
         }
         self.servers.install(server, silent)?;
         run(self.command(server, args, silent)?)
-    }
-
-    pub(crate) fn run(&self, run: &Run) -> Result<i32> {
-        let server = run.server.as_deref().unwrap_or(LOCAL);
-        ensure!(is_server(server), "{server} is no name of a server");
-        let mut args: Vec<OsString> = vec!["run".into()];
-        if let Some(name) = &run.name {
-            args.extend(["--name".into(), name.into()]);
-        }
-        let directory = match &run.directory {
-            directory if server != LOCAL => directory.clone(),
-            // From where the user is.
-            directory => Some(std::env::current_dir()?.join(directory.clone().unwrap_or_default())),
-        };
-        if let Some(directory) = directory {
-            args.extend(["--directory".into(), directory.into()]);
-        }
-        args.push("--".into());
-        args.extend(run.command.iter().cloned());
-        let started = start(server, || {
-            self.ask((server, false), &args, |mut command| {
-                let output = command.stderr(Stdio::inherit()).output()?;
-                Ok((output.status.code(), output.stdout))
-            })
-        })?;
-        let Some(id) = started.id else {
-            match started.code {
-                Some(NO_CONNECTION) if started.was_reached => bail!(
-                    "the connection to {server} was lost. `{} list` shows whether the job has begun",
-                    self.program
-                ),
-                Some(NO_CONNECTION) => bail!("no connection to {server}"),
-                _ => bail!("the job did not start"),
-            }
-        };
-        writeln!(io::stdout(), "{server}:{id}")?;
-        Ok(0)
     }
 
     fn list(&self, list: &List) -> Result<i32> {
@@ -349,7 +295,7 @@ impl Which {
 }
 
 /// Not something that ssh takes for an option.
-fn is_server(name: &str) -> bool {
+pub(crate) fn is_server(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && !name.contains(|ch: char| ch.is_whitespace())
 }
 
@@ -522,10 +468,4 @@ fn remembered() -> BTreeSet<String> {
         .lines()
         .map(str::to_owned)
         .collect()
-}
-
-/// `words` as one line for the shell of a server.
-pub(crate) fn line<'a>(words: impl IntoIterator<Item = &'a OsStr>) -> OsString {
-    let words: Vec<_> = words.into_iter().map(run::quoted).collect();
-    words.join(OsStr::new(" "))
 }

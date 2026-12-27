@@ -1,7 +1,8 @@
 //! Puts this program on servers, and runs it there. It needs nothing there but a shell and
 //! room for one file in the home directory.
 
-use crate::jobs::front::{line, Servers, MISSING};
+use crate::jobs::front::{Servers, MISSING};
+use crate::jobs::quoted;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -68,8 +69,32 @@ impl Ssh {
         let words = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(&script)];
         let words = words.into_iter().chain([OsStr::new("job")]);
         let words = words.chain(args.iter().map(OsString::as_os_str));
-        ssh.arg("--").arg(server).arg(line(words));
+        let words: Vec<_> = words.map(quoted).collect();
+        let (server, port) = destination(server);
+        if let Some(port) = port {
+            ssh.args(["-p", port]);
+        }
+        ssh.arg("--").arg(server).arg(words.join(OsStr::new(" ")));
         ssh
+    }
+}
+
+/// `syq` puts a port behind the name, and an address with colons between brackets.
+fn destination(server: &str) -> (String, Option<&str>) {
+    let (name, port) = match server.rsplit_once(':') {
+        Some((name, port))
+            if port.parse::<u16>().is_ok()
+                && !name.contains("//")
+                && (name.ends_with(']') || !name.contains(':')) =>
+        {
+            (name, Some(port))
+        }
+        _ => (server, None),
+    };
+    let is_plain = |ch: &char| !matches!(ch, '[' | ']');
+    match name.contains("//") {
+        true => (name.to_owned(), port),
+        false => (name.chars().filter(is_plain).collect(), port),
     }
 }
 
@@ -126,5 +151,26 @@ chmod 700 "$new" && mv -f "$new" "$directory/job""#
             .status()?;
         ensure!(status.success(), "could not copy this program to {server}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_server_can_have_a_port_and_an_address_with_colons() {
+        for (server, name, port) in [
+            ("me@box", "me@box", None),
+            ("me@box:2222", "me@box", Some("2222")),
+            ("me@[fe80::1%eth0]:22", "me@fe80::1%eth0", Some("22")),
+            ("[::1]", "::1", None),
+            ("fe80::1", "fe80::1", None),
+            ("ssh://me@box:2222", "ssh://me@box:2222", None),
+        ] {
+            assert_eq!(
+                super::destination(server),
+                (name.to_owned(), port),
+                "{server}"
+            );
+        }
     }
 }
