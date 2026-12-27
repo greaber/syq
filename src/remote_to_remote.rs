@@ -661,6 +661,13 @@ enum AgentForwarding {
     Constrained { ambient: String, broker: String },
 }
 
+/// A login of its own that runs `remote_command`, without the user's agent.
+pub(crate) fn plain_command(spec: &crate::conn::RemoteSpec, remote_command: &str) -> Command {
+    let agent = Some(&AgentForwarding::Disabled);
+    let (user, host) = (spec.user.as_deref(), &spec.host);
+    direct_command(&spec.rsh, user, host, spec.port, remote_command, agent)
+}
+
 fn direct_command(
     rsh: &[String],
     user: Option<&str>,
@@ -1640,31 +1647,6 @@ fn native_placement_arg(args: &Args) -> Result<&'static str> {
     )
 }
 
-/// The command that starts `remote_command` in the background on a server,
-/// detached from the SSH session, with its output in a log under
-/// `~/.syq/NAME-…`. It prints the log's path once the coordinator says it is
-/// ready, or the log and the coordinator's status if it exits first. With
-/// `input`, the coordinator reads the session's input, which it takes before
-/// it is ready; otherwise its input is empty.
-fn detached_launcher_command(
-    remote_command: &str,
-    name: &str,
-    input: bool,
-    (readiness_attempts, termination_attempts): (u32, u32),
-) -> String {
-    // A background command's input is empty unless redirected explicitly,
-    // so the session's input goes to it through descriptor 3.
-    let (keep, stdin) = if input {
-        ("exec 3<&0; ", "<&3 3<&-")
-    } else {
-        ("", "< /dev/null")
-    };
-    format!(
-        "{keep}mkdir -p \"$HOME/.syq\" && [ -x /bin/kill ] || {{ echo 'syq: detached launch requires /bin/kill for process-group cleanup' >&2; exit 1; }}; if command -v setsid >/dev/null 2>&1; then new_session() {{ exec setsid \"$@\"; }}; elif command -v perl >/dev/null 2>&1; then new_session() {{ exec perl -MPOSIX -e 'POSIX::setsid() or die \"setsid: $!\\n\"; exec {{ $ARGV[0] }} @ARGV or die \"exec: $!\\n\"' -- \"$@\"; }}; else echo 'syq: detached launch requires setsid or perl to start a new session' >&2; exit 1; fi; log=\"$HOME/.syq/{name}-$(date +%Y%m%d-%H%M%S)-$$.log\" && ready=\"$log.ready\" && rm -f -- \"$ready\" && {{ terminate_group() {{ /bin/kill -TERM -- \"-$pid\" 2>/dev/null || :; j=0; while /bin/kill -0 -- \"-$pid\" 2>/dev/null && [ \"$j\" -lt {termination_attempts} ]; do j=$((j + 1)); sleep 1; done; if /bin/kill -0 -- \"-$pid\" 2>/dev/null; then /bin/kill -KILL -- \"-$pid\" 2>/dev/null || :; fi; wait \"$pid\" 2>/dev/null || :; j=0; while /bin/kill -0 -- \"-$pid\" 2>/dev/null && [ \"$j\" -lt {termination_attempts} ]; do j=$((j + 1)); sleep 1; done; ! /bin/kill -0 -- \"-$pid\" 2>/dev/null; }}; SYQ_INTERNAL_DETACH_READY=\"$ready\" new_session nohup sh -c {} > \"$log\" 2>&1 {stdin} & pid=$!; i=0; while [ \"$i\" -lt {readiness_attempts} ]; do if [ -f \"$ready\" ]; then rm -f -- \"$ready\"; echo \"$log\"; exit 0; fi; if ! kill -0 \"$pid\" 2>/dev/null; then wait \"$pid\"; status=$?; cat -- \"$log\" >&2; exit \"$status\"; fi; i=$((i + 1)); sleep 1; done; if ! terminate_group; then rm -f -- \"$ready\"; cat -- \"$log\" >&2; echo 'syq: could not terminate timed-out detached coordinator process group' >&2; exit 1; fi; rm -f -- \"$ready\"; cat -- \"$log\" >&2; echo 'syq: detached coordinator did not become ready within {readiness_attempts} seconds' >&2; exit 1; }}",
-        shell_words::quote(remote_command)
-    )
-}
-
 /// What a coordinator's command depends on besides the copy's own options.
 #[derive(Clone)]
 pub(crate) struct CoordinatorCommand<'a> {
@@ -2502,39 +2484,25 @@ fn run_remote(
         if !args.route.detach {
             return Ok(remote_cmd);
         }
-        // Survive the loss of this ssh session: new session, no controlling
-        // terminal, everything to a log file. A forwarded agent disappears
-        // when the launcher session ends, so hostA needs its own credentials
-        // for a detached transfer to hostB.
-        // The basename is interpolated into a remote shell command; allow only
-        // safe characters so a crafted filename can't inject commands.
-        let raw = srcs[0]
-            .path
-            .strip_suffix(b"/")
-            .unwrap_or(&srcs[0].path)
-            .rsplit(|byte| *byte == b'/')
-            .next()
-            .unwrap_or(b"syq");
-        let name: String = String::from_utf8_lossy(raw)
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let name = if name.trim_matches('.').is_empty() {
-            "syq".to_string()
-        } else {
-            name
+        // A forwarded agent disappears when this session ends, so hostA needs
+        // its own credentials for a detached transfer to hostB.
+        let source = srcs[0].path.strip_suffix(b"/").unwrap_or(&srcs[0].path);
+        let source = source.rsplit(|byte| *byte == b'/').next().unwrap_or(source);
+        let more = match srcs.len() {
+            1 => String::new(),
+            sources => format!(" and {} more", sources - 1),
         };
-        Ok(detached_launcher_command(
-            &remote_cmd,
+        let name = format!(
+            "{}{more} → {}:{}",
+            String::from_utf8_lossy(source),
+            endpoint_display(peer),
+            String::from_utf8_lossy(&dst.path),
+        );
+        Ok(crate::detached::start_command(
+            &spec,
             &name,
             entry_key.is_some(),
-            (30, 5),
+            &remote_cmd,
         ))
     };
     let mut remote_cmd = coordinator_command(command.clone())?;
@@ -2580,7 +2548,7 @@ fn run_remote(
     if args.route.detach {
         // A restricted copy's coordinator reads the entry key and the
         // directive from its input before it says it is ready, as an
-        // attached one does; the launcher passes the input on to it.
+        // attached one does; the job passes the input on to it.
         let input = entry_key.as_ref().zip(directive.as_ref());
         let run = || {
             let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
@@ -2606,38 +2574,41 @@ fn run_remote(
             let output = child
                 .wait_with_output()
                 .with_context(|| format!("wait for {:?}", rsh[0]))?;
-            // A coordinator that did not take its input reports why in its
-            // log, which the launcher prints.
+            // A coordinator that did not take its input reports why.
             if let Some(writer) = writer {
                 let _ = writer.join();
             }
             anyhow::Ok(output)
         };
-        let out = spec.with_helper(
-            |_| run(),
-            |out| {
-                out.as_ref()
-                    .is_ok_and(|out| crate::remote_helper::needs_install(out.status.code()))
-            },
-        )?;
-        // The launcher printed the coordinator's log, which says why.
-        if let Some(error) = other_build(out.status.code()) {
+        let started = crate::detached::start(&coordinator_target, args.rsh.is_none(), || {
+            spec.with_helper(
+                |_| run(),
+                |out| {
+                    out.as_ref()
+                        .is_ok_and(|out| crate::remote_helper::needs_install(out.status.code()))
+                },
+            )
+        })?;
+        // What the coordinator has said tells why.
+        if let Some(error) = other_build(started.code) {
             return Err(error);
         }
-        let log = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() || log.is_empty() {
+        let Some(id) = started.id else {
+            if started.is_unclear() {
+                bail!("the connection to {coordinator_host} was lost. `syq jobs list {coordinator_target}` shows whether the copy has begun there");
+            }
             bail!("could not start detached transfer on {coordinator_host}");
-        }
-        // The handoff is the command's result, not chatter: -q trims it to
-        // the bare coordinator and log path rather than suppressing it.
-        let handoff = if args.quiet {
-            format!("{coordinator_target}:{log}")
-        } else {
-            format!("syq: started on {coordinator_target}, log {log}")
         };
-        crate::output::write_stdout(format_args!("{handoff}")).with_context(|| {
-            format!("job started on {coordinator_target}, log {log}, but writing its location to stdout failed")
-        })?;
+        let job = format!("{coordinator_target}:{id}");
+        // The handoff is the command's result, not chatter: -q trims it to
+        // the job's name rather than suppressing it.
+        let handoff = if args.quiet {
+            job.clone()
+        } else {
+            format!("syq: started as job {job}; `syq jobs` shows how far it is")
+        };
+        crate::output::write_stdout(format_args!("{handoff}"))
+            .with_context(|| format!("started as job {job}, but writing that to stdout failed"))?;
         return Ok(0);
     }
     if !args.quiet {

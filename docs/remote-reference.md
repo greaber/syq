@@ -244,9 +244,19 @@ with `--auth-from @NAME` is separate.
 ## Detached copies
 
 `--detach` keeps the copy running after your command exits, and cannot use
-`--results`. Save the remote log location it prints; if printing fails, the
-job may still be running. The server running the copy needs `/bin/kill` and
-either `setsid` or `perl`.
+`--results`. It prints the name of a job, such as `hostA:9v4x2`.
+[`syq jobs`](commands/jobs.md) shows how far it is, follows its log, waits for
+it or cancels it:
+
+```sh
+syq cp --from hostA --src project --to hostB --into backup --detach
+syq jobs
+syq jobs log -f hostA:9v4x2
+```
+
+Your laptop only has to be connected while the copy starts. If hostA restarts,
+the copy ends there, and the list shows it as lost. Run it again, and it goes
+on where it was.
 
 A detached restricted copy runs until it finishes, its seven days to finish
 run out, or you revoke hostB's enrollment. Your laptop doesn't see hostB's

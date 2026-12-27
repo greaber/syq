@@ -334,6 +334,22 @@ fn a_job_that_cannot_be_read_is_not_over() {
     lab.job(&["cancel", &job]);
 }
 
+/// It has ten seconds.
+#[test]
+fn what_does_not_stop_by_itself_is_killed() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run(
+        "trap '' TERM; (while :; do sleep 0.1; done) & echo $! > child; echo $$ > parent; wait",
+    );
+    lab.has_begun(&["child", "parent"]);
+    lab.job(&["cancel", &job]);
+    assert_eq!(lab.state(&job), "cancelled");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 9));
+    for file in ["one/parent", "one/child"] {
+        assert!(!is_alive(&lab.path(file)), "{file}");
+    }
+}
+
 /// Many scripts end with that. They mean what they have started, and not the job itself.
 #[test]
 fn a_command_can_kill_its_own_group() {

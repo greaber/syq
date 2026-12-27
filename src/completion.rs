@@ -545,7 +545,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     let args_before = &words[2..index];
     match command {
         "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "doctor"
-        | "manifest" => management_candidates(command, args_before, current),
+        | "jobs" | "manifest" => management_candidates(command, args_before, current),
         "help" => Ok(help_candidates(args_before, current)),
         "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "find" | "ls" | "rsync" => {
             filesystem_command_candidates(command, args_before, current)
@@ -692,6 +692,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "mv",
         "ssh",
         "exec",
+        "jobs",
         "rm",
         "clean-partials",
         "diff",
@@ -728,6 +729,7 @@ fn public_command(name: &str) -> Option<clap::Command> {
         "--self-update" => Some(crate::help::lifecycle()),
         "tuning-cache" => Some(crate::tune::history::command_for_help()),
         "doctor" => Some(crate::doctor::command_for_help()),
+        "jobs" => Some(crate::detached::command_for_help()),
         _ => crate::cli::command_for_completion(name),
     }
 }

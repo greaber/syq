@@ -11,7 +11,8 @@ than 1 MiB and keeps the longer one, and a rerun completes.
 
 With the argument `detached`, it checks the opposite: a `--detach` copy runs
 on after the command that started it returns, keeps the destination's entry
-key on the source only until it finishes, and leaves its log there.
+key on the source only until it finishes, and can be found and waited for as a
+job.
 """
 import functools
 import hashlib
@@ -173,23 +174,30 @@ def detached_copy():
                              timeout=60)
     assert started.returncode == 0, started
     handoff = started.stdout.strip()
-    assert handoff.startswith("syq: started on ") and ", log " in handoff, started
-    log = handoff.rsplit(", log ", 1)[1]
+    assert handoff.startswith("syq: started as job source:"), started
+    job = handoff.removeprefix("syq: started as job ").split(";")[0]
     coordinator = probe("source", "coordinator", destination=destination)
     assert coordinator, "the detached copy ended with the command that started it"
     keys = set(probe("source", "key_directories")) - keys_before
     assert len(keys) == 1, f"the detached copy holds no entry key of its own: {keys}"
+    def jobs(*args):
+        return subprocess.run(["syq", "jobs", *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=90)
+    listed = jobs()
+    assert any(job in line and "running" in line for line in listed.stdout.splitlines()), listed
+    assert jobs("wait", job).returncode == 0
     wait_for("the detached copy to finish", lambda: (
         not (alive := probe("source", "alive", processes=coordinator)), alive), timeout=90)
     expected = probe("source", "digests", root=SOURCE, names=list(FILES))
     assert probe("destination", "digests", root=destination, names=list(FILES)) == expected
     left = keys & set(probe("source", "key_directories"))
     assert not left, f"the entry key outlived the detached copy: {left}"
-    text = subprocess.run(["ssh", "source", "cat " + shlex.quote(log)], capture_output=True,
-                          text=True, timeout=30, check=True).stdout
     # The log is the copy's only record; -v leaves its summary there.
-    assert text.strip(), f"the detached copy's log {log} is empty"
-    print(f"a detached copy finished after its command returned; its log: {log}", flush=True)
+    log = jobs("log", job)
+    assert "transferred" in log.stdout, f"the detached copy's log has no summary: {log}"
+    listed = jobs()
+    assert any(job in line and "done" in line for line in listed.stdout.splitlines()), listed
+    print(f"a detached copy finished as {job} after its command returned", flush=True)
 
 
 def main():

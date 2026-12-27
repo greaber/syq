@@ -3278,7 +3278,7 @@ fn no_tcp_route_notice(
 }
 
 fn announce_detached_ready() -> Result<()> {
-    let Some(path) = std::env::var_os("SYQ_INTERNAL_DETACH_READY") else {
+    let Some(path) = std::env::var_os(crate::jobs::READY) else {
         return Ok(());
     };
     let path = std::path::PathBuf::from(path);
@@ -6753,7 +6753,7 @@ fn run_transfer(
     // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
     let routes_pending =
-        std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none() && !pending_tcp_setups.is_empty();
+        std::env::var_os(crate::jobs::READY).is_none() && !pending_tcp_setups.is_empty();
     let defer_transport_setup =
         defer_destination_mutations && !remote_root_initially_missing && routes_pending;
     drop(planning);

@@ -50,6 +50,7 @@ mod descriptor_broker;
 mod descriptor_copy;
 mod destination;
 mod destination_results;
+mod detached;
 mod diff;
 mod directive;
 mod doctor;
@@ -65,6 +66,7 @@ mod http_source;
 mod identity;
 mod inode_metadata;
 mod janky_cat;
+mod jobs;
 #[cfg(target_os = "linux")]
 mod local_copy;
 mod lock_file;
@@ -441,6 +443,12 @@ fn run() {
         }
         return;
     }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some(detached::FLAG) {
+        match detached::serve(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => crate::output::exit_on_error(&error, 1, "syq jobs"),
+        }
+    }
     if argv.len() == 2 && argv[1] == "--internal-data-hop" {
         if let Err(error) = data_path::serve() {
             crate::output::exit_on_error(&error, 1, "syq data path");
@@ -577,6 +585,17 @@ fn run() {
         match doctor::run(&argv[2..]) {
             Ok(code) => crate::output::exit(code),
             Err(error) => crate::output::exit_on_error(&error, 1, "syq doctor"),
+        }
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("jobs") {
+        match detached::run(&argv[2..]) {
+            Ok(code) => crate::output::exit(code),
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<clap::Error>() {
+                    crate::output::exit_with(error);
+                }
+                crate::output::exit_on_error(&error, 1, "syq jobs");
+            }
         }
     }
     if argv.get(1).and_then(|arg| arg.to_str()) == Some("completion") {

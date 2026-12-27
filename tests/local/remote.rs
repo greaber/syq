@@ -5506,7 +5506,7 @@ fn streaming_remote_scan_starts_after_transport_setup() {
             command.arg("--syq-no-tcp");
         }
         if detached {
-            command.env("SYQ_INTERNAL_DETACH_READY", t.path("ready"));
+            command.env("JOB_READY", t.path("ready"));
         }
         let output = command.run().unwrap();
         if require_tcp && !reachable {
