@@ -1,0 +1,295 @@
+//! A group contains only short requests already available to send. There
+//! is no timer and no barrier across responses. Storage admission is still
+//! per request. A stalled or cancelled body has its own credit and lifetime.
+mod provider;
+mod receive;
+mod wire;
+
+use super::*;
+use anyhow::ensure;
+use http::{header, Method, Request};
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::{mpsc, oneshot};
+
+pub(super) use provider::serve;
+pub(super) const METHOD: &str = "SYQ-BATCH";
+const COUNT: usize = 32;
+const SHORT: usize = tuning::PATH_BUFFER as usize;
+const CREDITS: usize = 4;
+/// Bound the objects sharing the link, independently of the HTTP/2 stream
+/// limit and the number of connections near the service.
+pub(super) const CAPACITY: usize = 16_384;
+
+// Keep the latency and memory cost of a single small transfer unchanged.
+// Count calls awaiting headers, including the initial individual requests.
+#[derive(Clone)]
+pub(super) struct Queue(Arc<Shared>);
+
+struct Shared {
+    channel: SendRequest<Bytes>,
+    waiting: AtomicUsize,
+    grouped: tokio::sync::Semaphore,
+    pending: Mutex<Option<Group>>,
+}
+
+impl std::fmt::Debug for Queue {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("short storage requests")
+    }
+}
+
+pub(super) struct Ticket(Queue);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0 .0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn short<B>(r: &Request<B>, pool: Pool, length: usize) -> bool {
+    let h = r.headers();
+    if length > SHORT
+        || !transport::short_object(r, pool == Pool::Small, pool == Pool::Callback)
+        || !transport::shareable(h)
+        || h.contains_key(header::EXPECT)
+        || h.contains_key(header::TRAILER)
+        || h.get_all(header::CONTENT_LENGTH).iter().count() > 1
+    {
+        return false;
+    }
+    match *r.method() {
+        Method::GET => {
+            length == 0
+                && (!h.contains_key(header::CONTENT_LENGTH) || super::content_length(h) == Some(0))
+        }
+        Method::PUT => super::content_length(h) == Some(length as u64),
+        _ => false,
+    }
+}
+
+pub(super) fn eligible(r: &Request<SdkBody>, pool: Pool) -> bool {
+    if !matches!(pool, Pool::Small | Pool::Callback) {
+        return false;
+    }
+    let body = r.body();
+    let length = if body.is_end_stream() {
+        0
+    } else {
+        let Some(n) = body.size_hint().exact().filter(|n| *n <= SHORT as u64) else {
+            return false;
+        };
+        n as usize
+    };
+    if !short(r, pool, length) || (*r.method() == Method::GET && !body.is_end_stream()) {
+        return false;
+    }
+    // Reserve room for postcard lengths and the method, pool, and id.
+    let fields = r
+        .headers()
+        .iter()
+        .map(|(n, v)| n.as_str().len() + v.as_bytes().len() + 10)
+        .sum::<usize>();
+    32 + fields + r.uri().to_string().len() + length <= wire::COMMAND
+}
+
+type Answer = Result<http::Response<SdkBody>, ConnectorError>;
+
+struct Call {
+    request: Request<Bytes>,
+    pool: Pool,
+    answer: oneshot::Sender<Answer>,
+}
+struct Group {
+    calls: Vec<Call>,
+    control: mpsc::UnboundedSender<u8>,
+    updates: mpsc::UnboundedReceiver<u8>,
+}
+
+struct Cancel {
+    id: u8,
+    control: mpsc::UnboundedSender<u8>,
+}
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        if self.id < COUNT as u8 {
+            let _ = self.control.send(self.id);
+        }
+    }
+}
+
+impl Queue {
+    pub(super) fn new(channel: SendRequest<Bytes>) -> Self {
+        Self(Arc::new(Shared {
+            channel,
+            waiting: AtomicUsize::new(0),
+            grouped: tokio::sync::Semaphore::new(CAPACITY),
+            pending: Mutex::new(None),
+        }))
+    }
+
+    pub(super) fn enter(&self) -> Ticket {
+        self.0.waiting.fetch_add(1, Ordering::Relaxed);
+        Ticket(self.clone())
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.0.waiting.load(Ordering::Relaxed) > 8
+    }
+
+    pub(super) async fn submit(
+        &self,
+        request: Request<SdkBody>,
+        pool: Pool,
+    ) -> Result<HttpResponse, ConnectorError> {
+        let (parts, body) = request.into_parts();
+        let data = http_body_util::Limited::new(body, SHORT)
+            .collect()
+            .await
+            .map_err(|_| ConnectorError::io("short storage request interrupted".into()))?;
+        if data.trailers().is_some() {
+            return Err(Permanent::connector(
+                "unexpected trailers in a short storage request",
+            ));
+        }
+        let request = Request::from_parts(parts, data.to_bytes());
+        if !short(&request, pool, request.body().len()) {
+            return Err(Permanent::connector(
+                "wrong size for a short storage request",
+            ));
+        }
+        let (answer, response) = oneshot::channel();
+        let mut cancel = self.push(Call {
+            request,
+            pool,
+            answer,
+        });
+        let result = response
+            .await
+            .map_err(|_| Permanent::connector("the storage data path closed"))?;
+        // A streaming answer takes over cancellation until its last frame.
+        cancel.disarm();
+        HttpResponse::try_from(result?).map_err(|e| ConnectorError::other(e.into(), None))
+    }
+
+    fn push(&self, call: Call) -> Cancel {
+        let mut pending = self.0.pending.lock().unwrap();
+        let group = pending.get_or_insert_with(|| {
+            let (control, updates) = mpsc::unbounded_channel();
+            Group {
+                calls: Vec::new(),
+                control,
+                updates,
+            }
+        });
+        let cancel = Cancel {
+            id: group.calls.len() as u8,
+            control: group.control.clone(),
+        };
+        group.calls.push(call);
+        match group.calls.len() {
+            1 => {
+                let queue = self.clone();
+                let control = group.control.clone();
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    let group = queue
+                        .0
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .take_if(|g| g.control.same_channel(&control));
+                    if let Some(group) = group {
+                        group.run(queue).await;
+                    }
+                });
+            }
+            COUNT => {
+                let group = pending.take().unwrap();
+                tokio::spawn(group.run(self.clone()));
+            }
+            _ => {}
+        }
+        cancel
+    }
+}
+
+impl Cancel {
+    fn disarm(&mut self) {
+        self.id = u8::MAX;
+    }
+}
+
+impl Group {
+    fn commands(&self) -> Result<Option<Bytes>> {
+        let names: Vec<_> = self
+            .calls
+            .iter()
+            .map(|c| c.request.uri().to_string())
+            .collect();
+        let commands: Vec<_> = self
+            .calls
+            .iter()
+            .zip(&names)
+            .enumerate()
+            .filter(|(_, (call, _))| !call.answer.is_closed())
+            .map(|(id, (call, uri))| wire::Command {
+                id: id as u8,
+                callback: matches!(call.pool, Pool::Callback),
+                put: call.request.method() == Method::PUT,
+                uri,
+                fields: call.request.headers().into(),
+                data: call.request.body(),
+            })
+            .collect();
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        wire::pack(&commands, wire::REQUEST).map(Some)
+    }
+
+    async fn run(self, queue: Queue) {
+        let _slots = queue
+            .0
+            .grouped
+            .acquire_many(self.calls.len() as u32)
+            .await
+            .unwrap();
+        let channel = queue.0.channel.clone();
+        // No diagnostics here: commands can contain signed URLs.
+        let Ok(mut channel) = channel.ready().await else {
+            return;
+        };
+        let Ok(Some(bytes)) = self.commands() else {
+            return;
+        };
+        let request = Request::builder()
+            .method(METHOD)
+            .uri("https://syq.invalid/")
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let Ok((response, mut sender)) = channel.send_request(request, false) else {
+            return;
+        };
+        let Self {
+            calls,
+            control,
+            mut updates,
+        } = self;
+        let send = async {
+            mux::send(&mut sender, bytes, false).await?;
+            while let Some(control) = updates.recv().await {
+                mux::send(&mut sender, Bytes::copy_from_slice(&[control]), false).await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            biased;
+            result = receive::responses(calls, control, response) => if result.is_err() {return},
+            _ = send => return,
+        }
+        let _ = sender.send_data(Bytes::new(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,5 @@
 //! Independent, flow-controlled streams over the authenticated circuit.
-//! A storage request or one native syq worker occupies one stream.
+//! A storage stream can carry one request or a group of short ones.
 use super::{pipe::Lifetime, Pipe};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -10,7 +10,7 @@ const CONNECTION_WINDOW: u32 = 64 << 20;
 const STREAM_WINDOW: u32 = 8 << 20;
 const STREAMS: u32 = 8192;
 const FRAME: u32 = 128 << 10;
-const HEADERS: u32 = 256 << 10;
+pub(crate) const HEADERS: u32 = 256 << 10;
 
 /// HTTP/2 exposes a DATA frame only once the entire frame has arrived.
 /// A default frame takes two minutes at the slowest selectable rate.

@@ -1,0 +1,223 @@
+use super::{wire::Reply, *};
+use bytes::BytesMut;
+use tokio::sync::{Notify, Semaphore};
+
+struct Control {
+    cancel: Notify,
+    credit: Semaphore,
+}
+
+struct Response<'a> {
+    id: u8,
+    control: &'a Control,
+    records: mpsc::Sender<Bytes>,
+}
+
+impl Response<'_> {
+    async fn emit(&self, reply: Reply<'_>) -> Result<()> {
+        self.records
+            .send(wire::pack(&(self.id, reply), wire::REPLY)?)
+            .await?;
+        Ok(())
+    }
+
+    async fn stream(&self, reply: Reply<'_>) -> Result<()> {
+        self.control.credit.acquire().await?.forget();
+        self.emit(reply).await
+    }
+
+    async fn forward(
+        &self,
+        provider: &Provider,
+        command: wire::Command<'_>,
+        packet: &Bytes,
+        permit: tuning::Permit,
+    ) -> Result<()> {
+        let (pool, request) = command.decode(packet)?;
+        if !provider.allows(&request) || !short(&request, pool, request.body().len()) {
+            return self
+                .emit(Reply::Reset(h2::Reason::REFUSED_STREAM.into()))
+                .await;
+        }
+        let (reply, receipt) = provider
+            .request(request.map(SdkBody::from), pool, Some(permit))
+            .await?;
+        let (head, mut body) = reply.into_parts();
+        let status = head.status.as_u16();
+        let fields = (&head.headers).into();
+        // Keep the common case to one record. Never wait for more bytes
+        // before reporting response headers to the SDK's timeout machinery.
+        let mut first = None;
+        let complete = if body.is_end_stream() {
+            Some(Bytes::new())
+        } else {
+            match body.frame().now_or_never() {
+                Some(None) => Some(Bytes::new()),
+                Some(Some(Ok(frame)))
+                    if body.is_end_stream()
+                        && frame.data_ref().is_some_and(|b| b.len() <= SHORT) =>
+                {
+                    Some(frame.into_data().unwrap())
+                }
+                Some(Some(Ok(frame))) => {
+                    first = Some(frame);
+                    None
+                }
+                Some(Some(Err(_))) => anyhow::bail!("storage response interrupted"),
+                None => None,
+            }
+        };
+        self.emit(Reply::Head {
+            status,
+            fields,
+            complete: complete.as_deref().map(serde_bytes::Bytes::new),
+        })
+        .await?;
+        if complete.is_none() {
+            loop {
+                let frame = if let Some(frame) = first.take() {
+                    frame
+                } else {
+                    let Some(frame) = body.frame().await else {
+                        break;
+                    };
+                    frame.map_err(|_| anyhow::anyhow!("storage response interrupted"))?
+                };
+                if let Some(data) = frame.data_ref() {
+                    for chunk in data.chunks(SHORT) {
+                        self.stream(Reply::Data(chunk)).await?;
+                    }
+                } else if let Some(fields) = frame.trailers_ref() {
+                    self.stream(Reply::Trailers(fields.into())).await?;
+                }
+            }
+            self.emit(Reply::End).await?;
+        }
+        receipt.complete();
+        Ok(())
+    }
+
+    async fn run(self, provider: &Provider, command: wire::Command<'_>, packet: &Bytes) {
+        // A waiting request needs only its wire fields. Allocate the HTTP
+        // request and provider future once the near-service budget admits it.
+        let send = async {
+            let permit = provider.room.acquire().await;
+            Box::pin(self.forward(provider, command, packet, permit)).await
+        };
+        tokio::select! {
+            biased;
+            _ = self.control.cancel.notified() => {}
+            outcome = send => if let Err(e) = outcome {
+                let _ = self.emit(Reply::Reset(failure(&e).into())).await;
+            }
+        }
+    }
+}
+
+async fn controls(input: &mut RecvStream, mut updates: Bytes, slots: &[Control]) -> Result<()> {
+    loop {
+        for &update in updates.iter() {
+            // Calls cancelled before encoding are omitted from the list.
+            // Their cancellation can still arrive with the other updates.
+            let Some(slot) = slots.get((update & !wire::CREDIT) as usize) else {
+                ensure!(update < COUNT as u8);
+                continue;
+            };
+            if update & wire::CREDIT == 0 {
+                slot.cancel.notify_one();
+            } else {
+                ensure!(slot.credit.available_permits() < CREDITS);
+                slot.credit.add_permits(1);
+            }
+        }
+        let Some(next) = input.data().await else {
+            return Ok(());
+        };
+        updates = next?;
+        input.flow_control().release_capacity(updates.len())?;
+    }
+}
+
+async fn write(mut sender: SendStream<Bytes>, mut records: mpsc::Receiver<Bytes>) -> Result<()> {
+    while let Some(mut data) = records.recv().await {
+        if let Ok(second) = records.try_recv() {
+            let mut many = BytesMut::with_capacity(data.len() + second.len());
+            many.extend_from_slice(&data);
+            many.extend_from_slice(&second);
+            while many.len() < 128 << 10 {
+                let Ok(next) = records.try_recv() else { break };
+                many.extend_from_slice(&next);
+            }
+            data = many.freeze();
+        }
+        mux::send(&mut sender, data, false).await?;
+    }
+    sender.send_data(Bytes::new(), true)?;
+    Ok(())
+}
+
+pub(in super::super) async fn serve(
+    provider: Arc<Provider>,
+    mut input: RecvStream,
+    mut response: h2::server::SendResponse<Bytes>,
+) -> Result<()> {
+    let mut reader = wire::Reader::default();
+    let count = reader.count(&mut input).await?;
+    let Ok(group) = provider.grouped.try_acquire_many(count as u32) else {
+        // Never block with an unread body in the shared receive window.
+        response.send_reset(PROVIDER_IO.into());
+        return Ok(());
+    };
+    let data = reader
+        .next(&mut input, count * wire::COMMAND + 1)
+        .await?
+        .context("missing storage requests")?;
+    let commands: Vec<wire::Command<'_>> = wire::unpack(&data)?;
+    let mut seen = [false; COUNT];
+    for cmd in &commands {
+        let id = cmd.id as usize;
+        ensure!(id < COUNT && !std::mem::replace(&mut seen[id], true));
+    }
+    let n = 1 + commands
+        .iter()
+        .map(|cmd| cmd.id as usize)
+        .max()
+        .context("missing storage requests")?;
+    let slots: Vec<_> = (0..n)
+        .map(|_| Control {
+            cancel: Notify::new(),
+            credit: Semaphore::new(CREDITS),
+        })
+        .collect();
+    let (records, queue) = mpsc::channel(COUNT);
+    let work = futures_util::future::join_all(commands.into_iter().map(|command| {
+        Response {
+            id: command.id,
+            control: &slots[command.id as usize],
+            records: records.clone(),
+        }
+        .run(&provider, command, &data)
+    }));
+    drop(records);
+    let sender = response.send_response(http::Response::new(()), false)?;
+    // The control reader must run even when the WAN writer is waiting
+    // for capacity. Dropping this stream cancels all remaining futures.
+    tokio::select! {
+        biased;
+        outcome = controls(&mut input,reader.remaining(), &slots) => return outcome,
+        outcome = async {
+            tokio::try_join!(async {work.await; anyhow::Ok(())}, write(sender,queue))?;
+            anyhow::Ok(())
+        } => outcome?,
+    }
+    // A client may still have credits in flight when we finish writing.
+    // Send EOF first, release the requests and drain through the peer's EOF.
+    // Dropping an open half instead resets every successful group.
+    drop(data);
+    drop(slots);
+    drop(group);
+    while let Some(chunk) = input.data().await {
+        input.flow_control().release_capacity(chunk?.len())?;
+    }
+    Ok(())
+}

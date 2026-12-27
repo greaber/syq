@@ -109,7 +109,7 @@ fn signed_authority(request: &mut Request<SdkBody>) -> Result<(), ConnectorError
     Ok(())
 }
 
-fn put_size(request: &Request<SdkBody>) -> Option<usize> {
+fn put_size<B>(request: &Request<B>) -> Option<usize> {
     if request.method() != Method::PUT {
         return None;
     }
@@ -124,12 +124,21 @@ fn put_size(request: &Request<SdkBody>) -> Option<usize> {
 }
 
 fn eligible(request: &Request<SdkBody>) -> bool {
-    if request.uri().scheme_str() != Some("https") {
-        return false;
-    }
+    request.uri().scheme_str() == Some("https")
+        && (short_object(request, small_object(), callback()) || listing(request))
+        && shareable(request.headers())
+}
+
+/// The helper can group the same short operations, even when the last
+/// hop uses HTTP/1.1. Callback reads need a single bounded first range.
+pub(in crate::s3::client) fn short_object<B>(
+    request: &Request<B>,
+    whole: bool,
+    batched: bool,
+) -> bool {
     let headers = request.headers();
-    let small = match *request.method() {
-        Method::GET if callback() => {
+    match *request.method() {
+        Method::GET if batched => {
             let mut values = headers.get_all(http::header::RANGE).iter();
             values
                 .next()
@@ -140,9 +149,9 @@ fn eligible(request: &Request<SdkBody>) -> bool {
                 .is_some_and(|end| end < crate::descriptor_copy::batch::BYTES)
                 && values.next().is_none()
         }
-        Method::GET | Method::HEAD => !headers.contains_key(http::header::RANGE) && small_object(),
+        Method::GET | Method::HEAD => !headers.contains_key(http::header::RANGE) && whole,
         Method::PUT => {
-            (small_object() || callback()) && {
+            (whole || batched) && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {
@@ -151,19 +160,21 @@ fn eligible(request: &Request<SdkBody>) -> bool {
             }
         }
         _ => false,
-    };
-    // Never let HTTP/2 silently strip a signed header.
-    (small || listing(request))
-        && ![
-            "connection",
-            "transfer-encoding",
-            "keep-alive",
-            "proxy-connection",
-            "upgrade",
-            "te",
-        ]
-        .iter()
-        .any(|name| headers.contains_key(*name))
+    }
+}
+
+// Never let HTTP/2 silently strip a signed header.
+pub(in crate::s3::client) fn shareable(headers: &http::HeaderMap) -> bool {
+    ![
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "proxy-connection",
+        "upgrade",
+        "te",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
 }
 
 #[derive(Debug)]
