@@ -208,7 +208,7 @@ jobs:
       - name: Lint every Rust target
         id: lint
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       # Native filesystem tests and offline tooling checks create private
       # namespaces. Ubuntu's AppArmor policy otherwise denies the mounts.
       - name: Allow user namespaces for native and tooling tests
@@ -229,9 +229,9 @@ jobs:
         run: |
           read -r -a integration_targets <<< "$INTEGRATION_TARGETS"
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
-            scripts/test.py --workspace --all-targets
+            scripts/test.py --all-targets
           else
-            targets=(--workspace --lib --test job)
+            targets=(--workspace --lib)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
             done

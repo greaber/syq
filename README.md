@@ -16,6 +16,7 @@ Quick links to docs for common tasks:
   Your laptop needs no SSH server or incoming network port.
 - [Run commands on your laptop from a server](https://greaber.github.io/syq/receive.html#run-commands-on-your-laptop)
 - [Copy directly between servers without forwarding your SSH agent](https://greaber.github.io/syq/remote-to-remote.html)
+- [Run commands on servers that go on without you](https://greaber.github.io/syq/commands/job.html)
 - [Copy to, from, and between S3-compatible buckets](https://greaber.github.io/syq/object-storage.html)
 - [Find and list files locally, over SSH, or in S3](https://greaber.github.io/syq/commands/find.html)
 - [Rename and reorganize files during a copy](https://greaber.github.io/syq/mappings.html)

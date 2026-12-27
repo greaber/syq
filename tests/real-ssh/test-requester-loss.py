@@ -181,7 +181,7 @@ def detached_copy():
     keys = set(probe("source", "key_directories")) - keys_before
     assert len(keys) == 1, f"the detached copy holds no entry key of its own: {keys}"
     def jobs(*args):
-        return subprocess.run(["syq", "jobs", *args], stdin=subprocess.DEVNULL,
+        return subprocess.run(["syq", "job", *args], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=90)
     listed = jobs()
     assert any(job in line and "running" in line for line in listed.stdout.splitlines()), listed

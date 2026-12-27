@@ -1,4 +1,5 @@
-//! Commands that go on without the terminal that started them, and without a daemon.
+//! `syq job`: commands that go on without the terminal that started them, and without a
+//! daemon. Detached copies are such jobs, too.
 //!
 //! A job is a directory and one small process, the runner. It starts the command, waits
 //! until that and what it has started in the background have ended, writes down how, and
@@ -7,7 +8,7 @@
 //! What makes itself a daemon, in a session of its own, does not belong to the job. Many
 //! programs leave such a one that stays for hours, as a cache or an ssh connection.
 //!
-//! The files, in a directory for each job in [`crate::JOBS`]:
+//! The files, in a directory for each job in [`JOBS`]:
 //!
 //! - `job.json`: what it is, where it runs and when it began ([`Job`]);
 //! - `command`: the words of the command, until it runs;
@@ -20,13 +21,8 @@
 //! - `result.json`: how it ended ([`Outcome`]). Without it, a job of which nothing is left
 //!   was killed, or its machine restarted. `lost` is there since somebody first saw that.
 //!
-//! Several versions of the programs that use this can share a home directory. So a reader
-//! ignores fields that it does not know, and a change that it could misread needs another
-//! [`FORMAT`].
-//!
-//! This is shared by `syq` and the program in `crates/job`, which includes this file by
-//! its path. It uses nothing else of either but [`crate::JOBS`]. Each has its own jobs, so
-//! that nobody stops with one what belongs to the other.
+//! Several versions of syq can share a home directory. So a reader ignores fields that it does
+//! not know, and a change that it could misread needs another [`FORMAT`].
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,8 +35,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod front;
 mod processes;
-pub(crate) mod run;
-pub(crate) mod serve;
+mod run;
+mod scope;
+mod serve;
+pub(crate) mod servers;
+mod terminal;
+
+/// Where jobs are, in the home directory. This is state of syq, which receivers protect.
+pub(crate) const JOBS: &str = ".local/state/syq/jobs";
 
 /// A command can replace the file that this variable names with a [`Status`] as JSON.
 pub(crate) const STATUS: &str = "JOB_STATUS";
@@ -48,7 +50,14 @@ pub(crate) const STATUS: &str = "JOB_STATUS";
 /// is under way.
 pub(crate) const READY: &str = "JOB_READY";
 
+pub(crate) use run::new_start;
+pub(crate) use serve::main as served;
+
 const FORMAT: u32 = 1;
+/// What became of each start, by the name that it was given ([`run::begun`]).
+const STARTS: &str = ".starts";
+/// Nobody asks for a start again after this long.
+const STARTED: Duration = Duration::from_secs(24 * 60 * 60);
 /// What has ended is forgotten after this long.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// How long a job that is to stop has to do so by itself.
@@ -75,6 +84,14 @@ struct Job {
     /// What people call that machine.
     host: String,
     began: u64,
+    /// The words of the command. A copy has none that would tell anybody more than its name.
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    directory: Option<String>,
+    /// It has a terminal for its output.
+    #[serde(default)]
+    terminal: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,6 +100,12 @@ struct Outcome {
     /// to end, as it had not done what it was to do.
     code: i32,
     cancelled: bool,
+    /// It did not end by itself when it was told to.
+    #[serde(default)]
+    killed: bool,
+    /// Not all that it wrote to its terminal is in the log.
+    #[serde(default)]
+    cut: bool,
     ended: u64,
 }
 
@@ -121,6 +144,12 @@ pub(crate) struct Entry {
     /// The machine that knows more, if this one does not.
     pub(crate) elsewhere: Option<String>,
     pub(crate) status: Option<Status>,
+    /// Seconds since it last said anything, while it runs.
+    pub(crate) silent: Option<u64>,
+    pub(crate) command: Option<Vec<String>>,
+    pub(crate) directory: Option<String>,
+    /// The file with all that it has said, on its machine.
+    pub(crate) log: String,
 }
 
 /// Whoever wanted the output may not want any more of it, as `head`. That is no failure.
@@ -185,7 +214,7 @@ fn home() -> Result<PathBuf> {
 
 /// Not `XDG_STATE_HOME`, as a login that only runs a command may not have it.
 fn root() -> Result<PathBuf> {
-    Ok(home()?.join(crate::JOBS))
+    Ok(home()?.join(JOBS))
 }
 
 /// Makes it if it is not there. What jobs print is for nobody else.
@@ -257,6 +286,11 @@ impl Dir {
             }
         }
         Ok(all)
+    }
+
+    fn id(&self) -> String {
+        let name = self.0.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -340,7 +374,8 @@ impl Dir {
     /// None if somebody has just removed it, or if it is no job.
     fn entry(&self) -> Option<Entry> {
         let now = now();
-        let id = self.0.file_name()?.to_string_lossy().into_owned();
+        let id = self.id();
+        let log = self.file("log").to_string_lossy().into_owned();
         let Ok(job) = self.job() else {
             return Some(Entry {
                 id,
@@ -351,6 +386,10 @@ impl Dir {
                 ended: None,
                 elsewhere: None,
                 status: None,
+                silent: None,
+                command: None,
+                directory: None,
+                log,
             });
         };
         let job = job?;
@@ -366,7 +405,19 @@ impl Dir {
             elsewhere: (state == State::Unknown && job.machine != machine()).then_some(job.host),
             name: job.name,
             status: read(&self.file("status.json")).ok().flatten(),
+            silent: (state == State::Running).then(|| self.silent()).flatten(),
+            command: job.command,
+            directory: job.directory,
+            log,
         })
+    }
+
+    /// Seconds since the command last wrote anything that others can see.
+    fn silent(&self) -> Option<u64> {
+        let modified = |name| fs::metadata(self.file(name)).and_then(|file| file.modified());
+        let files = ["log", "status.json"].into_iter();
+        let last = files.filter_map(|name| modified(name).ok()).max()?;
+        Some(last.elapsed().map_or(0, |since| since.as_secs()))
     }
 
     /// False if somebody has removed it.
@@ -393,11 +444,12 @@ impl Dir {
 /// Forget what ended long ago, and what is left of starts and removals that were
 /// interrupted. Returns the others.
 fn forget_old() -> Result<Vec<Entry>> {
-    let is_old = |path: &Path| {
+    let is_older = |path: &Path, limit| {
         let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
         let age = modified.ok().and_then(|modified| modified.elapsed().ok());
-        age.is_some_and(|age| age > KEPT)
+        age.is_some_and(|age| age > limit)
     };
+    let is_old = |path: &Path| is_older(path, KEPT);
     let mut kept = Vec::new();
     for dir in Dir::all()? {
         let Some(entry) = dir.entry() else { continue };
@@ -424,5 +476,21 @@ fn forget_old() -> Result<Vec<Entry>> {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+    let starts = root().and_then(|root| Ok(fs::read_dir(root.join(STARTS))?));
+    for start in starts.into_iter().flatten().flatten() {
+        if is_older(&start.path(), STARTED) {
+            let _ = fs::remove_file(start.path());
+        }
+    }
     Ok(kept)
+}
+
+/// The file that this `variable` names, if this process runs as a job. Others use such names
+/// as well, and mean something else.
+pub(crate) fn job_file(variable: &str, name: &str) -> Option<PathBuf> {
+    let file = PathBuf::from(std::env::var_os(variable)?);
+    let is_ours = file.is_absolute()
+        && file.file_name().is_some_and(|own| own == name)
+        && file.with_file_name("job.json").is_file();
+    is_ours.then_some(file)
 }

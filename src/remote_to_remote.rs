@@ -2455,6 +2455,7 @@ fn run_remote(
     let separator = if environment.is_empty() { "" } else { " " };
     // The coordinator's command for `command`: its environment and
     // arguments, started in the background when it is detached.
+    let start = crate::job::new_start()?;
     let coordinator_command = |command: CoordinatorCommand<'_>| -> Result<String> {
         let mut remote = coordinator_arguments(
             args,
@@ -2498,8 +2499,9 @@ fn run_remote(
             endpoint_display(dst),
             String::from_utf8_lossy(&dst.path),
         );
-        Ok(crate::detached::start_command(
+        Ok(crate::job::servers::copy_command(
             &spec,
+            &start,
             &name,
             entry_key.is_some(),
             &remote_cmd,
@@ -2530,13 +2532,13 @@ fn run_remote(
     }
     ensure_coordinator_command_fits(remote_cmd.len(), command_sources)?;
 
-    let separate_login = || {
+    let separate_login = |remote_cmd: &str| {
         direct_command(
             &rsh,
             coordinator.user.as_deref(),
             &coordinator_host,
             coordinator.port,
-            &remote_cmd,
+            remote_cmd,
             default_ssh_agent_policy.as_ref(),
         )
     };
@@ -2550,8 +2552,10 @@ fn run_remote(
         // directive from its input before it says it is ready, as an
         // attached one does; the job passes the input on to it.
         let input = entry_key.as_ref().zip(directive.as_ref());
-        let run = || {
-            let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
+        let run = |remote_cmd: &str, reads_input: bool| {
+            let input = input.filter(|_| reads_input);
+            let login = || separate_login(remote_cmd);
+            let mut child = spec.start_coordinator(remote_cmd, login, |cmd| {
                 cmd.stdin(if input.is_some() {
                     Stdio::piped()
                 } else {
@@ -2580,7 +2584,7 @@ fn run_remote(
             }
             anyhow::Ok(output)
         };
-        // What `syq jobs` needs as well.
+        // What `syq job` needs as well.
         let options = [
             ("--rsh", args.rsh.is_some()),
             ("--syq-path", args.syq_path.is_some()),
@@ -2592,29 +2596,39 @@ fn run_remote(
             [] => String::new(),
             options => format!(", with the same {}", options.join(" and ")),
         };
-        let started = crate::detached::start(&coordinator_target, options.is_empty(), || {
-            spec.with_helper(
-                |_| run(),
+        let ask = |is_again: bool| {
+            let again = is_again.then(|| crate::job::servers::begun_command(&spec, &start));
+            let output = spec.with_helper(
+                |_| match &again {
+                    Some(command) => run(command, false),
+                    None => run(&remote_cmd, true),
+                },
                 |out| {
                     out.as_ref()
                         .is_ok_and(|out| crate::remote_helper::needs_install(out.status.code()))
                 },
-            )
-        })?;
+            )?;
+            Ok((output.status.code(), output.stdout))
+        };
+        let is_plain = options.is_empty();
+        let started = crate::job::servers::start("syq", &coordinator_target, is_plain, ask)?;
         // What the coordinator has said tells why.
         if let Some(error) = other_build(started.code) {
             return Err(error);
         }
         let Some(id) = started.id else {
             if started.is_unclear() {
-                bail!("the connection to {coordinator_host} was lost. `syq jobs list {coordinator_target}` shows whether the copy has begun there{same}");
+                bail!("the connection to {coordinator_host} was lost. `syq job list {coordinator_target}` shows whether the copy has begun there{same}");
+            }
+            if started.has_no_end() {
+                bail!("no connection to {coordinator_host}. If it was lost just now, `syq job list {coordinator_target}` shows whether the copy has begun there{same}");
             }
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");
         let how = match options.is_empty() {
-            true => "`syq jobs` shows how far it is".to_owned(),
-            false => format!("`syq jobs list {coordinator_target}` shows how far it is{same}"),
+            true => "`syq job list` shows how far it is".to_owned(),
+            false => format!("`syq job list {coordinator_target}` shows how far it is{same}"),
         };
         // The handoff is the command's result, not chatter: -q trims it to
         // the job's name rather than suppressing it.
@@ -2695,24 +2709,28 @@ fn run_remote(
                 })
             })
             .transpose()?;
-        let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
-            cmd.stdin(
-                if follow_requester
-                    || path.is_some()
-                    || args.mapping.contents.is_some()
-                    || entry_key.is_some()
-                    || sources_input.is_some()
-                {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                },
-            )
-            .stderr(Stdio::inherit());
-            if relay.is_some() {
-                cmd.stdout(Stdio::piped());
-            }
-        })?;
+        let mut child = spec.start_coordinator(
+            &remote_cmd,
+            || separate_login(&remote_cmd),
+            |cmd| {
+                cmd.stdin(
+                    if follow_requester
+                        || path.is_some()
+                        || args.mapping.contents.is_some()
+                        || entry_key.is_some()
+                        || sources_input.is_some()
+                    {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    },
+                )
+                .stderr(Stdio::inherit());
+                if relay.is_some() {
+                    cmd.stdout(Stdio::piped());
+                }
+            },
+        )?;
         let mut path_guard = if let Some(path) = &path {
             let identified = match crate::data_path::identify_helper(&mut child) {
                 Ok(Some(status)) => return Ok((status, relay)),

@@ -83,8 +83,11 @@ fn configure_at(mut command: Command, path: &str) -> Command {
                         matches!(arg.get_id().as_str(), "timeout" | "name")
                     }
                     "syq doctor" => matches!(arg.get_id().as_str(), "path" | "json"),
-                    "syq jobs list" => arg.get_id() == "json",
-                    "syq jobs log" => arg.get_id() == "follow",
+                    "syq job run" => {
+                        matches!(arg.get_id().as_str(), "cwd" | "name" | "terminal")
+                    }
+                    "syq job list" => arg.get_id() == "json",
+                    "syq job log" => arg.get_id() == "follow",
                     _ => false,
                 };
             arg.hide_short_help(!common)
@@ -490,7 +493,7 @@ pub(crate) fn root() -> Command {
         .subcommand(Command::new("mv").about("Move files and directories: rename them, or copy them and remove the sources"))
         .subcommand(Command::new("ssh").about("Open an SSH shell or run a command, using your own or approved SSH access"))
         .subcommand(Command::new("exec").about("From a server, run a command on a receiving machine after it approves"))
-        .subcommand(Command::new("jobs").about("List, follow and stop copies that go on by themselves (cp --detach)"))
+        .subcommand(Command::new("job").about("Run commands that go on without you, on servers or here, and follow and stop them"))
         .subcommand(Command::new("rm").about("Remove selected files and directory trees"))
         .subcommand(Command::new("clean-partials").about("Delete partial files that interrupted syq copies left in directory trees"))
         .subcommand(Command::new("diff").about("Compare two files or directory trees"))
@@ -588,7 +591,7 @@ pub(crate) fn show_topic(topics: &[std::ffi::OsString]) -> anyhow::Result<()> {
         Some("receiver") => receiver(),
         Some("tuning-cache") => crate::tune::history::command_for_help(),
         Some("doctor") => crate::doctor::command_for_help(),
-        Some("jobs") => crate::detached::command_for_help(),
+        Some("job") => crate::job::front::command_for_help(),
         Some("--self-update") => lifecycle(),
         Some(name) => crate::cli::command_for_completion(name)
             .ok_or_else(|| anyhow::anyhow!("unknown help topic {name:?}"))?,

@@ -71,7 +71,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 | `$XDG_RUNTIME_DIR/syq-persist-UID/` | Persistent connection sockets |
 | `$TMPDIR/syq-persist-UID/`, or in `/tmp` on macOS | Sockets of other SSH connections, during a command and [for five seconds after it](security.md#after-a-command) |
 | `$XDG_RUNTIME_DIR/syq-UID/` | Sockets of copies that are running |
-| `~/.local/state/syq/jobs/` | On a server, its [jobs](commands/jobs.md) with their logs, for at least 14 days after they end. On your machine, the servers where you started some |
+| `~/.local/state/syq/jobs/` | The [jobs](commands/job.md) of this machine with their logs, for at least 14 days after they end, and the servers where you started some |
 | `~/.syq-destinations-v3/` | Registered receiving names on a server |
 | `~/.local/state/syq/enrollments/` | Your [restricted-copy enrollments](remote-reference.md#enrollment), with their entry keys |
 | `~/.local/share/syq/enrollments/` | A server's enrollment state |

@@ -545,7 +545,7 @@ fn candidates(index: usize, words: &[OsString]) -> Result<Vec<Candidate>> {
     let args_before = &words[2..index];
     match command {
         "completion" | "persist" | "receiver" | "exec" | "ssh" | "tuning-cache" | "doctor"
-        | "jobs" | "manifest" => management_candidates(command, args_before, current),
+        | "job" | "manifest" => management_candidates(command, args_before, current),
         "help" => Ok(help_candidates(args_before, current)),
         "cp" | "mv" | "rm" | "clean-partials" | "map" | "diff" | "find" | "ls" | "rsync" => {
             filesystem_command_candidates(command, args_before, current)
@@ -692,7 +692,7 @@ fn root_candidates(current: &[u8]) -> Vec<Candidate> {
         "mv",
         "ssh",
         "exec",
-        "jobs",
+        "job",
         "rm",
         "clean-partials",
         "diff",
@@ -729,7 +729,7 @@ fn public_command(name: &str) -> Option<clap::Command> {
         "--self-update" => Some(crate::help::lifecycle()),
         "tuning-cache" => Some(crate::tune::history::command_for_help()),
         "doctor" => Some(crate::doctor::command_for_help()),
-        "jobs" => Some(crate::detached::command_for_help()),
+        "job" => Some(crate::job::front::command_for_help()),
         _ => crate::cli::command_for_completion(name),
     }
 }
@@ -846,7 +846,11 @@ fn management_candidates(
                 Ok(Vec::new())
             }
         }
-        ("completion", "forget") => Ok(endpoint_candidates(current, EndpointSyntax::Native, None)),
+        // The command, on whatever machine.
+        ("job", "run") if context.terminated => Ok(Vec::new()),
+        ("completion", "forget") | ("job", "run" | "list") => {
+            Ok(endpoint_candidates(current, EndpointSyntax::Native, None))
+        }
         ("persist", "auth-from") => Ok(auth_from_candidates(
             current,
             pscope_from_args(command, args),

@@ -234,7 +234,7 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "mv",
             "ssh",
             "exec",
-            "jobs",
+            "job",
             "rm",
             "diff",
             "manifest",
@@ -250,6 +250,11 @@ fn completion_covers_public_command_routes_and_parser_value_grammar() {
             "doctor",
             "--self-update",
         ],
+    );
+    assert_completion_candidates(
+        &t,
+        &["syq", "job", ""],
+        &["run", "list", "log", "wait", "cancel", "remove", "help"],
     );
     assert_completion_candidates(&t, &["syq", "manifest", ""], &["create", "verify", "help"]);
     assert_completion_candidates(
