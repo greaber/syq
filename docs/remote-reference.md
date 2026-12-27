@@ -245,13 +245,13 @@ with `--auth-from @NAME` is separate.
 
 `--detach` keeps the copy running after your command exits, and cannot use
 `--results`. It prints the name of a job, such as `hostA:9v4x2`.
-[`syq jobs`](commands/jobs.md) shows how far it is, follows its log, waits for
+[`syq job`](commands/job.md) shows how far it is, follows its log, waits for
 it or cancels it:
 
 ```sh
 syq cp --from hostA --src project --to hostB --into backup --detach
-syq jobs
-syq jobs log -f hostA:9v4x2
+syq job list
+syq job log -f hostA:9v4x2
 ```
 
 Your laptop only has to be connected while the copy starts. If hostA restarts,

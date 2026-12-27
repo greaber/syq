@@ -2455,6 +2455,7 @@ fn run_remote(
     let separator = if environment.is_empty() { "" } else { " " };
     // The coordinator's command for `command`: its environment and
     // arguments, started in the background when it is detached.
+    let start = crate::job::new_start()?;
     let coordinator_command = |command: CoordinatorCommand<'_>| -> Result<String> {
         let mut remote = coordinator_arguments(
             args,
@@ -2498,8 +2499,9 @@ fn run_remote(
             endpoint_display(dst),
             String::from_utf8_lossy(&dst.path),
         );
-        Ok(crate::detached::start_command(
+        Ok(crate::job::servers::copy_command(
             &spec,
+            &start,
             &name,
             entry_key.is_some(),
             &remote_cmd,
@@ -2580,7 +2582,7 @@ fn run_remote(
             }
             anyhow::Ok(output)
         };
-        // What `syq jobs` needs as well.
+        // What `syq job` needs as well.
         let options = [
             ("--rsh", args.rsh.is_some()),
             ("--syq-path", args.syq_path.is_some()),
@@ -2592,29 +2594,32 @@ fn run_remote(
             [] => String::new(),
             options => format!(", with the same {}", options.join(" and ")),
         };
-        let started = crate::detached::start(&coordinator_target, options.is_empty(), || {
-            spec.with_helper(
+        let ask = || {
+            let output = spec.with_helper(
                 |_| run(),
                 |out| {
                     out.as_ref()
                         .is_ok_and(|out| crate::remote_helper::needs_install(out.status.code()))
                 },
-            )
-        })?;
+            )?;
+            Ok((output.status.code(), output.stdout))
+        };
+        let is_plain = options.is_empty();
+        let started = crate::job::servers::start("syq", &coordinator_target, is_plain, ask)?;
         // What the coordinator has said tells why.
         if let Some(error) = other_build(started.code) {
             return Err(error);
         }
         let Some(id) = started.id else {
             if started.is_unclear() {
-                bail!("the connection to {coordinator_host} was lost. `syq jobs list {coordinator_target}` shows whether the copy has begun there{same}");
+                bail!("the connection to {coordinator_host} was lost. `syq job list {coordinator_target}` shows whether the copy has begun there{same}");
             }
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");
         let how = match options.is_empty() {
-            true => "`syq jobs` shows how far it is".to_owned(),
-            false => format!("`syq jobs list {coordinator_target}` shows how far it is{same}"),
+            true => "`syq job list` shows how far it is".to_owned(),
+            false => format!("`syq job list {coordinator_target}` shows how far it is{same}"),
         };
         // The handoff is the command's result, not chatter: -q trims it to
         // the job's name rather than suppressing it.

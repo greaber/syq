@@ -282,7 +282,7 @@ pub(super) fn receiver_control_paths(
         ),
         (path_in(home, &SERVER_STATE), "enrollment state directory"),
         (path_in(home, &LOCAL_STATE), "enrollment state directory"),
-        (home.join(crate::JOBS), "directory of detached copies"),
+        (home.join(crate::job::JOBS), "directory of jobs"),
         (
             home.join(".local/share/syq/restricted"),
             "released enrollment state directory",

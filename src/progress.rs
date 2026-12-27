@@ -314,7 +314,7 @@ impl Progress {
             transfer_finished: AtomicBool::new(false),
             clock: Default::default(),
             copy_last_ns: AtomicU64::new(0),
-            job_status: crate::detached::job_file(crate::jobs::STATUS, "status.json"),
+            job_status: crate::job::job_file(crate::job::STATUS, "status.json"),
             term: Mutex::new(TermState {
                 samples: VecDeque::from([(Instant::now(), 0)]),
                 last_results: None,
@@ -691,7 +691,7 @@ impl Progress {
                 let left = eta.map(|eta| format!(", {} left", hms(eta)));
                 // It has ended, or still looks for files.
                 let is_still = status.is_some() || done == 0;
-                let status = crate::jobs::Status {
+                let status = crate::job::Status {
                     done,
                     total: if scan_done { total } else { 0 },
                     note: match is_still {
@@ -700,7 +700,7 @@ impl Progress {
                     },
                 };
                 // Whoever looks at the job misses that. The copy does not.
-                let _ = crate::jobs::replace(file, &status);
+                let _ = crate::job::replace(file, &status);
             }
         }
         // Do not flash a bar on short jobs. Still sample automation and

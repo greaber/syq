@@ -1,16 +1,10 @@
-//! `job` as people use it, with a stand-in for `ssh` that runs everything on this machine,
-//! in another home directory for each server.
-
-#[path = "../../../tests/support/temp.rs"]
-mod temp;
-
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use super::*;
 use std::time::{Duration, Instant};
 
+/// `syq job` as people use it, with a stand-in for `ssh` that runs everything on this machine,
+/// in another home directory for each server.
 struct Lab {
-    root: tempfile::TempDir,
+    root: Tmp,
 }
 
 /// Knows the servers that have a home directory. `down/NAME` cuts all its connections.
@@ -38,31 +32,39 @@ fn text(bytes: &[u8]) -> String {
 
 impl Lab {
     fn new(servers: &[&str]) -> Self {
-        let lab = Self {
-            root: temp::tempdir().unwrap(),
-        };
+        let lab = Self { root: Tmp::new() };
         for directory in ["laptop", "bin", "down"].iter().chain(servers) {
             std::fs::create_dir(lab.path(directory)).unwrap();
         }
-        // Another process writes it. If this one did, one that a test starts meanwhile could
-        // keep it open, and it could not be run ("Text file busy").
-        let mut write = Command::new("/bin/sh");
-        write.args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"]);
-        write.arg(lab.path("bin/ssh")).stdin(Stdio::piped());
-        let mut write = write.spawn().unwrap();
-        let mut input = write.stdin.take().unwrap();
-        input.write_all(SSH.as_bytes()).unwrap();
-        drop(input);
-        assert!(write.wait().unwrap().success());
+        // They have syq already.
+        let identity = binary_identity("--build-identity");
+        for server in servers {
+            for target in [
+                "linux-x86_64",
+                "linux-aarch64",
+                "macos-x86_64",
+                "macos-arm64",
+            ] {
+                let store = format!("{server}/.local/lib/syq/{identity}/{target}");
+                std::fs::create_dir_all(lab.path(&store)).unwrap();
+                let syq = lab.path(&store).join("syq");
+                std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_syq"), syq).unwrap();
+            }
+        }
+        executable(&lab.path("bin/ssh"), SSH.as_bytes());
         lab
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.root.path().join(name)
+        self.root.path(name)
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut job = Command::new(env!("CARGO_BIN_EXE_job"));
+        self.syq(&[&["job"], args].concat())
+    }
+
+    fn syq(&self, args: &[&str]) -> Command {
+        let mut job = Command::new(env!("CARGO_BIN_EXE_syq"));
         let path = std::env::var("PATH").unwrap();
         job.args(args)
             .current_dir(self.path("laptop"))
@@ -124,7 +126,9 @@ impl Lab {
 
     fn directory(&self, job: &str) -> PathBuf {
         let (server, id) = job.split_once(':').unwrap();
-        self.path(server).join(".local/state/jobs").join(id)
+        self.path(if server.is_empty() { "laptop" } else { server })
+            .join(".local/state/syq/jobs")
+            .join(id)
     }
 
     fn until(&self, what: &str, is_so: impl Fn() -> bool) {
@@ -151,9 +155,7 @@ fn is_alive(file: &Path) -> bool {
 fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     let lab = Lab::new(&["one", "two"]);
     assert_eq!(lab.job(&["list"]), "");
-    // To look for jobs puts nothing on a server that never had any.
     assert_eq!(lab.job(&["list", "one"]), "");
-    assert!(!lab.path("one/.local").exists());
     let words = ["it's 100%25 é", "a\\b $HOME! \"q\" *", "two\nlines", ""];
     let mut run = vec![
         "run",
@@ -233,7 +235,9 @@ fn a_command_that_cannot_run_leaves_no_job() {
         ),
         (&["run", "-oProxyCommand=x", "--", "true"], "-o"),
         (&["log", "one:zzzzz"], "there is no job zzzzz"),
-        (&["cancel", "zzzzz"], "SERVER:JOB"),
+        (&["log", ":zzzzz"], "there is no job zzzzz"),
+        (&["list", "one:zzzzz"], "there is no job one:zzzzz"),
+        (&["cancel", "zzzzz"], "nas:9v4x2"),
     ] {
         let output = lab.output(args);
         let errors = text(&output.stderr);
@@ -314,8 +318,9 @@ fn a_job_that_cannot_be_read_is_not_over() {
     for args in [&["wait"][..], &["log", "-f"], &["cancel"], &["remove"]] {
         let output = lab.output(&[args, &[&job]].concat());
         let errors = text(&output.stderr);
+        let code = if args[0] == "wait" { 255 } else { 1 };
         assert!(
-            output.status.code() == Some(1) && errors.contains("whether the job still runs"),
+            output.status.code() == Some(code) && errors.contains("whether the job still runs"),
             "{args:?}: {output:?}"
         );
     }
@@ -342,7 +347,12 @@ fn what_does_not_stop_by_itself_is_killed() {
         "trap '' TERM; (while :; do sleep 0.1; done) & echo $! > child; echo $$ > parent; wait",
     );
     lab.has_begun(&["child", "parent"]);
-    lab.job(&["cancel", &job]);
+    let output = lab.output(&["cancel", &job]);
+    let errors = text(&output.stderr);
+    assert!(
+        output.status.success() && errors.contains("such as a container"),
+        "{errors}"
+    );
     assert_eq!(lab.state(&job), "cancelled");
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 9));
     for file in ["one/parent", "one/child"] {
@@ -359,7 +369,7 @@ fn a_job_starts_if_its_server_cannot_be_remembered() {
     let output = lab.output(&["run", "one", "--", "true"]);
     let errors = text(&output.stderr);
     assert!(
-        errors.contains("job: cannot remember one, so name it"),
+        errors.contains("syq job: cannot remember one, so name it"),
         "{errors}"
     );
     let job = text(&output.stdout);
@@ -483,7 +493,8 @@ fn a_job_whose_own_process_was_killed_is_seen_and_stopped() {
         lab.until("nothing holds it", || lab.state(&job) == "lost");
         assert!(!is_alive(&lab.path("one/it")));
         let output = lab.output(&["wait", &job]);
-        assert_eq!(output.status.code(), Some(1));
+        // Any other status could be that of the command.
+        assert_eq!(output.status.code(), Some(255));
         assert!(
             text(&output.stderr).contains("without saying how"),
             "{output:?}"
@@ -531,12 +542,14 @@ fn jobs_on_this_machine_need_no_login() {
     let lab = Lab::new(&[]);
     std::fs::create_dir(lab.path("laptop/there")).unwrap();
     let job = lab.job(&["run", "-C", "there", "--", "pwd"]);
-    assert!(job.starts_with("localhost:"), "{job}");
+    assert!(job.starts_with(':'), "{job}");
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
     assert_eq!(
         lab.job(&["log", &job]),
         lab.path("laptop/there").display().to_string()
     );
+    assert!(lab.job(&["list"]).starts_with(&job));
+    assert!(lab.list()[0]["server"].is_null());
     assert!(!lab.path("logins").exists());
 }
 
@@ -655,10 +668,8 @@ fn waiting_goes_on_if_nobody_reads() {
 #[test]
 fn a_server_that_only_greets_is_no_success() {
     let lab = Lab::new(&["one"]);
-    let ssh = "#!/bin/sh\necho Welcome, and goodbye\n";
-    let mut write = Command::new("/bin/sh");
-    write.args(["-c", "printf %s \"$1\" > \"$2\"", "sh", ssh]);
-    assert!(write.arg(lab.path("bin/ssh")).status().unwrap().success());
+    let ssh = b"#!/bin/sh\necho Welcome, and goodbye\n";
+    executable(&lab.path("bin/ssh"), ssh);
     for args in [
         &["cancel", "one:aaaaa"][..],
         &["remove", "one:aaaaa"],
@@ -668,7 +679,8 @@ fn a_server_that_only_greets_is_no_success() {
         &["run", "one", "--", "true"],
     ] {
         let output = lab.output(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let code = if args[0] == "wait" { 255 } else { 1 };
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
     }
 }
 
@@ -677,27 +689,12 @@ fn a_server_that_only_greets_is_no_success() {
 #[test]
 fn what_is_on_the_way_does_not_hide_a_job() {
     let lab = Lab::new(&["one"]);
+    let ssh = lab.path("bin/ssh");
+    std::fs::rename(&ssh, lab.path("bin/real")).unwrap();
     let wrap = |last: &str| {
-        let ssh = format!(
-            "#!/bin/sh\nsaid=$(mktemp); \"${{0%/*}}/real\" \"$@\" > \"$said\"; code=$?\n{last}\n"
-        );
-        let mut write = Command::new("/bin/sh");
-        write.args([
-            "-c",
-            "[ -e real ] || mv ssh real; cat > new; chmod 700 new; mv new ssh",
-        ]);
-        let mut write = write
-            .current_dir(lab.path("bin"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(ssh.as_bytes())
-            .unwrap();
-        assert!(write.wait().unwrap().success());
+        let real = "\"${0%/*}/real\" \"$@\"";
+        let script = format!("#!/bin/sh\nsaid=$(mktemp); {real} > \"$said\"; code=$?\n{last}\n");
+        executable(&ssh, script.as_bytes());
     };
     wrap("sed \"s/\\$/$(printf '\\r')/\" \"$said\"; rm \"$said\"; exit $code");
     let job = lab.run("exit 6");
@@ -712,6 +709,21 @@ fn what_is_on_the_way_does_not_hide_a_job() {
     wrap("cat \"$said\"; rm \"$said\"; exit 124");
     let output = lab.output(&["list"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // The first answer gets lost right after the greeting. Asking again starts nothing.
+    wrap(
+        "if [ -e \"$HOME/asked\" ]; then cat \"$said\"; else head -n 2 \"$said\"; code=255; fi
+        touch \"$HOME/asked\"; rm \"$said\"; exit $code",
+    );
+    let output = lab.output(&["run", "--name", "once", "one", "--", "sleep", "60"]);
+    let errors = text(&output.stderr);
+    assert!(
+        errors.contains("lost the connection to one; asking again"),
+        "{errors}"
+    );
+    let once = text(&output.stdout);
+    assert!(once.starts_with("one:"), "{output:?}");
+    assert_eq!(lab.job(&["list"]).matches("once").count(), 1);
+    lab.job(&["cancel", &once]);
     wrap("cat \"$said\"; rm \"$said\"; exit $code");
     assert_eq!(lab.state(&job), "failed");
 }
@@ -745,7 +757,7 @@ fn a_command_can_say_itself_when_it_is_under_way() {
     let lab = Lab::new(&[]);
     std::fs::create_dir(lab.path("laptop/there")).unwrap();
     let start = |options: &[&str], script: &str| {
-        let mut command = lab.command(&["--here", "run", "--ready"]);
+        let mut command = lab.syq(&["--job", "run", "--ready"]);
         command.args(options).args(["--", "sh", "-c", script]);
         // Not in the home directory, as a server can begin elsewhere.
         command.current_dir(lab.path("laptop/there"));
@@ -776,6 +788,112 @@ fn a_command_can_say_itself_when_it_is_under_way() {
     }
     // If it ends before that, whoever has started it learns how.
     assert_eq!(start(&["20"], "exit 78").status.code(), Some(78));
-    let list = lab.job(&["list", "localhost"]);
+    let list = lab.job(&["list"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+}
+
+/// Whoever writes to a terminal is not to hold anything back, and nobody can type there.
+#[test]
+fn a_job_can_have_a_terminal_for_its_output() {
+    let lab = Lab::new(&["one"]);
+    let script = "[ -t 1 ] && [ -t 2 ] && ! [ -t 0 ] && echo \"a terminal $PAGER $TERM\"; exit 4";
+    let job = lab.job(&["run", "-t", "one", "--", "sh", "-c", script]);
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(4));
+    let log = lab.output(&["log", &job]).stdout;
+    assert_eq!(String::from_utf8(log).unwrap(), "a terminal cat dumb\n");
+    // Perl keeps this for itself for as long as it can.
+    let script = "print \"early\\n\"; sleep 60";
+    for (option, says) in [(&["-t"][..], "early"), (&[], "")] {
+        let words = ["one", "--", "perl", "-e", script];
+        let job = lab.job(&[&["run"], option, &words].concat());
+        let began = lab.directory(&job).join("job.json");
+        if says.is_empty() {
+            // As if it had begun a minute ago.
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&began).unwrap()).unwrap();
+            value["began"] = (value["began"].as_u64().unwrap() - 60).into();
+            std::fs::write(&began, value.to_string()).unwrap();
+            let output = lab.output(&["log", &job]);
+            assert!(output.stdout.is_empty());
+            let errors = text(&output.stderr);
+            assert!(errors.contains("`syq job run -t`"), "{errors}");
+        } else {
+            lab.until("it said so", || lab.job(&["log", &job]) == says);
+        }
+        lab.job(&["cancel", &job]);
+        assert_eq!(lab.state(&job), "cancelled");
+    }
+    // Much, and fast, with a child that has it as well.
+    let script = "(seq 100000; echo child) & seq 100000 >/dev/null; wait; echo last";
+    let job = lab.job(&["run", "-t", "one", "--", "sh", "-c", script]);
+    lab.job(&["wait", &job]);
+    let log = lab.job(&["log", &job]);
+    assert_eq!(log.lines().count(), 100_002);
+    assert!(log.starts_with("1\n2\n") && log.ends_with("100000\nchild\nlast"));
+}
+
+/// The log need not travel for that, and nobody has to know where it is.
+#[test]
+fn a_command_can_read_the_log_where_it_is() {
+    let lab = Lab::new(&["one"]);
+    let script = "seq 1000; echo \"it's\"";
+    for job in [lab.run(script), lab.job(&["run", "--", "sh", "-c", script])] {
+        lab.job(&["wait", &job]);
+        assert_eq!(
+            lab.job(&["log", &job, "--", "tail", "-n", "2"]),
+            "1000\nit's"
+        );
+        let output = lab.output(&["log", &job, "--", "grep", "-c", "it's"]);
+        assert_eq!(
+            (output.status.code(), &*text(&output.stdout)),
+            (Some(0), "1")
+        );
+        let output = lab.output(&["log", &job, "--", "grep", "-c", "nothing"]);
+        assert_eq!(
+            (output.status.code(), &*text(&output.stdout)),
+            (Some(1), "0")
+        );
+        // Not even these make syq believe that it is missing there.
+        for code in ["125", "126"] {
+            let output = lab.output(&["log", &job, "--", "sh", "-c", &format!("exit {code}")]);
+            assert_eq!(output.status.code(), Some(code.parse().unwrap()));
+        }
+        let output = lab.output(&["log", &job, "--", "no-such-command"]);
+        assert!(text(&output.stderr).contains("no-such-command: command not found"));
+        let output = lab.output(&["log", "-f", &job, "--", "cat"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+}
+
+#[test]
+fn the_list_tells_what_a_job_is_and_since_when_it_is_silent() {
+    let lab = Lab::new(&["one", "two"]);
+    let words = ["sh", "-c", "echo hi; sleep 60"];
+    std::fs::create_dir(lab.path("one/here")).unwrap();
+    let job = lab.job(&[&["run", "-C", "here", "one", "--"], &words[..]].concat());
+    let other = lab.job(&["run", "two", "--", "true"]);
+    lab.until("it said so", || lab.job(&["log", &job]) == "hi");
+    let list = lab.job(&["list", "--json", &job]);
+    let entry: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(entry["job"], job.as_str());
+    assert_eq!(entry["command"], serde_json::json!(words));
+    assert_eq!(
+        entry["directory"],
+        lab.path("one/here").display().to_string()
+    );
+    assert_eq!(
+        std::fs::read(entry["log"].as_str().unwrap()).unwrap(),
+        b"hi\n"
+    );
+    assert!(entry["silent"].as_u64().unwrap() < 20, "{entry}");
+    assert!(!lab.job(&["list", &job]).contains("silent"));
+    let mut touch = Command::new("touch");
+    touch
+        .args(["-t", "202001010000"])
+        .arg(entry["log"].as_str().unwrap());
+    assert!(touch.status().unwrap().success());
+    assert!(lab.job(&["list", &job]).contains("silent for "));
+    lab.job(&["cancel", &job]);
+    let list = lab.job(&["list", &job, &other]);
     assert_eq!(list.lines().count(), 2, "{list}");
 }

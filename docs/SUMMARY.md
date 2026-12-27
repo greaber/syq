@@ -37,7 +37,7 @@
   - [map](commands/map.md)
   - [ssh](commands/ssh.md)
   - [exec](commands/exec.md)
-  - [jobs](commands/jobs.md)
+  - [job](commands/job.md)
   - [rsync](commands/rsync.md)
   - [persist](commands/persist.md)
   - [receiver](commands/receiver.md)

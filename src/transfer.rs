@@ -3284,7 +3284,7 @@ fn no_tcp_route_notice(
 
 /// What a detached copy creates once it is under way.
 fn detached_ready_file() -> Option<std::path::PathBuf> {
-    crate::detached::job_file(crate::jobs::READY, "ready")
+    crate::job::job_file(crate::job::READY, "ready")
 }
 
 fn announce_detached_ready() -> Result<()> {

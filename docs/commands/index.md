@@ -24,7 +24,7 @@ syq --self-update
 | [`mv`](mv.md) | Move files and directories: rename them, or copy them and remove the sources |
 | [`ssh`](ssh.md) | Open an SSH shell or run a command, using your own or approved SSH access |
 | [`exec`](exec.md) | From a server, run a command on a receiving machine after it approves |
-| [`jobs`](jobs.md) | List, follow and stop copies that go on by themselves (cp --detach) |
+| [`job`](job.md) | Run commands that go on without you, on servers or here, and follow and stop them |
 | [`rm`](rm.md) | Remove selected files and directory trees |
 | [`clean-partials`](clean-partials.md) | Delete partial files that interrupted syq copies left in directory trees |
 | [`diff`](diff.md) | Compare two files or directory trees |

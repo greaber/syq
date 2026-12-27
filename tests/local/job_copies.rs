@@ -28,7 +28,7 @@ impl Servers {
     }
 
     fn jobs(&self, args: &[&str]) -> Output {
-        self.syq(&[&["jobs"], args].concat()).run().unwrap()
+        self.syq(&[&["job"], args].concat()).run().unwrap()
     }
 
     /// Returns what the copy is called.
@@ -70,7 +70,7 @@ fn started(output: &Output) -> String {
     let (job, how) = job.and_then(|said| said.split_once("; ")).expect(&said);
     let server = job.split_once(':').unwrap().0;
     let options = "with the same --rsh and --syq-path";
-    let expected = format!("`syq jobs list {server}` shows how far it is, {options}");
+    let expected = format!("`syq job list {server}` shows how far it is, {options}");
     assert_eq!(how, expected);
     job.to_owned()
 }
@@ -135,7 +135,7 @@ fn a_detached_copy_can_be_cancelled_and_goes_on_when_it_is_run_again() {
     assert!(read(&servers.t.path("dst")) == contents);
 }
 
-/// `syq jobs` finds servers by itself, unless only the user's remote shell leads there.
+/// `syq job` finds servers by itself, unless only the user's remote shell leads there.
 #[test]
 fn a_server_behind_a_remote_shell_is_not_asked_without_it() {
     let servers = Servers::new();
@@ -144,7 +144,7 @@ fn a_server_behind_a_remote_shell_is_not_asked_without_it() {
     assert_output_ok(&servers.jobs(&["wait", &job]));
     let output = servers.jobs(&[]);
     assert_output_ok(&output);
-    assert!(stderr_of(&output).contains("no job was started from here"));
+    assert!(stderr_of(&output).contains("there are no jobs here"));
     assert!(!servers
         .t
         .path("home/.local/state/syq/jobs/servers")
@@ -159,10 +159,10 @@ fn jobs_are_asked_for_as_copies_are() {
     fs::create_dir_all(servers.t.path("remote-home")).unwrap();
     assert_output_ok(&servers.jobs(&["list", "localhost"]));
     let logins = fs::read_to_string(servers.t.path("rsh.log")).unwrap();
-    assert!(logins.contains("--jobs-guarded list"), "{logins}");
+    assert!(logins.contains("--job-guarded list"), "{logins}");
 
     let mut jobs = Command::new(env!("CARGO_BIN_EXE_syq"));
-    jobs.args(["jobs", "--no-bootstrap", "--rsh"])
+    jobs.args(["job", "--no-bootstrap", "--rsh"])
         .arg(&servers.rsh);
     jobs.args(["list", "hostA"]);
     jobs.env("HOME", servers.t.path("home"))
@@ -281,7 +281,7 @@ fn a_copy_that_its_destination_runs_is_named_after_that() {
     );
 }
 
-/// `syq jobs` uses a connection that persistence keeps open, but whoever only looks starts and
+/// `syq job` uses a connection that persistence keeps open, but whoever only looks starts and
 /// records nothing.
 #[test]
 fn looking_for_jobs_leaves_no_trace_of_a_connection() {
@@ -315,7 +315,7 @@ HOME="$FAKE_REMOTE_HOME" exec /bin/sh -c "$line"
     };
     run(&["persist", "on"]);
     let syq = env!("CARGO_BIN_EXE_syq");
-    let list = ["jobs", "--syq-path", syq, "list", "hostA"];
+    let list = ["job", "--syq-path", syq, "list", "hostA"];
     run(&list);
     let status = || -> serde_json::Value {
         serde_json::from_str(&run(&["persist", "status", "--json"])).unwrap()
@@ -334,31 +334,31 @@ HOME="$FAKE_REMOTE_HOME" exec /bin/sh -c "$line"
     run(&["persist", "off"]);
 }
 
-/// The copy may have begun. Whoever looks has to say the same as at the start.
+/// The copy has begun, so it must not begin again.
 #[test]
-fn a_start_whose_answer_got_lost_can_be_looked_for() {
+fn a_start_whose_answer_got_lost_is_asked_for_again() {
     let mut servers = Servers::new();
     write(&servers.t.path("src"), b"contents");
-    let rsh = servers.rsh.clone();
-    // The connection ends after the greeting.
+    // The first connection ends after the greeting.
     servers.at_first(&format!(
-        "case \"$*\" in *guarded*run*) '{}' \"$@\" | head -n 1; exit 255 ;; esac",
-        rsh.display()
+        "case \"$*\" in *guarded*run*) [ -e '{asked}' ] || {{ touch '{asked}'; '{rsh}' \"$@\" | head -n 1; exit 255; }} ;; esac",
+        asked = servers.t.s("asked"),
+        rsh = servers.rsh.display()
     ));
     let (from, to) = (servers.t.s("src"), servers.t.s("dst"));
-    let mut output = servers.syq(&[
+    let args = [
         "cp", "--no-tcp", "--detach", "--from", "hostA", "--src", &from, "--to", "hostB", "--as",
         &to,
-    ]);
-    let output = output.run().unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    let expected = "`syq jobs list hostA` shows whether the copy has begun there, with the same --rsh and --syq-path";
-    assert!(
-        stderr_of(&output).contains(expected),
-        "{}",
-        stderr_of(&output)
-    );
-    servers.rsh = rsh;
+    ];
+    let output = servers.syq(&args).run().unwrap();
+    assert_output_ok(&output);
+    assert!(stderr_of(&output).contains("syq: lost the connection to hostA; asking again"));
+    let job = started(&output);
     let list = text(&servers.jobs(&["list", "hostA"]));
-    assert_eq!(list.lines().count(), 1, "{list}");
+    assert!(
+        list.starts_with(&job) && list.lines().count() == 1,
+        "{list}"
+    );
+    assert_output_ok(&servers.jobs(&["wait", &job]));
+    assert!(read(&servers.t.path("dst")) == b"contents");
 }

@@ -1,6 +1,7 @@
 //! Starts jobs, and stops them.
 
 use super::processes;
+use super::terminal::Terminal;
 use super::*;
 use anyhow::bail;
 use std::ffi::{CString, OsStr, OsString};
@@ -17,6 +18,11 @@ const LOGIN: Duration = Duration::from_secs(30);
 /// How a command ends that was told to.
 const TOLD_TO_END: i32 = 128 + libc::SIGTERM;
 
+/// Letters, and digits, but none that look like others.
+const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+/// Tells [`exec`] that the command has a terminal.
+const TERMINAL: &str = "JOB_TERMINAL";
+
 /// What a job is to run, and how.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Order {
@@ -30,14 +36,18 @@ pub(super) struct Order {
     pub(super) says_ready: Option<Duration>,
     /// The command reads the input of whoever starts it.
     pub(super) takes_input: bool,
+    /// The command has a terminal for its output.
+    pub(super) terminal: bool,
+    /// Asking again with the same one starts nothing ([`new_start`]).
+    pub(super) start: String,
     pub(super) command: Vec<OsString>,
 }
 
 /// How to run this program again, up to the argument that says what to do.
 type Me = [OsString];
 
-/// Start a job. Returns its ID, or how the command ended if it was not under way before.
-/// What that has said goes to `errors`.
+/// Start a job, unless this very start was asked for before. Returns its ID, or how the
+/// command ended if it was not under way before. What that has said goes to `errors`.
 pub(super) fn start(
     me: &Me,
     order: &Order,
@@ -51,28 +61,45 @@ pub(super) fn start(
     let root = make_root()?;
     // That this fails is no reason not to start another one.
     let _ = forget_old();
-    let (id, dir, lock) = make(&root, order)?;
-    let mut runner = match spawn_runner(me, order, &dir, &lock) {
-        Ok(runner) => runner,
-        Err(error) => {
-            dir.remove()?;
-            return Err(error);
+    let since = Instant::now();
+    let (dir, mut runner) = loop {
+        if let Some(dir) = begun(order)? {
+            break (dir, None);
         }
+        if let Some((dir, lock)) = make(&root, order)? {
+            // Only the runner holds the lock after this.
+            match spawn_runner(me, order, &dir, &lock) {
+                Ok(runner) => break (dir, Some(runner)),
+                Err(error) => {
+                    dir.remove()?;
+                    return Err(error);
+                }
+            }
+        }
+        ensure!(since.elapsed() < LOGIN, "an earlier start of this hangs");
+        std::thread::sleep(Duration::from_millis(20));
     };
-    // The runner holds it now.
-    drop(lock);
     let (since, limit) = (Instant::now(), order.says_ready.unwrap_or(LOGIN));
     loop {
         // In this order: one that has ended by now can have been under way before.
-        let is_over = runner.try_wait()?.is_some();
+        let is_over = match &mut runner {
+            Some(runner) => runner.try_wait()?.is_some(),
+            None => !dir.is_held().unwrap_or(false),
+        };
         if is_under_way(&dir) {
-            return Ok(Ok(id));
+            return Ok(Ok(dir.id()));
+        }
+        if runner.is_none() && dir.job()?.is_none() {
+            // It did not start, and nobody has heard why.
+            return start(me, order, errors);
         }
         let is_late = !is_over && since.elapsed() > limit;
         if is_over || is_late {
             if is_late {
                 cancel(&dir)?;
-                runner.wait()?;
+                if let Some(mut runner) = runner {
+                    runner.wait()?;
+                }
             }
             io::copy(&mut File::open(dir.file("log"))?, errors)?;
             let code = dir.outcome()?.map_or(1, |outcome| outcome.code);
@@ -88,41 +115,74 @@ pub(super) fn start(
     }
 }
 
-/// Make everything but the runner. Returns the lock, which is taken. Others only see the job
-/// then, so that nobody ever takes it for one that is over.
-fn make(root: &Path, order: &Order) -> Result<(String, Dir, File)> {
-    for _ in 0..20 {
-        let id = new_id()?;
-        let hidden = Dir(root.join(format!(".new-{id}")));
-        match fs::DirBuilder::new().mode(0o700).create(&hidden.0) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            made => made.with_context(|| format!("create a job in {}", root.display()))?,
-        }
-        let dir = Dir(root.join(&id));
-        let made = fill(&hidden, order).map(|lock| {
-            let named = fs::rename(&hidden.0, &dir.0);
-            named.map(|()| lock)
-        });
-        if let Ok(Ok(lock)) = made {
-            return Ok((id, dir, lock));
-        }
-        let _ = fs::remove_dir_all(&hidden.0);
-        match made.with_context(|| format!("create a job in {}", root.display()))? {
-            // There is one with that ID.
-            Err(_) if dir.0.exists() => {}
-            named => drop(named.with_context(|| format!("create {}", dir.0.display()))?),
-        }
-    }
-    bail!("could not find a name for a job in {}", root.display())
+/// The job of this very start, if somebody has asked for it before.
+fn begun(order: &Order) -> Result<Option<Dir>> {
+    let is_it = |dir: &Dir| {
+        let job = dir.job().ok().flatten();
+        !order.start.is_empty() && job.is_some_and(|job| job.start == order.start)
+    };
+    Ok(Dir::all()?.into_iter().find(is_it))
 }
 
-/// Few letters, and none that look like others.
-fn new_id() -> Result<String> {
-    let letters = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut bytes = [0u8; 5];
+/// Make everything but the runner. Returns the lock, which is taken. Others only see the job
+/// then, so that nobody ever takes it for one that is over. None if somebody else does or did
+/// that for the same start.
+fn make(root: &Path, order: &Order) -> Result<Option<(Dir, File)>> {
+    let there = || format!("create a job in {}", root.display());
+    let hidden = Dir(root.join(format!(".new-{}", order.start)));
+    match fs::DirBuilder::new().mode(0o700).create(&hidden.0) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+        made => made.with_context(there)?,
+    }
+    let make = || {
+        // Its directory can have got its name just before this one was made.
+        if begun(order)?.is_some() {
+            return Ok(None);
+        }
+        let lock = fill(&hidden, order)?;
+        for _ in 0..20 {
+            let dir = Dir(root.join(new_id()?));
+            match fs::rename(&hidden.0, &dir.0) {
+                Ok(()) => return Ok(Some((dir, lock))),
+                // There is one with that ID.
+                Err(_) if dir.0.exists() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("could not find a name")
+    };
+    let made = make();
+    if !matches!(made, Ok(Some(_))) {
+        let _ = fs::remove_dir_all(&hidden.0);
+    }
+    made.with_context(there)
+}
+
+fn letters(first: &[u8], count: usize) -> Result<String> {
+    let mut bytes = vec![0u8; count];
     getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
-    let letter = |byte: &u8| letters[usize::from(*byte) % letters.len()] as char;
-    Ok(bytes.iter().map(letter).collect())
+    let letter = |(at, byte): (usize, &u8)| {
+        let among = if at == 0 { first } else { LETTERS };
+        among[usize::from(*byte) % among.len()] as char
+    };
+    Ok(bytes.iter().enumerate().map(letter).collect())
+}
+
+/// It begins with a letter, so that no port behind the name of a server looks like it.
+fn new_id() -> Result<String> {
+    letters(&LETTERS[..23], 5)
+}
+
+pub(super) fn is_id(text: &str) -> bool {
+    let is_letter = |byte: &u8| LETTERS.contains(byte);
+    text.len() == 5
+        && !text.starts_with(|ch: char| ch.is_ascii_digit())
+        && text.as_bytes().iter().all(is_letter)
+}
+
+/// What whoever starts a job calls that, to ask for it again if the answer got lost.
+pub(crate) fn new_start() -> Result<String> {
+    letters(LETTERS, 20)
 }
 
 fn fill(dir: &Dir, order: &Order) -> Result<File> {
@@ -146,25 +206,38 @@ fn fill(dir: &Dir, order: &Order) -> Result<File> {
     if unsafe { libc::mkfifo(control.as_ptr(), 0o600) } != 0 {
         return Err(io::Error::last_os_error()).context("create the pipe that stops the job");
     }
-    let words = order.command.iter().map(|word| word.to_string_lossy());
-    let name = (order.name.clone()).unwrap_or_else(|| words.collect::<Vec<_>>().join(" "));
+    let words = order
+        .command
+        .iter()
+        .map(|word| word.to_string_lossy().into_owned());
+    let name = order.name.clone();
+    let name = name.unwrap_or_else(|| words.clone().collect::<Vec<_>>().join(" "));
     let job = Job {
         format: FORMAT,
         name,
         machine: machine().to_owned(),
         host: host(),
         began: now(),
+        start: order.start.clone(),
+        command: (order.says_ready.is_none()).then(|| words.collect()),
+        directory: Some(place(order)?.to_string_lossy().into_owned()),
+        terminal: order.terminal,
     };
     replace_with(&dir.file("job.json"), &serde_json::to_vec(&job)?, true)?;
     Ok(lock)
 }
 
+/// Where the command runs.
+fn place(order: &Order) -> Result<PathBuf> {
+    match &order.directory {
+        Some(directory) => Ok(directory.clone()),
+        None if order.says_ready.is_some() => Ok(std::env::current_dir()?),
+        None => home(),
+    }
+}
+
 fn spawn_runner(me: &Me, order: &Order, dir: &Dir, lock: &File) -> Result<Child> {
-    let directory = match &order.directory {
-        Some(directory) => directory.clone(),
-        None if order.says_ready.is_some() => std::env::current_dir()?,
-        None => home()?,
-    };
+    let directory = place(order)?;
     let lock = lock.as_raw_fd();
     let mut runner = Command::new(&me[0]);
     runner.args(&me[1..]).arg("runner").arg(&dir.0);
@@ -223,6 +296,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 struct Course {
     was_told: bool,
     was_cancelled: bool,
+    was_killed: bool,
     is_over: bool,
 }
 
@@ -247,6 +321,13 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     replace(&dir.file("session.json"), &Session { boot, id: session })?;
     // If this does not work here, better no job than one that nobody can stop.
     processes::members(session)?;
+    let job = dir.job()?.context("the job was removed")?;
+    scope::enter(&dir.id(), &job.name);
+    let log = || OpenOptions::new().append(true).open(dir.file("log"));
+    let terminal = match job.terminal {
+        true => Some(Terminal::open(log()?)?),
+        false => None,
+    };
     let mut child = match directory {
         Some(directory) => in_login(me, &dir, directory),
         None => {
@@ -258,6 +339,10 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     };
     child.env(STATUS, dir.file("status.json"));
     child.env(READY, dir.file("ready"));
+    if let Some(terminal) = &terminal {
+        child.stdout(terminal.end()?).stderr(terminal.end()?);
+        child.env(TERMINAL, "1");
+    }
     // A command that signals its own group, as many scripts do at the end, does not mean
     // this process. And one that leads a group cannot leave the session.
     child.process_group(0);
@@ -291,6 +376,9 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     let mut course =
         (changed.wait_while(course, |course| course.was_told && !course.is_over)).unwrap();
     course.is_over = true;
+    if let Some(terminal) = terminal {
+        terminal.close();
+    }
     if course.was_told && !course.was_cancelled {
         // Whoever looks for it finds that it was lost, as if nothing had been written down
         // in time. There is nothing to look for in the session.
@@ -304,6 +392,7 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
             code => code,
         },
         cancelled: course.was_cancelled,
+        killed: course.was_killed,
         ended: now(),
     };
     replace_with(
@@ -357,8 +446,9 @@ fn stop((course, changed): &(Mutex<Course>, Condvar), session: libc::pid_t, is_c
         course.was_told = true;
         course.was_cancelled |= is_cancelled;
     }
-    end(session, None);
-    course.lock().unwrap().is_over = true;
+    let end = end(session, None);
+    let mut course = course.lock().unwrap();
+    (course.is_over, course.was_killed) = (true, end.was_killed);
     changed.notify_all();
 }
 
@@ -368,23 +458,35 @@ fn is_there(session: libc::pid_t) -> bool {
     processes::members(session).map_or(true, |members| !members.is_empty())
 }
 
+struct End {
+    is_over: bool,
+    was_killed: bool,
+}
+
 /// Tell all of them to end, and kill those that do not. Nothing ends one that waits for a
-/// disk that does not answer, so this can take longer than the `limit`, and returns false.
-fn end(session: libc::pid_t, limit: Option<Duration>) -> bool {
+/// disk that does not answer, so this can take longer than the `limit`, and is not over then.
+fn end(session: libc::pid_t, limit: Option<Duration>) -> End {
     let since = Instant::now();
-    let mut were_told = false;
+    let (mut were_told, mut was_killed) = (false, false);
     while is_there(session) {
         if since.elapsed() > PATIENCE {
+            was_killed = true;
             let _ = processes::signal(session, libc::SIGKILL);
         } else if !were_told {
             were_told = processes::signal(session, libc::SIGTERM).is_ok();
         }
         if limit.is_some_and(|limit| since.elapsed() > limit) {
-            return false;
+            return End {
+                is_over: false,
+                was_killed,
+            };
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    true
+    End {
+        is_over: true,
+        was_killed,
+    }
 }
 
 /// Returns once the job has ended. False if it had before.
@@ -398,10 +500,12 @@ pub(super) fn cancel(dir: &Dir) -> Result<bool> {
         if !dir.is_held()? {
             // The runner was killed, but something that it has started still runs.
             if let Some(session) = dir.left()? {
-                ensure!(end(session, Some(2 * PATIENCE)), "the job does not stop");
+                let end = end(session, Some(2 * PATIENCE));
+                ensure!(end.is_over, "the job does not stop");
                 let outcome = Outcome {
                     code: TOLD_TO_END,
                     cancelled: true,
+                    killed: end.was_killed,
                     ended: now(),
                 };
                 let outcome = serde_json::to_vec(&outcome)?;
@@ -439,13 +543,16 @@ pub(super) fn exec(job: &Path, directory: &OsStr) -> Result<std::convert::Infall
     unsafe { libc::flock(new.as_raw_fd(), libc::LOCK_EX) };
     fs::rename(ready.with_extension("new"), &ready)?;
     let there = std::env::set_current_dir(directory);
+    let mut run = Command::new(name);
+    run.args(&command[1..]).env("PWD", directory);
+    run.env_remove(READY).env_remove(TERMINAL);
+    if std::env::var_os(TERMINAL).is_some() {
+        // Nobody can turn a page there, and a log needs no colours.
+        run.envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")]);
+    }
     let error = match there {
         Err(error) => error,
-        Ok(()) => Command::new(name)
-            .args(&command[1..])
-            .env("PWD", directory)
-            .env_remove(READY)
-            .exec(),
+        Ok(()) => run.exec(),
     };
     ready.set_extension("not");
     File::create(ready)?;
@@ -468,7 +575,7 @@ fn is_under_way(dir: &Dir) -> bool {
 
 /// The word without anything that some login shells change even between quotes. Those of the
 /// server's side come like that ([`unguarded`]).
-pub(crate) fn guarded(word: &OsStr) -> String {
+pub(super) fn guarded(word: &OsStr) -> String {
     use std::fmt::Write as _;
     let mut guarded = String::new();
     for part in word.as_bytes().utf8_chunks() {
@@ -487,7 +594,7 @@ pub(crate) fn guarded(word: &OsStr) -> String {
     guarded
 }
 
-pub(crate) fn unguarded(word: &OsStr) -> Result<OsString> {
+pub(super) fn unguarded(word: &OsStr) -> Result<OsString> {
     let mut parts = word.as_bytes().split(|byte| *byte == b'%');
     let mut bytes = parts.next().unwrap_or_default().to_vec();
     for part in parts {
@@ -502,7 +609,7 @@ pub(crate) fn unguarded(word: &OsStr) -> Result<OsString> {
 }
 
 /// For any shell that people log in with, if there is no `!` and no line break in it.
-pub(crate) fn quoted(word: &OsStr) -> OsString {
+fn quoted(word: &OsStr) -> OsString {
     let mut quoted = vec![b'\''];
     for byte in word.as_bytes() {
         match byte {

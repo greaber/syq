@@ -296,7 +296,7 @@ fn every_local_path_option_completes_paths_of_its_kind() {
             let name = option_name(arg);
             let remote = matches!(
                 (top, name.as_slice()),
-                (_, b"--syq-path") | ("rsync", b"--rsync-path") | ("exec", b"--cwd")
+                (_, b"--syq-path") | ("rsync", b"--rsync-path") | ("exec" | "job", b"--cwd")
             );
             let kind = value_completion(top, &name, meta);
             let label = format!(

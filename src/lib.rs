@@ -50,8 +50,6 @@ mod descriptor_broker;
 mod descriptor_copy;
 mod destination;
 mod destination_results;
-mod detached;
-use detached::JOBS;
 mod diff;
 mod directive;
 mod doctor;
@@ -67,7 +65,7 @@ mod http_source;
 mod identity;
 mod inode_metadata;
 mod janky_cat;
-mod jobs;
+mod job;
 #[cfg(target_os = "linux")]
 mod local_copy;
 mod lock_file;
@@ -322,10 +320,10 @@ fn run() {
         }
     };
     // All that this starts is to find the environment as it is.
-    match detached::serve(argv.get(1..).unwrap_or_default()) {
+    match job::served(argv.get(1..).unwrap_or_default()) {
         None => {}
         Some(Ok(code)) => crate::output::exit(code),
-        Some(Err(error)) => crate::output::exit_on_error(&error, 1, "syq jobs"),
+        Some(Err(error)) => crate::output::exit_on_error(&error, 1, "syq job"),
     }
     let environment_options = cli::EnvironmentOptions::take_from_environment();
     raise_nofile();
@@ -500,7 +498,7 @@ fn run() {
     // lists a remote directory.
     if matches!(
         argv.get(1).and_then(|arg| arg.to_str()),
-        Some("ssh" | "persist" | "receiver" | "jobs")
+        Some("ssh" | "persist" | "receiver" | "job")
     ) {
         agent_socket::repair_from_tmux();
     }
@@ -588,14 +586,14 @@ fn run() {
             Err(error) => crate::output::exit_on_error(&error, 1, "syq doctor"),
         }
     }
-    if argv.get(1).and_then(|arg| arg.to_str()) == Some("jobs") {
-        match detached::run(&argv[2..]) {
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some("job") {
+        match job::front::main(&argv[2..]) {
             Ok(code) => crate::output::exit(code),
             Err(error) => {
                 if let Some(error) = error.downcast_ref::<clap::Error>() {
                     crate::output::exit_with(error);
                 }
-                crate::output::exit_on_error(&error, 1, "syq jobs");
+                crate::output::exit_on_error(&error, 1, "syq job");
             }
         }
     }
