@@ -902,9 +902,12 @@ class_: ErrorClass
 
 ### OperationResult
 
-The outcome of one copy operation. A preview can report a failed operation
-if syq cannot inspect an S3 destination. With `check=False`, `cp` returns the
-partial `CpResult`. By default, the same result is available on
+The outcome of one copy operation. An S3 copy preview can report a failed
+operation for an individual entry, for example if syq cannot inspect its
+destination or finds a directory where a file would go. A preview that
+fails before checking entries can return a failure without an
+`OperationResult` event. With `check=False`, `cp` returns the partial or
+failed `CpResult`. By default, the same result is available on
 `SyqOperationError.result`.
 
 The event includes `src` for mapping entries when available and error fields
