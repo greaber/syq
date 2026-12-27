@@ -5715,6 +5715,13 @@ fn a_connection_has_worked_from_its_first_answer_to_its_last() {
     drop((replies, requests));
     conn.reader.take().unwrap().join().unwrap();
     assert_eq!(conn.worked_for(), worked);
+
+    // Nothing was wrong with one that the network has lost.
+    let is_lost = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    conn.observation.is_lost.set(is_lost.clone()).unwrap();
+    assert_eq!(conn.worked_for(), worked);
+    is_lost.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(conn.worked_for(), Duration::MAX);
 }
 
 /// A connection over a socket pair whose peer the test plays: the replies

@@ -349,6 +349,8 @@ pub(crate) struct RemoteSample {
     pub carried: Arc<std::sync::atomic::AtomicU64>,
     /// When the first and the last answer came.
     answered: Mutex<Option<(Instant, Instant)>>,
+    /// Whether the network has lost it (`conn::lost`).
+    pub is_lost: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 impl RemoteSample {
     pub(crate) fn of(carried: Arc<std::sync::atomic::AtomicU64>) -> Self {
@@ -364,8 +366,14 @@ impl RemoteSample {
     }
 
     /// From the first answer to the last. How long the connection has been open
-    /// says less: one that is silent is found dead only after a long time.
+    /// says less: one that is silent is found dead only after a long time. Nothing was
+    /// wrong with one that the network has lost, and a laptop can change networks several
+    /// times within minutes, so that counts as long.
     pub(crate) fn worked_for(&self) -> std::time::Duration {
+        let is_lost = self.is_lost.get();
+        if is_lost.is_some_and(|is_lost| is_lost.load(std::sync::atomic::Ordering::Relaxed)) {
+            return std::time::Duration::MAX;
+        }
         let answered = *self.answered.lock().unwrap();
         answered.map_or_else(Default::default, |(first, last)| last - first)
     }
