@@ -381,7 +381,7 @@ pub trait Conn: Send {
         &mut self,
         _listed: &[(&RegisteredPath, &Entry)],
         _wanted: &crate::proto::ContentsAhead,
-    ) -> Result<Vec<(usize, crate::proto::SmallBlock)>> {
+    ) -> Result<Vec<(usize, Option<crate::proto::SmallBlock>)>> {
         bail!("this connection reads nothing ahead")
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,

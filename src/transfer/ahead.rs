@@ -193,8 +193,11 @@ impl Chosen {
         let mut read = read.into_iter().peekable();
         let mut files = Vec::new();
         for (place, ChosenFile { index, entry, .. }) in self.files.into_iter().enumerate() {
-            let block = read.next_if(|(read, _)| *read == place);
-            let block = block.map(|(_, block)| block).filter(|block| {
+            // There can have been no time for it.
+            let Some((_, block)) = read.next_if(|(read, _)| *read == place) else {
+                continue;
+            };
+            let block = block.filter(|block| {
                 block.data.len() as u64 == entry.size
                     && !opts.source_changed(&entry, block.source.as_ref())
             });

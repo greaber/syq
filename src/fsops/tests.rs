@@ -529,9 +529,9 @@ fn a_file_whose_early_read_failed_is_opened_again() {
     };
     let listed: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
     let files = worker.read_listed(&listed, &wanted(100)).unwrap();
-    let places: Vec<_> = files.iter().map(|(place, _)| *place).collect();
-    assert_eq!(places, [0]);
-    assert_eq!(files[0].1.data, b"whole");
+    let read = |block: &Option<SmallBlock>| block.as_ref().map(|block| block.data.clone());
+    let read: Vec<_> = files.iter().map(|(place, it)| (*place, read(it))).collect();
+    assert_eq!(read, [(0, Some(b"whole".to_vec())), (1, None)]);
     assert!(worker.read_listed(&listed, &wanted(9)).unwrap().is_empty());
     fs::write(path("new"), b"newer").unwrap();
     fs::rename(path("new"), path("short")).unwrap();

@@ -342,7 +342,7 @@ impl Conn for LocalConn {
         &mut self,
         listed: &[(&RegisteredPath, &Entry)],
         wanted: &crate::proto::ContentsAhead,
-    ) -> Result<Vec<(usize, crate::proto::SmallBlock)>> {
+    ) -> Result<Vec<(usize, Option<crate::proto::SmallBlock>)>> {
         self.ops.read_listed(listed, wanted)
     }
 

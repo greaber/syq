@@ -2361,7 +2361,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         let files = ops.read_listed(&listed, contents).unwrap_or_default();
                         let files = files.into_iter();
                         let files: Vec<_> = files
-                            .map(|(index, block)| (first[index].path.clone(), block))
+                            .filter_map(|(index, block)| Some((first[index].path.clone(), block?)))
                             .collect();
                         if !files.is_empty() {
                             w.write_owned(Response::ScanContents(files))?;

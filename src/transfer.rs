@@ -6358,7 +6358,7 @@ fn run_transfer(
     // Unknown when it was not looked up, as under --existing.
     let maybe_network_destination = initial_destination_filesystem
         .as_ref()
-        .is_none_or(|info| info.network);
+        .map_or(!takes_files_beside, |info| info.network);
     let fresh_capacity = initial_destination_filesystem.and_then(|info| {
         (fresh_destination && args.dry_run).then_some(FreshCapacityPlan {
             device: info.device,

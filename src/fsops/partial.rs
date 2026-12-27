@@ -2770,13 +2770,13 @@ impl FsOps {
 
     /// The files among `listed`, by their place there, that the receiver wants, if
     /// there are few and they take no more than it asked for together with their
-    /// attributes. Those that cannot be read are left out, and so are the last ones
-    /// if reading takes long.
+    /// attributes. None of one that could not be read. The last ones are left out if
+    /// reading takes long.
     pub(crate) fn read_listed(
         &mut self,
         listed: &[(&RegisteredPath, &Entry)],
         wanted: &ContentsAhead,
-    ) -> Result<Vec<(usize, SmallBlock)>> {
+    ) -> Result<Vec<(usize, Option<SmallBlock>)>> {
         let bytes = u64::from(wanted.bytes);
         let files: Vec<_> = listed
             .iter()
@@ -2826,9 +2826,10 @@ impl FsOps {
         let files: Vec<_> = files
             .into_iter()
             .zip(blocks)
-            .filter_map(|((index, _), block)| Some((index, block.ok()?)))
+            .map(|((index, _), block)| (index, block.ok()))
             .take_while(|(_, block)| {
-                let left = room.checked_sub(block.bytes_with_attributes());
+                let bytes = block.as_ref().map_or(0, SmallBlock::bytes_with_attributes);
+                let left = room.checked_sub(bytes);
                 room = left.unwrap_or(0);
                 left.is_some()
             })
@@ -2836,7 +2837,7 @@ impl FsOps {
         #[cfg(debug_assertions)]
         record_test_event(
             "SYQ_TEST_LISTED_CONTENTS",
-            format_args!("sent {}", files.len()),
+            format_args!("sent {}", files.iter().flat_map(|(_, it)| it).count()),
         )?;
         Ok(files)
     }

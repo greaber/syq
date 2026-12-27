@@ -523,12 +523,15 @@ fn any_sources_and_destination_take_one_request() {
                     _ => "--ignore=none-is-called-this",
                 };
                 args.extend(usual.then_some(rule));
+                let _ = fs::remove_file(t.path("rsh.log"));
                 let (output, log) = push(&t, &args, &[]);
                 assert_output_ok(&output);
                 if usual {
                     assert_eq!(log, "");
                 } else {
                     assert_asked_once(&t);
+                    let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+                    assert_eq!(logins.lines().count(), 1, "{args:?}: {logins}");
                 }
                 found.push((summary(&output), tree(&base), log));
             }
@@ -691,9 +694,11 @@ fn a_source_that_goes_away_leaves_no_new_directory() {
         ("SYQ_TEST_LISTED_READING_MS", "30"),
         ("SYQ_TEST_LISTED_CONTENTS", &read[..]),
     ];
+    // Those that there was time for go along, and none is looked at again.
     let (output, log) = push(&t, &args, &slow);
     assert_output_ok(&output);
-    assert_eq!(log, "");
+    assert!(log.starts_with("wrote "), "{log}");
+    assert!(!log.contains("finished"), "{log}");
     let read = fs::read_to_string(&read).unwrap();
     assert_eq!(
         read.lines()
