@@ -3997,11 +3997,21 @@ impl RemoteSpec {
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
         let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
+            let kept = mux.kept.as_ref();
+            if let Some(kept) = kept.filter(|_| mux.login_is_open()) {
+                // `Match command` can give this command another user, for instance,
+                // than the one that the open login was made for.
+                let mut own = self.ssh_command(SshConnection::Independent, false);
+                own.arg(remote_command);
+                if !kept.is_for(&self.login_key(&own, None)) {
+                    self.give_up_login();
+                }
+            }
             let mut login = self.ssh_command(SshConnection::Control, false);
             login.arg(remote_command);
             // It ends with the coordinator. If that has to be installed first,
             // the next login does all the rest.
-            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
+            if let Some(kept) = kept.filter(|_| !mux.login_is_open()) {
                 kept.note(self.login_key(&login, None));
             }
             (SshConnection::Control, login)
@@ -4634,9 +4644,8 @@ impl RemoteSpec {
             }
             other => other.map(DataSocket::from),
         };
-        if let Some(socket) = &ssh_socket {
-            self.connections.watched.add(socket);
-        }
+        let watched = &self.connections.watched;
+        let is_lost = ssh_socket.as_ref().map(|socket| watched.add(socket));
         let carried = std::sync::Arc::new(AtomicU64::new(0));
         let received = std::sync::Arc::new(AtomicU64::new(0));
         let child = lost::Ssh::from(child);
@@ -4664,6 +4673,7 @@ impl RemoteSpec {
                 SshConnection::Worker | SshConnection::OptionalChannel
             ),
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
+            is_lost,
             admission,
             ..Transport::new(
                 counted(
@@ -5443,6 +5453,8 @@ struct Transport<R, W> {
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
     own_ssh: bool,
+    /// Whether the network has lost the connection that syq made for its ssh.
+    is_lost: Option<std::sync::Arc<AtomicBool>>,
     /// How many bytes went through ssh, if it has one.
     carried: std::sync::Arc<AtomicU64>,
     /// What an enrolled receiver reads before the preamble.
@@ -5472,6 +5484,7 @@ impl<R, W> Transport<R, W> {
             named_socket: None,
             multiplexed_ssh: false,
             own_ssh: false,
+            is_lost: None,
             carried: Default::default(),
             admission: Vec::new(),
             token: Vec::new(),
@@ -5577,8 +5590,11 @@ impl RemoteSpec {
                 return Err(error);
             }
         };
-        if let Some(socket) = &transport.data_socket {
-            self.connections.watched.add(socket);
+        let watched = &self.connections.watched;
+        let is_lost = transport.data_socket.as_ref();
+        let is_lost = is_lost.map(|socket| watched.add(socket));
+        if let Some(is_lost) = is_lost.or(transport.is_lost) {
+            let _ = observation.is_lost.set(is_lost);
         }
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));

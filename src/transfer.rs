@@ -1459,10 +1459,15 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                         let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
-                        // Such a login does not run in this directory.
+                        // Such a login does not run in this directory. A script around
+                        // ssh gets none, and may change the directory itself.
                         if let Ok(directory) = std::env::current_dir() {
                             let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
-                            rsh.splice(1.., options);
+                            if options != rsh[1..]
+                                && crate::ssh_connect::is_openssh(rsh[0].as_ref())
+                            {
+                                rsh.splice(1.., options);
+                            }
                         }
                         Some(multiplexer)
                     };
@@ -4460,7 +4465,7 @@ fn run_transfer(
         endpoint.watch(move |server, lost| {
             if !quiet {
                 progress.eprintln(&format!(
-                    "syq: {server}: {} got no answer for a minute, while a new login did; the network has lost {}",
+                    "syq: {server}: {} got no answers any more, while a new login did; the network has lost {}",
                     count_label(lost, "connection", "connections"),
                     if lost == 1 { "it" } else { "them" }
                 ));
@@ -5691,11 +5696,10 @@ fn run_transfer(
             // are read after this one.
             let settings_can_fail =
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
-            let creates = !args.dry_run
+            let may_change = !args.dry_run
                 && !defer_destination_mutations
                 && offered_directory.is_none()
                 && !settings_can_fail
-                && args.native.target_existence != Existence::Existing
                 && confirmed.as_ref().is_none_or(Result::is_ok)
                 && check_native_sources(
                     &args,
@@ -5703,6 +5707,7 @@ fn run_transfer(
                     source_roots.get().expect("source roots registered"),
                 )
                 .is_ok();
+            let creates = may_change && args.native.target_existence != Existence::Existing;
             let within = match args.native.placement {
                 Placement::Into => DestinationDirectory::Root,
                 Placement::As => DestinationDirectory::Parent(parent_path(&operator_dst_root)),
@@ -5714,7 +5719,7 @@ fn run_transfer(
             hold_after_target_precondition_for_test(&args)?;
             let last = last_listing.as_ref().and_then(|last| last.latest_change());
             let (names, ahead) =
-                foreseen_names(&mut *src_ctl, &mut *dst_ctl, creates, last).unzip();
+                foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
             let directories = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(

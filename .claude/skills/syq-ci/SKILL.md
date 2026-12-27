@@ -114,7 +114,7 @@ runner from a clean, pushed task branch:
 
 ```bash
 scripts/run-focused-check.py --runner macos --cargo-cache -- \
-  cargo nextest run --locked -p syq --lib --run-ignored all --no-tests fail \
+  scripts/test.py -p syq --lib --run-ignored all --no-tests fail \
   -- --exact 'module::tests::name'
 scripts/run-focused-check.py --runner linux --script target/check.sh
 ```

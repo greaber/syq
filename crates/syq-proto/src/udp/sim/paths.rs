@@ -1,7 +1,7 @@
 //! What copies achieve over simulated paths.
 //!
-//! Print the whole table with `cargo nextest run --locked -p syq-proto --lib
-//! --run-ignored only --success-output immediate udp::sim::paths::report`.
+//! Print the whole table with `scripts/test.py -p syq-proto --lib
+//! --run-ignored only --no-capture udp::sim::paths::report`.
 //! Use `udp::sim::paths::crowd_report` for the shared paths.
 
 use super::super::connection::Broken;

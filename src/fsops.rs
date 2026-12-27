@@ -267,6 +267,8 @@ pub(crate) use small_batch::with_coarse_change_times;
 pub(crate) use source_selection::resolve_source_selections;
 pub(crate) use source_selection::{PinnedSource, SourceSelections, SourceSelector};
 
+pub(crate) use leases::changes_will_show;
+
 /// Whether this receiver trusts read leases on the filesystem of `file`
 /// (`leases`), for tests outside these modules.
 #[cfg(all(test, target_os = "linux"))]

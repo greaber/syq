@@ -16,7 +16,7 @@
 //! Results are only as good as the curves and noise fed in; check those
 //! against real transfers before trusting a small difference.
 //!
-//! `cargo test -p syq-tune --lib sim::report -- --ignored --nocapture` prints
+//! `scripts/test.py -p syq-tune --lib --run-ignored only --no-capture sim::report` prints
 //! the comparison tables. `sim::sweep` prints a reproducible CSV grid,
 //! and `sim::diagnostics` prints decision traces for selected cases.
 //! First-hit times are conditional on reaching the near-best band; time spent
