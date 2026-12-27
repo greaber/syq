@@ -735,7 +735,10 @@ impl Connection {
 
     fn probe_deadline(&self, path: &Controller) -> Option<Time> {
         let waiting = !self.outstanding.is_empty() || self.window_blocked();
-        waiting.then(|| self.asked_at + self.probe_interval(path))
+        // After a long queue, round trips differ by seconds. But once one has passed and nothing
+        // arrives any more on any connection, it takes no longer to know that something was lost.
+        let quiet = (self.asked_at + path.round_trip()).max(path.heard_at()) + MAX_PROBE_INTERVAL;
+        waiting.then(|| quiet.min(self.asked_at + self.probe_interval(path)))
     }
 
     /// Whether data was sent that is not known to have arrived.

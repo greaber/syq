@@ -632,6 +632,31 @@ mod tests {
     }
 
     #[test]
+    fn what_is_missing_after_a_long_queue_is_asked_for_once_nothing_arrives() {
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        client.open(0, 7);
+        client.connection(0).write(vec![0; 10_000]);
+        let mut out = Vec::new();
+        while client.transmit(0, &mut out).is_some() {}
+        // So much counts as under way that there is no room for more. Another connection hears of a
+        // packet that took three seconds, and the next could take nine for all that is known. But
+        // then nothing arrives any more.
+        let heard = 7 * SECOND / 2;
+        client.path().sent(0, u32::MAX);
+        let ack = packet::Ack::default();
+        client.path().heard(heard, SECOND / 2, 3 * SECOND, &ack);
+        let mut asks = |now: Time| {
+            let sent = std::iter::from_fn(|| client.transmit(now, &mut out));
+            sent.count()
+        };
+        let first = heard + SECOND / 2;
+        assert_eq!([first - 1, first].map(&mut asks), [0, 2]);
+        // Another round trip has to pass before it asks again.
+        let next = first + 7 * SECOND / 2;
+        assert_eq!([next - 1, next].map(&mut asks), [0, 2]);
+    }
+
+    #[test]
     fn only_one_of_a_servers_engines_takes_connections_and_probes() {
         let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
         let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);

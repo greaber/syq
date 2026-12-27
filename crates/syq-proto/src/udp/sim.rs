@@ -45,7 +45,7 @@ impl Rng {
 /// One direction of a path.
 #[derive(Clone)]
 struct Link {
-    /// Bytes per second, from each of these times on.
+    /// Bytes per second, from each of these times on, also for what is queued then.
     rates: Vec<(Time, f64)>,
     delay: Time,
     /// More delay from this time on.
@@ -121,13 +121,36 @@ impl Link {
         }
     }
 
-    fn rate(&self, now: Time) -> f64 {
-        self.rates
-            .iter()
-            .rev()
-            .find(|(from, _)| *from <= now)
-            .expect("a rate from the start")
-            .1
+    /// How fast it is at that time, and until when.
+    fn rate(&self, now: Time) -> (f64, Time) {
+        let next = self.rates.partition_point(|(from, _)| *from <= now);
+        let until = self.rates.get(next).map_or(Time::MAX, |(from, _)| *from);
+        (self.rates[next - 1].1, until)
+    }
+
+    /// How many bytes leave between these times while packets queue.
+    fn leaves(&self, mut from: Time, to: Time) -> f64 {
+        let mut bytes = 0.0;
+        while from < to {
+            let (rate, until) = self.rate(from);
+            bytes += (until.min(to) - from) as f64 / SECOND as f64 * rate;
+            from = until;
+        }
+        bytes
+    }
+
+    /// When so many bytes have left that begin to at `from`. If that is before `now`, they still
+    /// leave as fast as now.
+    fn left(&self, now: Time, mut from: Time, mut bytes: f64) -> Time {
+        loop {
+            let (rate, until) = self.rate(from.max(now));
+            let end = from + (bytes / rate * SECOND as f64).max(1.0) as Time;
+            if end <= until {
+                return end;
+            }
+            bytes -= (until - from) as f64 / SECOND as f64 * rate;
+            from = until;
+        }
     }
 
     /// When a packet sent now arrives, or `None` when it never does.
@@ -156,17 +179,15 @@ impl Link {
             }
             self.tokens -= size;
         }
-        let rate = self.rate(now);
-        let waiting = self.busy_until.saturating_sub(now) as f64 / SECOND as f64;
-        if waiting * rate + size > self.queue {
+        if self.leaves(now, self.busy_until) + size > self.queue {
             self.overflowed += 1;
             return None;
         }
-        self.waited += waiting;
+        self.waited += self.busy_until.saturating_sub(now) as f64 / SECOND as f64;
         // Tokens saved while idle let packets out before their time.
-        let saved = (self.allowance / rate * SECOND as f64) as Time;
-        self.credit_until = self.credit_until.max(now.saturating_sub(saved))
-            + (size / rate * SECOND as f64).max(1.0) as Time;
+        let saved = (self.allowance / self.rate(now).0 * SECOND as f64) as Time;
+        let from = self.credit_until.max(now.saturating_sub(saved));
+        self.credit_until = self.left(now, from, size);
         self.busy_until = self.busy_until.max(now).max(self.credit_until);
         // Loss happens on the wire after the queue, in runs when `burst` is
         // above one: leave a run with chance 1/burst, and enter one often

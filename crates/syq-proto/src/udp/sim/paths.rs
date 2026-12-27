@@ -1206,21 +1206,27 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
 /// Others and other copies let a queue grow and shrink. Packets do not wait for their turn there.
 #[test]
 fn a_queue_is_not_taken_for_waiting_for_a_turn() {
-    for (megabits, times, copies, cubic) in [
+    for (megabits, times, copies, cubic, slower) in [
         // Each packet takes 6 ms.
-        (2.0, (10, 100), 2, 0),
-        (10.0, (12, 100), 2, 0),
-        (100.0, (10, 100), 3, 0),
-        (50.0, (20, 80), 1, 4),
-        (100.0, (6, 100), 1, 8),
+        (2.0, (10, 100), 2, 0, None),
+        (10.0, (12, 100), 2, 0, None),
+        (100.0, (10, 100), 3, 0, None),
+        (50.0, (20, 80), 1, 4, None),
+        (100.0, (6, 100), 1, 8, None),
+        // What the link seemed to carry before says nothing about its queue then.
+        (50.0, (20, 60), 1, 4, Some(2.0)),
     ] {
         let shares = on_similar_paths(megabits, |megabits| {
             let mut crowd = crowd(megabits, times, copies, cubic, 0);
             // That they wait would count for ten seconds.
             (crowd.counted, crowd.time) = (12 * SECOND, 14 * SECOND);
+            let slower = slower.map(|megabits| (6 * SECOND, megabits * 125_000.0));
+            crowd.there.rates.extend(slower);
             crowd
         });
-        let path = format!("{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic");
+        let path = format!(
+            "{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic, then {slower:?}"
+        );
         assert!(shares.iter().all(|shares| !shares.turns), "{path}");
     }
 }
@@ -1533,18 +1539,22 @@ fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
     check_slower_path(100.0, 10.0, 1.0, 150);
 }
 
-/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
-fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+/// Runs at the same time.
+fn run_crowds(crowds: impl Iterator<Item = Crowd>) -> Vec<Shares> {
     std::thread::scope(|scope| {
-        let runs = (0..8).map(|seed| {
-            let mut crowd = crowd.clone();
-            (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
-            crowd.seed += seed;
-            scope.spawn(|| crowd.run())
-        });
-        let runs: Vec<_> = runs.collect();
+        let runs: Vec<_> = crowds.map(|crowd| scope.spawn(|| crowd.run())).collect();
         runs.into_iter().map(|run| run.join().unwrap()).collect()
     })
+}
+
+/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
+fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+    run_crowds((0..8).map(|seed| {
+        let mut crowd = crowd.clone();
+        (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
+        crowd.seed += seed;
+        crowd
+    }))
 }
 
 /// Nor while packets wait for their turn.
@@ -1575,6 +1585,26 @@ fn an_outage_does_not_flood_a_path_while_packets_wait() {
     }
     let used = mean(shares.iter().map(|shares| shares.copies[0])) / 300.0;
     assert!(used > 0.6, "{used:.2} of the path");
+}
+
+/// As when a laptop is too far from its router for a while.
+#[test]
+fn a_copy_is_soon_fast_again_after_a_path_was_very_slow() {
+    for (megabits, jitter) in [(100.0, 0), (300.0, MILLISECOND)] {
+        let shares = run_crowds((0..8).map(|seed| {
+            let mut crowd = crowd(megabits, (10, 50), 1, 0, 0);
+            let fast = (12 * SECOND + seed * 13 * MILLISECOND, 125_000.0 * megabits);
+            crowd.there.rates.extend([(5 * SECOND, 125_000.0), fast]);
+            (crowd.there.jitter, crowd.back.jitter) = (jitter, jitter);
+            (crowd.counted, crowd.time) = (14 * SECOND, 17 * SECOND);
+            crowd.seed += seed;
+            crowd
+        }));
+        for shares in shares {
+            let used = shares.copies[0] / megabits;
+            assert!(used > 0.85, "{megabits} Mbit/s: {used:.2} of the path");
+        }
+    }
 }
 
 /// A network that limits what a copy sends to a small part of what the link
