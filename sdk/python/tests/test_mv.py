@@ -10,6 +10,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import syq
 from support import resolved_temporary_directory
@@ -21,6 +22,23 @@ FIXTURE = Path(__file__).resolve().parents[3] / "tests/fixtures/automation/mv.nd
 
 
 class MoveArgumentsTests(unittest.TestCase):
+    def test_two_remote_endpoints_do_not_need_the_local_results_descriptor(self):
+        options = dict(from_="s3://source", src_dir="tree", to="s3://dest", into="archive")
+        with resolved_temporary_directory() as directory:
+            path = Path(directory) / "log"
+            with path.open("xb") as log:
+                os.link(path, path.with_name("other"))
+                for client in (syq.Client(), syq.AsyncClient()):
+                    with self.subTest(client=type(client)), mock.patch.object(
+                        client, "_typed", return_value=mock.Mock(spec=syq.MvResult),
+                    ) as invoke:
+                        result = client.mv(**options, results=log)
+                        if isinstance(client, syq.AsyncClient):
+                            asyncio.run(result)
+                        self.assertEqual(invoke.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                        self.assertIs(invoke.call_args.kwargs["results"], log)
+                        self.assertNotIn("--sdk-results-on-stdin", invoke.call_args.args[0])
+
     def test_move_requires_a_source_and_one_placement(self):
         client = syq.Client(executable="must-not-run")
         for options in (

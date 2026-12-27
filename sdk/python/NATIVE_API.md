@@ -293,16 +293,22 @@ Use the `cp` options above with these differences.
   Destination coordination between SSH servers needs brokered authentication.
 
 Keep the binary `results` stream outside the source and destination trees.
-When the stream exposes a regular file through `fileno()`, the SDK passes
-a duplicate descriptor to the local executable to check for overlap before
-moving anything. A custom executable also receives access to that file.
-Syq keeps the descriptor out of copy and removal helpers. Use a results
-file with no other hard links. Another name for that file could be inside
-the move. Asking a spooled stream for its descriptor can move it to disk.
-For streams that hide their underlying file, only you can check where the
-records go.
-Use a compatible executable that supports move results (schema version 6)
-and, for regular results files, the SDK file check.
+When either endpoint is local and `fileno()` exposes a regular file, the SDK
+passes a duplicate descriptor to the local executable to check for overlap
+before moving anything. A custom executable also receives access to that
+file. Syq keeps the descriptor out of copy and removal helpers. Use a file
+with no other hard links for this check, since another name could be inside
+the move. If syq refuses an overlap before opening the stream, see
+`SyqProtocolError.stderr` for the reason.
+
+The SDK skips the descriptor check when both endpoints are remote or the
+stream hides its underlying file. Asking a spooled stream for its descriptor
+can move it to disk. If you use POSIX record locks with a third-party event
+loop that closes a duplicate descriptor during process launch, such as
+uvloop 0.23, lock a separate file to avoid losing the lock.
+
+Use an executable that supports move results (schema version 6) and
+the SDK file check when applicable.
 
 <a id="removal"></a>
 

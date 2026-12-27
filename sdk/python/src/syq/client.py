@@ -782,10 +782,12 @@ def _append_snapshot_arguments(
         argv.append("--dedupe")
 
 
-def _prepare_move_results(argv: list[Argument], results: BinaryIO | None) -> int:
+def _prepare_move_results(
+    argv: list[Argument], results: BinaryIO | None, *, local_paths: bool,
+) -> int:
     """Let mv apply its native overlap checks to a file behind the SDK pipe."""
     _prepare_results_file(results)
-    if results is None:
+    if results is None or not local_paths:
         return subprocess.DEVNULL
     try:
         fd = results.fileno()
@@ -796,7 +798,10 @@ def _prepare_move_results(argv: list[Argument], results: BinaryIO | None) -> int
         return subprocess.DEVNULL
     # Another name inside a moved tree would escape the path ancestry check.
     if metadata.st_nlink > 1:
-        raise SyqInvocationError("mv results must not have multiple hard links")
+        raise SyqInvocationError(
+            "mv results must not have multiple hard links because another name "
+            "could be inside the move"
+        )
     # Use the otherwise idle stdin slot so only the child duplicates the
     # descriptor. Closing a duplicate here would discard the caller's POSIX
     # record locks on the file, even though its original fd stays open.
@@ -1988,7 +1993,7 @@ class Client:
             receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
             open_noatime=open_noatime, sparse=sparse, in_place=in_place,
         )
-        stdin = _prepare_move_results(argv, results)
+        stdin = _prepare_move_results(argv, results, local_paths=from_ is None or to is None)
         result = self._typed(
             argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
             selectors_total=None, on_event=on_event, results=results, timeout=timeout,
