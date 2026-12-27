@@ -1480,6 +1480,16 @@ impl FsOps {
             .operator_selection
             .as_mut()
             .context("missing checked mapping destination directory")?;
+        // The resolver has already walked the existing prefix. As for an
+        // ordinary stream, the rest must name descendants. In particular,
+        // creating "missing/.." would select an existing parent as new.
+        anyhow::ensure!(
+            !selection
+                .missing
+                .iter()
+                .any(|part| matches!(part.as_slice(), b"." | b"..")),
+            "confined path contains forbidden component"
+        );
         if create && !selection.missing.is_empty() {
             if let Err(error) = selection.create_missing(0o777, require_absent) {
                 if error.is::<NewDirectoryLost>() {

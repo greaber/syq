@@ -283,6 +283,24 @@ for i in range(12):
             self.assertEqual(list(folder.iterdir()), [])
             self.assertFalse((self.root / f"failed-{size}").exists())
 
+    def test_batch_rejects_dot_components_below_a_missing_directory(self):
+        started = []
+        def produce(out):
+            started.append(True)
+            out.write(b"payload")
+        entries = [syq.MappingEntry(syq.StreamSource(produce), name) for name in ("first", "second")]
+        for suffix in ("missing/..", "missing/./child"):
+            result = self.client.cp(mapping=entries, into_new=f"{self.root}/{suffix}", check=False)
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(started, [])
+
+        # A parent that can already be walked is an ordinary operator path.
+        (self.root / "present").mkdir()
+        self.client.cp(mapping=entries, into_new=self.root / "present/../new")
+        self.assertEqual((self.root / "new/first").read_bytes(), b"payload")
+        self.assertEqual((self.root / "new/second").read_bytes(), b"payload")
+
     def test_batch_does_not_take_an_intervening_into_new_directory(self):
         destination = self.root / "new"
         def produce(out):
