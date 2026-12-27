@@ -76,7 +76,9 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
     let output = command.run().unwrap();
     assert!(!output.status.success(), "unexpected success: {output:?}");
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("32 independent workers"), "{stderr}");
+    // Its source, three for each of 32 workers, and 32 for everything else.
+    let needed = nofile::refused_beyond_open(&stderr);
+    assert_eq!(needed, 4 + 32 * 3 + 32, "{stderr}");
     assert!(
         !t.path("destination").exists(),
         "independent-claim FD admission failed after destination creation"

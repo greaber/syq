@@ -367,7 +367,7 @@ enum Resolved {
         path: String,
         kind: ObjectKind,
         expected_hash: Option<Digest>,
-        /// A checked file became a non-file, so its upload cannot resume.
+        /// Whether a failed type check rules out resuming the old file upload.
         discard_upload: bool,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
@@ -734,7 +734,9 @@ impl Engine {
                     "--mapping line {line}: S3 source type does not match mapping"
                 ))
                 .into(),
-                false,
+                self.options.route.is_relay()
+                    && declared == Some(ObjectKind::File)
+                    && object.kind() == ObjectKind::Dir,
             );
         }
         Ok(Resolved::Object(Box::new(Entry {
@@ -838,22 +840,20 @@ impl Mapping {
                         if self.held.is_some() {
                             discard.push((key, path));
                         } else {
+                            engine.check_cancelled()?;
                             engine.forget_relay(&key, &path).await;
                         }
                     }
                 }
                 Resolved::Object(entry) => {
                     self.read += 1;
-                    self.object(planner, *entry).await?;
+                    self.object(planner, *entry, &mut discard).await?;
                 }
             }
         }
         anyhow::ensure!(ended, "--mapping: the mapping could not be read to its end");
         // Every entry of a small mapping is planned: its jobs may begin.
         if let Some(held) = self.held.take() {
-            for (key, path) in discard {
-                engine.forget_relay(&key, &path).await;
-            }
             let count = held.len();
             for (index, job) in held.into_iter().enumerate() {
                 planner
@@ -861,7 +861,14 @@ impl Mapping {
                     .await?;
             }
         }
-        planner.begin_lookup(0, true).await
+        // Sending the first jobs can still fail if the destination
+        // refuses a required listing. Leave saved parts alone then.
+        planner.begin_lookup(0, true).await?;
+        for (key, path) in discard {
+            engine.check_cancelled()?;
+            engine.forget_relay(&key, &path).await;
+        }
+        Ok(())
     }
 
     /// Check the destination's existence, once, as a plan made first does
@@ -875,7 +882,12 @@ impl Mapping {
 
     /// A source object: decide whether it is copied, as `download_plan`
     /// does for a mapping's entry, and queue its job.
-    async fn object(&mut self, planner: &mut Planner, entry: Entry) -> Result<()> {
+    async fn object(
+        &mut self,
+        planner: &mut Planner,
+        entry: Entry,
+        discard: &mut Vec<(String, String)>,
+    ) -> Result<()> {
         let engine = self.engine.clone();
         let progress = &engine.progress;
         let Entry {
@@ -909,6 +921,16 @@ impl Mapping {
             &path,
             &self.target,
         )?;
+        if directory {
+            if let Some((file, path)) = engine.former_file_upload(&key, &path).await {
+                if self.held.is_some() {
+                    discard.push((file, path));
+                } else {
+                    engine.check_cancelled()?;
+                    engine.forget_relay(&file, &path).await;
+                }
+            }
+        }
         if judged.excluded() {
             progress.files_excluded.fetch_add(1, Relaxed);
             return Ok(());

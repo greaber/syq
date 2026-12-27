@@ -2081,9 +2081,16 @@ pub(super) fn small_object_capacity_reserving(
     let (limit, open) = descriptor_counts()?;
     let capacity = small_capacity(limit, open.saturating_add(reserve), largest);
     if reserve > 0 && capacity == 0 {
-        anyhow::bail!("insufficient file descriptors for S3 objects beside {reserve} connections for deletions. Prune after the copy or increase the open-file limit");
+        let to = format!("copy beside {reserve} connections for deletions");
+        anyhow::bail!(crate::open_files::too_few(
+            limit,
+            &to,
+            "prune after the copy, or "
+        ));
     }
-    anyhow::ensure!(capacity > 0, "insufficient file descriptors for S3 objects; raise the open-file limit or reduce source selectors");
+    if capacity == 0 {
+        anyhow::bail!(crate::open_files::too_few(limit, "copy to or from S3", ""));
+    }
     Ok(capacity)
 }
 #[cfg(test)]

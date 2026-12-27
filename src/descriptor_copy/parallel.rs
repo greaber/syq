@@ -216,12 +216,15 @@ fn prepare(
 struct Room {
     memory: usize,
     files: usize,
+    /// The machine with room for the fewest files, if not this one, and its limit.
+    tightest: (Option<String>, u64),
 }
 impl Room {
     /// `local` is from before any worker started.
     fn of(session: &Session, local: Option<Descriptors>, upload: bool) -> Self {
         let mut memory = crate::resources::Capacity::current();
         let mut files = local.map_or(usize::MAX, |files| files.source_workers(0));
+        let mut tightest = (None, local.map_or(0, |files| files.limit));
         if let Endpoint::Remote(spec) = &session.endpoint {
             let ask = Request::ConfigureTransferHashing(session.args.hashing);
             if let Ok(Response::Configured(there)) = session.call(ask) {
@@ -231,15 +234,20 @@ impl Room {
             // Over SSH, each worker there is a process of its own.
             let shared = spec.data_transport() != conn::DataTransport::Ssh;
             if let Some(there) = there.filter(|_| shared) {
-                files = files.min(match upload {
+                let room = match upload {
                     true => there.receiver_workers(1),
                     false => there.source_workers(1),
-                });
+                };
+                if room < files {
+                    files = room;
+                    tightest = (spec.machine(), there.limit);
+                }
             }
         }
         Self {
             memory: memory.workers(),
             files,
+            tightest,
         }
     }
 }
@@ -1280,10 +1288,9 @@ pub(crate) async fn execute(
                                 policy = tuner(gate.active(), most);
                                 if room.files < room.memory {
                                     let quiet = args.quiet;
+                                    let (machine, limit) = room.tightest;
                                     gate.limit_descriptors(there_is, move || if !quiet {
-                                        crate::output::diagnostic!(
-                                            "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
-                                        );
+                                        crate::output::diagnostic!("{}", crate::open_files::few_workers(machine.as_deref(), limit, there_is));
                                     });
                                 }
                             }

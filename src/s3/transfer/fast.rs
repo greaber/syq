@@ -544,7 +544,15 @@ impl Engine {
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
-                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it or increase the open-file limit");
+                // The buffers may have no room for that many either.
+                let limited =
+                    requested <= tuning::small_object_room(if fits { 0 } else { largest });
+                let or = if limited {
+                    format!(", or {}", crate::open_files::raise_it())
+                } else {
+                    String::new()
+                };
+                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it{or}");
             }
         }
         // Count whole chunks, including a short last one. A streamed file

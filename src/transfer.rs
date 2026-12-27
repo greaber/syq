@@ -2658,6 +2658,7 @@ fn attempt_small_copy(
             }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
+                crate::open_files::explain_wire(&error);
                 let error = endpoint_error(error);
                 progress.entry_error_classified(
                     &format!("syq: {error}"),
@@ -3373,8 +3374,19 @@ pub fn run(mut args: Args) -> Result<i32> {
     // its pathname phase, records a fatal failure there itself.
     let records_failure = args.output.results_override.is_none();
     let advice = rerun_advice(&args);
-    let mut outcome =
-        handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
+    let pathname_directory = args.streams.pathname_directory.clone();
+    let destination_anchor = DestinationAnchorSlot::default();
+    let mut outcome = handoff.and_then(|()| {
+        run_transfer(
+            args,
+            Arc::clone(&progress),
+            &mut history_details,
+            destination_anchor.clone(),
+        )
+    });
+    if let (Some(directory), Some(anchor)) = (pathname_directory, destination_anchor.get()) {
+        let _ = directory.set((anchor.dev, anchor.ino));
+    }
     let unfinished = |server: &str| {
         format!("the connection to {server} was lost before the copy was finished. {advice}")
     };
@@ -3630,6 +3642,12 @@ fn permission_error_message(
     }
 }
 
+/// A change that the receiver could not make, for the user.
+fn failed_change_message(error: &WireError, hint: Option<&str>) -> String {
+    crate::open_files::explain_wire(error);
+    permission_error_message(error.to_string(), error.io_kind, hint)
+}
+
 /// What a copy reports about a failed operation, including a deletion.
 pub(crate) struct CopyFailure {
     pub(crate) class: &'static str,
@@ -3666,6 +3684,7 @@ impl CopyFailure {
 
 /// A copy failure, with `hint` when it is one the hint is for.
 fn copy_error_message(error: &anyhow::Error, hint: Option<&str>) -> String {
+    crate::open_files::explain(error);
     let kind = crate::conn::wire_error_of(error).and_then(|error| error.io_kind);
     permission_error_message(format!("{error:#}"), kind, hint)
 }
@@ -3806,16 +3825,16 @@ impl Opts {
     }
 
     fn wire_error_message(&self, error: &WireError) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint())
+        failed_change_message(error, self.failure_hint())
     }
 
     fn wire_error_message_at(&self, error: &WireError, path: &[u8]) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint_at(path))
+        failed_change_message(error, self.failure_hint_at(path))
     }
 
     /// A failure only `needed` would have avoided.
     fn wire_error_message_needing(&self, error: &WireError, needed: WidenDirs) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.hint_for(needed))
+        failed_change_message(error, self.hint_for(needed))
     }
 }
 
@@ -3842,6 +3861,7 @@ fn run_transfer(
     args: Args,
     progress: Arc<Progress>,
     history_details: &mut Option<serde_json::Value>,
+    destination_anchor: DestinationAnchorSlot,
 ) -> Result<i32> {
     let setup = progress.clock.setup.begin();
     // Post-parse validation lives inside the wrapper's error coverage, so
@@ -4608,7 +4628,6 @@ fn run_transfer(
         // `Args::automatic_worker_limit`); fixed counts stay within it.
         gate.set_connection_allowance(maximum_workers);
     }
-    let destination_anchor: DestinationAnchorSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let source_roots: SourceRootsSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let destination_anchor_required = args.receiver.restricted_grant.is_none();
     let workers: Arc<Mutex<Vec<std::thread::JoinHandle<Result<()>>>>> =
@@ -5460,6 +5479,18 @@ fn run_transfer(
     // (lexically only; symlinks stay the self-copy guard's business) keeps
     // `dst`, `dst/`, `dst/.` and `dst//` from producing keys that disagree.
     let operator_dst_root = clean_root(&dst.path);
+    // A final ".." always names a parent. Reject it in planning too, so
+    // previews and copies that need no writes agree with exclusive mkdir.
+    if args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && (operator_dst_root == b".." || operator_dst_root.ends_with(b"/.."))
+    {
+        return Err(new_target_exists(&display_plan_target(
+            dst,
+            &operator_dst_root,
+            &args,
+        )));
+    }
     // Only exact placement onto bare `~` needs the receiver's canonical
     // spelling: it names HOME rather than a literal leaf. Other placements
     // keep the operator's spelling; registration handles their path policy.
@@ -6802,6 +6833,8 @@ fn run_transfer(
                     budget.source_workers(if src_ep.is_remote() { 0 } else { srcs.len() })
                 })
                 .unwrap_or(usize::MAX);
+            // The machine that has the least room, if not this one, and its limit.
+            let mut tightest = (None, local_descriptors.map_or(0, |budget| budget.limit));
             let receiver_roots = if opts.copy_policy(bwlimit.is_some()).allows_receiver_copy() {
                 srcs.len()
             } else {
@@ -6827,11 +6860,15 @@ fn run_transfer(
                         if let Some(budget) =
                             spec.diagnostics().peer.and_then(|peer| peer.descriptors)
                         {
-                            capacity = capacity.min(if receiver {
+                            let room = if receiver {
                                 budget.receiver_workers(roots)
                             } else {
                                 budget.source_workers(roots)
-                            });
+                            };
+                            if room < capacity {
+                                capacity = room;
+                                tightest = (spec.machine(), budget.limit);
+                            }
                         }
                     }
                 }
@@ -6899,8 +6936,11 @@ fn run_transfer(
                 let quiet = opts.quiet;
                 gate.limit_descriptors(capacity, move || {
                     if !quiet {
-                        progress.eprintln(&format!(
-                            "syq: open-file limits restrict this copy to {capacity} workers; increasing the endpoint limits may improve performance"
+                        let (machine, limit) = &tightest;
+                        progress.eprintln(&crate::open_files::few_workers(
+                            machine.as_deref(),
+                            *limit,
+                            capacity,
                         ));
                     }
                 });
@@ -9543,6 +9583,7 @@ fn scan_into_planner(
             }
         } else {
             warned.set(true);
+            crate::open_files::explain_wire(&w.error);
             progress.error_classified(&format!("syq: {w}"), Some("io"), wire_os_kind(&w.error));
         }
     };

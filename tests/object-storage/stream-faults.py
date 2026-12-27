@@ -375,6 +375,18 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                             from_='s3://bucket', stream_concurrency=4, **options)
             assert values == [DATA] * 4, [len(v) for v in values]
             assert result.bytes_transferred == len(DATA) * 4
+            # The ordinary download creates this directory. The callback
+            # session must recognize it as belonging to this copy.
+            destination = Path(temp) / 'new-download'
+            result = sdk.cp(mapping=[
+                syq.MappingEntry('object', 'ordinary', kind='file'),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b'first')), 'first'),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b'second')), 'second'),
+            ], from_='s3://bucket', into_new=destination, **options)
+            assert result.files_transferred == 3, result
+            assert (destination / 'ordinary').read_bytes() == DATA
+            assert (destination / 'first').read_bytes() == b'first'
+            assert (destination / 'second').read_bytes() == b'second'
             before = STATE['aborts']
             result = sdk.cp(mapping=[syq.MappingEntry(syq.StreamSource(produce), 'object', expected_hash=syq.Hash('sha256', '0' * 64))],
                             to='s3://bucket', into='.', check=False, **options)
@@ -447,6 +459,15 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                             from_='s3://bucket', stream_concurrency=16, s3_retries=0,
                             s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
             assert result.files_transferred == 16 and sizes == [len(DATA)] * 16, (result, sizes)
+            # With a number that needs more, syq says once what the matter is.
+            try:
+                sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(consume)) for _ in range(16)],
+                       from_='s3://bucket', stream_concurrency=16, s3_retries=0, performance_tuning='s3-requests=200',
+                       s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
+            except syq.SyqOperationError as error:
+                assert error.stderr.count(b'syq: this machine lets syq open 96 files at once') == 1, error.stderr
+            else:
+                raise AssertionError('more connections than files succeeded')
 
         elif CASE == 'preview-results':
             results = Path(temp) / 'download.json'

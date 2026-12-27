@@ -2459,6 +2459,30 @@ fn new_operator_directory_rejects_a_concurrently_created_final_component() {
 }
 
 #[test]
+fn exclusive_directory_creation_requires_a_new_name_before_trailing_dots() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let select = |name: &str| {
+        let path = tmp.path().join(name);
+        select_operator_directory(
+            path.as_os_str().as_bytes(),
+            true,
+            OperatorSymlinkPolicy::Refuse,
+        )
+        .unwrap()
+        .0
+    };
+    for path in ["missing/..", "missing/../."] {
+        let error = select(path).create_missing(0o755, true).unwrap_err();
+        assert!(error_is_kind(&error, io::ErrorKind::AlreadyExists));
+        assert!(!tmp.path().join("missing").exists());
+    }
+    let (mut first, mut second) = (select("new/./."), select("new/./."));
+    assert!(first.create_missing(0o755, true).unwrap().1);
+    let error = second.create_missing(0o755, true).unwrap_err();
+    assert!(error_is_kind(&error, io::ErrorKind::AlreadyExists));
+}
+
+#[test]
 fn existing_regular_open_does_not_block_on_fifo() {
     let dir = test_dir();
     fs::create_dir(&dir).unwrap();
