@@ -1622,10 +1622,18 @@ async fn distant_mixed_copies_keep_a_slower_measured_opening() {
         .tuning
         .ahead()
         .opened(256, round, Duration::from_millis(4));
-    let sizes = std::iter::repeat_n(4096, 10_000).chain([1 << 20]);
-    engine.object_workers(sizes).unwrap();
-    assert_eq!(engine.tuning.request_limit(), 32);
-    assert!(engine.tuning.request_capacity() <= 256);
+    // The ceiling should stay the same as the largest file crosses 1 MiB.
+    let slots = tuning::small_object_capacity(0).unwrap();
+    let room = Mix::default().room(tuning::initial_memory(), slots);
+    let expected = if room >= 288 { room } else { slots.min(256) };
+    for largest in [SMALL_UPLOAD - 1, SMALL_UPLOAD, SMALL_UPLOAD + 1] {
+        let sizes = std::iter::repeat_n(4096, 10_000).chain([largest]);
+        engine.object_workers(sizes).unwrap();
+        if largest <= SMALL_UPLOAD {
+            assert_eq!(engine.tuning.request_limit(), 32);
+        }
+        assert_eq!(engine.tuning.request_capacity(), expected, "{largest}");
+    }
 }
 
 #[test]
