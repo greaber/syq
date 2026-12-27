@@ -348,7 +348,10 @@ impl FsOps {
             && last.iter().all(searchable)
         {
             if ahead.prunes {
-                done.listed = self.list_ahead(names, &paths);
+                done.listed = match created {
+                    Some(_) => Some(ListedAhead::Nothing),
+                    None => self.list_ahead(names, &paths),
+                };
             }
             if !ahead.prunes || matches!(done.listed, Some(ListedAhead::Nothing)) {
                 done.directories = self.finish_ahead(&directories, &last);

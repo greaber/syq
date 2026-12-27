@@ -2672,8 +2672,15 @@ impl Planner<'_> {
         // Jobs already own the source spelling needed by workers. Deletion
         // alone still needs the destination claims.
         self.created_dirs = std::collections::HashSet::new();
-        // There is nothing to delete in a destination that this copy created.
-        if self.destination_root_known_missing {
+        // There is nothing to delete in a destination that this copy created. Only
+        // then is its identity known, as another program can have been faster.
+        let is_new = self.destination_root_known_missing
+            && self.use_operator_anchor
+            && matches!(
+                self.mutation_root_condition,
+                TargetCondition::Matches { .. }
+            );
+        if is_new {
             self.delete_roots = Vec::new();
         }
         self.missing_dirs = std::collections::HashSet::new();
@@ -6376,6 +6383,10 @@ impl Planner<'_> {
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
+        // The others would be scanned together, before these.
+        if !roots.iter().all(|root| listed.contains_key(root)) {
+            listed = Default::default();
+        }
         let mut directories = Directories::default();
         if let TargetCondition::Matches { dev, ino }
         | TargetCondition::MatchesFingerprint { dev, ino, .. } = self.mutation_root_condition

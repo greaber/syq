@@ -1043,9 +1043,13 @@ fn an_upload_that_deletes_looks_only_once() {
                         _ => "--ignore=none-is-called-this",
                     };
                     args.extend(usual.then_some(rule));
-                    let removals = t.s("removals");
+                    let (removals, metadata) = (t.s("removals"), t.s("metadata"));
                     let _ = fs::remove_file(&removals);
-                    let env = [("SYQ_TEST_REMOVAL_REQUESTS", &removals[..])];
+                    let _ = fs::remove_file(&metadata);
+                    let env = [
+                        ("SYQ_TEST_REMOVAL_REQUESTS", &removals[..]),
+                        ("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", &metadata[..]),
+                    ];
                     let (output, log) = push(&t, &args, &env);
                     assert_output_ok(&output);
                     if !usual {
@@ -1057,6 +1061,12 @@ fn an_upload_that_deletes_looks_only_once() {
                         let removals = fs::read_to_string(&removals).unwrap_or_default();
                         let expected = if round > 0 { removes } else { 0 };
                         assert_eq!(removals.lines().count(), expected, "{context}");
+                        // `rsync` sends the times of the directories behind those.
+                        if expected > 0 && command == "rsync" {
+                            let metadata = fs::read_to_string(&metadata).unwrap();
+                            assert!(metadata.ends_with(" 1\n"), "{context}: {metadata}");
+                            assert_eq!(metadata.lines().count(), 1, "{context}: {metadata}");
+                        }
                         // Nothing else has to be done for the directories.
                         if extras.is_empty() {
                             assert_asked_once(&t);
@@ -1143,6 +1153,37 @@ fn nothing_is_deleted_if_a_new_directory_cannot_be_listed() {
     assert_eq!(output.status.code(), Some(23), "{output:?}");
     assert!(stderr_of(&output).contains("skipping deletions"));
     assert!(t.path("there/a/old").exists());
+}
+
+/// Another program can make a directory before the copy does, with something in it.
+#[test]
+fn a_directory_that_another_program_made_first_is_pruned() {
+    let t = Tmp::new();
+    // Too large to go along, so the directory is not made then either.
+    write(&t.path("src/file"), &prng(300_000, 77));
+    fs::create_dir_all(t.path("dst")).unwrap();
+    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+    let destination = format!("host:{}/", t.s("dst"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["rsync", "-a", "--delete", &t.s("src"), &destination])
+        .args(["--syq-no-tcp", "--no-progress", "--rsync-path"])
+        .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
+        .arg(fake_rsh(&t))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
+        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &go_on)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "destination anchoring");
+    write(&t.path("dst/src/old"), b"old");
+    release_confinement_barrier(&go_on);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert!(!t.path("dst/src/old").exists());
+    assert_same(&t, "src", "dst/src", true);
 }
 
 /// The metadata of the directories is sent along with the deletions, and not
