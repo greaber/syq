@@ -39,30 +39,39 @@ pub(super) struct Offer<'a> {
 
 /// What `scan_ahead` has found.
 pub(super) struct Chosen {
-    /// By their place among the names.
-    files: Vec<(u32, Entry)>,
+    files: Vec<ChosenFile>,
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
     finish: bool,
 }
 
+struct ChosenFile {
+    /// Its place among the names.
+    index: u32,
+    /// The source that it is in.
+    source: usize,
+    entry: Entry,
+}
+
 impl Offer<'_> {
-    /// From the entries of the names' directories and others. `room` is what the
-    /// request can still take without a further round trip.
+    /// From the entries of the names' directories, and of the others with the
+    /// source that each is in. `room` is what the request can still take without a
+    /// further round trip.
     pub(super) fn choose(
         &self,
-        directories: &[&Entry],
-        others: &[&Entry],
+        entries: &[&Entry],
+        others: &[(usize, &Entry)],
         room: usize,
     ) -> Option<Chosen> {
-        let mut directories = self.directories(directories);
+        let mut directories = self.directories(entries);
         // If there are too many to say how each would be made, most are there, or
         // nothing can go along.
         if directories.len() * DIRECTORY_BYTES > room {
             if self.is_new {
                 return None;
             }
-            for directory in directories.iter_mut().filter(|it| it.index != 0) {
+            let is_source = |it: &DirectoryAhead| entries[it.index as usize].path.is_empty();
+            for directory in directories.iter_mut().filter(|it| !is_source(it)) {
                 directory.new = None;
             }
             directories.retain(|it| it.there.is_some() || it.new.is_some());
@@ -83,8 +92,8 @@ impl Offer<'_> {
         let files: Vec<_> = others
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.kind == Kind::File)
-            .filter(|(_, entry)| self.since < Some((entry.ctime, entry.ctime_nsec)))
+            .filter(|(_, (_, entry))| entry.kind == Kind::File)
+            .filter(|(_, (_, entry))| self.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         // Blocks of a larger one are compared, and a syq sidecar gets a warning.
         let can_go = |entry: &Entry| {
@@ -93,7 +102,7 @@ impl Offer<'_> {
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
-        let is_all = files.iter().all(|(_, entry)| can_go(entry));
+        let is_all = files.iter().all(|(_, (_, entry))| can_go(entry));
         let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
@@ -101,14 +110,18 @@ impl Offer<'_> {
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
-        for (index, entry) in files.into_iter().filter(|(_, entry)| can_go(entry)) {
+        for (index, (source, entry)) in files.into_iter().filter(|(_, (_, it))| can_go(it)) {
             taken = taken.saturating_add(entry.size + each);
             if taken > bytes || chosen.len() == FILES {
                 // Workers send them, or some of them, after the plan.
                 chosen.clear();
                 break;
             }
-            chosen.push((index as u32, (*entry).clone()));
+            chosen.push(ChosenFile {
+                index: index as u32,
+                source: *source,
+                entry: (*entry).clone(),
+            });
         }
         Some(Chosen {
             files: chosen,
@@ -124,7 +137,7 @@ impl Offer<'_> {
 
     /// The final metadata of the directories as the planner will ask for it, if
     /// they are there, and if they have to be made. If there was a copy before,
-    /// only what has changed since can be new, and the root.
+    /// only what has changed since can be new, and the sources themselves.
     fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
         let of = |(index, entry): (usize, &&Entry)| {
             let last = |created| {
@@ -132,7 +145,8 @@ impl Offer<'_> {
             };
             let (meta, there) = last(false);
             let is_kept = self.opts.preserve_existing_directory_metadata || there == 0;
-            let is_new = index == 0 || self.since < Some((entry.ctime, entry.ctime_nsec));
+            let is_new =
+                entry.path.is_empty() || self.since < Some((entry.ctime, entry.ctime_nsec));
             // One that is made without owner access takes another mode.
             let new = Some(last(true)).filter(|(new, _)| is_new && *new == meta);
             DirectoryAhead {
@@ -153,21 +167,30 @@ impl Chosen {
     pub(super) fn read(
         self,
         src: &mut dyn Conn,
-        source: &RegisteredPath,
+        sources: &[RegisteredSourceRoot],
         opts: &Opts,
+        existence: Existence,
     ) -> Option<SentAhead> {
-        let listed: Vec<_> = self.files.iter().map(|(_, entry)| entry.clone()).collect();
-        let read = match listed.is_empty() {
-            true => Vec::new(),
+        let mut read = Vec::new();
+        for chosen in self.files.chunk_by(|a, b| a.source == b.source) {
+            let source = &sources[chosen[0].source].selection;
+            let listed: Vec<_> = chosen.iter().map(|file| file.entry.clone()).collect();
+            let found = src.read_listed(source, &listed, &self.wanted);
             // What fails here is reported when it is read in its turn.
-            false => src
-                .read_listed(source, &listed, &self.wanted)
-                .unwrap_or_default(),
-        };
+            let found = found.unwrap_or_default().into_iter();
+            read.extend(found.map(|(path, block)| (chosen[0].source, path, block)));
+        }
         let mut read = read.into_iter().peekable();
         let mut files = Vec::new();
-        for (index, entry) in self.files {
-            let Some((_, block)) = read.next_if(|(path, _)| *path == entry.path) else {
+        for ChosenFile {
+            index,
+            source,
+            entry,
+        } in self.files
+        {
+            let is_it =
+                |(of, path, _): &(usize, PathBytes, _)| *of == source && *path == entry.path;
+            let Some((.., block)) = read.next_if(is_it) else {
                 continue;
             };
             if block.data.len() as u64 != entry.size
@@ -195,6 +218,8 @@ impl Chosen {
             files,
             directories: self.directories,
             finish: self.finish,
+            several: sources.len() > 1,
+            existence,
         })
     }
 }

@@ -4390,19 +4390,16 @@ fn run_transfer(
         && (opts.recursive || !srcs[0].copies_contents())
         && !opts.hardlinks
         && args.transfer.tuning_options.is_none();
-    // The same goes the other way for a directory, along with the request that
-    // prepares the destination (`ahead`).
+    // The same goes the other way along with the request that prepares the
+    // destination (`ahead`).
     let uploads_whole = opts.dst_remote
         && !opts.src_remote
         && !opts.restricted_receiver
-        && srcs.len() == 1
-        && opts.recursive
         && !opts.dry_run
         && !opts.existing
         && opts.takes_whole_sources()
         && args.files_from.is_none()
-        && args.mapping.input.is_none()
-        && args.native.placement != Placement::As;
+        && args.mapping.input.is_none();
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -4470,7 +4467,7 @@ fn run_transfer(
                     last_listing::LastListing::of_download(server, (base, &srcs[0]), dst, exact)
                 }
                 (false, _, Endpoint::Remote(server)) => {
-                    last_listing::LastListing::of_upload(server, (base, &srcs[0]), dst)
+                    last_listing::LastListing::of_upload(server, (base, srcs), dst, exact)
                 }
                 _ => None,
             };
@@ -5613,39 +5610,45 @@ fn run_transfer(
     };
     let mut foreseen = None;
     let mut root_before = None;
-    // One source directory that is copied entirely. The paths are a guess
-    // where the destination's type decides them. The receiver is told no names
-    // for a copy that will not take place, or that leaves some of them out.
+    // Sources that are copied entirely. Where a file goes that `rsync` copies can
+    // depend on what is at the destination. The receiver is told no names for a
+    // copy that will not take place, or that leaves some of them out.
     let foreseen_names = |src_ctl: &mut dyn Conn,
                           dst_ctl: &mut dyn Conn,
                           sends_ahead: bool,
                           last: Option<last_listing::Time>| {
-        let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
-            return None;
-        };
-        if !opts.recursive
+        let roots = source_roots.get()?;
+        let several = srcs.len() > 1;
+        let is_directory = |root: &RegisteredSourceRoot| root.directory_mode.is_some();
+        // What one source holds has no name of its own.
+        if several && srcs.iter().any(Location::copies_contents)
+            || !opts.recursive && roots.iter().any(is_directory)
             || !opts.takes_whole_sources()
-            || check_native_sources(&args, srcs, source_roots.get()?).is_err()
+            || check_native_sources(&args, srcs, roots).is_err()
             || opts.inode_preservation.any()
-            || defer_destination_mutations
+            || opts.hardlinks
+            || args.copy_policy.prune_before
             || args.files_from.is_some()
             || args.mapping.input.is_some()
-            || args.native.placement == Placement::As
-            || root.directory_mode.is_none()
         {
             return None;
         }
-        let base = if source.copies_contents() {
-            operator_dst_root.clone()
-        } else {
-            join(&operator_dst_root, &source.basename())
-        };
+        let exact = args.native.placement == Placement::As;
+        let sources = srcs.iter().zip(roots).map(|(source, root)| {
+            let target = if source.copies_contents() || exact {
+                operator_dst_root.clone()
+            } else {
+                join(&operator_dst_root, &source.basename())
+            };
+            let root = (source.path.clone(), Some(root.selection.clone()));
+            foreseen::Source { root, target }
+        });
+        let on_network = || (roots.iter()).any(|root| may_be_network(root.filesystem.as_ref()));
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
         let sends_ahead = sends_ahead
             && replaces_by_size_and_time(&args, &opts)
             && !opts.update
-            && !opts.hardlinks
             && !opts.sparse
             && !opts.moving
             && opts.source_removals.is_none()
@@ -5655,7 +5658,7 @@ fn run_transfer(
             && args.transfer.tuning_options.is_none()
             && !is_paced
             && !progress.observations.enabled.load(Relaxed)
-            && !may_be_network(root.filesystem.as_ref());
+            && !on_network();
         // Tests of what comes after that, or of a lack of TCP that is to stop
         // the copy before it changes anything.
         #[cfg(debug_assertions)]
@@ -5663,15 +5666,21 @@ fn run_transfer(
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
         // Nothing is in a new directory, so this only serves to send something
-        // along, and only if nothing but a new one can take it.
-        let is_new = args.native.target_existence == Existence::New;
-        if is_new && !(sends_ahead && root_create_condition == TargetCondition::Absent) {
+        // along, and only if nothing but a new one can take it. The planner creates
+        // a directory with an exact name before all else.
+        let existence = args.native.target_existence;
+        let is_new = existence == Existence::New;
+        let must_be_new = match exact {
+            true => !is_directory(&roots[0]),
+            false => root_create_condition == TargetCondition::Absent,
+        };
+        if is_new && !(sends_ahead && must_be_new) {
             return None;
         }
         // The planner receives a scan in other batches if memory is short,
         // which it knows once it knows the destination
         // (`Sched::scan_batches`). Then this one reads less ahead.
-        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+        let short = automatic_scan && !on_network() && {
             let (estimate, room) = local_estimate();
             estimate.job_limit(false, room) < 2 * crate::scan::BATCH
         };
@@ -5692,10 +5701,10 @@ fn run_transfer(
         let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
-            (source.path.clone(), Some(root.selection.clone())),
+            sources.collect(),
             &opts.ignore,
             &foreseen::Telling {
-                base: &base,
+                or_root: !is_directory(&roots[0]) && !exact && !missing_is_dir,
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
@@ -5704,7 +5713,7 @@ fn run_transfer(
                 ahead: offer,
             },
         )?;
-        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
+        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, roots, &opts, existence));
         if is_new && ahead.is_none() {
             return None;
         }
@@ -5748,7 +5757,6 @@ fn run_transfer(
             let settings_can_fail =
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
             let may_change = !args.dry_run
-                && !defer_destination_mutations
                 && offered_directory.is_none()
                 && !settings_can_fail
                 && confirmed.as_ref().is_none_or(Result::is_ok)
@@ -5758,7 +5766,6 @@ fn run_transfer(
                     source_roots.get().expect("source roots registered"),
                 )
                 .is_ok();
-            let creates = may_change && args.native.target_existence != Existence::Existing;
             let within = match args.native.placement {
                 Placement::Into => DestinationDirectory::Root,
                 Placement::As => DestinationDirectory::Parent(parent_path(&operator_dst_root)),
@@ -5769,9 +5776,13 @@ fn run_transfer(
             };
             hold_after_target_precondition_for_test(&args)?;
             let last = last_listing.as_ref().and_then(|last| last.latest_change());
-            let (names, ahead) =
+            let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
+            // No two of the sources have the same destination if these are known.
+            let creates = may_change
+                && (!defer_destination_mutations || names.is_some())
+                && args.native.target_existence != Existence::Existing;
             let told = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
@@ -5789,6 +5800,10 @@ fn run_transfer(
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                let is_root = prepared.selected.as_ref().is_none_or(|s| s.is_root);
+                if let Some(names) = &mut names {
+                    names.settle(&operator_dst_root, is_root);
+                }
                 let created = match prepared.selected.as_ref().map(|s| &s.created) {
                     Some(Some(Ok(created))) => Some(&created.entry),
                     _ => None,
@@ -5799,8 +5814,11 @@ fn run_transfer(
                 if let (Some(names), Some(told), Some(done), Some(sent)) =
                     (&names, told, done, dst_ctl.requests_sent())
                 {
-                    let there = created.or(prepared.entry.as_ref());
-                    let root = (&operator_dst_root[..], created.is_some(), there);
+                    let (directory, there) = match is_root {
+                        true => (operator_dst_root.clone(), prepared.entry.as_ref()),
+                        false => (parent_path(&operator_dst_root), None),
+                    };
+                    let root = (&directory[..], created.is_some(), created.or(there));
                     let found = found.as_ref();
                     let directories =
                         crate::fsops::ahead::Directories::new(&names.directories, root, found);
@@ -5818,8 +5836,7 @@ fn run_transfer(
                     } else {
                         dst_ctl.requests_sent()
                     };
-                    foreseen =
-                        sent.map(|sent| early_lookups::EarlyLookup::answered(names, found, sent));
+                    foreseen = sent.and_then(|sent| early_lookups::Known::new(names, found, sent));
                 }
                 prepared_destination = prepared.selected;
                 prepared.entry
@@ -6262,6 +6279,11 @@ fn run_transfer(
         || expand_exact_home
         || operator_directory == operator_dst_root
         || exact_capacity_target.is_some();
+    // An existing file is not looked at as a destination, but new files go beside it.
+    let takes_files_beside = prepared_filesystem
+        .iter()
+        .flatten()
+        .any(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
     let initial_destination_filesystem = if use_operator_anchor
         && !args.existing
         && (dst_root_entry.is_none() || (dst_entry_is_dir && can_inspect_existing_destination))
@@ -6288,7 +6310,7 @@ fn run_transfer(
         .and_then(|info| info.empty);
     let takes_files_ahead = initial_destination_filesystem
         .as_ref()
-        .is_some_and(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
+        .map_or(takes_files_beside, |info| info.takes_files_ahead());
     let last_listing = last_listing.filter(|_| opts.src_remote || takes_files_ahead);
     let mut fresh_destination =
         dst_root_entry.is_none() || (dst_entry_is_dir && destination_empty == Some(true));
@@ -6631,7 +6653,8 @@ fn run_transfer(
     let defer_operator_directory_creation = use_operator_anchor
         && directory_selection.is_none()
         && may_create_directories
-        && defer_destination_mutations;
+        && defer_destination_mutations
+        && created_destination.is_none();
     // Selection already inspected the container. Carry its identity into
     // planning, so file-only copies can request access without another lookup
     // on the ordinary writable-directory path.
@@ -6736,7 +6759,7 @@ fn run_transfer(
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
     }
-    if create_root && !defer_destination_mutations {
+    if create_root && (!defer_destination_mutations || new_root.is_some()) {
         progress.container_created.store(true, Relaxed);
     }
     if debug() {
@@ -7092,7 +7115,6 @@ fn run_transfer(
     // -vv waits, since it reports the route.
     let small_before_route = may_copy_on_control
         && routes_pending
-        && !defer_destination_mutations
         && args.verbose < 2
         && pending_tcp_setups
             .borrow()
@@ -7705,7 +7727,7 @@ fn run_transfer(
     }
     // A copy that failed sends nothing. One that goes over the control
     // connection does so on any route, even if an answer has arrived.
-    let needs_no_route = || {
+    let needs_no_route = |st: &Planner<'_>, scan_err: &Option<anyhow::Error>| {
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
             jobs.is_empty()
@@ -7713,10 +7735,11 @@ fn run_transfer(
                     && st.can_lend_small_copy_control())
         }
     };
-    if transport_setup.get().is_none() && !(small_before_route && needs_no_route()) {
+    // What a buffered plan sends shows only once it is replayed.
+    let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
+    if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
         settle_route()?;
     }
-    let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
     // The most workers to start for a complete plan.
     let planned_start = |files, bytes| {
@@ -7782,11 +7805,7 @@ fn run_transfer(
                 // nothing for workers to anchor to and nothing for them to do.
                 let anchored = !destination_anchor_required || destination_anchor.get().is_some();
                 if let (Some(initial), true) = (local_start, anchored) {
-                    spawn_workers(
-                        initial,
-                        refine_start,
-                        transport_profile(all_remote_endpoints_use_tcp),
-                    );
+                    spawn_workers(initial, refined_start(), transport_profile(uses_tcp()));
                     workers_started.set(true);
                     sched.release_preflighted_work();
                 }
@@ -7803,6 +7822,10 @@ fn run_transfer(
             }
         }
     }
+    if transport_setup.get().is_none() && !needs_no_route(&st, &scan_err) {
+        settle_route()?;
+    }
+    let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     if debug() {
         crate::output::diagnostic!(
             "syq: payload planning complete at {:.2}s",

@@ -1675,7 +1675,7 @@ impl FsOps {
         };
         let mut selected = self
             .select_destination(
-                entry.as_ref(),
+                (root, entry.as_ref()),
                 is_root,
                 directory,
                 symlink_policy,
@@ -1721,21 +1721,19 @@ impl FsOps {
         })
     }
 
-    /// Look up `names` in the destination just selected, unless nothing can
+    /// Look up `names` in the directory just selected, unless nothing can
     /// be there. None leaves the sender to ask, which reports any error, and
     /// which can take what is found, such as very long links, in parts.
-    fn look_up_in_root(
+    fn look_up_names(
         &mut self,
         names: &PlannedNames,
+        root: Option<&Entry>,
         selected: &SelectedDestination,
     ) -> Option<FoundEntries> {
-        let filesystem = selected.filesystem.as_ref().and_then(Option::as_ref);
-        if !selected.is_root
-            || selected.ticket.is_none()
-            || filesystem.is_some_and(|filesystem| filesystem.empty == Some(true))
-        {
+        if selected.ticket.is_none() || selected.holds_nothing(root) {
             return None;
         }
+        let filesystem = selected.filesystem.as_ref().and_then(Option::as_ref);
         // As `handle` does for the paths of a request of its own.
         let beneath = |paths: &[PathBytes]| -> Option<Vec<_>> {
             let paths = paths.iter().map(|path| self.destination_relative(path));
@@ -1901,7 +1899,7 @@ impl FsOps {
     /// if that is for the sender to decide.
     fn select_destination(
         &mut self,
-        entry: Option<&Entry>,
+        (root, entry): (&PathBytes, Option<&Entry>),
         root_is_directory: bool,
         directory: &PathBytes,
         symlink_policy: OperatorSymlinkPolicy,
@@ -1922,11 +1920,26 @@ impl FsOps {
             // It appeared, vanished or was replaced since the lookup.
             return Ok(None);
         }
-        let filesystem = (entry.is_none() || root_is_directory)
-            .then(|| self.destination_filesystem_info(entry.is_some(), None).ok());
-        // Beneath an exact placement's parent, the sender still inspects an
-        // existing directory before anything is registered.
-        let ticket = (identity.is_some() && (root_is_directory || existing_directory.is_none()))
+        // Of a directory at an exact placement, it matters what that holds.
+        let within = existing_directory.filter(|_| !root_is_directory);
+        let within = within.map(|entry| crate::proto::DestinationFilesystemTarget {
+            relative_path: root
+                .rsplit(|&byte| byte == b'/')
+                .next()
+                .unwrap_or_default()
+                .to_vec(),
+            dev: entry.dev,
+            ino: entry.ino,
+        });
+        let filesystem = match (&within, existing_directory) {
+            // The sender knows what to do with such a name.
+            (Some(within), _) if matches!(&within.relative_path[..], b"" | b"." | b"..") => None,
+            _ => Some(
+                self.destination_filesystem_info(existing_directory.is_some(), within.as_ref())
+                    .ok(),
+            ),
+        };
+        let ticket = (identity.is_some() && filesystem.is_some())
             .then(|| self.anchor_destination(identity, directory))
             .transpose()?;
         Ok(Some(SelectedDestination {

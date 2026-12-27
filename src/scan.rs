@@ -153,6 +153,11 @@ enum ScanEvent {
 
 type ScanChunk = Vec<ScanEvent>;
 
+/// Whether this is the last chunk of a scan.
+fn ends_scan(chunk: &ScanChunk) -> bool {
+    matches!(chunk.last(), Some(ScanEvent::End(_)))
+}
+
 fn chunk_entries(chunk: &ScanChunk) -> impl Iterator<Item = &Entry> {
     chunk.iter().filter_map(|event| match event {
         ScanEvent::Entry(entry) => Some(entry),
@@ -778,7 +783,7 @@ pub(crate) struct Scans {
     in_advance: bool,
 }
 
-/// What is known of a scan before it is received (`Conn::peek_scan`).
+/// What is known of a scan before it is received (`Conn::peek_scans`).
 #[derive(Debug, PartialEq)]
 pub(crate) enum Peeked<T> {
     /// All that it finds.
@@ -836,10 +841,10 @@ impl Scans {
         })
     }
 
-    /// Wait until the scan that is received next has ended, but not past
-    /// `until`, nor once it has found more than `most` entries. What it found
-    /// is received as if this had not been called.
-    fn peek(&mut self, most: usize, until: Instant) -> Peeked<()> {
+    /// Wait until the next `count` scans have ended, but not past `until`, nor
+    /// once they have found more than `most` entries. What they found is received
+    /// as if this had not been called.
+    fn peek(&mut self, count: usize, most: usize, until: Instant) -> Peeked<()> {
         // Tests see what a scan finds however slow it is.
         #[cfg(debug_assertions)]
         let until = if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
@@ -847,9 +852,9 @@ impl Scans {
         } else {
             until
         };
-        let mut entries = self.peeked_entries().count();
-        let ended = |chunk: &ScanChunk| matches!(chunk.last(), Some(ScanEvent::End(_)));
-        while !self.peeked.back().is_some_and(ended) {
+        let mut entries = self.peeked.iter().flat_map(chunk_entries).count();
+        let mut ended = self.peeked.iter().filter(|chunk| ends_scan(chunk)).count();
+        while ended < count {
             let remaining = until.saturating_duration_since(Instant::now());
             let Some(rx) = self.rx.as_ref().filter(|_| entries <= most) else {
                 return Peeked::No;
@@ -857,6 +862,7 @@ impl Scans {
             match rx.recv_timeout(remaining) {
                 Ok(chunk) => {
                     entries += chunk_entries(&chunk).count();
+                    ended += usize::from(ends_scan(&chunk));
                     self.peeked.push_back(chunk);
                 }
                 Err(RecvTimeoutError::Timeout) => return Peeked::NotYet,
@@ -870,8 +876,20 @@ impl Scans {
         }
     }
 
-    fn peeked_entries(&self) -> impl Iterator<Item = &Entry> {
-        self.peeked.iter().flat_map(chunk_entries)
+    /// What each of the scans has found that have ended.
+    fn peeked_scans(&self) -> impl Iterator<Item = Vec<&Entry>> {
+        let mut chunks = self.peeked.iter();
+        let ended = self.peeked.iter().filter(|chunk| ends_scan(chunk)).count();
+        (0..ended).map(move |_| {
+            let mut entries = Vec::new();
+            for chunk in chunks.by_ref() {
+                entries.extend(chunk_entries(chunk));
+                if ends_scan(chunk) {
+                    break;
+                }
+            }
+            entries
+        })
     }
 
     /// Give what the next scan finds in order, after the entry of its `root`.
@@ -996,25 +1014,40 @@ impl NamedRoots {
             })
     }
 
-    /// The next root and all that it holds, if that is no more than `most`
-    /// entries. This waits for it until `until`. `scan_next` gives it
+    /// Each root and all that it holds, if that is no more than `most` entries
+    /// together. This waits for them until `until`. `scan_next` gives them
     /// nonetheless.
-    pub fn peek(&mut self, most: usize, until: Instant) -> Peeked<Vec<&Entry>> {
-        let (Some((_, Ok(root))), Some(scans)) = (self.roots.front(), &mut self.scans) else {
+    pub fn peek(&mut self, most: usize, until: Instant) -> Peeked<Vec<Vec<&Entry>>> {
+        let is_directory = |root: &Entry| root.kind == crate::proto::Kind::Dir;
+        let roots = self.roots.iter().map(|(_, root)| root.as_ref().ok());
+        let Some(roots) = roots.collect::<Option<Vec<_>>>() else {
             return Peeked::No;
         };
-        if root.kind != crate::proto::Kind::Dir || most == 0 {
+        let Some(most) = most.checked_sub(roots.len()) else {
             return Peeked::No;
+        };
+        let directories = roots.iter().filter(|root| is_directory(root)).count();
+        let mut held = None;
+        if let Some(scans) = &mut self.scans {
+            match scans.peek(directories, most, until) {
+                Peeked::All(()) => held = Some(scans.peeked_scans()),
+                Peeked::NotYet => return Peeked::NotYet,
+                Peeked::No => return Peeked::No,
+            }
         }
-        match scans.peek(most - 1, until) {
-            Peeked::All(()) => Peeked::All(
-                std::iter::once(root)
-                    .chain(scans.peeked_entries())
-                    .collect(),
-            ),
-            Peeked::NotYet => Peeked::NotYet,
-            Peeked::No => Peeked::No,
-        }
+        let with_held = |root| {
+            let held = held.as_mut().filter(|_| is_directory(root));
+            let held = held.and_then(Iterator::next).unwrap_or_default();
+            std::iter::once(root).chain(held).collect()
+        };
+        Peeked::All(roots.into_iter().map(with_held).collect())
+    }
+
+    /// Whether all of these are still to be scanned, in this order.
+    pub fn is_of(&self, roots: &[ScanRoot], (ignore, report_ignored): LeftOut<'_>) -> bool {
+        self.ignore == ignore
+            && self.report_ignored == report_ignored
+            && self.roots.iter().map(|(root, _)| root).eq(roots)
     }
 
     /// Receive batches of this kind from now on.
@@ -1615,7 +1648,7 @@ pub(crate) mod tests {
             };
             // Each further look adds to what is known.
             let peeked = (0..2).map(|_| match scans.peek(most, Instant::now() + far) {
-                Peeked::All(entries) => Some(paths(&mut entries.into_iter())),
+                Peeked::All(roots) => Some(paths(&mut roots.into_iter().flatten())),
                 Peeked::No => None,
                 Peeked::NotYet => panic!("the scan did not end"),
             });
@@ -1634,6 +1667,69 @@ pub(crate) mod tests {
             assert_eq!(received, ["", "a", "one", "a/b", "a/two", "a/b/three"]);
             let expected = known.then(|| received.clone());
             assert_eq!(peeked, [expected.clone(), expected]);
+        }
+    }
+
+    #[test]
+    fn several_scans_are_looked_into_together() {
+        let tree = crate::test_support::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("a/b")).unwrap();
+        std::fs::create_dir(tree.path().join("empty")).unwrap();
+        for file in ["one", "a/two", "a/b/three"] {
+            std::fs::write(tree.path().join(file), b"").unwrap();
+        }
+        let expected = [
+            ("empty", &[""][..]),
+            ("one", &[""]),
+            ("a", &["", "b", "two", "b/three"]),
+            ("a/two", &[""]),
+            ("a/b", &["", "three"]),
+        ];
+        let all: usize = expected.iter().map(|(_, found)| found.len()).sum();
+        let root = std::fs::File::open(tree.path()).unwrap();
+        let root = Arc::new(Root::from_directory(root).unwrap());
+        for most in [all, all - 1, 4, 0] {
+            let named = expected.map(|(name, _)| {
+                let scan = SourceScanRoot {
+                    root: root.clone(),
+                    relative: name.as_bytes().to_vec(),
+                    expected_leaf: None,
+                };
+                ((name.as_bytes().to_vec(), None), scan)
+            });
+            let roots = named.each_ref().map(|(root, _)| root.clone());
+            let named = named.into_iter().collect();
+            let mut scans =
+                NamedRoots::look_up(named, (&[], false), Batching::Normal, true).unwrap();
+            let paths = |entries: &[&Entry]| -> Vec<String> {
+                let path = |entry: &&Entry| String::from_utf8(entry.path.clone()).unwrap();
+                entries.iter().map(path).collect()
+            };
+            let until = Instant::now() + Duration::from_secs(60);
+            match scans.peek(most, until) {
+                Peeked::All(found) => {
+                    let found: Vec<_> = found.iter().map(|entries| paths(entries)).collect();
+                    assert_eq!(found, expected.map(|(_, found)| found));
+                    assert_eq!(most, all);
+                }
+                Peeked::No => assert!(most < all),
+                Peeked::NotYet => panic!("the scans did not end"),
+            }
+            assert!(scans.is_of(&roots, (&[], false)));
+            assert!(!scans.is_of(&roots[1..], (&[], false)));
+            assert!(!scans.is_of(&roots, (&["two".to_owned()], false)));
+            for (_, expected) in &expected {
+                let mut received = Vec::new();
+                let mut sink = |batch: Vec<Entry>| {
+                    received.extend(paths(&batch.iter().collect::<Vec<_>>()));
+                    Ok(())
+                };
+                let mut warn = |warning| panic!("{warning}");
+                scans
+                    .scan_next(&mut sink, None, &mut |_| Ok(()), &mut warn)
+                    .unwrap();
+                assert_eq!(received, *expected);
+            }
         }
     }
 

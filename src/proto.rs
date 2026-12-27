@@ -2828,11 +2828,10 @@ pub(crate) struct SelectedDestination {
     pub is_root: bool,
     /// As `CheckOperatorDirectory` returns it: None for a missing directory.
     pub selection: Option<DirectoryAnchor>,
-    /// For a root that is missing or is itself the directory: what
-    /// `DestinationFilesystemInfo` found, if anything.
+    /// What `DestinationFilesystemInfo` found, if anything: of the root if that is
+    /// a directory, and otherwise of the one selected.
     pub filesystem: Option<Option<DestinationFilesystemInfo>>,
-    /// The registered directory, unless it is missing or the root is another
-    /// directory within it.
+    /// The registered directory, unless it is missing.
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
     /// The missing directory, if it was to be created.
     pub created: Option<Result<CreatedDestination, WireError>>,
@@ -2840,6 +2839,20 @@ pub(crate) struct SelectedDestination {
     pub found: Option<FoundEntries>,
     /// What was done with `SentAhead` after that.
     pub ahead: Option<DoneAhead>,
+}
+
+impl SelectedDestination {
+    /// Whether nothing is at any of the `PlannedNames`, except that the `root` can
+    /// be an empty directory.
+    pub(crate) fn holds_nothing(&self, root: Option<&Entry>) -> bool {
+        let filesystem = self.filesystem.as_ref().and_then(Option::as_ref);
+        let is_empty = || filesystem.is_some_and(|it| it.empty == Some(true));
+        match self.is_root {
+            true => is_empty(),
+            // All of them are at the root, or beneath it.
+            false => root.is_none(),
+        }
+    }
 }
 
 /// Destinations to look up as `PlanBatch` does.
@@ -2858,6 +2871,24 @@ pub(crate) struct PlannedNames {
     /// Otherwise empty.
     pub files: Vec<Option<(u64, i64, u32)>>,
     pub hashing: Option<HashingAhead>,
+    /// The only one is meant for a root that is a directory. Otherwise it takes
+    /// the place of the root (`DestinationDirectory::ByType`).
+    pub or_root: bool,
+}
+
+impl PlannedNames {
+    /// Name what is meant once it is known whether the `root` is the directory
+    /// that the copy writes into.
+    pub(crate) fn settle(&mut self, root: &PathBytes, is_root: bool) {
+        if std::mem::take(&mut self.or_root) && !is_root {
+            self.others = vec![root.clone()];
+        }
+    }
+
+    /// Whether they are just the `root`, and that is no directory.
+    pub(crate) fn is_only(&self, root: &PathBytes) -> bool {
+        self.directories.is_empty() && self.others.iter().eq([root])
+    }
 }
 
 /// New contents of some of the `PlannedNames`' others, and the final metadata of
@@ -2879,6 +2910,11 @@ pub(crate) struct SentAhead {
     /// Change it if nothing else is left to do. Otherwise `directories` only
     /// tell whether files may already be published in them.
     pub finish: bool,
+    /// The names are those of several sources, each with one of its own in the
+    /// destination. None of them may find what another one has put there.
+    pub several: bool,
+    /// Whether the copy is refused if something is at the root, or if nothing is.
+    pub existence: crate::cli::Existence,
 }
 
 /// The contents of one of the others.

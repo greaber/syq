@@ -4725,10 +4725,17 @@ impl FsOps {
                     is_new || create.is_none_or(|create| !create.require_absent)
                 });
                 if let (Some(names), Some(selected)) = (names, selected) {
-                    selected.found = self.look_up_in_root(names, selected);
-                    if let Some(ahead) = ahead {
-                        let root = prepared.entry.as_ref();
-                        selected.ahead = self.do_ahead(names, ahead, root, selected);
+                    let mut names = std::borrow::Cow::Borrowed(names);
+                    if names.or_root {
+                        names.to_mut().settle(root, selected.is_root);
+                    }
+                    let found = prepared.entry.as_ref();
+                    // Nothing can be beneath anything else, and the sender refuses that.
+                    if found.is_none_or(|it| it.kind == Kind::Dir) || names.is_only(root) {
+                        selected.found = self.look_up_names(&names, found, selected);
+                        if let Some(ahead) = ahead {
+                            selected.ahead = self.do_ahead(&names, ahead, found, selected);
+                        }
                     }
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))

@@ -96,20 +96,23 @@ impl LastListing {
         Some(Self::look_up_in(cache, copy, Some(destination)))
     }
 
-    /// The last listing for a copy from the local `source`, below `base`, to the
+    /// The last listing for a copy from the local `sources`, below `base`, to the
     /// `destination` on that server.
     pub(super) fn of_upload(
         server: &crate::conn::RemoteSpec,
-        (base, source): (Option<&[u8]>, &super::Location),
+        (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
+        exact: bool,
     ) -> Option<Self> {
-        let path = crate::fsops::resolve(&source.path);
         let base = base.map(crate::fsops::resolve).unwrap_or_default();
+        let source = |source: &super::Location| {
+            let path = base.join(crate::fsops::resolve(&source.path));
+            Some((std::path::absolute(path).ok()?, source.copies_contents()))
+        };
         let copy = (
-            std::path::absolute(base.join(path)).ok()?,
-            source.copies_contents(),
+            sources.iter().map(source).collect::<Option<Vec<_>>>()?,
             (&server.rsh, &server.user, &server.host, server.port),
-            &destination.path,
+            (&destination.path, exact),
         );
         let copy = format!("to {copy:?}");
         let cache = crate::user_dirs::cache_dir()?;

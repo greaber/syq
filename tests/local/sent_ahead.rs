@@ -409,6 +409,243 @@ fn new_directories_are_made_ahead() {
     mode("src/closed", 0o755);
 }
 
+/// It makes no difference whether a copy takes a file, a directory or several of
+/// them, nor how the destination is named: one request does for a new copy, for one
+/// after a change, and for one with nothing to do.
+#[test]
+fn any_sources_and_destination_take_one_request() {
+    let t = Tmp::new();
+    for (seed, name) in ["one", "two", "tree/a", "tree/sub/b", "more/c"]
+        .iter()
+        .enumerate()
+    {
+        let contents = prng(100, 70 + seed as u64);
+        change(&t, &format!("src/{name}"), &contents, 1_600_000_000);
+    }
+    let times = |second| {
+        for path in ["src/tree/sub", "src/tree", "src/more"] {
+            set_mtime(&t.path(path), second);
+        }
+    };
+    let tree = |base: &str| {
+        let mut found = Vec::new();
+        let mut left = vec![PathBuf::new()];
+        while let Some(path) = left.pop() {
+            let full = t.path(base).join(&path);
+            let it = fs::symlink_metadata(&full).unwrap();
+            let contents = if it.is_dir() {
+                let entries = fs::read_dir(&full).unwrap();
+                left.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
+                Vec::new()
+            } else {
+                read(&full)
+            };
+            // Others have been changed by the copy, at some time.
+            let time = Some(it.mtime()).filter(|time| *time < 1_600_001_000);
+            found.push((path, contents, it.mode(), time));
+        }
+        found.sort();
+        found
+    };
+    // The sources, the options before the destination, and that.
+    for (index, (sources, options, target)) in [
+        ("one", "rsync -a", "D/"),
+        ("one", "rsync -a", "D"),
+        ("one", "rsync -a", "D/old"),
+        ("one", "rsync -a", "D/old/"),
+        ("one", "rsync -a", "D/new"),
+        ("one", "rsync -a", "D/missing/"),
+        ("one", "rsync -a", "missing/deeper/"),
+        ("one two", "rsync -a", "D"),
+        ("one tree two", "rsync -a", "D/"),
+        ("tree more", "rsync -a", "D/missing"),
+        ("tree", "rsync -a", "D/missing"),
+        ("one", "cp --into-existing", "D"),
+        ("one", "cp --as-existing", "D/old"),
+        ("one", "cp --as-new", "D/new"),
+        ("tree", "cp --as-existing", "D/there"),
+        ("tree", "cp --as", "D/new"),
+        ("tree", "cp --as", "D/there"),
+        ("tree", "cp --as", "missing/deeper/new"),
+        ("tree one", "cp --into", "D"),
+        ("one two tree more", "cp --into", "D"),
+        ("one two", "cp --into-existing", "D"),
+        ("tree more", "cp --into", "missing/deeper"),
+        ("tree more one", "cp --into-new", "D/missing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let copies = |name: &str, env: &[(&str, &str)]| {
+            let _ = fs::remove_dir_all(t.path("cache"));
+            let base = format!("{name}-{index}");
+            for path in ["other", "old", "there/other", "there/a"] {
+                change(&t, &format!("{base}/D/{path}"), b"older", 1_500_000_000);
+            }
+            change(&t, "src/one", &prng(100, 70), 1_600_000_000);
+            change(&t, "src/tree/sub/b", &prng(100, 73), 1_600_000_000);
+            times(1_600_000_000);
+            let target = t.s(&format!("{base}/{}", target.trim_end_matches('/')));
+            let slash = if options.starts_with("rsync") && target.ends_with('/') {
+                "/"
+            } else {
+                ""
+            };
+            let sources = sources.split(' ').map(|name| t.s(&format!("src/{name}")));
+            let sources: Vec<_> = sources.collect();
+            let mut found = Vec::new();
+            for change_first in [false, true, false] {
+                if change_first {
+                    change(&t, "src/one", b"changed", 1_600_000_100);
+                    change(&t, "src/tree/sub/b", b"changed as well", 1_600_000_100);
+                    times(1_600_000_100);
+                }
+                let (command, option) = options.split_once(' ').unwrap();
+                let destination = format!("host:{target}{slash}");
+                let mut args = vec![command];
+                if command == "rsync" {
+                    args.push(option);
+                    args.extend(sources.iter().map(String::as_str));
+                    args.push(&destination);
+                } else {
+                    args.extend(sources.iter().map(String::as_str));
+                    let first = found.is_empty();
+                    args.push(match option {
+                        "--into-new" if !first => "--into",
+                        "--as-new" if !first => "--as-existing",
+                        option => option,
+                    });
+                    args.push(&target);
+                }
+                let (output, log) = push(&t, &args, env);
+                assert_output_ok(&output);
+                if env.is_empty() {
+                    assert_asked_once(&t);
+                }
+                found.push((summary(&output), tree(&base), log));
+            }
+            found
+        };
+        let usual = copies("usual", &[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+        let ahead = copies("ahead", &[]);
+        let context = format!("{sources} {options} {target}");
+        let seen = |found: &[(String, Vec<_>, String)]| -> Vec<_> {
+            let seen = found.iter();
+            seen.map(|(summary, tree, ..)| (summary.clone(), tree.clone()))
+                .collect()
+        };
+        assert_eq!(seen(&ahead), seen(&usual), "{context}");
+        let logs: Vec<_> = ahead.iter().map(|(.., log)| &log[..]).collect();
+        assert!(logs[0].contains("wrote "), "{context}: {logs:?}");
+        assert!(logs[1].contains("wrote "), "{context}: {logs:?}");
+        assert!(!logs[2].contains("wrote 1"), "{context}: {logs:?}");
+    }
+}
+
+/// A copy that has to be refused is refused in the same words, and changes nothing.
+#[test]
+fn a_copy_onto_something_else_is_refused_as_ever() {
+    let t = Tmp::new();
+    for name in ["one", "two", "tree/a"] {
+        change(&t, &format!("src/{name}"), name.as_bytes(), 1_600_000_000);
+    }
+    for (sources, options, target) in [
+        ("one two", "rsync -a", "file"),
+        ("one two", "rsync -a", "file/"),
+        ("tree one", "rsync -a", "file"),
+        ("tree", "rsync -a", "file"),
+        ("one", "rsync -a", "file/beneath"),
+        ("tree", "cp --as", "file"),
+        ("tree", "cp --as", "file/beneath"),
+        ("one", "cp --into-existing", "file"),
+        ("one", "cp --into-existing", "missing"),
+        ("one", "cp --as-existing", "missing"),
+        ("tree", "cp --as-existing", "missing"),
+        ("one", "cp --as-new", "file"),
+        ("one", "cp --as-new", "directory"),
+        ("tree", "cp --as-new", "directory"),
+        ("tree one", "cp --into", "file"),
+        ("tree one", "cp --into", "file/beneath"),
+        ("tree one", "cp --into-new", "directory"),
+        ("tree one", "cp --into-existing", "missing"),
+    ] {
+        let run = |env: &[(&str, &str)]| {
+            let _ = fs::remove_dir_all(t.path("dst"));
+            change(&t, "dst/file", b"mine", 1_500_000_000);
+            change(&t, "dst/directory/one", b"mine", 1_500_000_000);
+            set_mtime(&t.path("dst/directory"), 1_500_000_000);
+            let sources = sources.split(' ').map(|name| t.s(&format!("src/{name}")));
+            let sources: Vec<_> = sources.collect();
+            let target = format!("{}/{target}", t.s("dst"));
+            let remote = format!("host:{target}");
+            let (command, option) = options.split_once(' ').unwrap();
+            let named = sources.iter().map(String::as_str);
+            let args: Vec<_> = match command {
+                "rsync" => [command, option].into_iter().chain(named).collect(),
+                _ => std::iter::once(command)
+                    .chain(named)
+                    .chain([option])
+                    .collect(),
+            };
+            let last = if command == "rsync" { &remote } else { &target };
+            let (output, log) = push(&t, &[&args[..], &[last]].concat(), env);
+            assert_eq!(log, "", "{sources:?} {options} {target}");
+            let listed = [t.path("dst"), t.path("dst/directory")].map(|path| {
+                let mut names: Vec<_> = (fs::read_dir(path).unwrap())
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            });
+            let kept = ["file", "directory/one"].map(|name| {
+                let path = t.path(&format!("dst/{name}"));
+                (read(&path), fs::metadata(&path).unwrap().mtime())
+            });
+            let time = fs::metadata(t.path("dst/directory")).unwrap().mtime();
+            // But for the random part of temporary names.
+            let said = stderr_of(&output);
+            let mut said = said.split(".syq-tmp.");
+            let first = said.next().unwrap().to_owned();
+            let said = said.fold(first, |said, more| said + &more[16..]);
+            (output.status.code(), said, listed, kept, time)
+        };
+        let usual = run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+        assert_ne!(usual.0, Some(0), "{sources} {options} {target}");
+        assert_eq!(run(&[]), usual, "{sources} {options} {target}");
+    }
+}
+
+/// Two sources with one name for the file system there are for the plan to settle,
+/// before it changes anything.
+#[test]
+fn nothing_goes_ahead_of_sources_that_may_be_in_each_others_way() {
+    let t = Tmp::new();
+    for path in ["src/x/file", "src/y/file", "src/y/File", "src/y/file."] {
+        change(&t, path, path.as_bytes(), 1_600_000_000);
+    }
+    for (names, works) in [
+        (["x/file", "y/file"], false),
+        (["y/file", "y/File"], true),
+        (["y/file", "y/file."], true),
+    ] {
+        for (command, option) in [("cp", "--into"), ("rsync", "-a")] {
+            let _ = fs::remove_dir_all(t.path("dst"));
+            let sources = names.map(|name| t.s(&format!("src/{name}")));
+            let dst = t.s("dst");
+            let destination = format!("host:{dst}/");
+            let args = match command {
+                "cp" => vec![command, &sources[0], &sources[1], option, &dst],
+                _ => vec![command, option, &sources[0], &sources[1], &destination],
+            };
+            let (output, log) = push(&t, &args, &[]);
+            assert_eq!(output.status.success(), works, "{args:?}: {output:?}");
+            assert_eq!(log, "", "{args:?}");
+            // Not even the directory.
+            assert_eq!(t.path("dst").exists(), works, "{args:?}");
+        }
+    }
+}
+
 /// If a directory has to be new, nothing in one that is there is changed.
 #[test]
 fn nothing_goes_ahead_into_a_directory_that_has_to_be_new() {

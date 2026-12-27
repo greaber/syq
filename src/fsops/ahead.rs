@@ -29,11 +29,13 @@ use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead
 /// The directories of a copy, before anything was done ahead.
 pub(crate) struct Directories<'a> {
     pub paths: &'a [PathBytes],
-    /// The destination itself, which can be one of them.
+    /// The one that the copy writes into, which can be one of them.
     pub root: &'a [u8],
     /// Whether the copy has just created that, as `NewDestinationDirectory`.
     pub created: bool,
     pub found: Vec<Option<Entry>>,
+    /// What is known of the root.
+    within: Option<&'a Entry>,
 }
 
 impl<'a> Directories<'a> {
@@ -41,7 +43,7 @@ impl<'a> Directories<'a> {
     /// if that is about other directories.
     pub(crate) fn new(
         paths: &'a [PathBytes],
-        (root, created, entry): (&'a [u8], bool, Option<&Entry>),
+        (root, created, entry): (&'a [u8], bool, Option<&'a Entry>),
         found: Option<&FoundEntries>,
     ) -> Option<Self> {
         let found = match found {
@@ -56,7 +58,22 @@ impl<'a> Directories<'a> {
             root,
             created,
             found,
+            within: entry,
         })
+    }
+
+    /// Whether none of those that were there can be another one as well, as one can
+    /// that is mounted in several places (`planner::independent`).
+    fn are_apart(&self) -> bool {
+        let mut known = HashSet::new();
+        let mut is_another = |it: &Entry| known.insert((it.dev, it.ino));
+        let within = self.within.is_none_or(&mut is_another);
+        let mut found = self.found.iter().flatten();
+        within
+            && found.all(|it| {
+                let is_beside = self.within.is_some_and(|within| within.dev == it.dev);
+                is_another(it) && is_beside && it.mode & 0o100 != 0
+            })
     }
 
     /// Whether the copy creates this one.
@@ -200,16 +217,15 @@ impl FsOps {
         selected: &SelectedDestination,
     ) -> Option<DoneAhead> {
         let filesystem = selected.filesystem.as_ref()?.as_ref()?;
-        if !selected.is_root
-            || !filesystem.takes_files_ahead()
-            || names.files.len() != names.others.len()
-        {
+        if !filesystem.takes_files_ahead() || names.files.len() != names.others.len() {
             return None;
         }
-        // As `plan_batch` requires it of the directories within: the sender
-        // would first widen it.
-        let is_closed = |it: &Entry| it.kind == Kind::Dir && it.mode & 0o700 != 0o700;
-        if root.is_some_and(is_closed) {
+        let is_refused = match ahead.existence {
+            crate::cli::Existence::Any => false,
+            crate::cli::Existence::New => root.is_some(),
+            crate::cli::Existence::Existing => root.is_none(),
+        };
+        if is_refused {
             return None;
         }
         let created = match &selected.created {
@@ -217,12 +233,26 @@ impl FsOps {
             Some(_) => return None,
             None => None,
         };
-        let root = created.or(root).filter(|root| root.kind == Kind::Dir)?;
+        // The directory that the copy writes into.
+        let within;
+        let directory = match created {
+            Some(created) => created,
+            None if selected.is_root => root?,
+            None => {
+                selected.ticket.as_ref()?;
+                within = self.prune_lookup(&[Vec::new()]).ok()?.pop()??;
+                &within
+            }
+        };
+        // As `plan_batch` requires it of the directories within: the sender
+        // would first widen it.
+        if directory.kind != Kind::Dir || directory.mode & 0o700 != 0o700 {
+            return None;
+        }
         let nothing: Vec<Option<Entry>>;
         let others = match &selected.found {
             Some(found) => found.others.as_ref()?,
-            // Only the root itself is there, and is empty.
-            None if created.is_some() || filesystem.empty == Some(true) => {
+            None if created.is_some() || selected.holds_nothing(root) => {
                 nothing = vec![None; names.others.len()];
                 &nothing
             }
@@ -233,8 +263,11 @@ impl FsOps {
             .map(|path| self.destination_relative(path))
             .collect::<Result<_>>()
             .ok()?;
-        let root = (&b""[..], created.is_some(), Some(root));
-        let directories = Directories::new(&paths, root, selected.found.as_ref())?;
+        let directory = (&b""[..], created.is_some(), Some(directory));
+        let directories = Directories::new(&paths, directory, selected.found.as_ref())?;
+        if ahead.several && !directories.are_apart() {
+            return None;
+        }
         let last = directories.last(&ahead.directories)?;
         let (mut making, mut changes) = directories.making(&last)?;
         #[cfg(debug_assertions)]
