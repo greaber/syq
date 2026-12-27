@@ -686,6 +686,47 @@ class CallbackBatches(unittest.TestCase):
             self.assertEqual((self.root / "good").read_bytes(), b"ok")
         asyncio.run(run())
 
+    def test_broken_receipt_keeps_async_result_events(self):
+        serve = Callbacks._serve
+        called, events = [], []
+
+        def interrupt(owner):
+            def messages():
+                yield receive(owner.channel)  # hello
+                message, fds = receive(owner.channel)
+                self.assertEqual(message["type"], "batch")
+                # Keep the real writer open if present. Present a broken
+                # receipt before native result events can arrive.
+                if len(fds) == 2:
+                    self.addCleanup(os.close, fds.pop())
+                read, write = os.pipe()
+                os.close(read)
+                yield message, [fds[0], write]
+                owner._process.send_signal(signal.SIGTERM)
+                yield receive(owner.channel)  # interrupted end
+
+            with (
+                patch("syq._callback_runtime.sys", platform="darwin"),
+                patch("syq._callback_runtime.receive", side_effect=messages()),
+            ):
+                serve(owner)
+
+        async def run():
+            async def on_event(event):
+                if isinstance(event, syq.MappingStreamResult):
+                    events.append(event.entry)
+            client = syq.AsyncClient(**self.config)
+            with patch.object(Callbacks, "_serve", interrupt):
+                return await client.cp(mapping=[
+                    syq.MappingEntry(syq.StreamSource(called.append), str(i)) for i in range(2)
+                ], into=self.root, check=False, on_event=on_event)
+
+        result = asyncio.run(run())
+        self.assertEqual((result.exit_code, result.errors), (23, 2))
+        self.assertCountEqual(events, [0, 1])
+        self.assertEqual(called, [])
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_interrupt_in_a_download_frame_keeps_the_native_result(self):
         # Deliver a truncated or complete frame after the control thread
         # has seen the interrupt. Neither may start a consumer.
