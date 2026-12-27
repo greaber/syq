@@ -535,7 +535,7 @@ impl Reactor {
             return;
         };
         // Other threads need the path while this one waits for the stream.
-        let (rate, report) = {
+        let (rate, report, held_back) = {
             let path = self.engine.path();
             let rate = path.rate();
             let (round_trip, shortest_round_trip) = path.known_round_trips().unwrap_or_default();
@@ -545,7 +545,7 @@ impl Reactor {
                 rate: rate as u64,
                 ..Report::default()
             };
-            (rate, report)
+            (rate, report, path.is_held_back())
         };
         // Enough for twenty milliseconds, in which the writer gets its turn.
         let enough = ((rate / 50.0) as usize).clamp(256 << 10, 4 << 20);
@@ -555,6 +555,7 @@ impl Reactor {
             counters: self.engine.counters(slot),
             ..report
         };
+        state.held_back |= held_back;
         state.enough = enough;
         let waiting: usize = state.outgoing.iter().map(Vec::len).sum();
         state.unsent = waiting + backlog;

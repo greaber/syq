@@ -57,9 +57,10 @@ the laptop. The `--tcp-ports` range applies to both TCP and UDP on the server.
 
 With [an explicit data path](remote-reference.md#data-path-connections),
 your SSH logins set up the links between neighbors. Each link can use UDP
-on a reachable port, even when it carries a restricted copy. These links
-keep the transport they start with and don't use the firewall technique
-below.
+on a reachable port, even when it carries a restricted copy. An automatic
+link can compare UDP with encrypted TCP and remember a faster TCP connection
+for that direction for 24 hours. Explicit paths don't use the firewall
+technique below.
 
 ### When only SSH is open
 

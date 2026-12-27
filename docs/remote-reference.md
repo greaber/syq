@@ -205,10 +205,19 @@ SSH access to the same account that runs syq there. Syq doesn't forward
 your agent for this.
 
 Syq authenticates each link before sending file data. Use `-vv` to see
-the transport on each link. Once the copy starts, a link keeps its
-transport. These links don't remember slow UDP routes between copies.
-If UDP is slow, rerun with `--no-udp`. If a link breaks, the copy fails
-without skipping a helper.
+which transport each link starts with. Syq numbers links from 1 at the
+source, in the order the data travels.
+
+On an automatic UDP link, syq can keep one TCP connection to the same
+neighbor open. If UDP looks throttled, syq tries sending file data over
+encrypted TCP and tells you which link is trying it. Traffic in the other
+direction stays on UDP. Syq switches back unless TCP is clearly faster.
+A link's bandwidth limit applies throughout the comparison.
+
+When TCP wins, the machine that made the connection remembers the choice
+for 24 hours for that link, network and direction. You can still require
+either transport with `--link`. If a link breaks, the copy fails without
+skipping a helper.
 
 With the default restricted copy between two SSH servers, your machine
 logs in to both and to the named helpers. The source still needs the

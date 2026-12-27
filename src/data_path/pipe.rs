@@ -282,6 +282,10 @@ impl Pipe {
         pipe
     }
 
+    pub(super) fn udp_stream(&self) -> &udp::Stream {
+        &self.lifetime.udp.as_ref().expect("UDP link").0
+    }
+
     pub(super) fn encrypted(mut self, key: Key, initiator: bool) -> Self {
         let (receive, send) = key.ciphers(initiator);
         self.input = Box::new(RecordReader::new(self.input, Some(receive)));

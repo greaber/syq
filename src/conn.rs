@@ -38,6 +38,7 @@ mod path;
 pub(crate) use path::{path_connection, PathConnection};
 mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
+pub(crate) use slow_udp::SlowUdp;
 mod ssh_multiplexer;
 mod tcp_socket;
 mod tested;

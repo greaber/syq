@@ -1,5 +1,6 @@
 //! Payload placement is ordered from source to destination. Login direction,
 //! authorization and the machine doing the planning don't change that order.
+mod adaptive;
 mod circuit;
 mod files;
 mod login;
@@ -346,7 +347,7 @@ impl DataPath {
             let mut arm = self.arm(here, source);
             let edge = if source { 0 } else { self.via.len() };
             arm.push((Hop::Server(host.clone()), self.links[edge]));
-            let pipe = circuit::connect(args, &arm, circuit::Service::Files)?;
+            let pipe = circuit::connect(args, &arm, circuit::Service::Files, source)?;
             clients.push((host, FileClient::start(pipe)?));
         }
         args.route.file_paths = clients;
@@ -449,6 +450,7 @@ impl DataPath {
                 callback_batch: storage_streams > 1,
                 target: None,
             },
+            source,
         )?;
         Ok(Some(crate::s3::Gateway::new(pipe)?))
     }

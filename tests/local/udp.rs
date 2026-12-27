@@ -1083,3 +1083,91 @@ exec "$LOGIN" "$@"
         "{log}"
     );
 }
+
+#[test]
+fn explicit_links_change_transport_in_order_and_remember_only_the_faster_direction() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let data = prng((2 << 20) + 71, 7);
+        write(&t.path("src/file"), &data);
+        let copy = |dst: &str, pull: bool, faster: Option<&str>, setting: &str| {
+            let mut args = paths(&t, pull);
+            *args.last_mut().unwrap() = t.s(dst);
+            let mut cmd = command(&t, pull);
+            cmd.env_remove("SYQ_TEST_REQUIRE_TCP")
+                .args(["--no-compress", "--integrity-checking=transfer=sha256"])
+                .args([
+                    "--link",
+                    &format!("src->dst,bwlimit=4M,transport={setting}"),
+                ]);
+            if let Some(kind) = faster {
+                cmd.env("SYQ_TEST_UDP_HELD_BACK", kind);
+            }
+            let out = cmd.args(args).run().unwrap();
+            assert_output_ok(&out);
+            assert!(read(&t.path(&format!("{dst}/file"))) == data);
+            stderr_of(&out).to_owned()
+        };
+        let log = copy("tcp-loses", pull, Some("udp"), "auto");
+        assert!(log.contains("data link 1: returning to UDP"), "{log}");
+        let start = std::time::Instant::now();
+        let log = copy("tcp-wins", pull, Some("tcp"), "auto");
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(390),
+            "{log}"
+        );
+        assert!(log.contains("data link 1: trying encrypted TCP"), "{log}");
+        let log = copy("again", pull, None, "auto");
+        assert!(log.contains("UDP was slower within the last day"), "{log}");
+        assert!(log.contains("127.0.0.1: encrypted TCP"), "{log}");
+        for log in [
+            copy("other-way", !pull, None, "auto"),
+            copy("forced", pull, Some("tcp"), "udp"),
+        ] {
+            assert!(log.contains("127.0.0.1: encrypted UDP"), "{log}");
+            assert!(!log.contains("trying encrypted TCP"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn only_the_automatic_middle_link_compares_udp_with_tcp() {
+    let t = Tmp::new();
+    let data = prng(1 << 20, 92);
+    write(&t.path("src/file"), &data);
+    for again in [false, true] {
+        let mut args = paths(&t, true);
+        let dst = if again { "again" } else { "dst" };
+        *args.last_mut().unwrap() = t.s(dst);
+        let out = command(&t, true)
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .args([
+                "--no-compress",
+                "--data-via",
+                "one@127.0.0.1",
+                "--data-via",
+                "two@127.0.0.1",
+                "--link",
+                "src->one@127.0.0.1,transport=udp",
+                "--link",
+                "one@127.0.0.1->two@127.0.0.1,bwlimit=2M",
+                "--link",
+                "two@127.0.0.1->dst,transport=ssh",
+            ])
+            .args(args)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path(&format!("{dst}/file"))) == data);
+        let log = stderr_of(&out);
+        assert!(log.contains("and two@127.0.0.1: SSH"), "{log}");
+        assert!(log.contains("and 127.0.0.1: encrypted UDP"), "{log}");
+        if again {
+            assert!(log.contains("and one@127.0.0.1: encrypted TCP"), "{log}");
+        } else {
+            assert_eq!(log.matches("trying encrypted TCP").count(), 1, "{log}");
+            assert!(log.contains("data link 2: trying encrypted TCP"), "{log}");
+        }
+    }
+}

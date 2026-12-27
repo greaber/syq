@@ -57,6 +57,7 @@ pub(super) struct State {
     /// The reactor will look at this connection anyway.
     pub(super) listed: bool,
     pub(super) report: Report,
+    pub(super) held_back: bool,
 }
 
 pub(super) struct Shared {
@@ -93,6 +94,7 @@ impl Shared {
                 failed: None,
                 listed: false,
                 report: Report::default(),
+                held_back: false,
             }),
             readable: Condvar::new(),
             writable: Condvar::new(),
@@ -286,6 +288,12 @@ impl Stream {
     pub fn is_closed(&self) -> bool {
         let state = self.0.state();
         state.ended || state.failed.is_some()
+    }
+
+    /// Whether the sender saw signs of a network limiting UDP since
+    /// the last check, including while its writer was blocked.
+    pub fn take_held_back(&self) -> bool {
+        std::mem::take(&mut self.0.state().held_back)
     }
 
     pub fn report(&self) -> Report {

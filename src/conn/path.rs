@@ -7,7 +7,7 @@ use syq_proto::udp as datagrams;
 
 pub(crate) enum PathConnection {
     Tcp(TcpStream),
-    Udp(datagrams::Client, datagrams::Stream),
+    Udp(datagrams::Client, datagrams::Stream, Option<TcpStream>),
 }
 
 pub(crate) fn path_connection(
@@ -113,12 +113,23 @@ pub(crate) fn path_connection(
                 .filter(|route| stream.is_none() || route.round_trip >= shortest)
                 .context("no eligible UDP address for the selected data link")?;
             let client = datagrams::Client::new(route, &secret, None, || false, || {})?;
-            let stream = client.connect()?;
-            Ok(PathConnection::Udp(client, stream))
+            let connection = client.connect()?;
+            Ok((client, connection, route.address))
         };
         match open() {
             Err(_) if stream.is_some() => {}
-            result => return result,
+            result => {
+                let (client, udp, address) = result?;
+                // Only retain a probe to the same interface. In particular,
+                // don't let a comparison pick a different network card.
+                let spare = stream.filter(|tcp| {
+                    tcp.peer_addr().is_ok_and(|mut peer| {
+                        peer.set_port(address.port());
+                        peer == address
+                    })
+                });
+                return Ok(PathConnection::Udp(client, udp, spare));
+            }
         }
     }
     stream
