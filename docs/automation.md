@@ -195,7 +195,9 @@ if the command also reported a copy error.
 
 ### `operation_result`
 
-An outcome for a completed copy change or a failed mapping entry.
+An outcome for a completed copy change or a failed mapping entry. A preview
+can also report `disposition: "failed"` when syq cannot inspect an S3
+destination. Planned changes appear in `trace` records.
 
 | Field | Meaning |
 |---|---|

@@ -902,9 +902,14 @@ class_: ErrorClass
 
 ### OperationResult
 
-The outcome of one copy change. `src` is present for mapping entries when
-available, and error fields when known. Outcomes reported by a restricted
-receiver have no `src`, `attempts`, or `retryable`.
+The outcome of one copy operation. A preview can report a failed operation
+if syq cannot inspect an S3 destination. With `check=False`, `cp` returns the
+partial `CpResult`. By default, the same result is available on
+`SyqOperationError.result`.
+
+The event includes `src` for mapping entries when available and error fields
+when known. Outcomes reported by a restricted receiver have no `src`,
+`attempts`, or `retryable`.
 
 `protocol.type = "operation_result"`:
 
