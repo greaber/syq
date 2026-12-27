@@ -74,5 +74,5 @@ pub fn refused_beyond_open(stderr: &str) -> usize {
             .unwrap_or_else(|| panic!("{stderr}"));
         rest.split(' ').next().unwrap().parse().unwrap()
     };
-    after("this copy needs about ") - after(" open files, including ")
+    after("this needs about ") - after(" open files, including ")
 }

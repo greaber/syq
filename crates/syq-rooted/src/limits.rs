@@ -267,7 +267,7 @@ pub fn require_source_descriptor_capacity(
             (false, false) => "",
         };
         bail!(
-            "this copy needs about {required} open files, including {current_open} that are open already, but the limit is {}; {instead}raise that limit (`syq doctor` on the machine that has it says how)",
+            "this needs about {required} open files, including {current_open} that are open already, but the limit is {}; {instead}raise that limit (`syq doctor` on the machine that has it says how)",
             limit.rlim_cur
         );
     }

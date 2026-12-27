@@ -478,6 +478,7 @@ fn run() {
     if let Err(error) = remote_to_remote::take_sources_from_input(&mut argv) {
         crate::output::exit_on_error(&error, 1, "syq");
     }
+    open_files::runs_a_command();
     // Internal entry points above never see environment options. Insert them
     // here, before `exec` and the copy commands, and record the result for
     // the return-helper handoff, which both of those may perform.

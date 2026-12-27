@@ -159,13 +159,16 @@ on, so check both machines of a copy.
 
 There are two limits. Syq raises the soft limit, often 1024, by itself. You
 only have to act if the hard limit is low too: `ulimit -Hn` shows it. 65536 is
-plenty. On Linux, raise it where it is set:
+plenty.
 
-- **Shell startup file:** `ulimit -n 1024` in a file such as `~/.bashrc`
-  lowers both limits. Remove it, or use `ulimit -Sn 1024`, which leaves the
-  hard limit alone.
+On Linux and macOS, `ulimit -n 1024` in a shell startup file such as
+`~/.bashrc` lowers both limits. Remove it, or use `ulimit -Sn 1024`, which
+leaves the hard limit alone. On Linux, a low hard limit can also come from
+where the session started:
+
 - **Logins:** as root, add a line for the user to `/etc/security/limits.conf`,
-  which most distributions apply at login:
+  which most distributions apply at login. A file in `/etc/security/limits.d`
+  can override it.
 
   ```text
   alice  hard  nofile  65536
@@ -173,15 +176,18 @@ plenty. On Linux, raise it where it is set:
 
   Keep your session open until a new login works. A limit that the system
   can't grant, such as one above `fs.nr_open`, can prevent logins.
-- **systemd service:** use `systemctl edit NAME` to set
-  `LimitNOFILE=1024:65536` in its `[Service]` section, and restart it. A user
-  service, or a program started from a desktop, can't go above the limit of
-  your own systemd instance. Set that the same way with
-  `systemctl edit user@.service` as root, and restart the machine.
-- **Container:** create it with `--ulimit nofile=1024:65536`. An existing one
-  keeps its limit when it restarts.
+- **systemd services:** use `systemctl edit NAME` to set
+  `LimitNOFILE=1024:65536` in the `[Service]` section, and restart the service.
+- **Desktops:** programs started from a systemd desktop, and user services,
+  can't go above the limit of your own systemd instance. As root, set it the
+  same way with `systemctl edit user@.service`, and restart the machine.
+- **Containers:** create the container with `--ulimit nofile=1024:65536`. An
+  existing one keeps its limit when it restarts.
 
-Then log in again. A running `tmux` or `screen` keeps the old limit.
+A running `tmux` or `screen` keeps the old limit.
+
+On macOS, the system caps each program at `kern.maxfilesperproc`, even if the
+hard limit is `unlimited`. That is usually enough.
 
 Linux can also limit how many files all programs together have open. If that
 is the problem, the error says `Too many open files in system`. As root, raise

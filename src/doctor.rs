@@ -261,10 +261,7 @@ impl Report {
         if let Limit::Count(count) = self.open_files.soft {
             if count < crate::open_files::PLENTY {
                 let more = match self.open_files.hard {
-                    #[cfg(target_os = "linux")]
                     Limit::Count(hard) if hard <= count => format!("This is the hard limit, which syq can't raise itself. {}", crate::open_files::how_to_raise()),
-                    #[cfg(not(target_os = "linux"))]
-                    Limit::Count(hard) if hard <= count => "syq already raises its limit to the hard limit, which only an administrator can raise".to_owned(),
                     hard => format!("The system caps it below the hard limit ({}). An administrator can raise the cap (kern.maxfilesperproc on macOS)", hard.show()),
                 };
                 if count < 4096 {
@@ -282,7 +279,7 @@ impl Report {
         #[cfg(target_os = "linux")]
         if let Some((open, most)) = crate::open_files::of_all_programs() {
             if most < crate::open_files::PLENTY || open > most / 2 {
-                note("advice", format!("All programs on this machine together can have {most} files open, and have {open}. As root, raise fs.file-max with sysctl, and in /etc/sysctl.d to keep it"));
+                note("advice", format!("All programs on this machine together can have {most} files open, and have {open}. As root, raise fs.file-max with sysctl, and in a .conf file in /etc/sysctl.d to keep it"));
             }
         }
         let temp = self.directory("temp");

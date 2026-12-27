@@ -556,9 +556,9 @@ impl Engine {
                 // Otherwise the buffers have no room for more.
                 let limited = capacity < tuning::small_object_room(if fits { 0 } else { largest });
                 let or = if limited {
-                    ", or raise the open-file limit (`syq doctor` says how)"
+                    format!(", or {}", crate::open_files::raise_it())
                 } else {
-                    ""
+                    String::new()
                 };
                 bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it{or}");
             }

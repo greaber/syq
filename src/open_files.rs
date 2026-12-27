@@ -8,15 +8,26 @@ use std::{
     },
 };
 
-/// Enough for any copy. `syq doctor` says how to raise a limit below this.
-pub(crate) const PLENTY: u64 = 1 << 16;
+/// `syq doctor` says how to raise a limit below this. It is plenty for any copy
+/// on Linux. macOS often allows less, which is enough for most.
+pub(crate) const PLENTY: u64 = if cfg!(target_os = "macos") {
+    1 << 12
+} else {
+    1 << 16
+};
 
+/// Whether this process runs a command of the user, not a helper. The user
+/// could take what a helper elsewhere says for something about their machine.
+static COMMAND: AtomicBool = AtomicBool::new(false);
 /// The name of the machine this process runs on, if the user's command runs on
 /// another one.
 static HERE: OnceLock<String> = OnceLock::new();
 /// Whether this process has asked another machine to do something.
 static ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn runs_a_command() {
+    COMMAND.store(true, Relaxed);
+}
 pub(crate) fn runs_at(host: &str) {
     let _ = HERE.set(host.to_owned());
 }
@@ -42,8 +53,13 @@ pub(crate) fn few_workers(machine: Option<&str>, limit: u64, workers: usize) -> 
 /// This process may open too few files `to` do something. `or` names what else
 /// would help than to raise that limit.
 pub(crate) fn too_few(limit: u64, to: &str, or: &str) -> String {
-    let (machine, doctor) = named(None);
-    format!("{machine} lets syq open {limit} files at once, too few to {to}; {or}raise that limit ({doctor} says how)")
+    let (machine, _) = named(None);
+    let raise = raise_it();
+    format!("{machine} lets syq open {limit} files at once, too few to {to}; {or}{raise}")
+}
+pub(crate) fn raise_it() -> String {
+    let (_, doctor) = named(None);
+    format!("raise the open-file limit ({doctor} says how)")
 }
 
 /// The first time that an `error` is due to a limit on open files, say which.
@@ -91,7 +107,7 @@ impl Reached {
     }
     fn say(&self) {
         static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
+        if COMMAND.load(Relaxed) && !SAID.swap(true, Relaxed) {
             let limit = crate::fsops::nofile_limits().map_or(0, |limits| limits.rlim_cur);
             let unknown = !self.here && ELSEWHERE.load(Relaxed);
             crate::output::diagnostic!("{}", explanation(self.by_all, unknown, limit));
@@ -122,9 +138,13 @@ pub(crate) fn how_to_raise() -> String {
         "Raise it where it is set, then log in again, restart the service or create the container again:
   Shell startup file: `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
   Logins: add `{user} hard nofile {PLENTY}` to /etc/security/limits.conf as root. Test a new login before you end this one
-  systemd system service: set LimitNOFILE=1024:{PLENTY}
+  systemd: set LimitNOFILE=1024:{PLENTY} for the system service, or for user@.service if you start syq from a desktop
   Container: create it with --ulimit nofile=1024:{PLENTY}"
     )
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn how_to_raise() -> String {
+    "`ulimit -n N` in a shell startup file lowers it. Use `ulimit -Sn N` there, then open a new terminal".into()
 }
 
 /// How many files all programs have open together, and may have.
