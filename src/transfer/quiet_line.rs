@@ -17,11 +17,12 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-/// Round trips that a connection takes to reach its full speed: from ten
-/// packets to four megabytes. With two fewer, most of the gain was lost.
-const RAMP: u32 = 8;
-/// So many requests in a row that take no longer than on an empty line are
-/// enough. When a file ends, a full line can be empty for up to three.
+/// Round trips that a connection takes to reach its full speed, from ten packets
+/// to four megabytes, and until its first burst is over.
+const RAMP: u32 = 10;
+/// When a file ends, a full line can be empty for up to three round trips. So
+/// many requests in a row have to take no longer than on an empty line then, or
+/// else one.
 const QUIET: usize = 4;
 /// So many are looked at together if some take longer.
 const RECENT: usize = 8;
@@ -57,12 +58,14 @@ impl QuietLine {
         waits.then_some(Self { round_trip })
     }
 
-    /// Whether the line has room, by the `recent` round trips, oldest first.
-    /// Those over a full line all take longer by about the same time. If they
-    /// differ by as much, the line is just unsteady.
-    fn has_room(&self, recent: &[Duration]) -> bool {
+    /// Whether the line has room, by the `recent` round trips, oldest first. If a
+    /// file has just `ended`, a few quick ones say little. Those over a full line
+    /// all take longer by about the same time. If they differ by as much, the line
+    /// is just unsteady.
+    fn has_room(&self, recent: &[Duration], ended: bool) -> bool {
         let limit = self.round_trip + (self.round_trip / 8).clamp(LONGER.0, LONGER.1);
-        if recent.len() >= QUIET && recent.iter().rev().take(QUIET).all(|&time| time <= limit) {
+        let quiet = if ended { QUIET } else { 1 };
+        if recent.len() >= quiet && recent.iter().rev().take(quiet).all(|&time| time <= limit) {
             return true;
         }
         if recent.len() < RECENT {
@@ -88,6 +91,8 @@ impl QuietLine {
         let began = Instant::now();
         let mut recent = Vec::with_capacity(RECENT);
         let mut last = (done(), began);
+        let files = || progress.files_done.load(Relaxed);
+        let mut ended = (files(), None);
         let has_room = loop {
             if !needed() {
                 break false;
@@ -124,7 +129,12 @@ impl QuietLine {
                 recent.remove(0);
             }
             recent.push(time);
-            if self.has_room(&recent) {
+            if files() != ended.0 {
+                ended = (files(), Some(Instant::now()));
+            }
+            let gap = self.round_trip * QUIET as u32;
+            let has_ended = ended.1.is_some_and(|at: Instant| at.elapsed() < gap);
+            if self.has_room(&recent, has_ended) {
                 break true;
             }
             // One that answers at once would be asked all the time.
@@ -161,10 +171,16 @@ mod tests {
 
     #[test]
     fn a_full_line_has_no_room_and_an_unsteady_one_may_have() {
-        let has_room = |times: &[u64]| {
+        let room = |times: &[u64], ended| {
             let times: Vec<_> = times.iter().copied().map(ms).collect();
-            LINE.has_room(&times)
+            LINE.has_room(&times, ended)
         };
+        assert!(room(&[33], false));
+        assert!(room(&[46, 46, 31], false));
+        assert!(!room(&[30, 31, 35], false));
+        assert!(!room(&[], false));
+        // As a file ends.
+        let has_room = |times: &[u64]| room(times, true);
         assert!(!has_room(&[]));
         assert!(has_room(&[30, 31, 30, 33]));
         assert!(!has_room(&[30, 31, 30]));
@@ -277,7 +293,11 @@ mod tests {
         assert!(matches!(wait(&[30; 4], false, 0, &copy), (Ok(false), 0)));
         copy.begin_transfer();
         std::thread::sleep(ms(30) * RAMP);
-        assert!(matches!(wait(&[30; 4], false, 100, &copy), (Ok(true), 4)));
+        assert!(matches!(wait(&[30; 4], false, 100, &copy), (Ok(true), 1)));
+        assert!(matches!(
+            wait(&[46, 46, 30], false, 100, &copy),
+            (Ok(true), 3)
+        ));
         assert!(matches!(wait(&[46; 20], false, 10, &copy), (Ok(false), 10)));
         // It is not needed any more while it owes a reply.
         assert!(matches!(wait(&[46; 3], false, 10, &copy), (Ok(false), 4)));
