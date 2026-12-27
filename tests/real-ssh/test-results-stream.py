@@ -58,6 +58,39 @@ def refused_paths(records):
             if record["type"] == "operation_result" and record["disposition"] == "failed"]
 
 
+def failed_source_removal():
+    print("results: the receiver got both files but the source could remove only one", flush=True)
+    source = ROOT + "/remove-source"
+    destination = ROOT + "/remove-target"
+    ssh("source", f"from pathlib import Path; p=Path({source!r}); (p/'locked').mkdir(parents=True); "
+                  "(p/'go').write_bytes(b'other'); (p/'locked/keep').write_bytes(b'protected'); "
+                  "(p/'locked').chmod(0o555)")
+    move = ["syq", "mv", "--from", "source", "--src-non-dirs", source + "/go", source + "/locked/keep",
+            "--to", "destination", "--into", destination, "--results-fd=1"]
+    try:
+        result = run(move, expected=23)
+    finally:
+        ssh("source", f"from pathlib import Path; Path({source + '/locked'!r}).chmod(0o755)")
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    summary = records[-1]
+    assert summary["type"] == "result" and summary["mode"] == "mv", records
+    assert summary["exit_code"] == 23 and summary["status"] == "partial", records
+    assert summary["copy_status"] == "success" and summary["removal_status"] == "partial", records
+    assert changed(records) == ["go", "keep"] and summary["files_transferred"] == 2, records
+    assert summary["entries_removed"] == summary["entries_failed"] == 1 and summary["entries_kept"] == 0, records
+    assert sorted((r["path"]["value"], r["disposition"]) for r in records if r["type"] == "removal_result") == [
+        (source + "/go", "removed"), (source + "/locked/keep", "failed")], records
+    assert [r["phase"] for r in records if r["type"] == "error"] == ["removal"], records
+    ssh("source", f"from pathlib import Path; p=Path({source!r}); "
+                  "assert not (p/'go').exists() and (p/'locked/keep').read_bytes() == b'protected'")
+    ssh("destination", f"from pathlib import Path; p=Path({destination!r}); "
+                       "assert (p/'go').read_bytes() == b'other' and (p/'keep').read_bytes() == b'protected'")
+    move.remove(source + "/go")
+    retry = json.loads(run(move).stdout.splitlines()[-1])
+    assert retry["removal_status"] == "success" and retry["entries_removed"] == 1, retry
+    ssh("source", f"from pathlib import Path; assert not Path({source + '/locked/keep'!r}).exists()")
+
+
 def main():
     ssh("source", f"from pathlib import Path; p=Path({ROOT + '/source'!r}); (p/'sub').mkdir(parents=True); "
                   "[(p/name).write_bytes(name.encode()) for name in " + repr(FILES) + "]")
@@ -216,6 +249,7 @@ def main():
             assert terminal["copy_status"] == terminal["removal_status"] == "success", terminal
             assert terminal["entries_removed"] == 4, terminal
             ssh("source", f"from pathlib import Path; assert not list(Path({ROOT + '/source'!r}).iterdir())")
+    failed_source_removal()
     print("Results stream checks passed", flush=True)
 
 
