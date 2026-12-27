@@ -479,35 +479,48 @@ fn a_new_directory_that_cannot_be_searched_is_finished_later() {
 }
 
 /// Files go along even if there are many directories, whether these are there or
-/// not.
+/// not. If there are too many to say how each would be made, they are.
 #[test]
 fn files_go_along_with_many_directories() {
-    let t = Tmp::new();
-    for i in 0..250 {
-        fs::create_dir_all(t.path(&format!("src/{i}"))).unwrap();
-    }
-    for i in 0..10 {
-        change(&t, &format!("src/{i}/f"), &prng(100, i), 1_600_000_000);
-    }
-    for (index, args) in [&["cp", "--srcs-in"][..], &["rsync", "-a"]]
-        .iter()
-        .enumerate()
-    {
+    for (count, args, missing) in [
+        (250, &["cp", "--srcs-in"][..], true),
+        (250, &["rsync", "-a"], true),
+        (700, &["cp", "--srcs-in"], false),
+        (700, &["rsync", "-rt"], false),
+    ] {
+        let t = Tmp::new();
+        for i in 0..count {
+            fs::create_dir_all(t.path(&format!("src/{i}"))).unwrap();
+        }
+        for i in 0..3 {
+            change(&t, &format!("src/{i}/f"), &prng(20, i), 1_600_000_000);
+        }
+        let rsync = args[0] == "rsync";
+        if !missing && !rsync {
+            // Nor are they told then to a directory that has to be new.
+            let told = t.s("told");
+            let args = ["cp", "--srcs-in", &t.s("src"), "--into-new", &t.s("new")];
+            let (output, log) = push(&t, &args, &[("SYQ_TEST_FORESEEN_LOOKUPS", &told)]);
+            assert_output_ok(&output);
+            assert_eq!(log, "");
+            assert!(!t.path("told").exists());
+        }
         for there in [true, false] {
-            let dst = format!("dst{index}{there}");
-            for i in (0..250).filter(|_| there) {
+            let dst = format!("dst-{there}");
+            for i in (0..count).filter(|_| there) {
                 fs::create_dir_all(t.path(&format!("{dst}/{i}"))).unwrap();
             }
             let (src, native) = (t.s("src/"), t.s(&dst));
             let remote = format!("host:{native}/");
-            let ends = match index {
-                0 => vec![&*src, "--into", &*native],
-                _ => vec![&*src, &*remote],
+            let ends = match rsync {
+                false => vec![&*src, "--into", &*native],
+                true => vec![&*src, &*remote],
             };
             let (output, log) = push(&t, &[args, &ends[..]].concat(), &[]);
             assert_output_ok(&output);
-            assert!(log.contains("wrote 10"), "{args:?} {there} {log}");
-            assert_same(&t, "src", &dst, index == 1);
+            let expected = there || missing;
+            assert_eq!(log.contains("wrote 3"), expected, "{args:?} {there} {log}");
+            assert_same(&t, "src", &dst, rsync);
         }
     }
 }

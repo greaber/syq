@@ -5651,8 +5651,10 @@ fn run_transfer(
         let sends_ahead = sends_ahead
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
-        // Nothing is there, so this only serves to send something along.
-        if args.native.target_existence == Existence::New && !sends_ahead {
+        // Nothing is in a new directory, so this only serves to send something
+        // along, and only if nothing but a new one can take it.
+        let is_new = args.native.target_existence == Existence::New;
+        if is_new && !(sends_ahead && root_create_condition == TargetCondition::Absent) {
             return None;
         }
         // The planner receives a scan in other batches if memory is short,
@@ -5672,8 +5674,8 @@ fn run_transfer(
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
-            bytes: control_copy_bytes(false, use_tcp, true),
-            is_new: args.native.target_existence == Existence::New,
+            bytes: control_copy_bytes(false, use_tcp, !is_new),
+            is_new,
             prunes: opts.delete,
         });
         let (mut names, chosen) = foreseen::scan_ahead(
@@ -5692,6 +5694,9 @@ fn run_transfer(
             },
         )?;
         let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
+        if is_new && ahead.is_none() {
+            return None;
+        }
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
         #[cfg(debug_assertions)]

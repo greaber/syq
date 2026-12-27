@@ -56,9 +56,16 @@ impl Offer<'_> {
         room: usize,
     ) -> Option<Chosen> {
         let mut directories = self.directories(directories);
-        // If there are too many to say how each would be made, most are there.
+        // If there are too many to say how each would be made, most are there, or
+        // nothing can go along.
         if directories.len() * DIRECTORY_BYTES > room {
-            directories.retain(|it| it.there.is_some() || it.index == 0);
+            if self.is_new {
+                return None;
+            }
+            for directory in directories.iter_mut().filter(|it| it.index != 0) {
+                directory.new = None;
+            }
+            directories.retain(|it| it.there.is_some() || it.new.is_some());
         }
         let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
         if !finish {
