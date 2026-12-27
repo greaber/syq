@@ -545,7 +545,7 @@ impl Reactor {
                 rate: rate as u64,
                 ..Report::default()
             };
-            (rate, report, path.is_held_back())
+            (rate, report, path.compare_link())
         };
         // Enough for twenty milliseconds, in which the writer gets its turn.
         let enough = ((rate / 50.0) as usize).clamp(256 << 10, 4 << 20);

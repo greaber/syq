@@ -101,7 +101,7 @@ impl Spare {
                 since: Instant::now(),
                 bytes: 0,
                 blocked: Duration::ZERO,
-                previous: udp::Counters::default(),
+                previous: 0,
                 #[cfg(debug_assertions)]
                 forced: std::env::var("SYQ_TEST_UDP_HELD_BACK").ok(),
             });
@@ -111,6 +111,7 @@ impl Spare {
                 spare: self,
                 phase: Phase::Udp,
                 left: 0,
+                ready: false,
             });
         }
         Ok(pipe)
@@ -164,7 +165,7 @@ struct Sender {
     since: Instant,
     bytes: u64,
     blocked: Duration,
-    previous: udp::Counters,
+    previous: u64,
     #[cfg(debug_assertions)]
     forced: Option<String>,
 }
@@ -174,21 +175,10 @@ fn marker(out: &mut Output, word: u32) -> io::Result<()> {
     out.flush()
 }
 
-// Even on a policed path, a slow rate alone may just be the user's
-// limit. On capped copies UDP sends no speculative repeats, so heavy
-// retransmission far below that limit is another reason to try TCP.
-fn worth_trying(
-    held: bool,
-    blocked: Duration,
-    elapsed: Duration,
-    rate: f64,
-    ceiling: u64,
-    sent: u64,
-    resent: u64,
-) -> bool {
-    let capped_loss =
-        ceiling != u64::MAX && rate * 3.0 < ceiling as f64 && sent >= 65536 && resent >= sent / 50;
-    (held || capped_loss) && blocked >= elapsed / 3 && rate > 0. && rate * 1.2 < ceiling as f64
+// A low rate alone may just be the user's limit. Require room for a
+// meaningful speedup and actual backpressure inside the UDP writer.
+fn worth_trying(held: bool, blocked: Duration, elapsed: Duration, rate: f64, ceiling: u64) -> bool {
+    held && blocked >= elapsed / 3 && rate > 0. && rate * 1.2 < ceiling as f64
 }
 
 impl Sender {
@@ -215,25 +205,15 @@ impl Sender {
                 // Take a fresh sample after an idle spell. Count time
                 // blocked *inside* the UDP writer, excluding the pacer,
                 // upstream stalls and time spent waiting for disk I/O.
-                let current = self.stream.report().counters;
+                let current = self.stream.report().counters.bytes_delivered;
                 let before = std::mem::replace(&mut self.previous, current);
                 let blocked = std::mem::take(&mut self.blocked);
                 let held = self.stream.take_held_back();
                 self.bytes = 0;
                 self.since = Instant::now();
-                let delivered = current.bytes_delivered - before.bytes_delivered;
+                let delivered = current - before;
                 let rate = delivered as f64 / elapsed.as_secs_f64();
-                if test.is_none()
-                    && !worth_trying(
-                        held,
-                        blocked,
-                        elapsed,
-                        rate,
-                        policy.ceiling,
-                        current.bytes_sent - before.bytes_sent,
-                        current.bytes_resent - before.bytes_resent,
-                    )
-                {
+                if test.is_none() && !worth_trying(held, blocked, elapsed, rate, policy.ceiling) {
                     return Ok(());
                 }
                 marker(&mut self.udp, ASK)?;
@@ -319,6 +299,7 @@ struct Receiver {
     udp: Input,
     spare: Spare,
     phase: Phase,
+    ready: bool,
     left: usize,
 }
 
@@ -341,12 +322,13 @@ impl Read for Receiver {
             let mut word = [0; 4];
             self.input().read_exact(&mut word)?;
             match (self.phase, u32::from_le_bytes(word)) {
-                (Phase::Udp, ASK) => {
-                    if !self.spare.ready(false) {
+                (Phase::Udp, ASK) if !self.ready => {
+                    self.ready = self.spare.ready(false);
+                    if !self.ready {
                         self.phase = Phase::Back;
                     }
                 }
-                (Phase::Udp, CHANGE) => self.phase = Phase::Trying(0.0),
+                (Phase::Udp, CHANGE) if self.ready => self.phase = Phase::Trying(0.0),
                 (Phase::Trying(_), MEASURE) => self.spare.tcp.hello().map_err(io::Error::other)?,
                 (Phase::Trying(_), KEEP) => {
                     self.spare.remember();
@@ -379,24 +361,13 @@ mod tests {
     #[test]
     fn only_a_busy_udp_sender_well_below_its_limit_tries_tcp() {
         let span = Duration::from_secs(3);
-        let sample = |held, busy, rate, cap, retransmissions| {
-            worth_trying(
-                held,
-                Duration::from_secs(busy),
-                span,
-                rate,
-                cap,
-                100_000,
-                retransmissions,
-            )
-        };
+        let sample =
+            |held, busy, rate, cap| worth_trying(held, Duration::from_secs(busy), span, rate, cap);
         // A cap, slow source, or time spent waiting on the next link.
-        assert!(!sample(true, 3, 900_000., 1_000_000, 10_000));
-        assert!(!sample(true, 0, 100_000., 1_000_000, 10_000));
-        assert!(!sample(false, 3, 100_000., 1_000_000, 0));
-        // With no cap, eager repeats can outnumber actual losses.
-        assert!(!sample(false, 3, 100_000., u64::MAX, 10_000));
-        assert!(sample(true, 2, 100_000., u64::MAX, 0));
-        assert!(sample(false, 2, 100_000., 1_000_000, 5_000));
+        assert!(!sample(true, 3, 900_000., 1_000_000));
+        assert!(!sample(true, 0, 100_000., 1_000_000));
+        assert!(!sample(false, 3, 100_000., 1_000_000));
+        assert!(sample(true, 2, 100_000., u64::MAX));
+        assert!(sample(true, 2, 100_000., 1_000_000));
     }
 }
