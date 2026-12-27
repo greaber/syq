@@ -825,7 +825,7 @@ pub(crate) enum Which {
     Partial,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Mkdir {
         #[serde(with = "crate::wire_budget::budgeted_bytes")]
@@ -1543,9 +1543,9 @@ pub(crate) enum WireRequest<Data> {
     /// a signal ends the receiver or the service that it belongs to, it starts
     /// no more of them, and on no further removal of the one under way.
     Applies(Vec<Vec<Op>>),
-    /// Inspect an existing destination batch in one turn. Leaf stats are
-    /// returned only when every directory is still a directory, so callers
-    /// can preserve parent-before-child replacement.
+    /// Inspect a destination batch in one turn. Leaf stats are returned only
+    /// when nothing else is in the place of a directory, so callers can
+    /// preserve parent-before-child replacement.
     PlanBatch {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         directories: Vec<PathBytes>,
@@ -2534,8 +2534,8 @@ pub(crate) enum WireResponse<Data> {
     DestinationFilesystemInfo(DestinationFilesystemInfo),
     BatchPlan {
         directories: Vec<Option<Entry>>,
-        /// None means a directory was missing or a non-directory, so the
-        /// caller must apply directory changes before inspecting leaves.
+        /// None means that one was a non-directory, or closed to its owner, so
+        /// the caller must apply directory changes before inspecting leaves.
         others: Option<Vec<Option<Entry>>>,
     },
     Applied(Vec<ApplyResult>),
@@ -2873,7 +2873,8 @@ pub(crate) struct SentAhead {
     /// Times are compared more precisely than by the second.
     pub precise_mtime: bool,
     pub files: Vec<FileAhead>,
-    /// Those whose metadata the copy will change at the end.
+    /// Those that the copy may create, or whose metadata it will change at the
+    /// end.
     pub directories: Vec<DirectoryAhead>,
     /// Change it if nothing else is left to do. Otherwise `directories` only
     /// tell whether files may already be published in them.
@@ -2891,20 +2892,23 @@ pub(crate) struct FileAhead {
     pub meta: Meta,
 }
 
-/// `Op::SetMeta` for one of the directories.
+/// The final `Op::SetMeta` for one of the directories.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct DirectoryAhead {
     /// Its place among them.
     pub index: u32,
     pub meta: Meta,
-    pub flags: u8,
-    /// For a root that this request created, rather than for one that was there.
-    pub created: bool,
+    /// The flags if it was there. None if the copy then leaves it as it is.
+    pub there: Option<u8>,
+    /// The flags if it is created. None if the sender thinks that it was there.
+    pub new: Option<u8>,
 }
 
 /// What a receiver did with `SentAhead`. The rest it left alone.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct DoneAhead {
+    /// It has made the missing directories (`fsops::ahead::making`).
+    pub made: bool,
     /// The files that it published, by their place among the others, with the
     /// new inode if the flags asked for it.
     pub files: Vec<(u32, Option<(u64, u64)>)>,

@@ -91,6 +91,26 @@ class OperationStatus(_StringEnum):
     FAILED = "failed"
 
 
+class MovePhase(_StringEnum):
+    COPY = "copy"
+    REMOVAL = "removal"
+
+
+class MovePhaseStatus(_StringEnum):
+    NOT_STARTED = "not_started"
+    SUCCESS = "success"
+    PARTIAL = "partial"
+    REFUSED = "refused"
+    FAILED = "failed"
+
+
+class RenameDisposition(_StringEnum):
+    WOULD_RENAME = "would_rename"
+    RENAMED = "renamed"
+    FAILED = "failed"
+    NOT_ATTEMPTED = "not_attempted"
+
+
 class SelectionStatus(_StringEnum):
     RESOLVED = "resolved"
     MISSING = "missing"
@@ -363,6 +383,7 @@ class ProgressEvent:
     activity: dict[str, Any] | None = None
     rate_bytes_per_second: int | None = None
     eta_ms: int | None = None
+    phase: MovePhase | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,12 +484,29 @@ class RemovalResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RenameResult:
+    protocol: ProtocolMetadata
+    src: PathValue
+    dst: PathValue
+    kind: EntryKind
+    disposition: RenameDisposition
+    replaces: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceKept:
+    protocol: ProtocolMetadata
+    path: PathValue
+
+
+@dataclass(frozen=True, slots=True)
 class ErrorEvent:
     protocol: ProtocolMetadata
     message: str
     class_: ErrorClass | None
     os_kind: OsKind | None
     diagnostic_for: PathValue | None = None
+    phase: MovePhase | None = None
 
 
 class OperationSummary:
@@ -529,6 +567,38 @@ class RmResult(OperationSummary):
     mode: str = "rm"
 
 
+@dataclass(frozen=True, slots=True)
+class MvResult(OperationSummary):
+    """Outcome of the entire move. Unreported phase totals are None."""
+
+    protocol: ProtocolMetadata
+    status: OperationStatus
+    exit_code: int
+    dry_run: bool
+    errors: int
+    timings: Timings
+    copy_status: MovePhaseStatus
+    removal_status: MovePhaseStatus
+    renames_planned: int
+    entries_renamed: int
+    renames_failed: int
+    entries_kept: int
+    files_transferred: int | None = None
+    files_unchanged: int | None = None
+    files_excluded: int | None = None
+    directories_created: int | None = None
+    symlinks_created: int | None = None
+    specials_created: int | None = None
+    bytes_transferred: int | None = None
+    bytes_unchanged: int | None = None
+    metadata_updates: int | None = None
+    entries_planned: int | None = None
+    entries_removed: int | None = None
+    entries_already_absent: int | None = None
+    entries_failed: int | None = None
+    mode: str = "mv"
+
+
 @dataclass(frozen=True)
 class MappingStreamResult:
     """One callback mapping outcome. Entry indices refer to this invocation only.
@@ -557,9 +627,12 @@ AutomationEvent = (
     | SelectionResult
     | RemovalTrace
     | RemovalResult
+    | RenameResult
+    | SourceKept
     | ErrorEvent
     | CpResult
     | RmResult
+    | MvResult
 )
 
 

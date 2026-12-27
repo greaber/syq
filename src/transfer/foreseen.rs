@@ -150,12 +150,12 @@ fn is_worth_waiting(waited: std::time::Duration, round_trip: Option<std::time::D
     waited < round_trip.map_or(WAIT, |time| time.min(WAIT))
 }
 
-/// About what the paths take on the way, or more than that if they fit anyway
-/// with this many `others`.
+/// About what the paths take on the way, or more than that if it is little with
+/// this many `others`.
 fn sent_bytes(names: &PlannedNames, compress: bool, others: usize) -> usize {
     let paths = || names.directories.iter().chain(&names.others);
     let bytes = paths().map(|path| path.len() + 1).sum();
-    if !compress || bytes + others <= SENT_BYTES {
+    if !compress || bytes + others <= SENT_BYTES / 4 {
         return bytes;
     }
     let mut together = Vec::with_capacity(bytes);

@@ -189,9 +189,18 @@ impl Budget {
         self.set(rate.max(1), counts());
     }
 
+    /// An explicit link owns its pacer for the life of the connection.
+    /// Its rate stays in force even across a long idle spell.
+    pub(crate) fn follow_link(&self, rate: u64) {
+        self.set_until(rate.clamp(1, self.limit()), 0);
+    }
+
     fn set(&self, rate: u64, time: Duration) {
+        self.set_until(rate, clock_ns() + time.as_nanos() as u64);
+    }
+
+    fn set_until(&self, rate: u64, until: u64) {
         let state = self.state();
-        let until = clock_ns() + time.as_nanos() as u64;
         state.waits_until.store(until, Ordering::Relaxed);
         state.is_followed.store(true, Ordering::Relaxed);
         state.rate.store(rate, Ordering::Relaxed);

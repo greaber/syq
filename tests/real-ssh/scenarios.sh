@@ -3263,6 +3263,29 @@ done
 cmp "$nice" "$nice.back"
 ssh destination cat /tmp/syq-real-ssh/nice-relay | cmp "$nice" -
 
+printf 'case: nice copies on explicit links keep the restricted receiver and its limits\n'
+continue_after_receiving
+make_tree source /tmp/syq-nice-in nice-test
+# Neither server has an SSH key for the other. The signed receiver
+# serves the same copy through the last helper as on a direct link.
+syq cp --no-compress --resource-limits nice=100,bandwidth=8M \
+    --from source --srcs-in /tmp/syq-nice-in --data-via source --data-via destination \
+    --link 'source->destination,transport=udp,bwlimit=4M' \
+    --to destination --into /tmp/syq-nice-out
+assert_same_tree source /tmp/syq-nice-in destination /tmp/syq-nice-out nice-restricted
+if syq cp --resource-limits nice=100 --receiver-max-bytes=1 \
+    --from source --srcs-in /tmp/syq-nice-in --data-via source \
+    --to destination --into /tmp/syq-nice-refused; then
+    echo 'nice copy ignored the receiver byte limit' >&2
+    exit 1
+fi
+ssh destination 'test ! -s /tmp/syq-nice-refused/subdir/chunks.bin'
+# Both SSH links carry their own feedback even with MaxSessions 1.
+syq cp --no-compress --resource-limits nice=100 --no-tcp \
+    --from source --srcs-in /tmp/syq-nice-in --data-via . \
+    --to destination --into /tmp/syq-nice-ssh
+assert_same_tree source /tmp/syq-nice-in destination /tmp/syq-nice-ssh nice-ssh
+
 printf 'case: restricted authorization accepts 128 workers\n'
 continue_after_receiving
 syq cp --from source /tmp/syq-real-ssh/tuning-tcp --to destination \

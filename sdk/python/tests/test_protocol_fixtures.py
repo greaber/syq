@@ -13,6 +13,25 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures/automation"
 
 @unittest.skipUnless(FIXTURES.is_dir(), "repository automation fixtures unavailable")
 class AutomationFixtureTests(unittest.TestCase):
+    def test_copy_preview_accepts_only_failed_operations_and_cannot_hide_them(self) -> None:
+        run, *_, result = [
+            json.loads(line) for line in (FIXTURES / "dry-run.ndjson").read_bytes().splitlines()
+        ]
+        operation = json.loads((FIXTURES / "success.ndjson").read_bytes().splitlines()[1])
+        for disposition in ("succeeded", "blocked"):
+            with self.subTest(disposition=disposition):
+                decoder = AutomationDecoder(dry_run=True, mapping=True)
+                decoder.feed(json.dumps(run).encode())
+                with self.assertRaises(syq.SyqProtocolError):
+                    decoder.feed(json.dumps(operation | {"disposition": disposition}).encode())
+
+        decoder = AutomationDecoder(dry_run=True, mapping=True)
+        decoder.feed(json.dumps(run).encode())
+        event = decoder.feed(json.dumps(operation | {"disposition": "failed"}).encode())
+        self.assertIs(event.disposition, syq.Disposition.FAILED)
+        with self.assertRaises(syq.SyqProtocolError):
+            decoder.feed(json.dumps(result | {"seq": 2}).encode())
+
     def test_conditional_ownership_is_visible_on_preview_traces(self) -> None:
         run = json.loads((FIXTURES / "refused.ndjson").read_bytes().splitlines()[0])
         run.update(dry_run=True, prune=False)
@@ -149,6 +168,7 @@ class AutomationFixtureTests(unittest.TestCase):
             "partial.ndjson": ("cp", False, True, False, 23, None),
             "refused.ndjson": ("cp", True, False, False, 25, None),
             "success.ndjson": ("cp", False, True, False, 0, None),
+            "mv.ndjson": ("mv", False, False, False, 0, None),
             "rm-dry-partial.ndjson": ("rm", False, False, True, 23, 1),
             "rm-dry-run.ndjson": ("rm", False, False, True, 0, 1),
             "rm-failed.ndjson": ("rm", False, False, False, 1, 1),
@@ -157,7 +177,7 @@ class AutomationFixtureTests(unittest.TestCase):
         }
         self.assertEqual(
             {path.name for path in FIXTURES.glob("*.ndjson")},
-            set(cases) | {"mv.ndjson"},
+            set(cases),
             "classify every committed automation fixture",
         )
 
@@ -195,7 +215,7 @@ class AutomationFixtureTests(unittest.TestCase):
                 self.assertIsInstance(events[0], syq.RunEvent)
                 self.assertIs(events[-1], result)
                 self.assertIsInstance(
-                    result, syq.CpResult if mode == "cp" else syq.RmResult
+                    result, {"cp": syq.CpResult, "mv": syq.MvResult, "rm": syq.RmResult}[mode]
                 )
                 if mode == "cp" and dry_run:
                     self.assertEqual(result.bytes_transferred, 8)

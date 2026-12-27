@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod ahead;
+pub(crate) mod ahead;
 mod apply;
 mod basis_copy;
 mod partial_index;
@@ -1468,6 +1468,55 @@ impl FsOps {
         Ok(anchor)
     }
 
+    /// Callback uploads share the directory retained by CheckOperatorDirectory.
+    /// Only a write may create it. Never retry by name after losing a newly
+    /// created directory, even if a later entry could open its replacement.
+    pub(crate) fn stream_mapping_directory(
+        &mut self,
+        create: bool,
+        require_absent: bool,
+    ) -> Result<Option<&File>> {
+        let selection = self
+            .operator_selection
+            .as_mut()
+            .context("missing checked mapping destination directory")?;
+        // The resolver has already walked the existing prefix. As for an
+        // ordinary stream, the rest must name descendants. In particular,
+        // creating "missing/.." would select an existing parent as new.
+        anyhow::ensure!(
+            !selection
+                .missing
+                .iter()
+                .any(|part| matches!(part.as_slice(), b"." | b"..")),
+            "confined path contains forbidden component"
+        );
+        if create && !selection.missing.is_empty() {
+            if let Err(error) = selection.create_missing(0o777, require_absent) {
+                if error.is::<NewDirectoryLost>() {
+                    self.operator_selection = None;
+                }
+                return Err(error);
+            }
+        } else if !create {
+            // A non-exclusive destination can have appeared since the check.
+            // Pin it before inspecting its children or starting a producer.
+            while let Some(component) = selection.missing.front() {
+                if require_absent {
+                    return Ok(None);
+                }
+                match open_operator_directory_at(&selection.directory, component) {
+                    Ok(directory) => selection.directory = directory,
+                    Err(error) if error_is_kind(&error, io::ErrorKind::NotFound) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                selection.missing.pop_front();
+            }
+        }
+        Ok(self.operator_selection.as_ref().map(|s| &s.directory))
+    }
+
     fn check_operator_directory_ancestry(
         &self,
         checks: &[DirectoryAncestryCheck],
@@ -1823,11 +1872,10 @@ impl FsOps {
         {
             return Ok(Response::BatchPlanDeferred);
         }
-        let safe_to_stat_others = dir_entries.iter().all(|entry| {
-            entry
-                .as_ref()
-                .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
-        });
+        let safe_to_stat_others = dir_entries
+            .iter()
+            .flatten()
+            .all(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700);
         let others = if safe_to_stat_others {
             let mut entries = if strict_metadata {
                 self.prune_lookup(others)?

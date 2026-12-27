@@ -265,6 +265,12 @@ impl Engine {
         })
     }
 
+    pub(super) fn acked_prefix(&self, slot: usize) -> u64 {
+        self.connections[slot]
+            .as_ref()
+            .map_or(0, Connection::acked_prefix)
+    }
+
     pub(super) fn backlog(&self, slot: usize) -> u64 {
         self.connections[slot]
             .as_ref()

@@ -76,6 +76,8 @@ pub(crate) struct Plan {
 pub(crate) struct StreamPlacement {
     pub name: Option<Vec<u8>>,
     pub existence: crate::cli::Existence,
+    /// The path is relative to the mapping's checked destination directory.
+    pub in_mapping: bool,
     /// A callback already selected this file's parent on the control session.
     pub(crate) admission: Option<u64>,
 }
@@ -104,7 +106,11 @@ pub(crate) enum Operation {
         size: u64,
     },
     Abort(Vec<u64>),
-    Batch(Vec<batch::Item>),
+    Batch {
+        /// Release reservations from failed producers before admitting more.
+        abort: Vec<u64>,
+        items: Vec<batch::Item>,
+    },
 }
 pub(crate) use file::{
     resolve_source, write_local_stream, FileWorker, Session, StagePlace, StreamWrite,

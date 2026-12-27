@@ -2216,7 +2216,7 @@ fn attempt_small_copy(
 
     let exceeds_cap = |bytes: u64| {
         pacing.as_ref().is_some_and(|(budget, _)| {
-            if args.transfer.nice().is_some() {
+            if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
                 // However long the answers took, it is not faster than it may begin.
                 budget.start_gently();
             }
@@ -2492,7 +2492,7 @@ fn attempt_small_copy(
             // still finishes its results once a failure cancels the copy.
             let paced = pacing
                 .map(|(budget, scheduler)| {
-                    if args.transfer.nice().is_some() {
+                    if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
                         // Reading the files may have taken longer than that waits.
                         budget.start_gently();
                     }
@@ -2658,6 +2658,7 @@ fn attempt_small_copy(
             }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
+                crate::open_files::explain_wire(&error);
                 let error = endpoint_error(error);
                 progress.entry_error_classified(
                     &format!("syq: {error}"),
@@ -3373,8 +3374,19 @@ pub fn run(mut args: Args) -> Result<i32> {
     // its pathname phase, records a fatal failure there itself.
     let records_failure = args.output.results_override.is_none();
     let advice = rerun_advice(&args);
-    let mut outcome =
-        handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
+    let pathname_directory = args.streams.pathname_directory.clone();
+    let destination_anchor = DestinationAnchorSlot::default();
+    let mut outcome = handoff.and_then(|()| {
+        run_transfer(
+            args,
+            Arc::clone(&progress),
+            &mut history_details,
+            destination_anchor.clone(),
+        )
+    });
+    if let (Some(directory), Some(anchor)) = (pathname_directory, destination_anchor.get()) {
+        let _ = directory.set((anchor.dev, anchor.ino));
+    }
     let unfinished = |server: &str| {
         format!("the connection to {server} was lost before the copy was finished. {advice}")
     };
@@ -3630,6 +3642,12 @@ fn permission_error_message(
     }
 }
 
+/// A change that the receiver could not make, for the user.
+fn failed_change_message(error: &WireError, hint: Option<&str>) -> String {
+    crate::open_files::explain_wire(error);
+    permission_error_message(error.to_string(), error.io_kind, hint)
+}
+
 /// What a copy reports about a failed operation, including a deletion.
 pub(crate) struct CopyFailure {
     pub(crate) class: &'static str,
@@ -3666,6 +3684,7 @@ impl CopyFailure {
 
 /// A copy failure, with `hint` when it is one the hint is for.
 fn copy_error_message(error: &anyhow::Error, hint: Option<&str>) -> String {
+    crate::open_files::explain(error);
     let kind = crate::conn::wire_error_of(error).and_then(|error| error.io_kind);
     permission_error_message(format!("{error:#}"), kind, hint)
 }
@@ -3806,16 +3825,16 @@ impl Opts {
     }
 
     fn wire_error_message(&self, error: &WireError) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint())
+        failed_change_message(error, self.failure_hint())
     }
 
     fn wire_error_message_at(&self, error: &WireError, path: &[u8]) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint_at(path))
+        failed_change_message(error, self.failure_hint_at(path))
     }
 
     /// A failure only `needed` would have avoided.
     fn wire_error_message_needing(&self, error: &WireError, needed: WidenDirs) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.hint_for(needed))
+        failed_change_message(error, self.hint_for(needed))
     }
 }
 
@@ -3842,6 +3861,7 @@ fn run_transfer(
     args: Args,
     progress: Arc<Progress>,
     history_details: &mut Option<serde_json::Value>,
+    destination_anchor: DestinationAnchorSlot,
 ) -> Result<i32> {
     let setup = progress.clock.setup.begin();
     // Post-parse validation lives inside the wrapper's error coverage, so
@@ -3916,7 +3936,7 @@ fn run_transfer(
             "--detach and --peer-auth apply only to a direct copy between two different remote endpoints"
         );
     }
-    if direct_remote_to_remote {
+    if direct_remote_to_remote && args.route.path.is_none() {
         // The server that runs it shares none of its logins.
         args.transfer.refuse_nice(
             "copies straight between two servers; run the copy on one of them, or through this machine with --coordinate-at local",
@@ -4236,9 +4256,11 @@ fn run_transfer(
     };
     let nice = args.transfer.nice();
     let nice = nice.filter(|_| !opts.dry_run && (opts.src_remote || opts.dst_remote));
-    // All of a paced copy's data goes over connections that share one budget (below).
-    // Nothing takes a shorter way.
+    // Nothing may take a shorter way around the pacer.
     let is_paced = bwlimit.is_some() || nice.is_some();
+    // Every link of an explicit path already paces its own sends. The
+    // endpoint sessions still share the copy's hard bandwidth limit.
+    let session_nice = nice.filter(|_| args.route.file_paths.is_empty());
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
     // Prepare discovers a partial. Planning still bounds its own lookups and
@@ -4608,7 +4630,6 @@ fn run_transfer(
         // `Args::automatic_worker_limit`); fixed counts stay within it.
         gate.set_connection_allowance(maximum_workers);
     }
-    let destination_anchor: DestinationAnchorSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let source_roots: SourceRootsSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let destination_anchor_required = args.receiver.restricted_grant.is_none();
     let workers: Arc<Mutex<Vec<std::thread::JoinHandle<Result<()>>>>> =
@@ -5322,10 +5343,10 @@ fn run_transfer(
     // connections it opens, and a restricted receiver, are paced like any
     // other connection, and a source that a receiving machine or an enrolled
     // receiver approved paces its own sends at the rate its command states.
-    // For a nice copy, `nice` sets the rate once it has seen how full the line is.
+    // With a separate timing session, `nice` also sets this budget's rate.
     let bandwidth = Some(args.transfer.bwlimit_bytes).filter(|rate| *rate > 0);
     let transport_budget = bandwidth
-        .or(nice.map(|_| u64::MAX))
+        .or(session_nice.map(|_| u64::MAX))
         .filter(|_| opts.src_remote || opts.dst_remote)
         .map(|rate| Arc::new(crate::bwlimit::transport::Budget::new(rate)));
     if let Some(budget) = &transport_budget {
@@ -5337,11 +5358,11 @@ fn run_transfer(
                 let remote_budget = if source {
                     let rate = budget.limit();
                     // Unless its login takes no session that could tell.
-                    let gently = nice.is_some() && spec.can_share_login();
+                    let gently = session_nice.is_some() && spec.can_share_login();
                     let reply = ctl.call(Request::CreateSendBudget { rate, gently })?;
                     Some(send_budget(reply)?)
                 } else {
-                    if nice.is_some() {
+                    if session_nice.is_some() {
                         budget.start_gently();
                     }
                     None
@@ -5352,7 +5373,7 @@ fn run_transfer(
                 let activity = if !source || !opts.dst_remote {
                     Some(progress.tuning_transport_bytes.clone())
                 } else {
-                    nice.map(|_| Arc::default())
+                    session_nice.map(|_| Arc::default())
                 };
                 *spec.pacing.lock().unwrap() = Some(crate::conn::TransportPacing {
                     activity,
@@ -5416,7 +5437,7 @@ fn run_transfer(
     }
     let setup = progress.clock.setup.begin();
     // A nice copy has to know how fast its data arrives there.
-    let destination_budget = match real_remote_spec(&dst_ep).filter(|_| nice.is_some()) {
+    let destination_budget = match real_remote_spec(&dst_ep).filter(|_| session_nice.is_some()) {
         Some(_) => {
             let (rate, gently) = (u64::MAX, false);
             Some(dst_ctl.send_pending(Request::CreateSendBudget { rate, gently })?)
@@ -5460,6 +5481,18 @@ fn run_transfer(
     // (lexically only; symlinks stay the self-copy guard's business) keeps
     // `dst`, `dst/`, `dst/.` and `dst//` from producing keys that disagree.
     let operator_dst_root = clean_root(&dst.path);
+    // A final ".." always names a parent. Reject it in planning too, so
+    // previews and copies that need no writes agree with exclusive mkdir.
+    if args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && (operator_dst_root == b".." || operator_dst_root.ends_with(b"/.."))
+    {
+        return Err(new_target_exists(&display_plan_target(
+            dst,
+            &operator_dst_root,
+            &args,
+        )));
+    }
     // Only exact placement onto bare `~` needs the receiver's canonical
     // spelling: it names HOME rather than a literal leaf. Other placements
     // keep the operator's spelling; registration handles their path policy.
@@ -5584,7 +5617,6 @@ fn run_transfer(
         if !opts.recursive
             || !opts.takes_whole_sources()
             || check_native_sources(&args, srcs, source_roots.get()?).is_err()
-            || args.native.target_existence == Existence::New
             || opts.inode_preservation.any()
             || defer_destination_mutations
             || args.files_from.is_some()
@@ -5599,20 +5631,6 @@ fn run_transfer(
         } else {
             join(&operator_dst_root, &source.basename())
         };
-        // The planner receives a scan in other batches if memory is short,
-        // which it knows once it knows the destination
-        // (`Sched::scan_batches`). Then this one reads less ahead.
-        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
-            let (estimate, room) = local_estimate();
-            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
-        };
-        src_ctl.set_scan_batches(if short {
-            crate::scan::Batching::Remote
-        } else {
-            crate::scan::Batching::Normal
-        });
-        // What a worker compares by blocks before it replaces it.
-        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
         let sends_ahead = sends_ahead
@@ -5635,10 +5653,31 @@ fn run_transfer(
         let sends_ahead = sends_ahead
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        // Nothing is in a new directory, so this only serves to send something
+        // along, and only if nothing but a new one can take it.
+        let is_new = args.native.target_existence == Existence::New;
+        if is_new && !(sends_ahead && root_create_condition == TargetCondition::Absent) {
+            return None;
+        }
+        // The planner receives a scan in other batches if memory is short,
+        // which it knows once it knows the destination
+        // (`Sched::scan_batches`). Then this one reads less ahead.
+        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+            let (estimate, room) = local_estimate();
+            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
+        };
+        src_ctl.set_scan_batches(if short {
+            crate::scan::Batching::Remote
+        } else {
+            crate::scan::Batching::Normal
+        });
+        // What a worker compares by blocks before it replaces it.
+        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
-            bytes: control_copy_bytes(false, use_tcp, true),
+            bytes: control_copy_bytes(false, use_tcp, !is_new),
+            is_new,
             prunes: opts.delete,
         });
         let (mut names, chosen) = foreseen::scan_ahead(
@@ -5657,6 +5696,9 @@ fn run_transfer(
             },
         )?;
         let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
+        if is_new && ahead.is_none() {
+            return None;
+        }
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
         #[cfg(debug_assertions)]
@@ -5721,7 +5763,7 @@ fn run_transfer(
             let (names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
-            let directories = ahead.as_ref().map(|ahead| ahead.directories.clone());
+            let told = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5735,19 +5777,28 @@ fn run_transfer(
                 (names.clone(), ahead),
             )
             .map(|mut prepared| {
-                let done = prepared.selected.as_mut().and_then(|selected| {
-                    let created = matches!(selected.created, Some(Ok(_)));
-                    Some((created, selected.ahead.take()?))
-                });
+                let selected = prepared.selected.as_mut();
+                let done = selected.and_then(|selected| selected.ahead.take());
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
-                if found.is_none() && matches!(done, Some((false, _))) {
+                let created = match prepared.selected.as_ref().map(|s| &s.created) {
+                    Some(Some(Ok(created))) => Some(&created.entry),
+                    _ => None,
+                };
+                if found.is_none() && created.is_none() && done.is_some() {
                     root_before.clone_from(&prepared.entry);
                 }
-                if let (Some(names), Some(directories), Some(done), Some(sent)) =
-                    (&names, directories, done, dst_ctl.requests_sent())
+                if let (Some(names), Some(told), Some(done), Some(sent)) =
+                    (&names, told, done, dst_ctl.requests_sent())
                 {
-                    let before = (found.as_ref(), prepared.entry.as_ref());
-                    opts.done_ahead.keep(names, directories, done, before, sent);
+                    let there = created.or(prepared.entry.as_ref());
+                    let root = (&operator_dst_root[..], created.is_some(), there);
+                    let found = found.as_ref();
+                    let directories =
+                        crate::fsops::ahead::Directories::new(&names.directories, root, found);
+                    if let Some(directories) = directories {
+                        let directories = (directories, &told[..]);
+                        opts.done_ahead.keep(names, directories, done, found, sent);
+                    }
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);
@@ -5859,7 +5910,7 @@ fn run_transfer(
         let mut pacing = spec.pacing.lock().unwrap();
         pacing.as_mut().expect("a nice copy's pacing").remote_budget = Some(budget);
     }
-    if let Some(nice) = nice {
+    if let Some(nice) = session_nice {
         for spec in [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec) {
             let pacing = spec.pacing.lock().unwrap().clone();
             let setups = sched.worker_setups().clone();
@@ -6792,6 +6843,8 @@ fn run_transfer(
                     budget.source_workers(if src_ep.is_remote() { 0 } else { srcs.len() })
                 })
                 .unwrap_or(usize::MAX);
+            // The machine that has the least room, if not this one, and its limit.
+            let mut tightest = (None, local_descriptors.map_or(0, |budget| budget.limit));
             let receiver_roots = if opts.copy_policy(bwlimit.is_some()).allows_receiver_copy() {
                 srcs.len()
             } else {
@@ -6817,11 +6870,15 @@ fn run_transfer(
                         if let Some(budget) =
                             spec.diagnostics().peer.and_then(|peer| peer.descriptors)
                         {
-                            capacity = capacity.min(if receiver {
+                            let room = if receiver {
                                 budget.receiver_workers(roots)
                             } else {
                                 budget.source_workers(roots)
-                            });
+                            };
+                            if room < capacity {
+                                capacity = room;
+                                tightest = (spec.machine(), budget.limit);
+                            }
                         }
                     }
                 }
@@ -6889,8 +6946,11 @@ fn run_transfer(
                 let quiet = opts.quiet;
                 gate.limit_descriptors(capacity, move || {
                     if !quiet {
-                        progress.eprintln(&format!(
-                            "syq: open-file limits restrict this copy to {capacity} workers; increasing the endpoint limits may improve performance"
+                        let (machine, limit) = &tightest;
+                        progress.eprintln(&crate::open_files::few_workers(
+                            machine.as_deref(),
+                            *limit,
+                            capacity,
                         ));
                     }
                 });
@@ -9533,6 +9593,7 @@ fn scan_into_planner(
             }
         } else {
             warned.set(true);
+            crate::open_files::explain_wire(&w.error);
             progress.error_classified(&format!("syq: {w}"), Some("io"), wire_os_kind(&w.error));
         }
     };

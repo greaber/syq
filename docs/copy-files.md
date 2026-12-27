@@ -215,6 +215,9 @@ syq cp --from hostA --srcs-in data --data-via west --data-via east \
 - You can also set `--link 'src->dst,bwlimit=100M'` without a helper.
   A limit alone leaves syq free to choose the transport.
   If syq cannot use a link, the copy fails. It never skips a helper.
+- On filesystem copies, `--resource-limits nice=100` lets each link
+  [give way to other traffic](resource-limits.md#give-way-to-other-traffic)
+  independently.
 
 The route says where file data travels. The machine you type the command
 on can still set up connections, authorize work and collect results.
@@ -623,10 +626,11 @@ shorten the file.
 
 After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
 or `syq rsync --checksum`. An incomplete file can already have the source's
-size and modification time. By default, `syq cp` can skip such a file.
-So can `syq rsync` with `-t` or `-a`, and with
-[`--remove-source-files`](rsync-compat.md#remove-source-files) it can then
-delete the source.
+size, and `--compare size` can then skip it. If it also has the source's
+modification time, `syq cp` can skip it by default, and so can `syq rsync` with
+`-t` or `-a`. With
+[`--remove-source-files`](rsync-compat.md#remove-source-files), `syq rsync` can
+then delete the source.
 
 Syq writes into an existing file only when doing so gives nobody access to
 the new contents that an ordinary copy wouldn't. It replaces other files as

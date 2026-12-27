@@ -4719,7 +4719,12 @@ impl FsOps {
                     *require_search,
                     *create,
                 )?;
-                if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
+                // A directory that has to be new is refused if it is not.
+                let selected = prepared.selected.as_mut().filter(|selected| {
+                    let is_new = matches!(&selected.created, Some(Ok(it)) if it.created);
+                    is_new || create.is_none_or(|create| !create.require_absent)
+                });
+                if let (Some(names), Some(selected)) = (names, selected) {
                     selected.found = self.look_up_in_root(names, selected);
                     if let Some(ahead) = ahead {
                         let root = prepared.entry.as_ref();

@@ -2459,6 +2459,30 @@ fn new_operator_directory_rejects_a_concurrently_created_final_component() {
 }
 
 #[test]
+fn exclusive_directory_creation_requires_a_new_name_before_trailing_dots() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let select = |name: &str| {
+        let path = tmp.path().join(name);
+        select_operator_directory(
+            path.as_os_str().as_bytes(),
+            true,
+            OperatorSymlinkPolicy::Refuse,
+        )
+        .unwrap()
+        .0
+    };
+    for path in ["missing/..", "missing/../."] {
+        let error = select(path).create_missing(0o755, true).unwrap_err();
+        assert!(error_is_kind(&error, io::ErrorKind::AlreadyExists));
+        assert!(!tmp.path().join("missing").exists());
+    }
+    let (mut first, mut second) = (select("new/./."), select("new/./."));
+    assert!(first.create_missing(0o755, true).unwrap().1);
+    let error = second.create_missing(0o755, true).unwrap_err();
+    assert!(error_is_kind(&error, io::ErrorKind::AlreadyExists));
+}
+
+#[test]
 fn existing_regular_open_does_not_block_on_fifo() {
     let dir = test_dir();
     fs::create_dir(&dir).unwrap();
@@ -2629,7 +2653,7 @@ fn plan_batch_only_stats_leaves_below_ready_directories() {
     let mut ops = FsOps::new();
     let request = |directory: &Path| Request::PlanBatch {
         directories: vec![path_bytes(directory)],
-        others: vec![path_bytes(&leaf)],
+        others: vec![path_bytes(&leaf), path_bytes(&directory.join("other"))],
         strict_metadata: false,
     };
 
@@ -2651,11 +2675,16 @@ fn plan_batch_only_stats_leaves_below_ready_directories() {
     else {
         panic!("expected a batch plan");
     };
+    // There is nothing in that one, whatever is elsewhere.
     assert!(directories[0].is_none());
-    assert!(
-        others.is_none(),
-        "leaf stats must wait for directory repair"
-    );
+    let others = others.unwrap();
+    assert_eq!(others[0].as_ref().unwrap().kind, Kind::File);
+    assert!(others[1].is_none());
+
+    let Response::BatchPlan { others, .. } = ops.handle(&request(&leaf)) else {
+        panic!("expected a batch plan");
+    };
+    assert!(others.is_none(), "leaf stats must wait for the directory");
 
     fs::set_permissions(&ready, fs::Permissions::from_mode(0o500)).unwrap();
     let Response::BatchPlan {
@@ -12361,7 +12390,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
-                copy_id: [7; 16],
+                copy_id: another_copy(),
                 flags: flags::TIMES | flags::MODE,
                 precise_mtime: true,
                 files: sent
@@ -12376,8 +12405,8 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 directories: vec![DirectoryAhead {
                     index: 1,
                     meta: meta(OLD),
-                    flags: flags::TIMES,
-                    created: false,
+                    there: Some(flags::TIMES),
+                    new: None,
                 }],
                 finish: true,
             }),
@@ -12444,6 +12473,14 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
     assert_eq!(run(&[other], &all[..1], &[0], gone), (vec![], false));
 }
 
+/// The ID of a copy that was not there before. A receiver takes the same small
+/// files of the same copy in the same directory for ones that are sent again, and
+/// a new directory can have the inode number of one that was removed.
+fn another_copy() -> CopyId {
+    static COPIES: AtomicU64 = AtomicU64::new(1);
+    u128::from(COPIES.fetch_add(1, Relaxed)).to_le_bytes()
+}
+
 /// A directory that the sender would first close to others, or give to another
 /// group, gets no contents before that. One that it changes in another way gets
 /// that change at the end.
@@ -12455,6 +12492,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
         most,
     };
     let long = std::time::Duration::from_secs(60);
+    let left_mode = std::cell::Cell::new(0);
     // The mode of the directory that is there, if one is, what the sender will
     // make of it, and if that is all. Then what this has written and finished.
     let run = |there: Option<u32>, last: (Meta, u8), finish: bool, most, old: &str| {
@@ -12484,7 +12522,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
-                copy_id: [7; 16],
+                copy_id: another_copy(),
                 flags: flags::TIMES,
                 precise_mtime: true,
                 files: vec![FileAhead {
@@ -12496,14 +12534,12 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                         ..Default::default()
                     },
                 }],
-                directories: [false, true]
-                    .map(|created| DirectoryAhead {
-                        index: 0,
-                        meta: last.0.clone(),
-                        flags: last.1,
-                        created,
-                    })
-                    .to_vec(),
+                directories: vec![DirectoryAhead {
+                    index: 0,
+                    meta: last.0.clone(),
+                    there: Some(last.1),
+                    new: Some(last.1),
+                }],
                 finish,
             }),
         });
@@ -12512,6 +12548,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
         };
         let done = prepared.selected.unwrap().ahead;
         let after = fs::metadata(&root).unwrap();
+        left_mode.set(after.mode() & 0o777);
         // For the removal.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let written = done.as_ref().is_some_and(|done| !done.files.is_empty());
@@ -12551,8 +12588,23 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
     // One that has just been created is only open once it has all of that.
     let times = |flags| (mode(0).0, flags | flags::TIMES);
     assert_eq!(run(None, times(0), true, long, ""), all);
-    for flags in [flags::MODE, flags::GROUP, flags::RECEIVER_MODE] {
+    for flags in [flags::GROUP, flags::RECEIVER_MODE] {
         assert_eq!(run(None, times(flags), true, long, ""), none);
+    }
+    assert_eq!(run(None, mode(0o755), true, long, ""), all);
+    // The sender hides what is in it only after everything else.
+    assert_eq!(run(None, mode(0o600), true, long, ""), written);
+    // It gets its mode and group first.
+    let tree = crate::test_support::tempdir().unwrap();
+    let mut both = mode(0o755);
+    both.1 |= flags::GROUP | flags::REQUIRE_GROUP;
+    both.0.gid = fs::metadata(tree.path()).unwrap().gid();
+    assert_eq!(run(None, both.clone(), true, long, ""), all);
+    assert_eq!(run(None, both.clone(), false, long, ""), written);
+    if !crate::restricted::may_be_privileged() {
+        both.0.gid = 3_000_000_000;
+        assert_eq!(run(None, both, true, long, ""), none);
+        assert_eq!(left_mode.get(), 0o700);
     }
     // Giving it a group that this process is not in fails quietly.
     let tree = crate::test_support::tempdir().unwrap();
@@ -12629,10 +12681,16 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
         prepare("full", &["full", "full/sub"], &["full/file", "full/none"]),
         Some((vec![directory, directory], Some(vec![file, None])))
     );
-    // What directories hold can be told only once all of them are there.
+    // There is nothing in one that is missing. If something else is in its
+    // place, that comes first.
+    let others = ["full/file", "full/none/file"];
     assert_eq!(
-        prepare("full", &["full", "full/none"], &["full/file"]),
-        Some((vec![directory, None], None))
+        prepare("full", &["full", "full/none"], &others),
+        Some((vec![directory, None], Some(vec![file, None])))
+    );
+    assert_eq!(
+        prepare("full", &["full", "full/file"], &["full/none"]),
+        Some((vec![directory, file], None))
     );
     // A preview creates none, so it asks for everything at once.
     assert_eq!(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from typing import Any, TypeVar
 
 from .errors import SyqProtocolError
@@ -24,6 +25,9 @@ from .models import (
     Hash,
     MappingEntry,
     MappingStreamResult,
+    MovePhase,
+    MovePhaseStatus,
+    MvResult,
     DestinationMetadata,
     OperationAction,
     OperationResult,
@@ -40,6 +44,9 @@ from .models import (
     RemovalDisposition,
     RemovalResult,
     RemovalTrace,
+    RenameDisposition,
+    RenameResult,
+    SourceKept,
     TraceEvent,
     TraceReason,
     Timings,
@@ -345,8 +352,15 @@ def _endpoints(record: dict[str, Any]) -> tuple[Endpoint, ...]:
             raise SyqProtocolError("a local endpoint may not contain host or user")
         if kind is EndpointKind.SSH and not host:
             raise SyqProtocolError("an SSH endpoint must contain a host")
-        if kind is EndpointKind.S3 and (not host or not host.startswith("s3://") or user is not None):
-            raise SyqProtocolError("an S3 endpoint requires an s3:// bucket and no user")
+        if kind is EndpointKind.S3:
+            # The native storage endpoint is PREFIX://BUCKET, without its key path.
+            prefix, _, bucket = (host or "").partition("://")
+            if (
+                user is not None or prefix in {"http", "https", "file", "ssh"}
+                or not re.fullmatch(r"[a-z][a-z0-9+-]*", prefix)
+                or not re.fullmatch(r"[A-Za-z0-9._-]+", bucket)
+            ):
+                raise SyqProtocolError("an S3 endpoint requires PREFIX://BUCKET and no user")
         endpoints.append(
             Endpoint(
                 role=_enum(value, "role", EndpointRole),
@@ -371,11 +385,20 @@ class AutomationDecoder:
         selectors_total: int | None = None,
         stream_entries: set[int] | None = None,
     ) -> None:
-        if mode not in {"cp", "rm"}:
-            raise ValueError("automation decoder mode must be 'cp' or 'rm'")
+        if mode not in {"cp", "rm", "mv"}:
+            raise ValueError("automation decoder mode must be 'cp', 'rm' or 'mv'")
+        if mode == "mv" and (stream_entries is not None or mapping or prune):
+            raise ValueError("moves do not support mappings or pruning")
         self.stream_entries = stream_entries
         self.stream_outcomes: set[int] = set()
         self.schema_version = 5 if stream_entries is not None else SCHEMA_VERSION
+        self._copy_failed = False
+        if mode == "mv":
+            self.schema_version = 6
+            self._renames = dict.fromkeys(RenameDisposition, 0)
+            self._kept = 0
+            self._copy_records = False
+            self._phase_errors: set[MovePhase] = set()
         self.expected_mode = mode
         self.expected_prune = prune
         self.expected_mapping = mapping
@@ -392,7 +415,85 @@ class AutomationDecoder:
             RemovalDisposition.ALREADY_ABSENT: 0,
             RemovalDisposition.FAILED: 0,
         }
-        self._rm_error_records = 0
+        self._error_records = 0
+
+    def _removal_counts(self) -> dict[str, int]:
+        return {
+            "entries_planned": self._rm_entries[RemovalDisposition.WOULD_REMOVE],
+            "entries_removed": self._rm_entries[RemovalDisposition.REMOVED],
+            "entries_already_absent": self._rm_entries[RemovalDisposition.ALREADY_ABSENT],
+            "entries_failed": self._rm_entries[RemovalDisposition.FAILED],
+        }
+
+    def _move_result(
+        self, record: dict[str, Any], protocol: ProtocolMetadata,
+        status: OperationStatus, exit_code: int, dry_run: bool,
+    ) -> MvResult:
+        if _string(record, "mode") != "mv" or status is OperationStatus.ABORTED:
+            raise SyqProtocolError("invalid mv terminal mode or status")
+        copy = _enum(record, "copy_status", MovePhaseStatus)
+        removal = _enum(record, "removal_status", MovePhaseStatus)
+        for phase, outcome in ((MovePhase.COPY, copy), (MovePhase.REMOVAL, removal)):
+            if outcome is MovePhaseStatus.SUCCESS and phase in self._phase_errors:
+                raise SyqProtocolError(f"mv reported successful {phase.value} with errors")
+        counts = {
+            "renames_planned": self._renames[RenameDisposition.WOULD_RENAME],
+            "entries_renamed": self._renames[RenameDisposition.RENAMED],
+            "renames_failed": self._renames[RenameDisposition.FAILED],
+            "entries_kept": self._kept,
+            "errors": self._error_records,
+        }
+        for field, observed in counts.items():
+            if _integer(record, field) != observed:
+                raise SyqProtocolError(f"mv {field} disagrees with events")
+        # A failed child may not have supplied its totals. Preserve missing
+        # counts as None, even when some per-path records reached the caller.
+        copied = {
+            field: _optional_integer(record, field)
+            for field in (
+                "files_transferred", "files_unchanged", "files_excluded", "directories_created",
+                "symlinks_created", "specials_created", "bytes_transferred", "bytes_unchanged",
+                "metadata_updates",
+            )
+        }
+        removed = {}
+        for field, observed in self._removal_counts().items():
+            value = _optional_integer(record, field)
+            if value is not None and value != observed:
+                raise SyqProtocolError(f"mv {field} disagrees with removal records")
+            removed[field] = value
+        if copy is MovePhaseStatus.NOT_STARTED and (
+            self._copy_records or any(value is not None for value in copied.values())
+        ):
+            raise SyqProtocolError("mv reported work for an unstarted copy")
+        # Native mv only accepts a copy that explicitly reported zero exclusions.
+        if copy is MovePhaseStatus.SUCCESS and (self._copy_failed or copied["files_excluded"] != 0):
+            raise SyqProtocolError("mv did not account for a complete copy")
+        if removal is MovePhaseStatus.NOT_STARTED:
+            if (
+                self._rm_removal_started or self._kept
+                or any(value is not None for value in removed.values())
+            ):
+                raise SyqProtocolError("mv reported work for an unstarted removal")
+        elif copy is not MovePhaseStatus.SUCCESS:
+            raise SyqProtocolError("mv started removal without a successful copy")
+        if removal is MovePhaseStatus.SUCCESS and self._rm_entries[RemovalDisposition.FAILED]:
+            raise SyqProtocolError("mv reported a successful removal with failed entries")
+        if status is OperationStatus.SUCCESS:
+            if (
+                copy is not removal
+                or copy not in (MovePhaseStatus.SUCCESS, MovePhaseStatus.NOT_STARTED)
+                or self._error_records or counts["renames_failed"]
+                or self._renames[RenameDisposition.NOT_ATTEMPTED]
+            ):
+                raise SyqProtocolError("successful mv result contains unfinished work")
+        elif not self._error_records:
+            raise SyqProtocolError("unsuccessful mv result contains no error")
+        return MvResult(
+            protocol=protocol, status=status, exit_code=exit_code, dry_run=dry_run,
+            copy_status=copy, removal_status=removal, timings=_timings(record),
+            **counts, **copied, **removed,
+        )
 
     def _validate_removal_selector(self, selector: int) -> None:
         status = self._rm_selections.get(selector)
@@ -447,7 +548,7 @@ class AutomationDecoder:
             else:
                 if "prune" in record or "mapping" in record:
                     raise SyqProtocolError(
-                        "an rm run record may not contain copy-mode fields"
+                        f"an {mode} run record may not contain copy-mode fields"
                     )
                 prune = None
                 mapping = None
@@ -483,11 +584,37 @@ class AutomationDecoder:
                 raise SyqProtocolError(
                     "an rm run must contain exactly one source endpoint"
                 )
+            if mode == "mv" and [e.role for e in event.endpoints] != [EndpointRole.SOURCE, EndpointRole.DESTINATION]:
+                raise SyqProtocolError("an mv run must contain source and destination endpoints")
             self.run = event
             return event
 
         if record_type == "run":
             raise SyqProtocolError("automation stream contains more than one run record")
+        if self.run.mode == "mv":
+            if record_type in {"move_sources", "stream_result"}:
+                raise SyqProtocolError(f"unexpected {record_type} in move results")
+            if record_type in {"trace", "operation_result"}:
+                if record.get("action") == OperationAction.DELETE:
+                    raise SyqProtocolError("mv cannot prune the destination")
+                self._copy_records = True
+            if record_type == "rename_result":
+                disposition = _enum(record, "disposition", RenameDisposition)
+                replaces = _optional_boolean(record, "replaces")
+                if disposition in (RenameDisposition.RENAMED, RenameDisposition.WOULD_RENAME):
+                    if self.run.dry_run != (disposition is RenameDisposition.WOULD_RENAME):
+                        raise SyqProtocolError("rename disposition disagrees with dry_run")
+                    if replaces is None:
+                        raise SyqProtocolError("a planned or completed rename needs replaces")
+                self._renames[disposition] += 1
+                return RenameResult(
+                    **common, src=_tagged(record.get("src"), label="src"),
+                    dst=_tagged(record.get("dst"), label="dst"), kind=_enum(record, "kind", EntryKind),
+                    disposition=disposition, replaces=replaces,
+                )
+            if record_type == "source_kept":
+                self._kept += 1
+                return SourceKept(**common, path=_tagged(record.get("path"), label="path"))
         if record_type == "progress":
             if "activity" in record and not isinstance(record["activity"], dict):
                 raise SyqProtocolError("progress activity must be an object")
@@ -506,9 +633,10 @@ class AutomationDecoder:
                 activity=record.get("activity"),
                 rate_bytes_per_second=_optional_integer(record, "rate_bytes_per_second"),
                 eta_ms=_optional_integer(record, "eta_ms"),
+                phase=_enum(record, "phase", MovePhase) if self.run.mode == "mv" else None,
             )
         if record_type == "trace":
-            if self.run.mode != "cp":
+            if self.run.mode == "rm":
                 raise SyqProtocolError("an rm automation stream contains a cp trace")
             if not self.run.dry_run:
                 raise SyqProtocolError("a live automation stream contains a trace")
@@ -561,21 +689,25 @@ class AutomationDecoder:
             return MappingStreamResult(**common, entry=index, source=source, destination=destination,
                 disposition=disposition, dry_run=dry_run, bytes=_optional_integer(record, "bytes"), message=message)
         if record_type == "operation_result":
-            if self.run.mode != "cp":
+            if self.run.mode == "rm":
                 raise SyqProtocolError(
                     "an rm automation stream contains a cp operation result"
                 )
-            if self.run.dry_run:
+            disposition = _enum(record, "disposition", Disposition)
+            # A destination inspection can fail during the copy preview.
+            if self.run.dry_run and disposition is not Disposition.FAILED:
                 raise SyqProtocolError(
-                    "a dry-run automation stream contains an operation result"
+                    "a dry-run operation result must report a failure"
                 )
+            if disposition is not Disposition.SUCCEEDED:
+                self._copy_failed = True
             return OperationResult(
                 **common,
                 action=_enum(record, "action", OperationAction),
                 dst=_tagged(record.get("dst"), label="dst"),
                 src=_tagged(record["src"], label="src") if "src" in record else None,
                 kind=_optional_enum(record, "kind", EntryKind),
-                disposition=_enum(record, "disposition", Disposition),
+                disposition=disposition,
                 bytes=_optional_integer(record, "bytes"),
                 attempts=_optional_integer(record, "attempts"),
                 retryable=_optional_enum(record, "retryable", Retryability),
@@ -586,7 +718,7 @@ class AutomationDecoder:
                 metadata=_destination_metadata(record),
             )
         if record_type == "selection_result":
-            if self.run.mode != "rm":
+            if self.run.mode == "cp":
                 raise SyqProtocolError(
                     "a cp automation stream contains an rm selection result"
                 )
@@ -621,7 +753,7 @@ class AutomationDecoder:
                 kind=kind,
             )
         if record_type == "removal_trace":
-            if self.run.mode != "rm":
+            if self.run.mode == "cp":
                 raise SyqProtocolError(
                     "a cp automation stream contains an rm removal trace"
                 )
@@ -646,7 +778,7 @@ class AutomationDecoder:
                 s3_delete_marker=_boolean(record, "s3_delete_marker") if "s3_delete_marker" in record else None,
             )
         if record_type == "removal_result":
-            if self.run.mode != "rm":
+            if self.run.mode == "cp":
                 raise SyqProtocolError(
                     "a cp automation stream contains an rm removal result"
                 )
@@ -697,6 +829,7 @@ class AutomationDecoder:
         if record_type == "error":
             event = ErrorEvent(
                 **common,
+                phase=_optional_enum(record, "phase", MovePhase) if self.run.mode == "mv" else None,
                 message=_string(record, "message"),
                 class_=_optional_enum(record, "class", ErrorClass),
                 os_kind=_optional_enum(record, "os_kind", OsKind),
@@ -706,8 +839,10 @@ class AutomationDecoder:
                     else None
                 ),
             )
-            if self.run.mode == "rm":
-                self._rm_error_records += 1
+            if self.run.mode == "rm" or (self.run.mode == "mv" and event.diagnostic_for is None):
+                self._error_records += 1
+                if event.phase is not None:
+                    self._phase_errors.add(event.phase)
             return event
         if record_type == "result":
             if self.stream_entries is not None and record.get("status") in {"success", "partial"} and self.stream_outcomes != self.stream_entries:
@@ -719,7 +854,8 @@ class AutomationDecoder:
                 OperationStatus.PARTIAL: {23},
                 OperationStatus.REFUSED: {25},
                 OperationStatus.ABORTED: {1},
-                OperationStatus.FAILED: {1},
+                # A child can reject its arguments after mv opened the stream.
+                OperationStatus.FAILED: {1, 2} if self.run.mode == "mv" else {1},
             }
             if exit_code not in allowed_exit_codes[status]:
                 raise SyqProtocolError(
@@ -730,6 +866,9 @@ class AutomationDecoder:
                 raise SyqProtocolError(
                     "automation result dry_run disagrees with the run record"
                 )
+            if self.run.mode == "mv":
+                self.result = self._move_result(record, common["protocol"], status, exit_code, dry_run)
+                return self.result
             if self.run.mode == "rm":
                 if _string(record, "mode") != "rm":
                     raise SyqProtocolError("an rm terminal result must carry mode 'rm'")
@@ -787,18 +926,7 @@ class AutomationDecoder:
                     raise SyqProtocolError(
                         "rm terminal selector totals disagree with selection results"
                     )
-                expected_entries = {
-                    "entries_planned": self._rm_entries[
-                        RemovalDisposition.WOULD_REMOVE
-                    ],
-                    "entries_removed": self._rm_entries[
-                        RemovalDisposition.REMOVED
-                    ],
-                    "entries_already_absent": self._rm_entries[
-                        RemovalDisposition.ALREADY_ABSENT
-                    ],
-                    "entries_failed": self._rm_entries[RemovalDisposition.FAILED],
-                }
+                expected_entries = self._removal_counts()
                 actual_entries = {
                     "entries_planned": entries_planned,
                     "entries_removed": entries_removed,
@@ -810,7 +938,7 @@ class AutomationDecoder:
                         raise SyqProtocolError(
                             f"rm terminal {field} disagrees with per-path records"
                         )
-                if errors != self._rm_error_records:
+                if errors != self._error_records:
                     raise SyqProtocolError(
                         "rm terminal errors disagree with error records"
                     )
@@ -869,6 +997,8 @@ class AutomationDecoder:
                 raise SyqProtocolError(
                     "a cp terminal result may not contain an rm mode field"
                 )
+            if dry_run and self._copy_failed and status is OperationStatus.SUCCESS:
+                raise SyqProtocolError("a successful cp preview contains failed operations")
             deletion_values = tuple(
                 _optional_integer(record, field)
                 for field in (

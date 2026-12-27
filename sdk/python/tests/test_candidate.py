@@ -39,6 +39,46 @@ def reported_version(executable: str | os.PathLike[str]) -> str:
     "candidate compatibility requires SYQ_CANDIDATE_EXECUTABLE and version",
 )
 class CandidateCompatibilityTests(unittest.TestCase):
+    def test_s3_copy_preview_reports_destination_inspection_failure(self) -> None:
+        with resolved_temporary_directory() as tmp:
+            source = Path(tmp, "source")
+            source.write_bytes(b"untouched")
+            # The missing profile prevents a signed request from leaving the process.
+            env = dict(HOME=tmp, AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                       AWS_EC2_METADATA_DISABLED="true")
+            for client_type in (syq.Client, syq.AsyncClient):
+                client = client_type(executable=EXECUTABLE, process_cwd=tmp, env=env, timeout=10)
+                for check in (False, True):
+                    with self.subTest(client=client_type, check=check):
+                        events = []
+                        saved = io.BytesIO()
+
+                        def preview():
+                            result = client.cp(
+                                "source", as_="key", to="s3://bucket", dry_run=True,
+                                s3_endpoint="http://127.0.0.1:1", s3_profile="missing",
+                                s3_region="test", s3_retries=0, check=check,
+                                results=saved, on_event=events.append,
+                            )
+                            return asyncio.run(result) if client_type is syq.AsyncClient else result
+
+                        if check:
+                            with self.assertRaises(syq.SyqOperationError) as caught:
+                                preview()
+                            result = caught.exception.result
+                        else:
+                            result = preview()
+                        self.assertIsInstance(result, syq.CpResult)
+                        self.assertIs(events[-1], result)
+                        self.assertTrue(result.dry_run)
+                        self.assertIs(result.status, syq.OperationStatus.PARTIAL)
+                        self.assertEqual((result.exit_code, result.errors), (23, 1))
+                        failed, = (event for event in events if isinstance(event, syq.OperationResult))
+                        self.assertIs(failed.disposition, syq.Disposition.FAILED)
+                        self.assertEqual(failed.dst.text, "key")
+                        self.assertEqual(json.loads(saved.getvalue().splitlines()[-1])["exit_code"], 23)
+                        self.assertEqual(source.read_bytes(), b"untouched")
+
     def test_url_downloads_with_both_clients(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):

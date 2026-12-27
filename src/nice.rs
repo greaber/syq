@@ -2,8 +2,9 @@
 //!
 //! When programs together send more than a line carries, packets queue in front of
 //! it, and everything takes longer to arrive. So a nice copy asks the other end for
-//! an answer again and again, over a session of its own on its SSH login, and sees
-//! how much longer that takes than it did at best. That is the queue.
+//! an answer again and again, and sees how much longer that takes than it did at
+//! best. That is the queue. An explicit path measures each data connection in
+//! place (`link`). Other copies measure over an extra session on their SSH login.
 //!
 //! From that, `pacer` decides how fast the copy may send. That is the rate of the budget
 //! that all its senders share (`bwlimit::transport`), so it does the same over UDP, TCP
@@ -14,6 +15,7 @@
 //! those in front of a computer's own network card. There, `pacer` looks at how much the
 //! card at the sending end sends in all.
 
+pub(crate) mod link;
 mod pacer;
 
 use crate::bwlimit::transport::{counts, MOST_LATE};

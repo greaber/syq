@@ -122,7 +122,7 @@ syq cp --from hostA --srcs-in data --data-via . --to hostB --into /archive
 
 This sends the data through your machine, using its bandwidth and your usual
 SSH logins to both servers. You can also name [one or more SSH helpers](copy-files.md#choose-where-the-data-travels)
-to carry the data. Explicit paths share one data connection per link.
+to carry the data. On an explicit path, workers share one stream per link.
 Use `--coordinate-at local` to run the copy on this machine with the
 usual choice of connections, including multiple connections in parallel.
 

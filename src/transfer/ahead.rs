@@ -4,14 +4,17 @@
 //! An upload that was made before (`last_listing`) sends the files that have
 //! changed since. One that was not probably goes to a new directory. Then it
 //! sends all files if these are so few that the request takes no longer with
-//! them, whatever is there. So does one that will have to send more later.
+//! them, whatever is there. So does one that will have to send more later. Both
+//! say what directories the receiver may have to make for them.
 //!
 //! The plan is made as if nothing had been sent, whenever the planner looks at
 //! the destination (`Done::hide`). For a file that the receiver has published
 //! already there is just nothing left to do (`Way::Ahead`), and the same goes
-//! for the final metadata of the directories (`Planner::applied_ahead`).
+//! for directories that it has made (`Done::has_made`) and for their final
+//! metadata (`Planner::applied_ahead`).
 
 use super::*;
+use crate::fsops::ahead::Directories;
 use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
 use std::collections::HashMap;
 
@@ -28,6 +31,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
+    /// The destination must be new, so all files are needed.
+    pub is_new: bool,
     /// Pruning changes the directories once the files are there.
     pub prunes: bool,
 }
@@ -51,11 +56,24 @@ impl Offer<'_> {
         room: usize,
     ) -> Option<Chosen> {
         let mut directories = self.directories(directories);
+        // If there are too many to say how each would be made, most are there, or
+        // nothing can go along.
+        if directories.len() * DIRECTORY_BYTES > room {
+            if self.is_new {
+                return None;
+            }
+            for directory in directories.iter_mut().filter(|it| it.index != 0) {
+                directory.new = None;
+            }
+            directories.retain(|it| it.there.is_some() || it.new.is_some());
+        }
         let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
         if !finish {
             // The receiver has to know these before it publishes a file.
             let first = flags::MODE | flags::RECEIVER_MODE | flags::GROUP;
-            directories.retain(|directory| directory.flags & first != 0);
+            directories.retain(|directory| {
+                directory.new.is_some() || directory.there.unwrap_or(0) & first != 0
+            });
         }
         let room = room.checked_sub(directories.len() * DIRECTORY_BYTES)?;
         let largest = match self.opts.reuses_blocks() {
@@ -76,9 +94,9 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(|(_, entry)| can_go(entry));
-        let (bytes, each) = match (self.since, is_all) {
-            (Some(_), true) => (self.bytes, 0),
-            (None, false) => (0, FILE_BYTES as u64),
+        let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
+            (true, true) => (self.bytes, 0),
+            (false, false) => (0, FILE_BYTES as u64),
             _ => (room as u64, FILE_BYTES as u64),
         };
         let mut chosen = Vec::new();
@@ -105,26 +123,28 @@ impl Offer<'_> {
     }
 
     /// The final metadata of the directories as the planner will ask for it, if
-    /// none has to be made but the first, which is the root.
+    /// they are there, and if they have to be made. If there was a copy before,
+    /// only what has changed since can be new, and the root.
     fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
-        let of = |index: usize, created| {
-            let entry = entries[index];
-            let (meta, flags) =
-                planner::final_directory_metadata(self.opts, &entry.path, entry, None, created);
+        let of = |(index, entry): (usize, &&Entry)| {
+            let last = |created| {
+                planner::final_directory_metadata(self.opts, &entry.path, entry, None, created)
+            };
+            let (meta, there) = last(false);
+            let is_kept = self.opts.preserve_existing_directory_metadata || there == 0;
+            let is_new = index == 0 || self.since < Some((entry.ctime, entry.ctime_nsec));
+            // One that is made without owner access takes another mode.
+            let new = Some(last(true)).filter(|(new, _)| is_new && *new == meta);
             DirectoryAhead {
                 index: index as u32,
                 meta,
-                flags,
-                created,
+                there: Some(there).filter(|_| !is_kept),
+                new: new.map(|(_, flags)| flags),
             }
         };
-        let there = match self.opts.preserve_existing_directory_metadata {
-            true => 0,
-            false => entries.len(),
-        };
-        let there = (0..there).map(|index| of(index, false));
-        let new = (0..entries.len().min(1)).map(|index| of(index, true));
-        there.chain(new).filter(|it| it.flags != 0).collect()
+        let all = entries.iter().enumerate().map(of);
+        all.filter(|it| it.there.is_some() || it.new.is_some())
+            .collect()
     }
 }
 
@@ -164,7 +184,8 @@ impl Chosen {
                 meta,
             });
         }
-        if files.is_empty() && (self.directories.is_empty() || !self.finish) {
+        let makes = self.directories.iter().any(|it| it.new.is_some());
+        if files.is_empty() && !makes && (self.directories.is_empty() || !self.finish) {
             return None;
         }
         Some(SentAhead {
@@ -185,11 +206,13 @@ pub(super) struct Done(std::sync::OnceLock<DoneByPath>);
 #[derive(Debug)]
 struct DoneByPath {
     files: Mutex<HashMap<PathBytes, Option<(u64, u64)>>>,
+    /// The requests for the new directories, if it has carried them out.
+    made: Option<(Vec<Op>, Vec<Op>)>,
     directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
     /// What was at the place of each of these files, and the time of each
-    /// directory, which its files can have changed.
+    /// directory that was there, which its files can have changed.
     files_before: HashMap<PathBytes, Option<Entry>>,
-    times_before: HashMap<PathBytes, (i64, u32)>,
+    times_before: HashMap<PathBytes, Option<(i64, u32)>>,
     /// How many requests the destination had been sent by then.
     sent: u64,
 }
@@ -201,15 +224,14 @@ impl std::fmt::Debug for Done {
 }
 
 impl Done {
-    /// `directories` are those that were `SentAhead`, and `created` whether the
-    /// receiver created the root. If it `found` nothing at the names, an
-    /// existing `root` was empty.
+    /// `ahead` are the `directories` as they were `SentAhead`. If the receiver
+    /// `found` nothing at the names, there was at most an empty root.
     pub(super) fn keep(
         &self,
         names: &PlannedNames,
-        directories: Vec<DirectoryAhead>,
-        (created, done): (bool, DoneAhead),
-        (found, root): (Option<&FoundEntries>, Option<&Entry>),
+        (directories, ahead): (Directories<'_>, &[DirectoryAhead]),
+        done: DoneAhead,
+        found: Option<&FoundEntries>,
         sent: u64,
     ) {
         let others = found.and_then(|found| found.others.as_ref());
@@ -219,41 +241,31 @@ impl Done {
             Some((names.others.get(index)?.clone(), before))
         });
         let files_before = files_before.collect();
-        let time = |(path, entry): (&PathBytes, Option<&Entry>)| {
-            Some((path.clone(), entry.map(|it| (it.mtime, it.mtime_nsec))?))
+        let time = |(path, found): (&PathBytes, &Option<Entry>)| {
+            let time = found.as_ref().map(|found| (found.mtime, found.mtime_nsec));
+            (path.clone(), time)
         };
-        let times_before = match found {
-            _ if created => HashMap::new(),
-            Some(found) => {
-                let found = found.directories.iter().map(Option::as_ref);
-                names
-                    .directories
-                    .iter()
-                    .zip(found)
-                    .filter_map(time)
-                    .collect()
-            }
-            None => names
-                .directories
-                .iter()
-                .zip([root])
-                .filter_map(time)
-                .collect(),
-        };
+        // A root that was just created is looked at as it is.
+        let is_there =
+            |(path, _): &(&PathBytes, _)| !(directories.created && *path == directories.root);
+        let before = directories.paths.iter().zip(&directories.found);
+        let times_before = before.filter(is_there).map(time).collect();
         let files = done.files.into_iter().filter_map(|(index, identity)| {
             Some((names.others.get(index as usize)?.clone(), identity))
         });
-        let directories = directories
-            .into_iter()
-            .filter(|directory| directory.created == created)
+        let last = directories.last(ahead).unwrap_or_default();
+        let made = directories.making(&last).filter(|_| done.made);
+        let last = last.into_iter().filter(|last| last.flags != 0);
+        let finished = last
             .zip(done.directories.into_iter().flatten())
-            .filter_map(|(directory, result)| {
-                let path = names.directories.get(directory.index as usize)?;
-                Some((path.clone(), (directory.meta, directory.flags, result)))
+            .map(|(last, result)| {
+                let path = directories.paths[last.index].clone();
+                (path, (last.meta.clone(), last.flags, result))
             });
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),
-            directories: directories.collect(),
+            made,
+            directories: finished.collect(),
             files_before,
             times_before,
             sent,
@@ -267,9 +279,23 @@ impl Done {
         };
         if let Some(before) = done.files_before.get(path) {
             found.clone_from(before);
-        } else if let (Some(found), Some(time)) = (found, done.times_before.get(path)) {
-            (found.mtime, found.mtime_nsec) = *time;
         }
+        match done.times_before.get(path) {
+            Some(None) => *found = None,
+            Some(Some(time)) => {
+                if let Some(found) = found {
+                    (found.mtime, found.mtime_nsec) = *time;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Whether the receiver has made these `missing` directories, and these
+    /// `changes` of new ones.
+    pub(super) fn has_made(&self, missing: &[Op], changes: &[Op]) -> bool {
+        let made = self.0.get().and_then(|done| done.made.as_ref());
+        made.is_some_and(|made| made.0 == missing && made.1 == changes)
     }
 
     /// Whether the receiver has published the file that goes there already.

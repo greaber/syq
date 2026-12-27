@@ -13,7 +13,7 @@
 
 <!-- ANCHOR: operations -->
 
-The module functions `syq.cp`, `syq.rm`, `syq.map`, `syq.find`, `syq.ls`,
+The module functions `syq.cp`, `syq.mv`, `syq.rm`, `syq.map`, `syq.find`, `syq.ls`,
 `syq.open_reader`, and `syq.open_writer` use a default `Client`; create your
 own client to share settings across calls. `AsyncClient` takes the same
 arguments and returns the same types. Await its operations, except `map`,
@@ -49,14 +49,14 @@ underscore on Python keywords (`from_`, `as_`). Paths can be `str`, `bytes`, or
 `os.PathLike`, and a selector takes one path or an iterable of paths:
 `src=["a", "b"]` is the CLI's `--srcs a b`.
 
-| Shared by `cp`, `rm`, and `map` | Meaning |
+| Shared by `cp`, `mv`, `rm`, and `map` | Meaning |
 |---|---|
 | `*sources`, `src` | Select named objects |
 | `srcs_in` | Select a directory's contents |
 | `src_non_dir`, `src_dir` | Select objects that must be non-directories or directories |
 | `cwd` | Directory that relative source paths start from, on the source machine |
 | `root` | Like `cwd`, but refuse any path that escapes it; selectors must be relative; cannot combine with `cwd` |
-| `follow`, `follow_src` | Follow source symlinks; for `cp`, `follow` also follows destination symlinks |
+| `follow`, `follow_src` | Follow source symlinks. For `cp` and `mv`, `follow` also follows destination symlinks |
 | `auth_from` | `"auto"`, `"ssh"`, `"@NAME"`, or an SSH provider endpoint, as for `--auth-from`. For S3 `cp` and `rm`, `"@NAME"` asks that machine to authorize the operation |
 | `timeout` | Seconds, or `None` for no timeout; omitted: the client's timeout |
 
@@ -251,6 +251,68 @@ methods are coroutines.
 <!-- ANCHOR_END: streams -->
 
 <!-- ANCHOR: removal -->
+## mv
+
+`mv(*sources, **options)` →
+[MvResult](https://greaber.github.io/syq/python-results.html#mvresult) moves
+files and directories locally, over SSH, or between local, SSH and S3
+endpoints. Use `syq.mv`, `client.mv`, or `await async_client.mv`.
+Choose one placement as for `cp`, such as `into="archive"` or `as_="new.csv"`.
+To preview the rename, copy and removal work, pass `dry_run=True`.
+If syq cannot inspect an S3 destination, even a preview can report a
+failed `OperationResult`. No source is removed.
+
+```python
+def observe(event):
+    if isinstance(event, syq.SourceKept):
+        print("Still at source", event.path.display)
+
+result = syq.mv("reports", into="archive", on_event=observe, check=False)
+if result.status != syq.OperationStatus.SUCCESS:
+    print(result.status, result.copy_status, result.removal_status)
+```
+
+The [native move rules](https://greaber.github.io/syq/commands/mv.html) apply.
+Syq can rename and copy different sources in one call. It removes copied
+sources only after the entire copy and any pending renames succeed.
+If removal fails, check individual `RemovalResult` events. A remaining file
+can have newer contents than its copy. Fix the cause and
+[move what is left](https://greaber.github.io/syq/commands/mv.html#moving-what-is-left).
+
+Use the `cp` options above with these differences.
+
+- Select whole sources. Moves have no mappings, streams, URL downloads,
+  filters (`ignore`, `ignore_from`, `where`, `copy_if`, `only_existing`),
+  pruning (`prune`, `prune_before`, `max_delete`), `link_dest`, or `dedupe`.
+- `if_exists` defaults to `"update"`. You can also use `"error"` or
+  `"error-if-different"`. For `compare`, select a digest. Moves refuse
+  `"metadata"` and `"size"` because either can miss content changes.
+- Use `src_dir`, `src_non_dir`, or `srcs_in` to move from S3. Give only
+  the bucket in `from_`, such as `"s3://bucket"` or `"backup://bucket"`
+  for a configured storage prefix. Put any key prefix in `cwd`. You cannot select an
+  S3 version, use `auth_from` for an S3 source, or set
+  `s3_directory_markers="none"`.
+- Moves have no `data_via` or `link`. Use `rsh` only with local sources.
+  Destination coordination between SSH servers needs brokered authentication.
+
+Keep the binary `results` stream outside the source and destination trees.
+When either endpoint is local and `fileno()` exposes a regular file, the SDK
+passes a duplicate descriptor to the local executable to check for overlap
+before moving anything. A custom executable also receives access to that
+file. Syq keeps the descriptor out of copy and removal helpers. Use a file
+with no other hard links for this check, since another name could be inside
+the move. If syq refuses an overlap before opening the stream, see
+`SyqProtocolError.stderr` for the reason.
+
+The SDK skips the descriptor check when both endpoints are remote or the
+stream hides its underlying file. Asking a spooled stream for its descriptor
+can move it to disk. If you use POSIX record locks with a third-party event
+loop that closes a duplicate descriptor during process launch, such as
+uvloop 0.23, lock a separate file to avoid losing the lock.
+
+Use an executable that supports move results (schema version 6) and
+the SDK file check when applicable.
+
 <a id="removal"></a>
 
 ## rm
@@ -588,7 +650,7 @@ types are immutable and provide:
 
 ## Operation results
 
-`cp` and `rm` return a frozen dataclass once syq has exited and its results
+`cp`, `mv`, and `rm` return a frozen dataclass once syq has exited and its results
 stream has been checked; a stream cut short raises even if syq exits
 successfully. A dry run returns the same type with planned totals, and a failed
 call counts the work done before it stopped.
@@ -623,6 +685,29 @@ conditional changes in a dry run and unconfirmed best-effort changes in a
 live copy. `container_created` and `metadata_updates` are `None` when
 unavailable, including on a live copy through a restricted receiver.
 
+### MvResult
+
+The overall `status` covers the entire move. A preview describes the
+outcome of planning each step. After a rename-only move, both phases
+remain `NOT_STARTED`. If a rename fails after copying, the copy can be
+`SUCCESS` while removal stays `NOT_STARTED`.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `mode` | `str` | Always `"mv"` |
+| `copy_status`, `removal_status` | `MovePhaseStatus` | Outcome of each step |
+| `renames_planned` | `int` | Renames in a preview |
+| `entries_renamed` | `int` | Completed renames. A directory moved as a unit counts once |
+| `renames_failed` | `int` | Failed attempts, excluding skipped renames |
+| `entries_kept` | `int` | Entries left at the source for safety, even on success. Failed removals count separately |
+
+Phase totals are integers when available and `None` if a step never ran or
+did not report that count. The copy can report `files_transferred`,
+`files_unchanged`, `files_excluded`, `directories_created`, `symlinks_created`,
+`specials_created`, `metadata_updates`, `bytes_transferred`, and `bytes_unchanged`
+as in `CpResult`. Removal can report `entries_planned`, `entries_removed`,
+`entries_already_absent`, and `entries_failed` as in `RmResult`.
+
 ### RmResult
 
 Returned by `rm()`, and available as `SyqOperationError.result` after an
@@ -644,7 +729,7 @@ removal visits, so a directory selector can account for many entries.
 
 ### Common result fields
 
-Both `CpResult` and `RmResult` include:
+`CpResult`, `MvResult`, and `RmResult` share these fields.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -680,7 +765,7 @@ these fields; you need them only to record or diagnose a results stream.
 | Attribute | Type | Meaning |
 |---|---|---|
 | `schema` | `str` | `"syq.automation"` |
-| `schema_version` | `int` | `4`; callback mappings use `5` |
+| `schema_version` | `int` | `4` for ordinary copies and removals, `5` for callback mappings, `6` for moves |
 | `seq` | `int` | Record sequence number, starting at zero |
 | `type` | `str` | Record type; `"result"` for the final totals |
 
@@ -693,9 +778,9 @@ String enum: compare with `syq.OperationStatus.SUCCESS`, or use `.value` for
 |---|---|---|---|
 | `SUCCESS` | `"success"` | `0` | Requested operation succeeded |
 | `PARTIAL` | `"partial"` | `23` | Some entries failed; the rest of the work finished |
-| `REFUSED` | `"refused"` | `25` | A safety limit such as `max_delete` refused the deletions; `cp` only |
+| `REFUSED` | `"refused"` | `25` | A safety limit refused the operation |
 | `ABORTED` | `"aborted"` | `1` | The copy stopped partway, for example when the destination filled up; `cp` only |
-| `FAILED` | `"failed"` | `1` | Fatal failure |
+| `FAILED` | `"failed"` | `1` or `2` | Fatal failure. A move can return `2` if a step rejects an argument after the results stream opens |
 
 ### Event callbacks
 
@@ -704,7 +789,7 @@ kept in the result. With
 `AsyncClient`, the callback can be async, and awaiting it counts toward the
 timeout.
 
-An event is one of the event types below, a final `CpResult` or `RmResult`, or
+An event is one of the event types below, a final `CpResult`, `MvResult` or `RmResult`, or
 a `MappingStreamResult` from
 [callback mappings](https://greaber.github.io/syq/python-streams.html#callback-mappings).
 Each is a frozen dataclass with `protocol: ProtocolMetadata`. Fields match the
@@ -732,8 +817,8 @@ Each event type lists its `protocol.type` and its fields besides `protocol`.
 
 ### RunEvent
 
-Sent first. `started_at` is Unix seconds, `mode` is `"cp"` or `"rm"`, and
-`prune` and `mapping` are `None` for removal.
+Sent first. `started_at` is Unix seconds, `mode` is `"cp"`, `"mv"` or `"rm"`, and
+`prune` and `mapping` are `None` for moves and removal.
 
 When `prune` is true, `prune_before` tells you whether deletions come before
 copying. `max_delete` gives the requested limit, if specified. An approver
@@ -776,6 +861,7 @@ timings: Timings
 activity: dict[str, Any] | None
 rate_bytes_per_second: int | None
 eta_ms: int | None
+phase: MovePhase | None
 ```
 
 ### TraceEvent
@@ -816,9 +902,18 @@ class_: ErrorClass
 
 ### OperationResult
 
-The outcome of one copy change. `src` is present for mapping entries when
-available, and error fields when known. Outcomes reported by a restricted
-receiver have no `src`, `attempts`, or `retryable`.
+The outcome of one copy operation. An S3 copy preview can report a failed
+operation for an individual entry, for example if syq cannot inspect its
+destination or finds a directory where a file would go.
+
+A failed preview can have no `OperationResult` events, for example if syq
+stops before checking individual entries. With `check=False`, `cp` returns
+the partial or failed `CpResult`. By default, the same result is available
+on `SyqOperationError.result`.
+
+The event includes `src` when available for mapping entries and S3 copies,
+and error fields when known. A restricted receiver reports no `src`,
+`attempts`, or `retryable`.
 
 `protocol.type = "operation_result"`:
 
@@ -886,6 +981,20 @@ s3_version_id: str | None
 s3_delete_marker: bool | None
 ```
 
+### RenameResult
+
+`protocol.type = "rename_result"` reports one move by rename. The tagged
+paths `src` and `dst` are `PathValue` objects. `kind` is an `EntryKind`.
+`disposition` is a `RenameDisposition`. For `WOULD_RENAME` and `RENAMED`,
+`replaces` tells you whether a destination existed. It can otherwise be
+`None`.
+
+### SourceKept
+
+`protocol.type = "source_kept"` gives the `path` (`PathValue`) of an entry
+kept because it changed, appeared, was replaced or was away during the move.
+Directories left only to contain these entries do not count separately.
+
 ### ErrorEvent
 
 One error. It counts toward the result's `errors` unless it has
@@ -899,7 +1008,11 @@ message: str
 class_: ErrorClass | None
 os_kind: OsKind | None
 diagnostic_for: PathValue | None
+phase: MovePhase | None
 ```
+
+During a move, progress and errors from the copy or removal identify that
+step in `phase`. Other errors, including rename failures, leave it `None`.
 
 ### Endpoint
 
@@ -928,6 +1041,9 @@ values lowercase, for example `EntryKind.FILE.value == "file"`.
 | `TraceReason` | `DESTINATION_MISSING`, `TYPE_DIFFERS`, `CONTENT_DIFFERS`, `METADATA_DIFFERS`, `DESTINATION_ONLY` |
 | `SelectionStatus` | `RESOLVED`, `MISSING` |
 | `RemovalDisposition` | `WOULD_REMOVE`, `REMOVED`, `ALREADY_ABSENT`, `FAILED` |
+| `RenameDisposition` | `WOULD_RENAME`, `RENAMED`, `FAILED`, `NOT_ATTEMPTED` |
+| `MovePhase` | `COPY`, `REMOVAL` |
+| `MovePhaseStatus` | `NOT_STARTED`, `SUCCESS`, `PARTIAL`, `REFUSED`, `FAILED` |
 
 ## Failure model
 
@@ -943,7 +1059,7 @@ unsuccessful operation from a broken results stream:
 | `SyqProcessError` | Raw `run` exited nonzero; `.result` contains complete output |
 | `SyqOutputError` | A function such as `version()` got output it could not parse |
 
-`check=False` makes `cp` and `rm` return an unsuccessful result instead of
+`check=False` makes `cp`, `mv`, and `rm` return an unsuccessful result instead of
 raising, and `run` return a nonzero exit; it suppresses nothing else. Failures
 to start syq, timeouts (`subprocess.TimeoutExpired`), and ordinary type and
 value errors are standard Python exceptions, not `SyqError`. Exceptions from

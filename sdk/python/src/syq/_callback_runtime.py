@@ -10,7 +10,9 @@ import queue
 import resource
 import signal
 import socket
+import stat
 import subprocess
+import sys
 import threading
 
 from ._payload_io import OwnedPayload
@@ -168,6 +170,8 @@ class Callbacks:
                 reply["max_callbacks"] = self._maximum
                 if len(self.entries) > 1:
                     reply["short_batches"] = True
+                    if sys.platform == "darwin":
+                        reply["batch_receipt"] = True
             send(self.channel, reply)
             while True:
                 record, fds = receive(self.channel)
@@ -178,9 +182,24 @@ class Callbacks:
                         self._interrupted = record.get("interrupted") is True
                         return
                     if kind == "batch":
-                        if not reply.get("short_batches") or batch is not None or len(fds) != 1:
+                        if not reply.get("short_batches") or batch is not None or len(fds) not in (1, 2):
                             raise SyqProtocolError("unexpected stream mapping batch")
-                        batch = Batch(self, fds.pop())
+                        if len(fds) == 2 and not (
+                            reply.get("batch_receipt")
+                            and stat.S_ISSOCK(os.fstat(fds[0]).st_mode)
+                            and stat.S_ISFIFO(os.fstat(fds[1]).st_mode)
+                        ):
+                            raise SyqProtocolError("invalid stream mapping batch descriptors")
+                        batch = Batch(self, fds.pop(0))
+                        if fds:
+                            # The socket is ours now. Let syq drop its copy.
+                            try:
+                                os.write(fds[0], b"R")
+                            except BrokenPipeError:
+                                # Stop queued callbacks now. Drain control to
+                                # confirm the interruption with end and exit status.
+                                self._incomplete_batch = SyqProtocolError("callback batch receipt failed")
+                                continue
                         with self._lock:
                             self._batch = batch
                         batch.start()
@@ -202,7 +221,7 @@ class Callbacks:
                         raise SyqProtocolError("invalid stream mapping admission")
                     direction = record.get("direction")
                     state = self._states.setdefault(index, TransferState())
-                    if self._cancelled.is_set():
+                    if not self.accepting():
                         continue
                     if batch is not None and batch.resume(index, direction, state, fds):
                         fds = []
@@ -242,7 +261,9 @@ class Callbacks:
             self._work.put((function, args))
 
     def accepting(self):
-        return not self._interrupted and not self._cancelled.is_set()
+        # Stop payload callbacks while an interruption is being confirmed.
+        # Result events still have to reach the application.
+        return self._incomplete_batch is None and not self._interrupted and not self._cancelled.is_set()
 
     def _worker(self) -> None:
         # A daemon pool scoped to this copy. An uncooperative application

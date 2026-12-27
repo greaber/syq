@@ -110,7 +110,7 @@ const PAUSE: Time = 10 * SECOND;
 /// The least that it sends, as a part of its best speed and in bytes per second. It has
 /// to go on, however long others take.
 const LEAST_PART: f64 = 0.01;
-const LEAST: f64 = 65536.0;
+pub(super) const LEAST: f64 = 65536.0;
 
 /// The least or the most of what was seen lately, for between one and two times `age`.
 #[derive(Default)]

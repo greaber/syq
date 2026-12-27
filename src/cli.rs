@@ -2805,9 +2805,9 @@ fn parse_descriptor_copy(
     args.native.follow = copy.selection.source.follow;
     args.pscope = parsed.pscope;
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
-    crate::descriptor_copy::validate_controls(&mut args)?;
     apply_native_remote(&mut args, parsed.remote)?;
     parsed.data_path.apply(&mut args)?;
+    crate::descriptor_copy::validate_controls(&mut args)?;
     if args.storage.options.is_none()
         && !args
             .streams
@@ -2937,7 +2937,7 @@ fn parse_http_copy(
         placement: crate::descriptor_copy::StreamPlacement {
             name,
             existence: option.existence,
-            admission: None,
+            ..Default::default()
         },
     });
     args.native.interface = Interface::NativeCp;
@@ -4033,9 +4033,11 @@ mod native_sdk_inventory_tests {
         follow_up: Vec<String>,
     }
 
-    fn long_options(command: clap::Command) -> BTreeSet<String> {
+    fn long_options(name: &str, command: clap::Command) -> BTreeSet<String> {
         command
             .get_arguments()
+            // mv inherits the copy parser, including hidden options it rejects.
+            .filter(|argument| name != "mv" || !argument.is_hide_set())
             .filter_map(|argument| argument.get_long().map(str::to_owned))
             .collect()
     }
@@ -4048,6 +4050,7 @@ mod native_sdk_inventory_tests {
         assert_eq!(inventory.schema, 1);
         let commands = [
             ("cp", NativeCopyCommand::command()),
+            ("mv", mv::command()),
             ("rm", NativeRmCommand::command()),
             ("clean-partials", CleanPartialsCommand::command()),
             ("map", NativeMapCommand::command()),
@@ -4084,7 +4087,7 @@ mod native_sdk_inventory_tests {
             }
             assert_eq!(
                 declared,
-                long_options(command),
+                long_options(name, command),
                 "update sdk/python/native-api.json whenever the native CLI changes"
             );
         }
@@ -4327,6 +4330,9 @@ fn apply_internal_native_direct(
         })
         .transpose()?;
     args.output.plan_source_host = utf8("SYQ_INTERNAL_NATIVE_PLAN_SOURCE_HOST")?;
+    if let Some(host) = &args.output.plan_source_host {
+        crate::open_files::runs_at(host);
+    }
     if args.route.delegated {
         args.receiver.max_delete_from_approver |=
             utf8(crate::remote_to_remote::MAX_DELETE_FROM_APPROVER)?.as_deref() == Some("1");

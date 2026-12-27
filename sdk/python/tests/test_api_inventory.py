@@ -25,6 +25,7 @@ class NativeApiInventoryTests(unittest.TestCase):
         sdk_parameters = {
             # `inplace` is refused, naming its replacement `in_place`.
             "cp": {"self", "sources", "on_event", "timeout", "check", "stream_concurrency", "inplace"},
+            "mv": {"self", "sources", "on_event", "timeout", "check"},
             "rm": {"self", "sources", "on_event", "timeout", "check"},
             "map": {"self", "sources", "timeout"},
             "find": {"self", "paths", "timeout"},
@@ -73,7 +74,7 @@ class NativeApiInventoryTests(unittest.TestCase):
 
         sync = public_methods(syq.Client)
         async_ = public_methods(syq.AsyncClient)
-        self.assertEqual(set(sync), {"cp", "rm", "map", "find", "ls", "run", "version", "open_reader", "open_writer"})
+        self.assertEqual(set(sync), {"cp", "mv", "rm", "map", "find", "ls", "run", "version", "open_reader", "open_writer"})
         self.assertEqual(set(async_), set(sync))
         for name in sync:
             with self.subTest(method=name):

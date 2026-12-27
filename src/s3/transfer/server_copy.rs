@@ -343,6 +343,7 @@ impl Engine {
             jobs: mut plan,
             mut prune,
             single_object,
+            discard_uploads,
             ..
         } = planned;
         self.check_upload_placement(single_object).await?;
@@ -421,6 +422,10 @@ impl Engine {
         } else {
             if self.args.copy_policy.prune_before {
                 self.prune(std::mem::take(&mut prune), None).await?;
+            }
+            for (key, path) in discard_uploads {
+                self.check_cancelled()?;
+                self.forget_relay(&key, &path).await;
             }
             let mut position = 0..;
             parallel(plan, workers, |mut job| {

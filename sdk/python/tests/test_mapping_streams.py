@@ -262,6 +262,218 @@ for i in range(12):
         self.assertEqual(downloaded.bytes_transferred, sum(sizes))
         self.assertEqual(received, dict(enumerate(contents)))
 
+    def test_batch_inspection_leaves_missing_parents_for_the_write(self):
+        for size in (4096, 65536):
+            folder = self.root / str(size)
+            moved = self.root / f"moved-{size}"
+            folder.mkdir()
+            def produce(out):
+                self.assertFalse((folder / "missing").exists())
+                folder.rename(moved)
+                folder.mkdir()
+                out.write(b"x" * size)
+            result = self.client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(produce), f"{size}/missing/nested/payload"),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"bad")),
+                                 f"failed-{size}/nested/payload",
+                                 expected_hash=syq.Hash("sha256", "0" * 64)),
+            ], into=self.root, check=False)
+            self.assertEqual((result.files_transferred, result.errors), (1, 1))
+            self.assertEqual((moved / "missing/nested/payload").read_bytes(), b"x" * size)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse((self.root / f"failed-{size}").exists())
+
+    def test_batch_rejects_dot_components_below_a_missing_directory(self):
+        started = []
+        def produce(out):
+            started.append(True)
+            out.write(b"payload")
+        entries = [syq.MappingEntry(syq.StreamSource(produce), name) for name in ("first", "second")]
+        for suffix in ("missing/..", "missing/./child"):
+            result = self.client.cp(mapping=entries, into_new=f"{self.root}/{suffix}", check=False)
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(started, [])
+
+        # A parent that can already be walked is an ordinary operator path.
+        (self.root / "present").mkdir()
+        self.client.cp(mapping=entries, into_new=self.root / "present/../new")
+        self.assertEqual((self.root / "new/first").read_bytes(), b"payload")
+        self.assertEqual((self.root / "new/second").read_bytes(), b"payload")
+
+    def test_mixed_into_new_cannot_use_an_existing_parent(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "destination"
+        destination.mkdir()
+        original = destination / "ordinary"
+        original.write_bytes(b"keep")
+        started = []
+        def produce(out):
+            started.append(True)
+            out.write(b"payload")
+        entries = [
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry(syq.StreamSource(produce), "first"),
+            syq.MappingEntry(syq.StreamSource(produce), "second"),
+        ]
+        for count, options in ((1, {}), (2, {}), (2, {"stream_concurrency": 1}),
+                               (2, {"resource_limits": "bandwidth=1M"}), (2, {"follow_dst": True}),
+                               (2, {"dry_run": True})):
+            with self.subTest(count=count, options=options):
+                result = self.client.cp(mapping=entries[:count + 1], cwd=source,
+                                        into_new=destination / "missing/..", check=False, **options)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertEqual(started, [])
+                self.assertEqual(list(destination.iterdir()), [original])
+                self.assertEqual(original.read_bytes(), b"keep")
+
+    def test_batch_does_not_take_an_intervening_into_new_directory(self):
+        destination = self.root / "new"
+        def produce(out):
+            destination.mkdir(exist_ok=True)
+            out.write(b"payload")
+        entries = [syq.MappingEntry(syq.StreamSource(produce), name) for name in ("first", "second")]
+        result = self.client.cp(mapping=entries, into_new=destination, check=False)
+        self.assertEqual((result.files_transferred, result.errors), (0, 2))
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def test_batched_writes_use_the_directory_created_by_the_pathname_phase(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "new"
+        entries = [syq.MappingEntry("source", "ordinary")]
+        for size in (4096, 65536):
+            entries.append(syq.MappingEntry(
+                syq.StreamSource(lambda out, n=size: out.write(b"x" * n), size=size),
+                f"nested/{size}",
+            ))
+        result = self.client.cp(mapping=entries, cwd=source, into_new=destination)
+        self.assertEqual(result.files_transferred, 3)
+        self.assertEqual((destination / "ordinary").read_bytes(), b"ordinary")
+        for size in (4096, 65536):
+            self.assertEqual((destination / f"nested/{size}").read_bytes(), b"x" * size)
+
+    def test_mixed_copy_selects_the_pathname_directory_before_any_callback(self):
+        import threading
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        lock = threading.Lock()
+        def consume(reader):
+            with lock:
+                if not moved.exists():
+                    destination.rename(moved)
+                    destination.mkdir()
+            self.assertEqual(reader.read(), b"ordinary")
+        for name, concurrency, options in (
+            ("batch", 2, {}),
+            ("serial", 1, {}),
+            ("paced", 2, {"resource_limits": "bandwidth=1M"}),
+            ("follow", 2, {"follow_dst": True}),
+        ):
+            with self.subTest(mode=name):
+                destination = self.root / name
+                moved = self.root / f"{name}-moved"
+                self.client.cp(mapping=[
+                    syq.MappingEntry("source", "ordinary"),
+                    syq.MappingEntry("source", syq.StreamDestination(consume)),
+                    syq.MappingEntry("source", syq.StreamDestination(consume)),
+                    syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"payload")), "nested/item"),
+                ], cwd=source, into_new=destination, stream_concurrency=concurrency, **options)
+                self.assertEqual(list(destination.iterdir()), [])
+                self.assertEqual((moved / "ordinary").read_bytes(), b"ordinary")
+                self.assertEqual((moved / "nested/item").read_bytes(), b"payload")
+
+    def test_mixed_preview_and_upload_treat_tilde_as_a_directory_name(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "data").write_bytes(b"ordinary")
+        home = self.root / "home"
+        home.mkdir()
+        (home / "first").write_bytes(b"home")
+        literal = self.root / "~"
+        literal.mkdir()
+        (literal / "second").write_bytes(b"keep")
+        client = syq.Client(executable=self.binary, process_cwd=self.root,
+                            env=dict(self.env, HOME=str(home)), timeout=10)
+        for name, skipped in (("first", 0), ("second", 1)):
+            entries = [
+                syq.MappingEntry("data", f"ordinary-{name}"),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"new")), f"~/{name}"),
+            ]
+            for preview in (True, False):
+                with self.subTest(name=name, preview=preview):
+                    result = client.cp(mapping=entries, cwd=source, into=".", if_exists="keep",
+                                       stream_concurrency=1, dry_run=preview)
+                    self.assertEqual(result.files_excluded, skipped)
+        self.assertEqual((literal / "first").read_bytes(), b"new")
+        self.assertEqual((literal / "second").read_bytes(), b"keep")
+        self.assertEqual((home / "first").read_bytes(), b"home")
+        self.assertFalse((home / "second").exists())
+
+    def test_mixed_copy_can_inspect_a_missing_directory_with_a_trailing_dot(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "new"
+        entries = [
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry(syq.StreamSource(lambda out: self.fail("producer ran")), "item"),
+        ]
+        result = self.client.cp(mapping=entries, cwd=source, into_new=f"{destination}/.", dry_run=True)
+        self.assertEqual(result.files_transferred, 2)
+        self.assertFalse(destination.exists())
+        with self.assertWarnsRegex(FutureWarning, "only_existing.*unsupported"):
+            result = self.client.cp(mapping=entries, cwd=source, into=f"{destination}/.", only_existing=True)
+        self.assertEqual(result.files_excluded, 2)
+        self.assertFalse(destination.exists())
+
+    def test_mixed_upload_follows_only_requested_parent_links(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "destination"
+        destination.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        (destination / "relative").symlink_to("../other", target_is_directory=True)
+        (destination / "absolute").symlink_to(other, target_is_directory=True)
+        target = other / "old"
+        target.write_bytes(b"keep")
+        (other / "leaf").symlink_to(target)
+        entries = [
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"first")), "relative/file"),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"second")), "absolute/leaf"),
+        ]
+        result = self.client.cp(mapping=entries, cwd=source, into=destination,
+                                stream_concurrency=1, check=False)
+        self.assertEqual(result.errors, 2)
+        self.assertFalse((other / "file").exists())
+        self.assertTrue((other / "leaf").is_symlink())
+        self.client.cp(mapping=entries, cwd=source, into=destination, follow_dst=True)
+        self.assertEqual((other / "file").read_bytes(), b"first")
+        self.assertFalse((other / "leaf").is_symlink())
+        self.assertEqual((other / "leaf").read_bytes(), b"second")
+        self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_batch_refuses_a_missing_parent_that_becomes_a_link(self):
+        elsewhere = self.root / "other"
+        elsewhere.mkdir()
+        def produce(out):
+            (self.root / "missing").symlink_to(elsewhere, target_is_directory=True)
+            out.write(b"content")
+        result = self.client.cp(mapping=[
+            syq.MappingEntry(syq.StreamSource(produce), "missing/file"),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ok")), "sibling"),
+        ], into=self.root, check=False)
+        self.assertEqual((result.files_transferred, result.errors), (1, 1))
+        self.assertEqual((self.root / "sibling").read_bytes(), b"ok")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_batch_pins_directory_before_callback_even_when_upload_grows(self):
         for size in (4096, 65536):
             folder = self.root / str(size)
@@ -663,7 +875,8 @@ for i in range(12):
                         expected_hash=syq.Hash("sha256", hashlib.sha256(data).hexdigest()) if int(key) % 2 else None)
                         for key, data in contents.items()],
                         from_="s3://bucket", **options)
-                self.assertEqual(admissions, [("batch", 1), ("batch", 1)])
+                batch = ("batch", 2 if sys.platform == "darwin" else 1)
+                self.assertEqual(admissions, [batch, batch])
                 self.assertEqual(received, contents)
                 self.assertEqual(heads, [])
                 self.assertCountEqual(requests, [(f"/bucket/{k}", 0, 16383) for k in contents])

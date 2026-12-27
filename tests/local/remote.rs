@@ -76,7 +76,9 @@ fn source_fd_preflight_accounts_for_independent_ssh_broker_claims() {
     let output = command.run().unwrap();
     assert!(!output.status.success(), "unexpected success: {output:?}");
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("32 independent workers"), "{stderr}");
+    // Its source, three for each of 32 workers, and 32 for everything else.
+    let needed = nofile::refused_beyond_open(&stderr);
+    assert_eq!(needed, 4 + 32 * 3 + 32, "{stderr}");
     assert!(
         !t.path("destination").exists(),
         "independent-claim FD admission failed after destination creation"
@@ -9180,6 +9182,9 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            // However busy the machine is.
+            .env("SYQ_TEST_LISTED_READING_MS", "60000")
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
             .run()
             .unwrap();
         assert_output_ok(&output);
@@ -9202,12 +9207,13 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
         );
         // Preflight looks the root up once. It also creates a missing one,
         // which is held open from then on; an empty one is re-read once for
-        // its metadata; a populated one takes the batch lookup plus leaf
-        // stats.
+        // its metadata, unless the files went along; a populated one takes the
+        // batch lookup.
+        let along = policy.is_empty();
         let expected = match destination {
             "missing" => 1,
-            "empty" => 2,
-            _ => 3,
+            "empty" if along => 1,
+            _ => 2,
         };
         assert_eq!(
             destination_lookup_count(&lookups),

@@ -800,6 +800,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
     });
     if let Err(error) = result {
         progress.error(&format!("syq: {error:#}"));
+        crate::open_files::explain(&error);
         summary.errors += 1;
         summary.exit_code = 1;
         summary.status = crate::results::Status::Failed;

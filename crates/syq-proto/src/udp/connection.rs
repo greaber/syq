@@ -327,7 +327,7 @@ impl Connection {
         self.output.end() + u64::from(self.finished)
     }
 
-    fn acked_prefix(&self) -> u64 {
+    pub(super) fn acked_prefix(&self) -> u64 {
         self.acked
             .first()
             .filter(|range| range.0 == 0)

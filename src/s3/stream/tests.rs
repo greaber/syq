@@ -702,6 +702,36 @@ fn session(service: &Service, part: usize) -> Session {
     }
 }
 
+#[tokio::test]
+async fn multipart_releases_the_input_before_waiting_for_commit() {
+    use std::os::fd::OwnedFd;
+    let (store, session) = service(3, 4096, Duration::ZERO, false);
+    let (mut producer, input) = tokio::net::UnixStream::pair().unwrap();
+    let (commit, mut acknowledge) = std::io::pipe().unwrap();
+    let transfer = copy(
+        &session,
+        "object",
+        File::from(OwnedFd::from(input.into_std().unwrap())),
+        true,
+        Some(File::from(OwnedFd::from(commit))),
+    );
+    let finish = async move {
+        producer.write_all(&store.object).await.unwrap();
+        producer.shutdown().await.unwrap();
+        // Wait for syq to close its end before allowing it to publish.
+        assert_eq!(producer.read(&mut [0]).await.unwrap(), 0);
+        acknowledge.write_all(b"C").unwrap();
+        drop(acknowledge);
+    };
+    let (copied, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(transfer, finish)
+    })
+    .await
+    .expect("syq held the payload open while waiting for commit");
+    copied.unwrap();
+    assert_eq!(store.seen.parts.lock().unwrap().len(), 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn fixed_callbacks_wait_for_part_space_before_sending_start() {
     use crate::descriptor_broker::receive_message;

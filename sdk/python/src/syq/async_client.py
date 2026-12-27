@@ -43,6 +43,7 @@ from .client import (
     _append_remote_arguments,
     _argument,
     _copy_arguments,
+    _move_arguments,
     _find_arguments,
     _s3_arguments,
     _s3_write_arguments,
@@ -50,6 +51,7 @@ from .client import (
     _map_stream_cwd,
     _map_options,
     _mapping_line,
+    _prepare_move_results,
     _prepare_results_file,
     _rm_arguments,
     _results_pipe,
@@ -67,6 +69,7 @@ from .errors import (
 from .models import (
     AutomationEvent,
     CpResult,
+    MvResult,
     FindEntry,
     MappingEntry,
     OperationStatus,
@@ -336,6 +339,7 @@ class _AsyncLineProcess:
         cwd: PathArgument | None,
         env: Mapping[str, str] | None,
         timeout: float | None,
+        stdin: int = asyncio.subprocess.DEVNULL,
     ) -> _AsyncLineProcess:
         read_fd, write_fd = _results_pipe()
         read_pipe = os.fdopen(read_fd, "rb", buffering=0)
@@ -353,7 +357,7 @@ class _AsyncLineProcess:
                     *command,
                     cwd=cwd,
                     env=env,
-                    stdin=asyncio.subprocess.DEVNULL,
+                    stdin=stdin,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
@@ -793,11 +797,12 @@ class AsyncClient:
         )
 
     async def _start_results(
-        self, argv: list[Argument], *, timeout: Timeout
+        self, argv: list[Argument], *, timeout: Timeout, stdin: int = asyncio.subprocess.DEVNULL,
     ) -> _AsyncLineProcess:
         command = (await self._executable_value(), *argv)
         return await _AsyncLineProcess.start_results(
             command,
+            stdin=stdin,
             cwd=self.process_cwd,
             env=self.env,
             timeout=resolve_timeout(timeout, self.timeout),
@@ -817,6 +822,7 @@ class AsyncClient:
         timeout: Timeout,
         check: bool,
         callbacks: Callbacks | None = None,
+        stdin: int = asyncio.subprocess.DEVNULL,
     ) -> OperationSummary:
         if callbacks is not None:
             client = Client(executable=await self._executable_value(), process_cwd=self.process_cwd, env=self.env, timeout=self.timeout)
@@ -860,7 +866,7 @@ class AsyncClient:
                     await _complete_task(asyncio.wrap_future(coordinator.submit(callbacks.close, abort=False)))
                 finally:
                     coordinator.shutdown(wait=False)
-        process = await self._start_results(argv, timeout=timeout)
+        process = await self._start_results(argv, timeout=timeout, stdin=stdin)
         writer = _ResultsFileWriter(results)
         decoder = AutomationDecoder(
             mode=mode,
@@ -1149,6 +1155,102 @@ class AsyncClient:
             )
             assert isinstance(result, CpResult)
             return result
+
+    async def mv(
+        self,
+        *sources: PathArgument,
+        src: Selector | None = None,
+        srcs_in: Selector | None = None,
+        src_non_dir: Selector | None = None,
+        src_dir: Selector | None = None,
+        from_: str | None = None,
+        cwd: PathArgument | None = None,
+        root: PathArgument | None = None,
+        follow: bool = False,
+        follow_src: bool = False,
+        follow_dst: bool = False,
+        to: str | None = None,
+        into: PathArgument | None = None,
+        into_new: PathArgument | None = None,
+        into_existing: PathArgument | None = None,
+        as_: PathArgument | None = None,
+        as_new: PathArgument | None = None,
+        as_existing: PathArgument | None = None,
+        results: BinaryIO | None = None,
+        widen_dirs: str | None = None,
+        dry_run: bool = False,
+        compare: str | None = None,
+        hash_or_copy: bool = False,
+        integrity_checking: str | None = None,
+        if_exists: str | None = None,
+        no_compress: bool = False,
+        resource_limits: str | None = None,
+        performance_tuning: str | None = None,
+        transfer_strategy: str | None = None,
+        s3_endpoint: str | None = None,
+        s3_region: str | None = None,
+        s3_profile: str | None = None,
+        s3_header: Iterable[str] | None = None,
+        s3_retries: int | None = None,
+        s3_write_header: Iterable[str] | None = None,
+        s3_directory_markers: str | None = None,
+        auth_from: str | None = None,
+        coordinate_at: str | None = None,
+        rsh: str | None = None,
+        pscope: PathArgument | None = None,
+        syq_path: str | os.PathLike[str] | None = None,
+        no_bootstrap: bool = False,
+        no_tcp_encryption: bool = False,
+        no_tcp: bool = False,
+        no_udp: bool = False,
+        tcp_ports: str | None = None,
+        tcp_congestion: str | None = None,
+        peer_auth: str | None = None,
+        receiver_max_entries: int | None = None,
+        receiver_max_bytes: str | int | None = None,
+        copy_metadata: str | Iterable[str] | None = None,
+        open_noatime: bool = False,
+        sparse: bool = False,
+        in_place: str | None = None,
+        on_event: AsyncEventCallback | None = None,
+        timeout: Timeout = CLIENT_DEFAULT,
+        check: bool = True,
+    ) -> MvResult:
+        """Move selected sources and report rename, copy and removal outcomes."""
+        argv = _move_arguments(
+            sources,
+            src=src, srcs_in=srcs_in, src_non_dir=src_non_dir, src_dir=src_dir, from_=from_,
+            cwd=cwd, root=root, follow=follow, follow_src=follow_src, follow_dst=follow_dst,
+            to=to, into=into, into_new=into_new, into_existing=into_existing, as_=as_,
+            as_new=as_new, as_existing=as_existing, widen_dirs=widen_dirs, dry_run=dry_run,
+            compare=compare, hash_or_copy=hash_or_copy, integrity_checking=integrity_checking,
+            if_exists=if_exists, no_compress=no_compress, resource_limits=resource_limits,
+            performance_tuning=performance_tuning, transfer_strategy=transfer_strategy,
+            s3_endpoint=s3_endpoint, s3_region=s3_region, s3_profile=s3_profile,
+            s3_header=s3_header, s3_retries=s3_retries, s3_write_header=s3_write_header,
+            s3_directory_markers=s3_directory_markers, auth_from=auth_from,
+            coordinate_at=coordinate_at, rsh=rsh, pscope=pscope, syq_path=syq_path,
+            no_bootstrap=no_bootstrap, no_tcp_encryption=no_tcp_encryption, no_tcp=no_tcp,
+            no_udp=no_udp, tcp_ports=tcp_ports, tcp_congestion=tcp_congestion,
+            peer_auth=peer_auth, receiver_max_entries=receiver_max_entries,
+            receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
+            open_noatime=open_noatime, sparse=sparse, in_place=in_place,
+        )
+        stdin = subprocess.DEVNULL
+        if results is not None:
+            # A spooled file can roll over to disk when asked for its descriptor.
+            stdin = await _complete_task(
+                asyncio.create_task(asyncio.to_thread(
+                    _prepare_move_results, argv, results, local_paths=from_ is None or to is None,
+                ))
+            )
+        result = await self._typed(
+            argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
+            selectors_total=None, on_event=on_event, results=results, timeout=timeout,
+            check=check, stdin=stdin,
+        )
+        assert isinstance(result, MvResult)
+        return result
 
     async def rm(
         self,
