@@ -11,6 +11,8 @@ struct Response<'a> {
     id: u8,
     control: &'a Control,
     records: mpsc::Sender<Bytes>,
+    request_headers: &'a wire::Template,
+    response_headers: &'a Mutex<wire::Template>,
 }
 
 impl Response<'_> {
@@ -33,7 +35,7 @@ impl Response<'_> {
         packet: &Bytes,
         permit: tuning::Permit,
     ) -> Result<()> {
-        let (pool, request) = command.decode(packet)?;
+        let (pool, request) = command.decode(packet, self.request_headers)?;
         if !provider.allows(&request) || !short(&request, pool, request.body().len()) {
             return self
                 .emit(Reply::Reset(h2::Reason::REFUSED_STREAM.into()))
@@ -44,7 +46,7 @@ impl Response<'_> {
             .await?;
         let (head, mut body) = reply.into_parts();
         let status = head.status.as_u16();
-        let fields = (&head.headers).into();
+
         // Keep the common case to one record. Never wait for more bytes
         // before reporting response headers to the SDK's timeout machinery.
         let mut first = None;
@@ -67,12 +69,20 @@ impl Response<'_> {
                 None => None,
             }
         };
-        self.emit(Reply::Head {
-            status,
-            fields,
-            complete: complete.as_deref().map(serde_bytes::Bytes::new),
-        })
-        .await?;
+        {
+            // Reserve before locking. The first header block must enter the
+            // queue before any reference to it, even on cancellation.
+            let slot = self.records.reserve().await?;
+            let mut table = self.response_headers.lock().unwrap();
+            let reply = Reply::Head {
+                status,
+                fields: table.encode(&head.headers),
+                complete: complete.as_deref().map(serde_bytes::Bytes::new),
+            };
+            let bytes = wire::pack(&(self.id, reply), wire::REPLY)?;
+            table.first(&head.headers);
+            slot.send(bytes);
+        }
         if complete.is_none() {
             loop {
                 let frame = if let Some(frame) = first.take() {
@@ -174,7 +184,10 @@ pub(in super::super) async fn serve(
         .context("missing storage requests")?;
     let commands: Vec<wire::Command<'_>> = wire::unpack(&data)?;
     let mut seen = [false; COUNT];
+    let mut request_headers = wire::Template::default();
+    let response_headers = Mutex::new(wire::Template::default());
     for cmd in &commands {
+        cmd.fields.remember(&mut request_headers)?;
         let id = cmd.id as usize;
         ensure!(id < COUNT && !std::mem::replace(&mut seen[id], true));
     }
@@ -195,6 +208,8 @@ pub(in super::super) async fn serve(
             id: command.id,
             control: &slots[command.id as usize],
             records: records.clone(),
+            request_headers: &request_headers,
+            response_headers: &response_headers,
         }
         .run(&provider, command, &data)
     }));

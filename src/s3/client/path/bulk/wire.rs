@@ -14,28 +14,111 @@ pub(super) const COMMAND: usize = 32 << 10;
 pub(super) const REQUEST: usize = COMMAND * COUNT + 1;
 pub(super) const REPLY: usize = crate::data_path::mux::HEADERS as usize + SHORT + 64;
 
+// Sending a literal copy of every repeated field loses the header compression
+// of the individual HTTP/2 streams. Within one group only, refer back to the
+// field at the *same position* in its first header block. Each position can
+// be referenced once per message. Never guess which values are common, or
+// reorder repeated fields. Bodies and trailers are independent.
 #[derive(Serialize, Deserialize)]
-pub(super) struct Fields<'a>(#[serde(borrow)] Vec<(&'a str, &'a serde_bytes::Bytes)>);
+enum Field<'a> {
+    Same,
+    Value(&'a serde_bytes::Bytes),
+    Pair(&'a str, &'a serde_bytes::Bytes),
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Fields<'a>(#[serde(borrow)] Vec<Field<'a>>);
+
+#[derive(Default)]
+pub(super) struct Template(Vec<(HeaderName, HeaderValue)>);
+
+fn sensitive(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "authorization" | "proxy-authorization" | "x-amz-security-token" | "cookie" | "set-cookie"
+    )
+}
+
+impl Template {
+    pub(super) fn encode<'a>(&self, map: &'a HeaderMap) -> Fields<'a> {
+        Fields(
+            map.iter()
+                .enumerate()
+                .map(|(i, (key, value))| {
+                    let bytes = serde_bytes::Bytes::new(value.as_bytes());
+                    match self.0.get(i) {
+                        Some((k, v)) if k == key => {
+                            if !value.is_sensitive() && !v.is_sensitive() && v == value {
+                                Field::Same
+                            } else {
+                                Field::Value(bytes)
+                            }
+                        }
+                        _ => Field::Pair(key.as_str(), bytes),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn first(&mut self, map: &HeaderMap) {
+        if self.0.is_empty() {
+            self.0
+                .extend(map.iter().take(64).map(|(n, v)| (n.clone(), v.clone())));
+            for (name, value) in &mut self.0 {
+                if sensitive(name) {
+                    value.set_sensitive(true);
+                }
+            }
+        }
+    }
+}
 
 impl<'a> From<&'a HeaderMap> for Fields<'a> {
     fn from(map: &'a HeaderMap) -> Self {
-        Self(
-            map.iter()
-                .map(|(name, value)| (name.as_str(), serde_bytes::Bytes::new(value.as_bytes())))
-                .collect(),
-        )
+        Template::default().encode(map)
+    }
+}
+
+impl Field<'_> {
+    fn decode(
+        &self,
+        base: Option<&(HeaderName, HeaderValue)>,
+    ) -> Result<(HeaderName, HeaderValue)> {
+        let (name, mut value) = match (self, base) {
+            (Self::Pair(k, v), _) => (
+                HeaderName::from_bytes(k.as_bytes())?,
+                HeaderValue::from_bytes(v)?,
+            ),
+            (Self::Value(v), Some((k, _))) => (k.clone(), HeaderValue::from_bytes(v)?),
+            (Self::Same, Some((k, v))) if !v.is_sensitive() => return Ok((k.clone(), v.clone())),
+            _ => anyhow::bail!("missing storage header field"),
+        };
+        if sensitive(&name) {
+            value.set_sensitive(true);
+        }
+        Ok((name, value))
     }
 }
 
 impl Fields<'_> {
-    pub(super) fn decode(self) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        for (name, value) in self.0 {
-            let name = HeaderName::from_bytes(name.as_bytes())?;
-            let mut value = HeaderValue::from_bytes(value)?;
-            if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
-                value.set_sensitive(true);
+    // Capture in wire order, independent of how HeaderMap iterates after
+    // reconstruction. An empty set leaves the template empty at both ends.
+    pub(super) fn remember(&self, table: &mut Template) -> Result<()> {
+        if table.0.is_empty() {
+            for field in self.0.iter().take(64) {
+                table.0.push(field.decode(None)?);
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(self, table: &Template) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        let mut size = 0;
+        for (i, field) in self.0.into_iter().enumerate() {
+            let (name, value) = field.decode(table.0.get(i))?;
+            size += name.as_str().len() + value.len() + 32;
+            ensure!(size <= crate::data_path::mux::HEADERS as usize);
             headers.try_append(name, value)?;
         }
         Ok(headers)
@@ -55,13 +138,13 @@ pub(super) struct Command<'a> {
 }
 
 impl Command<'_> {
-    pub(super) fn decode(self, packet: &Bytes) -> Result<(Pool, Request<Bytes>)> {
+    pub(super) fn decode(self, packet: &Bytes, table: &Template) -> Result<(Pool, Request<Bytes>)> {
         ensure!(self.data.len() <= SHORT);
         let mut r = Request::builder()
             .method(if self.put { Method::PUT } else { Method::GET })
             .uri(self.uri)
             .body(packet.slice_ref(self.data))?;
-        *r.headers_mut() = self.fields.decode()?;
+        *r.headers_mut() = self.fields.decode(table)?;
         Ok((
             if self.callback {
                 Pool::Callback

@@ -240,19 +240,24 @@ impl Group {
             .iter()
             .map(|c| c.request.uri().to_string())
             .collect();
+        let mut headers = wire::Template::default();
         let commands: Vec<_> = self
             .calls
             .iter()
             .zip(&names)
             .enumerate()
             .filter(|(_, (call, _))| !call.answer.is_closed())
-            .map(|(id, (call, uri))| wire::Command {
-                id: id as u8,
-                callback: matches!(call.pool, Pool::Callback),
-                put: call.request.method() == Method::PUT,
-                uri,
-                fields: call.request.headers().into(),
-                data: call.request.body(),
+            .map(|(id, (call, uri))| {
+                let fields = headers.encode(call.request.headers());
+                headers.first(call.request.headers());
+                wire::Command {
+                    id: id as u8,
+                    callback: matches!(call.pool, Pool::Callback),
+                    put: call.request.method() == Method::PUT,
+                    uri,
+                    fields,
+                    data: call.request.body(),
+                }
             })
             .collect();
         if commands.is_empty() {

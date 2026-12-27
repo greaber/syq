@@ -12,6 +12,7 @@ impl Slot {
         id: u8,
         reply: Reply<'_>,
         control: &mpsc::UnboundedSender<u8>,
+        headers: &mut wire::Template,
     ) -> Result<()> {
         match (std::mem::replace(self, Slot::Closed), reply) {
             (Slot::Awaiting(tx), Reply::Reset(reason)) => {
@@ -29,7 +30,8 @@ impl Slot {
                     .status(status)
                     .version(http::Version::HTTP_2)
                     .body(())?;
-                *head.headers_mut() = fields.decode()?;
+                fields.remember(headers)?;
+                *head.headers_mut() = fields.decode(headers)?;
                 let body = if let Some(data) = complete {
                     ensure!(data.len() <= SHORT);
                     SdkBody::from(Bytes::copy_from_slice(data))
@@ -55,7 +57,9 @@ impl Slot {
                     Reply::Data(bytes) if bytes.len() <= SHORT => {
                         Some(Frame::data(Bytes::copy_from_slice(bytes)))
                     }
-                    Reply::Trailers(fields) => Some(Frame::trailers(fields.decode()?)),
+                    Reply::Trailers(fields) => {
+                        Some(Frame::trailers(fields.decode(&wire::Template::default())?))
+                    }
                     Reply::End => None,
                     _ => anyhow::bail!("unexpected storage response"),
                 };
@@ -83,12 +87,13 @@ pub(super) async fn responses(
         .into_iter()
         .map(|call| Slot::Awaiting(call.answer))
         .collect();
+    let mut headers = wire::Template::default();
     let mut stream = match response.await {
         Ok(r) => r.into_body(),
         Err(e) => {
             if let Some(reason) = e.reason().filter(|_| e.is_reset()) {
                 for slot in &mut slots {
-                    slot.apply(0, Reply::Reset(reason.into()), &control)?;
+                    slot.apply(0, Reply::Reset(reason.into()), &control, &mut headers)?;
                 }
             }
             return Err(e.into());
@@ -100,7 +105,7 @@ pub(super) async fn responses(
         let slot = slots
             .get_mut(id as usize)
             .context("invalid storage response number")?;
-        slot.apply(id, reply, &control)?;
+        slot.apply(id, reply, &control, &mut headers)?;
     }
     Ok(())
 }
