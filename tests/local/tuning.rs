@@ -343,6 +343,60 @@ fn source_fd_budget_handles_deep_tree_with_96_slots() {
 }
 
 #[test]
+fn a_low_open_file_limit_is_explained() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..40)
+        .map(|index| t.s(&format!("source/{index}")))
+        .collect();
+    for name in &names {
+        write(Path::new(name), b"x");
+    }
+    let copy = |limit, sources: &[&str], more: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(["cp", "--no-progress"]).args(more);
+        command.args(sources).args(["--into", &t.s("destination")]);
+        nofile::inherit_only_standard_descriptors(&mut command);
+        set_child_nofile_limit(&mut command, limit);
+        command.run().unwrap()
+    };
+    let (tree, all) = (
+        ["--srcs-in", &t.s("source")],
+        names.iter().map(String::as_str),
+    );
+    let all: Vec<_> = all.collect();
+
+    let output = copy(128, &tree, &[]);
+    assert!(output.status.success());
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("syq: this machine lets syq open 128 files at once, which is room for "),
+        "{text}"
+    );
+
+    // Only what would be enough is suggested.
+    for (limit, sources, more, advice) in [
+        (
+            128,
+            &all[..],
+            &[][..],
+            "the limit is 128; name fewer sources, or raise that limit",
+        ),
+        (
+            128,
+            &tree[..],
+            &["--performance-tuning", "workers=64"][..],
+            "the limit is 128; let syq choose the number of workers, or raise that limit",
+        ),
+        (24, &tree[..], &[][..], "the limit is 24; raise that limit"),
+    ] {
+        let output = copy(limit, sources, more);
+        assert!(!output.status.success());
+        let text = stderr_of(&output);
+        assert!(text.contains(advice), "{text}");
+    }
+}
+
+#[test]
 fn source_fd_budget_handles_ten_exact_sources_with_128_slots() {
     let t = Tmp::new();
     let mut sources = Vec::new();
@@ -542,31 +596,15 @@ fn source_fd_preflight_rejects_shared_worker_boundary_before_destination_creatio
     let output = command.run().unwrap();
     assert!(!output.status.success(), "unexpected success: {output:?}");
     let stderr = stderr_of(&output);
-    assert!(stderr.contains("source setup needs about"), "{stderr}");
-    let required: usize = stderr
-        .split("source setup needs about ")
-        .nth(1)
-        .and_then(|tail| tail.split(" open-file slots").next())
-        .unwrap()
-        .parse()
-        .unwrap();
-    let current_open: usize = stderr
-        .split(" open-file slots (")
-        .nth(1)
-        .and_then(|tail| tail.split(" currently open)").next())
-        .unwrap()
-        .parse()
-        .unwrap();
+    let advice = "; let syq choose the number of workers, or raise that limit (`syq doctor` on";
+    assert!(stderr.contains(advice), "{stderr}");
     // Conservatively budget every selector as parent + exact object for the
     // registry and for all connections together, plus worker/cache reserve.
     // Linux still reserves its direct-copy claims. macOS disables optional
     // clone claims under descriptor pressure before ordinary admission fails.
     let copy_local_claims = if cfg!(target_os = "linux") { 64 * 3 } else { 0 };
-    assert_eq!(
-        required,
-        current_open + 1444 + copy_local_claims,
-        "{stderr}"
-    );
+    let needed = nofile::refused_beyond_open(&stderr);
+    assert_eq!(needed, 1444 + copy_local_claims, "{stderr}");
     assert!(
         !t.path("destination").exists(),
         "source FD admission failed after destination creation"
@@ -2911,12 +2949,10 @@ fn assert_resource_pressure_case(
     let output =
         wait_for_child_output(command.start().unwrap(), std::time::Duration::from_secs(30));
     assert_output_ok(&output);
-    assert_eq!(
-        stderr_of(&output).contains("open-file limits restrict this copy"),
-        notice,
-        "{label}: {}",
-        stderr_of(&output)
-    );
+    let text = stderr_of(&output);
+    assert_eq!(text.contains(" files at once"), notice, "{label}: {text}");
+    let named = format!("syq: 127.0.0.1 lets syq open {limit} files at once, which is room for ");
+    assert_eq!(text.contains(&named), notice, "{label}: {text}");
     let history = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
     let initial: i64 = history
         .query_row(

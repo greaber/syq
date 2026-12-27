@@ -447,6 +447,15 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                             from_='s3://bucket', stream_concurrency=16, s3_retries=0,
                             s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
             assert result.files_transferred == 16 and sizes == [len(DATA)] * 16, (result, sizes)
+            # With a number that needs more, syq says once what the matter is.
+            try:
+                sdk.cp(mapping=[syq.MappingEntry('object', syq.StreamDestination(consume)) for _ in range(16)],
+                       from_='s3://bucket', stream_concurrency=16, s3_retries=0, performance_tuning='s3-requests=200',
+                       s3_endpoint=f'http://127.0.0.1:{server.server_port}', s3_region='us-east-1')
+            except syq.SyqOperationError as error:
+                assert error.stderr.count(b'syq: this machine lets syq open 96 files at once') == 1, error.stderr
+            else:
+                raise AssertionError('more connections than files succeeded')
 
         elif CASE == 'preview-results':
             results = Path(temp) / 'download.json'

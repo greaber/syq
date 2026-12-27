@@ -2658,6 +2658,7 @@ fn attempt_small_copy(
             }
             let listing = kept_small_file_listing(&result);
             if let Some(error) = result.error {
+                crate::open_files::explain_wire(&error);
                 let error = endpoint_error(error);
                 progress.entry_error_classified(
                     &format!("syq: {error}"),
@@ -3630,6 +3631,12 @@ fn permission_error_message(
     }
 }
 
+/// A change that the receiver could not make, for the user.
+fn failed_change_message(error: &WireError, hint: Option<&str>) -> String {
+    crate::open_files::explain_wire(error);
+    permission_error_message(error.to_string(), error.io_kind, hint)
+}
+
 /// What a copy reports about a failed operation, including a deletion.
 pub(crate) struct CopyFailure {
     pub(crate) class: &'static str,
@@ -3666,6 +3673,7 @@ impl CopyFailure {
 
 /// A copy failure, with `hint` when it is one the hint is for.
 fn copy_error_message(error: &anyhow::Error, hint: Option<&str>) -> String {
+    crate::open_files::explain(error);
     let kind = crate::conn::wire_error_of(error).and_then(|error| error.io_kind);
     permission_error_message(format!("{error:#}"), kind, hint)
 }
@@ -3806,16 +3814,16 @@ impl Opts {
     }
 
     fn wire_error_message(&self, error: &WireError) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint())
+        failed_change_message(error, self.failure_hint())
     }
 
     fn wire_error_message_at(&self, error: &WireError, path: &[u8]) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.failure_hint_at(path))
+        failed_change_message(error, self.failure_hint_at(path))
     }
 
     /// A failure only `needed` would have avoided.
     fn wire_error_message_needing(&self, error: &WireError, needed: WidenDirs) -> String {
-        permission_error_message(error.to_string(), error.io_kind, self.hint_for(needed))
+        failed_change_message(error, self.hint_for(needed))
     }
 }
 
@@ -6792,6 +6800,8 @@ fn run_transfer(
                     budget.source_workers(if src_ep.is_remote() { 0 } else { srcs.len() })
                 })
                 .unwrap_or(usize::MAX);
+            // The machine that has the least room, if not this one, and its limit.
+            let mut tightest = (None, local_descriptors.map_or(0, |budget| budget.limit));
             let receiver_roots = if opts.copy_policy(bwlimit.is_some()).allows_receiver_copy() {
                 srcs.len()
             } else {
@@ -6817,11 +6827,15 @@ fn run_transfer(
                         if let Some(budget) =
                             spec.diagnostics().peer.and_then(|peer| peer.descriptors)
                         {
-                            capacity = capacity.min(if receiver {
+                            let room = if receiver {
                                 budget.receiver_workers(roots)
                             } else {
                                 budget.source_workers(roots)
-                            });
+                            };
+                            if room < capacity {
+                                capacity = room;
+                                tightest = (spec.machine(), budget.limit);
+                            }
                         }
                     }
                 }
@@ -6889,8 +6903,11 @@ fn run_transfer(
                 let quiet = opts.quiet;
                 gate.limit_descriptors(capacity, move || {
                     if !quiet {
-                        progress.eprintln(&format!(
-                            "syq: open-file limits restrict this copy to {capacity} workers; increasing the endpoint limits may improve performance"
+                        let (machine, limit) = &tightest;
+                        progress.eprintln(&crate::open_files::few_workers(
+                            machine.as_deref(),
+                            *limit,
+                            capacity,
                         ));
                     }
                 });
@@ -9533,6 +9550,7 @@ fn scan_into_planner(
             }
         } else {
             warned.set(true);
+            crate::open_files::explain_wire(&w.error);
             progress.error_classified(&format!("syq: {w}"), Some("io"), wire_os_kind(&w.error));
         }
     };

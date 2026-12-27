@@ -549,6 +549,7 @@ fn record_outcome(
                 NativeRemoveErrorClass::Io => "unknown",
                 NativeRemoveErrorClass::Conflict => "no",
             };
+            crate::open_files::explain_wire(&failure.error);
             let os_kind = wire_os_kind(&failure.error);
             if let Some(writer) = results {
                 writer.emit_removal_result(&RemovalRecord {

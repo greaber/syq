@@ -127,6 +127,10 @@ impl Report {
         self.writer.as_ref()
     }
     pub fn finish(&self, controls: &Controls, error: Option<&anyhow::Error>) {
+        // The caller reports the error of a stream that is not one of many.
+        if let Some(error) = error.filter(|_| self.entry.is_some()) {
+            crate::open_files::explain(error);
+        }
         let progress = &controls.progress;
         let success = error.is_none();
         let known = progress.scan_done.load(Relaxed);
