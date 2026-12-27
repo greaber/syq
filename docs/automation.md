@@ -208,7 +208,7 @@ records.
 |---|---|
 | `action` | `transfer_file`, `create_directory`, `create_symlink`, `create_special`, or `delete` |
 | `dst` | Path relative to the destination container |
-| `src` | Mapping source path, where available; absent for ordinary copies and deletions |
+| `src` | Source path when available for mapping entries and S3 copies, including failed previews. Absent for deletions. |
 | `kind` | `file`, `dir`, `symlink`, or `special`, when known |
 | `disposition` | `succeeded`, `failed`, or `blocked` |
 | `bytes`, `attempts` | Optional transfer information |
