@@ -3182,9 +3182,12 @@ impl WorkerConnector {
         let channels = &self.opts.ssh_channels;
         let first = *channels.busy_since.get_or_init(std::time::Instant::now);
         let conn = conn.filter(|conn| conn.uses_ssh() && !conn.shares_ssh_login())?;
+        // One that tries whether SSH is faster than UDP has its own rules, and
+        // stays on the login that is there.
+        let tries_ssh = conn.replaceable().is_some();
         // One with a small window cannot fill a line that is longer.
         let is_narrow = |capacity: &crate::resources::Capacity| capacity.narrow_ssh_window;
-        if self.opts.capacity.get().is_some_and(is_narrow) || conn.is_dead() {
+        if tries_ssh || self.opts.capacity.get().is_none_or(is_narrow) || conn.is_dead() {
             return None;
         }
         QuietLine::of(*channels.setup.get()?, first.elapsed(), progress)
@@ -4951,6 +4954,7 @@ fn run_transfer(
                         next = connector.after_unopened(unopened, error);
                         continue;
                     }
+                    let setup_elapsed = t0.elapsed();
                     let remote = connector.remote(src.as_mut(), dst.as_mut());
                     let line =
                         connector.quiet_line(remote.as_deref().map(|conn| &**conn), &progress);
@@ -5060,7 +5064,7 @@ fn run_transfer(
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
-                        setup_elapsed: t0.elapsed(),
+                        setup_elapsed,
                         publications: Default::default(),
                         on_shared_login,
                         own_login,

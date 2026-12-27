@@ -4435,7 +4435,7 @@ fn setup_capacity_belongs_only_to_the_configuration_reply() {
 fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
     let mut conn = connection_replaying(&[Response::Ok, Response::Ok, Response::Stats(vec![])]);
-    conn.send_expecting_ok(Request::Shutdown, "first").unwrap();
+    conn.send_expecting_ok(configure(), "first").unwrap();
     conn.send_expecting_ok(configure(), "second").unwrap();
     assert!(matches!(
         conn.call(Request::Shutdown).unwrap(),
@@ -4448,7 +4448,7 @@ fn deferred_replies_are_checked_before_the_next_and_a_failure_sticks() {
         Response::Ok,
         Response::Ok,
     ]);
-    conn.send_expecting_ok(Request::Shutdown, "first").unwrap();
+    conn.send_expecting_ok(configure(), "first").unwrap();
     conn.send_expecting_ok(configure(), "second").unwrap();
     conn.send_expecting_ok(configure(), "third").unwrap();
     for _ in 0..2 {
