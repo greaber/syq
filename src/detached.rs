@@ -196,7 +196,7 @@ pub(crate) fn start(
         Ok((output.status.code(), output.stdout))
     };
     match is_found_again {
-        true => front::start(server, ask),
+        true => front::start("syq", server, ask),
         false => ask().map(front::Started::new),
     }
 }

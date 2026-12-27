@@ -656,28 +656,6 @@ fn a_server_that_only_greets_is_no_success() {
     }
 }
 
-/// With `RequestTTY force`, ssh uses one for everything, and each line ends with two bytes.
-#[test]
-fn answers_can_come_through_a_terminal() {
-    let lab = Lab::new(&["one"]);
-    let mut rename = Command::new("/bin/sh");
-    rename.args(["-c", "mv ssh real && cat > ssh && chmod 700 ssh"]);
-    let mut rename = rename.current_dir(lab.path("bin")).stdin(Stdio::piped());
-    rename = rename.stdout(Stdio::null());
-    let mut rename = rename.spawn().unwrap();
-    let ssh = r#"#!/bin/sh
-said=$(mktemp); "${0%/*}/real" "$@" > "$said"; code=$?
-sed "s/\$/$(printf '\r')/" "$said"; rm "$said"; exit $code
-"#;
-    let mut input = rename.stdin.take().unwrap();
-    input.write_all(ssh.as_bytes()).unwrap();
-    drop(input);
-    assert!(rename.wait().unwrap().success());
-    let job = lab.run("exit 6");
-    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(6));
-    assert_eq!(lab.state(&job), "failed");
-}
-
 /// Not even if the job says nothing more for an hour.
 #[test]
 #[cfg(target_os = "linux")]

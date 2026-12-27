@@ -526,14 +526,13 @@ fn wait_for_more(output: &impl AsRawFd, prints: bool) -> Result<()> {
     }
 }
 
-/// What comes after the line [`HERE`]. Before that can be what a login shell says. If
-/// ssh was told to use a terminal, that ends all lines in its own way.
+/// What comes after the line [`HERE`]. Before that can be what a login shell says. A terminal
+/// on the way would change this and other line breaks. Then this is no answer, as a log must
+/// come as it is.
 fn answer_in(output: &[u8]) -> Option<&[u8]> {
     let mut places = output.windows(HERE.len());
     let at = places.position(|place| place == HERE.as_bytes())?;
-    let rest = &output[at + HERE.len()..];
-    let end = rest.iter().position(|byte| *byte == b'\n')?;
-    Some(&rest[end + 1..])
+    output[at + HERE.len()..].strip_prefix(b"\n")
 }
 
 /// What a server says that was asked to start a job.
@@ -566,7 +565,9 @@ impl Started {
 
 /// Have `server` start a job. `ask` returns the exit status, and what came. The server is
 /// on the list before that, so that the job can be found even if the answer gets lost.
+/// Messages begin with `program`.
 pub(crate) fn start(
+    program: &str,
     server: &str,
     ask: impl FnOnce() -> Result<(Option<i32>, Vec<u8>)>,
 ) -> Result<Started> {
@@ -574,7 +575,7 @@ pub(crate) fn start(
         // As with a home directory that is read-only. The user still gets the name of the job.
         let _ = writeln!(
             io::stderr(),
-            "{server} is not on the list of servers: {error:#}"
+            "{program}: cannot remember {server}, so name it to list its jobs: {error:#}"
         );
     }
     let started = Started::new(ask()?);
@@ -626,12 +627,11 @@ impl Remembered {
 
 /// This makes a new file every time, so that nobody forgets the server who looked before.
 fn remember(server: &str, has_answered: bool) -> Result<()> {
-    let change = change(|now| {
+    change(|now| {
         let known = now.servers.entry(server.to_owned()).or_default();
         *known |= has_answered;
         now.file = None;
-    });
-    change.context("remember the server")
+    })
 }
 
 /// Several can do that at once, and nobody ever sees half of the list.

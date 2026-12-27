@@ -280,3 +280,57 @@ fn a_copy_that_its_destination_runs_is_named_after_that() {
         "{list}"
     );
 }
+
+/// It only makes the list shorter to type.
+#[test]
+fn a_detached_copy_starts_if_its_server_cannot_be_remembered() {
+    let servers = Servers::new();
+    write(&servers.t.path("src"), b"contents");
+    // Nothing can be written there, as a file is in the way.
+    write(&servers.t.path("home/.local"), b"");
+    // Without `--rsh`, it is remembered.
+    let bin = servers.t.path("remote-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let ssh = "#!/bin/sh\nfor line; do :; done\nexec \"$FAKE_RSH\" host \"$line\"\n";
+    executable(&bin.join("ssh"), ssh.as_bytes());
+    let run = |args: &[&str]| {
+        let mut command = servers.syq(args);
+        let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+        let mut plain = Command::new(env!("CARGO_BIN_EXE_syq"));
+        plain.arg(&args[0]).args(&args[3..]);
+        let path = std::env::var("PATH").unwrap();
+        for (name, value) in command.get_envs() {
+            plain.env(name, value.unwrap());
+        }
+        plain.env("PATH", format!("{}:{path}", bin.display()));
+        plain.env("FAKE_RSH", &servers.rsh);
+        command = plain;
+        command.run().unwrap()
+    };
+    let (from, to) = (servers.t.s("src"), servers.t.s("dst"));
+    let output = run(&[
+        "cp",
+        "-q",
+        "--no-tcp",
+        "--detach",
+        "--peer-auth",
+        "own-credentials",
+        "--from",
+        "hostA",
+        "--src",
+        &from,
+        "--to",
+        "hostB",
+        "--as",
+        &to,
+    ]);
+    assert_output_ok(&output);
+    let errors = stderr_of(&output);
+    assert!(
+        errors.contains("syq: cannot remember hostA, so name it"),
+        "{errors}"
+    );
+    let job = text(&output);
+    assert_output_ok(&servers.jobs(&["wait", &job]));
+    assert!(read(&servers.t.path("dst")) == b"contents");
+}
