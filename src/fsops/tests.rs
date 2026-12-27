@@ -12390,7 +12390,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
-                copy_id: [7; 16],
+                copy_id: another_copy(),
                 flags: flags::TIMES | flags::MODE,
                 precise_mtime: true,
                 files: sent
@@ -12473,6 +12473,14 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
     assert_eq!(run(&[other], &all[..1], &[0], gone), (vec![], false));
 }
 
+/// The ID of a copy that was not there before. A receiver takes the same small
+/// files of the same copy in the same directory for ones that are sent again, and
+/// a new directory can have the inode number of one that was removed.
+fn another_copy() -> CopyId {
+    static COPIES: AtomicU64 = AtomicU64::new(1);
+    u128::from(COPIES.fetch_add(1, Relaxed)).to_le_bytes()
+}
+
 /// A directory that the sender would first close to others, or give to another
 /// group, gets no contents before that. One that it changes in another way gets
 /// that change at the end.
@@ -12514,7 +12522,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
-                copy_id: [7; 16],
+                copy_id: another_copy(),
                 flags: flags::TIMES,
                 precise_mtime: true,
                 files: vec![FileAhead {
