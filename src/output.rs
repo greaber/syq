@@ -409,6 +409,7 @@ pub(crate) fn exit_on_error(error: &anyhow::Error, code: i32, context: &str) -> 
         exit(i32::from(STDOUT_FAILED.load(Relaxed)));
     }
     emit_diagnostic(format_args!("{context}: {error:#}"));
+    crate::open_files::explain(error);
     exit(code)
 }
 

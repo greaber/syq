@@ -148,9 +148,9 @@ their parts share the `s3-requests` ceiling, even across two services.
 
 ## When resources are scarce
 
-The open-file limit at either endpoint can reduce the automatic worker
-count. Syq reports when this happens unless you pass `--quiet`.
-On Linux, available memory and visible cgroup v2 limits on memory, processes
+A low [open-file limit](#raise-the-open-file-limit) on either machine can
+reduce the automatic worker count. Syq reports when this happens unless you
+pass `--quiet`. On Linux, available memory and visible cgroup v2 limits on memory, processes
 and threads can also reduce the count.
 
 When memory is tight, automatic filesystem copies can keep less data in
@@ -163,3 +163,50 @@ disk writes can exhaust the receiver's memory allowance even when syq
 itself uses little memory. The copy may pause while writes catch up, even
 with fixed settings. Waiting for writes can delay completion on slow
 storage and doesn't guarantee that data will survive a power failure.
+
+## Raise the open-file limit
+
+Each program has a limit on how many files and connections it can have open.
+If it is low, syq uses fewer workers, and a copy can stop with
+`Too many open files`. `syq doctor` shows the limit on the machine you run it
+on, so check both machines of a copy.
+
+There are two limits. Syq raises the soft limit, often 1024, by itself. You
+only have to act if the hard limit is low too: `ulimit -Hn` shows it. 65536 is
+plenty.
+
+On Linux and macOS, `ulimit -n 1024` in a shell startup file such as
+`~/.bashrc` lowers both limits, except in zsh. Remove it, or use
+`ulimit -Sn 1024`, which leaves the hard limit alone. On Linux, a low hard limit
+can also come from where the session started:
+
+- **Logins:** as root, add a line for the user to `/etc/security/limits.conf`,
+  which most distributions apply at login. A file in `/etc/security/limits.d`
+  can override it.
+
+  ```text
+  alice  hard  nofile  65536
+  ```
+
+  Keep your session open until a new login works. A limit that the system
+  can't grant, such as one above `fs.nr_open`, can prevent logins.
+
+  On most distributions, this also holds for programs started from a desktop,
+  once you have restarted the machine. If it doesn't, look for
+  `DefaultLimitNOFILE=` in `/etc/systemd/user.conf` and
+  `/etc/systemd/system.conf`.
+- **systemd services:** use `systemctl edit NAME` to set
+  `LimitNOFILE=1024:65536` in the `[Service]` section, and restart the service.
+- **Containers:** create the container with `--ulimit nofile=1024:65536`. An
+  existing one keeps its limit when it restarts.
+
+A running `tmux` or `screen` keeps the old limit.
+
+On macOS, the system caps each program at `kern.maxfilesperproc`, even if the
+hard limit is `unlimited`. That is usually enough.
+
+Linux can also limit how many files all programs together have open. If that
+is the problem, the error says `Too many open files in system`. As root, raise
+`fs.file-max` with `sysctl`. The same error can come from
+`fs.pipe-user-pages-hard`, if someone has set that limit on the memory of a
+user's pipes.

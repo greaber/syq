@@ -1895,6 +1895,151 @@ fn save_first_relay_part(ends: &Ends, mapping: &str) {
     ends.clear_logs();
 }
 
+fn replace_big_with_marker(ends: &Ends) {
+    let old = ends
+        .source
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&("data".into(), "tree/big".into()));
+    assert!(old.is_some());
+    ends.source.put("data", "tree/big/", b"");
+}
+
+#[test]
+fn a_marker_supersedes_an_unfinished_upload_even_when_the_mapping_omits_size() {
+    let big = big();
+    // A small plan, a copy already streaming, a suppressed marker and a
+    // copy that lists first must all find the old file's pair of keys.
+    for (markers, window, filtered) in [
+        ("all", "8", false),
+        ("all", "1", false),
+        ("none", "8", false),
+        ("empty", "8", false),
+        ("all", "8", true),
+        ("empty", "8", true),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let ends = Ends::new(
+            Route::Relay,
+            temp.path(),
+            &[
+                ("data", "tree/big", &big, &[]),
+                ("data", "tree/a", b"a", &[]),
+            ],
+            &[],
+        );
+        let mapping =
+            entry("big", "renamed", serde_json::json!({})) + &line("a", serde_json::json!({}));
+        let copy = |lines: &str, extra: &[&str]| {
+            std::fs::write(temp.path().join("mapping.ndjson"), lines).unwrap();
+            ends.copy(
+                Some("mapping.ndjson"),
+                &["--performance-tuning=s3-part-size=5M"],
+            )
+            .arg(format!("--s3-directory-markers={markers}"))
+            .args(filtered.then_some("--copy-if=src.kind = \"file\""))
+            .args(extra)
+            .env(WINDOW, window)
+            .env("SYQ_TEST_S3_RELAY_MEMORY", resume::PART.to_string())
+            .capture_output()
+            .unwrap()
+        };
+        ends.destination.faults.lock().unwrap().throttle_part = Some(2);
+        let output = copy(&mapping, &[]);
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+        ends.destination.faults.lock().unwrap().throttle_part = None;
+        replace_big_with_marker(&ends);
+        ends.clear_logs();
+
+        if window == "8" {
+            // A later collision invalidates the plan before any changes.
+            let invalid = mapping.clone() + &entry("a", "a/child", serde_json::json!({}));
+            let output = copy(&invalid, &[]);
+            assert!(!output.status.success());
+            assert!(!ends.destination.log().iter().any(Request::writes));
+        }
+        let preview = copy(&mapping, &["--dry-run"]);
+        assert!(preview.status.success(), "{}", output_text(&preview));
+        assert!(!ends.destination.log().iter().any(Request::writes));
+        assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+
+        let output = copy(&mapping, &[]);
+        assert!(output.status.success(), "{}", output_text(&output));
+        assert_eq!(planned_as_it_read(&output), markers != "empty");
+        assert_eq!(
+            ends.destination.object("backup", "tree/renamed/").is_some(),
+            markers != "none" && !filtered
+        );
+        let state = ends.destination.state.lock().unwrap();
+        assert_eq!(
+            state.aborted,
+            ["tree/renamed"],
+            "{markers} window={window} filtered={filtered}"
+        );
+        assert!(state.uploads.is_empty());
+        assert!(databases(temp.path()).is_empty());
+    }
+}
+
+#[test]
+fn a_refused_destination_listing_keeps_the_upload_of_a_file_that_became_a_marker() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let ends = Ends::new(
+        Route::Relay,
+        temp.path(),
+        &[
+            ("data", "tree/big", &big, &[]),
+            ("data", "tree/a", b"a", &[]),
+        ],
+        &[],
+    );
+    // Two jobs require a destination listing before either can start.
+    let mapping = line("big", serde_json::json!({})) + &sized("a", 1);
+    save_first_relay_part(&ends, &mapping);
+    replace_big_with_marker(&ends);
+    ends.destination.faults.lock().unwrap().deny_listing = true;
+    let output = relay_one_part_at_a_time(&ends, &mapping);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let requests = ends.destination.log();
+    assert!(requests.iter().any(|r| r.query.contains_key("list-type")));
+    assert!(!requests.iter().any(Request::writes));
+    assert_eq!(ends.destination.state.lock().unwrap().uploads.len(), 1);
+}
+
+#[test]
+fn a_declared_file_that_became_a_marker_discards_only_its_own_upload() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let ends = Ends::new(
+        Route::Relay,
+        temp.path(),
+        &[
+            ("data", "tree/big", &big, &[]),
+            ("data", "tree/other/", b"", &[]),
+        ],
+        &[],
+    );
+    let file = |src| entry(src, "renamed", serde_json::json!({"kind": "file"}));
+    save_first_relay_part(&ends, &file("big"));
+    replace_big_with_marker(&ends);
+
+    // The mapping filename and destination are the same in both retries.
+    // Only the original source may retire the upload.
+    for src in ["other", "big"] {
+        let output = relay_one_part_at_a_time(&ends, &file(src));
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        assert!(ends.copied().is_empty());
+        let state = ends.destination.state.lock().unwrap();
+        assert_eq!(state.uploads.len(), usize::from(src == "other"));
+        assert_eq!(state.aborted.len(), usize::from(src == "big"));
+    }
+    assert!(databases(temp.path()).is_empty());
+}
+
 #[test]
 fn a_checked_relay_discards_an_unfinished_upload_when_the_file_becomes_a_link() {
     let big = big();

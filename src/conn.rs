@@ -3436,6 +3436,11 @@ impl RemoteSpec {
         crate::cli::endpoint_label(self.user.as_deref(), &self.host, self.port)
     }
 
+    /// The name of its machine, or `None` for the one this process runs on.
+    pub(crate) fn machine(&self) -> Option<String> {
+        (!self.local_process).then(|| self.label())
+    }
+
     pub fn diagnostics(&self) -> RemoteDiagnostics {
         self.diagnostics.lock().unwrap().clone()
     }
@@ -3473,6 +3478,9 @@ impl RemoteSpec {
     }
 
     fn record_peer(&self, conn: &RemoteConn) {
+        if !self.local_process {
+            crate::open_files::uses_another_machine();
+        }
         if let Some(peer) = &conn.peer {
             let mut diagnostics = self.diagnostics.lock().unwrap();
             let mut peer = peer.clone();

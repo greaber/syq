@@ -875,6 +875,26 @@ impl Engine {
         self.checkpoints.get().filter(|_| *left)
     }
 
+    /// A mapped file may have become a directory. Its upload used the
+    /// source and destination keys without trailing slashes. Keep only
+    /// possible matches until the plan is ready, even if it omits the
+    /// marker itself. `forget_relay` checks both keys before aborting.
+    pub(super) async fn former_file_upload(
+        &self,
+        marker: &str,
+        path: &str,
+    ) -> Option<(String, String)> {
+        if !self.options.route.is_relay() {
+            return None;
+        }
+        let key = marker.strip_suffix('/')?;
+        self.earlier_checkpoints()
+            .await?
+            .left
+            .contains(path)
+            .then(|| (key.to_owned(), path.to_owned()))
+    }
+
     /// Close the copy's checkpoints, if it opened any.
     pub(super) fn close_checkpoints(&self) {
         if let Some(checkpoints) = self.checkpoints.get() {

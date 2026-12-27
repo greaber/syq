@@ -141,6 +141,8 @@ pub(crate) struct StreamCopy {
     pub(crate) plan: Option<crate::descriptor_copy::Plan>,
     pub(crate) http_source: Option<crate::http_source::Plan>,
     pub(crate) mapping_fd: Option<i32>,
+    /// The directory the pathname phase of a mixed mapping actually used.
+    pub(crate) pathname_directory: Option<Arc<std::sync::OnceLock<(u64, u64)>>>,
     pub(crate) concurrency: Option<usize>,
     pub(crate) preserve_times: bool,
 }
