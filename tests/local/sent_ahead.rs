@@ -999,8 +999,9 @@ fn an_upload_that_deletes_looks_only_once() {
         (&["link->sub", "sub/dangling->nowhere"], false, 1),
         (&["again=kept", "sub/other=more/b"], false, 1),
         (&[partial, "sub/extra"], false, 1),
+        (&["many*300", "extra"], false, 1),
         // Too many to send along.
-        (&["many*300", "extra"], true, 1),
+        (&["many*600", "extra"], true, 1),
     ]
     .into_iter()
     .enumerate()
@@ -1099,44 +1100,7 @@ fn an_upload_that_deletes_looks_only_once() {
     }
 }
 
-/// Nothing is looked for in a destination that the copy has created. That also holds
-/// if its files are too large to go along.
-#[test]
-fn nothing_is_there_to_delete_in_a_new_directory() {
-    let t = Tmp::new();
-    change(&t, "src/sub/file", &prng(300_000, 77), 1_600_000_000);
-    set_mtime(&t.path("src/sub"), 1_600_000_000);
-    set_mtime(&t.path("src"), 1_600_000_000);
-    for (index, (source, target, looks, removes)) in [
-        ("src/", "missing/", false, false),
-        ("src", "missing/", false, false),
-        ("src", "", true, false),
-        ("src/", "", true, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let base = format!("dst-{index}");
-        write(&t.path(&format!("{base}/other")), b"other");
-        let target = format!("{base}/{target}");
-        let destination = format!("host:{}", t.s(&target));
-        let args = ["rsync", "-a", "--delete", &t.s(source), &destination];
-        let (output, _) = push(&t, &args, &[]);
-        assert_output_ok(&output);
-        let requests = fs::read_to_string(t.path("requests")).unwrap();
-        let stats = requests.lines().filter(|line| line.starts_with("stat "));
-        assert_eq!(stats.count() > 0, looks, "{source} {target}: {requests}");
-        assert_eq!(t.path(&format!("{base}/other")).exists(), !removes);
-        let copied = match source.ends_with('/') {
-            true => target,
-            false => format!("{target}src"),
-        };
-        assert_same(&t, "src", &copied, true);
-    }
-}
-
-/// Deletions need a look at everything, also at a directory that is only thought to
-/// be new.
+/// Deletions need a look at everything, also at what the copy itself has created.
 #[test]
 fn nothing_is_deleted_if_a_new_directory_cannot_be_listed() {
     let t = Tmp::new();
@@ -1145,13 +1109,15 @@ fn nothing_is_deleted_if_a_new_directory_cannot_be_listed() {
     }
     write(&t.path("there/a/old"), b"old");
     let sources = ["src/a", "src/b"].map(|path| t.s(path));
-    let there = t.s("there");
-    let args = ["cp", &sources[0], &sources[1], "--prune", "--into", &there];
-    // The owner may write into a new directory, and not read it.
-    let env = [("FAKE_REMOTE_UMASK", "0422")];
-    let (output, _) = push(&t, &args, &env);
-    assert_eq!(output.status.code(), Some(23), "{output:?}");
-    assert!(stderr_of(&output).contains("skipping deletions"));
+    for target in ["there", "new"] {
+        let into = t.s(target);
+        let args = ["cp", &sources[0], &sources[1], "--prune", "--into", &into];
+        // The owner may write into a new directory, and not read it.
+        let env = [("FAKE_REMOTE_UMASK", "0422")];
+        let (output, _) = push(&t, &args, &env);
+        assert_eq!(output.status.code(), Some(23), "{target}: {output:?}");
+        assert!(stderr_of(&output).contains("skipping deletions"));
+    }
     assert!(t.path("there/a/old").exists());
 }
 

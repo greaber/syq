@@ -2672,17 +2672,6 @@ impl Planner<'_> {
         // Jobs already own the source spelling needed by workers. Deletion
         // alone still needs the destination claims.
         self.created_dirs = std::collections::HashSet::new();
-        // There is nothing to delete in a destination that this copy created. Only
-        // then is its identity known, as another program can have been faster.
-        let is_new = self.destination_root_known_missing
-            && self.use_operator_anchor
-            && matches!(
-                self.mutation_root_condition,
-                TargetCondition::Matches { .. }
-            );
-        if is_new {
-            self.delete_roots = Vec::new();
-        }
         self.missing_dirs = std::collections::HashSet::new();
         self.blocked_directory_paths = std::collections::HashSet::new();
         // Dry-run traces need every directory identity. Live copies only need
@@ -7139,10 +7128,9 @@ impl Planner<'_> {
                                 | Response::EndpointError(_))
                         )
                     };
-                    let mut rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    let rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    let mut rest = rest.chain(behind);
                     let in_step = refused && rest.all(unapplied);
-                    let in_step =
-                        in_step && behind.is_none_or(|reply| self.dst.take_reply(reply).is_ok());
                     if !in_step && !self.dst.is_dead() {
                         self.dst.abandon();
                     }

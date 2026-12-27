@@ -28,10 +28,10 @@
 use super::*;
 use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
 
-/// About what the entries that are listed for a copy that prunes take at most, so
-/// that TCP sends them before it waits for an answer, and what one takes besides
-/// its name.
-const LISTED_BYTES: usize = 12 << 10;
+/// About what the entries that are listed for a copy that prunes take at most, and
+/// what one takes besides its name. The sender would ask for the same otherwise, so
+/// this only limits what is read in vain because it is too much.
+const LISTED_BYTES: usize = 128 << 10;
 const LISTED_ENTRY_BYTES: usize = 40;
 
 /// The directories of a copy, before anything was done ahead.
@@ -348,10 +348,7 @@ impl FsOps {
             && last.iter().all(searchable)
         {
             if ahead.prunes {
-                done.listed = match created {
-                    Some(_) => Some(ListedAhead::Nothing),
-                    None => self.list_ahead(names, &paths),
-                };
+                done.listed = self.list_ahead(names, &paths);
             }
             if !ahead.prunes || matches!(done.listed, Some(ListedAhead::Nothing)) {
                 done.directories = self.finish_ahead(&directories, &last);
@@ -501,12 +498,13 @@ impl FsOps {
             held.entry(parent).or_default().insert(name);
         }
         let nothing = HashSet::new();
+        let most_listed = LISTED_BYTES / LISTED_ENTRY_BYTES;
         let (mut all, mut unknown) = (0, false);
         for path in directories {
             let known = held.get(&path[..]).unwrap_or(&nothing);
             let directory = root.open_directory(&RelativePath::new(path)?)?;
             // More than that need not be read.
-            let most = known.len().max(LISTED_BYTES / LISTED_ENTRY_BYTES);
+            let most = known.len().max(most_listed);
             let listing = root.start_listing(&directory, most + 1)?;
             if !listing.is_finished() {
                 return Ok(None);
@@ -514,9 +512,11 @@ impl FsOps {
             let found = root.finish_listing(listing)?;
             all += found.len();
             unknown |= !found.iter().all(|entry| known.contains(&entry.name[..]));
+            if unknown && all > most_listed {
+                return Ok(None);
+            }
         }
-        let too_many = unknown && all > LISTED_BYTES / LISTED_ENTRY_BYTES;
-        Ok((!too_many).then_some(unknown))
+        Ok(Some(unknown))
     }
 
     fn finish_ahead(
