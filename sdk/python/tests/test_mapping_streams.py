@@ -387,6 +387,45 @@ for i in range(12):
                 self.assertEqual((moved / "ordinary").read_bytes(), b"ordinary")
                 self.assertEqual((moved / "nested/item").read_bytes(), b"payload")
 
+    def test_mixed_preview_and_upload_treat_tilde_as_a_directory_name(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "data").write_bytes(b"ordinary")
+        home = self.root / "home"
+        home.mkdir()
+        (home / "first").write_bytes(b"home")
+        literal = self.root / "~"
+        literal.mkdir()
+        (literal / "second").write_bytes(b"keep")
+        client = syq.Client(executable=self.binary, process_cwd=self.root,
+                            env=dict(self.env, HOME=str(home)), timeout=10)
+        for name, skipped in (("first", 0), ("second", 1)):
+            entries = [
+                syq.MappingEntry("data", f"ordinary-{name}"),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"new")), f"~/{name}"),
+            ]
+            for preview in (True, False):
+                with self.subTest(name=name, preview=preview):
+                    result = client.cp(mapping=entries, cwd=source, into=".", if_exists="keep",
+                                       stream_concurrency=1, dry_run=preview)
+                    self.assertEqual(result.files_excluded, skipped)
+        self.assertEqual((literal / "first").read_bytes(), b"new")
+        self.assertEqual((literal / "second").read_bytes(), b"keep")
+        self.assertEqual((home / "first").read_bytes(), b"home")
+        self.assertFalse((home / "second").exists())
+
+    def test_mixed_preview_can_name_a_missing_directory_with_a_trailing_dot(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "new"
+        result = self.client.cp(mapping=[
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry(syq.StreamSource(lambda out: self.fail("producer ran")), "item"),
+        ], cwd=source, into_new=f"{destination}/.", dry_run=True)
+        self.assertEqual(result.files_transferred, 2)
+        self.assertFalse(destination.exists())
+
     def test_mixed_upload_follows_only_requested_parent_links(self):
         source = self.root / "input"
         source.mkdir()
