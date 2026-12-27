@@ -12409,7 +12409,11 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 }],
                 finish: true,
                 several: false,
-                existence: Default::default(),
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12546,7 +12550,11 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
                     .collect(),
                 finish: false,
                 several,
-                existence: Default::default(),
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12623,7 +12631,11 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 }],
                 finish,
                 several: false,
-                existence: Default::default(),
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {

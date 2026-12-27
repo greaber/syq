@@ -220,12 +220,7 @@ impl FsOps {
         if !filesystem.takes_files_ahead() || names.files.len() != names.others.len() {
             return None;
         }
-        let is_refused = match ahead.existence {
-            crate::cli::Existence::Any => false,
-            crate::cli::Existence::New => root.is_some(),
-            crate::cli::Existence::Existing => root.is_none(),
-        };
-        if is_refused {
+        if !ahead.goes_on.with(root) {
             return None;
         }
         let created = match &selected.created {

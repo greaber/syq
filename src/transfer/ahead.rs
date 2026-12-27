@@ -15,7 +15,9 @@
 
 use super::*;
 use crate::fsops::ahead::Directories;
-use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+use crate::proto::{
+    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, SentAhead,
+};
 use std::collections::HashMap;
 
 /// The most files that one worker would send over the control connection.
@@ -171,7 +173,7 @@ impl Chosen {
         src: &mut dyn Conn,
         sources: &[RegisteredSourceRoot],
         opts: &Opts,
-        existence: Existence,
+        goes_on: GoesOn,
     ) -> Result<Option<SentAhead>> {
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
@@ -221,7 +223,7 @@ impl Chosen {
             directories: self.directories,
             finish: self.finish,
             several: sources.len() > 1,
-            existence,
+            goes_on,
         }))
     }
 }

@@ -560,6 +560,10 @@ fn a_copy_onto_something_else_is_refused_as_ever() {
     for (sources, options, target) in [
         ("one two", "rsync -a", "file"),
         ("one two", "rsync -a", "file/"),
+        ("one one", "rsync -a", "file"),
+        ("one one", "rsync -a", "file/"),
+        ("tree tree", "rsync -a", "file"),
+        ("tree/ tree/", "rsync -a", "file"),
         ("tree one", "rsync -a", "file"),
         ("tree", "rsync -a", "file"),
         ("one", "rsync -a", "file/beneath"),
@@ -638,12 +642,21 @@ fn a_source_that_goes_away_leaves_no_new_directory() {
         ("SYQ_TEST_READ_AHEAD_READY_FILE", &ready[..]),
         ("SYQ_TEST_READ_AHEAD_CONTINUE_FILE", &proceed[..]),
     ];
-    for option in ["--into-new", "--into"] {
-        change(&t, "src/one", b"one", 1_600_000_000);
+    // Not enough to read a larger one ahead.
+    let large = prng(300_000, 90);
+    for (count, option, contents) in [
+        (2, "--into-new", &b"one"[..]),
+        (2, "--into", b"one"),
+        (2, "--into-new", &large),
+        (1, "--into-new", b"one"),
+    ] {
+        change(&t, "src/one", contents, 1_600_000_000);
         for file in [&ready, &proceed] {
             let _ = fs::remove_file(file);
         }
-        let args = ["cp", &*sources[0], &*sources[1], option, &*dst];
+        let named = sources[..count].iter().map(String::as_str);
+        let args = std::iter::once("cp").chain(named).chain([option, &dst]);
+        let args: Vec<_> = args.collect();
         let (output, log) = std::thread::scope(|scope| {
             let copy = scope.spawn(|| push(&t, &args, &hold));
             wait_for(

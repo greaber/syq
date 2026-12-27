@@ -2914,8 +2914,26 @@ pub(crate) struct SentAhead {
     /// The names are those of several sources, each with one of its own in the
     /// destination. None of them may find what another one has put there.
     pub several: bool,
-    /// Whether the copy is refused if something is at the root, or if nothing is.
-    pub existence: crate::cli::Existence,
+    pub goes_on: GoesOn,
+}
+
+/// Whether the sender goes on with the copy if there is nothing at the root, a
+/// directory or something else. Where it does not, nothing may be done ahead.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub(crate) struct GoesOn {
+    pub missing: bool,
+    pub directory: bool,
+    pub other: bool,
+}
+
+impl GoesOn {
+    pub(crate) fn with(self, root: Option<&Entry>) -> bool {
+        match root.map(|root| root.kind) {
+            None => self.missing,
+            Some(Kind::Dir) => self.directory,
+            Some(_) => self.other,
+        }
+    }
 }
 
 /// The contents of one of the others.

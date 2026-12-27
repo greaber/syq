@@ -5611,6 +5611,8 @@ fn run_transfer(
     };
     let mut foreseen = None;
     let mut root_before = None;
+    // Whether one of them could not be read any more.
+    let lost_source = std::cell::Cell::new(false);
     // Sources that are copied entirely. Where a file goes that `rsync` copies can
     // depend on what is at the destination. The receiver is told no names for a
     // copy that will not take place, or that leaves some of them out.
@@ -5717,13 +5719,29 @@ fn run_transfer(
                 ahead: offer,
             },
         )?;
-        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, existence));
-        let Ok(ahead) = ahead.transpose() else {
+        let goes_on = |found| {
+            let how = (multiple_source_operands, missing_is_dir);
+            goes_into(&args, (dst, &operator_dst_root), found, how).is_ok()
+        };
+        let goes_on = crate::proto::GoesOn {
+            missing: goes_on(None),
+            directory: goes_on(Some(Kind::Dir)),
+            other: goes_on(Some(Kind::File)),
+        };
+        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, goes_on));
+        let ahead = ahead.transpose().and_then(|ahead| {
+            // Not all are read.
+            if is_new && several {
+                confirm_sources(src_ctl, srcs, roots, &args, true)?;
+            }
+            Ok(ahead.flatten())
+        });
+        let Ok(ahead) = ahead else {
             // Look at them again before the destination is created for them.
+            lost_source.set(true);
             src_ctl.queue_scans(Vec::new(), (&[], false)).ok()?;
             return None;
         };
-        let ahead = ahead.flatten();
         if is_new && ahead.is_none() {
             return None;
         }
@@ -5766,7 +5784,7 @@ fn run_transfer(
             // are read after this one.
             let settings_can_fail =
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
-            let may_change = !args.dry_run
+            let mut may_change = !args.dry_run
                 && offered_directory.is_none()
                 && !settings_can_fail
                 && confirmed.as_ref().is_none_or(Result::is_ok)
@@ -5789,6 +5807,12 @@ fn run_transfer(
             let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
+            if lost_source.get() && confirmed.is_some() {
+                let roots = source_roots.get().expect("source roots registered");
+                let again = confirm_sources(&mut *src_ctl, srcs, roots, &args, !confirms_sources);
+                may_change &= again.is_ok();
+                confirmed = Some(again);
+            }
             // No two of the sources have the same destination if these are known.
             let creates = may_change
                 && (!defer_destination_mutations || names.is_some())
@@ -5964,65 +5988,13 @@ fn run_transfer(
     let mut dst_entry_is_dir = dst_root_entry
         .as_ref()
         .is_some_and(|entry| entry.kind == Kind::Dir);
-    match args.native.target_existence {
-        Existence::Any => {}
-        Existence::New if dst_existed => {
-            return Err(new_target_exists(&display_plan_target(
-                dst, &dst_root, &args,
-            )))
-        }
-        Existence::Existing if !dst_existed => bail!(CopyProblem::Conflict(format!(
-            "target {} does not exist, but the selected placement requires an existing path",
-            display_plan_target(dst, &dst_root, &args)
-        ))),
-        Existence::New | Existence::Existing => {}
-    }
-    let dst_is_dir = match args.native.placement {
-        Placement::Into => {
-            // A restricted receiver that follows a destination symlink shows
-            // the directory it leads to; one that does not, as a receiving
-            // machine, shows the link.
-            if args.native.interface != Interface::Rsync
-                && args.follows_native_destination_paths()
-                && args.receiver.restricted_grant.is_some()
-                && dst_root_entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == Kind::Symlink)
-            {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into destination {} is a symlink, and this receiver does not follow destination symlinks; name the directory the link points to",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            if args.native.interface != Interface::Rsync
-                && !args.follows_native_destination_paths()
-                && dst_root_entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == Kind::Symlink)
-            {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into destination {} is a symlink; pass --follow-dst (or --follow) to resolve destination symlinks",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            if dst_existed && !dst_entry_is_dir {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into target {} exists but is not a directory",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            true
-        }
-        Placement::As => false,
-        Placement::Rsync => match &dst_root_entry {
-            Some(e) if e.kind == Kind::Dir => true,
-            Some(_) if multiple_source_operands => {
-                bail!("destination must be a directory when copying multiple sources")
-            }
-            Some(_) => false,
-            None => missing_is_dir,
-        },
-    };
+    let found = dst_root_entry.as_ref().map(|entry| entry.kind);
+    let dst_is_dir = goes_into(
+        &args,
+        (dst, &dst_root),
+        found,
+        (multiple_source_operands, missing_is_dir),
+    )?;
     // Whether a source fills the destination directory itself, as a contents
     // copy does. If not, it is only the directory the copy goes into, as is
     // the parent of an `--as` target; only `all` widens that directory.
@@ -6038,25 +6010,6 @@ fn run_transfer(
     };
     if let Some(outer) = outer_directory {
         let _ = opts.outer_directory.set(outer);
-    }
-    if args.native.placement == Placement::Into
-        && args.native.target_existence == Existence::Existing
-        && !dst_entry_is_dir
-    {
-        bail!(
-            "--into-existing target {} is not an existing directory",
-            display_plan_target(dst, &dst_root, &args)
-        );
-    }
-    if args.files_from.is_some() {
-        if let Some(e) = dst_root_entry.as_ref().filter(|e| e.kind != Kind::Dir) {
-            bail!(
-                "{} needs a directory destination; {} is a {:?}",
-                if args.relative { "-R" } else { "--files-from" },
-                display_plan_target(dst, &dst_root, &args),
-                e.kind
-            );
-        }
     }
     // A missing --into target is created only after this, wherever that is.
     let roots = source_roots.get().expect("source roots registered");
@@ -8931,6 +8884,66 @@ fn check_native_sources(
     } else {
         Err(named_symlink_sources_error(&links, sources.len()))
     }
+}
+
+/// Whether the copy goes into the directory `dst_root`, rather than to that name,
+/// with this `found` there. An error if it is refused then. All such refusals are
+/// here, so that a receiver can be told of them in advance (`GoesOn`).
+fn goes_into(
+    args: &Args,
+    (dst, dst_root): (&Location, &[u8]),
+    found: Option<Kind>,
+    (multiple_source_operands, missing_is_dir): (bool, bool),
+) -> Result<bool> {
+    let shown = || display_plan_target(dst, dst_root, args);
+    match args.native.target_existence {
+        Existence::New if found.is_some() => return Err(new_target_exists(&shown())),
+        Existence::Existing if found.is_none() => bail!(CopyProblem::Conflict(format!(
+            "target {} does not exist, but the selected placement requires an existing path",
+            shown()
+        ))),
+        Existence::Any | Existence::New | Existence::Existing => {}
+    }
+    let native = args.native.interface != Interface::Rsync;
+    let follows = args.follows_native_destination_paths();
+    let restricted = args.receiver.restricted_grant.is_some();
+    let into = match (args.native.placement, found) {
+        // A restricted receiver that follows a destination symlink shows the
+        // directory it leads to; one that does not, as a receiving machine,
+        // shows the link.
+        (Placement::Into, Some(Kind::Symlink)) if native && follows && restricted => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into destination {} is a symlink, and this receiver does not follow destination symlinks; name the directory the link points to",
+                shown()
+            )))
+        }
+        (Placement::Into, Some(Kind::Symlink)) if native && !follows => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into destination {} is a symlink; pass --follow-dst (or --follow) to resolve destination symlinks",
+                shown()
+            )))
+        }
+        (Placement::Into, Some(kind)) if kind != Kind::Dir => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into target {} exists but is not a directory",
+                shown()
+            )))
+        }
+        (Placement::Into, _) | (Placement::Rsync, Some(Kind::Dir)) => true,
+        (Placement::Rsync, Some(_)) if multiple_source_operands => {
+            bail!("destination must be a directory when copying multiple sources")
+        }
+        (Placement::Rsync, None) => missing_is_dir,
+        (Placement::Rsync, Some(_)) | (Placement::As, _) => false,
+    };
+    if let Some(kind) = found.filter(|kind| *kind != Kind::Dir && args.files_from.is_some()) {
+        bail!(
+            "{} needs a directory destination; {} is a {kind:?}",
+            if args.relative { "-R" } else { "--files-from" },
+            shown(),
+        );
+    }
+    Ok(into)
 }
 
 /// Check that every source still exists. With `only_that`, leave whatever else is
