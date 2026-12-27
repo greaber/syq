@@ -8056,7 +8056,9 @@ impl Planner<'_> {
         let mut in_flight = std::collections::VecDeque::new();
         if !aborted {
             // It is one request then.
-            let early = behind_files.or_else(|| self.applied_ahead(&d));
+            let is_one = !d.is_empty() && directory_metadata_batch_len(&d) == d.len();
+            let ahead = || self.applied_ahead(&d).filter(|_| is_one);
+            let early = behind_files.or_else(ahead);
             if let Some(response) = early {
                 if let Some((directories, _)) = requests.next() {
                     in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));

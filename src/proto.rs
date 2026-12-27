@@ -2892,15 +2892,16 @@ pub(crate) struct FileAhead {
     pub meta: Meta,
 }
 
-/// `Op::SetMeta` for one of the directories.
+/// The final `Op::SetMeta` for one of the directories.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct DirectoryAhead {
     /// Its place among them.
     pub index: u32,
     pub meta: Meta,
-    pub flags: u8,
-    /// For one that this request creates, rather than for one that was there.
-    pub created: bool,
+    /// The flags if it was there. None if the copy then leaves it as it is.
+    pub there: Option<u8>,
+    /// The flags if it is created. None if the sender thinks that it was there.
+    pub new: Option<u8>,
 }
 
 /// What a receiver did with `SentAhead`. The rest it left alone.

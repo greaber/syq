@@ -1877,11 +1877,11 @@ impl FsOps {
             .flatten()
             .all(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700);
         let others = if safe_to_stat_others {
-            let mut entries = self.stat_others(
-                others,
-                directories.iter().zip(&dir_entries),
-                strict_metadata,
-            )?;
+            let mut entries = if strict_metadata {
+                self.prune_lookup(others)?
+            } else {
+                self.stat_many(others, false)
+            };
             if self.preserving_inode_metadata()
                 && !self.capture_plan_entries(others, &mut entries, &mut bytes)
             {
@@ -1895,42 +1895,6 @@ impl FsOps {
             directories: dir_entries,
             others,
         })
-    }
-
-    /// Look up `others`. There is nothing in those of the `directories` that
-    /// are missing.
-    fn stat_others<'a>(
-        &mut self,
-        others: &[PathBytes],
-        directories: impl Iterator<Item = (&'a PathBytes, &'a Option<Entry>)>,
-        strict_metadata: bool,
-    ) -> Result<Vec<Option<Entry>>> {
-        let missing: HashSet<&[u8]> = directories
-            .filter(|(_, entry)| entry.is_none())
-            .map(|(path, _)| path.as_slice())
-            .collect();
-        let mut look_up = |paths: &[PathBytes]| match strict_metadata {
-            true => self.prune_lookup(paths),
-            false => Ok(self.stat_many(paths, false)),
-        };
-        if missing.is_empty() {
-            return look_up(others);
-        }
-        let can_be_there = |path: &[u8]| {
-            let end = path.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
-            !missing.contains(&path[..end])
-        };
-        let (places, paths): (Vec<_>, Vec<_>) = others
-            .iter()
-            .enumerate()
-            .filter(|(_, path)| can_be_there(path))
-            .map(|(place, path)| (place, path.clone()))
-            .unzip();
-        let mut entries = vec![None; others.len()];
-        for (place, entry) in places.into_iter().zip(look_up(&paths)?) {
-            entries[place] = entry;
-        }
-        Ok(entries)
     }
 
     /// The directory a copy to a root found as `entry` writes into, or None

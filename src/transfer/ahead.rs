@@ -31,6 +31,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
+    /// The destination must be new, so all files are needed.
+    pub is_new: bool,
     /// Pruning changes the directories once the files are there.
     pub prunes: bool,
 }
@@ -54,11 +56,17 @@ impl Offer<'_> {
         room: usize,
     ) -> Option<Chosen> {
         let mut directories = self.directories(directories);
+        // If there are too many to say how each would be made, most are there.
+        if directories.len() * DIRECTORY_BYTES > room {
+            directories.retain(|it| it.there.is_some() || it.index == 0);
+        }
         let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
         if !finish {
             // The receiver has to know these before it publishes a file.
             let first = flags::MODE | flags::RECEIVER_MODE | flags::GROUP;
-            directories.retain(|directory| directory.created || directory.flags & first != 0);
+            directories.retain(|directory| {
+                directory.new.is_some() || directory.there.unwrap_or(0) & first != 0
+            });
         }
         let room = room.checked_sub(directories.len() * DIRECTORY_BYTES)?;
         let largest = match self.opts.reuses_blocks() {
@@ -79,9 +87,9 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(|(_, entry)| can_go(entry));
-        let (bytes, each) = match (self.since, is_all) {
-            (Some(_), true) => (self.bytes, 0),
-            (None, false) => (0, FILE_BYTES as u64),
+        let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
+            (true, true) => (self.bytes, 0),
+            (false, false) => (0, FILE_BYTES as u64),
             _ => (room as u64, FILE_BYTES as u64),
         };
         let mut chosen = Vec::new();
@@ -107,33 +115,29 @@ impl Offer<'_> {
         })
     }
 
-    /// The final metadata of the directories as the planner will ask for it, for
-    /// those that are there, and for those that may have to be made. If there was
-    /// a copy before, these have changed since.
+    /// The final metadata of the directories as the planner will ask for it, if
+    /// they are there, and if they have to be made. If there was a copy before,
+    /// only what has changed since can be new, and the root.
     fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
-        let of = |index: usize, created| {
-            let entry = entries[index];
-            let (meta, flags) =
-                planner::final_directory_metadata(self.opts, &entry.path, entry, None, created);
+        let of = |(index, entry): (usize, &&Entry)| {
+            let last = |created| {
+                planner::final_directory_metadata(self.opts, &entry.path, entry, None, created)
+            };
+            let (meta, there) = last(false);
+            let is_kept = self.opts.preserve_existing_directory_metadata || there == 0;
+            let is_new = index == 0 || self.since < Some((entry.ctime, entry.ctime_nsec));
+            // One that is made without owner access takes another mode.
+            let new = Some(last(true)).filter(|(new, _)| is_new && *new == meta);
             DirectoryAhead {
                 index: index as u32,
                 meta,
-                flags,
-                created,
+                there: Some(there).filter(|_| !is_kept),
+                new: new.map(|(_, flags)| flags),
             }
         };
-        let there = match self.opts.preserve_existing_directory_metadata {
-            true => 0,
-            false => entries.len(),
-        };
-        let there = (0..there).map(|index| of(index, false));
-        let there = there.filter(|it| it.flags != 0);
-        let is_new = |index: &usize| {
-            let entry = entries[*index];
-            *index == 0 || self.since < Some((entry.ctime, entry.ctime_nsec))
-        };
-        let new = (0..entries.len()).filter(is_new);
-        there.chain(new.map(|index| of(index, true))).collect()
+        let all = entries.iter().enumerate().map(of);
+        all.filter(|it| it.there.is_some() || it.new.is_some())
+            .collect()
     }
 }
 
@@ -173,7 +177,7 @@ impl Chosen {
                 meta,
             });
         }
-        let makes = self.directories.iter().any(|directory| directory.created);
+        let makes = self.directories.iter().any(|it| it.new.is_some());
         if files.is_empty() && !makes && (self.directories.is_empty() || !self.finish) {
             return None;
         }
@@ -242,18 +246,18 @@ impl Done {
         let files = done.files.into_iter().filter_map(|(index, identity)| {
             Some((names.others.get(index as usize)?.clone(), identity))
         });
-        let applying = directories.applying(ahead).unwrap_or_default();
-        let finished = applying
-            .into_iter()
-            .filter(|(_, last)| last.flags != 0)
+        let last = directories.last(ahead).unwrap_or_default();
+        let made = directories.making(&last).filter(|_| done.made);
+        let last = last.into_iter().filter(|last| last.flags != 0);
+        let finished = last
             .zip(done.directories.into_iter().flatten())
-            .map(|((index, last), result)| {
-                let path = directories.paths[index].clone();
+            .map(|(last, result)| {
+                let path = directories.paths[last.index].clone();
                 (path, (last.meta.clone(), last.flags, result))
             });
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),
-            made: directories.making(ahead).filter(|_| done.made),
+            made,
             directories: finished.collect(),
             files_before,
             times_before,

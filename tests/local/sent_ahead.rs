@@ -407,30 +407,138 @@ fn new_directories_are_made_ahead() {
     mode("src/closed", 0o755);
 }
 
+/// If a directory has to be new, nothing in one that is there is changed.
+#[test]
+fn nothing_goes_ahead_into_a_directory_that_has_to_be_new() {
+    let t = Tmp::new();
+    change(&t, "src/a", b"new", 1_600_000_001);
+    change(&t, "src/sub/b", b"b", 1_600_000_001);
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let contents = ["cp", "--srcs-in", &*src, "--into-new", &*dst];
+    let by_name = ["cp", &*src, "--into-new", &*dst];
+    for args in [&contents[..], &by_name] {
+        for there in [&["a"][..], &["src/a"], &[]] {
+            let _ = fs::remove_dir_all(t.path("dst"));
+            fs::create_dir(t.path("dst")).unwrap();
+            for name in there {
+                change(&t, &format!("dst/{name}"), b"mine", 1_600_000_000);
+            }
+            set_mtime(&t.path("dst"), 1_600_000_000);
+            let (output, log) = push(&t, args, &[]);
+            assert!(!output.status.success(), "{args:?} {there:?}");
+            assert_eq!(log, "", "{args:?} {there:?}");
+            for name in there {
+                assert_eq!(read(&t.path(&format!("dst/{name}"))), b"mine");
+            }
+            let entries = fs::read_dir(t.path("dst")).unwrap().count();
+            assert_eq!(entries, there.len(), "{args:?} {there:?}");
+            let time = fs::metadata(t.path("dst")).unwrap().mtime();
+            assert_eq!(time, 1_600_000_000, "{args:?} {there:?}");
+        }
+        fs::remove_dir_all(t.path("dst")).unwrap();
+        let (output, log) = push(&t, args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(
+            log,
+            "made 1, wrote 2 and finished".replace('1', if args.len() == 5 { "1" } else { "2" })
+        );
+    }
+}
+
+/// A directory that hides its contents gets that mode after those within.
+#[test]
+fn a_new_directory_that_cannot_be_searched_is_finished_later() {
+    let run = |env: &[(&str, &str)]| {
+        let t = Tmp::new();
+        change(&t, "src/a/b/c/file", b"contents", 1_600_000_000);
+        fs::create_dir(t.path("src/shut")).unwrap();
+        let mode = |path: &str, mode| {
+            fs::set_permissions(t.path(path), PermissionsExt::from_mode(mode)).unwrap()
+        };
+        mode("src/shut", 0o600);
+        set_mtime(&t.path("src/a/b"), 1_600_000_000);
+        let (src, dst) = (t.s("src/"), format!("host:{}/", t.s("dst")));
+        let (output, log) = push(&t, &["rsync", "-a", &src, &dst], env);
+        let found = fs::metadata(t.path("dst/shut")).unwrap().mode() & 0o7777;
+        assert_eq!(found, 0o600);
+        assert_eq!(read(&t.path("dst/a/b/c/file")), b"contents");
+        assert_eq!(
+            fs::metadata(t.path("dst/a/b")).unwrap().mtime(),
+            1_600_000_000
+        );
+        for path in ["src/shut", "dst/shut"] {
+            mode(path, 0o700);
+        }
+        (log, output.status.code())
+    };
+    let usual = run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
+    let (log, code) = run(&[]);
+    // Only root can list it.
+    assert_eq!(code, usual.1);
+    assert!(matches!(&*log, "" | "made 4, wrote 1"), "{log}");
+}
+
+/// Files go along even if there are many directories, whether these are there or
+/// not.
+#[test]
+fn files_go_along_with_many_directories() {
+    let t = Tmp::new();
+    for i in 0..250 {
+        fs::create_dir_all(t.path(&format!("src/{i}"))).unwrap();
+    }
+    for i in 0..10 {
+        change(&t, &format!("src/{i}/f"), &prng(100, i), 1_600_000_000);
+    }
+    for (index, args) in [&["cp", "--srcs-in"][..], &["rsync", "-a"]]
+        .iter()
+        .enumerate()
+    {
+        for there in [true, false] {
+            let dst = format!("dst{index}{there}");
+            for i in (0..250).filter(|_| there) {
+                fs::create_dir_all(t.path(&format!("{dst}/{i}"))).unwrap();
+            }
+            let (src, native) = (t.s("src/"), t.s(&dst));
+            let remote = format!("host:{native}/");
+            let ends = match index {
+                0 => vec![&*src, "--into", &*native],
+                _ => vec![&*src, &*remote],
+            };
+            let (output, log) = push(&t, &[args, &ends[..]].concat(), &[]);
+            assert_output_ok(&output);
+            assert!(log.contains("wrote 10"), "{args:?} {there} {log}");
+            assert_same(&t, "src", &dst, index == 1);
+        }
+    }
+}
+
 /// A directory that cannot be made is reported as without that.
 #[test]
 fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
-    let run = |env: &[(&str, &str)]| {
+    let run = |rsync: bool, env: &[(&str, &str)]| {
         let t = Tmp::new();
         for name in ["a", "sub/b", "other/c"] {
             change(&t, &format!("src/{name}"), b"contents", 1_600_000_000);
         }
-        let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s("dst")];
+        let (src, dst) = (t.s("src/"), t.s("dst"));
+        let remote = format!("host:{dst}/");
+        let args = match rsync {
+            false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
+            true => vec!["rsync", "-a", &*src, &*remote],
+        };
         let env = [&[("SYQ_TEST_FAIL_APPLY_ENOSPC", "dst/sub")], env].concat();
         let (output, log) = push(&t, &args, &env);
         let errors = String::from_utf8(output.stderr).unwrap();
         let errors = errors.replace(&t.s(""), "");
-        (
-            log,
-            output.status.code(),
-            errors,
-            t.path("dst/sub").exists(),
-        )
+        let made = t.path("dst/sub").exists();
+        (log, output.status.code(), errors, made)
     };
-    let ahead = run(&[]);
-    assert_eq!(ahead, run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
-    assert_ne!(ahead.1, Some(0));
-    assert!(ahead.2.contains("dst/sub"), "{}", ahead.2);
+    for rsync in [false, true] {
+        let ahead = run(rsync, &[]);
+        assert_eq!(ahead, run(rsync, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+        assert_ne!(ahead.1, Some(0));
+        assert!(ahead.2.contains("dst/sub"), "{}", ahead.2);
+    }
 }
 
 /// Other rules about which files are replaced are for the plan, and so is what

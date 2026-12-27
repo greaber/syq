@@ -5615,8 +5615,6 @@ fn run_transfer(
         if !opts.recursive
             || !opts.takes_whole_sources()
             || check_native_sources(&args, srcs, source_roots.get()?).is_err()
-            // Nothing is there, so this only serves to send something along.
-            || args.native.target_existence == Existence::New && !sends_ahead
             || opts.inode_preservation.any()
             || defer_destination_mutations
             || args.files_from.is_some()
@@ -5631,20 +5629,6 @@ fn run_transfer(
         } else {
             join(&operator_dst_root, &source.basename())
         };
-        // The planner receives a scan in other batches if memory is short,
-        // which it knows once it knows the destination
-        // (`Sched::scan_batches`). Then this one reads less ahead.
-        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
-            let (estimate, room) = local_estimate();
-            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
-        };
-        src_ctl.set_scan_batches(if short {
-            crate::scan::Batching::Remote
-        } else {
-            crate::scan::Batching::Normal
-        });
-        // What a worker compares by blocks before it replaces it.
-        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
         let sends_ahead = sends_ahead
@@ -5667,10 +5651,29 @@ fn run_transfer(
         let sends_ahead = sends_ahead
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        // Nothing is there, so this only serves to send something along.
+        if args.native.target_existence == Existence::New && !sends_ahead {
+            return None;
+        }
+        // The planner receives a scan in other batches if memory is short,
+        // which it knows once it knows the destination
+        // (`Sched::scan_batches`). Then this one reads less ahead.
+        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+            let (estimate, room) = local_estimate();
+            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
+        };
+        src_ctl.set_scan_batches(if short {
+            crate::scan::Batching::Remote
+        } else {
+            crate::scan::Batching::Normal
+        });
+        // What a worker compares by blocks before it replaces it.
+        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
             bytes: control_copy_bytes(false, use_tcp, true),
+            is_new: args.native.target_existence == Existence::New,
             prunes: opts.delete,
         });
         let (mut names, chosen) = foreseen::scan_ahead(

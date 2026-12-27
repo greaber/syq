@@ -9182,6 +9182,9 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            // However busy the machine is.
+            .env("SYQ_TEST_LISTED_READING_MS", "60000")
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
             .run()
             .unwrap();
         assert_output_ok(&output);

@@ -15,7 +15,9 @@
 //!   directory that was there, so that nobody can reach the contents who may not.
 //! - Directories get their final metadata only if every file of the copy then
 //!   looks like its source, and if none that was there needs more than its time:
-//!   the sender can have more to do in it before others may reach it.
+//!   the sender can have more to do in it before others may reach it. Nor do they
+//!   if one of them then hides what is in it from its owner, as the sender
+//!   changes that after those within.
 //!
 //! The reply holds what the lookups found before that, and what was done. The
 //! sender plans with the first, and takes the second for the replies to what it
@@ -62,47 +64,52 @@ impl<'a> Directories<'a> {
         self.found[index].is_none() || self.created && self.paths[index] == self.root
     }
 
-    /// Those of `ahead` that apply, by their place among the directories. None
-    /// if nothing is known about a new one.
-    pub(crate) fn applying<'b>(
-        &self,
-        ahead: &'b [DirectoryAhead],
-    ) -> Option<Vec<(usize, &'b DirectoryAhead)>> {
-        let mut applying = Vec::new();
-        for last in ahead {
-            let index = last.index as usize;
+    /// What `ahead` says for how these are. None if it does not tell about a new
+    /// one.
+    pub(crate) fn last<'b>(&self, ahead: &'b [DirectoryAhead]) -> Option<Vec<Last<'b>>> {
+        let mut last = Vec::new();
+        for DirectoryAhead {
+            index,
+            meta,
+            there,
+            new,
+        } in ahead
+        {
+            let index = *index as usize;
             if index >= self.paths.len() {
                 return None;
             }
-            if last.created == self.is_new(index) {
-                applying.push((index, last));
-            }
+            let is_new = self.is_new(index);
+            let flags = if is_new { new } else { there };
+            last.extend(flags.map(|flags| Last {
+                index,
+                meta,
+                flags,
+                is_new,
+            }));
         }
-        let known = applying.iter().filter(|(_, last)| last.created).count();
+        let known = last.iter().filter(|last| last.is_new).count();
         let new = (0..self.paths.len()).filter(|&index| self.is_new(index));
-        (known == new.count()).then_some(applying)
+        (known == new.count()).then_some(last)
     }
 
     /// What the sender would request before it copies something to the new ones
     /// (`Planner::create_directories`): to make those that are missing, and
     /// changes of these and of a root that is private until then. None if there
     /// is more to it.
-    pub(crate) fn making(&self, ahead: &[DirectoryAhead]) -> Option<(Vec<Op>, Vec<Op>)> {
+    pub(crate) fn making(&self, last: &[Last<'_>]) -> Option<(Vec<Op>, Vec<Op>)> {
         let (mut missing, mut changes) = (Vec::new(), Vec::new());
-        for (index, last) in self.applying(ahead)? {
-            if !last.created {
-                continue;
-            }
+        for last in last.iter().filter(|last| last.is_new) {
             // One that takes a mode from its creation gets that in two steps.
             let has = |flag| last.flags & flag != 0;
-            let found = self.found[index].as_ref();
+            let found = self.found[last.index].as_ref();
             if has(flags::RECEIVER_MODE)
                 || found.is_some() && has(flags::GROUP) && !has(flags::MODE)
                 || crate::fsops::has_acl(last.meta.inode_metadata.as_deref())
             {
                 return None;
             }
-            let path = &self.paths[index];
+            let path = &self.paths[last.index];
             if found.is_none() {
                 let bits = if has(flags::MODE) { 0o7777 } else { 0o777 };
                 missing.push(Op::Mkdir {
@@ -111,18 +118,27 @@ impl<'a> Directories<'a> {
                     condition: TargetCondition::Any,
                 });
             }
-            let mut flags = early_ownership(&last.meta, last.flags, found);
+            let mut flags = early_ownership(last.meta, last.flags, found);
             let mut mode = 0;
             if let Some(root) = found.filter(|_| has(flags::MODE)) {
                 mode = private_root_mode(last.meta.mode, root);
                 flags |= flags::MODE;
             }
             if flags != 0 {
-                changes.push(early_change(path.clone(), mode, &last.meta, flags, found));
+                changes.push(early_change(path.clone(), mode, last.meta, flags, found));
             }
         }
         Some((missing, changes))
     }
+}
+
+/// The final metadata of one of the directories.
+pub(crate) struct Last<'a> {
+    pub index: usize,
+    pub meta: &'a Meta,
+    pub flags: u8,
+    /// Whether the copy creates it.
+    pub is_new: bool,
 }
 
 /// What a directory gets of its final owner and group before anything is
@@ -219,15 +235,14 @@ impl FsOps {
             .ok()?;
         let root = (&b""[..], created.is_some(), Some(root));
         let directories = Directories::new(&paths, root, selected.found.as_ref())?;
-        let (mut making, mut changes) = directories.making(&ahead.directories)?;
+        let last = directories.last(&ahead.directories)?;
+        let (mut making, mut changes) = directories.making(&last)?;
         #[cfg(debug_assertions)]
         let missing_directories = making.len();
         making.append(&mut changes);
-        let applying = directories.applying(&ahead.directories)?;
-        let there: Vec<_> = applying
-            .iter()
-            .filter(|(_, last)| !last.created)
-            .map(|&(index, last)| Some((directories.found[index].as_ref()?, last)))
+        let there = last.iter().filter(|last| !last.is_new);
+        let there: Vec<_> = there
+            .map(|last| Some((directories.found[last.index].as_ref()?, last)))
             .collect::<Option<_>>()?;
         if there.iter().any(|(found, last)| changes_first(found, last)) {
             return None;
@@ -285,11 +300,18 @@ impl FsOps {
                 done.files.push((index as u32, identity));
             }
         }
-        let only_times = |(found, last): &(&Entry, &DirectoryAhead)| {
+        let only_times = |(found, last): &(&Entry, &Last<'_>)| {
             needs_only_a_time(found, last, ahead.precise_mtime)
         };
-        if ahead.finish && missing.is_empty() && there.iter().all(only_times) {
-            done.directories = self.finish_ahead(&directories, &applying);
+        let searchable = |last: &Last<'_>| {
+            last.flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || last.meta.mode & 0o100 != 0
+        };
+        if ahead.finish
+            && missing.is_empty()
+            && there.iter().all(only_times)
+            && last.iter().all(searchable)
+        {
+            done.directories = self.finish_ahead(&directories, &last);
         }
         #[cfg(debug_assertions)]
         let _ = record_test_event(
@@ -366,17 +388,17 @@ impl FsOps {
     fn finish_ahead(
         &mut self,
         directories: &Directories<'_>,
-        applying: &[(usize, &DirectoryAhead)],
+        last: &[Last<'_>],
     ) -> Option<Vec<ApplyResult>> {
-        let ops: Vec<_> = applying
+        let ops: Vec<_> = last
             .iter()
-            .filter(|(_, last)| last.flags != 0)
-            .map(|&(index, last)| Op::SetMeta {
-                path: directories.paths[index].clone(),
+            .filter(|last| last.flags != 0)
+            .map(|last| Op::SetMeta {
+                path: directories.paths[last.index].clone(),
                 meta: last.meta.clone(),
                 flags: last.flags,
-                condition: match &directories.found[index] {
-                    Some(found) if !last.created => TargetCondition::Matches {
+                condition: match &directories.found[last.index] {
+                    Some(found) if !last.is_new => TargetCondition::Matches {
                         dev: found.dev,
                         ino: found.ino,
                     },
@@ -406,7 +428,7 @@ impl DestinationFilesystemInfo {
 
 /// Whether the sender would change the mode or group of the directory that was
 /// `found` before it copies something there (`early_directory_metadata`).
-fn changes_first(found: &Entry, last: &DirectoryAhead) -> bool {
+fn changes_first(found: &Entry, last: &Last<'_>) -> bool {
     let narrows = last.flags & flags::MODE != 0 && found.mode & 0o077 & !last.meta.mode != 0;
     let regroups = last.flags & flags::GROUP != 0
         && found.gid != last.meta.gid
@@ -418,7 +440,7 @@ fn changes_first(found: &Entry, last: &DirectoryAhead) -> bool {
 /// its time, unless that is one which the sender leaves as it is, as it only has
 /// fewer digits (`final_directory_metadata`). `changes_first` has looked at the
 /// group.
-fn needs_only_a_time(found: &Entry, last: &DirectoryAhead, precise: bool) -> bool {
+fn needs_only_a_time(found: &Entry, last: &Last<'_>, precise: bool) -> bool {
     let has = |flag| last.flags & flag != 0;
     let mode = has(flags::MODE) && (found.mode ^ last.meta.mode) & 0o7777 != 0;
     let owner = has(flags::OWNER)
