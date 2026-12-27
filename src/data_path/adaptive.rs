@@ -17,6 +17,7 @@ const ASK: u32 = u32::MAX;
 const CHANGE: u32 = u32::MAX - 1;
 const MEASURE: u32 = u32::MAX - 2;
 const KEEP: u32 = u32::MAX - 3;
+const UDP_WON: u32 = u32::MAX - 4;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Policy {
@@ -50,6 +51,51 @@ impl Policy {
             ceiling,
             quiet: args.quiet,
         }
+    }
+
+    pub fn probe_cost(self) -> Duration {
+        Duration::from_secs_f64(PROBE.len() as f64 / self.ceiling as f64)
+    }
+
+    // Use the same data-sized greeting for a live trial and a remembered
+    // TCP winner. Only the file direction needs to send a large record.
+    pub fn greet(self, pipe: &mut Pipe) -> Result<()> {
+        if !self.sending {
+            return pipe.hello();
+        }
+        // Pay for the probe at the slowest configured rate before sending
+        // it. The application budget still covers every byte of file data.
+        if self.ceiling != u64::MAX {
+            let cost = self.probe_cost();
+            let start = Instant::now();
+            while start.elapsed() < cost {
+                anyhow::ensure!(
+                    !crate::process::signals::operation_is_cancelled(),
+                    "cancelled"
+                );
+                syq_proto::pause(
+                    cost.saturating_sub(start.elapsed())
+                        .min(Duration::from_millis(100)),
+                );
+            }
+        }
+        pipe.output.write_all(&PROBE)?;
+        pipe.output.flush()?;
+        Ok(())
+    }
+
+    pub fn verify(self, pipe: &mut Pipe) -> Result<()> {
+        if self.sending {
+            return pipe.check();
+        }
+        let mut probe = [0; PROBE.len()];
+        pipe.input.read_exact(&mut probe)?;
+        anyhow::ensure!(probe == PROBE, "bad comparison probe");
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_REMEMBERED_TCP_FAILS").is_some() {
+            anyhow::bail!("injected data-sized TCP greeting failure");
+        }
+        Ok(())
     }
 
     pub fn reverse(self) -> Self {
@@ -141,24 +187,7 @@ impl Spare {
     fn ask(&mut self) -> Result<()> {
         self.tcp.timeout(Some(Duration::from_secs(2)))?;
         self.tcp.check()?;
-        // Pay for the probe at the slowest configured rate before sending
-        // it. The application budget still covers every byte of file data.
-        if self.policy.ceiling != u64::MAX {
-            let cost = Duration::from_secs_f64(PROBE.len() as f64 / self.policy.ceiling as f64);
-            let start = Instant::now();
-            while start.elapsed() < cost {
-                anyhow::ensure!(
-                    !crate::process::signals::operation_is_cancelled(),
-                    "cancelled"
-                );
-                syq_proto::pause(
-                    cost.saturating_sub(start.elapsed())
-                        .min(Duration::from_millis(100)),
-                );
-            }
-        }
-        self.tcp.output.write_all(&PROBE)?;
-        self.tcp.output.flush()?;
+        self.policy.greet(&mut self.tcp)?;
         self.socket().set_nonblocking(true)?;
         Ok(())
     }
@@ -183,9 +212,7 @@ impl Spare {
     fn answer(&mut self) -> Result<()> {
         self.tcp.timeout(Some(Duration::from_secs(2)))?;
         self.tcp.check()?;
-        let mut probe = [0; PROBE.len()];
-        self.tcp.input.read_exact(&mut probe)?;
-        anyhow::ensure!(probe == PROBE, "bad comparison probe");
+        self.policy.verify(&mut self.tcp)?;
         self.tcp.hello()?;
         self.tcp.timeout(None)
     }
@@ -241,6 +268,20 @@ fn marker(out: &mut Output, word: u32) -> io::Result<()> {
 // meaningful speedup and actual backpressure inside the UDP writer.
 fn worth_trying(held: bool, blocked: Duration, elapsed: Duration, rate: f64, ceiling: u64) -> bool {
     held && blocked >= elapsed / 3 && rate > 0. && rate * 1.2 < ceiling as f64
+}
+
+fn verdict(udp: f64, bytes: u64, elapsed: Duration, blocked: Duration) -> u32 {
+    if bytes < 65536 {
+        return CHANGE;
+    }
+    let tcp = bytes as f64 / elapsed.as_secs_f64();
+    if tcp > udp * 1.2 {
+        KEEP
+    } else if blocked >= elapsed / 3 && tcp * 1.2 < udp {
+        UDP_WON
+    } else {
+        CHANGE
+    }
 }
 
 impl Sender {
@@ -315,43 +356,44 @@ impl Sender {
                 // on a high-latency path when TCP proves slower.
                 let trial = (rtt * 100).clamp(Duration::from_secs(3), Duration::from_secs(8));
                 self.phase = Phase::Trying(rate, trial);
+                self.blocked = Duration::ZERO;
                 self.since = Instant::now();
                 self.bytes = 0;
             }
             Phase::Trying(udp, trial) => {
                 // Even bytes accepted by the kernel fall far short. Stop
                 // early rather than spending the full sample on a bad path.
-                let behind = elapsed >= Duration::from_secs(2)
+                let behind = elapsed >= (trial / 2).max(Duration::from_secs(2))
                     && (self.bytes as f64) < udp * elapsed.as_secs_f64() / 2.;
-                if !behind && (test.is_none() && elapsed < trial || self.bytes < 65536) {
+                if elapsed < trial && !behind && (test.is_none() || self.bytes < 65536) {
                     return Ok(());
                 }
                 // Include draining the socket in the sample. In particular
                 // a fast write to a large send buffer proves nothing.
                 marker(&mut self.spare.tcp.output, MEASURE)?;
                 self.spare.tcp.check().map_err(as_io)?;
-                let rate = self.bytes as f64 / self.since.elapsed().as_secs_f64();
-                if test.map_or(rate > udp * 1.2, |faster| faster == "tcp") {
-                    marker(&mut self.spare.tcp.output, KEEP)?;
-                    self.spare.remember(true);
-                    if !policy.quiet {
-                        crate::output::diagnostic!(
-                            "syq: data link {}: keeping encrypted TCP because it was faster",
-                            policy.number
-                        );
-                    }
-                    self.phase = Phase::Tcp;
-                } else {
-                    if !policy.quiet {
-                        crate::output::diagnostic!(
-                            "syq: data link {}: returning to UDP because TCP wasn't faster",
-                            policy.number
-                        );
-                    }
-                    marker(&mut self.spare.tcp.output, CHANGE)?;
-                    self.spare.remember(false);
-                    self.phase = Phase::Back;
+                let result = match test {
+                    Some("tcp") => KEEP,
+                    Some(_) => UDP_WON,
+                    None => verdict(udp, self.bytes, self.since.elapsed(), self.blocked),
+                };
+                marker(&mut self.spare.tcp.output, result)?;
+                if result != CHANGE {
+                    self.spare.remember(result == KEEP);
                 }
+                if !policy.quiet {
+                    let what = if result == KEEP {
+                        "keeping encrypted TCP because it was faster"
+                    } else {
+                        "returning to UDP because TCP wasn't clearly faster"
+                    };
+                    crate::output::diagnostic!("syq: data link {}: {what}", policy.number);
+                }
+                self.phase = if result == KEEP {
+                    Phase::Tcp
+                } else {
+                    Phase::Back
+                };
             }
             Phase::Tcp | Phase::Back => {}
         }
@@ -427,7 +469,8 @@ impl Read for Receiver {
                     self.spare.remember(true);
                     self.phase = Phase::Tcp;
                 }
-                (Phase::Trying(..), CHANGE) => {
+                (Phase::Trying(..), CHANGE) => self.phase = Phase::Back,
+                (Phase::Trying(..), UDP_WON) => {
                     self.spare.remember(false);
                     self.phase = Phase::Back;
                 }
@@ -481,6 +524,17 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn sparse_or_idle_tcp_trials_leave_no_preference() {
+        let span = Duration::from_secs(8);
+        let decide = |bytes, blocked| verdict(100_000., bytes, span, blocked);
+        assert_eq!(decide(32_768, span), CHANGE);
+        assert_eq!(decide(200_000, Duration::ZERO), CHANGE);
+        assert_eq!(decide(750_000, span), CHANGE);
+        assert_eq!(decide(200_000, span), UDP_WON);
+        assert_eq!(decide(1_000_000, span), KEEP);
     }
 
     #[test]

@@ -156,7 +156,7 @@ struct State {
     login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     spare: Option<Spare>,
-    remembered: Option<crate::conn::SlowUdp>,
+    remembered: Option<(crate::conn::SlowUdp, Policy)>,
     connected: Vec<Pipe>,
     control: bool,
 }
@@ -246,12 +246,13 @@ impl State {
                         PathConnection::Udp(client, stream, spare) => {
                             if let Some((socket, policy)) = spare.zip(compare) {
                                 let history = History::new(&socket, policy);
-                                if history.tcp.is_remembered() {
-                                    self.remembered = Some(history.tcp);
-                                    #[cfg(debug_assertions)]
-                                    if std::env::var_os("SYQ_TEST_REMEMBERED_TCP_FAILS").is_some() {
-                                        bail!("injected remembered TCP setup failure");
-                                    }
+                                // Leave room for setup if a new, lower
+                                // cap would take most of the deadline to
+                                // pay for the data-sized TCP greeting.
+                                if history.tcp.is_remembered()
+                                    && policy.probe_cost() < SETUP_TIMEOUT / 2
+                                {
+                                    self.remembered = Some((history.tcp, policy));
                                     if !policy.quiet {
                                         crate::output::diagnostic!(
                                             "syq: data link {}: using encrypted TCP because UDP was slower within the last day", policy.number
@@ -272,9 +273,14 @@ impl State {
                     },
                 };
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
-                pipe.hello()?;
+                if let Some((_, policy)) = &self.remembered {
+                    policy.greet(&mut pipe)?;
+                } else {
+                    pipe.hello()?;
+                }
                 self.pending = Some(pipe);
-                return Ok(Some(Address::Selected(transport, self.spare.is_some())));
+                let adaptive = self.spare.is_some() || self.remembered.is_some();
+                return Ok(Some(Address::Selected(transport, adaptive)));
             }
             CommandMessage::Accept {
                 key,
@@ -309,15 +315,20 @@ impl State {
                     Transport::Auto => bail!("missing selected transport"),
                 };
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
-                pipe.check()?;
-                // The TCP greeting went out before the UDP greeting. Give
-                // it that flight to arrive, without adding a wait for TCP.
-                if let Some(policy) = compare.filter(|_| transport == Transport::Udp) {
-                    self.spare = accept_within(listeners, Duration::ZERO)
-                        .and_then(|socket| Spare::open(socket, key, policy, None))
-                        .ok();
+                if let Some(policy) = compare.filter(|_| transport == Transport::Tcp) {
+                    policy.verify(&mut pipe)?;
+                    policy.greet(&mut pipe)?;
+                } else {
+                    pipe.check()?;
+                    // The TCP greeting went out before the UDP greeting. Give
+                    // it that flight to arrive, without adding a wait for TCP.
+                    if let Some(policy) = compare {
+                        self.spare = accept_within(listeners, Duration::ZERO)
+                            .and_then(|socket| Spare::open(socket, key, policy, None))
+                            .ok();
+                    }
+                    pipe.hello()?;
                 }
-                pipe.hello()?;
                 self.pending = Some(pipe);
                 return Ok(self.spare.as_ref().map(|_| Address::Spare));
             }
@@ -330,7 +341,11 @@ impl State {
                     .as_mut()
                     .context("missing outbound connection")?;
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
-                pipe.check()?;
+                if let Some((_, policy)) = &self.remembered {
+                    policy.verify(pipe)?;
+                } else {
+                    pipe.check()?;
+                }
             }
             CommandMessage::Commit {
                 rate,
@@ -353,7 +368,7 @@ impl State {
                 self.login = None;
                 self.pending = None;
                 self.spare = None;
-                if let Some(history) = self.remembered.take() {
+                if let Some((history, _)) = self.remembered.take() {
                     history.forget();
                     return Ok(Some(Address::RetryUdp));
                 }
@@ -1055,7 +1070,7 @@ impl Peer<'_> {
         };
         let key = Key::fresh();
         let congestion = args.tcp_congestion.clone();
-        let Some(Address::Selected(transport, spare)) = self.call(CommandMessage::Dial {
+        let Some(Address::Selected(transport, adaptive)) = self.call(CommandMessage::Dial {
             destination,
             key: key.clone(),
             congestion: congestion.clone(),
@@ -1069,20 +1084,19 @@ impl Peer<'_> {
                     && matches!(transport, Transport::Tcp | Transport::Udp),
             "data link did not use the requested transport"
         );
-        ensure!(
-            !spare || (compare.is_some() && transport == Transport::Udp),
-            "unexpected TCP comparison"
-        );
+        ensure!(!adaptive || compare.is_some(), "unexpected TCP comparison");
         let confirmed = to
             .call(CommandMessage::Accept {
                 key,
                 congestion,
                 transport,
-                compare: compare.filter(|_| spare).map(Policy::reverse),
+                compare: compare.filter(|_| adaptive).map(Policy::reverse),
             })
             .and_then(|reply| {
                 self.call(CommandMessage::Confirm {
-                    spare: spare && matches!(reply, Some(Address::Spare)),
+                    spare: adaptive
+                        && transport == Transport::Udp
+                        && matches!(reply, Some(Address::Spare)),
                 })
             });
         if let Err(error) = confirmed {
