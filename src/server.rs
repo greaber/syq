@@ -1505,7 +1505,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 "the session cannot pace a copy"
             );
             let file = descriptor_session.acquire(budget)?;
-            paced_budget = Some(crate::bwlimit::transport::Budget::from_shared(&file)?);
+            // Before the answer to Hello, after which the session before this one may end.
+            paced_budget = Some(crate::bwlimit::transport::Budget::from_shared(&file)?.pace());
         }
         ConnectionRole::Control
         | ConnectionRole::DestinationWorker {
@@ -3063,7 +3064,6 @@ fn serve_pacer<W: Write>(
     w: &mut FrameWriter<W>,
     budget: &crate::bwlimit::transport::Budget,
 ) -> Result<()> {
-    let _pacing = budget.pace();
     let mut port = interfaces::DataPort::default();
     let mut answer = |request| {
         let at = crate::nice::clock();

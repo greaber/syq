@@ -25,7 +25,13 @@ const QUEUES: RangeInclusive<f64> = 2.5 * MILLISECOND as f64..=7.5 * MILLISECOND
 /// Any message can be late by chance. So the shortest delay of this long counts, and
 /// of so many messages.
 const RECENT: Time = 60 * MILLISECOND;
-const MESSAGES: usize = 4;
+const MESSAGES: RangeInclusive<usize> = 4..=32;
+/// On many wireless networks, delays scatter so widely that even the shortest of several can be
+/// long by chance. So that of `n` messages has to be `SCATTER / n` times as long as delays
+/// differ from one message to the next. The shorter a queue is, the more messages it takes to
+/// see it. One that is very late counts only for so much.
+const SCATTER: f64 = 8.0;
+const VERY_LATE: f64 = 100.0 * MILLISECOND as f64;
 /// Messages that arrive together, closer than this, had been held up: a wireless network
 /// can pause for a tenth of a second, and what follows a lost packet waits for it. The last
 /// of them had to wait least. So they count as one message with the shortest delay.
@@ -39,13 +45,6 @@ const NO_ANSWER: Time = 200 * MILLISECOND;
 
 /// How often to ask.
 const INTERVALS: RangeInclusive<Time> = 10 * MILLISECOND..=25 * MILLISECOND;
-/// That is so often that nearly every message has to wait for one that got lost, on a line that
-/// loses packets by chance. So ask at most this often for so many round trips after one had to.
-const LOSSY_INTERVAL: Time = 100 * MILLISECOND;
-const LOSSY: Time = 20;
-/// It had to if it was later than what came with it by a round trip and so much, since a
-/// wireless network can pause that long. After a queue, something may have found no room.
-const HELD_UP: Time = 100 * MILLISECOND;
 /// Never wait for more answers than this.
 pub(super) const UNANSWERED: usize = 64;
 
@@ -62,8 +61,10 @@ const MUCH_LESS: f64 = 0.25;
 /// It starts like one new TCP connection, in bytes per second, or it would push others
 /// off the line before it can see them.
 pub(crate) const START: u64 = 500_000;
-/// It may have had no chance to be faster yet if it was never faster than this.
+/// It may have had no chance to be faster yet if it was never faster than this. Its connections
+/// are new for so long, or for three round trips.
 const SLOW: f64 = 4.0 * START as f64;
+const NEW: Time = 300 * MILLISECOND;
 /// If it may keep a part of its speed, it first sees how fast it can be. That takes so long,
 /// or so many round trips. It takes less the less it may keep, since it pushes others aside
 /// meanwhile.
@@ -144,22 +145,17 @@ struct Trips {
     shortest: Option<Time>,
     /// The queue as each of the last answers showed it.
     recent: VecDeque<(Time, Time)>,
-    /// When the last message arrived where the data goes. How late the first one was of those
-    /// that arrived together with it, and how long the queue was before that.
+    /// When the last message arrived where the data goes.
     arrived_at: Time,
-    first_late: Time,
-    queue_before: Time,
-    /// Until then, messages are likely to be held up by what gets lost.
-    lossy_until: Time,
     /// What queues the other way, which is no reason to send less.
     elsewhere: Time,
 }
 
 impl Trips {
     /// A message took so long the way that the data goes, and the other way. At the
-    /// end of the former it arrived `at` that time by the clock there. Returns how
-    /// long the queue is.
-    fn add(&mut self, now: Time, at: Time, way: i64, other: i64) -> Time {
+    /// end of the former it arrived `at` that time by the clock there. Returns how full
+    /// the line is.
+    fn add(&mut self, now: Time, at: Time, way: i64, other: i64) -> f64 {
         let both = way + other;
         let shortest = self.both.add(now, both, ROUTE_AGE, i64::min);
         self.shortest = Some(shortest.max(1) as Time);
@@ -169,26 +165,35 @@ impl Trips {
         self.elsewhere = (both - shortest - queue) as Time;
         let mut queue = queue as Time;
         if at.abs_diff(self.arrived_at) < TOGETHER {
-            let was_held_up = self.first_late > queue + self.usual().max(HELD_UP);
-            if was_held_up && (self.queue_before as f64) < self.full_queue() {
-                self.lossy_until = now + LOSSY * self.usual();
-            }
             queue = queue.min(self.recent.pop_back().map_or(queue, |(_, last)| last));
-        } else {
-            (self.first_late, self.queue_before) = (queue, self.queue());
         }
         self.arrived_at = at;
         self.recent.push_back((now, queue));
-        while self.recent.len() > MESSAGES && self.recent[0].0 + RECENT < now {
+        if self.recent.len() > *MESSAGES.end() {
             self.recent.pop_front();
         }
-        self.queue()
+        self.full(now)
     }
 
-    /// How long it is as far as the last answers show.
-    fn queue(&self) -> Time {
-        let queues = self.recent.iter().map(|(_, queue)| *queue);
-        queues.min().unwrap_or(0)
+    /// How many times as long the queue is as means that the line is full, as far as the last
+    /// answers show.
+    fn full(&self, now: Time) -> f64 {
+        let queue = |n: usize| self.recent[n].1 as f64;
+        let last = self.recent.len() - 1;
+        let differences = (0..last).map(|n| (queue(n + 1) - queue(n)).abs().min(VERY_LATE));
+        let scatter = differences.sum::<f64>() / last.max(1) as f64;
+        let (mut shortest, mut full) = (f64::INFINITY, 0.0);
+        for first in (0..=last).rev() {
+            shortest = shortest.min(queue(first));
+            let count = last + 1 - first;
+            // Those of the last moment belong together.
+            let is_old = |(then, _): (Time, Time)| then + RECENT < now;
+            if first == 0 || count >= *MESSAGES.start() && is_old(self.recent[first - 1]) {
+                let is_full = self.full_queue().max(SCATTER * scatter / count as f64);
+                full = f64::max(full, shortest / is_full);
+            }
+        }
+        full
     }
 
     /// The round trip without a queue.
@@ -208,8 +213,9 @@ impl Trips {
 struct Arrivals {
     /// How much had by then.
     seen: VecDeque<(Time, u64)>,
-    /// How fast it did lately, each over the same time.
+    /// How fast it did lately, each over the same time, and how fast it was to be at most.
     speeds: VecDeque<(Time, f64)>,
+    allowed: Lately<f64>,
     /// What the line carried: ever, and lately.
     best: f64,
     lately: Lately<f64>,
@@ -217,14 +223,17 @@ struct Arrivals {
 }
 
 impl Arrivals {
-    fn add(&mut self, now: Time, arrived: u64, round_trip: Time) {
+    /// So much had arrived. It was to send at such a rate at most.
+    fn add(&mut self, now: Time, arrived: u64, round_trip: Time, rate: f64) {
         let over = SPEED_TIME.max(2 * round_trip);
         let spell = SPELL.max(over);
         self.seen.push_back((now, arrived));
         while self.seen.len() > 2 && self.seen[1].0 + 2 * spell < now {
             self.seen.pop_front();
         }
-        let speed = self.speed(over);
+        // What arrives faster than that had been held up before.
+        let allowed = self.allowed.add(now, rate, over + round_trip, f64::max);
+        let speed = self.speed(over).min(allowed);
         self.speeds.push_back((now, speed));
         while self.speeds.len() > 2 && self.speeds[1].0 + 2 * over < now {
             self.speeds.pop_front();
@@ -479,16 +488,12 @@ impl Pacer {
         }
     }
 
-    /// Whether messages seem to wait for others that got lost.
-    pub(super) fn is_held_up(&self) -> bool {
-        self.steered_at < self.trips.lossy_until
-    }
-
     /// From now on, messages do not wait behind the copy's own data any more. That may have looked
-    /// as if others were there all the time.
+    /// as if others were there all the time. The shortest trips still count, since what others
+    /// have queueing now would pass for a part of the way.
     pub(super) fn start_over(&mut self) {
         (self.trips.recent, self.trips.arrived_at) = (VecDeque::new(), 0);
-        if self.arrivals.line < SLOW {
+        if self.arrivals.best < SLOW {
             (self.is_fresh, self.beside_others) = (true, false);
             (self.full_since, self.looks) = (None, None);
         }
@@ -496,12 +501,7 @@ impl Pacer {
 
     /// How long after one question to ask the next.
     pub(super) fn interval(&self) -> Time {
-        let usual = self.trips.usual();
-        if self.is_held_up() {
-            (usual / 2).clamp(*INTERVALS.start(), LOSSY_INTERVAL)
-        } else {
-            (usual / 4).clamp(*INTERVALS.start(), *INTERVALS.end())
-        }
+        (self.trips.usual() / 4).clamp(*INTERVALS.start(), *INTERVALS.end())
     }
 
     /// An answer came (`Trips::add`). `arrived` counts the copy's bytes at their end,
@@ -517,8 +517,8 @@ impl Pacer {
         arrived: u64,
     ) -> u64 {
         self.held = sent.saturating_sub(arrived);
-        let queue = self.trips.add(now, at, way, other);
-        self.steer(now, queue, arrived)
+        let full = self.trips.add(now, at, way, other);
+        self.steer(now, full, arrived)
     }
 
     /// No answer has come for so long. If something has to be queueing by now, returns
@@ -526,12 +526,14 @@ impl Pacer {
     pub(super) fn unanswered(&mut self, now: Time, waiting: Time, arrived: u64) -> Option<u64> {
         let usual = self.trips.shortest?;
         let queue = waiting.saturating_sub(usual + self.trips.elsewhere);
-        (queue > 4 * usual + NO_ANSWER).then(|| self.steer(now, queue, arrived))
+        let full = queue as f64 / self.trips.full_queue();
+        (queue > 4 * usual + NO_ANSWER).then(|| self.steer(now, full, arrived))
     }
 
-    fn steer(&mut self, now: Time, queue: Time, arrived: u64) -> u64 {
+    /// The queue is so many times as long as means that the line is full.
+    fn steer(&mut self, now: Time, full: f64, arrived: u64) -> u64 {
         let round_trip = self.trips.usual();
-        self.arrivals.add(now, arrived, round_trip);
+        self.arrivals.add(now, arrived, round_trip, self.rate);
         let share = self.arrivals.share();
         // What a lost connection had never arrives.
         let under_way = self.held - self.held_lately.add(now, self.held, MEMORY, u64::min);
@@ -544,8 +546,6 @@ impl Pacer {
                 *since += now - self.steered_at;
             }
         }
-        // How many times as long as means that the line is full.
-        let full = queue as f64 / self.trips.full_queue();
         let reading = self.port.read();
         if full >= 1.0 || reading.is_some_and(|(all, _)| self.port.is_full(all)) {
             self.first_full_at.get_or_insert(now);
@@ -590,7 +590,7 @@ impl Pacer {
     /// for the line.
     fn is_new(&mut self, now: Time, share: f64) -> bool {
         let since = *self.full_since.get_or_insert(now);
-        let until = since + (300 * MILLISECOND).max(3 * self.trips.usual());
+        let until = since + NEW.max(3 * self.trips.usual());
         self.is_fresh && share < SLOW && now < until
     }
 

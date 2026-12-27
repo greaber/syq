@@ -4,7 +4,8 @@
 //! it, and everything takes longer to arrive. So a nice copy asks the other end for
 //! an answer again and again, and sees how much longer that takes than it did at
 //! best. That is the queue. An explicit path measures each data connection in
-//! place (`link`). Other copies measure over an extra session on their SSH login.
+//! place (`link`). Other copies measure over an extra session on their SSH login, and
+//! soon over another login if their data goes over SSH as well.
 //!
 //! From that, `pacer` decides how fast the copy may send. That is the rate of the budget
 //! that all its senders share (`bwlimit::transport`), so it does the same over UDP, TCP
@@ -125,15 +126,15 @@ fn pace(
             spec.tell_where_ssh_goes(&pacing.budget);
             may_go_over_ssh = false;
         }
-        // A test makes both shorter.
+        // A test makes this shorter as well.
         let is_sure = clock() >= began + UNSURE.min(counts().as_micros() as Time);
         // Before some data goes anywhere, it is not known which way it will go.
         let has_data = pacing.budget.sent() > 0 || arrived(pacing, received_there) > 0;
-        if another.is_none() && is_sure && pacer.is_held_up() && has_data && uses_ssh() {
-            // Where packets get lost, SSH has much of the copy's data waiting, and messages on
-            // the same login wait behind that, however much room the line has. At first that is
-            // as well: others may keep a queue full that the copy cannot see yet, and as long as
-            // its messages wait, it leaves them the line.
+        if another.is_none() && is_sure && has_data && uses_ssh() {
+            // SSH can have much of the copy's data waiting, above all where packets get lost.
+            // Messages on the same login wait behind that, however much room the line has. That
+            // is as well at first: others may keep a queue full that the copy cannot see yet, and
+            // as long as its messages wait, it leaves them the line.
             let (found, is_there) = std::sync::mpsc::channel();
             if let Some(login) = spec.separate_pacer_login(pacing) {
                 let thread = std::thread::Builder::new().name("syq-nice-login".into());

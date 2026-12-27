@@ -80,7 +80,8 @@ about the network, so it changes nothing for local copies.
 
 The copy sees that others want bandwidth when packets begin to queue somewhere on
 the way. Usually it measures that with small messages over one more session on
-its SSH connection.
+its SSH connection. If the data goes over SSH as well, syq tries to log in once more
+after ten seconds, so that these messages don't wait behind the data.
 
 With [`--data-via` or `--link`](copy-files.md#choose-where-the-data-travels),
 each pair of neighbors measures delays on its own data connection and gives
@@ -95,10 +96,9 @@ syq cp --from hostA data --to hostB --into backup \
   --link 'src->dst,transport=auto' --resource-limits nice=100
 ```
 
-- It begins slowly, and takes about a second to reach its full speed. Where packets
-  get lost all the time, as on some wireless networks and VPNs, that can take half a
-  minute over long distances. If the data goes over SSH there, syq may log in once
-  more after ten seconds, for these messages.
+- It begins slowly, and takes about a second to reach its full speed. Over long
+  distances it can take half a minute if packets get lost all the time, as on some
+  wireless networks and VPNs. A copy with `--data-via` or `--link` can stay slow there.
 - With `nice=100`, traffic that was there first usually keeps nearly all of its speed.
   If it keeps the queue full all the time, as large downloads that use BBR can, the
   copy may take up to half a minute to notice it, above all over TCP. With a lower
@@ -107,8 +107,8 @@ syq cp --from hostA data --to hostB --into backup \
   it takes for that. So with `nice=80`, for example, it can end up with less than a
   fifth of the bandwidth.
 - To what begins later, it gives way step by step. Over long distances it can take
-  twenty seconds or more until that has most of the bandwidth, and longer where packets
-  get lost all the time.
+  twenty seconds or more until that has most of the bandwidth. It takes longer on
+  networks that lose packets all the time or deliver them at irregular intervals.
 - It can't tell where packets don't queue for long, or where every connection has a
   queue of its own, as with some routers. There it takes as much as any other copy.
 - If the tightest spot is the network card of the sending computer, as on many
