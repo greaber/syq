@@ -96,7 +96,7 @@ fn with_another_login(t: &Tmp, mut copy: Command, login: &str) -> Command {
 case "$*" in
     *ConnectTimeout=10*)
         echo "$*" >> "$FAKE_RSH_LOG"
-        echo $$ > "$FAKE_RSH_LOG.login"
+        echo $$ > "$FAKE_RSH_LOG.pid" && mv "$FAKE_RSH_LOG.pid" "$FAKE_RSH_LOG.login"
         {login} ;;
 esac
 exec '{}' "$@"
@@ -308,24 +308,26 @@ fn a_nice_copy_does_not_wait_for_another_login() {
         let way = if pull { "back" } else { "there" };
         let copy = held_up(&t, "SSH", pull, [way, "0.5", "2.5", "60"]);
         let started = Instant::now();
-        let out = with_another_login(&t, copy, "exec sleep 60")
+        // It ends with this test.
+        let waits = r#"while [ -e "$FAKE_RSH_LOG" ]; do sleep 0.1; done"#;
+        let out = with_another_login(&t, copy, waits)
             .args(LIMITS)
             .args(paths(&t, pull))
             .run()
             .unwrap();
         let took = started.elapsed();
-        let pid = fs::read_to_string(t.path("rsh.log.login")).unwrap_or_default();
-        let Ok(pid) = pid.trim().parse::<libc::pid_t>() else {
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{pull} {took:?}: {}", stderr_of(&out));
+        assert!(!log.contains(CANNOT_TELL), "{log}");
+        let Ok(pid) = fs::read_to_string(t.path("rsh.log.login")) else {
             // The copy was over before.
             return false;
         };
         // A copy that waited for it would end it after some time. ssh ends by itself once it
         // finds nobody there any more. A server counts one that is ended against this machine.
-        let is_there = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
-        assert_output_ok(&out);
-        assert!(read(&t.path("dst/file")) == data);
-        let log = format!("{pull} {took:?}: {}", stderr_of(&out));
-        assert!(is_there && !log.contains(CANNOT_TELL), "{log}");
+        let pid = pid.trim().parse::<libc::pid_t>().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{log}");
         true
     };
     std::thread::scope(|scope| {

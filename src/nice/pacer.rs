@@ -30,7 +30,7 @@ const MESSAGES: RangeInclusive<usize> = 4..=32;
 /// long by chance. So that of `n` messages has to be `SCATTER / n` times as long as delays
 /// differ from one message to the next. The shorter a queue is, the more messages it takes to
 /// see it. One that is very late counts only for so much.
-const SCATTER: f64 = 8.0;
+const SCATTER: f64 = 9.0;
 const VERY_LATE: f64 = 100.0 * MILLISECOND as f64;
 /// Messages that arrive together, closer than this, had been held up: a wireless network
 /// can pause for a tenth of a second, and what follows a lost packet waits for it. The last
@@ -45,8 +45,12 @@ const NO_ANSWER: Time = 200 * MILLISECOND;
 
 /// How often to ask.
 const INTERVALS: RangeInclusive<Time> = 10 * MILLISECOND..=25 * MILLISECOND;
-/// Never wait for more answers than this.
-pub(super) const UNANSWERED: usize = 64;
+/// While no message comes, it does not see whether there is room. So no more than this counts
+/// between two of them.
+const BLIND: Time = 75 * MILLISECOND;
+/// Never wait for more answers than this. That has to take much longer than `NO_ANSWER` and so
+/// many round trips, since the other end learns a new rate with a question.
+pub(super) const UNANSWERED: usize = 256;
 
 /// How fast data arrives is seen over two round trips, but no less than this.
 const SPEED_TIME: Time = 150 * MILLISECOND;
@@ -147,6 +151,9 @@ struct Trips {
     recent: VecDeque<(Time, Time)>,
     /// When the last message arrived where the data goes.
     arrived_at: Time,
+    /// For how long messages have to come until they show the shortest queue that means that the
+    /// line is full, if their delays scatter.
+    takes: Time,
     /// What queues the other way, which is no reason to send less.
     elsewhere: Time,
 }
@@ -177,22 +184,26 @@ impl Trips {
 
     /// How many times as long the queue is as means that the line is full, as far as the last
     /// answers show.
-    fn full(&self, now: Time) -> f64 {
+    fn full(&mut self, now: Time) -> f64 {
         let queue = |n: usize| self.recent[n].1 as f64;
         let last = self.recent.len() - 1;
         let differences = (0..last).map(|n| (queue(n + 1) - queue(n)).abs().min(VERY_LATE));
         let scatter = differences.sum::<f64>() / last.max(1) as f64;
-        let (mut shortest, mut full) = (f64::INFINITY, 0.0);
+        let (mut shortest, mut full, mut takes) = (f64::INFINITY, 0.0, 0);
         for first in (0..=last).rev() {
             shortest = shortest.min(queue(first));
             let count = last + 1 - first;
+            let by_chance = SCATTER * scatter / count as f64;
+            if by_chance > self.full_queue() {
+                takes = now - self.recent[first].0;
+            }
             // Those of the last moment belong together.
             let is_old = |(then, _): (Time, Time)| then + RECENT < now;
-            if first == 0 || count >= *MESSAGES.start() && is_old(self.recent[first - 1]) {
-                let is_full = self.full_queue().max(SCATTER * scatter / count as f64);
-                full = f64::max(full, shortest / is_full);
+            if count >= *MESSAGES.start() && (first == 0 || is_old(self.recent[first - 1])) {
+                full = f64::max(full, shortest / by_chance.max(self.full_queue()));
             }
         }
+        self.takes = takes;
         full
     }
 
@@ -452,8 +463,9 @@ pub(super) struct Pacer {
     /// all.
     full_at: Time,
     beside_others: bool,
-    /// Since when it looks for more, from which rate, and how much more that was at first.
-    looks: Option<(Time, f64, f64)>,
+    /// If it looks for more: from which rate, how much more that was at first, and how many times
+    /// it has doubled that.
+    looks: Option<(f64, f64, f64)>,
     steered_at: Time,
     port: Port,
 }
@@ -495,7 +507,7 @@ impl Pacer {
         (self.trips.recent, self.trips.arrived_at) = (VecDeque::new(), 0);
         if self.arrivals.best < SLOW {
             (self.is_fresh, self.beside_others) = (true, false);
-            (self.full_since, self.looks) = (None, None);
+            (self.first_full_at, self.full_since, self.looks) = (None, None, None);
         }
     }
 
@@ -541,9 +553,8 @@ impl Pacer {
         if is_idle {
             // It has nothing to send, so nothing shows how fast it can be, or whether it
             // would be too fast.
-            let looks = self.looks.as_mut().map(|(since, ..)| since);
-            for since in [self.first_full_at.as_mut(), looks].into_iter().flatten() {
-                *since += now - self.steered_at;
+            if let Some(first) = &mut self.first_full_at {
+                *first += now - self.steered_at;
             }
         }
         let reading = self.port.read();
@@ -608,6 +619,7 @@ impl Pacer {
     /// There is room on the line.
     fn speed_up(&mut self, now: Time, is_idle: bool) {
         let round_trip = self.trips.usual();
+        let seen = (now - self.steered_at).min(BLIND) as f64;
         // What came of the last time shows only by then.
         let shows = self.is_fresh || now >= self.full_at + round_trip;
         let back = WHOLE * self.arrivals.line;
@@ -616,8 +628,7 @@ impl Pacer {
                 // It notices so much later that the line is full. By then the queue is to
                 // be about twice as long as means that.
                 let notices = (round_trip + 100 * MILLISECOND) as f64;
-                let passed = (now - self.steered_at) as f64 / notices;
-                let part = 4.0 * self.trips.full_queue() / notices * passed.min(1.0);
+                let part = 4.0 * self.trips.full_queue() / notices * (seen / notices).min(1.0);
                 self.rate += part * self.arrivals.line;
                 self.beside_others = self.rate < back;
             }
@@ -627,13 +638,18 @@ impl Pacer {
         // What it sends after a pause goes as fast as before.
         if shows && !is_idle {
             let (doubling, first) = if self.is_fresh {
-                (round_trip + RECENT, (now, 0.0, START as f64))
+                // Where delays scatter, it takes longer to notice others.
+                let takes = RECENT.max(self.trips.takes / 2);
+                (round_trip + takes, (0.0, START as f64, 0.0))
             } else {
                 let more = (MORE * self.arrivals.line).max(START as f64 / 8.0);
-                (DOUBLING.max(4 * round_trip), (now, self.rate, more))
+                (DOUBLING.max(4 * round_trip), (self.rate, more, 0.0))
             };
-            let (since, from, more) = *self.looks.get_or_insert(first);
-            let more = more * ((now - since) as f64 / doubling as f64).exp2();
+            if let Some((.., doubled)) = &mut self.looks {
+                *doubled += seen / doubling as f64;
+            }
+            let (from, more, doubled) = *self.looks.get_or_insert(first);
+            let more = more * doubled.exp2();
             // Not far beyond what it can use. But it may have had nothing to send for a
             // moment.
             let speed = self.arrivals.speed(round_trip).max(self.arrivals.share());

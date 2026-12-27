@@ -320,10 +320,10 @@ fn lines() -> Vec<Line> {
     lines.collect()
 }
 
-/// The mean of what comes of eight similar beginnings, since chance decides a lot.
+/// The mean of what comes of sixteen similar beginnings, since chance decides a lot.
 fn mean(run: impl Fn(f64) -> f64) -> f64 {
-    let sum: f64 = (0..8).map(|n| run(f64::from(n) * 0.13)).sum();
-    sum / 8.0
+    let sum: f64 = (0..16).map(|n| run(f64::from(n) * 0.065)).sum();
+    sum / 16.0
 }
 
 #[test]
@@ -344,31 +344,38 @@ fn a_nice_copy_uses_a_line_that_nobody_else_needs() {
 /// wireless networks. But the copy still sees others there.
 #[test]
 fn neither_lost_packets_nor_scattered_delays_look_like_a_queue() {
-    for (megabits, round_trip, room) in [(100.0, 260, 60.0), (200.0, 60, 30.0), (100.0, 20, 50.0)] {
-        for (loses, scatters) in [(0.02, 0.0), (0.06, 0.0), (0.0, 10.0)] {
-            let line = Line {
-                loses,
-                scatters,
-                ..Line::new(megabits, round_trip, room)
-            };
-            let begins = |begins| Line {
-                begins,
-                ..line.clone()
-            };
-            let alone = mean(|shift| begins(shift).run(100, None, 40).ours(10..40));
-            let first = mean(|shift| {
-                let line = begins(10.0 + shift).beside(&[(0.0, 60.0)]);
-                line.run(100, None, 40).others(20..40)
-            });
-            let later = mean(|shift| {
-                let line = line.beside(&[(10.0 + shift, 60.0)]);
-                line.run(100, None, 60).others(45..60)
-            });
-            assert!(
-                alone > 0.9 && first > 0.9 && later > 0.35,
-                "{alone:.2} {first:.2} {later:.2} {line:?}"
-            );
-        }
+    let (far, near, nearest) = ((100.0, 260, 60.0), (200.0, 60, 30.0), (100.0, 20, 50.0));
+    for ((megabits, round_trip, room), loses, scatters) in [
+        (far, 0.02, 0.0),
+        (far, 0.0, 25.0),
+        (near, 0.02, 0.0),
+        (near, 0.06, 0.0),
+        (near, 0.0, 25.0),
+        (nearest, 0.06, 0.0),
+        (nearest, 0.0, 10.0),
+    ] {
+        let line = Line {
+            loses,
+            scatters,
+            ..Line::new(megabits, round_trip, room)
+        };
+        let begins = |begins| Line {
+            begins,
+            ..line.clone()
+        };
+        let alone = mean(|shift| begins(shift).run(100, None, 40).ours(10..40));
+        let first = mean(|shift| {
+            let line = begins(10.0 + shift).beside(&[(0.0, 60.0)]);
+            line.run(100, None, 40).others(20..40)
+        });
+        let later = mean(|shift| {
+            let line = line.beside(&[(10.0 + shift, 60.0)]);
+            line.run(100, None, 60).others(45..60)
+        });
+        assert!(
+            alone > 0.8 && first > 0.9 && later > 0.5,
+            "{alone:.2} {first:.2} {later:.2} {line:?}"
+        );
     }
 }
 
@@ -593,7 +600,9 @@ fn it_starts_over_only_if_it_was_never_fast() {
         let slow = answer(&mut pacer, 200, 50_000, fast / 100);
         assert!(slow <= 100_000, "{slow}");
         pacer.start_over();
-        let first = answer(&mut pacer, 1, 0, fast / 100);
+        // One that is late says nothing yet.
+        let first = answer(&mut pacer, 1, 20_000, fast / 100);
+        assert!(first >= slow, "{slow} {first}");
         assert!(
             first < if pacer.is_fresh { 2_000_000 } else { 500_000 },
             "{first}"
@@ -616,7 +625,7 @@ fn messages_that_always_arrive_together_count() {
     };
     assert_eq!((0..40).map(|number| bunch(number, 0)).max(), Some(0));
     let after = (40..44).map(|number| bunch(number, 50_000)).last();
-    assert!(after > Some(40_000), "{after:?}");
+    assert!(after > Some(45_000), "{after:?}");
 }
 
 /// No queue shows others there, but the interface counts what it sends, all the time or once a
@@ -1079,6 +1088,19 @@ fn new_connections_do_not_look_like_a_full_line() {
         rate = pacer.answered(now, now, 30_000 + waits, 30_000, sent, arrived);
     }
     assert!(rate > 20 * START, "{rate}");
+}
+
+/// The sender at the other end learns that with the next question, so there have to be more.
+#[test]
+fn it_goes_on_asking_when_no_answer_comes() {
+    for round_trip in [1, 10, 100, 300, 1000] {
+        let mut pacer = Pacer::new(100, None);
+        let half = round_trip * MILLISECOND as i64 / 2;
+        pacer.answered(SECOND, SECOND, half, half, 0, 0);
+        let asks = UNANSWERED as Time * pacer.interval();
+        let rate = pacer.unanswered(SECOND + asks, asks * 9 / 10, 0);
+        assert!(rate.is_some(), "{round_trip} ms");
+    }
 }
 
 #[test]

@@ -107,10 +107,12 @@ syq cp --from hostA data --to hostB --into backup \
   it takes for that. So with `nice=80`, for example, it can end up with less than a
   fifth of the bandwidth.
 - To what begins later, it gives way step by step. Over long distances it can take
-  twenty seconds or more until that has most of the bandwidth. It takes longer on
-  networks that lose packets all the time or deliver them at irregular intervals.
+  twenty seconds or more until that has most of the bandwidth, and minutes if the
+  router has room for only few packets.
 - It can't tell where packets don't queue for long, or where every connection has a
   queue of its own, as with some routers. There it takes as much as any other copy.
+  On busy wireless networks, packets sometimes wait longer than the router has room
+  for. Then other traffic can lose half of its speed.
 - If the tightest spot is the network card of the sending computer, as on many
   servers, the copy watches how much that card sends in all. This works only on
   Linux, if all of the copy goes through one card, and if that card's speed is
