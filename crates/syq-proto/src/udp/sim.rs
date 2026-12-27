@@ -139,10 +139,11 @@ impl Link {
         bytes
     }
 
-    /// When so many bytes have left that begin to at `from`.
-    fn left(&self, mut from: Time, mut bytes: f64) -> Time {
+    /// When so many bytes have left that begin to at `from`. If that is before `now`, they still
+    /// leave as fast as now.
+    fn left(&self, now: Time, mut from: Time, mut bytes: f64) -> Time {
         loop {
-            let (rate, until) = self.rate(from);
+            let (rate, until) = self.rate(from.max(now));
             let end = from + (bytes / rate * SECOND as f64).max(1.0) as Time;
             if end <= until {
                 return end;
@@ -186,7 +187,7 @@ impl Link {
         // Tokens saved while idle let packets out before their time.
         let saved = (self.allowance / self.rate(now).0 * SECOND as f64) as Time;
         let from = self.credit_until.max(now.saturating_sub(saved));
-        self.credit_until = self.left(from, size);
+        self.credit_until = self.left(now, from, size);
         self.busy_until = self.busy_until.max(now).max(self.credit_until);
         // Loss happens on the wire after the queue, in runs when `burst` is
         // above one: leave a run with chance 1/burst, and enter one often

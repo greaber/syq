@@ -431,7 +431,7 @@ fn a_copy_is_fast_where_packets_wait_for_their_turn() {
         (300.0, 0, 5, 50, [20, 20], 0.75),
         (300.0, 0, 5, 50, [100, 100], 0.45),
         (300.0, 0, 5, 50, [0, 40], 0.75),
-        (300.0, 3, 5, 50, [40, 40], 0.6),
+        (300.0, 3, 5, 50, [40, 40], 0.5),
     ];
     let runs = paths.map(|(megabits, slow, round_trip, queue, waits, _)| {
         (0..8).map(move |seed| {
@@ -1206,18 +1206,25 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
 /// Others and other copies let a queue grow and shrink. Packets do not wait for their turn there.
 #[test]
 fn a_queue_is_not_taken_for_waiting_for_a_turn() {
-    for (megabits, times, copies, cubic) in [
+    for (megabits, times, copies, cubic, slower) in [
         // Each packet takes 6 ms.
-        (2.0, (10, 100), 2, 0),
-        (10.0, (12, 100), 2, 0),
-        (100.0, (10, 100), 3, 0),
-        (50.0, (20, 80), 1, 4),
-        (100.0, (6, 100), 1, 8),
+        (2.0, (10, 100), 2, 0, None),
+        (10.0, (12, 100), 2, 0, None),
+        (100.0, (10, 100), 3, 0, None),
+        (50.0, (20, 80), 1, 4, None),
+        (100.0, (6, 100), 1, 8, None),
+        // What the link seemed to carry before says nothing about its queue then.
+        (50.0, (20, 60), 1, 4, Some(2.0)),
     ] {
         let shares = on_similar_paths(megabits, |megabits| {
-            crowd(megabits, times, copies, cubic, 0)
+            let mut crowd = crowd(megabits, times, copies, cubic, 0);
+            let slower = slower.map(|megabits| (10 * SECOND, megabits * 125_000.0));
+            crowd.there.rates.extend(slower);
+            crowd
         });
-        let path = format!("{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic");
+        let path = format!(
+            "{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic, then {slower:?}"
+        );
         assert!(shares.iter().all(|shares| !shares.turns), "{path}");
     }
 }

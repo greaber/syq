@@ -887,10 +887,8 @@ impl Controller {
         let trip = ack.arrival.wrapping_sub(at) as i64;
         self.trip.add(now, trip);
         // Waits that are short for this path do no harm. Where it is slow, a few packets take as
-        // long. But waits can make a copy slow as well, and then the link looks much faster.
-        let link = self.bursts.rate().unwrap_or(0.0);
-        let rate = self.measured_rate().max(link / TOGETHER).max(MIN_RATE);
-        let few = 4.0 * PACKET as f64 / rate;
+        // long.
+        let few = 4.0 * PACKET as f64 / self.measured_rate().max(MIN_RATE);
         let much = BUNCH_TIME.max(self.min_round_trip / 4);
         let much = much.max((few * SECOND as f64) as Time);
         self.turns[0].add(at, trip, much);
@@ -1360,11 +1358,10 @@ impl Controller {
         self.up_from = self.measured_rate();
         self.up_tried = self.up_gain_now();
         self.up_best = 0.0;
-        // Where hardly more than one packet leaves in a round trip, the next would only leave when
-        // this is over, and the copy would never get faster.
-        let wait = self.next_send.saturating_sub(now);
-        if wait > self.min_round_trip / 4 {
-            self.next_send = now + (wait as f64 / self.up_tried) as Time;
+        if self.pipe() < 2 * PACKET {
+            // With one packet in a round trip, the next would only leave when this is over, and
+            // the copy would never get faster.
+            self.next_send = self.next_send.min(now);
         }
         self.enter(now, Phase::Up { began: now });
         self.up_tally = Tally::new(now, TallyKind::Other);
@@ -1976,32 +1973,13 @@ mod tests {
 
     #[test]
     fn a_copy_with_one_packet_in_a_round_trip_sends_another_to_get_faster() {
-        // A packet has just left. At this rate, the next leaves after one more round trip.
-        let mut path = crowded(10.0, &[]);
-        path.next_send = SECOND + 100 * MILLISECOND;
-        path.go_up(SECOND);
-        assert!(path.next_send < SECOND + 95 * MILLISECOND);
-        // Where many leave, it makes no difference.
-        path.next_send = SECOND + MILLISECOND;
-        path.go_up(SECOND);
-        assert_eq!(path.next_send, SECOND + MILLISECOND);
-    }
-
-    #[test]
-    fn waits_show_however_slow_they_made_a_copy() {
-        // The copy has got ten packets a second, over a link that carries ten thousand or a hundred.
-        for (spread, show) in [(1, true), (100, false)] {
-            let mut path = crowded(10.0, &[spread; 31]);
-            path.min_round_trip = 10 * MILLISECOND;
-            // One packet waits for its turn, and the one before did not.
-            for (at, trip) in [(0, 5), (1, 35)] {
-                let ack = Ack {
-                    arrival: (at + trip) * MILLISECOND,
-                    ..Ack::default()
-                };
-                path.heard(SECOND, at * MILLISECOND, SECOND, &ack);
-            }
-            assert_eq!(path.turns[0].rounds == 1, show, "{spread}");
+        // A packet has just left, and the next is due when that has been acknowledged.
+        for (rate, at_once) in [(10.0, true), (30.0, false)] {
+            let mut path = crowded(rate, &[]);
+            let due = SECOND + path.min_round_trip;
+            path.next_send = due;
+            path.go_up(SECOND);
+            assert_eq!(path.next_send, if at_once { SECOND } else { due });
         }
     }
 
