@@ -232,10 +232,13 @@ fn into_new_never_uses_an_existing_parent_as_the_new_directory() {
     write(&t.path("src/file"), b"source");
     write(&t.path("dst/file"), b"original");
     for path in ["dst/missing/..", "dst/missing/../."] {
-        let output = native_syq(&["cp", &t.s("src/file"), "--into-new", &t.s(path)]);
-        assert!(!output.status.success(), "{path}: {output:?}");
-        assert_eq!(read(&t.path("dst/file")), b"original");
-        assert!(!t.path("dst/missing").exists());
+        for extra in [&[][..], &["--dry-run"]] {
+            let args = ["cp", &t.s("src/file"), "--into-new", &t.s(path)];
+            let output = native_syq(&[&args[..], extra].concat());
+            assert!(!output.status.success(), "{path}: {output:?}");
+            assert_eq!(read(&t.path("dst/file")), b"original");
+            assert!(!t.path("dst/missing").exists());
+        }
     }
     run_native_ok(&["cp", &t.s("src/file"), "--into-new", &t.s("dst/new/.")]);
     assert_eq!(read(&t.path("dst/new/file")), b"source");

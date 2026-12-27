@@ -159,11 +159,11 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             let destination = args.native.locations.last().unwrap();
             let file_upload =
                 !stored(destination) && manifest.callbacks.iter().any(|e| e.dst.path().is_some());
-            // In a mixed batch the ordinary copy checks the container first.
+            // In a mixed mapping the ordinary copy checks the container first,
+            // even if the callbacks will run one at a time.
             // Use the callback session's one check at the phase boundary so
             // even a new directory is pinned before any callback can run.
-            let mixed_files = file_upload && slots.is_some() && !manifest.paths.entries.is_empty();
-            if file_upload && !mixed_files {
+            if file_upload && manifest.paths.entries.is_empty() {
                 sessions.check_directory(args, None)?;
             }
             runtime.block_on(sessions.prepare_storage(
@@ -182,9 +182,9 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     &manifest.callbacks,
                     &writer,
                     totals,
-                    mixed_files,
+                    file_upload,
                 )?;
-                if mixed_files {
+                if file_upload {
                     sessions.check_directory(args, expected)?;
                 }
             }
@@ -224,14 +224,14 @@ fn run_pathname_phase(
     callbacks: &[Entry],
     writer: &Arc<ResultsWriter>,
     totals: &mut Totals,
-    batched_files: bool,
+    file_upload: bool,
 ) -> Result<Option<(u64, u64)>> {
     let mut ordinary = args.clone();
     ordinary.streams.mapping_fd = None;
-    let callback_paths = callbacks.iter().any(|e| e.dst.path().is_some());
-    let directory = batched_files.then(|| Arc::new(std::sync::OnceLock::new()));
+    let directory = file_upload.then(|| Arc::new(std::sync::OnceLock::new()));
     ordinary.streams.pathname_directory = directory.clone();
-    if callback_paths && !batched_files {
+    // Only storage containers have already been checked by Sessions::prepare.
+    if !file_upload && callbacks.iter().any(|e| e.dst.path().is_some()) {
         ordinary.native.target_existence = Existence::Any;
     }
     if let Some(s3) = ordinary.storage.options.as_mut() {
@@ -685,7 +685,7 @@ impl Sessions {
                 slot.insert(session);
             }
         }
-        if manifest.callbacks.iter().any(|e| e.dst.path().is_some()) {
+        if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
                 session
                     .check_container(&destination.path, args.native.target_existence)

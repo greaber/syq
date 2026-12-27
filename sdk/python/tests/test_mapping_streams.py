@@ -307,18 +307,27 @@ for i in range(12):
         (source / "source").write_bytes(b"ordinary")
         destination = self.root / "destination"
         destination.mkdir()
+        original = destination / "ordinary"
+        original.write_bytes(b"keep")
         started = []
         def produce(out):
             started.append(True)
             out.write(b"payload")
-        result = self.client.cp(mapping=[
+        entries = [
             syq.MappingEntry("source", "ordinary"),
             syq.MappingEntry(syq.StreamSource(produce), "first"),
             syq.MappingEntry(syq.StreamSource(produce), "second"),
-        ], cwd=source, into_new=destination / "missing/..", check=False)
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertEqual(started, [])
-        self.assertEqual(list(destination.iterdir()), [])
+        ]
+        for count, options in ((1, {}), (2, {}), (2, {"stream_concurrency": 1}),
+                               (2, {"resource_limits": "bandwidth=1M"}), (2, {"follow_dst": True}),
+                               (2, {"dry_run": True})):
+            with self.subTest(count=count, options=options):
+                result = self.client.cp(mapping=entries[:count + 1], cwd=source,
+                                        into_new=destination / "missing/..", check=False, **options)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertEqual(started, [])
+                self.assertEqual(list(destination.iterdir()), [original])
+                self.assertEqual(original.read_bytes(), b"keep")
 
     def test_batch_does_not_take_an_intervening_into_new_directory(self):
         destination = self.root / "new"

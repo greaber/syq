@@ -5471,6 +5471,18 @@ fn run_transfer(
     // (lexically only; symlinks stay the self-copy guard's business) keeps
     // `dst`, `dst/`, `dst/.` and `dst//` from producing keys that disagree.
     let operator_dst_root = clean_root(&dst.path);
+    // A final ".." always names a parent. Reject it in planning too, so
+    // previews and copies that need no writes agree with exclusive mkdir.
+    if args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && (operator_dst_root == b".." || operator_dst_root.ends_with(b"/.."))
+    {
+        return Err(new_target_exists(&display_plan_target(
+            dst,
+            &operator_dst_root,
+            &args,
+        )));
+    }
     // Only exact placement onto bare `~` needs the receiver's canonical
     // spelling: it names HOME rather than a literal leaf. Other placements
     // keep the operator's spelling; registration handles their path policy.
