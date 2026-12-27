@@ -2552,6 +2552,7 @@ mod coordinator_argv_roundtrip {
                     plan: descriptor_copy,
                     http_source,
                     mapping_fd: stream_mapping_fd,
+                    pathname_directory,
                     concurrency: stream_concurrency,
                     preserve_times: stream_preserve_times,
                 },
@@ -2887,6 +2888,7 @@ mod coordinator_argv_roundtrip {
         assert!(descriptor_copy.is_none());
         assert!(http_source.is_none());
         assert!(stream_mapping_fd.is_none());
+        assert!(pathname_directory.is_none());
         assert_eq!(*stream_concurrency, None);
         assert!(!s3_metadata.active());
         assert!(results_override.is_none());

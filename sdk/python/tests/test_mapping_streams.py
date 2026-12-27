@@ -301,6 +301,25 @@ for i in range(12):
         self.assertEqual((self.root / "new/first").read_bytes(), b"payload")
         self.assertEqual((self.root / "new/second").read_bytes(), b"payload")
 
+    def test_mixed_into_new_cannot_use_an_existing_parent(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "source").write_bytes(b"ordinary")
+        destination = self.root / "destination"
+        destination.mkdir()
+        started = []
+        def produce(out):
+            started.append(True)
+            out.write(b"payload")
+        result = self.client.cp(mapping=[
+            syq.MappingEntry("source", "ordinary"),
+            syq.MappingEntry(syq.StreamSource(produce), "first"),
+            syq.MappingEntry(syq.StreamSource(produce), "second"),
+        ], cwd=source, into_new=destination / "missing/..", check=False)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertEqual(started, [])
+        self.assertEqual(list(destination.iterdir()), [])
+
     def test_batch_does_not_take_an_intervening_into_new_directory(self):
         destination = self.root / "new"
         def produce(out):
@@ -328,21 +347,26 @@ for i in range(12):
         for size in (4096, 65536):
             self.assertEqual((destination / f"nested/{size}").read_bytes(), b"x" * size)
 
-    def test_batch_selects_the_pathname_directory_before_starting_the_producer(self):
+    def test_batch_selects_the_pathname_directory_before_any_callback(self):
+        import threading
         source = self.root / "input"
         source.mkdir()
         (source / "source").write_bytes(b"ordinary")
         destination = self.root / "new"
         moved = self.root / "moved"
-        def produce(out):
-            destination.rename(moved)
-            destination.mkdir()
-            out.write(b"payload")
+        lock = threading.Lock()
+        def consume(reader):
+            with lock:
+                if not moved.exists():
+                    destination.rename(moved)
+                    destination.mkdir()
+            self.assertEqual(reader.read(), b"ordinary")
         self.client.cp(mapping=[
             syq.MappingEntry("source", "ordinary"),
-            syq.MappingEntry("source", syq.StreamDestination(lambda reader: reader.read())),
-            syq.MappingEntry(syq.StreamSource(produce), "nested/item"),
-        ], cwd=source, into_new=destination)
+            syq.MappingEntry("source", syq.StreamDestination(consume)),
+            syq.MappingEntry("source", syq.StreamDestination(consume)),
+            syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"payload")), "nested/item"),
+        ], cwd=source, into_new=destination, stream_concurrency=2)
         self.assertEqual(list(destination.iterdir()), [])
         self.assertEqual((moved / "ordinary").read_bytes(), b"ordinary")
         self.assertEqual((moved / "nested/item").read_bytes(), b"payload")

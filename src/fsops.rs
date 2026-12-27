@@ -1498,7 +1498,7 @@ impl FsOps {
                 return Err(error);
             }
         } else if !create {
-            // A preceding pathname phase may have created the directory.
+            // A non-exclusive destination can have appeared since the check.
             // Pin it before inspecting its children or starting a producer.
             while let Some(component) = selection.missing.front() {
                 if require_absent {

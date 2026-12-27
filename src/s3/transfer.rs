@@ -1338,6 +1338,12 @@ impl Engine {
             transferred?;
             finished?;
             restored?;
+            if let Some(directory) = &self.args.streams.pathname_directory {
+                let path = RelativePath::new(destination.prefix.as_bytes())?;
+                if let Some(meta) = pruning::metadata_optional(&destination.root, &path)? {
+                    let _ = directory.set((meta.dev, meta.ino));
+                }
+            }
         }
         Ok(())
     }
