@@ -313,7 +313,8 @@ async fn a_burst_uses_one_stream_per_full_group_and_a_final_short_group() {
                 .unwrap();
             let commands: Vec<wire::Command<'_>> = wire::unpack(&data).unwrap();
             assert!(commands.iter().all(|c| c.put && c.data.len() == 4096));
-            assert!(data.len() + 4 + 1 <= mux::FRAME as usize);
+            let framed_len = data.len() + 4 + 1; // Length prefix and dispatch marker.
+            assert!(framed_len <= mux::FRAME as usize);
             lengths.push(commands.len());
             response.send_reset(PROVIDER_TIMEOUT.into());
         } else {
