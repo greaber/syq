@@ -273,21 +273,25 @@ impl Started {
 
     /// Whether nobody can tell if there is a job now.
     pub(crate) fn is_unclear(&self) -> bool {
-        let was_lost = matches!(self.code, None | Some(NO_CONNECTION));
-        self.id.is_none() && was_lost && self.was_reached
+        self.id.is_none() && self.has_no_end() && self.was_reached
+    }
+
+    fn has_no_end(&self) -> bool {
+        matches!(self.code, None | Some(NO_CONNECTION))
     }
 }
 
 /// Have `server` start a job. `ask` returns the exit status, and what came. If the connection
-/// was lost, it is asked again for the same start, so it must begin the job only once. The
-/// server `is_remembered` before that, so that the job can be found in any case. Messages
-/// begin with `program`.
+/// was lost, it is told to ask what became of that instead ([`begun_command`]), so nothing is
+/// ever started twice. The server `is_remembered` before that, so that the job can be found
+/// in any case. Messages begin with `program`.
 pub(crate) fn start(
     program: &str,
     server: &str,
     is_remembered: bool,
-    mut ask: impl FnMut() -> Result<(Option<i32>, Vec<u8>)>,
+    mut ask: impl FnMut(bool) -> Result<(Option<i32>, Vec<u8>)>,
 ) -> Result<Started> {
+    let is_new = is_remembered && !Remembered::read().servers.contains_key(server);
     if let Some(Err(error)) = is_remembered.then(|| remember(server, false)) {
         // As with a home directory that is read-only. The user still gets the name of the job.
         let _ = writeln!(
@@ -295,30 +299,45 @@ pub(crate) fn start(
             "{program}: cannot remember {server}, so name it to list its jobs: {error:#}"
         );
     }
-    let (since, mut was_reached, mut said) = (Instant::now(), false, false);
-    let started = loop {
-        let mut started = Started::new(ask()?);
+    let remembered = is_new.then(Remembered::read);
+    let (since, mut was_reached) = (Instant::now(), false);
+    let mut start = || loop {
+        let mut started = Started::new(ask(was_reached)?);
+        let is_news = !was_reached;
         started.was_reached |= was_reached;
         was_reached = started.was_reached;
         if !started.is_unclear() || since.elapsed() > STARTS_WITHIN {
-            break started;
+            return Ok(started);
         }
-        if !said {
+        if is_news {
             let _ = writeln!(
                 io::stderr(),
                 "{program}: lost the connection to {server}; asking again"
             );
-            said = true;
         }
         std::thread::sleep(AGAIN);
     };
-    if is_remembered {
+    let started: Result<Started> = start();
+    let can_have_begun = match &started {
+        // Even if the server was never heard, as that can have been in the first moment.
+        Ok(started) => started.id.is_some() || started.has_no_end(),
+        Err(_) => was_reached,
+    };
+    if is_remembered && can_have_begun {
         // Whoever looked meanwhile may have found no job there yet, and forgotten the server.
         // If this fails, that did not happen, most likely, and the user needs the name of the
         // job.
-        let _ = remember(server, started.was_reached);
+        let _ = remember(server, was_reached);
+    } else if let Some(remembered) = remembered {
+        // There is no job, and the name may not even be one of a server.
+        remembered.forget(&[server]);
     }
-    Ok(started)
+    started
+}
+
+/// Has the server say what became of this start, as [`copy_command`] would.
+pub(crate) fn begun_command(spec: &RemoteSpec, start: &str) -> String {
+    there(spec, ["begun", start].map(OsStr::new))
 }
 
 /// A copy connects to the other server until then, and reads what authorizes that.

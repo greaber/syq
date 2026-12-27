@@ -1,10 +1,12 @@
 //! What is asked for on the machine that has the jobs. The other side of [`front`].
 
 use super::run::{self, Order};
+use super::servers::NO_CONNECTION;
 use super::*;
 use anyhow::bail;
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
 
 /// The line that every answer begins with. Login shells can say something before that.
@@ -52,9 +54,16 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
             let order = order(args)?;
             match run::start(&me, &order, &mut io::stderr())? {
                 Ok(id) => writeln!(out, "{id}")?,
-                // The others mean something else to whoever has started this.
-                Err(code @ 1..=123) if order.says_ready.is_some() => return Ok(code),
-                Err(_) => return Ok(1),
+                Err(code) => return Ok(code),
+            }
+        }
+        ("begun", [start]) => {
+            ensure_start(start)?;
+            match run::begun(start, &mut io::stderr())? {
+                Some(Ok(id)) => writeln!(out, "{id}")?,
+                Some(Err(code)) => return Ok(code),
+                // As if there was no connection, so that somebody asks again.
+                None => return Ok(NO_CONNECTION),
             }
         }
         ("runner", [_, lock, ..]) => {
@@ -82,6 +91,7 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
             let dir = Dir::open(id)?;
             hint(&dir)?;
             log(&dir, from.parse()?, false, out, watcher)?;
+            ensure_all(&dir)?;
         }
         ("follow", [id, from]) => {
             let dir = Dir::open(id)?;
@@ -89,6 +99,7 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
             dir.ours()?;
             hint(&dir)?;
             log(&dir, from.parse()?, true, out, watcher)?;
+            ensure_all(&dir)?;
         }
         ("filter", [id, _, ..]) => return filter(&Dir::open(id)?, &args[1..]),
         ("wait", [id]) => {
@@ -123,6 +134,13 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
     Ok(0)
 }
 
+/// It is also the name of a file.
+fn ensure_start(start: &str) -> Result<()> {
+    let is_plain = !start.is_empty() && start.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    ensure!(is_plain, "this is no name for a start");
+    Ok(())
+}
+
 fn order(args: &[OsString]) -> Result<Order> {
     let mut order = Order::default();
     let mut args = args;
@@ -130,15 +148,12 @@ fn order(args: &[OsString]) -> Result<Order> {
         args = match args {
             [flag, rest @ ..] if flag == "--" => {
                 order.command = rest.to_vec();
-                if order.start.is_empty() {
-                    order.start = new_start()?;
-                }
                 return Ok(order);
             }
             [flag, value, rest @ ..] if flag == "--start" => {
-                order.start = value.to_string_lossy().into_owned();
-                let is_plain = order.start.bytes().all(|byte| byte.is_ascii_alphanumeric());
-                ensure!(is_plain, "this is no name for a start");
+                let start = value.to_string_lossy().into_owned();
+                ensure_start(&start)?;
+                order.start = Some(start);
                 rest
             }
             [flag, value, rest @ ..] if flag == "--name" => {
@@ -222,6 +237,16 @@ fn hint(dir: &Dir) -> Result<()> {
     Ok(())
 }
 
+/// A command without a terminal gets the error itself.
+fn ensure_all(dir: &Dir) -> Result<()> {
+    let is_cut = dir.outcome()?.is_some_and(|outcome| outcome.cut);
+    ensure!(
+        !is_cut,
+        "the end of this log is missing, as it could not be written. The disk may have been full"
+    );
+    Ok(())
+}
+
 /// What the command has said from this byte on. If it `follows`, until the job ends.
 fn log(dir: &Dir, from: u64, follows: bool, out: &mut dyn Write, watcher: Watcher) -> Result<()> {
     let mut log = File::open(dir.file("log")).context("read the log")?;
@@ -255,8 +280,13 @@ fn filter(dir: &Dir, command: &[OsString]) -> Result<i32> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => bail!("{name}: command not found"),
         status => {
             let status = status.with_context(|| format!("run {name}"))?;
-            // That of a lost connection means something else, and there is none for a signal.
-            Ok(status.code().map_or(1, |code| code.min(254)))
+            Ok(match (status.code(), status.signal()) {
+                // That of a lost connection means something else.
+                (Some(code), _) => code.min(NO_CONNECTION - 1),
+                // Whoever reads that has enough.
+                (None, Some(libc::SIGPIPE)) => 0,
+                (None, signal) => 128 + signal.unwrap_or_default(),
+            })
         }
     }
 }

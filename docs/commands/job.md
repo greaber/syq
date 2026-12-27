@@ -83,9 +83,8 @@ current one. Use `-C` for another. For what a shell does, start one:
 syq job run nas -- sh -c 'make && make install'
 ```
 
-If the connection is lost while the job starts, syq asks again for the same start.
-That never starts the command twice. If syq cannot tell whether the job has begun,
-it says so.
+If the connection is lost while the job starts, syq asks the server what became of
+it. It never starts the command twice, and says so if it cannot tell.
 
 <!-- CLI: job run -->
 ```text
@@ -198,7 +197,7 @@ also after your connection was lost for a while. Press Ctrl-C to stop watching.
 The job goes on.
 
 A command after `--` runs on the server and reads the log there, so that a long
-one need not be copied. Syq exits as that command does.
+one need not be copied. Syq exits as that command does, with 254 for 255.
 
 ```sh
 syq job log nas:k9v4x -- tail -n 50

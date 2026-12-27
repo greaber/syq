@@ -2532,13 +2532,13 @@ fn run_remote(
     }
     ensure_coordinator_command_fits(remote_cmd.len(), command_sources)?;
 
-    let separate_login = || {
+    let separate_login = |remote_cmd: &str| {
         direct_command(
             &rsh,
             coordinator.user.as_deref(),
             &coordinator_host,
             coordinator.port,
-            &remote_cmd,
+            remote_cmd,
             default_ssh_agent_policy.as_ref(),
         )
     };
@@ -2552,8 +2552,10 @@ fn run_remote(
         // directive from its input before it says it is ready, as an
         // attached one does; the job passes the input on to it.
         let input = entry_key.as_ref().zip(directive.as_ref());
-        let run = || {
-            let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
+        let run = |remote_cmd: &str, reads_input: bool| {
+            let input = input.filter(|_| reads_input);
+            let login = || separate_login(remote_cmd);
+            let mut child = spec.start_coordinator(remote_cmd, login, |cmd| {
                 cmd.stdin(if input.is_some() {
                     Stdio::piped()
                 } else {
@@ -2594,9 +2596,13 @@ fn run_remote(
             [] => String::new(),
             options => format!(", with the same {}", options.join(" and ")),
         };
-        let ask = || {
+        let ask = |is_again: bool| {
+            let again = is_again.then(|| crate::job::servers::begun_command(&spec, &start));
             let output = spec.with_helper(
-                |_| run(),
+                |_| match &again {
+                    Some(command) => run(command, false),
+                    None => run(&remote_cmd, true),
+                },
                 |out| {
                     out.as_ref()
                         .is_ok_and(|out| crate::remote_helper::needs_install(out.status.code()))
@@ -2700,24 +2706,28 @@ fn run_remote(
                 })
             })
             .transpose()?;
-        let mut child = spec.start_coordinator(&remote_cmd, separate_login, |cmd| {
-            cmd.stdin(
-                if follow_requester
-                    || path.is_some()
-                    || args.mapping.contents.is_some()
-                    || entry_key.is_some()
-                    || sources_input.is_some()
-                {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                },
-            )
-            .stderr(Stdio::inherit());
-            if relay.is_some() {
-                cmd.stdout(Stdio::piped());
-            }
-        })?;
+        let mut child = spec.start_coordinator(
+            &remote_cmd,
+            || separate_login(&remote_cmd),
+            |cmd| {
+                cmd.stdin(
+                    if follow_requester
+                        || path.is_some()
+                        || args.mapping.contents.is_some()
+                        || entry_key.is_some()
+                        || sources_input.is_some()
+                    {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    },
+                )
+                .stderr(Stdio::inherit());
+                if relay.is_some() {
+                    cmd.stdout(Stdio::piped());
+                }
+            },
+        )?;
         let mut path_guard = if let Some(path) = &path {
             let identified = match crate::data_path::identify_helper(&mut child) {
                 Ok(Some(status)) => return Ok((status, relay)),

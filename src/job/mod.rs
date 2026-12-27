@@ -54,7 +54,7 @@ pub(crate) use run::new_start;
 pub(crate) use serve::main as served;
 
 const FORMAT: u32 = 1;
-/// What became of each start, by the name that it was given ([`run`]).
+/// What became of each start, by the name that it was given ([`run::begun`]).
 const STARTS: &str = ".starts";
 /// Nobody asks for a start again after this long.
 const STARTED: Duration = Duration::from_secs(24 * 60 * 60);
@@ -103,6 +103,9 @@ struct Outcome {
     /// It did not end by itself when it was told to.
     #[serde(default)]
     killed: bool,
+    /// Not all that it wrote to its terminal is in the log.
+    #[serde(default)]
+    cut: bool,
     ended: u64,
 }
 

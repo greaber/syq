@@ -39,25 +39,24 @@ pub(super) struct Order {
     pub(super) takes_input: bool,
     /// The command has a terminal for its output.
     pub(super) terminal: bool,
-    /// Asking again with the same one starts nothing ([`new_start`], [`Start`]).
-    pub(super) start: String,
+    /// So that somebody can ask what became of this start ([`begun`]).
+    pub(super) start: Option<String>,
     pub(super) command: Vec<OsString>,
 }
 
 /// How to run this program again, up to the argument that says what to do.
 type Me = [OsString];
 
-/// What became of a start, for whoever asks for it again. This stays after its job.
-#[derive(Default, Serialize, Deserialize)]
+/// What became of a start, for [`begun`]. This stays after its job.
+#[derive(Serialize, Deserialize)]
 struct Start {
-    /// The job. Empty as long as there is none.
     id: String,
-    /// It ended before it was under way: how, and what it said last.
+    /// The job ended before it was under way: the exit status, and what it said last.
     failed: Option<(i32, String)>,
 }
 
-/// Start a job, unless this very start was asked for before. Returns its ID, or how the
-/// command ended if it was not under way before. What that has said goes to `errors`.
+/// Start a job. Returns its ID, or the exit status if the command ended before it was under
+/// way. What that has said goes to `errors`.
 pub(super) fn start(
     me: &Me,
     order: &Order,
@@ -71,111 +70,104 @@ pub(super) fn start(
     let root = make_root()?;
     // That this fails is no reason not to start another one.
     let _ = forget_old();
-    let starts = root.join(STARTS);
-    let made = (fs::DirBuilder::new().recursive(true).mode(0o700)).create(&starts);
-    made.with_context(|| format!("create {}", starts.display()))?;
-    let known = starts.join(&order.start);
-    let mut first = OpenOptions::new();
-    let (dir, mut runner) = match first.write(true).create_new(true).mode(0o600).open(&known) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (begun(&root, &known)?, None),
-        first => {
-            first.with_context(|| format!("create {}", known.display()))?;
-            let began = begin(me, order, &root, &known);
-            if began.is_err() {
-                // Nothing has run, so whoever asks again gets a job.
-                let _ = fs::remove_file(&known);
-            }
-            began.map(|(dir, runner)| (dir, Some(runner)))?
-        }
+    let known = order.start.as_ref().map(|start| start_file(&root, start));
+    let note = |id: String, failed| match &known {
+        Some(known) => replace(known, &Start { id, failed }),
+        None => Ok(()),
     };
+    if let Some(starts) = known.as_ref().and_then(|known| known.parent()) {
+        let made = (fs::DirBuilder::new().recursive(true).mode(0o700)).create(starts);
+        made.with_context(|| format!("create {}", starts.display()))?;
+    }
+    let (dir, lock) = make(&root, order)?;
+    let runner = note(dir.id(), None).and_then(|()| spawn_runner(me, order, &dir, &lock));
+    // Only the runner holds it now.
+    drop(lock);
+    if runner.is_err() {
+        // In this order, or it would look as if the job had begun.
+        known.as_ref().map_or(Ok(()), fs::remove_file)?;
+        dir.remove()?;
+    }
+    let mut runner = runner?;
     let (since, limit) = (Instant::now(), order.says_ready.unwrap_or(LOGIN));
     loop {
         // In this order: one that has ended by now can have been under way before.
-        let is_over = match &mut runner {
-            Some(runner) => runner.try_wait()?.is_some(),
-            None => !dir.is_held().unwrap_or(false),
-        };
+        let is_over = runner.try_wait()?.is_some();
         if is_under_way(&dir) {
             return Ok(Ok(dir.id()));
-        }
-        if runner.is_none() && dir.job()?.is_none() {
-            // Whoever asked first has removed it, or the user has.
-            let start: Start = read(&known)?.unwrap_or_default();
-            let (code, said) = start.failed.context("the job has ended and was removed")?;
-            errors.write_all(said.as_bytes())?;
-            return Ok(Err(code));
         }
         let is_late = !is_over && since.elapsed() > limit;
         if is_over || is_late {
             if is_late {
                 cancel(&dir)?;
-                if let Some(runner) = &mut runner {
-                    runner.wait()?;
-                }
+                runner.wait()?;
             }
-            let mut said = Vec::new();
-            let log = File::open(dir.file("log")).and_then(|mut log| log.read_to_end(&mut said));
-            if runner.is_none() && log.is_err() && dir.job()?.is_none() {
-                // Somebody else was faster.
-                continue;
-            }
-            log?;
-            errors.write_all(&said)?;
+            let mut said = fs::read(dir.file("log"))?;
             let code = dir.outcome()?.map_or(1, |outcome| outcome.code);
-            let last = &said[said.len().saturating_sub(1 << 16)..];
-            let failed = Some((code, String::from_utf8_lossy(last).into_owned()));
-            let id = dir.id();
-            let _ = replace(&known, &Start { id, failed });
-            let removed = dir.remove();
-            if dir.job()?.is_some() {
-                removed?;
+            // The others mean something else to whoever has started this.
+            let is_plain = !is_late && order.says_ready.is_some() && (1..=123).contains(&code);
+            let code = if is_plain { code } else { 1 };
+            if is_late {
+                let limit = limit.as_secs();
+                writeln!(said, "the command was not under way after {limit} s")?;
             }
-            let limit = limit.as_secs();
-            ensure!(
-                !is_late,
-                "the command was not under way after {limit} seconds"
-            );
+            let last = &said[said.len().saturating_sub(1 << 16)..];
+            let last = String::from_utf8_lossy(last).into_owned();
+            // Whoever has started this may be gone, and somebody else asks. If this cannot be
+            // written, the job tells.
+            let noted = note(dir.id(), Some((code, last)));
+            let _ = errors.write_all(&said);
+            if noted.is_ok() {
+                dir.remove()?;
+            }
             return Ok(Err(code));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn begin(me: &Me, order: &Order, root: &Path, known: &Path) -> Result<(Dir, Child)> {
-    let (dir, lock) = make(root, order)?;
-    let id = dir.id();
-    // Only the runner holds the lock after this.
-    let runner = replace(known, &Start { id, failed: None })
-        .and_then(|()| spawn_runner(me, order, &dir, &lock));
-    if runner.is_err() {
-        dir.remove()?;
-    }
-    Ok((dir, runner?))
+fn start_file(root: &Path, start: &str) -> PathBuf {
+    root.join(STARTS).join(start)
 }
 
-/// The job of a start that somebody has asked for before.
-fn begun(root: &Path, known: &Path) -> Result<Dir> {
+/// What [`start`] has returned, or will, for whoever did not get that. This changes nothing.
+/// None if nobody can tell now. That start may not have come that far, or it was on another
+/// machine with the same name.
+pub(super) fn begun(
+    start: &str,
+    errors: &mut dyn io::Write,
+) -> Result<Option<std::result::Result<String, i32>>> {
+    let root = root()?;
+    let known = start_file(&root, start);
     let since = Instant::now();
-    loop {
-        // It is empty for a moment.
-        match read::<Start>(known) {
-            Ok(Some(start)) => return Ok(Dir(root.join(start.id))),
-            Ok(None) => bail!("the job did not start"),
-            Err(_) => {}
+    while since.elapsed() < LOGIN {
+        let Some(Start { id, .. }) = read(&known)? else {
+            break;
+        };
+        let dir = Dir(root.join(&id));
+        // The user can have removed it since it was under way.
+        let has_begun = is_under_way(&dir) || dir.job()?.is_none();
+        // In this order: this is written before a job goes that was never under way.
+        match read::<Start>(&known)? {
+            Some(Start { failed: None, .. }) if has_begun => return Ok(Some(Ok(id))),
+            Some(Start { failed: None, .. }) => {}
+            Some(Start { failed, .. }) => {
+                let (code, said) = failed.unwrap_or_default();
+                errors.write_all(said.as_bytes())?;
+                return Ok(Some(Err(code)));
+            }
+            None => break,
         }
-        ensure!(
-            since.elapsed() < LOGIN,
-            "an earlier start of this did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(100));
     }
+    Ok(None)
 }
 
 /// Make everything but the runner. Returns the lock, which is taken. Others only see the job
 /// then, so that nobody ever takes it for one that is over.
 fn make(root: &Path, order: &Order) -> Result<(Dir, File)> {
     let there = || format!("create a job in {}", root.display());
-    let hidden = Dir(root.join(format!(".new-{}", order.start)));
+    let hidden = Dir(root.join(format!(".new-{}", new_start()?)));
     (fs::DirBuilder::new().mode(0o700).create(&hidden.0)).with_context(there)?;
     let make = || {
         let lock = fill(&hidden, order)?;
@@ -219,7 +211,7 @@ pub(super) fn is_id(text: &str) -> bool {
         && text.as_bytes().iter().all(is_letter)
 }
 
-/// What whoever starts a job calls that, to ask for it again if the answer got lost.
+/// What whoever starts a job calls that, to ask what became of it if the answer got lost.
 pub(crate) fn new_start() -> Result<String> {
     letters(LETTERS, 20)
 }
@@ -359,6 +351,14 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     replace(&dir.file("session.json"), &Session { boot, id: session })?;
     // If this does not work here, better no job than one that nobody can stop.
     processes::members(session)?;
+    let shared = Arc::new((Mutex::new(Course::default()), Condvar::new()));
+    let hears = shared.clone();
+    std::thread::spawn(move || {
+        let mut said = [0];
+        while control.read_exact(&mut said).is_ok() {
+            stop(&hears, session, said == [CANCELLED]);
+        }
+    });
     let job = dir.job()?.context("the job was removed")?;
     scope::enter(&dir.id());
     let log = || OpenOptions::new().append(true).open(dir.file("log"));
@@ -391,18 +391,14 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
             Ok(())
         })
     };
-    let mut child = child.spawn().context("start the command")?;
-
-    let shared = Arc::new((Mutex::new(Course::default()), Condvar::new()));
-    let hears = shared.clone();
-    std::thread::spawn(move || {
-        let mut said = [0];
-        while control.read_exact(&mut said).is_ok() {
-            stop(&hears, session, said == [CANCELLED]);
-        }
-    });
-    let status = child.wait()?;
     let (course, changed) = &*shared;
+    let child = {
+        // It never begins once somebody has stopped it.
+        let course = course.lock().unwrap();
+        let child = (!course.was_told).then(|| child.spawn());
+        child.transpose().context("start the command")?
+    };
+    let status = child.map(|mut child| child.wait()).transpose()?;
     let mut pause = Duration::from_millis(100);
     let mut course = course.lock().unwrap();
     while !course.was_told && is_there(session) {
@@ -413,16 +409,16 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     let mut course =
         (changed.wait_while(course, |course| course.was_told && !course.is_over)).unwrap();
     course.is_over = true;
-    if let Some(terminal) = terminal {
-        terminal.close();
-    }
+    let cut = terminal.is_some_and(Terminal::close);
     if course.was_told && !course.was_cancelled {
         // Whoever looks for it finds that it was lost, as if nothing had been written down
         // in time. There is nothing to look for in the session.
         return Ok(fs::remove_file(dir.file("session.json"))?);
     }
-    let code = status.code();
-    let code = code.unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+    let code = status.map_or(TOLD_TO_END, |status| {
+        let signal = || 128 + status.signal().unwrap_or_default();
+        status.code().unwrap_or_else(signal)
+    });
     let outcome = Outcome {
         code: match code {
             0 if course.was_cancelled => TOLD_TO_END,
@@ -430,6 +426,7 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
         },
         cancelled: course.was_cancelled,
         killed: course.was_killed,
+        cut,
         ended: now(),
     };
     replace_with(
@@ -543,6 +540,7 @@ pub(super) fn cancel(dir: &Dir) -> Result<bool> {
                     code: TOLD_TO_END,
                     cancelled: true,
                     killed: end.was_killed,
+                    cut: false,
                     ended: now(),
                 };
                 let outcome = serde_json::to_vec(&outcome)?;

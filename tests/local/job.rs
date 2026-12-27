@@ -7,7 +7,8 @@ struct Lab {
     root: Tmp,
 }
 
-/// Knows the servers that have a home directory. `down/NAME` cuts all its connections.
+/// Knows the servers that have a home directory. `down/NAME` cuts all its connections, and
+/// `down/NAME-answer` the next one after the greeting.
 const SSH: &str = r#"#!/bin/sh
 echo "Welcome to a shell that talks"
 while [ "$1" != -- ]; do shift; done
@@ -16,6 +17,11 @@ echo "$server" >> "$lab/logins"
 [ -d "$lab/$server" ] && [ ! -e "$lab/down/$server" ] || { echo "ssh: no $server" >&2; exit 255; }
 export HOME="$lab/$server"
 cd "$HOME"
+if [ -e "$lab/down/$server-answer" ]; then
+    rm "$lab/down/$server-answer"
+    sh -c "$line" | head -n 1
+    exit 255
+fi
 exec 3<&0
 sh -c "$line" <&3 3<&- &
 exec 3<&-
@@ -237,6 +243,8 @@ fn a_command_that_cannot_run_leaves_no_job() {
         (&["log", "one:zzzzz"], "there is no job zzzzz"),
         (&["log", ":zzzzz"], "there is no job zzzzz"),
         (&["list", "one:zzzzz"], "there is no job one:zzzzz"),
+        (&["list", ":zzzz"], "nas:k9v4x"),
+        (&["run", "@name", "--", "true"], "@name"),
         (&["cancel", "zzzzz"], "nas:k9v4x"),
     ] {
         let output = lab.output(args);
@@ -246,6 +254,9 @@ fn a_command_that_cannot_run_leaves_no_job() {
             "{args:?}: {errors}"
         );
     }
+    // No job has begun on this one.
+    let servers = lab.path("laptop/.local/state/syq/jobs/servers");
+    assert_eq!(std::fs::read_to_string(servers).unwrap(), "?none\n");
     // The server that nobody knows is on the list, as a job could have begun there before the
     // connection was lost. It does not hold up the list of all others for good.
     let output = lab.output(&["list"]);
@@ -864,6 +875,10 @@ fn a_command_can_read_the_log_where_it_is() {
             let output = lab.output(&["log", &job, "--", "sh", "-c", &format!("exit {code}")]);
             assert_eq!(output.status.code(), Some(code.parse().unwrap()));
         }
+        for (ends, code) in [("exit 255", 254), ("kill -9 $$", 137), ("kill -PIPE $$", 0)] {
+            let output = lab.output(&["log", &job, "--", "sh", "-c", ends]);
+            assert_eq!(output.status.code(), Some(code), "{ends}");
+        }
         let output = lab.output(&["log", &job, "--", "no-such-command"]);
         assert!(text(&output.stderr).contains("no-such-command: command not found"));
         let output = lab.output(&["log", "-f", &job, "--", "cat"]);
@@ -904,57 +919,85 @@ fn the_list_tells_what_a_job_is_and_since_when_it_is_silent() {
     assert_eq!(list.lines().count(), 2, "{list}");
 }
 
-/// Whoever got no answer asks again for the same start, whatever has become of that.
+/// Whoever got no answer asks what became of the start.
 #[test]
-fn asking_again_for_a_start_never_runs_the_command_twice() {
-    let lab = Lab::new(&[]);
-    let start = |name: &str, options: &[&str], script: &str| {
-        let mut command = lab.syq(&["--job", "run", "--start", name]);
-        command.args(options).args(["--", "sh", "-c", script]);
-        command.stdin(Stdio::null()).output().unwrap()
+fn what_became_of_a_start_can_be_asked() {
+    let lab = Lab::new(&["one"]);
+    let ask = |args: &[&str]| lab.syq(&[&["--job"], args].concat()).output().unwrap();
+    let last = |output: &Output| text(&output.stdout).lines().last().unwrap().to_owned();
+    assert_eq!(ask(&["begun", "none"]).status.code(), Some(255));
+    let both = |start: &[&str], name: &str| {
+        std::thread::scope(|scope| {
+            let begun = scope.spawn(|| {
+                let file = format!("laptop/.local/state/syq/jobs/.starts/{name}");
+                lab.until("it was written down", || lab.path(&file).exists());
+                ask(&["begun", name])
+            });
+            let started = ask(&[&["run", "--start", name], start].concat());
+            [started, begun.join().unwrap(), ask(&["begun", name])]
+        })
     };
-    let id = |output: &Output| text(&output.stdout).lines().last().unwrap().to_owned();
-    let ran = |name: &str| {
-        let file = lab.path("laptop").join(name);
-        std::fs::read_to_string(file).unwrap().lines().count()
-    };
-    let script = "echo x >> one; sleep 1";
-    let answers: Vec<_> = std::thread::scope(|scope| {
-        let asked: Vec<_> = (0..4)
-            .map(|_| scope.spawn(|| start("one", &[], script)))
-            .collect();
-        asked
-            .into_iter()
-            .map(|asked| asked.join().unwrap())
-            .collect()
-    });
-    assert!(
-        answers.iter().all(|answer| answer.status.success()),
-        "{answers:?}"
-    );
-    let job = id(&answers[0]);
-    assert!(
-        answers.iter().all(|answer| id(answer) == job),
-        "{answers:?}"
-    );
-    lab.job(&["wait", &format!(":{job}")]);
-    assert_eq!(id(&start("one", &[], script)), job);
-    lab.job(&["remove", &format!(":{job}")]);
-    let output = start("one", &[], script);
-    assert!(text(&output.stderr).contains("was removed"), "{output:?}");
-    assert_eq!(ran("one"), 1);
-    // One that failed before it was under way leaves no job, but its reason.
-    for _ in 0..2 {
-        let output = start(
-            "two",
-            &["--ready", "20"],
-            "echo x >> two; echo why; exit 78",
-        );
-        assert_eq!(output.status.code(), Some(78));
-        assert!(text(&output.stderr).contains("why"), "{output:?}");
+    let ready = "sleep 1; echo > \"$JOB_READY\"";
+    let answers = both(&["--ready", "20", "--", "sh", "-c", ready], "fine");
+    assert!(answers.iter().all(|answer| answer.status.success()));
+    let job = last(&answers[0]);
+    assert!(answers.iter().all(|answer| last(answer) == job));
+    let named = format!(":{job}");
+    lab.job(&["wait", &named]);
+    lab.job(&["remove", &named]);
+    assert_eq!(last(&ask(&["begun", "fine"])), job);
+    // These leave no job, but the reason.
+    for (name, code, says, script) in [
+        ("ends", 78, "why", "sleep 1; echo why; exit 78"),
+        ("late", 1, "not under way after 1 s", "sleep 60"),
+    ] {
+        let limit = if name == "late" { "1" } else { "20" };
+        for answer in both(&["--ready", limit, "--", "sh", "-c", script], name) {
+            assert_eq!(answer.status.code(), Some(code), "{answer:?}");
+            assert!(text(&answer.stderr).contains(says), "{answer:?}");
+        }
     }
-    assert_eq!(ran("two"), 1);
     assert_eq!(lab.job(&["list"]), "");
+    // The connection is lost after the greeting.
+    std::fs::write(lab.path("down/one-answer"), "").unwrap();
+    let output = lab.output(&["run", "one", "--", "sh", "-c", "echo x >> ran"]);
+    let errors = text(&output.stderr);
+    assert!(errors.contains("lost the connection to one; asking"));
+    lab.job(&["wait", &text(&output.stdout)]);
+    let ran = std::fs::read_to_string(lab.path("one/ran")).unwrap();
+    assert_eq!(ran, "x\n");
+}
+
+/// That can happen after the command has ended without an error.
+#[test]
+fn a_log_that_could_not_be_written_says_so() {
+    let lab = Lab::new(&[]);
+    let syq = env!("CARGO_BIN_EXE_syq");
+    let script = format!(
+        "trap '' XFSZ; ulimit -f 8; exec '{syq}' job run -t -- sh -c 'head -c 30000 /dev/zero'"
+    );
+    let command = lab.command(&[]);
+    let run = Command::new("sh")
+        .args(["-c", &script])
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .current_dir(lab.path("laptop"))
+        .output()
+        .unwrap();
+    let job = text(&run.stdout);
+    lab.output(&["wait", &job]);
+    for options in [&["log"][..], &["log", "-f"]] {
+        let output = lab.output(&[options, &[&*job]].concat());
+        assert!(!output.status.success() && output.stdout.len() < 30000);
+        let errors = text(&output.stderr);
+        assert!(
+            errors.contains("the end of this log is missing"),
+            "{errors}"
+        );
+    }
 }
 
 /// Where the user has a systemd of their own, a job does not end with what has started it.

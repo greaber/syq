@@ -148,6 +148,7 @@ fn target(text: &str) -> std::result::Result<Target, String> {
     // A port behind a colon does not look like a job.
     match named(text) {
         Ok(job) => Ok(Target::Job(job)),
+        Err(error) if text.starts_with(':') => Err(error),
         Err(_) => server(text).map(Target::Server),
     }
 }
@@ -240,7 +241,11 @@ impl Front {
     }
 
     fn run(&self, run: &Run) -> Result<i32> {
-        let mut args: Vec<OsString> = vec!["run".into(), "--start".into(), new_start()?.into()];
+        let mut args: Vec<OsString> = vec!["run".into()];
+        let name = new_start()?;
+        if run.server.is_some() {
+            args.extend(["--start".into(), (&name).into()]);
+        }
         if let Some(name) = &run.name {
             args.extend(["--name".into(), name.into()]);
         }
@@ -269,10 +274,12 @@ impl Front {
             return Ok(0);
         };
         let is_remembered = self.options.are_plain();
-        let started = start("syq job", server, is_remembered, || {
+        let again = ["begun".into(), name.into()];
+        let started = start("syq job", server, is_remembered, |is_again| {
+            let args = if is_again { &again[..] } else { &args };
             let came = |output: &Vec<u8>| servers::answer_in(output).is_some();
             self.options
-                .ask((server, false), &args, came, |mut command| {
+                .ask((server, false), args, came, |mut command| {
                     let output = command.stderr(Stdio::inherit()).output()?;
                     Ok((output.status.code(), output.stdout))
                 })
@@ -584,7 +591,8 @@ fn describe(entry: &Entry) -> (String, String) {
             let said = entry.status.as_ref().map_or_else(String::new, |status| {
                 let part = (status.done.saturating_mul(100)).checked_div(status.total);
                 let part = part.map(|part| format!("{}% ", part.min(100)));
-                part.unwrap_or_default() + &plain(&status.note)
+                let said = part.unwrap_or_default() + &plain(&status.note);
+                said.trim_end().to_owned()
             });
             let silent = entry.silent.filter(|silent| *silent >= SILENT);
             let silent = silent.map(|silent| format!("silent for {}", ago(silent)));

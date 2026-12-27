@@ -846,6 +846,8 @@ fn management_candidates(
                 Ok(Vec::new())
             }
         }
+        // The command, on whatever machine.
+        ("job", "run") if context.terminated => Ok(Vec::new()),
         ("completion", "forget") | ("job", "run" | "list") => {
             Ok(endpoint_candidates(current, EndpointSyntax::Native, None))
         }

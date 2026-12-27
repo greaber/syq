@@ -42,13 +42,15 @@ pub(super) fn enter(id: &str) {
     // The command is private, and this goes to the journal of the machine.
     call.args(["Description", "s", &format!("syq job {id}"), "0"]);
     call.env("XDG_RUNTIME_DIR", &runtime).stdin(Stdio::null());
+    // It can be that of a login which is long gone, as in tmux.
+    call.env_remove("DBUS_SESSION_BUS_ADDRESS");
     let Ok(mut call) = call.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
         return;
     };
     let (since, pause) = (Instant::now(), Duration::from_millis(2));
     // What this process starts before systemd has moved it would stay behind.
     while place() == before {
-        // The job is worth more than its scope, and cannot be cancelled before it has begun.
+        // The job is worth more than its scope.
         let is_late = since.elapsed() > Duration::from_secs(5);
         let has_failed = matches!(call.try_wait(), Ok(Some(status)) if !status.success());
         if is_late || has_failed {
@@ -64,7 +66,7 @@ pub(super) fn enter(id: &str) {
 #[cfg(target_os = "linux")]
 fn lingers(user: libc::uid_t) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
-    // SAFETY: there is one thread, and nothing keeps the record.
+    // SAFETY: no other thread asks for users, and nothing keeps the record.
     let name = unsafe {
         let record = libc::getpwuid(user);
         if record.is_null() || (*record).pw_name.is_null() {
