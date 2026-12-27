@@ -1,8 +1,10 @@
 use super::{wire::Reply, *};
+use bytes::BytesMut;
+use std::task::Waker;
 
 enum Slot {
     Awaiting(oneshot::Sender<Answer>),
-    Reading(mpsc::Sender<Option<Frame<Bytes>>>),
+    Reading(Writer),
     Closed,
 }
 
@@ -36,11 +38,12 @@ impl Slot {
                     ensure!(data.len() <= SHORT);
                     SdkBody::from(Bytes::copy_from_slice(data))
                 } else {
-                    // One extra place for End, which consumes no credit.
-                    let (frames, receiver) = mpsc::channel(CREDITS + 1);
-                    *self = Self::Reading(frames);
+                    let writer = Writer::default();
+                    let shared = writer.shared.clone();
+                    *self = Self::Reading(writer);
                     SdkBody::from_body_1_x(Download {
-                        receiver,
+                        shared,
+                        consumed: 0,
                         cancel: Some(Cancel {
                             id,
                             control: control.clone(),
@@ -52,24 +55,9 @@ impl Slot {
             // If headers have arrived, a reset is a body error. Closing the
             // queue without an explicit End makes the reader observe it.
             (Slot::Reading(_), Reply::Reset(_)) | (Slot::Closed, _) => {}
-            (Slot::Reading(tx), reply) => {
-                let frame = match reply {
-                    Reply::Data(bytes) if bytes.len() <= SHORT => {
-                        Some(Frame::data(Bytes::copy_from_slice(bytes)))
-                    }
-                    Reply::Trailers(fields) => {
-                        Some(Frame::trailers(fields.decode(&wire::Template::default())?))
-                    }
-                    Reply::End => None,
-                    _ => anyhow::bail!("unexpected storage response"),
-                };
-                let more = frame.is_some();
-                match tx.try_send(frame) {
-                    Ok(()) if more => *self = Slot::Reading(tx),
-                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        anyhow::bail!("storage response exceeded credit")
-                    }
+            (Slot::Reading(mut writer), reply) => {
+                if writer.push(reply)? {
+                    *self = Self::Reading(writer);
                 }
             }
             _ => anyhow::bail!("missing storage response headers"),
@@ -110,8 +98,66 @@ pub(super) async fn responses(
     Ok(())
 }
 
+// Keep one bounded byte buffer per unfinished response. Reserving queue
+// entries per DATA frame would either stall on many tiny frames or need
+// room for tens of thousands of frames per response.
+#[derive(Default)]
+struct Buffer {
+    bytes: BytesMut,
+    trailers: Option<http::HeaderMap>,
+    end: Option<bool>,
+    reader: Option<Waker>,
+}
+
+#[derive(Default)]
+struct Writer {
+    shared: Arc<Mutex<Buffer>>,
+    trailers: bool,
+}
+
+impl Writer {
+    fn push(&mut self, reply: Reply<'_>) -> Result<bool> {
+        let mut buf = self.shared.lock().unwrap();
+        match reply {
+            Reply::Data(bytes) if !self.trailers => {
+                ensure!(bytes.len() <= SHORT && buf.bytes.len() + bytes.len() <= WINDOW);
+                buf.bytes.extend_from_slice(bytes);
+            }
+            Reply::Trailers(fields) if !self.trailers => {
+                buf.trailers = Some(fields.decode(&wire::Template::default())?);
+                self.trailers = true;
+            }
+            Reply::End => {
+                buf.end = Some(true);
+                return Ok(false);
+            }
+            _ => anyhow::bail!("unexpected storage response"),
+        }
+        let reader = buf.reader.take();
+        drop(buf);
+        if let Some(waker) = reader {
+            waker.wake();
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let mut buf = self.shared.lock().unwrap();
+        // An interrupted stream must never look like a clean EOF.
+        buf.end.get_or_insert(false);
+        let reader = buf.reader.take();
+        drop(buf);
+        if let Some(waker) = reader {
+            waker.wake();
+        }
+    }
+}
+
 struct Download {
-    receiver: mpsc::Receiver<Option<Frame<Bytes>>>,
+    shared: Arc<Mutex<Buffer>>,
+    consumed: usize,
     cancel: Option<Cancel>,
 }
 impl Body for Download {
@@ -122,25 +168,39 @@ impl Body for Download {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
-        if self.cancel.is_none() {
+        let this = &mut *self;
+        let Some(cancel) = &this.cancel else {
             return Poll::Ready(None);
-        }
-        let result = match ready!(self.receiver.poll_recv(cx)) {
-            Some(Some(frame)) => {
-                let cancel = self.cancel.as_ref().unwrap();
-                let _ = cancel.control.send(cancel.id | wire::CREDIT);
-                Some(Ok(frame))
-            }
-            Some(None) => {
-                self.cancel.take().unwrap().disarm();
-                None
-            }
-            None => {
-                self.cancel.take();
-                Some(Err(std::io::Error::other("storage response interrupted")))
-            }
         };
-        Poll::Ready(result)
+        let mut buf = this.shared.lock().unwrap();
+        if !buf.bytes.is_empty() {
+            let n = buf.bytes.len().min(SHORT);
+            let bytes = buf.bytes.split_to(n).freeze();
+            drop(buf);
+            this.consumed += n;
+            if this.consumed >= SHORT {
+                this.consumed -= SHORT;
+                let _ = cancel.control.send(cancel.id | wire::CREDIT);
+            }
+            return Poll::Ready(Some(Ok(Frame::data(bytes))));
+        }
+        if let Some(fields) = buf.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(fields))));
+        }
+        let Some(complete) = buf.end else {
+            buf.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        drop(buf);
+        let mut cancel = this.cancel.take().unwrap();
+        if complete {
+            cancel.disarm();
+            Poll::Ready(None)
+        } else {
+            Poll::Ready(Some(Err(std::io::Error::other(
+                "storage response interrupted",
+            ))))
+        }
     }
 
     fn is_end_stream(&self) -> bool {

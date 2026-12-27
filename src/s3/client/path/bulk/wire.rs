@@ -241,3 +241,64 @@ impl Reader {
         self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_references_preserve_order_repetitions_and_changed_values() {
+        let mut send = Template::default();
+        let mut receive = Template::default();
+        let mut first = HeaderMap::new();
+        first.append("x-a", "one".parse().unwrap());
+        first.append("x-a", "two".parse().unwrap());
+        first.insert("x-b", "three".parse().unwrap());
+        let mut different = HeaderMap::new();
+        different.append("x-a", "one".parse().unwrap());
+        different.append("x-a", "changed".parse().unwrap());
+        different.append("x-c", HeaderValue::from_bytes(b"opaque\xff").unwrap());
+        for map in [HeaderMap::new(), first.clone(), different, first] {
+            let encoded = send.encode(&map);
+            let record = pack(&encoded, REPLY).unwrap();
+            send.first(&map);
+            let fields: Fields<'_> = unpack(&record[4..]).unwrap();
+            fields.remember(&mut receive).unwrap();
+            let copy = fields.decode(&receive).unwrap();
+            assert_eq!(copy, map);
+            assert!(copy.get_all("x-a").iter().eq(map.get_all("x-a").iter()));
+        }
+    }
+
+    #[test]
+    fn never_reuse_a_sensitive_value_or_a_missing_field() {
+        let mut map = HeaderMap::new();
+        for key in [
+            "authorization",
+            "x-amz-security-token",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+        ] {
+            map.insert(key, "sample".parse().unwrap());
+        }
+        let mut sensitive = HeaderValue::from_static("test");
+        sensitive.set_sensitive(true);
+        map.insert("x-private", sensitive);
+        let mut table = Template::default();
+        assert!(Fields(vec![Field::Same]).remember(&mut table).is_err());
+        assert!(
+            Fields(vec![Field::Value(serde_bytes::Bytes::new(b"missing"))])
+                .decode(&table)
+                .is_err()
+        );
+        table.first(&map);
+        let again = table.encode(&map);
+        assert!(again.0.iter().all(|v| matches!(v, Field::Value(_))));
+        assert!(Fields(vec![Field::Same]).decode(&table).is_err());
+        let copy = again.decode(&table).unwrap();
+        assert_eq!(copy, map);
+        assert!(copy["authorization"].is_sensitive());
+        assert!(copy["cookie"].is_sensitive());
+    }
+}

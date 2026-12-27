@@ -419,10 +419,7 @@ async fn a_slow_reader_does_not_block_its_neighbor_or_reset_the_group() {
             .unwrap(),
         trailers
     );
-    assert_eq!(
-        input.data().await.unwrap().unwrap().as_ref(),
-        [wire::CREDIT]
-    );
+    // Only the data consumes credit. Trailers never wait for another trip.
     output.send_data(send(0, wire::Reply::End), false).unwrap();
     assert!(first.frame().await.is_none());
     output.send_data(Bytes::new(), true).unwrap();
@@ -467,4 +464,77 @@ async fn a_truncated_reply_is_never_an_empty_success() {
         .unwrap();
     let body = call.await.unwrap().try_into_http1x().unwrap().into_body();
     assert!(body.collect().await.is_err());
+}
+
+#[tokio::test]
+async fn the_first_range_can_arrive_in_many_pieces_before_the_caller_reads() {
+    // Each chunk becomes a separate frame on the storage connection. The
+    // helper must be able to finish the whole range without any WAN credit.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let get = Request::get(format!("{endpoint}/bucket/key?versionId=a%2Bb"))
+        .header("range", "bytes=0-4095")
+        .header("authorization", "example signed range")
+        .body(SdkBody::empty())
+        .unwrap();
+    let service = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        let head = header(&mut conn).await;
+        assert!(head.starts_with("GET /bucket/key?versionId=a%2Bb HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nrange: bytes=0-4095\r\n"));
+        assert!(head.contains("\r\nauthorization: example signed range\r\n"));
+        conn.write_all(b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-4095/8192\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();
+        for n in 0..64 {
+            conn.write_all(b"40\r\n").await.unwrap();
+            conn.write_all(&[n; 64]).await.unwrap();
+            conn.write_all(b"\r\n").await.unwrap();
+        }
+        conn.write_all(b"0\r\n\r\n").await.unwrap();
+    };
+    let relay = async {
+        let (r, s) = streams.recv().await.unwrap();
+        serve(provider(&endpoint, true), r.into_body(), s)
+            .await
+            .unwrap();
+    };
+    let (response, (), ()) = tokio::join!(queue.submit(get, Pool::Callback), relay, service);
+    let response = response.unwrap().try_into_http1x().unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.headers()["content-range"], "bytes 0-4095/8192");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.len(), 4096);
+    for (n, chunk) in bytes.chunks(64).enumerate() {
+        assert_eq!(chunk, [n as u8; 64]);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_body_failure_keeps_the_received_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let get = Request::get(format!("{endpoint}/bucket/key"))
+        .body(SdkBody::empty())
+        .unwrap();
+    let service = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        let _ = header(&mut conn).await;
+        conn.write_all(b"HTTP/1.1 503 Busy\r\nretry-after: 2\r\ncontent-length: 4\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let relay = async {
+        let (r, s) = streams.recv().await.unwrap();
+        serve(provider(&endpoint, true), r.into_body(), s)
+            .await
+            .unwrap();
+    };
+    let (response, (), ()) = tokio::join!(queue.submit(get, Pool::Small), relay, service);
+    let response = response.unwrap().try_into_http1x().unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "2");
+    assert!(response.into_body().collect().await.is_err());
 }

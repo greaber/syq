@@ -23,11 +23,6 @@ impl Response<'_> {
         Ok(())
     }
 
-    async fn stream(&self, reply: Reply<'_>) -> Result<()> {
-        self.control.credit.acquire().await?.forget();
-        self.emit(reply).await
-    }
-
     async fn forward(
         &self,
         provider: &Provider,
@@ -62,10 +57,15 @@ impl Response<'_> {
                     Some(frame.into_data().unwrap())
                 }
                 Some(Some(Ok(frame))) => {
-                    first = Some(frame);
+                    first = Some(Ok(frame));
                     None
                 }
-                Some(Some(Err(_))) => anyhow::bail!("storage response interrupted"),
+                Some(Some(Err(e))) => {
+                    // The headers have arrived. Expose a failure on the body,
+                    // just as when the first frame arrives one poll later.
+                    first = Some(Err(e));
+                    None
+                }
                 None => None,
             }
         };
@@ -91,14 +91,20 @@ impl Response<'_> {
                     let Some(frame) = body.frame().await else {
                         break;
                     };
-                    frame.map_err(|_| anyhow::anyhow!("storage response interrupted"))?
-                };
+                    frame
+                }
+                .map_err(|_| anyhow::anyhow!("storage response interrupted"))?;
                 if let Some(data) = frame.data_ref() {
                     for chunk in data.chunks(SHORT) {
-                        self.stream(Reply::Data(chunk)).await?;
+                        self.control
+                            .credit
+                            .acquire_many(chunk.len() as u32)
+                            .await?
+                            .forget();
+                        self.emit(Reply::Data(chunk)).await?;
                     }
                 } else if let Some(fields) = frame.trailers_ref() {
-                    self.stream(Reply::Trailers(fields.into())).await?;
+                    self.emit(Reply::Trailers(fields.into())).await?;
                 }
             }
             self.emit(Reply::End).await?;
@@ -136,8 +142,8 @@ async fn controls(input: &mut RecvStream, mut updates: Bytes, slots: &[Control])
             if update & wire::CREDIT == 0 {
                 slot.cancel.notify_one();
             } else {
-                ensure!(slot.credit.available_permits() < CREDITS);
-                slot.credit.add_permits(1);
+                ensure!(slot.credit.available_permits() <= WINDOW - SHORT);
+                slot.credit.add_permits(SHORT);
             }
         }
         let Some(next) = input.data().await else {
@@ -199,7 +205,7 @@ pub(in super::super) async fn serve(
     let slots: Vec<_> = (0..n)
         .map(|_| Control {
             cancel: Notify::new(),
-            credit: Semaphore::new(CREDITS),
+            credit: Semaphore::new(WINDOW),
         })
         .collect();
     let (records, queue) = mpsc::channel(COUNT);

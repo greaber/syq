@@ -15,7 +15,10 @@ pub(super) use provider::serve;
 pub(super) const METHOD: &str = "SYQ-BATCH";
 const COUNT: usize = 32;
 const SHORT: usize = tuning::PATH_BUFFER as usize;
+// A credit buys SHORT bytes, independent of how the service fragments a
+// response. The whole first range fits even if the caller has not read yet.
 const CREDITS: usize = 4;
+const WINDOW: usize = CREDITS * SHORT;
 /// Bound the objects sharing the link, independently of the HTTP/2 stream
 /// limit and the number of connections near the service.
 pub(super) const CAPACITY: usize = 16_384;
