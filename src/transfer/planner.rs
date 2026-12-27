@@ -182,6 +182,9 @@ pub(super) struct Planner<'a> {
     pub(super) early_lookups: super::early_lookups::EarlyLookups,
     /// The path prefixes queued jobs share (`JobPaths`).
     pub(super) job_roots: JobRoots,
+    /// The reply to the final directory metadata if that was sent behind the last
+    /// removals, and how many requests the destination had been sent with it.
+    pub(super) behind_removals: Option<(u64, Response)>,
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -586,14 +589,14 @@ impl<'a> DeleteWalk<'a> {
         }
     }
 
-    /// Take in what is beneath `base`, the root or a directory in it. Add the
-    /// directories that are among `directories_read` to `source_paths`, those that
-    /// the sources have too to `directories`, and keep their times if `times` are
-    /// needed.
+    /// Take in what is beneath `base`, the root or a directory in it, unless that is
+    /// `listed` already. Add the directories that are among `directories_read` to
+    /// `source_paths`, those that the sources have too to `directories`, and keep
+    /// their times if `times` are needed.
     #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
-        dst: &mut dyn Conn,
+        (dst, listed): (&mut dyn Conn, Option<Vec<Entry>>),
         base: &PathBytes,
         ignore: &[String],
         directories_read: &SourceDirectories,
@@ -613,41 +616,45 @@ impl<'a> DeleteWalk<'a> {
             .get(root.len()..)
             .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest).to_vec())
             .unwrap_or_default();
+        let mut take = |batch: Vec<Entry>| {
+            if batch.iter().any(|entry| !entry.path.is_empty()) {
+                if let Some(sorted) = index.take() {
+                    walk.index(root, sorted);
+                }
+            }
+            for mut entry in batch {
+                if base != root {
+                    // Its own entry came from the walk above.
+                    if entry.path.is_empty() {
+                        continue;
+                    }
+                    entry.path = join(&prefix, &entry.path);
+                }
+                let identity = (entry.dev, entry.ino);
+                if entry.kind == Kind::Dir && directories_read.contains(&identity) {
+                    source_paths.insert(join(root, &entry.path));
+                }
+                let mtime = entry.mtime();
+                if let Some(name) = walk.push(entry, root, nested) {
+                    directories.note(identity, name);
+                    if let Some(times) = &mut times {
+                        let (dev, ino) = identity;
+                        times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(listed) = listed {
+            return take(listed);
+        }
         dst.scan(
             base,
             None,
             false,
             ignore,
             true,
-            &mut |batch: Vec<Entry>| {
-                if batch.iter().any(|entry| !entry.path.is_empty()) {
-                    if let Some(sorted) = index.take() {
-                        walk.index(root, sorted);
-                    }
-                }
-                for mut entry in batch {
-                    if base != root {
-                        // Its own entry came from the walk above.
-                        if entry.path.is_empty() {
-                            continue;
-                        }
-                        entry.path = join(&prefix, &entry.path);
-                    }
-                    let identity = (entry.dev, entry.ino);
-                    if entry.kind == Kind::Dir && directories_read.contains(&identity) {
-                        source_paths.insert(join(root, &entry.path));
-                    }
-                    let mtime = entry.mtime();
-                    if let Some(name) = walk.push(entry, root, nested) {
-                        directories.note(identity, name);
-                        if let Some(times) = &mut times {
-                            let (dev, ino) = identity;
-                            times.insert(name.clone(), DirectoryTime { dev, ino, mtime });
-                        }
-                    }
-                }
-                Ok(())
-            },
+            &mut take,
             &mut |paths: Vec<PathBytes>| {
                 for p in paths {
                     // Every ancestor of an ignored path is protected.
@@ -1193,14 +1200,22 @@ impl Planner<'_> {
     /// whether it has written all files. Nothing else should be sent after
     /// that, but if it is, `apply_deferred` applies the metadata again.
     fn metadata_behind_files(&self) -> Option<Request> {
-        // Tests wait for the request that comes after the files.
+        // Pruning changes directories once the files are there.
+        let prunes = self.opts.delete && !self.delete_roots.is_empty();
+        let ops = self.last_metadata().filter(|_| !prunes)?;
+        Some(Request::ApplyAfterFiles { ops })
+    }
+
+    /// The final metadata of the directories, if one request holds it and it can
+    /// be sent behind the last change of what is in them.
+    fn last_metadata(&self) -> Option<Vec<Op>> {
+        // Tests wait for the request that comes after those changes.
         #[cfg(debug_assertions)]
         if std::env::var_os("SYQ_TEST_DIRECTORY_METADATA_READY_FILE").is_some() {
             return None;
         }
-        // Pruning changes directories once the files are there.
-        if self.opts.delete
-            || self.deferred.is_empty()
+        if self.deferred.is_empty()
+            || !self.directory_restorations.is_empty()
             || self.deferred.len() > directories_per_request()
         {
             return None;
@@ -1225,8 +1240,7 @@ impl Planner<'_> {
             flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o100 != 0
         };
         let (batch, ops) = DirectoryMetadataRequests::new(&metadata).next()?;
-        (batch.len() == metadata.len() && metadata.iter().all(searchable))
-            .then_some(Request::ApplyAfterFiles { ops })
+        (batch.len() == metadata.len() && metadata.iter().all(searchable)).then_some(ops)
     }
 
     /// The reply to `metadata_behind_files`, if that was sent and applied, and
@@ -6341,6 +6355,16 @@ impl Planner<'_> {
         before: bool,
         original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
     ) -> Result<()> {
+        // The receiver may have looked as it prepared the destination.
+        let sent = self.dst.requests_sent().filter(|_| !before);
+        let mut listed = match self.opts.done_ahead.take_listed(sent) {
+            Some(super::ahead::Listed::Nothing) => {
+                self.delete_roots.clear();
+                return Ok(());
+            }
+            Some(super::ahead::Listed::All(listed)) => listed,
+            None => Default::default(),
+        };
         let save_times = before
             && !self.opts.dry_run
             && (self.opts.matching_flags & flags::TIMES != 0
@@ -6348,6 +6372,10 @@ impl Planner<'_> {
         let mut roots = std::mem::take(&mut self.delete_roots);
         roots.sort();
         roots.dedup();
+        // The others would be scanned together, before these.
+        if !roots.iter().all(|root| listed.contains_key(root)) {
+            listed = Default::default();
+        }
         let mut directories = Directories::default();
         if let TargetCondition::Matches { dev, ino }
         | TargetCondition::MatchesFingerprint { dev, ino, .. } = self.mutation_root_condition
@@ -6409,6 +6437,9 @@ impl Planner<'_> {
                 let mut asked = None;
                 // Not there yet (a dry run into a new destination): nothing to delete.
                 match group {
+                    _ if group.iter().all(|root| listed.contains_key(root)) => {
+                        there.extend(group);
+                    }
                     // On another machine, its walk needn't wait for the answer.
                     [root] if self.opts.dst_remote => {
                         asked = Some(self.dst.send_pending(Request::StatMany {
@@ -6437,7 +6468,7 @@ impl Planner<'_> {
                         }
                     },
                 }
-                if asked.is_none() {
+                if asked.is_none() && !there.iter().all(|&root| listed.contains_key(root)) {
                     let scans = there.iter().map(|&root| (root.clone(), None));
                     self.dst.queue_scans(scans.collect(), (&ignore, true))?;
                 }
@@ -6446,7 +6477,7 @@ impl Planner<'_> {
                     let mut walk = DeleteWalk::new(root, &roots, seen, sorted_claims.as_deref());
                     let times = save_times.then_some(&mut *original_times);
                     let scanned = walk.scan(
-                        &mut *self.dst,
+                        (&mut *self.dst, listed.remove(root)),
                         root,
                         &ignore,
                         &directories_read,
@@ -6531,7 +6562,7 @@ impl Planner<'_> {
                 for base in bases {
                     let times = save_times.then_some(&mut *original_times);
                     found_beneath.scan(
-                        &mut *self.dst,
+                        (&mut *self.dst, None),
                         &base,
                         &ignore,
                         &directories_read,
@@ -7011,6 +7042,7 @@ impl Planner<'_> {
         let mut noted = None;
         let mut failure = None;
         let mut removed = 0;
+        let (mut tried_last, mut behind) = (false, None);
         loop {
             while failure.is_none() && unanswered < most {
                 let request = next_removals(&mut batches, most > 1);
@@ -7047,8 +7079,31 @@ impl Planner<'_> {
                     Err(error) => failure = Some(error),
                 }
             }
+            // Only the directories are left after that, whatever comes of it.
+            let all_sent = failure.is_none() && batches.peek().is_none() && unanswered < most;
+            if all_sent && !std::mem::replace(&mut tried_last, true) && most > 1 {
+                if let Some(ops) = self.last_metadata() {
+                    #[cfg(debug_assertions)]
+                    crate::fsops::record_test_event(
+                        "SYQ_TEST_DIRECTORY_METADATA_REQUESTS",
+                        format_args!("{} {unanswered}", ops.len()),
+                    )?;
+                    // The receiver does not apply it either if it refuses one of
+                    // the requests before.
+                    match self.dst.send_applies(vec![ops]) {
+                        Ok(mut reply) => behind = reply.pop(),
+                        Err(error) => failure = Some(error),
+                    }
+                }
+            }
             let Some((reply, (level, items), last)) = in_flight.pop_front() else {
-                return failure.map_or(Ok(removed), Err);
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if let (Some(reply), Some(sent)) = (behind, self.dst.requests_sent()) {
+                    self.behind_removals = Some((sent, self.dst.take_reply(reply)?));
+                }
+                return Ok(removed);
             };
             let (whole_level, directories) = &levels[level];
             if noted.replace(level) != Some(level) {
@@ -7073,7 +7128,8 @@ impl Planner<'_> {
                                 | Response::EndpointError(_))
                         )
                     };
-                    let mut rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    let rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    let mut rest = rest.chain(behind);
                     let in_step = refused && rest.all(unapplied);
                     if !in_step && !self.dst.is_dead() {
                         self.dst.abandon();
@@ -8019,7 +8075,13 @@ impl Planner<'_> {
             return Ok(());
         }
         let quiet = std::mem::replace(&mut self.restorations_attempted, true);
-        let behind_files = self.applied_behind_files().filter(|_| !aborted);
+        let sent = self.dst.requests_sent();
+        let behind_removals = self.behind_removals.take();
+        let behind_removals = behind_removals.filter(|(at, _)| sent == Some(*at));
+        let behind_files = self
+            .applied_behind_files()
+            .or(behind_removals.map(|(_, response)| response))
+            .filter(|_| !aborted);
         if behind_files.is_none() {
             self.assert_mutation_root()?;
         }

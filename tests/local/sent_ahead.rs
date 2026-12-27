@@ -85,6 +85,36 @@ fn leftovers(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What is at a path: what it holds or leads to, its mode and links, and its time
+/// unless a copy changed it at some time.
+type Found = (PathBuf, Vec<u8>, u32, u64, Option<i64>);
+
+/// All that is there.
+fn tree(t: &Tmp, base: &str) -> Vec<Found> {
+    let mut found = Vec::new();
+    let mut left = vec![PathBuf::new()];
+    while let Some(path) = left.pop() {
+        let full = t.path(base).join(&path);
+        let it = fs::symlink_metadata(&full).unwrap();
+        let contents = if it.is_dir() {
+            let entries = fs::read_dir(&full).unwrap();
+            left.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
+            Vec::new()
+        } else if it.is_symlink() {
+            let target = fs::read_link(&full).unwrap();
+            target.as_os_str().as_encoded_bytes().to_vec()
+        } else {
+            read(&full)
+        };
+        // How a file system counts the links of a directory is its business.
+        let links = if it.is_dir() { 0 } else { it.nlink() };
+        let time = Some(it.mtime()).filter(|time| *time < 1_600_001_000);
+        found.push((path, contents, it.mode(), links, time));
+    }
+    found.sort();
+    found
+}
+
 fn summary(output: &Output) -> String {
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().find(|line| line.contains("transferred"));
@@ -386,7 +416,8 @@ fn new_directories_are_made_ahead() {
             let ahead = copy("ahead", &[]);
             assert_eq!(usual.0, "");
             assert_eq!((&ahead.1, &ahead.2), (&usual.1, &usual.2), "{args:?}");
-            if args.contains(&"--delete") {
+            // Then something has to be deleted.
+            if args.contains(&"--delete") && there {
                 assert_eq!(ahead.0, format!("made {made}, wrote 5"));
                 continue;
             }
@@ -426,26 +457,6 @@ fn any_sources_and_destination_take_one_request() {
         for path in ["src/tree/sub", "src/tree", "src/more"] {
             set_mtime(&t.path(path), second);
         }
-    };
-    let tree = |base: &str| {
-        let mut found = Vec::new();
-        let mut left = vec![PathBuf::new()];
-        while let Some(path) = left.pop() {
-            let full = t.path(base).join(&path);
-            let it = fs::symlink_metadata(&full).unwrap();
-            let contents = if it.is_dir() {
-                let entries = fs::read_dir(&full).unwrap();
-                left.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
-                Vec::new()
-            } else {
-                read(&full)
-            };
-            // Others have been changed by the copy, at some time.
-            let time = Some(it.mtime()).filter(|time| *time < 1_600_001_000);
-            found.push((path, contents, it.mode(), time));
-        }
-        found.sort();
-        found
     };
     // The sources, the options before the destination, and that.
     for (index, (sources, options, target)) in [
@@ -533,7 +544,7 @@ fn any_sources_and_destination_take_one_request() {
                     let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
                     assert_eq!(logins.lines().count(), 1, "{args:?}: {logins}");
                 }
-                found.push((summary(&output), tree(&base), log));
+                found.push((summary(&output), tree(&t, &base), log));
             }
             found
         };
@@ -961,6 +972,206 @@ fn an_upload_that_deletes_sends_changes_ahead_as_well() {
     let (output, log) = push(&t, &args, &[]);
     assert_output_ok(&output);
     assert_eq!(log, "wrote 1");
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Whether there is anything to delete, and what, comes with the first reply. What
+/// is deleted, kept and reported is the same as in a copy that looks for it later.
+#[test]
+fn an_upload_that_deletes_looks_only_once() {
+    let t = Tmp::new();
+    for path in ["src/kept", "src/sub/a", "src/more/b"] {
+        change(&t, path, path.as_bytes(), 1_600_000_000);
+    }
+    let of_directories = |second| {
+        for path in ["src/sub", "src/more", "src"] {
+            set_mtime(&t.path(path), second);
+        }
+    };
+    let partial = ".kept.syq-tmp.aaaaaaaaaaaaaaaa";
+    let long = "x".repeat(200);
+    // What else is there, whether a look at it needs a request of its own, and how
+    // many requests delete it.
+    for (index, (extras, looks_again, removes)) in [
+        (&[][..], false, 0),
+        (&["extra"], false, 1),
+        (&["sub/extra", "gone/deeper/x", "gone/y", "zz"], false, 1),
+        (&["link->sub", "sub/dangling->nowhere"], false, 1),
+        (&["again=kept", "sub/other=more/b"], false, 1),
+        (&[partial, "sub/extra"], false, 1),
+        (&["many*300", "extra"], false, 1),
+        // Too many to send along.
+        (&["many*600", "extra"], true, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (command, option) in [("rsync", "--delete"), ("cp", "--prune")] {
+            let copies = |name: &str, usual: bool| {
+                let _ = fs::remove_dir_all(t.path("cache"));
+                let base = format!("{name}-{index}-{command}");
+                change(&t, "src/kept", b"kept", 1_600_000_000);
+                of_directories(1_600_000_000);
+                let mut found = Vec::new();
+                for round in 0..3 {
+                    // There is nothing at first, and then less than that.
+                    let place = |path: &str| t.path(&format!("{base}/{path}"));
+                    for extra in extras.iter().filter(|_| round > 0) {
+                        if let Some((link, target)) = extra.split_once("->") {
+                            std::os::unix::fs::symlink(target, place(link)).unwrap();
+                        } else if let Some((link, file)) = extra.split_once('=') {
+                            fs::hard_link(place(file), place(link)).unwrap();
+                        } else if let Some((name, count)) = extra.split_once('*') {
+                            for i in 0..count.parse().unwrap() {
+                                write(&place(&format!("{name}-{i}-{long}")), b"extra");
+                            }
+                        } else {
+                            write(&place(extra), b"extra");
+                        }
+                    }
+                    if round == 2 {
+                        change(&t, "src/kept", b"changed", 1_600_000_100);
+                        of_directories(1_600_000_100);
+                    }
+                    let (from, to) = (t.s("src/"), t.s(&base));
+                    let remote = format!("host:{to}/");
+                    let mut args = match command {
+                        "rsync" => vec!["rsync", "-a", option, &from, &remote],
+                        _ => vec!["cp", "--srcs-in", &from, option, "--into", &to],
+                    };
+                    let rule = match command {
+                        "rsync" => "--exclude=none-is-called-this",
+                        _ => "--ignore=none-is-called-this",
+                    };
+                    args.extend(usual.then_some(rule));
+                    let (removals, metadata) = (t.s("removals"), t.s("metadata"));
+                    let _ = fs::remove_file(&removals);
+                    let _ = fs::remove_file(&metadata);
+                    let env = [
+                        ("SYQ_TEST_REMOVAL_REQUESTS", &removals[..]),
+                        ("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", &metadata[..]),
+                    ];
+                    let (output, log) = push(&t, &args, &env);
+                    assert_output_ok(&output);
+                    if !usual {
+                        let context = format!("{extras:?} {command} {round}: {log}");
+                        let requests = fs::read_to_string(t.path("requests")).unwrap();
+                        let looks = requests.lines().filter(|line| line.starts_with("stat "));
+                        let again = looks_again && round > 0;
+                        assert_eq!(looks.count() > 0, again, "{context}: {requests}");
+                        let removals = fs::read_to_string(&removals).unwrap_or_default();
+                        let expected = if round > 0 { removes } else { 0 };
+                        assert_eq!(removals.lines().count(), expected, "{context}");
+                        // `rsync` sends the times of the directories behind those.
+                        if expected > 0 && command == "rsync" {
+                            let metadata = fs::read_to_string(&metadata).unwrap();
+                            assert!(metadata.ends_with(" 1\n"), "{context}: {metadata}");
+                            assert_eq!(metadata.lines().count(), 1, "{context}: {metadata}");
+                        }
+                        // Nothing else has to be done for the directories.
+                        if extras.is_empty() {
+                            assert_asked_once(&t);
+                            // `cp` leaves those as they are that are there.
+                            let finished = log.contains("finished");
+                            assert!(finished || command == "cp", "{context}");
+                        }
+                    }
+                    let listed = tree(&t, &base);
+                    let said = String::from_utf8_lossy(&output.stdout).replace(&base, "BASE");
+                    let said: Vec<_> = said.split(", ").filter(|it| !it.contains("/s")).collect();
+                    let said = said.join(", ");
+                    let errors = stderr_of(&output).replace(&base, "BASE");
+                    found.push((
+                        listed,
+                        said,
+                        errors,
+                        t.path(&format!("{base}/{partial}")).exists(),
+                    ));
+                }
+                found
+            };
+            let usual = copies("usual", true);
+            assert_eq!(copies("ahead", false), usual, "{extras:?} {command}");
+            // Another command removes those.
+            let ahead = format!("ahead-{index}-{command}");
+            let _ = fs::remove_file(t.path(&format!("{ahead}/{partial}")));
+            assert_same(&t, "src", &ahead, false);
+        }
+    }
+}
+
+/// Deletions need a look at everything, also at what the copy itself has created.
+#[test]
+fn nothing_is_deleted_if_a_new_directory_cannot_be_listed() {
+    let t = Tmp::new();
+    for path in ["src/a", "src/b", "there/a"] {
+        fs::create_dir_all(t.path(path)).unwrap();
+    }
+    write(&t.path("there/a/old"), b"old");
+    let sources = ["src/a", "src/b"].map(|path| t.s(path));
+    for target in ["there", "new"] {
+        let into = t.s(target);
+        let args = ["cp", &sources[0], &sources[1], "--prune", "--into", &into];
+        // The owner may write into a new directory, and not read it.
+        let env = [("FAKE_REMOTE_UMASK", "0422")];
+        let (output, _) = push(&t, &args, &env);
+        assert_eq!(output.status.code(), Some(23), "{target}: {output:?}");
+        assert!(stderr_of(&output).contains("skipping deletions"));
+    }
+    assert!(t.path("there/a/old").exists());
+}
+
+/// Another program can make a directory before the copy does, with something in it.
+#[test]
+fn a_directory_that_another_program_made_first_is_pruned() {
+    let t = Tmp::new();
+    // Too large to go along, so the directory is not made then either.
+    write(&t.path("src/file"), &prng(300_000, 77));
+    fs::create_dir_all(t.path("dst")).unwrap();
+    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+    let destination = format!("host:{}/", t.s("dst"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["rsync", "-a", "--delete", &t.s("src"), &destination])
+        .args(["--syq-no-tcp", "--no-progress", "--rsync-path"])
+        .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
+        .arg(fake_rsh(&t))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
+        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &go_on)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "destination anchoring");
+    write(&t.path("dst/src/old"), b"old");
+    release_confinement_barrier(&go_on);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert!(!t.path("dst/src/old").exists());
+    assert_same(&t, "src", "dst/src", true);
+}
+
+/// The metadata of the directories is sent along with the deletions, and not
+/// applied if the receiver refuses those.
+#[test]
+fn directories_are_not_changed_after_refused_deletions() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    write(&t.path("dst/old"), b"old");
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(t.path("src"), mode(0o755)).unwrap();
+    fs::set_permissions(t.path("dst"), mode(0o700)).unwrap();
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", "--delete", &t.s("src/"), &destination];
+    let (output, _) = push(&t, &args, &[("SYQ_TEST_SPOIL_APPLY", "refuse old")]);
+    assert!(!output.status.success());
+    assert!(stderr_of(&output).contains("injected refusal"));
+    assert!(t.path("dst/old").exists());
+    let found = fs::metadata(t.path("dst")).unwrap().mode();
+    assert_eq!(found & 0o777, 0o700);
+    assert_output_ok(&push(&t, &args, &[]).0);
+    assert!(!t.path("dst/old").exists());
     assert_same(&t, "src", "dst", true);
 }
 

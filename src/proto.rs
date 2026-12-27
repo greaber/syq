@@ -2911,6 +2911,9 @@ pub(crate) struct SentAhead {
     /// Change it if nothing else is left to do. Otherwise `directories` only
     /// tell whether files may already be published in them.
     pub finish: bool,
+    /// The copy then deletes what else is in the directories. That is for the
+    /// sender to do, so nothing is left only if there is nothing else.
+    pub prunes: bool,
     /// The names are those of several sources, each with one of its own in the
     /// destination. None of them may find what another one has put there.
     pub several: bool,
@@ -2970,6 +2973,17 @@ pub(crate) struct DoneAhead {
     /// The results for the directories, in their order, if nothing else was
     /// left to do for the files before.
     pub directories: Option<Vec<ApplyResult>>,
+    /// If the copy prunes and nothing else is left to do: what is in the
+    /// directories of its sources, by the place of each.
+    pub listed: Option<ListedAhead>,
+}
+
+/// What there is besides the `PlannedNames`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) enum ListedAhead {
+    Nothing,
+    /// All that is in each of these directories, as a scan of it finds it.
+    All(Vec<(u32, Vec<Entry>)>),
 }
 
 /// How a receiver hashes files before the sender asks for it, for a copy that

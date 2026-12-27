@@ -16,7 +16,8 @@
 use super::*;
 use crate::fsops::ahead::Directories;
 use crate::proto::{
-    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, SentAhead,
+    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, ListedAhead,
+    SentAhead,
 };
 use std::collections::HashMap;
 
@@ -35,7 +36,7 @@ pub(super) struct Offer<'a> {
     pub bytes: u64,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
-    /// Pruning changes the directories once the files are there.
+    /// The copy deletes what else is in its directories.
     pub prunes: bool,
 }
 
@@ -45,6 +46,7 @@ pub(super) struct Chosen {
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
     finish: bool,
+    prunes: bool,
 }
 
 struct ChosenFile {
@@ -78,7 +80,7 @@ impl Offer<'_> {
             }
             directories.retain(|it| it.there.is_some() || it.new.is_some());
         }
-        let finish = !self.prunes && directories.len() * DIRECTORY_BYTES <= room;
+        let finish = directories.len() * DIRECTORY_BYTES <= room;
         if !finish {
             // The receiver has to know these before it publishes a file.
             let first = flags::MODE | flags::RECEIVER_MODE | flags::GROUP;
@@ -135,6 +137,7 @@ impl Offer<'_> {
             },
             directories,
             finish,
+            prunes: self.prunes,
         })
     }
 
@@ -215,7 +218,8 @@ impl Chosen {
             });
         }
         let makes = self.directories.iter().any(|it| it.new.is_some());
-        if files.is_empty() && !makes && (self.directories.is_empty() || !self.finish) {
+        let finishes = self.finish && (self.prunes || !self.directories.is_empty());
+        if files.is_empty() && !makes && !finishes {
             return Ok(None);
         }
         Ok(Some(SentAhead {
@@ -225,10 +229,18 @@ impl Chosen {
             files,
             directories: self.directories,
             finish: self.finish,
+            prunes: self.prunes,
             several: sources.len() > 1,
             goes_on,
         }))
     }
+}
+
+/// `ListedAhead`, by path.
+#[derive(Debug)]
+pub(super) enum Listed {
+    Nothing,
+    All(HashMap<PathBytes, Vec<Entry>>),
 }
 
 /// What the receiver has done already, by path.
@@ -245,6 +257,8 @@ struct DoneByPath {
     /// directory that was there, which its files can have changed.
     files_before: HashMap<PathBytes, Option<Entry>>,
     times_before: HashMap<PathBytes, Option<(i64, u32)>>,
+    /// What is in the directories of the sources, if the copy prunes.
+    listed: Mutex<Option<Listed>>,
     /// How many requests the destination had been sent by then.
     sent: u64,
 }
@@ -294,12 +308,23 @@ impl Done {
                 let path = directories.paths[last.index].clone();
                 (path, (last.meta.clone(), last.flags, result))
             });
+        let listed = done.listed.map(|listed| match listed {
+            ListedAhead::Nothing => Listed::Nothing,
+            ListedAhead::All(all) => Listed::All(
+                all.into_iter()
+                    .filter_map(|(index, found)| {
+                        Some((directories.paths.get(index as usize)?.clone(), found))
+                    })
+                    .collect(),
+            ),
+        });
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),
             made,
             directories: finished.collect(),
             files_before,
             times_before,
+            listed: Mutex::new(listed),
             sent,
         });
     }
@@ -328,6 +353,13 @@ impl Done {
     pub(super) fn has_made(&self, missing: &[Op], changes: &[Op]) -> bool {
         let made = self.0.get().and_then(|done| done.made.as_ref());
         made.is_some_and(|made| made.0 == missing && made.1 == changes)
+    }
+
+    /// What is in the directories of the sources, if nothing was `sent` to the
+    /// receiver since it has looked.
+    pub(super) fn take_listed(&self, sent: Option<u64>) -> Option<Listed> {
+        let done = self.0.get().filter(|done| sent == Some(done.sent))?;
+        done.listed.lock().unwrap().take()
     }
 
     /// Whether the receiver has published the file that goes there already.
