@@ -4513,6 +4513,7 @@ fn run_transfer(
                     &args.selection.where_expression,
                     (opts.update, opts.ignore_existing, opts.if_exists),
                     (opts.checksum, opts.size_only, opts.flags & flags::TIMES),
+                    opts.recursive,
                 )
             );
             let how = (args.native.placement == Placement::As, &rules[..]);

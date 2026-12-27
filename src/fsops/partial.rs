@@ -5355,6 +5355,13 @@ impl FsOps {
                     }
                 }
             }
+            (Request::PutSmallBatch(puts), Response::PublishedBatch(results)) => {
+                for (put, result) in puts.iter().zip(results) {
+                    if let Err(error) = result {
+                        self.annotate_permission_failure(&put.path, 0o300, error);
+                    }
+                }
+            }
             (Request::PatchSmallBatch(patches), Response::PatchedBatch(results)) => {
                 for (patch, result) in patches.iter().zip(results) {
                     if let Err(error) = result {

@@ -3183,6 +3183,35 @@ fn a_small_plan_with_other_options_is_copied_on_the_control_connection() {
     }
 }
 
+/// Why a file cannot be created is said with these options too.
+#[cfg(debug_assertions)]
+#[test]
+fn a_closed_destination_is_explained_with_any_options() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root needs no permissions");
+        return;
+    }
+    for (pull, option) in [(false, "-H"), (true, "-H"), (false, "-S"), (true, "-S")] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), b"file");
+        write(&t.path("dst/other"), b"other");
+        let mode = |mode| fs::Permissions::from_mode(mode);
+        fs::set_permissions(t.path("dst"), mode(0o500)).unwrap();
+        let (from, to) = if pull { ("fake:", "") } else { ("", "fake:") };
+        let out = delayed_upload_command(&t, &ssh)
+            .arg(option)
+            .arg(format!("{from}{}", t.s("src/file")))
+            .arg(format!("{to}{}/", t.s("dst")))
+            .run()
+            .unwrap();
+        fs::set_permissions(t.path("dst"), mode(0o700)).unwrap();
+        let stderr = stderr_of(&out);
+        let explained = stderr.contains("lacks the required owner permissions");
+        assert!(explained, "pull={pull} {option}: {stderr}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {

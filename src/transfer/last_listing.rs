@@ -198,9 +198,14 @@ impl LastListing {
             let metadata = std::fs::symlink_metadata(path).ok()?;
             Some((metadata.dev(), metadata.ino()))
         };
-        let is_itself = identity(&self.directory.join(NAME))
-            .is_some_and(|memory| identity(destination) == Some(memory));
         // `rsync` can have taken a name for that of the file itself.
+        let named = [Some(destination), destination.parent()];
+        let is_itself = identity(&self.directory.join(NAME)).is_some_and(|memory| {
+            named
+                .into_iter()
+                .flatten()
+                .any(|it| identity(it) == Some(memory))
+        });
         let destination = destination.canonicalize().or_else(|error| {
             let file = destination.parent().filter(|file| file.is_file());
             file.map_or(Err(error), |file| file.canonicalize())
@@ -343,6 +348,7 @@ mod tests {
         std::fs::remove_file(&memory).unwrap();
         std::os::unix::fs::symlink("nowhere", &memory).unwrap();
         look_up("three", &format!("syq/{NAME}")).note((3, 0));
+        look_up("three", &format!("syq/{NAME}/name")).note((3, 0));
         assert_eq!(std::fs::read_link(&memory).unwrap(), Path::new("nowhere"));
     }
 }
