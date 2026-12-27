@@ -367,7 +367,7 @@ enum Resolved {
         path: String,
         kind: ObjectKind,
         expected_hash: Option<Digest>,
-        /// A mapped file became a non-file, so its upload cannot resume.
+        /// Whether a failed type check rules out resuming the old file upload.
         discard_upload: bool,
         /// The metadata the entry sets, for its record.
         metadata: Option<crate::mapping::Metadata>,
@@ -840,6 +840,7 @@ impl Mapping {
                         if self.held.is_some() {
                             discard.push((key, path));
                         } else {
+                            engine.check_cancelled()?;
                             engine.forget_relay(&key, &path).await;
                         }
                     }
@@ -925,6 +926,7 @@ impl Mapping {
                 if self.held.is_some() {
                     discard.push((file, path));
                 } else {
+                    engine.check_cancelled()?;
                     engine.forget_relay(&file, &path).await;
                 }
             }
