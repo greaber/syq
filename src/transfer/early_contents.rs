@@ -1,4 +1,4 @@
-//! The contents of a small source that arrive with its listing.
+//! The contents of small sources that arrive with their listing.
 //!
 //! A worker can ask a source for a small file only once the planner has seen
 //! it in the listing, and has found that the destination needs it: a round
@@ -18,31 +18,50 @@
 use super::*;
 use crate::conn::ListedContents;
 
-/// What to ask for along with the listing of `source`, if anything. `bytes` is
+/// About how much the source can send before it hears from here again, besides its
+/// other replies: TCP starts with 14 KB. So this much hardly takes longer.
+const FIRST_FLIGHT: usize = 12 << 10;
+
+/// Whether that holds what the source replies as it registers these sources, and the
+/// listing of each if it is a file. If not, the replies about the route for data come
+/// later than if the listing was requested afterwards.
+pub(super) fn listings_fit(sources: &[Location]) -> bool {
+    let replies = |source: &Location| 80 + source.basename().len();
+    sources.len() == 1 || sources.iter().map(replies).sum::<usize>() <= FIRST_FLIGHT
+}
+
+/// What to ask for along with the listing of `sources`, if anything. `bytes` is
 /// the most that one worker would receive over the same connection anyway.
 pub(super) fn wanted(
     args: &Args,
     opts: &Opts,
-    (source, dst): (&Location, &Location),
+    (sources, dst): (&[Location], &Location),
     last: Option<&last_listing::LastListing>,
     bytes: u64,
 ) -> Option<ContentsAhead> {
-    let everything = ContentsAhead {
-        bytes: bytes as u32,
-        since: None,
-        largest: u64::MAX,
-    };
-    if finds_nothing(args, source, dst)? {
-        return Some(everything);
+    let mut nothing = true;
+    for source in sources {
+        nothing = finds_nothing(args, source, dst)?;
+        if !nothing {
+            break;
+        }
     }
-    last?.latest_change().map(|since| ContentsAhead {
-        since: Some(since),
+    let since = last.and_then(last_listing::LastListing::latest_change);
+    let since = since.filter(|_| !nothing);
+    let needed = (nothing || since.is_some()) && !opts.leaves_out_scanned();
+    Some(ContentsAhead {
+        bytes: match needed {
+            true => bytes,
+            // It may be needless.
+            false => bytes.min(FIRST_FLIGHT as u64),
+        } as u32,
+        since,
         // The blocks of a larger file are compared.
-        largest: match opts.reuses_blocks() {
+        largest: match !nothing && opts.reuses_blocks() {
             true => small_compare::patch_block(opts),
             false => u64::MAX,
-        },
-        ..everything
+        }
+        .min(opts.max_size.unwrap_or(u64::MAX)),
     })
 }
 
@@ -88,7 +107,7 @@ pub(super) fn take(
     } else {
         jobs.iter()
             .map(|job| {
-                let block = contents.remove(job.paths.source_relative());
+                let block = contents.remove(&job.source());
                 // It was changed since if this is not the first attempt.
                 block.filter(|_| job.attempt == 0).map(Ok)
             })
@@ -129,9 +148,8 @@ pub(super) fn differing(
         if read.compare_only {
             return None;
         }
-        let path = read.source.as_ref()?.relative();
         // What cannot be used here is of no use elsewhere.
-        let SmallBlock { source, data, hash } = contents.remove(path)?;
+        let SmallBlock { source, data, hash } = contents.remove(read.source.as_ref()?)?;
         // A file of more blocks is not sent ahead if there is one here.
         let expected = data.len() == read.len as usize && data.len() as u64 <= *block;
         // The receiver checks what it is passed, but not what is only compared.

@@ -189,7 +189,7 @@ pub(crate) type PathBytes = Vec<u8>;
 ///
 /// This reference authorizes source discovery and stat operations. Any
 /// accompanying pathname is for display only.
-#[derive(Serialize, Clone, Debug, Eq, PartialEq)]
+#[derive(Serialize, Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RegisteredPath {
     root: RegisteredRootId,
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
@@ -2032,17 +2032,19 @@ pub(crate) enum WireRequest<Data> {
         ignore: Vec<String>,
         report_ignored: bool,
     },
-    /// `Scan`, unfiltered, of the one source that an earlier request
-    /// registers, whose reference the sender does not have yet. `root` and
-    /// `follow_root` are as in `Scan`.
+    /// `Scan` of all sources that an earlier request registers, in their order,
+    /// whose references the sender does not have yet. `roots` and `ignore` are as in
+    /// `Scan`, and so is `follow_root`, which is only for a single one. If there are
+    /// several, the replies are as for `Scans`.
     ScanRegistered {
-        root: PathBytes,
+        roots: Vec<PathBytes>,
         follow_root: bool,
-        /// The sender refuses a directory, so nothing in one is to be read.
-        /// Its scan is empty.
+        ignore: Vec<String>,
+        /// The sender refuses a directory, so nothing is to be read if there is
+        /// one. The reply is then `ScanDone` alone.
         refuses_directory: bool,
-        /// Also send the contents of files (`ScanContents`). A source that
-        /// would take long to read them sends some or none.
+        /// Also send the contents of files (`ScanContents`), no more than that of
+        /// all sources together. If it would take long to read them, some or none.
         contents: Option<ContentsAhead>,
     },
     /// Pin the earlier snapshots on the ordinary receiver before planning.
@@ -2686,9 +2688,9 @@ pub(crate) enum WireResponse<Data> {
     ReceiverUser(u32),
     /// A scan warning with its path.
     ScanWarnAt(ScanWarning),
-    /// Files of the scan that follows, by their paths in it, as `SmallBlocks`
-    /// would return them.
-    ScanContents(Vec<(PathBytes, SmallBlock)>),
+    /// Files of all sources, by the index of each and their paths in it, as
+    /// `SmallBlocks` would return them. They come before the scan of the last one.
+    ScanContents(Vec<(u32, PathBytes, SmallBlock)>),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
     /// Reply to JudgeNames, for each group.
@@ -3539,7 +3541,7 @@ impl SizeHint for Response {
             Response::ScanContents(files) => {
                 files
                     .iter()
-                    .map(|(path, block)| {
+                    .map(|(_, path, block)| {
                         path.len()
                             + block.data.len()
                             + block.source.as_ref().map_or(1, Entry::size_hint)

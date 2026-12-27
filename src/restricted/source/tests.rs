@@ -382,8 +382,9 @@ fn approved_sources_never_admit_mutation_or_pathname_authority() {
         },
         // The server makes this an ordinary scan first, which is authorized.
         Request::ScanRegistered {
-            root: path.as_os_str().as_bytes().to_vec(),
+            roots: vec![path.as_os_str().as_bytes().to_vec()],
             follow_root: false,
+            ignore: Vec::new(),
             refuses_directory: false,
             contents: None,
         },

@@ -4128,11 +4128,12 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        conn.scan_registered(b"root", true, false, None).unwrap();
+        conn.scan_registered(vec![b"root".to_vec()], true, &[], false, None)
+            .unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
         if registered {
-            conn.registered_scan_is_of(&source);
+            conn.registered_scans_are_of(vec![source.clone()]);
         }
         assert!(conn.send(Request::TransportStats).is_err());
         let result = conn.scan(
@@ -4174,7 +4175,7 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
             data: vec![1; bytes],
             hash: [0; 32],
         };
-        Response::ScanContents(vec![(path.to_vec(), block)])
+        Response::ScanContents(vec![(0, path.to_vec(), block)])
     };
     let listing = || Response::ScanBatch(vec![entry(b"")]);
     for (asked, replies, kept) in [
@@ -4217,8 +4218,9 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
             };
             (wanted, store.clone())
         });
-        conn.scan_registered(b"root", true, false, asked).unwrap();
-        conn.registered_scan_is_of(&source);
+        conn.scan_registered(vec![b"root".to_vec()], true, &[], false, asked)
+            .unwrap();
+        conn.registered_scans_are_of(vec![source.clone()]);
         let result = conn.scan(
             b"root",
             Some(&source),
@@ -4231,8 +4233,88 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
         );
         assert_eq!(result.is_ok(), kept, "{described}");
         if kept {
-            assert_eq!(store.lock().unwrap()[&b"source/file"[..]].data, [1; 20]);
+            assert_eq!(
+                store.lock().unwrap()[&source.join(b"file").unwrap()].data,
+                [1; 20]
+            );
         }
+    }
+}
+
+/// Those of several sources come before the listing of the last one, each with the
+/// source that it belongs to.
+#[test]
+fn contents_of_several_sources_come_with_the_last_listing() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let source = |name: &[u8]| RegisteredPath::new(ticket.root_id(), name.to_vec()).unwrap();
+    let sources = [source(b"first"), source(b"second")];
+    let contents = |indexes: &[u32]| {
+        let file = |&index: &u32| {
+            let block = crate::proto::SmallBlock {
+                source: None,
+                data: vec![index as u8; 5],
+                hash: [0; 32],
+            };
+            (index, b"same name".to_vec(), block)
+        };
+        Response::ScanContents(indexes.iter().map(file).collect())
+    };
+    let listing = || Response::ScanBatch(vec![entry(b"")]);
+    let done = || Response::ScanDone;
+    for (replies, scans) in [
+        (
+            vec![listing(), done(), contents(&[0, 1]), listing(), done()],
+            2,
+        ),
+        (
+            vec![contents(&[0]), listing(), done(), listing(), done()],
+            0,
+        ),
+        (
+            vec![listing(), done(), contents(&[2]), listing(), done()],
+            1,
+        ),
+        (
+            vec![listing(), done(), contents(&[0, 1, 1]), listing(), done()],
+            1,
+        ),
+    ] {
+        let described = format!("{replies:?}");
+        let mut conn = connection_replaying(&replies);
+        let store = ListedContents::default();
+        let wanted = crate::proto::ContentsAhead {
+            bytes: 10,
+            since: None,
+            largest: u64::MAX,
+        };
+        let roots = vec![b"first".to_vec(), b"second".to_vec()];
+        conn.scan_registered(roots, false, &[], false, Some((wanted, store.clone())))
+            .unwrap();
+        conn.registered_scans_are_of(sources.to_vec());
+        let scanned = sources.iter().take_while(|source| {
+            conn.scan(
+                source.relative(),
+                Some(source),
+                false,
+                &[],
+                false,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                &mut |warning| panic!("{warning}"),
+            )
+            .is_ok()
+        });
+        assert_eq!(scanned.count(), scans, "{described}");
+        let store = store.lock().unwrap();
+        for (index, source) in sources.iter().enumerate().filter(|_| scans == 2) {
+            let kept = &store[&source.join(b"same name").unwrap()];
+            assert_eq!(kept.data, [index as u8; 5]);
+        }
+        assert_eq!(store.len(), if scans == 2 { 2 } else { 0 }, "{described}");
     }
 }
 

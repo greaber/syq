@@ -12,6 +12,33 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 const LISTED_FILES: usize = 128;
 const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
 
+impl ContentsAhead {
+    /// Whether the receiver wants the contents of this entry.
+    pub(crate) fn includes(&self, entry: &Entry) -> bool {
+        entry.kind == Kind::File
+            && entry.size <= self.largest
+            && self.since < Some((entry.ctime, entry.ctime_nsec))
+    }
+
+    /// Whether these files are few, and take no more than the receiver asked for
+    /// together with their attributes.
+    pub(crate) fn admits<'a>(&self, mut files: impl Iterator<Item = &'a Entry>) -> bool {
+        let attributes = |entry: &Entry| {
+            let attributes = entry.inode_metadata.as_ref();
+            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
+        };
+        let mut count = 0;
+        let total = files.try_fold(0u64, |total, entry| {
+            count += 1;
+            let left = u64::from(self.bytes).checked_sub(total)?;
+            let left = left.checked_sub(entry.size)?;
+            left.checked_sub(attributes(entry))?;
+            Some(total + entry.size + attributes(entry))
+        });
+        total.is_some() && count <= LISTED_FILES
+    }
+}
+
 /// What `--in-place=update` would have done to a file it refuses
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
@@ -2781,20 +2808,9 @@ impl FsOps {
         let files: Vec<_> = listed
             .iter()
             .enumerate()
-            .filter(|(_, (_, entry))| entry.kind == Kind::File && entry.size <= wanted.largest)
-            .filter(|(_, (_, entry))| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .filter(|(_, (_, entry))| wanted.includes(entry))
             .collect();
-        let attributes = |entry: &Entry| {
-            let attributes = entry.inode_metadata.as_ref();
-            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
-        };
-        let total = files.iter().try_fold(0u64, |total, (_, (_, entry))| {
-            total
-                .checked_add(entry.size)?
-                .checked_add(attributes(entry))
-        });
-        let too_many = total.is_none_or(|total| total > bytes) || files.len() > LISTED_FILES;
-        if files.is_empty() || too_many {
+        if files.is_empty() || !wanted.admits(files.iter().map(|(_, (_, entry))| *entry)) {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
             return Ok(Vec::new());

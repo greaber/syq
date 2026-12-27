@@ -64,8 +64,8 @@ impl LatestChange {
 
 #[derive(Debug)]
 pub(super) struct LastListing {
-    /// Where the copy goes, if that is here.
-    destination: Option<PathBuf>,
+    /// Where the copy goes, as far as that is here.
+    destinations: Vec<PathBuf>,
     /// Where the memory is.
     directory: PathBuf,
     key: Key,
@@ -73,27 +73,35 @@ pub(super) struct LastListing {
 }
 
 impl LastListing {
-    /// The last listing for a copy from `source`, below `base`, on that server
+    /// The last listing for a copy from the `sources`, below `base`, on that server
     /// to the local `destination`.
     pub(super) fn of_download(
         server: &crate::conn::RemoteSpec,
-        (base, source): (Option<&[u8]>, &super::Location),
+        (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
         exact: bool,
     ) -> Option<Self> {
-        let mut destination = super::clean_root(&destination.path);
-        if !exact && !source.copies_contents() {
-            destination = super::join(&destination, &source.basename());
-        }
-        let destination = std::path::absolute(crate::fsops::resolve(&destination)).ok()?;
+        let root = super::clean_root(&destination.path);
+        let destination = |source: &super::Location| {
+            let destination = match exact || source.copies_contents() {
+                true => root.clone(),
+                false => super::join(&root, &source.basename()),
+            };
+            std::path::absolute(crate::fsops::resolve(&destination)).ok()
+        };
+        let destinations = sources
+            .iter()
+            .map(destination)
+            .collect::<Option<Vec<_>>>()?;
+        let source = |source: &super::Location| (source.path.clone(), source.copies_contents());
         let copy = (
             (&server.rsh, &server.user, &server.host, server.port),
-            (base, &source.path, source.copies_contents()),
-            &destination,
+            (base, sources.iter().map(source).collect::<Vec<_>>()),
+            &destinations,
         );
         let copy = format!("{copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
-        Some(Self::look_up_in(cache, copy, Some(destination)))
+        Some(Self::look_up_in(cache, copy, destinations))
     }
 
     /// The last listing for a copy from the local `sources`, below `base`, to the
@@ -116,12 +124,12 @@ impl LastListing {
         );
         let copy = format!("to {copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
-        Some(Self::look_up_in(cache, copy, None))
+        Some(Self::look_up_in(cache, copy, Vec::new()))
     }
 
-    fn look_up_in(cache: PathBuf, copy: String, destination: Option<PathBuf>) -> Self {
+    fn look_up_in(cache: PathBuf, copy: String, destinations: Vec<PathBuf>) -> Self {
         let mut found = Self {
-            destination,
+            destinations,
             directory: cache.join("syq"),
             key: blake3::hash(copy.as_bytes()).as_bytes()[..KEY]
                 .try_into()
@@ -145,11 +153,7 @@ impl LastListing {
         if self.latest == Some(latest) {
             return;
         }
-        if self
-            .destination
-            .as_ref()
-            .is_some_and(|it| self.is_part_of(it))
-        {
+        if self.destinations.iter().any(|it| self.is_part_of(it)) {
             return;
         }
         let mut records = self.key.to_vec();
@@ -257,7 +261,7 @@ mod tests {
         let look_up = |copy: &str| {
             let cache_directory = cache.path().join("new");
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(cache_directory, copy.into(), Some(destination))
+            LastListing::look_up_in(cache_directory, copy.into(), vec![destination])
         };
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((-5, 6));
@@ -270,7 +274,7 @@ mod tests {
         let nowhere = cache.path().join("missing/../new");
         let nowhere = || {
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(nowhere.clone(), "three".into(), Some(destination))
+            LastListing::look_up_in(nowhere.clone(), "three".into(), vec![destination])
         };
         nowhere().note((1, 2));
         assert!(!cache.path().join("missing").exists());

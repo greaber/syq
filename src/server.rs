@@ -1177,8 +1177,61 @@ struct PendingScans {
     report_ignored: bool,
     /// All of them, if threads may be reading ahead.
     named: Option<crate::scan::NamedRoots>,
+    /// What is to be sent along with them.
+    contents: Option<ContentsAlong>,
     /// What the request takes of the connection's memory.
     _hold: Option<crate::wire_budget::Hold>,
+}
+
+/// The files whose contents are sent along with the listing of all sources, before
+/// that of the last one, unless they are too much together (`read_listed`).
+struct ContentsAlong {
+    wanted: crate::proto::ContentsAhead,
+    /// Those of the sources before, by the index of each.
+    listed: Vec<(u32, RegisteredPath, crate::proto::Entry)>,
+    source: u32,
+}
+
+impl ContentsAlong {
+    fn new(wanted: crate::proto::ContentsAhead) -> Self {
+        Self {
+            wanted,
+            listed: Vec::new(),
+            source: 0,
+        }
+    }
+
+    /// Add those among all `entries` of the next source. False if they are too much
+    /// now, so that none are to be sent.
+    fn add(&mut self, source: &RegisteredPath, entries: &[crate::proto::Entry]) -> bool {
+        let files = entries.iter().filter(|entry| self.wanted.includes(entry));
+        let files = files.map(|entry| (self.source, source.clone(), entry.clone()));
+        self.listed.extend(files);
+        self.source += 1;
+        let all = self
+            .wanted
+            .admits(self.listed.iter().map(|(.., entry)| entry));
+        #[cfg(debug_assertions)]
+        if !all {
+            let _ =
+                crate::fsops::record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"));
+        }
+        all
+    }
+
+    fn read(
+        self,
+        ops: &mut FsOps,
+    ) -> Vec<(u32, crate::proto::PathBytes, crate::proto::SmallBlock)> {
+        let listed: Vec<_> = self.listed.iter().map(|(_, at, it)| (at, it)).collect();
+        // Without them the receiver asks as usual, and then learns what is wrong.
+        let read = ops.read_listed(&listed, &self.wanted).unwrap_or_default();
+        let read = read.into_iter().filter_map(|(index, block)| {
+            let (source, _, entry) = &self.listed[index];
+            Some((*source, entry.path.clone(), block?))
+        });
+        read.collect()
+    }
 }
 
 impl PendingScans {
@@ -1698,31 +1751,47 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             req = Request::Apply { ops: changes };
         }
         // From here on it is an ordinary scan, with every check of one.
-        let mut contents = None;
+        let mut contents = scans.as_mut().and_then(|scans| scans.contents.take());
         if let Request::ScanRegistered {
-            root,
+            mut roots,
             follow_root,
+            ignore,
             refuses_directory,
             contents: wanted,
         } = req
         {
-            let Some(source) = ops.only_source() else {
-                w.write_msg(&Response::Err("no single source is registered".into()))?;
+            let sources = ops.registered_sources().ok();
+            let sources = sources.filter(|sources| sources.len() == roots.len());
+            let Some(mut sources) = sources.filter(|sources| !sources.is_empty()) else {
+                w.write_msg(&Response::Err("other sources are registered".into()))?;
                 continue;
             };
             // A directory is registered by itself, anything else by its name.
-            if refuses_directory && source.relative().is_empty() {
+            let is_directory = |source: &RegisteredPath| source.relative().is_empty();
+            if refuses_directory && sources.iter().any(is_directory) {
                 w.write_msg(&Response::ScanDone)?;
                 continue;
             }
             // An approved source is charged for what it reads.
-            contents = wanted.filter(|_| source_permit.is_none());
-            req = Request::Scan {
-                root,
-                source: Some(source),
-                follow_root,
-                ignore: Vec::new(),
-                report_ignored: false,
+            let wanted = wanted.filter(|_| source_permit.is_none());
+            contents = wanted.map(ContentsAlong::new);
+            req = if let [root] = &mut roots[..] {
+                Request::Scan {
+                    root: std::mem::take(root),
+                    source: sources.pop(),
+                    follow_root,
+                    ignore,
+                    report_ignored: false,
+                }
+            } else {
+                Request::Scans {
+                    roots: roots
+                        .into_iter()
+                        .zip(sources.into_iter().map(Some))
+                        .collect(),
+                    ignore,
+                    report_ignored: false,
+                }
             };
         }
         if is_source_worker && !req.allowed_on_source_worker() {
@@ -1759,6 +1828,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 ignore,
                 report_ignored,
                 named,
+                contents,
                 _hold: request_hold,
             });
             continue;
@@ -2354,17 +2424,18 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 let (_, mut tail) = wref.into_inner();
                 if let Some(first) = first.into_inner() {
-                    if let (Ok(_), Some(source), Some(contents)) = (&res, &source, &contents) {
-                        // Without them the receiver asks as usual, and then
-                        // learns what is wrong.
-                        let listed: Vec<_> = first.iter().map(|entry| (source, entry)).collect();
-                        let files = ops.read_listed(&listed, contents).unwrap_or_default();
-                        let files = files.into_iter();
-                        let files: Vec<_> = files
-                            .filter_map(|(index, block)| Some((first[index].path.clone(), block?)))
-                            .collect();
-                        if !files.is_empty() {
-                            w.write_owned(Response::ScanContents(files))?;
+                    let along = contents.take().zip(source.as_ref());
+                    if let (Ok(_), Some((mut along, source))) = (&res, along) {
+                        let all = along.add(source, &first);
+                        match &mut scans {
+                            _ if !all => {}
+                            Some(scans) if !scans.roots.is_empty() => scans.contents = Some(along),
+                            _ => {
+                                let files = along.read(&mut ops);
+                                if !files.is_empty() {
+                                    w.write_owned(Response::ScanContents(files))?;
+                                }
+                            }
                         }
                     }
                     w.write_scan_batch(first, batches, &mut tail)?;

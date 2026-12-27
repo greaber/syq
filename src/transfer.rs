@@ -907,6 +907,23 @@ impl Opts {
             && self.max_size.is_none()
     }
 
+    /// Whether a condition may leave out files that a scan of the sources finds.
+    fn leaves_out_scanned(&self) -> bool {
+        self.expressions.selection.is_some()
+            || self.expressions.update.is_some()
+            || self.min_size.is_some()
+    }
+
+    /// Whether the filter rules leave out the source `root` itself, if it is a
+    /// directory or if it is not. Rsync applies them to one given without a
+    /// trailing slash too; the translated patterns cover only what is below.
+    fn filter_excludes(&self, root: &[u8], contents: bool, directory: bool) -> bool {
+        let rules = self.rsync_filter.as_ref().filter(|_| !contents);
+        let name = crate::cli::native_basename(root);
+        let excludes = rules.zip(name);
+        excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
+    }
+
     /// Whether a preview reports what it cannot look up. Previews never change
     /// permissions, so a denied lookup is no missing file.
     fn strict_preview(&self) -> bool {
@@ -1549,16 +1566,22 @@ fn destination_operator_symlink_policy(
     }
 }
 
+/// Whether a copy passes over the files that have the size and time of their source,
+/// as those have after a copy.
+fn passes_over_unchanged(args: &Args, opts: &Opts) -> bool {
+    opts.trusts_size_and_time()
+        && opts.flags & flags::TIMES != 0
+        && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
+}
+
 /// Whether a copy replaces just those files that differ in size or time from
 /// their source, once it has compared their contents.
 fn replaces_by_size_and_time(args: &Args, opts: &Opts) -> bool {
-    !opts.dry_run
+    passes_over_unchanged(args, opts)
+        && !opts.dry_run
         && !opts.inplace
-        && opts.trusts_size_and_time()
         && !opts.ignore_existing
         && !opts.tuning.force_ranges()
-        && opts.flags & flags::TIMES != 0
-        && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
         && matches!(
             args.copy_policy.if_exists,
             None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
@@ -4370,25 +4393,31 @@ fn run_transfer(
         start_tuning_history(&progress, history_details);
     }
     drop(setup);
-    // The scan of a single source can be requested along with registering it.
-    let single_scan = srcs.len() == 1
-        && opts.can_queue_scans()
+    let follows_source =
+        |source: &Location| source.follows_root(args.follows_native_source_paths());
+    // The scan of the sources can be requested along with registering them.
+    let scans_registered = opts.can_queue_scans()
+        && early_contents::listings_fit(srcs)
+        && (srcs.len() == 1
+            || !srcs.iter().any(follows_source)
+                && crate::conn::patterns_size(&opts.ignore) <= crate::conn::SCANS_BYTES / 2)
         && !is_paced
-        // The request that goes along has no patterns.
-        && opts.takes_whole_sources()
+        // Nothing in a source that the rules leave out is to be read.
+        && !srcs.iter().any(|source| {
+            let leaves_out = |directory| {
+                opts.filter_excludes(&source.path, source.copies_contents(), directory)
+            };
+            leaves_out(true) || leaves_out(false)
+        })
         && !opts.snapshots.enabled()
         && args.files_from.is_none()
-        && args.mapping.input.is_none()
-        // The source is looked at again before its new directory is created.
-        && !(args.native.placement == Placement::Into
-            && args.native.target_existence == Existence::New);
+        && args.mapping.input.is_none();
     // And the contents of files may come along with it (`early_contents`).
-    let contents_ahead = single_scan
+    let contents_ahead = scans_registered
         && !opts.dry_run
         && !opts.existing
         // `rsync` skips a directory without `--recursive`.
-        && (opts.recursive || !srcs[0].copies_contents())
-        && !opts.hardlinks
+        && (opts.recursive || !srcs.iter().any(Location::copies_contents))
         && args.transfer.tuning_options.is_none();
     // The same goes the other way along with the request that prepares the
     // destination (`ahead`).
@@ -4455,17 +4484,17 @@ fn run_transfer(
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
-        // The cache can be on a network filesystem. A new destination is copied
-        // to once.
-        if (contents_ahead || uploads_whole)
-            && args.native.target_existence != Existence::New
-            && replaces_by_size_and_time(&args, &opts)
-        {
+        // What has changed since the last copy is all that a download needs then, and
+        // all that an upload replaces. The cache can be on a network filesystem. A
+        // new destination is copied to once.
+        let needs_changes = contents_ahead && passes_over_unchanged(&args, &opts)
+            || uploads_whole && replaces_by_size_and_time(&args, &opts);
+        if needs_changes && args.native.target_existence != Existence::New {
             let base = opts.source_base.as_deref();
             let exact = args.native.placement == Placement::As;
             last_listing = match (contents_ahead, &src_ep, &dst_ep) {
                 (true, Endpoint::Remote(server), _) => {
-                    last_listing::LastListing::of_download(server, (base, &srcs[0]), dst, exact)
+                    last_listing::LastListing::of_download(server, (base, srcs), dst, exact)
                 }
                 (false, _, Endpoint::Remote(server)) => {
                     last_listing::LastListing::of_upload(server, (base, srcs), dst, exact)
@@ -5238,11 +5267,11 @@ fn run_transfer(
     let mut requested_tcp_listeners = Vec::new();
     // A shared budget needs a reply from the source before its listener.
     // Otherwise that is requested along with registering the sources, and so
-    // is the scan of a single one that nothing else can come before.
+    // are their scans if nothing else can come before.
     let source_goes_ahead =
         opts.src_remote && !opts.restricted_source && early_sources.is_none() && !is_paced;
     let scan_at_once =
-        source_goes_ahead && single_scan && !helpers_hold_the_only_tcp_port(tcp_ports);
+        source_goes_ahead && scans_registered && !helpers_hold_the_only_tcp_port(tcp_ports);
     let last_listing = last_listing.filter(|_| scan_at_once || uploads_whole);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
@@ -5288,21 +5317,25 @@ fn run_transfer(
                     .min(fast_file_size_limit(&opts, None));
                 let contents = if contents_ahead {
                     let last = last_listing.as_ref();
-                    early_contents::wanted(&args, &opts, (&srcs[0], dst), last, bytes)
+                    early_contents::wanted(&args, &opts, (srcs, dst), last, bytes)
                 } else {
                     None
                 };
                 let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
+                let is_file =
+                    |source: &Location| source.selection == crate::cli::SourceSelection::File;
                 src_ctl.scan_registered(
-                    &srcs[0].path,
-                    srcs[0].follows_root(args.follows_native_source_paths()),
-                    srcs[0].selection == crate::cli::SourceSelection::File,
+                    srcs.iter().map(|source| source.path.clone()).collect(),
+                    srcs.iter().any(follows_source),
+                    &opts.ignore,
+                    srcs.iter().all(is_file),
                     contents,
                 )?;
             }
             let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
             if scan_at_once {
-                src_ctl.registered_scan_is_of(&roots[0].selection);
+                let sources = roots.iter().map(|root| root.selection.clone());
+                src_ctl.registered_scans_are_of(sources.collect());
             }
             (roots, None)
         }
@@ -6016,6 +6049,8 @@ fn run_transfer(
     check_native_sources(&args, srcs, roots)?;
     match confirmed {
         Some(confirmed) => confirmed?,
+        // The scan that was requested as it was registered looks at it too.
+        None if confirms_sources && scan_at_once => src_ctl.await_registered_scan()?,
         None if confirms_sources => confirm_sources(&mut *src_ctl, srcs, roots, &args, false)?,
         None => {}
     }
@@ -6247,9 +6282,21 @@ fn run_transfer(
         || operator_directory == operator_dst_root
         || exact_capacity_target.is_some();
     // An existing file is not looked at as a destination, but new files go beside it.
-    let takes_files_beside = prepared_filesystem
+    let beside = match &prepared_filesystem {
+        Some(info) => info.clone(),
+        // To ask this machine takes no round trip.
+        None if opts.src_remote
+            && !opts.dst_remote
+            && dst_root_entry.is_some()
+            && !dst_entry_is_dir
+            && directory_selection.is_some() =>
+        {
+            destination_filesystem_info(&mut *dst_ctl, false, None)?
+        }
+        None => None,
+    };
+    let takes_files_beside = beside
         .iter()
-        .flatten()
         .any(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
     let initial_destination_filesystem = if use_operator_anchor
         && !args.existing
@@ -6358,7 +6405,8 @@ fn run_transfer(
     // Unknown when it was not looked up, as under --existing.
     let maybe_network_destination = initial_destination_filesystem
         .as_ref()
-        .map_or(!takes_files_beside, |info| info.network);
+        .or(beside.as_ref())
+        .is_none_or(|info| info.network);
     let fresh_capacity = initial_destination_filesystem.and_then(|info| {
         (fresh_destination && args.dry_run).then_some(FreshCapacityPlan {
             device: info.device,
@@ -7054,12 +7102,8 @@ fn run_transfer(
         // (`Worker::verifies_in_batch`), which several workers overlap.
         && (!opts.restricted_receiver || opts.mapping_expected_hashes.is_empty())
         && !opts.dry_run
-        && !opts.inplace
-        && !opts.sparse
-        && !opts.hardlinks
         && !opts.snapshots.enabled()
         && !opts.protects_existing_contents()
-        && opts.source_removals.is_none()
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
         && !is_paced
@@ -7613,6 +7657,7 @@ fn run_transfer(
     let scans_sources = args.files_from.is_none() && args.mapping.input.is_none();
     let named = scans_sources
         && srcs.len() > 1
+        && !scan_at_once
         && srcs.iter().all(|src| {
             !src.is_remote()
                 || read_ahead
@@ -7629,7 +7674,7 @@ fn run_transfer(
         // Nothing in a source that the rules leave out is to be read.
         let sources = srcs.iter().zip(roots).filter(|(src, root)| {
             let directory = registered_kind(root) == Kind::Dir;
-            !st.filter_excludes(&src.path, src.copies_contents(), directory)
+            !opts.filter_excludes(&src.path, src.copies_contents(), directory)
         });
         let sources = sources.map(|(src, root)| (src.path.clone(), Some(root.selection.clone())));
         st.set_scan_batches(&mut *src_ctl);

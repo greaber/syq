@@ -25,6 +25,12 @@ impl Hardlinks {
             .collect()
     }
 
+    /// Whether links are to be created once the files are there.
+    pub(super) fn follow_files(&self) -> bool {
+        let mut groups = self.groups.iter();
+        groups.any(|group| !group.followers.is_empty())
+    }
+
     /// The representative of `group` the planner kept.
     fn kept_leaf(&self, group: usize) -> &Planned {
         &self.groups[group].kept.as_ref().expect("a kept group").leaf

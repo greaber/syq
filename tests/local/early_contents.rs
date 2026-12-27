@@ -74,6 +74,10 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     fs::write(t.path("other/kept"), "kept").unwrap();
     let src = t.s("src");
     let file = t.s("src/f3");
+    for i in 0..3 {
+        write(&t.path(&format!("few/f{i}")), &prng(1000, 50 + i));
+    }
+    let few = t.s("few");
     let all = (Some(24), 24, 0);
     let one = (Some(1), 1, 0);
     let from = ["cp", "--from", "host", "--no-tcp"];
@@ -83,14 +87,20 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         // It has everything now, and nothing has changed since.
         (["--srcs-in", &src, "--into", "new"], (Some(0), 0, 0)),
         (["--srcs-in", &src, "--into", "empty"], all),
-        // With something else there, only the listing shows what is needed.
-        (["--srcs-in", &src, "--into", "other"], (None, 0, 24)),
+        // With something else there, only the listing shows what is needed. Only
+        // files that are small together come at once.
+        (["--srcs-in", &src, "--into", "other"], (Some(0), 0, 24)),
+        (["--srcs-in", &few, "--into", "other"], (Some(3), 3, 0)),
         ([&src, "--as", "renamed", "-q"], all),
         ([&src, "--into", "beside", "-q"], all),
         ([&file, "--as", "copy", "-q"], one),
         ([&file, "--into", "files", "-q"], one),
         ([&file, "--into", "files", "-q"], (Some(0), 0, 0)),
-        (["--srcs-in", &src, "--into-new", "fresh"], (None, 0, 24)),
+        (["--srcs-in", &src, "--into-new", "fresh"], all),
+        ([&file, &few, "--into", "several"], (Some(4), 4, 0)),
+        ([&file, &few, "--into", "several"], (Some(0), 0, 0)),
+        // That has all but one of these.
+        ([&file, &few, "--into", "other"], (Some(4), 3, 0)),
         ([&file, "--as-new", "once", "-q"], one),
     ] {
         let args: Vec<_> = from.iter().chain(&args).copied().collect();
@@ -146,7 +156,9 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     let args = [&args[..], &["--follow-dst"]].concat();
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), all);
-    // A link in the exact place is not followed even so.
+    // A link in the exact place is not followed even so, and is something that is
+    // there already.
+    write(&t.path("src/f3"), &prng(20_000, 1));
     fs::create_dir(t.path("target")).unwrap();
     fs::create_dir(t.path("holds")).unwrap();
     for (source, place) in [
@@ -160,7 +172,7 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         }
         let args = [&from[..], &[source], &place, &["--follow-dst"]].concat();
         pull(&t, &args, &[]);
-        assert_eq!(counts(&t).0, None, "{args:?}");
+        assert_eq!(counts(&t).0, Some(0), "{args:?}");
         assert_eq!(fs::read_dir(t.path("target")).unwrap().count(), 0);
     }
 }
@@ -187,7 +199,7 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
         (counts(&t), (0..40).all(same))
     };
     let copy = |options: &[&str]| copy_with(options, &[]);
-    assert_eq!(copy(&[]), ((None, 0, 40), true));
+    assert_eq!(copy(&[]), ((Some(0), 0, 40), true));
     assert_eq!(copy(&[]), ((Some(0), 0, 0), true));
 
     // One with other contents of the same size, one that is longer, one that is
@@ -243,15 +255,13 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     assert_eq!(copy_with(&[checked], &damage), ((Some(1), 0, 1), true));
     assert!(t.path("damaged").exists());
 
-    // Not where other files than those are replaced, or none.
+    // Whichever rule says which of these are copied. If it does not go by the time,
+    // others are needed too.
     write(&t.path("src/d1/f1"), b"again");
-    for options in [
-        &["--compare", "hash"][..],
-        &["--if-exists=keep"],
-        &["--dry-run"],
-    ] {
-        assert_eq!(copy(options).0 .0, None, "{options:?}");
-    }
+    assert_eq!(copy(&["--dry-run"]), ((None, 0, 0), false));
+    assert_eq!(copy(&["--if-exists=keep"]), ((Some(1), 0, 0), false));
+    write(&t.path("src/d1/f1"), b"once more");
+    assert_eq!(copy(&["--compare", "hash"]).0 .0, Some(0));
     // `rsync` can name the file itself, there or not.
     let file = format!("host:{}", t.s("src/d2/f2"));
     for (attempt, expected) in [
@@ -272,7 +282,7 @@ fn changed_files_come_with_the_listing_of_the_next_copy() {
     write(&t.path("other/file"), b"file");
     let output = pull(&t, &[&from[..], &["--into", "other"]].concat(), &[]);
     assert_output_ok(&output);
-    assert_eq!(counts(&t).0, None);
+    assert_eq!(counts(&t).0, Some(0));
 }
 
 /// What a copy could not take is requested in the usual way by the next one. What
@@ -295,6 +305,74 @@ fn an_error_does_not_make_changes_come_twice() {
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), (Some(0), 0, 1));
     assert_eq!(read(&t.path("dst/blocked")), b"new");
+}
+
+/// The contents of several sources come together, if they are small together. Each
+/// goes to its own place, although some have the same name there.
+#[test]
+fn contents_of_several_sources_come_together() {
+    let t = Tmp::new();
+    for (source, bytes) in [("one", 100), ("two", 200), ("large", 600_000)] {
+        write(
+            &t.path(&format!("{source}/sub/file")),
+            &prng(bytes, bytes as u64),
+        );
+    }
+    write(&t.path("alone"), b"alone");
+    let [one, two, large, alone] = ["one", "two", "large", "alone"].map(|name| t.s(name));
+    let from = ["cp", "--from", "host", "--no-tcp"];
+    for (index, (sources, expected)) in [
+        (vec![&one, &alone, &two], (Some(3), 3, 0)),
+        (vec![&alone, &one], (Some(2), 2, 0)),
+        // All or none.
+        (vec![&one, &alone, &large], (Some(0), 0, 3)),
+        (vec![&large, &one], (Some(0), 0, 2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let into = format!("dst-{index}");
+        let args = from.iter().copied().chain(sources.iter().map(|it| &***it));
+        let args: Vec<_> = args.chain(["--into", &into]).collect();
+        for expected in [expected, (Some(0), 0, 0)] {
+            assert_output_ok(&pull(&t, &args, &[]));
+            assert_eq!(counts(&t), expected, "{args:?}");
+        }
+        for source in sources {
+            let name = source.rsplit('/').next().unwrap();
+            assert_same(&t, name, &format!("{into}/{name}"));
+        }
+    }
+}
+
+/// What the rules leave out is not read. A source that they leave out altogether
+/// is not looked at.
+#[test]
+fn what_a_copy_leaves_out_does_not_come_along() {
+    for (option, scanned, sent, copied) in [
+        ("--exclude=*.tmp", true, 1, &["file"][..]),
+        ("--syq-ignore=*.tmp", true, 1, &["file"]),
+        ("--max-size=4", true, 1, &["file"]),
+        // Only the plan leaves out these.
+        ("--min-size=5", true, 2, &["other.tmp"]),
+        ("--exclude=tree", false, 0, &[]),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("tree/other.tmp"), b"other");
+        let source = format!("host:{}", t.s("tree"));
+        let args = ["rsync", "-rt", "--syq-no-tcp", option, &source, "dst/"];
+        let windows = t.s("windows");
+        let output = pull(&t, &args, &[("SYQ_TEST_SCAN_WINDOWS", &windows)]);
+        assert_output_ok(&output);
+        assert_eq!(fs::read_to_string(windows).is_ok(), scanned, "{option}");
+        let expected = scanned.then_some(sent);
+        assert_eq!(counts(&t), (expected, copied.len(), 0), "{option}");
+        for name in ["file", "other.tmp"] {
+            let there = t.path("dst/tree").join(name).exists();
+            assert_eq!(there, copied.contains(&name), "{option}");
+        }
+    }
 }
 
 /// Whoever copies such a file, for whatever reason, gets that and no other.

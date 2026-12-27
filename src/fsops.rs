@@ -3042,13 +3042,14 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
-    /// The source this session registered, if it is a single one.
-    pub(crate) fn only_source(&self) -> Option<RegisteredPath> {
-        let mut roots = self.source_roots.iter();
-        let (Some((&root, handle)), None) = (roots.next(), roots.next()) else {
-            return None;
-        };
-        RegisteredPath::new(root, handle.selection.clone()).ok()
+    /// The sources this session registered, in their order.
+    pub(crate) fn registered_sources(&self) -> Result<Vec<RegisteredPath>> {
+        let mut sources: Vec<_> = self.source_roots.iter().collect();
+        sources.sort_unstable_by_key(|(root, _)| root.get());
+        let sources = sources.into_iter();
+        sources
+            .map(|(&root, handle)| RegisteredPath::new(root, handle.selection.clone()))
+            .collect()
     }
 
     /// Look several roots up together, to scan them in order.
