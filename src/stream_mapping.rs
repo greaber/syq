@@ -186,11 +186,12 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     file_upload,
                 )?;
                 if file_upload {
-                    // Keep even serial uploads with the ordinary files.
-                    // Preview entries relative to that directory too. If it
-                    // is absent, keep previewing the operator path (e.g. new/.).
+                    // Keep even serial uploads with the ordinary files. When
+                    // there is no directory to pin or create, inspect the
+                    // operator path as given (e.g. new/.).
                     let present = sessions.check_directory(args, expected)?;
-                    sessions.use_mixed_directory = present || !args.dry_run;
+                    let can_create = !args.dry_run && !args.existing;
+                    sessions.use_mixed_directory = present || can_create;
                 }
             }
             let callbacks = Callbacks {

@@ -414,16 +414,21 @@ for i in range(12):
         self.assertEqual((home / "first").read_bytes(), b"home")
         self.assertFalse((home / "second").exists())
 
-    def test_mixed_preview_can_name_a_missing_directory_with_a_trailing_dot(self):
+    def test_mixed_copy_can_inspect_a_missing_directory_with_a_trailing_dot(self):
         source = self.root / "input"
         source.mkdir()
         (source / "source").write_bytes(b"ordinary")
         destination = self.root / "new"
-        result = self.client.cp(mapping=[
+        entries = [
             syq.MappingEntry("source", "ordinary"),
             syq.MappingEntry(syq.StreamSource(lambda out: self.fail("producer ran")), "item"),
-        ], cwd=source, into_new=f"{destination}/.", dry_run=True)
+        ]
+        result = self.client.cp(mapping=entries, cwd=source, into_new=f"{destination}/.", dry_run=True)
         self.assertEqual(result.files_transferred, 2)
+        self.assertFalse(destination.exists())
+        with self.assertWarnsRegex(FutureWarning, "only_existing.*unsupported"):
+            result = self.client.cp(mapping=entries, cwd=source, into=f"{destination}/.", only_existing=True)
+        self.assertEqual(result.files_excluded, 2)
         self.assertFalse(destination.exists())
 
     def test_mixed_upload_follows_only_requested_parent_links(self):
