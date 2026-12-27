@@ -207,8 +207,8 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# Optimize dependencies for size, keeping hashing, compression and crypto at
-# the same optimization level as syq on the transfer path.
+# Optimize dependencies for size, keeping hashing, compression, crypto and
+# hot S3 and HTTP dependencies at the same optimization level as syq.
 [profile.dist.package]
 "*".opt-level = "z"
 blake3.opt-level = 3
@@ -236,6 +236,16 @@ md-5.opt-level = 3
 md5-many.opt-level = 3
 fearless_simd.opt-level = 3
 crypto-bigint.opt-level = 3
+aws-sdk-s3.opt-level = 3
+aws-smithy-types.opt-level = 3
+aws-smithy-runtime.opt-level = 3
+aws-smithy-runtime-api.opt-level = 3
+aws-runtime.opt-level = 3
+aws-sigv4.opt-level = 3
+http.opt-level = 3
+h2.opt-level = 3
+hyper.opt-level = 3
+hyper-util.opt-level = 3
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false }
