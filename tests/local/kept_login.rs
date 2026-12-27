@@ -40,7 +40,7 @@ if '-G' in words:
     setup = 'syq-helper-target' in arguments[-1] or 'install_umask=' in arguments[-1]
     if setup and os.path.exists(root + '/setup-config'):
         print(open(root + '/setup-config').read())
-    if ' --jobs run ' in arguments[-1] and os.path.exists(root + '/detached-config'):
+    if ' --jobs-guarded run ' in arguments[-1] and os.path.exists(root + '/detached-config'):
         print(open(root + '/detached-config').read())
     print(open(root + '/config').read())
     for at, word in enumerate(words):

@@ -154,7 +154,7 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     // To look for jobs puts nothing on a server that never had any.
     assert_eq!(lab.job(&["list", "one"]), "");
     assert!(!lab.path("one/.local").exists());
-    let words = ["it's", "a\\b $HOME! \"q\" *", "two\nlines", ""];
+    let words = ["it's 100%25 é", "a\\b $HOME! \"q\" *", "two\nlines", ""];
     let mut run = vec![
         "run",
         "one",
@@ -170,11 +170,11 @@ fn a_job_runs_on_a_server_and_can_be_listed_read_and_waited_for() {
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(3));
     assert_eq!(
         lab.job(&["log", &job]),
-        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+        "it's 100%25 é|a\\b $HOME! \"q\" *|two\nlines||"
     );
     assert_eq!(
         lab.job(&["log", "-f", &job]),
-        "it's|a\\b $HOME! \"q\" *|two\nlines||"
+        "it's 100%25 é|a\\b $HOME! \"q\" *|two\nlines||"
     );
 
     std::fs::create_dir(lab.path("two/x y")).unwrap();

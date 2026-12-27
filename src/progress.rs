@@ -692,7 +692,11 @@ impl Progress {
                 let status = crate::jobs::Status {
                     done,
                     total: if scan_done { total } else { 0 },
-                    note: format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
+                    note: match done {
+                        // It still looks for files, or does something else.
+                        0 => String::new(),
+                        _ => format!("{}/s{}", human(rate as u64), left.unwrap_or_default()),
+                    },
                 };
                 // Whoever looks at the job misses that. The copy does not.
                 let _ = crate::jobs::replace(file, &status);

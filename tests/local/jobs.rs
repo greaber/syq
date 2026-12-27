@@ -94,8 +94,9 @@ fn a_detached_copy_can_be_watched_and_waited_for() {
     let status = loop {
         let entry = servers.state(&job);
         assert_eq!(entry["state"], "running", "{entry}");
-        if entry["status"]["total"] == contents.len() {
-            break entry["status"].clone();
+        let status = &entry["status"];
+        if status["total"] == contents.len() && status["done"] != 0 {
+            break status.clone();
         }
         assert!(std::time::Instant::now() < deadline, "{entry}");
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -156,7 +157,7 @@ fn jobs_are_asked_for_as_copies_are() {
     fs::create_dir_all(servers.t.path("remote-home")).unwrap();
     assert_output_ok(&servers.jobs(&["list", "localhost"]));
     let logins = fs::read_to_string(servers.t.path("rsh.log")).unwrap();
-    assert!(logins.contains("--jobs list"), "{logins}");
+    assert!(logins.contains("--jobs-guarded list"), "{logins}");
 
     let mut jobs = Command::new(env!("CARGO_BIN_EXE_syq"));
     jobs.args(["jobs", "--no-bootstrap", "--rsh"])

@@ -15,6 +15,12 @@ pub(crate) fn main(me: &[OsString], args: &[OsString]) -> Result<i32> {
     unless_gone(answer(me, args, &mut out))
 }
 
+/// The same for `args` that came through a login shell ([`run::guarded`]).
+pub(crate) fn guarded(me: &[OsString], args: &[OsString]) -> Result<i32> {
+    let args = args.iter().map(|arg| run::unguarded(arg));
+    main(me, &args.collect::<Result<Vec<_>>>()?)
+}
+
 fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i32> {
     let (what, args) = args.split_first().context("nothing to do")?;
     let texts: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
@@ -37,12 +43,9 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         ("runner", [_, lock, ..]) => {
             run::runner(me, Path::new(&args[0]), lock, args.get(2).map(|arg| &**arg))?;
         }
-        ("exec", [places]) => {
-            let places = run::decoded(places.as_bytes())?;
-            let [job, directory] = &places[..] else {
-                bail!("there is no job");
-            };
-            let Err(error) = run::exec(Path::new(job), directory);
+        ("exec", [_, _]) => {
+            let (job, directory) = (run::unguarded(&args[0])?, run::unguarded(&args[1])?);
+            let Err(error) = run::exec(Path::new(&job), &directory);
             let _ = writeln!(io::stderr(), "{error:#}");
             return Ok(127);
         }

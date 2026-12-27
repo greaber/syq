@@ -15,15 +15,13 @@ use jobs::front::{Front, What};
 use run::Run;
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 
 /// Where jobs are, in the home directory.
 const JOBS: &str = ".local/state/jobs";
 /// What asks for the other side, on the machine that has the jobs.
 const HERE: &str = "--here";
-/// The same with all else as letters and digits, which no login shell changes
-/// ([`jobs::run::encoded`]).
-const ENCODED: &str = "--here-encoded";
+/// The same with words that no login shell changes ([`jobs::run::guarded`]).
+const GUARDED: &str = "--here-guarded";
 
 /// Run commands on any machine that you can log in to with SSH. They go on when you log
 /// out, close the laptop or lose the network. Nothing else runs there.
@@ -59,9 +57,7 @@ fn answer() -> anyhow::Result<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     match &args[1..] {
         [flag, args @ ..] if flag == HERE => return jobs::serve::main(&here, args),
-        [flag, args] if flag == ENCODED => {
-            return jobs::serve::main(&here, &jobs::run::decoded(args.as_bytes())?);
-        }
+        [flag, args @ ..] if flag == GUARDED => return jobs::serve::guarded(&here, args),
         _ => {}
     }
     let job = Job::parse_from(args);

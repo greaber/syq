@@ -2486,8 +2486,8 @@ fn run_remote(
         }
         // A forwarded agent disappears when this session ends, so hostA needs
         // its own credentials for a detached transfer to hostB.
-        let source = srcs[0].path.strip_suffix(b"/").unwrap_or(&srcs[0].path);
-        let source = source.rsplit(|byte| *byte == b'/').next().unwrap_or(source);
+        let source = srcs[0].path.split(|byte| *byte == b'/');
+        let source = source.rev().find(|name| !name.is_empty()).unwrap_or(b"/");
         let more = match srcs.len() {
             1 => String::new(),
             sources => format!(" and {} more", sources - 1),

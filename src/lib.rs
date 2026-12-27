@@ -322,11 +322,10 @@ fn run() {
         }
     };
     // All that this starts is to find the environment as it is.
-    if argv.get(1).and_then(|arg| arg.to_str()) == Some(detached::FLAG) {
-        match detached::serve(&argv[2..]) {
-            Ok(code) => crate::output::exit(code),
-            Err(error) => crate::output::exit_on_error(&error, 1, "syq jobs"),
-        }
+    match detached::serve(argv.get(1..).unwrap_or_default()) {
+        None => {}
+        Some(Ok(code)) => crate::output::exit(code),
+        Some(Err(error)) => crate::output::exit_on_error(&error, 1, "syq jobs"),
     }
     let environment_options = cli::EnvironmentOptions::take_from_environment();
     raise_nofile();

@@ -2,7 +2,7 @@
 //! room for one file in the home directory.
 
 use crate::jobs::front::{Servers, HERE, MISSING, NEVER};
-use crate::jobs::run::{encoded, quoted};
+use crate::jobs::run::{guarded, quoted};
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -145,8 +145,9 @@ impl Servers for Ssh {
             echo {HERE};
             exit {NEVER}"#
         );
-        let args = encoded(args);
-        let args = [OsStr::new(crate::ENCODED), OsStr::new(&args)];
+        let words: Vec<_> = args.iter().map(|arg| guarded(arg)).collect();
+        let mut args = vec![OsStr::new(crate::GUARDED)];
+        args.extend(words.iter().map(OsStr::new));
         Ok(self.ssh(server, silent, &script, &args))
     }
 

@@ -3,9 +3,10 @@
 
 use crate::conn::{RemoteSpec, SshMultiplexer};
 use crate::jobs::front::{self, Front, List, Servers, What};
-use anyhow::{Context, Result};
+use crate::jobs::run::guarded;
+use anyhow::{ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use std::sync::Arc;
 pub(crate) const JOBS: &str = ".local/state/syq/jobs";
 /// What asks a helper for the server's side.
 pub(crate) const FLAG: &str = "--jobs";
+/// The same with words that no login shell changes ([`guarded`]).
+pub(crate) const GUARDED: &str = "--jobs-guarded";
 
 /// List, follow and stop copies that go on by themselves (cp --detach)
 #[derive(Debug, clap::Parser)]
@@ -54,9 +57,22 @@ fn me() -> Result<Vec<OsString>> {
     Ok(vec![me.into(), FLAG.into()])
 }
 
-/// What `syq --jobs` does with these `args`.
-pub(crate) fn serve(args: &[OsString]) -> Result<i32> {
-    crate::jobs::serve::main(&me()?, args)
+/// What `syq --jobs` does with these `args`, or `syq --jobs-guarded`. None for others.
+pub(crate) fn serve(args: &[OsString]) -> Option<Result<i32>> {
+    let (flag, args) = args.split_first()?;
+    let serve = match flag.to_str() {
+        Some(FLAG) => crate::jobs::serve::main,
+        Some(GUARDED) => crate::jobs::serve::guarded,
+        _ => return None,
+    };
+    Some(me().and_then(|me| serve(&me, args)))
+}
+
+/// The command for a server that has its side do this.
+fn there<'a>(spec: &RemoteSpec, args: impl IntoIterator<Item = &'a OsStr>) -> String {
+    let words = args.into_iter().map(guarded);
+    let words: Vec<_> = std::iter::once(GUARDED.to_owned()).chain(words).collect();
+    spec.program_command(&words)
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<i32> {
@@ -75,6 +91,10 @@ impl Helpers {
     fn spec(&self, server: &str, silent: bool) -> Result<RemoteSpec> {
         let endpoint = crate::cli::parse_native_endpoint(Some(server))?;
         let endpoint = endpoint.context("no server")?;
+        ensure!(
+            !endpoint.host.starts_with('@'),
+            "jobs are on servers, and {server} is a receiving machine"
+        );
         let mut rsh = crate::cli::parse_rsh(&self.rsh)?;
         crate::transfer::ensure_port_reaches_ssh(endpoint.port, &rsh)?;
         let mut open = None;
@@ -96,12 +116,15 @@ impl Helpers {
             // that the network is gone.
             for option in [
                 "ForwardAgent=no",
+                "RemoteCommand=none",
+                "ClearAllForwardings=yes",
                 "ConnectTimeout=10",
                 "ServerAliveInterval=5",
                 "ServerAliveCountMax=3",
             ] {
                 rsh.extend(["-o".into(), option.into()]);
             }
+            rsh.extend(["-T".into(), "-x".into()]);
             if silent {
                 rsh.extend(["-o".into(), "BatchMode=yes".into()]);
             }
@@ -119,9 +142,7 @@ impl Helpers {
 impl Servers for Helpers {
     fn command(&self, server: &str, args: &[OsString], silent: bool) -> Result<Command> {
         let spec = self.spec(server, silent)?;
-        let words = args.iter().map(|arg| arg.to_string_lossy().into_owned());
-        let words: Vec<_> = std::iter::once(FLAG.to_owned()).chain(words).collect();
-        let command = spec.program_command(&words);
+        let command = there(&spec, args.iter().map(|arg| &**arg));
         let open = spec.on_open_connection(&command);
         Ok(open.unwrap_or_else(|| crate::remote_to_remote::plain_command(&spec, &command)))
     }
@@ -160,11 +181,10 @@ pub(crate) fn start_command(
     reads_input: bool,
     command: &str,
 ) -> String {
-    let mut words = vec![FLAG, "run", "--ready", READY_WITHIN, "--name", name];
+    let mut words = vec!["run", "--ready", READY_WITHIN, "--name", name];
     words.extend(reads_input.then_some("--input"));
     words.extend(["--", "sh", "-c", command]);
-    let words: Vec<_> = words.into_iter().map(str::to_owned).collect();
-    spec.program_command(&words)
+    there(spec, words.into_iter().map(OsStr::new))
 }
 
 /// `ask` runs [`start_command`] on `server`, and returns its output. This remembers the

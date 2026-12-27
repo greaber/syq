@@ -334,9 +334,11 @@ fn in_login(me: &Me, dir: &Dir, directory: &OsStr) -> Command {
         line.push(" ");
         line.push(quoted(word));
     }
-    // Every shell has other ideas of what is special in the name of a directory.
-    line.push(" exec ");
-    line.push(encoded(&[dir.0.clone().into(), directory.to_owned()]));
+    line.push(" exec");
+    for word in [dir.0.as_os_str(), directory] {
+        line.push(" ");
+        line.push(quoted(guarded(word).as_ref()));
+    }
     // All shells take this for a login. Not all allow `-l` beside `-c`.
     let mut name = OsString::from("-");
     name.push(Path::new(&shell).file_name().unwrap_or(&shell));
@@ -464,23 +466,39 @@ fn is_under_way(dir: &Dir) -> bool {
     !dir.file("ready.not").exists()
 }
 
-/// Letters and digits that stand for `words`, and mean nothing special to anybody.
-pub(crate) fn encoded(words: &[OsString]) -> String {
-    let digits = |byte: &u8| format!("{byte:02x}");
-    let words = words.iter();
-    let words = words.map(|word| word.as_bytes().iter().map(digits).collect::<String>() + "x");
-    words.collect()
+/// The word without anything that some login shells change even between quotes. Those of the
+/// server's side come like that ([`unguarded`]).
+pub(crate) fn guarded(word: &OsStr) -> String {
+    use std::fmt::Write as _;
+    let mut guarded = String::new();
+    for part in word.as_bytes().utf8_chunks() {
+        for ch in part.valid().chars() {
+            match ch {
+                '%' | '\'' | '\\' | '!' | '\0'..='\x1f' => {
+                    let _ = write!(guarded, "%{:02x}", u32::from(ch));
+                }
+                ch => guarded.push(ch),
+            }
+        }
+        for byte in part.invalid() {
+            let _ = write!(guarded, "%{byte:02x}");
+        }
+    }
+    guarded
 }
 
-pub(crate) fn decoded(text: &[u8]) -> Result<Vec<OsString>> {
-    let text = std::str::from_utf8(text)?;
-    let text = text.strip_suffix('x').context("nothing to run")?;
-    let word = |word: &str| {
-        let byte = |at| u8::from_str_radix(word.get(at..at + 2).unwrap_or("?"), 16);
-        let bytes = (0..word.len()).step_by(2).map(byte);
-        Ok(OsString::from_vec(bytes.collect::<Result<_, _>>()?))
-    };
-    text.split('x').map(word).collect()
+pub(crate) fn unguarded(word: &OsStr) -> Result<OsString> {
+    let mut parts = word.as_bytes().split(|byte| *byte == b'%');
+    let mut bytes = parts.next().unwrap_or_default().to_vec();
+    for part in parts {
+        let digits = part
+            .get(..2)
+            .and_then(|digits| std::str::from_utf8(digits).ok());
+        let byte = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        bytes.push(byte.context("a word came in a way that this version does not know")?);
+        bytes.extend(&part[2..]);
+    }
+    Ok(OsString::from_vec(bytes))
 }
 
 /// For any shell that people log in with, if there is no `!` and no line break in it.
