@@ -16,9 +16,9 @@ pub(super) fn enter(id: &str) {
     let before = place();
     // All that the user's own systemd has started ends with the last login, unless the user
     // is allowed to linger. A login leaves alone what it has started, on most machines.
-    let is_there = before.contains(&format!("/user@{user}.service/"));
+    let slice = slice(&before, user);
     let runtime = format!("/run/user/{user}");
-    if !(is_there || lingers(user)) || !std::path::Path::new(&runtime).join("bus").exists() {
+    if !(slice.is_some() || lingers(user)) || !std::path::Path::new(&runtime).join("bus").exists() {
         return;
     }
     let mut call = Command::new("busctl");
@@ -29,13 +29,7 @@ pub(super) fn enter(id: &str) {
     ]);
     call.args(["StartTransientUnit", "ssa(sv)a(sa(sv))"]);
     call.arg(format!("syq-job-{id}.scope")).args(["fail", "4"]);
-    // What limits a group of programs, this one among them, goes on to limit the job.
-    let slice = before
-        .trim()
-        .rsplit('/')
-        .find(|part| part.ends_with(".slice"));
-    let slice = slice.filter(|_| is_there).unwrap_or("app.slice");
-    call.args(["Slice", "s", slice]);
+    call.args(["Slice", "s", slice.unwrap_or(USUAL)]);
     call.args(["PIDs", "au", "1", &std::process::id().to_string()]);
     // Otherwise systemd ends all of a job if the kernel kills one process for want of memory.
     call.args(["Delegate", "b", "true"]);
@@ -62,6 +56,21 @@ pub(super) fn enter(id: &str) {
     let _ = call.wait();
 }
 
+/// Where systemd puts the programs of a user if nobody says anything else.
+#[cfg(target_os = "linux")]
+const USUAL: &str = "app.slice";
+
+/// The slice of the user's own systemd that a process is in, as `/proc` tells it. None if
+/// something else has started that process. What limits a slice goes on to limit the job.
+#[cfg(target_os = "linux")]
+fn slice(place: &str, user: libc::uid_t) -> Option<&str> {
+    let theirs = format!("/user@{user}.service/");
+    let mut lines = place.lines();
+    let (_, unit) = lines.find_map(|line| line.split_once(&theirs))?;
+    let slice = unit.rsplit('/').find(|part| part.ends_with(".slice"));
+    Some(slice.unwrap_or(USUAL))
+}
+
 /// Whether what the user has started goes on after the last login.
 #[cfg(target_os = "linux")]
 fn lingers(user: libc::uid_t) -> bool {
@@ -78,4 +87,22 @@ fn lingers(user: libc::uid_t) -> bool {
     std::path::Path::new("/var/lib/systemd/linger")
         .join(name)
         .exists()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn only_a_slice_of_the_users_own_systemd_counts() {
+    let above = "0::/user.slice/user-7.slice";
+    for (place, expected) in [
+        (
+            "/user@7.service/app.slice/a.slice/b.scope/c",
+            Some("a.slice"),
+        ),
+        ("/user@7.service/init.scope", Some(USUAL)),
+        ("/session-3.scope", None),
+        ("/user@70.service/app.slice/b.scope", None),
+    ] {
+        let place = format!("1:cpu:/x.slice\n{above}{place}\n");
+        assert_eq!(slice(&place, 7), expected, "{place}");
+    }
 }

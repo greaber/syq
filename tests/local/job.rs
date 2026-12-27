@@ -1032,6 +1032,7 @@ fn a_scope_of_systemd_says_nothing_about_the_command() {
     if lab.job(&["log", &job]).contains(&scope) {
         let mut show = Command::new("systemctl");
         show.args(["--user", "show", "--property=Description,OOMPolicy", &scope]);
+        show.env_remove("DBUS_SESSION_BUS_ADDRESS");
         let shown = text(&show.output().unwrap().stdout);
         let description = format!("Description=syq job {}", &job[1..]);
         assert!(shown.lines().any(|line| line == description), "{shown}");
