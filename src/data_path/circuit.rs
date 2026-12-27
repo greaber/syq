@@ -389,12 +389,19 @@ fn accept_within(listeners: Vec<TcpListener>, timeout: Duration) -> Result<TcpSt
     for listener in &listeners {
         listener.set_nonblocking(true)?;
     }
+    wait_for_greeting(&listeners, Vec::new(), timeout)
+}
+
+fn wait_for_greeting(
+    listeners: &[TcpListener],
+    mut waiting: Vec<TcpStream>,
+    timeout: Duration,
+) -> Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     // The selected probe sends the authenticated greeting. The rest
     // close without sending anything, regardless of accept order.
-    let mut waiting = Vec::new();
     loop {
-        for listener in &listeners {
+        for listener in listeners {
             while waiting.len() < 128 {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1361,9 +1368,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let _idle = TcpStream::connect(address).unwrap();
+        let (idle, _) = listener.accept().unwrap();
         let mut chosen = TcpStream::connect(address).unwrap();
+        let (incoming, _) = listener.accept().unwrap();
         chosen.write_all(b"greeting").unwrap();
-        let ready = accept_within(vec![listener], Duration::ZERO).unwrap();
+        // A completed write need not be readable at the peer yet. Establish
+        // readiness before asking for a single nonblocking scan, idle first.
+        incoming.set_read_timeout(Some(SETUP_TIMEOUT)).unwrap();
+        assert_eq!(incoming.peek(&mut [0]).unwrap(), 1);
+        idle.set_nonblocking(true).unwrap();
+        incoming.set_nonblocking(true).unwrap();
+        let ready = wait_for_greeting(&[], vec![idle, incoming], Duration::ZERO).unwrap();
         assert_eq!(ready.peer_addr().unwrap(), chosen.local_addr().unwrap());
     }
 
