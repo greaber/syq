@@ -185,6 +185,19 @@ pub(super) struct Planner<'a> {
     /// The reply to the final directory metadata if that was sent behind the last
     /// removals, and how many requests the destination had been sent with it.
     pub(super) behind_removals: Option<(u64, Response)>,
+    /// What to look up as soon as a batch's directories exist.
+    pub(super) behind_creations: LookupBehind,
+}
+
+/// A lookup that goes right behind the last request to create directories. Its
+/// answer counts if nothing was sent to the destination since.
+#[derive(Default)]
+pub(super) enum LookupBehind {
+    #[default]
+    None,
+    Wanted(Vec<PathBytes>),
+    /// Sent as one of so many requests.
+    Sent(Vec<PathBytes>, crate::conn::PendingReply, Option<u64>),
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -391,6 +404,19 @@ impl<'a> PruneWalk<'a> {
         };
     }
 
+    /// Something is there at `full`, beneath the `root`. False if it may be a partial
+    /// file or in the way of one, which is for others to judge.
+    fn find(&mut self, full: &PathBytes, root: &[u8]) -> bool {
+        let mut names = full[root.len()..].split(|byte| *byte == b'/');
+        if names.any(|name| is_recovery_name(OsStr::from_bytes(name))) {
+            self.recovery_parents
+                .extend(ancestor_prefixes(full).map(<[u8]>::to_vec));
+            return false;
+        }
+        self.unmatched.remove(full);
+        true
+    }
+
     /// Returns how a source claims this, if both are directories.
     pub(super) fn push(
         &mut self,
@@ -402,16 +428,9 @@ impl<'a> PruneWalk<'a> {
             return self.seen.get_key_value(root).map(|(path, _)| path);
         }
         let full = join(root, &entry.path);
-        if entry
-            .path
-            .split(|byte| *byte == b'/')
-            .any(|name| is_recovery_name(OsStr::from_bytes(name)))
-        {
-            self.recovery_parents
-                .extend(ancestor_prefixes(&full).map(<[u8]>::to_vec));
+        if !self.find(&full, root) {
             return None;
         }
-        self.unmatched.remove(&full);
         if nested
             .iter()
             .any(|n| *n == full || path_is_inside(&full, n))
@@ -589,6 +608,17 @@ impl<'a> DeleteWalk<'a> {
         }
     }
 
+    /// Take in that those of the sources' files and links with these paths that are
+    /// beneath the root are there, as `scan` would.
+    fn find(&mut self, own: &[PathBytes]) {
+        for path in own.iter().filter(|path| path_is_inside(path, &self.root)) {
+            if let Some(sorted) = self.index.take() {
+                self.walk.index(&self.root, sorted);
+            }
+            self.walk.find(path, &self.root);
+        }
+    }
+
     /// Take in what is beneath `base`, the root or a directory in it, unless that is
     /// `listed` already. Add the directories that are among `directories_read` to
     /// `source_paths`, those that the sources have too to `directories`, and keep
@@ -596,7 +626,7 @@ impl<'a> DeleteWalk<'a> {
     #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
-        (dst, listed): (&mut dyn Conn, Option<Vec<Entry>>),
+        (dst, listed): (&mut dyn Conn, Option<crate::proto::ListedEntries>),
         base: &PathBytes,
         ignore: &[String],
         directories_read: &SourceDirectories,
@@ -645,8 +675,17 @@ impl<'a> DeleteWalk<'a> {
             }
             Ok(())
         };
+        let mut protect = |paths: Vec<PathBytes>| {
+            for p in paths {
+                // Every ancestor of an ignored path is protected.
+                let p = join(&prefix, &p);
+                protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
+            }
+            Ok(())
+        };
         if let Some(listed) = listed {
-            return take(listed);
+            take(listed.entries)?;
+            return protect(listed.ignored);
         }
         dst.scan(
             base,
@@ -655,14 +694,7 @@ impl<'a> DeleteWalk<'a> {
             ignore,
             true,
             &mut take,
-            &mut |paths: Vec<PathBytes>| {
-                for p in paths {
-                    // Every ancestor of an ignored path is protected.
-                    let p = join(&prefix, &p);
-                    protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
-                }
-                Ok(())
-            },
+            &mut protect,
             &mut |w| warnings.push((base.clone(), w)),
         )?;
         Ok(())
@@ -3454,13 +3486,21 @@ impl Planner<'_> {
                 return self.flush_leaf_ops(leaf_ops.ops, &leaf_ops.names);
             } else {
                 // Leaves are planned once every directory exists.
-                if !self.create_directories(
+                if self.can_look_behind(&others) {
+                    let paths = others.iter().map(|planned| planned.dst.clone());
+                    self.behind_creations = LookupBehind::Wanted(paths.collect());
+                }
+                let created = self.create_directories(
                     &planned,
                     dst_root,
                     Vec::new(),
                     &mut LeafOps::default(),
                     joined,
-                )? {
+                )?;
+                if let LookupBehind::Wanted(_) = self.behind_creations {
+                    self.behind_creations = LookupBehind::None;
+                }
+                if !created {
                     return Ok(());
                 }
                 self.itemize_existing_directories(&planned, dst_root);
@@ -3517,6 +3557,8 @@ impl Planner<'_> {
         }
         let stats = if self.destination_children_known_missing {
             self.stat_fresh_descendants(root_entry, others.iter().map(|planned| &planned.dst))?
+        } else if let Some(stats) = self.looked_up_behind(&others)? {
+            stats
         } else {
             self.stat_many_with_dry_run_overlay(
                 others.iter().map(|p| p.dst.clone()).collect(),
@@ -3524,6 +3566,55 @@ impl Planner<'_> {
             )?
         };
         Ok(others.into_iter().zip(stats).collect())
+    }
+
+    /// Whether one plain lookup asks about these leaves, and takes a round trip.
+    fn can_look_behind(&self, leaves: &[Planned]) -> bool {
+        let bytes = leaves.iter().map(|it| source_request_bytes(&it.dst, None));
+        self.opts.dst_remote
+            && !self.opts.dry_run
+            && self.opts.expressions.update.is_none()
+            && !self.destination_children_known_missing
+            && !leaves.is_empty()
+            && bytes.sum::<usize>() <= SOURCE_BATCH_PATH_BYTES
+    }
+
+    /// Send the lookup that is wanted behind the last creation.
+    fn look_up_behind(&mut self) -> Result<()> {
+        if let LookupBehind::Wanted(paths) = std::mem::take(&mut self.behind_creations) {
+            let reply = self.dst.send_pending(Request::StatMany {
+                paths: paths.clone(),
+                sources: None,
+                follow: false,
+            })?;
+            let sent = self.dst.requests_sent();
+            self.behind_creations = LookupBehind::Sent(paths, reply, sent);
+        }
+        Ok(())
+    }
+
+    /// What such a lookup found for these leaves, if there was one for all of them
+    /// and it still counts.
+    fn looked_up_behind(&mut self, leaves: &[Planned]) -> Result<Option<Vec<Option<Entry>>>> {
+        let LookupBehind::Sent(paths, reply, sent) = std::mem::take(&mut self.behind_creations)
+        else {
+            return Ok(None);
+        };
+        let last = sent.is_some() && self.dst.requests_sent() == sent;
+        let found = stat_reply(self.dst.take_reply(reply)?)?;
+        anyhow::ensure!(found.len() == paths.len(), "destination stat count changed");
+        // Those beneath a directory that could not be created are left out since.
+        let mut found = paths.into_iter().zip(found);
+        let stats: Vec<_> = leaves
+            .iter()
+            .map_while(|leaf| Some(found.find(|(path, _)| *path == leaf.dst)?.1))
+            .collect();
+        if !last || stats.len() != leaves.len() {
+            return Ok(None);
+        }
+        self.progress
+            .observe_destination_devices(stats.iter().flatten());
+        Ok(Some(stats))
     }
 
     /// Plan leaves whose directories exist, queuing their files as one
@@ -4942,6 +5033,9 @@ impl Planner<'_> {
                 count,
             });
         }
+        if stream.queue.is_empty() && !stream.stopped && !stream.in_flight.is_empty() {
+            self.look_up_behind()?;
+        }
         Ok(())
     }
 
@@ -6357,12 +6451,19 @@ impl Planner<'_> {
     ) -> Result<()> {
         // The receiver may have looked as it prepared the destination.
         let sent = self.dst.requests_sent().filter(|_| !before);
-        let mut listed = match self.opts.done_ahead.take_listed(sent) {
+        let (mut listed, own) = match self.opts.done_ahead.take_listed(sent) {
             Some(super::ahead::Listed::Nothing) => {
                 self.delete_roots.clear();
                 return Ok(());
             }
-            Some(super::ahead::Listed::All(listed)) => listed,
+            Some(super::ahead::Listed::Others(listed, own)) => {
+                // What the sources do not claim after all would look as if it was extra.
+                let seen = self.dst_seen.full();
+                match own.iter().all(|path| seen.contains_key(path)) {
+                    true => (listed, own),
+                    false => Default::default(),
+                }
+            }
             None => Default::default(),
         };
         let save_times = before
@@ -6476,6 +6577,9 @@ impl Planner<'_> {
                     let seen = self.dst_seen.full();
                     let mut walk = DeleteWalk::new(root, &roots, seen, sorted_claims.as_deref());
                     let times = save_times.then_some(&mut *original_times);
+                    if listed.contains_key(root) {
+                        walk.find(&own);
+                    }
                     let scanned = walk.scan(
                         (&mut *self.dst, listed.remove(root)),
                         root,

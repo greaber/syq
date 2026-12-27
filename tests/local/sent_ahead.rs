@@ -180,13 +180,17 @@ fn a_next_upload_sends_what_has_changed_ahead() {
         fs::rename(t.path("moved"), t.path("src/d3/f3")).unwrap();
         copy(4, &format!("wrote 4{finished}"));
         copy(0, &format!("wrote 0{finished}"));
-        // Contents that are there already are compared as usual.
+        // Contents that are there already are not written, and only the sender looks
+        // after the time of the file.
         set_mtime(&t.path("src/d0/f4"), 1_600_000_004);
         let (output, log) = push(&t, &args, &[]);
         assert_output_ok(&output);
         assert_eq!(
-            (summary(&output).as_str(), log.as_str()),
-            ("syq: transferred 0 files", "wrote 0")
+            (summary(&output), log),
+            (
+                "syq: transferred 0 files".to_string(),
+                format!("wrote 0{finished}")
+            )
         );
         change(&t, "src/d0/f4", &prng(1000, 102), 1_600_000_005);
         copy(1, &format!("wrote 1{finished}"));
@@ -528,14 +532,9 @@ fn any_sources_and_destination_take_one_request() {
                     });
                     args.push(&target);
                 }
-                // With a rule, the receiver is not told what the sources hold.
-                let rule = match command {
-                    "rsync" => "--exclude=none-is-called-this",
-                    _ => "--ignore=none-is-called-this",
-                };
-                args.extend(usual.then_some(rule));
+                let env = usual.then_some(("SYQ_TEST_NOTHING_FORESEEN", "1"));
                 let _ = fs::remove_file(t.path("rsh.log"));
-                let (output, log) = push(&t, &args, &[]);
+                let (output, log) = push(&t, &args, env.as_slice());
                 assert_output_ok(&output);
                 if usual {
                     assert_eq!(log, "");
@@ -911,33 +910,226 @@ fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
     }
 }
 
-/// Other rules about which files are replaced are for the plan, and so is what
-/// takes more than one connection or step.
+/// The receiver hears which files that are there are replaced, if a simple rule tells.
+/// All else is for the plan, and so is what takes more than one connection or step.
 #[test]
-fn a_copy_with_other_rules_sends_nothing_ahead() {
+fn a_copy_with_other_rules_replaces_the_same_files_ahead() {
     let t = Tmp::new();
     change(&t, "src/file", b"contents", 1_600_000_000);
     let src = t.s("src");
     let base = ["cp", "--srcs-in", &src, "--into"];
-    for (options, copies) in [
-        (&["--if-exists=keep"][..], false),
-        (&["--if-exists=update-if-older"], true),
-        (&["--if-exists=error-if-different"], false),
-        (&["--compare", "hash"], true),
-        (&["--only-existing"], true),
-        (&["--dry-run"], false),
-        (&["--copy-metadata=hardlinks"], true),
-        (&["--in-place=update"], true),
-        (&["--resource-limits", "bandwidth=10M"], true),
+    for (options, copies, expected_log) in [
+        (&["--if-exists=keep"][..], false, "wrote 0"),
+        (&["--if-exists=update-if-older"], true, "wrote 1"),
+        (&["--if-exists=error-if-different"], false, ""),
+        (&["--compare", "hash"], true, "wrote 1"),
+        (&["--compare", "size"], true, ""),
+        (&["--copy-if", "true"], true, ""),
+        (&["--only-existing"], true, ""),
+        (&["--dry-run"], false, ""),
+        (&["--copy-metadata=hardlinks"], true, "wrote 1"),
+        (&["--in-place=new"], true, "wrote 1"),
+        // The worker finds out whether it may be changed in place.
+        (&["--in-place=update"], true, "wrote 0"),
+        (&["--ignore=file"], false, "wrote 0"),
+        (&["--where", "src.size < 5B"], false, "wrote 0"),
+        (&["--resource-limits", "bandwidth=10M"], true, ""),
     ] {
         let dst = t.s("dst");
-        let _ = fs::remove_dir_all(&dst);
+        for path in ["dst", "cache"] {
+            let _ = fs::remove_dir_all(t.path(path));
+        }
         change(&t, "dst/file", b"old", 1_500_000_000);
         let args = [&base[..], &[&dst], options].concat();
-        let (_, log) = push(&t, &args, &[]);
-        assert_eq!(log, "", "{options:?}");
+        let (output, log) = push(&t, &args, &[]);
+        let refused = options == ["--if-exists=error-if-different"];
+        assert_eq!(output.status.success(), !refused, "{output:?}");
+        assert_eq!(log, expected_log, "{options:?}");
         let expected: &[u8] = if copies { b"contents" } else { b"old" };
         assert_eq!(read(&t.path("dst/file")), expected, "{options:?}");
+    }
+}
+
+/// If the sizes and times of all files would take too long to send, one digest stands
+/// for those that have not changed since the copy before.
+#[test]
+fn a_larger_tree_is_updated_with_one_request() {
+    let t = Tmp::new();
+    let path = |i: usize| format!("directory-{}/some-file-{i}", i % 20);
+    for i in 0..1200 {
+        change(
+            &t,
+            &format!("src/{}", path(i)),
+            &prng(i, i as u64),
+            1_600_000_000,
+        );
+    }
+    let times = |second| {
+        for i in 0..20 {
+            set_mtime(&t.path(&format!("src/directory-{i}")), second);
+        }
+        set_mtime(&t.path("src"), second);
+    };
+    times(1_600_000_000);
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", "--delete", &t.s("src/"), &destination];
+    let copy = |expected: &str| {
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected);
+        assert_same(&t, "src", "dst", true);
+    };
+    copy("");
+    copy("wrote 0 and finished");
+    assert_asked_once(&t);
+    change(&t, &format!("src/{}", path(7)), b"changed", 1_600_000_100);
+    change(&t, "src/directory-3/new", b"new", 1_600_000_100);
+    times(1_600_000_100);
+    copy("wrote 2 and finished");
+    assert_asked_once(&t);
+    // What was deleted at the source, and is listed among all the others.
+    fs::remove_file(t.path(&format!("src/{}", path(500)))).unwrap();
+    times(1_600_000_200);
+    copy("wrote 0");
+    // Another program has changed one, deleted one, or put something in the way.
+    let place = |i: usize| t.path(&format!("dst/{}", path(i)));
+    write(&place(9), b"another size");
+    copy("wrote 0");
+    fs::remove_file(place(10)).unwrap();
+    copy("wrote 0");
+    fs::remove_file(place(11)).unwrap();
+    std::os::unix::fs::symlink("some-file-31", place(11)).unwrap();
+    copy("");
+    copy("wrote 0 and finished");
+    // The sizes and times of so many would only make the first request longer.
+    for i in 0..1200 {
+        let file = format!("src/{}", path(i));
+        change(&t, &file, &prng(i, 1 + i as u64), 1_600_000_300);
+    }
+    copy("");
+    copy("wrote 0 and finished");
+}
+
+/// Whatever the options, copies end like those for which the receiver is told nothing
+/// in advance, and say the same. Most need one request for that.
+#[test]
+fn uploads_with_options_do_the_same_with_fewer_requests() {
+    let t = Tmp::new();
+    // By options: which copies ask only once. The first one finds another file there,
+    // the second one changes at both ends, and the third one nothing.
+    for (index, (options, once)) in [
+        ("rsync -a --exclude=*.o", "yyy"),
+        ("rsync -a --delete --exclude=*.o", "nyy"),
+        ("rsync -a --max-size=50", "yyy"),
+        ("rsync -a --min-size=50 --delete", "nny"),
+        ("rsync -a -u", "yyy"),
+        ("rsync -a --ignore-existing", "yyy"),
+        ("rsync -a -c", "yny"),
+        ("rsync -r", "yyy"),
+        ("rsync -r --exclude=*.o -c", "yyy"),
+        ("rsync -a -H", "nnn"),
+        ("rsync -a --inplace", "yny"),
+        ("rsync -a -v", "yyy"),
+        ("rsync -a -i --delete", "nny"),
+        ("cp --ignore=*.o", "yyy"),
+        ("cp --ignore=*.o --prune", "nyy"),
+        ("cp --if-exists=keep", "yyy"),
+        ("cp --if-exists=update-if-older", "yyy"),
+        ("cp --compare=hash", "yyy"),
+        ("cp --in-place=new", "yyy"),
+        ("cp --copy-metadata=hardlinks", "nyy"),
+        ("cp --copy-metadata=permissions,ownership", "yyy"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let copies = |name: &str, usual: bool| {
+            for path in ["cache", "src"] {
+                let _ = fs::remove_dir_all(t.path(path));
+            }
+            let base = format!("{name}-{index}");
+            let other = |path: &str, contents: &[u8], second| {
+                change(&t, &format!("{base}/{path}"), contents, second);
+            };
+            for (i, path) in ["a.c", "b.o", "sub/c.c", "sub/d.o", "sub/deep/e.c", "g"]
+                .iter()
+                .enumerate()
+            {
+                let size = [20, 100][i % 2];
+                change(
+                    &t,
+                    &format!("src/{path}"),
+                    &prng(size, i as u64),
+                    1_600_000_000,
+                );
+            }
+            fs::hard_link(t.path("src/a.c"), t.path("src/sub/linked.c")).unwrap();
+            if !options.contains("-H") && !options.contains("hardlinks") {
+                fs::remove_file(t.path("src/sub/linked.c")).unwrap();
+            }
+            let times = |second| {
+                for path in ["src/sub/deep", "src/sub", "src"] {
+                    set_mtime(&t.path(path), second);
+                }
+            };
+            times(1_600_000_000);
+            other("mine", b"mine", 1_500_000_000);
+            let mut found = Vec::new();
+            for round in 0..4 {
+                if round == 1 {
+                    // Another size, the same size, and new ones.
+                    change(&t, "src/g", b"another size", 1_600_000_100);
+                    change(&t, "src/sub/c.c", &prng(20, 90), 1_600_000_100);
+                    change(&t, "src/sub/new.c", b"new", 1_600_000_100);
+                    change(&t, "src/sub/new.o", b"new", 1_600_000_100);
+                    // It is there already, and is newer there.
+                    other("sub/new.o", b"theirs", 1_650_000_000);
+                    other("sub/c.c", &prng(20, 91), 1_650_000_000);
+                    other("extra.o", b"extra", 1_500_000_000);
+                    times(1_600_000_100);
+                }
+                if round == 3 {
+                    set_mtime(&t.path("src/a.c"), 1_600_000_200);
+                    fs::remove_file(t.path("src/sub/deep/e.c")).unwrap();
+                    times(1_600_000_200);
+                }
+                let (from, to) = (t.s("src/"), t.s(&base));
+                let remote = format!("host:{to}/");
+                let mut args: Vec<_> = options.split(' ').collect();
+                match args[0] {
+                    "rsync" => args.extend([&*from, &*remote]),
+                    _ => args.extend(["--srcs-in", &*from, "--into", &*to]),
+                }
+                let env = usual.then_some(("SYQ_TEST_NOTHING_FORESEEN", "1"));
+                let (output, _) = push(&t, &args, env.as_slice());
+                assert_output_ok(&output);
+                // A file that needs only another time gets that from the sender.
+                if let (Some(expected), false) = (once.chars().nth(round), usual) {
+                    let requests = fs::read_to_string(t.path("requests")).unwrap();
+                    let more = requests.lines().filter(|line| !line.starts_with("batch "));
+                    let asked_once = if more.count() == 1 { 'y' } else { 'n' };
+                    let context = format!("{options}, round {round}: {requests}");
+                    assert_eq!(asked_once, expected, "{context}");
+                }
+                let said = String::from_utf8_lossy(&output.stdout).replace(&base, "BASE");
+                let said: Vec<_> = said.split(", ").filter(|it| !it.contains("/s")).collect();
+                // Files are reported as they are done with, in any order.
+                let said = said.join(", ");
+                let mut said: Vec<_> = said.lines().map(str::to_owned).collect();
+                said.sort();
+                found.push((tree(&t, &base), said));
+            }
+            found
+        };
+        let usual = copies("usual", true);
+        let ahead = copies("ahead", false);
+        for (round, (ahead, usual)) in ahead.iter().zip(&usual).enumerate() {
+            assert_eq!(ahead.1, usual.1, "{options}, round {round}");
+            for (ahead, usual) in ahead.0.iter().zip(&usual.0) {
+                assert_eq!(ahead, usual, "{options}, round {round}");
+            }
+            assert_eq!(ahead.0.len(), usual.0.len(), "{options}, round {round}");
+        }
     }
 }
 
@@ -1035,22 +1227,18 @@ fn an_upload_that_deletes_looks_only_once() {
                     }
                     let (from, to) = (t.s("src/"), t.s(&base));
                     let remote = format!("host:{to}/");
-                    let mut args = match command {
+                    let args = match command {
                         "rsync" => vec!["rsync", "-a", option, &from, &remote],
                         _ => vec!["cp", "--srcs-in", &from, option, "--into", &to],
                     };
-                    let rule = match command {
-                        "rsync" => "--exclude=none-is-called-this",
-                        _ => "--ignore=none-is-called-this",
-                    };
-                    args.extend(usual.then_some(rule));
                     let (removals, metadata) = (t.s("removals"), t.s("metadata"));
                     let _ = fs::remove_file(&removals);
                     let _ = fs::remove_file(&metadata);
-                    let env = [
+                    let mut env = vec![
                         ("SYQ_TEST_REMOVAL_REQUESTS", &removals[..]),
                         ("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", &metadata[..]),
                     ];
+                    env.extend(usual.then_some(("SYQ_TEST_NOTHING_FORESEEN", "1")));
                     let (output, log) = push(&t, &args, &env);
                     assert_output_ok(&output);
                     if !usual {

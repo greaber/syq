@@ -2871,14 +2871,78 @@ pub(crate) struct PlannedNames {
     /// Look all of them up as directories, as a preview does in order not to
     /// miss the others if a directory is missing.
     pub preview: bool,
-    /// The size and modification time of the source of each of the others
-    /// that is a file, if `hashing` those that differ or with `SentAhead`.
+    /// The source of each of the others, if `hashing` files or with `SentAhead`.
     /// Otherwise empty.
-    pub files: Vec<Option<(u64, i64, u32)>>,
+    pub sources: Vec<LeafSource>,
+    /// The digest of `stamps` of those that are `Unchanged`, in their order.
+    pub unchanged: Option<[u8; 32]>,
+    pub rule: ReplaceRule,
     pub hashing: Option<HashingAhead>,
     /// The only one is meant for a root that is a directory. Otherwise it takes
     /// the place of the root (`DestinationDirectory::ByType`).
     pub or_root: bool,
+}
+
+/// What goes to one of the `PlannedNames`' others.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafSource {
+    /// A file with this size and modification time.
+    File {
+        size: u64,
+        mtime: i64,
+        nsec: u32,
+    },
+    Symlink,
+    /// The copy leaves it as it is.
+    Nothing,
+    /// A file that has not changed since this copy was made before. The size and
+    /// modification time of all of these are `PlannedNames::unchanged`.
+    Unchanged,
+}
+
+/// Which files that are there already a copy replaces, and how.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReplaceRule {
+    /// Not those that have the size and time of their source. Otherwise only the
+    /// contents tell whether one differs.
+    pub trusts_time: bool,
+    /// Times are compared more precisely than by the second.
+    pub precise_mtime: bool,
+    /// Not those that are newer than their source.
+    pub keeps_newer: bool,
+    /// None.
+    pub keeps_all: bool,
+    /// They are changed in place.
+    pub in_place: bool,
+    /// New files are written at their names, as with `SmallPut::inplace`.
+    pub new_in_place: bool,
+}
+
+/// The digest of the sizes and modification times of these files, by the second.
+pub(crate) fn stamps(files: impl Iterator<Item = (u64, i64)>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for (size, mtime) in files {
+        hasher.update(&size.to_le_bytes());
+        hasher.update(&mtime.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+impl ReplaceRule {
+    /// Whether the file that was `found` stays, whatever it contains.
+    pub(crate) fn keeps(self, source: LeafSource, found: &Entry) -> bool {
+        let LeafSource::File { size, mtime, nsec } = source else {
+            return source == LeafSource::Nothing
+                || source == LeafSource::Symlink && found.kind == Kind::Symlink;
+        };
+        let same = || {
+            let fraction = || crate::fsops::destination_fraction_matches(nsec, found.mtime_nsec);
+            (found.size, found.mtime) == (size, mtime) && (!self.precise_mtime || fraction())
+        };
+        self.keeps_all
+            || self.keeps_newer && (found.mtime, found.mtime_nsec) > (mtime, nsec)
+            || self.trusts_time && same()
+    }
 }
 
 impl PlannedNames {
@@ -2898,17 +2962,14 @@ impl PlannedNames {
 }
 
 /// New contents of some of the `PlannedNames`' others, and the final metadata of
-/// their directories. The copy replaces each file that differs in size or time
-/// from its source, and changes nothing in a way that a plan would have to
-/// decide. So the receiver can do by itself what the sender would ask for once
-/// it knows what is there.
+/// their directories. The copy replaces files by their `rule`, and changes nothing
+/// in a way that a plan would have to decide. So the receiver can do by itself what
+/// the sender would ask for once it knows what is there.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct SentAhead {
     pub copy_id: CopyId,
     /// As in `SmallPut`.
     pub flags: u8,
-    /// Times are compared more precisely than by the second.
-    pub precise_mtime: bool,
     pub files: Vec<FileAhead>,
     /// Those that the copy may create, or whose metadata it will change at the
     /// end.
@@ -2916,9 +2977,10 @@ pub(crate) struct SentAhead {
     /// Change it if nothing else is left to do. Otherwise `directories` only
     /// tell whether files may already be published in them.
     pub finish: bool,
-    /// The copy then deletes what else is in the directories. That is for the
-    /// sender to do, so nothing is left only if there is nothing else.
-    pub prunes: bool,
+    /// The copy then deletes what else is in the directories, but nothing that these
+    /// patterns name. That is for the sender to do, so nothing is left only if there
+    /// is nothing else.
+    pub prunes: Option<Vec<String>>,
     /// The names are those of several sources, each with one of its own in the
     /// destination. None of them may find what another one has put there.
     pub several: bool,
@@ -2987,8 +3049,17 @@ pub(crate) struct DoneAhead {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) enum ListedAhead {
     Nothing,
-    /// All that is in each of these directories, as a scan of it finds it.
-    All(Vec<(u32, Vec<Entry>)>),
+    /// The directories in each of these, and whatever else a scan of it finds. The
+    /// files and links that the copy has there are left out. All of them are there.
+    Others(Vec<(u32, ListedEntries)>),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub(crate) struct ListedEntries {
+    pub entries: Vec<Entry>,
+    /// What the patterns leave out.
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub ignored: Vec<PathBytes>,
 }
 
 /// How a receiver hashes files before the sender asks for it, for a copy that
@@ -2997,8 +3068,6 @@ pub(crate) enum ListedAhead {
 pub(crate) struct HashingAhead {
     /// The size of these blocks (`HashExistingBatch`).
     pub block: u64,
-    /// The copy keeps files that are newer than their source.
-    pub keeps_newer: bool,
     /// The most time to spend on it: its reply waits for this.
     pub most: std::time::Duration,
 }

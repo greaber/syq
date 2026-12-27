@@ -2,14 +2,14 @@
 //!
 //! An upload that changes a few files would first learn what is there, then make
 //! new directories, send the contents, and at last set the times of all those
-//! directories. Where it replaces only what differs in size or time, it knows
-//! what it will have to send, and so sends that along (`SentAhead`). Nothing of
+//! directories. If a simple rule says which files it replaces (`ReplaceRule`), it
+//! can send those along that it will probably have to (`SentAhead`). Nothing of
 //! it is done unless the lookups show that the sender would ask for exactly that:
 //!
 //! - If directories are missing, they are made with the requests that the sender
 //!   would make (`making`). So is a root which this has just created.
-//! - A file is written only if nothing is at its place, or a regular file that
-//!   differs in size or time, and in contents. It is written just as with
+//! - A file is written only if nothing is at its place, or a regular file that the
+//!   rule replaces and that has other contents. It is written just as with
 //!   `PutSmallBatch`.
 //! - None is written if the sender would first change the mode or group of a
 //!   directory that was there, so that nobody can reach the contents who may not.
@@ -26,7 +26,7 @@
 //! would send. Whatever was not done, or failed, it requests as usual.
 
 use super::*;
-use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, ListedEntries, SentAhead};
 
 /// About what the entries that are listed for a copy that prunes take at most, and
 /// what one takes besides its name. The sender would ask for the same otherwise, so
@@ -225,7 +225,7 @@ impl FsOps {
         selected: &SelectedDestination,
     ) -> Option<DoneAhead> {
         let filesystem = selected.filesystem.as_ref()?.as_ref()?;
-        if !filesystem.takes_files_ahead() || names.files.len() != names.others.len() {
+        if !filesystem.takes_files_ahead() || names.sources.len() != names.others.len() {
             return None;
         }
         if !ahead.goes_on.with(root) {
@@ -284,28 +284,35 @@ impl FsOps {
             return None;
         }
         // Anything else in the place of a file is a conflict, or takes more.
-        let in_the_way = |(source, found): (&Option<_>, &Option<Entry>)| {
+        let in_the_way = |(source, found): (&LeafSource, &Option<Entry>)| {
             let found = found.as_ref().map(|found| found.kind);
             match source {
-                Some(_) => found.is_some_and(|kind| kind != Kind::File),
-                None => found == Some(Kind::Dir),
+                LeafSource::File { .. } | LeafSource::Unchanged => {
+                    found.is_some_and(|kind| kind != Kind::File)
+                }
+                LeafSource::Symlink => found == Some(Kind::Dir),
+                LeafSource::Nothing => false,
             }
         };
-        if names.files.iter().zip(others).any(in_the_way) {
+        if names.sources.iter().zip(others).any(in_the_way) {
             return None;
         }
-        let is_current = |index: usize| {
-            let Some(found) = &others[index] else {
-                return false;
-            };
-            // Only the sender knows where a symlink is to lead. Should it be
-            // replaced, the sender asks for the metadata again.
-            let Some((size, mtime, nsec)) = names.files[index] else {
-                return found.kind == Kind::Symlink;
-            };
-            found.size == size
-                && found.mtime == mtime
-                && (!ahead.precise_mtime || destination_fraction_matches(nsec, found.mtime_nsec))
+        let unchanged = names.sources.iter().zip(others);
+        let unchanged = unchanged.filter(|(source, _)| **source == LeafSource::Unchanged);
+        let unchanged = unchanged.map(|(_, found)| {
+            // No file has that time.
+            let found = found.as_ref();
+            found.map_or((0, i64::MIN), |found| (found.size, found.mtime))
+        });
+        let unchanged = names.unchanged == Some(crate::proto::stamps(unchanged));
+        // Only the sender knows where a symlink is to lead, and the fraction of a
+        // second of an unchanged file. Should it replace one of these nevertheless,
+        // it asks for the metadata again.
+        let is_current = |index: usize| match (names.sources[index], &others[index]) {
+            (LeafSource::Nothing, _) => true,
+            (LeafSource::Unchanged, _) => unchanged,
+            (source, Some(found)) => names.rule.keeps(source, found),
+            (_, None) => false,
         };
         let mut missing: HashSet<usize> = (0..others.len()).filter(|&i| !is_current(i)).collect();
         let mut done = DoneAhead::default();
@@ -325,8 +332,11 @@ impl FsOps {
                 hashes.find(|(place, _)| *place == file.index)
             });
             let found = (others[index].as_ref(), known.map(|(_, hashes)| hashes));
-            if let Some(put) = self.put_ahead(names, (ahead.copy_id, ahead.flags), file, found) {
-                puts.push((index, put));
+            match self.put_ahead(names, (ahead.copy_id, ahead.flags), file, found) {
+                Some(Some(put)) => puts.push((index, put)),
+                // The sender finds that too, and can still change its metadata.
+                Some(None) => _ = missing.remove(&index),
+                None => {}
             }
         }
         let (places, mut puts): (Vec<_>, Vec<_>) = puts.into_iter().unzip();
@@ -337,7 +347,7 @@ impl FsOps {
             }
         }
         let only_times = |(found, last): &(&Entry, &Last<'_>)| {
-            needs_only_a_time(found, last, ahead.precise_mtime)
+            needs_only_a_time(found, last, names.rule.precise_mtime)
         };
         let searchable = |last: &Last<'_>| {
             last.flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || last.meta.mode & 0o100 != 0
@@ -347,10 +357,10 @@ impl FsOps {
             && there.iter().all(only_times)
             && last.iter().all(searchable)
         {
-            if ahead.prunes {
-                done.listed = self.list_ahead(names, &paths);
+            if let Some(ignore) = &ahead.prunes {
+                done.listed = self.list_ahead(names, &paths, ignore);
             }
-            if !ahead.prunes || matches!(done.listed, Some(ListedAhead::Nothing)) {
+            if ahead.prunes.is_none() || matches!(done.listed, Some(ListedAhead::Nothing)) {
                 done.directories = self.finish_ahead(&directories, &last);
             }
         }
@@ -375,16 +385,16 @@ impl FsOps {
     }
 
     /// What the sender would ask for to publish `file` where the lookup `found`
-    /// this, whose hashes may be `known`. None if it would not, as the file there
-    /// has the same contents, or may have: hashing it here would have taken too
-    /// long (`hash_differing`).
+    /// this, whose hashes may be `known`: nothing if that has the same contents.
+    /// None if it may have, as hashing it here would have taken too long
+    /// (`hash_differing`), or if the sender has to do more about it.
     fn put_ahead(
         &mut self,
         names: &PlannedNames,
         (copy_id, flags): (CopyId, u8),
         file: FileAhead,
         (found, known): (Option<&Entry>, Option<&ExistingHashes>),
-    ) -> Option<SmallPut> {
+    ) -> Option<Option<SmallPut>> {
         let path = names.others.get(file.index as usize)?;
         let path = self.destination_relative(path).ok()?;
         let size = file.data.len() as u64;
@@ -398,32 +408,40 @@ impl FsOps {
                 ScannedDestination::File(found.mode & 0o7777),
             ),
         };
-        if let (Some(found), Some(hashing)) = (found, names.hashing) {
-            // The sender compares the blocks of a larger one.
-            if size > hashing.block {
-                return None;
-            }
-            if found.size == size {
-                let there = known?.hashes.first()?;
+        if let Some(found) = found {
+            let compares = match names.hashing {
+                // The sender compares the blocks of a larger one.
+                Some(hashing) if size > hashing.block => return None,
+                Some(_) => found.size == size,
+                None if !names.rule.trusts_time => return None,
+                None => false,
+            };
+            if compares {
+                // The sender tells of partial files that others have left.
+                let known = known.filter(|known| !known.partials)?;
+                let there = known.hashes.first()?;
                 if *there == self.hash_policy.algorithm.hash(&file.data) {
-                    return None;
+                    return Some(None);
                 }
             }
+            if names.rule.in_place {
+                return None;
+            }
         }
-        Some(SmallPut {
+        Some(Some(SmallPut {
             path,
             copy_id,
             data: file.data,
             hash: file.hash,
             meta: file.meta,
             flags,
-            inplace: false,
+            inplace: names.rule.new_in_place,
             condition,
             replaces: found.is_some(),
             scanned,
             clone_of: None,
             expected_hash: None,
-        })
+        }))
     }
 
     /// What is in the copy's `directories` besides its `names`, if that is known
@@ -432,6 +450,7 @@ impl FsOps {
         &mut self,
         names: &PlannedNames,
         directories: &[PathBytes],
+        ignore: &[String],
     ) -> Option<ListedAhead> {
         // The sender reports what goes wrong as it scans them itself.
         if !self.holds_others(names, directories).ok()?? {
@@ -443,6 +462,11 @@ impl FsOps {
             let parent = parents.map_or(&b""[..], |at| &path[..at]);
             !path.is_empty() && all.contains(parent)
         };
+        // What the copy has there itself is all there by now, but on some file systems
+        // with another spelling, which the sender has to see.
+        let own = names.others.iter().zip(&names.sources);
+        let own = own.filter(|(_, source)| **source != LeafSource::Nothing);
+        let mut own: HashSet<&[u8]> = own.map(|(path, _)| &path[..]).collect();
         let mut left = LISTED_BYTES;
         let mut listed = Vec::new();
         for (index, path) in directories.iter().enumerate() {
@@ -451,26 +475,58 @@ impl FsOps {
             }
             let roots = vec![(names.directories[index].clone(), None)];
             let batches = crate::scan::Batching::Normal;
-            let mut scan = self.named_roots(roots, (&[], true), batches, false).ok()?;
-            let mut found = Vec::new();
-            let mut sink = |batch: Vec<Entry>| {
+            let mut scan = self
+                .named_roots(roots, (ignore, true), batches, false)
+                .ok()?;
+            let mut found = ListedEntries::default();
+            let left = std::cell::RefCell::new(&mut left);
+            let take = |bytes: usize| -> Result<()> {
+                let mut left = left.borrow_mut();
+                **left = left.checked_sub(bytes).context("too many")?;
+                Ok(())
+            };
+            let root = &names.directories[index];
+            let mut sink = |mut batch: Vec<Entry>| {
+                batch.retain(|it| {
+                    let path = join(root, &it.path);
+                    it.kind == Kind::Dir || !own.remove(&path[..])
+                });
                 let bytes = batch.iter().map(|it| {
                     it.path.len() + it.link.as_ref().map_or(0, Vec::len) + LISTED_ENTRY_BYTES
                 });
-                left = left.checked_sub(bytes.sum()).context("too many")?;
-                found.extend(batch);
+                take(bytes.sum())?;
+                found.entries.extend(batch);
+                Ok(())
+            };
+            let ignored = &mut found.ignored;
+            let mut ignored = |paths: Vec<PathBytes>| {
+                take(paths.iter().map(|path| path.len() + 2).sum())?;
+                ignored.extend(paths);
                 Ok(())
             };
             let mut failed = false;
             let mut warn = |_| failed = true;
-            scan.scan_next(&mut sink, None, &mut |_| Ok(()), &mut warn)
+            scan.scan_next(&mut sink, None, &mut ignored, &mut warn)
                 .ok()?;
             if failed {
                 return None;
             }
             listed.push((index as u32, found));
         }
-        Some(ListedAhead::All(listed))
+        if !own.is_empty() {
+            return None;
+        }
+        // What the patterns leave out stays.
+        let directories: HashSet<&[u8]> = names.directories.iter().map(|it| &it[..]).collect();
+        let is_own = |(index, found): &(u32, ListedEntries)| {
+            let root = &names.directories[*index as usize];
+            let mut entries = found.entries.iter();
+            entries.all(|it| directories.contains(&join(root, &it.path)[..]))
+        };
+        Some(match listed.iter().all(is_own) {
+            true => ListedAhead::Nothing,
+            false => ListedAhead::Others(listed),
+        })
     }
 
     /// Whether anything is in the copy's `directories` besides its `names`. None if

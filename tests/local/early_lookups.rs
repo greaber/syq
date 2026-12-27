@@ -973,11 +973,11 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
         );
     }
 
-    // Names that are left out are not told to the receiver, so rules that
-    // leave some out go without this. So does what a large source holds.
+    // Rules that leave some out go with this too. What a large source holds is not
+    // told to the receiver.
     for rules in [["--ignore", "g*"], ["--where", "src.name != 'link'"]] {
         let (foreseen, asked, output) = run(&rules, &[]);
-        assert_eq!((foreseen, asked), (0, 1), "{output}");
+        assert_eq!((foreseen, asked), (1, 1), "{output}");
     }
     fill(&t.path("src/c"), "h", 2100);
     let (foreseen, _, output) = run(&[], &[]);
@@ -992,8 +992,12 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
         let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
         fs::write(t.path(&format!("src/e/{name}")), b"data").unwrap();
     }
+    fs::remove_dir_all(t.path("cache")).unwrap();
     run(&[], &[]);
     assert!(!told(&t));
+    // One that this was copied to before has a use for them.
+    run(&[], &[]);
+    assert!(told(&t));
     fs::remove_dir_all(t.path("src/e")).unwrap();
 
     // More than the reply should hold: 4 KB for each link.
@@ -1020,8 +1024,8 @@ fn told(t: &Tmp) -> bool {
     log.contains("told ")
 }
 
-/// A copy that will not take place, or that leaves files out by their size,
-/// does not tell the receiver what the source holds.
+/// A copy that will not take place, or that leaves the source out altogether, does not
+/// tell the receiver what the source holds.
 #[test]
 fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
     let t = Tmp::new();
@@ -1037,11 +1041,12 @@ fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
         ("cp --src-non-dir src --to host --into DST", false, 1),
         (
             "cp --srcs-in src --to host --into DST --copy-if src.size>9B",
-            false,
+            true,
             0,
         ),
         ("rsync -a src/ host:DST/", true, 0),
-        ("rsync -a src/ host:DST/ --max-size=1", false, 0),
+        ("rsync -a src/ host:DST/ --max-size=1", true, 0),
+        ("rsync -a src host:DST/ --exclude=src", false, 0),
     ] {
         let _ = fs::remove_file(t.path("foreseen"));
         let command = command.replace("DST", &t.s("dst"));
@@ -1220,15 +1225,15 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     fs::copy(t.path("src/f00004"), t.path("dst/f00004")).unwrap();
     set_mtime(&t.path("dst/f00004"), 1_500_000_001);
     assert_eq!(run(&[], &[]).0, 0);
-    for (option, asks) in [
-        ("--compare=hash", true),
-        ("--in-place=update", true),
-        ("--transfer-strategy=whole-file", false),
-        ("--performance-tuning=copy-path=ranges", false),
+    for (option, known, asks) in [
+        ("--compare=hash", true, true),
+        ("--in-place=update", true, true),
+        ("--transfer-strategy=whole-file", false, false),
+        ("--performance-tuning=copy-path=ranges", false, false),
     ] {
         change(option.len() as u64);
         let (groups, hashed) = run(&[option], &[]);
-        assert_eq!((groups, hashed > 0), (0, asks), "{option}");
+        assert_eq!((groups > 0, hashed > 0), (known, asks), "{option}");
     }
     // It keeps what is newer.
     change(100);

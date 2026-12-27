@@ -29,7 +29,12 @@ const PATH_BYTES: usize = 64 << 10;
 /// before them, that fits in the ten packets that TCP sends before it waits
 /// for a first reply. So the reply of a destination that has no use for them,
 /// as it is new, takes no more round trips.
-const SENT_BYTES: usize = 12 << 10;
+pub(super) const SENT_BYTES: usize = 12 << 10;
+
+/// The same if the copy was made before, and the destination does not have to answer
+/// with the hashes of so many files. Then it probably has a use for them, and one or
+/// two round trips more save others.
+const SENT_BYTES_AGAIN: usize = 64 << 10;
 
 /// About what the size and time of a file take on the way. The times of files
 /// that were not made together do not compress.
@@ -61,11 +66,15 @@ pub(super) struct Telling<'a> {
     pub links: bool,
     pub specials: bool,
     pub compress: bool,
-    /// The receiver is to hash files that differ, in blocks of this size, but
-    /// not those that are newer if the copy keeps these. For that it is told
-    /// what each source is like, if there is room.
+    pub rule: ReplaceRule,
+    /// The receiver is to hash files that the copy may replace, in blocks of this
+    /// size. For that it is told what each source is like, if there is room.
     pub hash_block: Option<u64>,
-    pub keeps_newer: bool,
+    /// Whether the copy leaves out an entry of the source at this place that the
+    /// scan finds. None if that cannot be told.
+    pub leaves_out: &'a dyn Fn(usize, &Entry) -> Option<bool>,
+    /// The copy links files that are linked in the source.
+    pub hardlinks: bool,
     /// What may go along with the names.
     pub ahead: Option<ahead::Offer<'a>>,
 }
@@ -73,8 +82,8 @@ pub(super) struct Telling<'a> {
 /// Start the scans of `sources` for the planner to take later. If all that they
 /// hold is known soon, say where the copy puts it. None if there is too much, if
 /// one could find there what another one has put there, or if there are special
-/// files and the copy takes those: only the planner knows which of them the
-/// receiver can create.
+/// files or links of files and the copy takes those: only the planner knows which
+/// of them the receiver can create, and creates links once the files are there.
 pub(super) fn scan_ahead(
     src: &mut dyn Conn,
     dst: &mut dyn Conn,
@@ -103,6 +112,7 @@ pub(super) fn scan_ahead(
     };
     let mut names = PlannedNames {
         or_root: telling.or_root,
+        rule: telling.rule,
         ..Default::default()
     };
     let (mut directories, mut others) = (Vec::new(), Vec::new());
@@ -113,7 +123,10 @@ pub(super) fn scan_ahead(
         entries.map(move |entry| (source, target, entry))
     });
     for (source, target, entry) in entries {
-        // Nothing is said about what the copy leaves out.
+        if telling.hardlinks && entry.nlink > 1 && entry.kind != Kind::Dir {
+            return None;
+        }
+        // Nothing is said about what the copy never takes.
         let list = match entry.kind {
             Kind::Dir => &mut names.directories,
             Kind::File => &mut names.others,
@@ -128,32 +141,59 @@ pub(super) fn scan_ahead(
         if entry.kind == Kind::Dir {
             directories.push(entry);
         } else {
-            let stamp = (entry.size, entry.mtime, entry.mtime_nsec);
-            let file = entry.kind == Kind::File;
-            names.files.push(file.then_some(stamp));
+            names.sources.push(match entry.kind {
+                _ if (telling.leaves_out)(source, entry)? => LeafSource::Nothing,
+                Kind::File => LeafSource::File {
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    nsec: entry.mtime_nsec,
+                },
+                _ => LeafSource::Symlink,
+            });
             others.push((source, entry));
         }
     }
-    let stamps = if telling.hash_block.is_some() || telling.ahead.is_some() {
-        names.files.len() * STAMP_BYTES
+    let mut stamps = if telling.hash_block.is_some() || telling.ahead.is_some() {
+        names.sources.len() * STAMP_BYTES
     } else {
         0
     };
-    let room = SENT_BYTES.checked_sub(sent_bytes(&names, telling.compress, stamps))?;
-    let room = room.checked_sub(stamps);
+    let sent = sent_bytes(&names, telling.compress, stamps);
+    let since = telling.ahead.as_ref().and_then(|offer| offer.since);
+    if let (Some(since), true) = (
+        since,
+        telling.rule.trusts_time && sent + stamps > SENT_BYTES,
+    ) {
+        // One digest tells whether the destination has all that has not changed since.
+        let mut unchanged = Vec::new();
+        for (source, (_, entry)) in names.sources.iter_mut().zip(&others) {
+            let is_file = matches!(source, LeafSource::File { .. });
+            if is_file && (entry.ctime, entry.ctime_nsec) <= since {
+                *source = LeafSource::Unchanged;
+                unchanged.push((entry.size, entry.mtime));
+            }
+        }
+        stamps -= unchanged.len() * STAMP_BYTES;
+        names.unchanged = Some(crate::proto::stamps(unchanged.into_iter()));
+    }
+    let again = since.is_some() && telling.rule.trusts_time;
+    let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
+    // Only the names would be sent later in any case.
+    let few = sent + stamps <= SENT_BYTES || again && stamps <= SENT_BYTES / 4;
+    let room = most.checked_sub(sent)?;
+    let room = room.checked_sub(stamps).filter(|_| few);
     names.hashing = telling
         .hash_block
         .filter(|_| room.is_some())
         .map(|block| HashingAhead {
             block,
-            keeps_newer: telling.keeps_newer,
             most: time_for_hashing(dst.timed_round_trip()),
         });
     let chosen = telling.ahead.as_ref().zip(room);
-    let chosen =
-        chosen.and_then(|(offer, room)| offer.choose(&directories, (&others, &names.others), room));
+    let chosen = chosen.and_then(|(offer, room)| offer.choose(&directories, &others, &names, room));
     if names.hashing.is_none() && chosen.is_none() {
-        names.files = Vec::new();
+        names.sources = Vec::new();
+        names.unchanged = None;
     }
     Some((names, chosen))
 }
