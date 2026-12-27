@@ -929,15 +929,19 @@ impl Opts {
         excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
     }
 
-    /// Whether the patterns or rules leave out a source itself.
-    fn leaves_out_source(&self, source: &Location, directory: bool) -> Result<bool> {
+    /// Whether the patterns or rules may leave out one of these sources itself.
+    fn may_leave_out_any(&self, sources: &[Location]) -> bool {
         if self.rsync_filter.is_some() {
-            let contents = source.copies_contents();
-            return Ok(self.filter_excludes(&source.path, contents, directory));
+            return sources.iter().any(|source| {
+                let contents = source.copies_contents();
+                let excludes = |directory| self.filter_excludes(&source.path, contents, directory);
+                excludes(true) || excludes(false)
+            });
         }
-        let matcher = crate::scan::build_ignore(&self.ignore)?;
-        let ignored = || crate::scan::selected_file_is_ignored(matcher.as_ref(), &source.path);
-        Ok(!directory && ignored())
+        crate::scan::build_ignore(&self.ignore).map_or(true, |matcher| {
+            let ignores = |path| crate::scan::selected_file_is_ignored(matcher.as_ref(), path);
+            sources.iter().any(|source| ignores(&source.path))
+        })
     }
 
     /// Whether a preview reports what it cannot look up. Previews never change
@@ -4420,10 +4424,7 @@ fn run_transfer(
                 && crate::conn::patterns_size(&opts.ignore) <= crate::conn::SCANS_BYTES / 2)
         && !is_paced
         // Nothing in a source that the rules leave out is to be read.
-        && !srcs.iter().any(|source| {
-            let leaves_out = |directory| opts.leaves_out_source(source, directory).unwrap_or(true);
-            leaves_out(true) || leaves_out(false)
-        })
+        && !opts.may_leave_out_any(srcs)
         && !opts.snapshots.enabled()
         && args.files_from.is_none()
         && args.mapping.input.is_none();
@@ -4511,6 +4512,7 @@ fn run_transfer(
                     (&opts.ignore, opts.min_size, opts.max_size),
                     &args.selection.where_expression,
                     (opts.update, opts.ignore_existing, opts.if_exists),
+                    (opts.checksum, opts.size_only, opts.flags & flags::TIMES),
                 )
             );
             let how = (args.native.placement == Placement::As, &rules[..]);
@@ -5344,14 +5346,9 @@ fn run_transfer(
                     None
                 };
                 let contents = contents.map(|wanted| (wanted, opts.listed_contents.clone()));
-                let only_file = |source: &Location| {
-                    (
-                        source.path.clone(),
-                        source.selection == crate::cli::SourceSelection::File,
-                    )
-                };
+                let selected = |source: &Location| (source.path.clone(), source.selection);
                 src_ctl.scan_registered(
-                    srcs.iter().map(only_file).collect(),
+                    srcs.iter().map(selected).collect(),
                     srcs.iter().any(follows_source),
                     &opts.ignore,
                     contents,

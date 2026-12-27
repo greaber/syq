@@ -997,11 +997,20 @@ fn mixed_pull_scans_stop_at_a_replaced_file() {
             .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
             .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_LISTED_CONTENTS", t.path("contents"))
+            .env("SYQ_TEST_LISTED_READING_MS", "60000")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .start()
             .unwrap();
         wait_for_confinement_marker(&mut child, &ready, "selector validation");
+        if !paced {
+            // The source reads the files at its own pace.
+            let read = || fs::read_to_string(t.path("contents")).unwrap_or_default();
+            wait_for("the files", std::time::Duration::from_secs(60), || {
+                read().contains("sent 6\n")
+            });
+        }
         fs::rename(t.path("right/b"), t.path("saved")).unwrap();
         write(&t.path("right/b"), b"replacement");
         fs::remove_file(t.path("left/c")).unwrap();

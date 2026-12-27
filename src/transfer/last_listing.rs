@@ -191,15 +191,15 @@ impl LastListing {
     /// Whether the copy can have been of this file, or of a directory that holds
     /// it.
     fn is_part_of(&self, destination: &Path) -> bool {
-        // It can also have been of a symlink with this name.
-        let place = |path: &Path| {
-            Some((
-                path.parent()?.canonicalize().ok()?,
-                path.file_name()?.to_owned(),
-            ))
+        // It can also have been of a symlink there, or of a file with a name that
+        // is the same on this file system.
+        let identity = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            Some((metadata.dev(), metadata.ino()))
         };
-        let is_itself =
-            place(&self.directory.join(NAME)).is_some_and(|it| place(destination) == Some(it));
+        let is_itself = identity(&self.directory.join(NAME))
+            .is_some_and(|memory| identity(destination) == Some(memory));
         // `rsync` can have taken a name for that of the file itself.
         let destination = destination.canonicalize().or_else(|error| {
             let file = destination.parent().filter(|file| file.is_file());
@@ -215,7 +215,11 @@ impl LastListing {
         let is_name = |part| matches!(part, std::path::Component::Normal(_));
         let memory = directory.join(rest).join(NAME);
         !rest.components().all(is_name)
-            || destination.map_or(true, |copied| memory.starts_with(copied))
+            || match destination {
+                Ok(copied) => memory.starts_with(copied),
+                // The copy can have left that out.
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
             || is_itself
     }
 
@@ -318,5 +322,27 @@ mod tests {
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((11, 12));
         assert_eq!(look_up("one").latest_change(), Some((11, 12)));
+    }
+
+    #[test]
+    fn another_name_of_the_memory_is_the_memory() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |copy: &str, destination: &str| {
+            let destination = cache.path().join(destination);
+            LastListing::look_up_in(cache.path().to_owned(), copy.into(), vec![destination])
+        };
+        look_up("one", "elsewhere").note((1, 0));
+        // As on a file system that takes capital letters for others.
+        let memory = cache.path().join("syq").join(NAME);
+        std::fs::hard_link(&memory, cache.path().join("syq/LAST-LISTINGS")).unwrap();
+        look_up("two", "syq/LAST-LISTINGS").note((2, 0));
+        assert_eq!(look_up("two", "elsewhere").latest_change(), None);
+        look_up("two", "elsewhere").note((2, 0));
+        assert_eq!(look_up("two", "elsewhere").latest_change(), Some((2, 0)));
+        // A link that leads somewhere else has the name, too.
+        std::fs::remove_file(&memory).unwrap();
+        std::os::unix::fs::symlink("nowhere", &memory).unwrap();
+        look_up("three", &format!("syq/{NAME}")).note((3, 0));
+        assert_eq!(std::fs::read_link(&memory).unwrap(), Path::new("nowhere"));
     }
 }

@@ -334,15 +334,14 @@ pub trait Conn: Send {
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
     /// Start the scans of all sources that a request before registers. Each comes
-    /// with whether the caller refuses it if it is a directory: then none is
-    /// scanned. Only a single one can be followed. Once they are registered the
-    /// caller says which sources they are (`registered_scans_are_of`) and scans them
-    /// next, in this order, or abandons the connection. The scans put the contents
-    /// that it asks for along with that where it is told. A connection that cannot
-    /// does nothing.
+    /// with what it has to be: if one is something else, none is scanned. Only a
+    /// single one can be followed. Once they are registered the caller says which
+    /// sources they are (`registered_scans_are_of`) and scans them next, in this
+    /// order, or abandons the connection. The scans put the contents that it asks
+    /// for along with that where it is told. A connection that cannot does nothing.
     fn scan_registered(
         &mut self,
-        _roots: Vec<(PathBytes, bool)>,
+        _roots: Vec<(PathBytes, crate::cli::SourceSelection)>,
         _follow_root: bool,
         _ignore: &[String],
         _contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
@@ -2340,7 +2339,7 @@ impl Conn for RemoteConn {
     }
     fn scan_registered(
         &mut self,
-        roots: Vec<(PathBytes, bool)>,
+        roots: Vec<(PathBytes, crate::cli::SourceSelection)>,
         follow_root: bool,
         ignore: &[String],
         contents: Option<(crate::proto::ContentsAhead, ListedContents)>,

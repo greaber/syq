@@ -13104,7 +13104,11 @@ fn a_session_names_the_sources_it_registered_in_their_order() {
         };
         let names: Vec<_> = roots.into_iter().map(|root| root.selection).collect();
         assert_eq!(names.len(), count);
-        assert_eq!(ops.registered_sources().unwrap(), names);
+        let sources = names.into_iter().map(|name| (name, Kind::File));
+        assert_eq!(
+            ops.registered_sources().unwrap(),
+            sources.collect::<Vec<_>>()
+        );
     }
 }
 

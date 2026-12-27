@@ -4128,8 +4128,13 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        conn.scan_registered(vec![(b"root".to_vec(), false)], true, &[], None)
-            .unwrap();
+        conn.scan_registered(
+            vec![(b"root".to_vec(), Default::default())],
+            true,
+            &[],
+            None,
+        )
+        .unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
         if registered {
@@ -4220,8 +4225,13 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
             };
             (wanted, store.clone())
         });
-        conn.scan_registered(vec![(b"root".to_vec(), false)], true, &[], asked)
-            .unwrap();
+        conn.scan_registered(
+            vec![(b"root".to_vec(), Default::default())],
+            true,
+            &[],
+            asked,
+        )
+        .unwrap();
         conn.registered_scans_are_of(vec![source.clone()]);
         let result = conn.scan(
             b"root",
@@ -4259,8 +4269,13 @@ fn the_answer_of_a_registered_scan_is_awaited_only_once() {
         });
         // There is none to wait for yet.
         conn.await_registered_scan().unwrap();
-        conn.scan_registered(vec![(b"root".to_vec(), true)], false, &[], None)
-            .unwrap();
+        conn.scan_registered(
+            vec![(b"root".to_vec(), Default::default())],
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
         conn.registered_scans_are_of(vec![source.clone()]);
         let awaited = conn.await_registered_scan();
         assert_eq!(awaited.is_err(), refused);
@@ -4341,7 +4356,7 @@ fn contents_of_several_sources_come_with_the_last_listing() {
             only_sources: false,
             one_link: false,
         };
-        let roots = [b"first" as &[u8], b"second"].map(|root| (root.to_vec(), false));
+        let roots = [b"first" as &[u8], b"second"].map(|root| (root.to_vec(), Default::default()));
         conn.scan_registered(roots.to_vec(), false, &[], Some((wanted, store.clone())))
             .unwrap();
         conn.registered_scans_are_of(sources.to_vec());

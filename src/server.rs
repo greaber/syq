@@ -1771,17 +1771,18 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         {
             let sources = ops.registered_sources().ok();
             let sources = sources.filter(|sources| sources.len() == roots.len());
-            let Some(mut sources) = sources.filter(|sources| !sources.is_empty()) else {
+            let Some(sources) = sources.filter(|sources| !sources.is_empty()) else {
                 w.write_msg(&Response::Err("other sources are registered".into()))?;
                 continue;
             };
-            // A directory is registered by itself, anything else by its name.
-            let is_directory = |source: &RegisteredPath| source.relative().is_empty();
-            let mut refusals = roots.iter().zip(&sources);
-            if refusals.any(|((_, refuses), source)| *refuses && is_directory(source)) {
+            let is_refused = |((path, selection), (_, kind)): (&(Vec<u8>, _), &(_, Kind))| {
+                crate::transfer::validate_native_source_type(path, *selection, *kind).is_err()
+            };
+            if roots.iter().zip(&sources).any(is_refused) {
                 w.write_msg(&Response::ScanDone)?;
                 continue;
             }
+            let mut sources: Vec<_> = sources.into_iter().map(|(source, _)| source).collect();
             // An approved source is charged for what it reads.
             let wanted = wanted.filter(|_| source_permit.is_none());
             contents = wanted.map(ContentsAlong::new);

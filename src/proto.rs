@@ -2041,9 +2041,9 @@ pub(crate) enum WireRequest<Data> {
     /// `Scan`, and so is `follow_root`, which is only for a single one. If there are
     /// several, the replies are as for `Scans`.
     ScanRegistered {
-        /// Each with whether the sender refuses it if it is a directory. If one
-        /// is, nothing is read, and the reply is `ScanDone` alone.
-        roots: Vec<(PathBytes, bool)>,
+        /// Each with what it has to be. If one is something else, the sender refuses
+        /// it. Then nothing is read, and the reply is `ScanDone` alone.
+        roots: Vec<(PathBytes, crate::cli::SourceSelection)>,
         follow_root: bool,
         ignore: Vec<String>,
         /// Also send the contents of files (`ScanContents`), no more than that of

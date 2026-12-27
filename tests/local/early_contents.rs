@@ -450,6 +450,7 @@ fn what_a_copy_does_not_take_is_not_read() {
     };
     let ignores = ["1", "2", "--ignore=*.tmp", "--into", "dst-0"];
     let refuses = ["--src-non-dir", "1", "--src", "2", "--into", "dst-1"];
+    let refuses_file = ["--src-dir", "1", "--src", "2", "--into", "dst-1"];
     let new = ["1", "--into-new", "empty"];
     let skips = [
         "rsync",
@@ -462,6 +463,7 @@ fn what_a_copy_does_not_take_is_not_read() {
     for (args, status, expected) in [
         (cp(&ignores, [&ignored, &file]), true, (None, 0, 1)),
         (cp(&refuses, [&dir, &file]), false, (None, 0, 0)),
+        (cp(&refuses_file, [&file, &ignored]), false, (None, 0, 0)),
         (cp(&new, [&file, &file]), false, (None, 0, 0)),
         (skips.map(String::from).to_vec(), true, (Some(1), 1, 0)),
         (
