@@ -2629,7 +2629,7 @@ fn plan_batch_only_stats_leaves_below_ready_directories() {
     let mut ops = FsOps::new();
     let request = |directory: &Path| Request::PlanBatch {
         directories: vec![path_bytes(directory)],
-        others: vec![path_bytes(&leaf)],
+        others: vec![path_bytes(&leaf), path_bytes(&directory.join("other"))],
         strict_metadata: false,
     };
 
@@ -2651,11 +2651,16 @@ fn plan_batch_only_stats_leaves_below_ready_directories() {
     else {
         panic!("expected a batch plan");
     };
+    // There is nothing in that one, whatever is elsewhere.
     assert!(directories[0].is_none());
-    assert!(
-        others.is_none(),
-        "leaf stats must wait for directory repair"
-    );
+    let others = others.unwrap();
+    assert_eq!(others[0].as_ref().unwrap().kind, Kind::File);
+    assert!(others[1].is_none());
+
+    let Response::BatchPlan { others, .. } = ops.handle(&request(&leaf)) else {
+        panic!("expected a batch plan");
+    };
+    assert!(others.is_none(), "leaf stats must wait for the directory");
 
     fs::set_permissions(&ready, fs::Permissions::from_mode(0o500)).unwrap();
     let Response::BatchPlan {
@@ -12551,8 +12556,19 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
     // One that has just been created is only open once it has all of that.
     let times = |flags| (mode(0).0, flags | flags::TIMES);
     assert_eq!(run(None, times(0), true, long, ""), all);
-    for flags in [flags::MODE, flags::GROUP, flags::RECEIVER_MODE] {
+    for flags in [flags::GROUP, flags::RECEIVER_MODE] {
         assert_eq!(run(None, times(flags), true, long, ""), none);
+    }
+    // It gets its mode and group first.
+    let tree = crate::test_support::tempdir().unwrap();
+    let mut both = mode(0o755);
+    both.1 |= flags::GROUP | flags::REQUIRE_GROUP;
+    both.0.gid = fs::metadata(tree.path()).unwrap().gid();
+    assert_eq!(run(None, both.clone(), true, long, ""), all);
+    assert_eq!(run(None, both.clone(), false, long, ""), written);
+    if !crate::restricted::may_be_privileged() {
+        both.0.gid = 3_000_000_000;
+        assert_eq!(run(None, both, true, long, ""), none);
     }
     // Giving it a group that this process is not in fails quietly.
     let tree = crate::test_support::tempdir().unwrap();
@@ -12629,10 +12645,16 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
         prepare("full", &["full", "full/sub"], &["full/file", "full/none"]),
         Some((vec![directory, directory], Some(vec![file, None])))
     );
-    // What directories hold can be told only once all of them are there.
+    // There is nothing in one that is missing. If something else is in its
+    // place, that comes first.
+    let others = ["full/file", "full/none/file"];
     assert_eq!(
-        prepare("full", &["full", "full/none"], &["full/file"]),
-        Some((vec![directory, None], None))
+        prepare("full", &["full", "full/none"], &others),
+        Some((vec![directory, None], Some(vec![file, None])))
+    );
+    assert_eq!(
+        prepare("full", &["full", "full/file"], &["full/none"]),
+        Some((vec![directory, file], None))
     );
     // A preview creates none, so it asks for everything at once.
     assert_eq!(

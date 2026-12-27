@@ -1,26 +1,179 @@
 //! What the sender expects to send next, along with `PrepareDestination`.
 //!
-//! An upload that changes a few files would first learn what is there, then
-//! send their contents, and at last set the times of their directories. Where it
-//! has replaced only what differs in size or time before, it knows what it will
-//! have to send, and so sends that along (`SentAhead`). Nothing of it is done
-//! unless the lookups show that the sender would ask for exactly that:
+//! An upload that changes a few files would first learn what is there, then make
+//! new directories, send the contents, and at last set the times of all those
+//! directories. Where it replaces only what differs in size or time, it knows
+//! what it will have to send, and so sends that along (`SentAhead`). Nothing of
+//! it is done unless the lookups show that the sender would ask for exactly that:
 //!
+//! - If directories are missing, they are made with the requests that the sender
+//!   would make (`making`). So is a root which this has just created.
 //! - A file is written only if nothing is at its place, or a regular file that
 //!   differs in size or time, and in contents. It is written just as with
 //!   `PutSmallBatch`.
 //! - None is written if the sender would first change the mode or group of a
-//!   directory, so that nobody can reach the contents who may not.
-//! - A directory gets its final time only if every file of the copy then looks
-//!   like its source, and if no directory needs more than that: the sender can
-//!   have more to do in it before others may reach it.
+//!   directory that was there, so that nobody can reach the contents who may not.
+//! - Directories get their final metadata only if every file of the copy then
+//!   looks like its source, and if none that was there needs more than its time:
+//!   the sender can have more to do in it before others may reach it.
 //!
 //! The reply holds what the lookups found before that, and what was done. The
 //! sender plans with the first, and takes the second for the replies to what it
 //! would send. Whatever was not done, or failed, it requests as usual.
 
 use super::*;
-use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, SentAhead};
+use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+
+/// The directories of a copy, before anything was done ahead.
+pub(crate) struct Directories<'a> {
+    pub paths: &'a [PathBytes],
+    /// The destination itself, which can be one of them.
+    pub root: &'a [u8],
+    /// Whether the copy has just created that, as `NewDestinationDirectory`.
+    pub created: bool,
+    pub found: Vec<Option<Entry>>,
+}
+
+impl<'a> Directories<'a> {
+    /// `entry` is that of the root. Without `found`, nothing else is there. None
+    /// if that is about other directories.
+    pub(crate) fn new(
+        paths: &'a [PathBytes],
+        (root, created, entry): (&'a [u8], bool, Option<&Entry>),
+        found: Option<&FoundEntries>,
+    ) -> Option<Self> {
+        let found = match found {
+            Some(found) => found.directories.clone(),
+            None => paths
+                .iter()
+                .map(|path| entry.filter(|_| path == root).cloned())
+                .collect(),
+        };
+        (found.len() == paths.len()).then_some(Self {
+            paths,
+            root,
+            created,
+            found,
+        })
+    }
+
+    /// Whether the copy creates this one.
+    fn is_new(&self, index: usize) -> bool {
+        self.found[index].is_none() || self.created && self.paths[index] == self.root
+    }
+
+    /// Those of `ahead` that apply, by their place among the directories. None
+    /// if nothing is known about a new one.
+    pub(crate) fn applying<'b>(
+        &self,
+        ahead: &'b [DirectoryAhead],
+    ) -> Option<Vec<(usize, &'b DirectoryAhead)>> {
+        let mut applying = Vec::new();
+        for last in ahead {
+            let index = last.index as usize;
+            if index >= self.paths.len() {
+                return None;
+            }
+            if last.created == self.is_new(index) {
+                applying.push((index, last));
+            }
+        }
+        let known = applying.iter().filter(|(_, last)| last.created).count();
+        let new = (0..self.paths.len()).filter(|&index| self.is_new(index));
+        (known == new.count()).then_some(applying)
+    }
+
+    /// What the sender would request before it copies something to the new ones
+    /// (`Planner::create_directories`): to make those that are missing, and
+    /// changes of these and of a root that is private until then. None if there
+    /// is more to it.
+    pub(crate) fn making(&self, ahead: &[DirectoryAhead]) -> Option<(Vec<Op>, Vec<Op>)> {
+        let (mut missing, mut changes) = (Vec::new(), Vec::new());
+        for (index, last) in self.applying(ahead)? {
+            if !last.created {
+                continue;
+            }
+            // One that takes a mode from its creation gets that in two steps.
+            let has = |flag| last.flags & flag != 0;
+            let found = self.found[index].as_ref();
+            if has(flags::RECEIVER_MODE)
+                || found.is_some() && has(flags::GROUP) && !has(flags::MODE)
+                || crate::fsops::has_acl(last.meta.inode_metadata.as_deref())
+            {
+                return None;
+            }
+            let path = &self.paths[index];
+            if found.is_none() {
+                let bits = if has(flags::MODE) { 0o7777 } else { 0o777 };
+                missing.push(Op::Mkdir {
+                    path: path.clone(),
+                    mode: last.meta.mode & bits,
+                    condition: TargetCondition::Any,
+                });
+            }
+            let mut flags = early_ownership(&last.meta, last.flags, found);
+            let mut mode = 0;
+            if let Some(root) = found.filter(|_| has(flags::MODE)) {
+                mode = private_root_mode(last.meta.mode, root);
+                flags |= flags::MODE;
+            }
+            if flags != 0 {
+                changes.push(early_change(path.clone(), mode, &last.meta, flags, found));
+            }
+        }
+        Some((missing, changes))
+    }
+}
+
+/// What a directory gets of its final owner and group before anything is
+/// created in it, if it is new or has been `found`.
+pub(crate) fn early_ownership(last: &Meta, flags: u8, found: Option<&Entry>) -> u8 {
+    // A new directory's starting group is unknown here; an existing one needs a
+    // change only if its group differs.
+    if flags & flags::GROUP == 0 || found.is_some_and(|found| found.gid == last.gid) {
+        return 0;
+    }
+    let mut early = flags & (flags::GROUP | flags::REQUIRE_GROUP);
+    // Ownership changes in one call, so move the owner along.
+    if found.is_none_or(|found| found.uid != last.uid) {
+        early |= flags & (flags::OWNER | flags::REQUIRE_OWNER);
+    }
+    early
+}
+
+/// The mode that a root created private gets before its contents, if its final
+/// one is `last`. It keeps the setgid bit it inherited until its own
+/// subdirectories have inherited it too.
+pub(crate) fn private_root_mode(last: u32, found: &Entry) -> u32 {
+    (last & 0o777) | 0o700 | (found.mode & 0o2000)
+}
+
+/// The request for such a change.
+pub(crate) fn early_change(
+    path: PathBytes,
+    mode: u32,
+    last: &Meta,
+    flags: u8,
+    found: Option<&Entry>,
+) -> Op {
+    Op::SetMeta {
+        path,
+        meta: Meta {
+            mode,
+            uid: last.uid,
+            gid: last.gid,
+            mtime: 0,
+            mtime_nsec: 0,
+            inode_metadata: None,
+        },
+        flags,
+        condition: found.map_or(TargetCondition::Any, |found| TargetCondition::Matches {
+            dev: found.dev,
+            ino: found.ino,
+        }),
+        directory: true,
+    }
+}
 
 impl FsOps {
     pub(super) fn do_ahead(
@@ -48,33 +201,35 @@ impl FsOps {
             Some(_) => return None,
             None => None,
         };
+        let root = created.or(root).filter(|root| root.kind == Kind::Dir)?;
         let nothing: Vec<Option<Entry>>;
-        let (directories, others) = match &selected.found {
-            Some(found) => (found.directories.clone(), found.others.as_ref()?),
+        let others = match &selected.found {
+            Some(found) => found.others.as_ref()?,
             // Only the root itself is there, and is empty.
             None if created.is_some() || filesystem.empty == Some(true) => {
-                let [only] = names.directories.as_slice() else {
-                    return None;
-                };
-                if !self.destination_relative(only).ok()?.is_empty() {
-                    return None;
-                }
-                let root = created.or(root).filter(|root| root.kind == Kind::Dir)?;
                 nothing = vec![None; names.others.len()];
-                (vec![Some(root.clone())], &nothing)
+                &nothing
             }
             None => return None,
         };
-        let directories: Vec<_> = ahead
-            .directories
-            .into_iter()
-            .filter(|last| last.created == created.is_some())
-            .map(|last| Some((directories.get(last.index as usize)?.clone()?, last)))
-            .collect::<Option<_>>()?;
-        if directories
+        let paths = names.directories.iter();
+        let paths: Vec<_> = paths
+            .map(|path| self.destination_relative(path))
+            .collect::<Result<_>>()
+            .ok()?;
+        let root = (&b""[..], created.is_some(), Some(root));
+        let directories = Directories::new(&paths, root, selected.found.as_ref())?;
+        let (mut making, mut changes) = directories.making(&ahead.directories)?;
+        #[cfg(debug_assertions)]
+        let missing_directories = making.len();
+        making.append(&mut changes);
+        let applying = directories.applying(&ahead.directories)?;
+        let there: Vec<_> = applying
             .iter()
-            .any(|(found, last)| changes_first(found, last))
-        {
+            .filter(|(_, last)| !last.created)
+            .map(|&(index, last)| Some((directories.found[index].as_ref()?, last)))
+            .collect::<Option<_>>()?;
+        if there.iter().any(|(found, last)| changes_first(found, last)) {
             return None;
         }
         // Anything else in the place of a file is a conflict, or takes more.
@@ -103,6 +258,11 @@ impl FsOps {
         };
         let mut missing: HashSet<usize> = (0..others.len()).filter(|&i| !is_current(i)).collect();
         let mut done = DoneAhead::default();
+        // If one fails, the sender asks for all of it again.
+        if !making.is_empty() && self.apply(&making).iter().any(Result::is_err) {
+            return Some(done);
+        }
+        done.made = true;
         let mut puts = Vec::new();
         for file in ahead.files {
             let index = file.index as usize;
@@ -125,17 +285,21 @@ impl FsOps {
                 done.files.push((index as u32, identity));
             }
         }
-        let only_times = |(found, last): &(Entry, DirectoryAhead)| {
+        let only_times = |(found, last): &(&Entry, &DirectoryAhead)| {
             needs_only_a_time(found, last, ahead.precise_mtime)
         };
-        if ahead.finish && missing.is_empty() && directories.iter().all(only_times) {
-            done.directories = self.finish_ahead(names, &directories);
+        if ahead.finish && missing.is_empty() && there.iter().all(only_times) {
+            done.directories = self.finish_ahead(&directories, &applying);
         }
         #[cfg(debug_assertions)]
         let _ = record_test_event(
             "SYQ_TEST_SENT_AHEAD",
             format_args!(
-                "wrote {}{}",
+                "{}wrote {}{}",
+                match missing_directories {
+                    0 => String::new(),
+                    count => format!("made {count}, "),
+                },
                 done.files.len(),
                 if done.directories.is_some() {
                     " and finished"
@@ -201,28 +365,26 @@ impl FsOps {
 
     fn finish_ahead(
         &mut self,
-        names: &PlannedNames,
-        directories: &[(Entry, DirectoryAhead)],
+        directories: &Directories<'_>,
+        applying: &[(usize, &DirectoryAhead)],
     ) -> Option<Vec<ApplyResult>> {
-        let ops: Vec<_> = directories
+        let ops: Vec<_> = applying
             .iter()
-            .map(|(found, last)| {
-                let path = names.directories.get(last.index as usize)?;
-                Some(Op::SetMeta {
-                    path: self.destination_relative(path).ok()?,
-                    meta: last.meta.clone(),
-                    flags: last.flags,
-                    condition: match last.created {
-                        true => TargetCondition::Any,
-                        false => TargetCondition::Matches {
-                            dev: found.dev,
-                            ino: found.ino,
-                        },
+            .filter(|(_, last)| last.flags != 0)
+            .map(|&(index, last)| Op::SetMeta {
+                path: directories.paths[index].clone(),
+                meta: last.meta.clone(),
+                flags: last.flags,
+                condition: match &directories.found[index] {
+                    Some(found) if !last.created => TargetCondition::Matches {
+                        dev: found.dev,
+                        ino: found.ino,
                     },
-                    directory: true,
-                })
+                    _ => TargetCondition::Any,
+                },
+                directory: true,
             })
-            .collect::<Option<_>>()?;
+            .collect();
         if ops.is_empty() {
             return None;
         }
@@ -245,9 +407,6 @@ impl DestinationFilesystemInfo {
 /// Whether the sender would change the mode or group of the directory that was
 /// `found` before it copies something there (`early_directory_metadata`).
 fn changes_first(found: &Entry, last: &DirectoryAhead) -> bool {
-    if last.created {
-        return last.flags & (flags::MODE | flags::RECEIVER_MODE | flags::GROUP) != 0;
-    }
     let narrows = last.flags & flags::MODE != 0 && found.mode & 0o077 & !last.meta.mode != 0;
     let regroups = last.flags & flags::GROUP != 0
         && found.gid != last.meta.gid

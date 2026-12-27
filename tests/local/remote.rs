@@ -9202,12 +9202,13 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
         );
         // Preflight looks the root up once. It also creates a missing one,
         // which is held open from then on; an empty one is re-read once for
-        // its metadata; a populated one takes the batch lookup plus leaf
-        // stats.
+        // its metadata, unless the files went along; a populated one takes the
+        // batch lookup.
+        let along = policy.is_empty();
         let expected = match destination {
             "missing" => 1,
-            "empty" => 2,
-            _ => 3,
+            "empty" if along => 1,
+            _ => 2,
         };
         assert_eq!(
             destination_lookup_count(&lookups),
