@@ -4,7 +4,8 @@
 //! it, and everything takes longer to arrive. So a nice copy asks the other end for
 //! an answer again and again, and sees how much longer that takes than it did at
 //! best. That is the queue. An explicit path measures each data connection in
-//! place (`link`). Other copies measure over an extra session on their SSH login.
+//! place (`link`). Other copies measure over an extra session on their SSH login, and
+//! soon over another login if their data goes over SSH as well.
 //!
 //! From that, `pacer` decides how fast the copy may send. That is the rate of the budget
 //! that all its senders share (`bwlimit::transport`), so it does the same over UDP, TCP
@@ -31,6 +32,10 @@ use std::time::Duration;
 
 pub(crate) use pacer::START;
 
+/// What others had queueing when the copy began, it takes for a part of the way, until there is
+/// no queue for a moment. If they use BBR, that can take ten seconds.
+const UNSURE: Time = 10 * SECOND;
+
 /// For messages: this machine's own clock.
 pub(crate) fn clock() -> Time {
     let mut time = libc::timespec {
@@ -52,6 +57,7 @@ pub(crate) fn give_way(
     setups: Arc<WorkerSetups>,
 ) {
     let (label, quiet) = (spec.label(), spec.quiet);
+    let uses_ssh = spec.uses_ssh();
     let spec = spec.lent();
     let budget = pacing.budget.clone();
     if !pacing.remote_sender && spec.can_share_login() {
@@ -72,7 +78,7 @@ pub(crate) fn give_way(
         copy.cancelled() || scheduler.is_none_or(|copy| copy.is_aborted() || copy.finished())
     };
     let run = move || {
-        let result = pace(spec, &pacing, nice, limit, &setups, &is_over);
+        let result = pace(spec, &pacing, nice, limit, &setups, uses_ssh, &is_over);
         if !pacing.remote_sender {
             // Nothing slows the copy down any more. The other end sees to that itself.
             pacing.budget.release();
@@ -96,6 +102,7 @@ fn pace(
     nice: u8,
     limit: Option<u64>,
     setups: &Arc<WorkerSetups>,
+    uses_ssh: impl Fn() -> bool,
     is_over: &impl Fn() -> bool,
 ) -> Result<()> {
     let session = spec.connect_pacer(pacing, setups);
@@ -104,6 +111,9 @@ fn pace(
     // The network interface through which the data goes, if this end sends it.
     let mut own_port = DataPort::default();
     let mut may_go_over_ssh = !pacing.remote_sender;
+    // Another session that is to take the place of this one, once it is there.
+    let mut another = None;
+    let began = clock();
     let mut pacer = Pacer::new(nice, limit);
     let mut rate = None;
     let mut asked = VecDeque::new();
@@ -115,6 +125,37 @@ fn pace(
         if may_go_over_ssh && pacing.budget.sends_somewhere() {
             spec.tell_where_ssh_goes(&pacing.budget);
             may_go_over_ssh = false;
+        }
+        // A test makes this shorter as well.
+        let is_sure = clock() >= began + UNSURE.min(counts().as_micros() as Time);
+        // Before some data goes anywhere, it is not known which way it will go.
+        let has_data = pacing.budget.sent() > 0 || arrived(pacing, received_there) > 0;
+        if another.is_none() && is_sure && has_data && uses_ssh() {
+            // SSH can have much of the copy's data waiting, above all where packets get lost.
+            // Messages on the same login wait behind that, however much room the line has. That
+            // is as well at first: others may keep a queue full that the copy cannot see yet, and
+            // as long as its messages wait, it leaves them the line.
+            let (found, is_there) = std::sync::mpsc::channel();
+            if let Some(login) = spec.separate_pacer_login(pacing) {
+                let thread = std::thread::Builder::new().name("syq-nice-login".into());
+                drop(thread.spawn(move || drop(found.send(login()))));
+            }
+            another = Some(is_there);
+        }
+        match another.as_ref().and_then(|another| another.try_recv().ok()) {
+            Some(Ok(separate)) => {
+                session = separate;
+                asked.clear();
+                (asked_at, silence) = (0, 0);
+                pacer.start_over();
+            }
+            Some(Err(error)) if crate::output::debug() => {
+                let label = spec.label();
+                crate::output::diagnostic!(
+                    "syq: {label}: no login of its own to see how full the line is: {error:#}"
+                );
+            }
+            _ => {}
         }
         let now = clock();
         if now >= asked_at + pacer.interval() {
@@ -167,10 +208,10 @@ fn pace(
                     };
                     (speed, look)
                 }));
-                match pacing.remote_sender {
+                Some(match pacing.remote_sender {
                     true => pacer.answered(now, came, back, there, sent, arrived),
                     false => pacer.answered(now, at, there, back, sent_here, arrived),
-                }
+                })
             }
             Some((other, _)) => bail!("unexpected answer {other:?}"),
             None => {

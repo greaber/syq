@@ -87,6 +87,27 @@ fn copy(t: &Tmp, over: &str, pull: bool, session: &str) -> Command {
     command
 }
 
+/// What such a copy over SSH gets if it logs in once more for the time, which it does sooner.
+fn with_another_login(t: &Tmp, mut copy: Command, login: &str) -> Command {
+    let (ssh, otherwise) = (t.path("one-session/ssh"), t.path("one-session/otherwise"));
+    fs::rename(&ssh, &otherwise).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+    *ConnectTimeout=10*)
+        echo "$*" >> "$FAKE_RSH_LOG"
+        echo $$ > "$FAKE_RSH_LOG.pid" && mv "$FAKE_RSH_LOG.pid" "$FAKE_RSH_LOG.login"
+        {login} ;;
+esac
+exec '{}' "$@"
+"#,
+        otherwise.display()
+    );
+    executable(&ssh, script.as_bytes());
+    copy.env("SYQ_TEST_RATE_COUNTS_MS", "1500");
+    copy
+}
+
 /// Both ways over each transport at once, since they mostly wait.
 fn each_way(test: impl Fn(&str, bool) + Sync) {
     let test = &test;
@@ -242,6 +263,82 @@ fn a_nice_copy_does_not_wait_for_what_goes_the_other_way() {
     });
 }
 
+/// Over SSH, much of the copy's data can wait in front of the line, and what asks for the time on
+/// the same login waits behind that. After a while the copy logs in once more for it, and does
+/// what is seen there: here that nobody else needs the line. It needs none if its data goes
+/// another way.
+#[test]
+fn a_nice_copy_over_ssh_asks_for_the_time_over_a_login_of_its_own() {
+    let check = |over: &str, pull| {
+        let t = Tmp::new();
+        let data = two_seconds(&t);
+        let way = if pull { "back" } else { "there" };
+        // Over UDP, others have the line for a moment, so that the copy does not end before.
+        let until = if over == "SSH" { "60" } else { "2.5" };
+        let copy = held_up(&t, over, pull, [way, "0.5", until, "60"]);
+        let ssh = fake_ssh(&t).display().to_string();
+        let started = Instant::now();
+        let out = with_another_login(&t, copy, &format!("exec '{ssh}' \"$@\""))
+            .args(LIMITS)
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        let took = started.elapsed();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
+        assert!(took < Duration::from_secs(40), "{log}");
+        let has_login = t.path("rsh.log.login").exists();
+        assert!(!has_login || over == "SSH", "{log}");
+        has_login || over != "SSH" && took > Duration::from_secs(3)
+    };
+    std::thread::scope(|scope| {
+        for (over, pull) in [("SSH", false), ("SSH", true), ("UDP", true)] {
+            scope.spawn(move || repeat_until_it_happens(|| check(over, pull)));
+        }
+    });
+}
+
+/// The copy goes on without that login, and does not wait for it at its end.
+#[test]
+fn a_nice_copy_does_not_wait_for_another_login() {
+    let check = |pull| {
+        let t = Tmp::new();
+        let data = two_seconds(&t);
+        let way = if pull { "back" } else { "there" };
+        let copy = held_up(&t, "SSH", pull, [way, "0.5", "2.5", "60"]);
+        let started = Instant::now();
+        // It ends with this test, or after a minute.
+        let waits = r#"n=0
+        while [ -e "$FAKE_RSH_LOG" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+        exit 0"#;
+        let out = with_another_login(&t, copy, waits)
+            .args(LIMITS)
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        let took = started.elapsed();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{pull} {took:?}: {}", stderr_of(&out));
+        assert!(!log.contains(CANNOT_TELL), "{log}");
+        let Ok(pid) = fs::read_to_string(t.path("rsh.log.login")) else {
+            // The copy was over before.
+            return false;
+        };
+        // A copy that waited for it would end it after some time. ssh ends by itself once it
+        // finds nobody there any more. A server counts one that is ended against this machine.
+        let pid = pid.trim().parse::<libc::pid_t>().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{log}");
+        true
+    };
+    std::thread::scope(|scope| {
+        for pull in [false, true] {
+            scope.spawn(move || repeat_until_it_happens(|| check(pull)));
+        }
+    });
+}
+
 /// Without the session, the copy goes on as others do, and says so once. A download
 /// waits three seconds for it, and is slow until then.
 #[test]
@@ -253,9 +350,15 @@ fn a_nice_copy_goes_on_when_it_cannot_tell_how_full_the_line_is() {
             // It never says a word. The data takes longer than that may.
             &|t| copy(t, over, pull, "exec sleep 60"),
             // The server is killed, or does not answer any more, while the copy waits for
-            // others.
-            &|t| held_up(t, over, pull, [way, "0.5", "60", "2"]),
-            &|t| held_up(t, over, pull, [way, "0.5", "60", "-2"]),
+            // others. Another login would take the place of that session.
+            &|t| {
+                let copy = held_up(t, over, pull, [way, "0.5", "60", "2"]);
+                with_another_login(t, copy, "exit 255")
+            },
+            &|t| {
+                let copy = held_up(t, over, pull, [way, "0.5", "60", "-2"]);
+                with_another_login(t, copy, "exit 255")
+            },
         ];
         let check = |session: &dyn Fn(&Tmp) -> Command| {
             let t = Tmp::new();

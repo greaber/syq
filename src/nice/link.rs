@@ -96,12 +96,10 @@ impl Link {
             )
         }));
         let (there, back) = (at as i64 - left as i64, now as i64 - at as i64);
-        if let Some(rate) = samples
+        let rate = samples
             .pacer
-            .answered(now, at, there, back, arrived, arrived)
-        {
-            self.budget.follow_link(rate);
-        }
+            .answered(now, at, there, back, arrived, arrived);
+        self.budget.follow_link(rate);
         Ok(())
     }
 }

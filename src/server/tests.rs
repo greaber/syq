@@ -1740,6 +1740,15 @@ fn a_session_that_paces_a_copy_does_nothing_else() {
     let answer = ask(Request::Pace { rate: Some(1234) });
     assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
     assert_eq!(budget.rate(), 1234);
+    // Another one takes its place, so nobody lifts the rate when it ends.
+    let (hello, ask_too, other) = connect(&ticket, true, None);
+    assert!(matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+    drop(std::mem::replace(&mut ask, ask_too));
+    server.join().unwrap().unwrap();
+    assert_eq!(budget.rate(), 1234);
+    let answer = ask(Request::Pace { rate: Some(2345) });
+    assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
+    assert_eq!(budget.rate(), 2345);
     let directory = crate::test_support::tempdir().unwrap();
     let path = directory.path().join("file");
     std::fs::write(&path, b"stays").unwrap();
@@ -1751,7 +1760,7 @@ fn a_session_that_paces_a_copy_does_nothing_else() {
     assert!(path.exists());
     // Nobody sets the rate any more.
     drop(ask);
-    server.join().unwrap().unwrap();
+    other.join().unwrap().unwrap();
     assert_eq!(budget.rate(), u64::MAX);
 
     // Not with something else, not over TCP, and not where a copy may only do what was

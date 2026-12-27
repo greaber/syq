@@ -38,6 +38,11 @@ struct Line {
     counts_every: usize,
     /// The copy's transport takes so many bytes that it cannot send yet.
     holds: f64,
+    /// The chance that a packet is lost, however little is sent. If it carries a message, those
+    /// behind it wait until it was sent again.
+    loses: f64,
+    /// Each message takes longer by chance, by so many milliseconds on average.
+    scatters: f64,
 }
 
 /// What part of the line the copy and the others had in each second.
@@ -111,6 +116,8 @@ impl Line {
             vanishes: false,
             counts_every: 1000,
             holds: 4e6,
+            loses: 0.0,
+            scatters: 0.0,
         }
     }
 
@@ -212,17 +219,25 @@ impl Line {
             // The router drops what it has no room for.
             let room = self.room * speed;
             let kept = ((room + speed - waits) / (ours + others).max(1e-9)).clamp(0.0, 1.0);
-            queue.push_back((ours * kept, others * kept));
+            let passes = kept * (1.0 - self.loses);
+            queue.push_back((ours * passes, others * kept));
+            *again.entry(now + round_trip as usize).or_default() += ours * (1.0 - passes);
             if kept < 1.0 {
-                *again.entry(now + round_trip as usize).or_default() += ours * (1.0 - kept);
                 cubic.dropped(now, round_trip);
             }
             // An answer waits behind what is there.
             while questions.front().is_some_and(|(at, _)| *at <= now) {
                 let (at, left) = questions.pop_front().unwrap();
                 let queued = (waits + ours + others).min(room) / speed;
-                let late = if self.is_wireless { 3.0 } else { 0.2 } * chance();
-                let came = after_pause(now + (half + queued + late).ceil() as usize);
+                let mut late = if self.is_wireless { 3.0 } else { 0.2 } * chance();
+                if self.scatters > 0.0 {
+                    late -= self.scatters * (1.0 - chance()).ln();
+                }
+                let mut came = after_pause(now + (half + queued + late).ceil() as usize);
+                // It can get lost either way. What comes after it shows that.
+                while self.loses > 0.0 && chance() < 1.0 - (1.0 - self.loses).powi(2) {
+                    came += self.round_trip + 2 * pacer.interval() as usize / 1000;
+                }
                 last_answer = came.max(last_answer);
                 // Their clock is an hour ahead.
                 let there = (at - left) as i64 * 1000 + 3_600_000_000;
@@ -264,7 +279,8 @@ impl Line {
                     let is_there = second < self.counts_until || !self.vanishes;
                     pacer.port_shows((is_known && is_there).then_some((speed, look)));
                 }
-                next = pacer.answered(time, time, back, there, sent as u64, arrived as u64);
+                let (sent, arrived) = (sent as u64, arrived as u64);
+                next = Some(pacer.answered(time, time, back, there, sent, arrived));
             }
             if let (None, Some(left)) = (next, waiting.front()) {
                 let since = (now - left) as Time * MILLISECOND;
@@ -304,10 +320,10 @@ fn lines() -> Vec<Line> {
     lines.collect()
 }
 
-/// The mean of what comes of eight similar beginnings, since chance decides a lot.
+/// The mean of what comes of sixteen similar beginnings, since chance decides a lot.
 fn mean(run: impl Fn(f64) -> f64) -> f64 {
-    let sum: f64 = (0..8).map(|n| run(f64::from(n) * 0.13)).sum();
-    sum / 8.0
+    let sum: f64 = (0..16).map(|n| run(f64::from(n) * 0.065)).sum();
+    sum / 16.0
 }
 
 #[test]
@@ -321,6 +337,46 @@ fn a_nice_copy_uses_a_line_that_nobody_else_needs() {
             let ours = parts.ours(2..3);
             assert!(ours > 0.75, "{nice}: {ours:.3} {line:?}");
         }
+    }
+}
+
+/// What waits for a lost message does not look like a queue, nor do delays that scatter, as on many
+/// wireless networks. But the copy still sees others there.
+#[test]
+fn neither_lost_packets_nor_scattered_delays_look_like_a_queue() {
+    let (far, near, nearest) = ((100.0, 260, 60.0), (200.0, 60, 30.0), (100.0, 20, 50.0));
+    // Where many packets get lost, it depends on chance when others that come later get faster.
+    for ((megabits, round_trip, room), loses, scatters, least) in [
+        (far, 0.02, 0.0, 0.5),
+        (far, 0.0, 25.0, 0.5),
+        (near, 0.02, 0.0, 0.5),
+        (near, 0.06, 0.0, 0.35),
+        (near, 0.0, 25.0, 0.5),
+        (nearest, 0.06, 0.0, 0.5),
+        (nearest, 0.0, 10.0, 0.5),
+    ] {
+        let line = Line {
+            loses,
+            scatters,
+            ..Line::new(megabits, round_trip, room)
+        };
+        let begins = |begins| Line {
+            begins,
+            ..line.clone()
+        };
+        let alone = mean(|shift| begins(shift).run(100, None, 40).ours(10..40));
+        let first = mean(|shift| {
+            let line = begins(10.0 + shift).beside(&[(0.0, 60.0)]);
+            line.run(100, None, 40).others(20..40)
+        });
+        let later = mean(|shift| {
+            let line = line.beside(&[(10.0 + shift, 60.0)]);
+            line.run(100, None, 60).others(45..60)
+        });
+        assert!(
+            alone > 0.8 && first > 0.9 && later > least,
+            "{alone:.2} {first:.2} {later:.2} {line:?}"
+        );
     }
 }
 
@@ -490,8 +546,8 @@ fn packets_that_queue_the_other_way_do_not_slow_it_down() {
 }
 
 /// Messages that take so long the way that the data goes, and the other way.
-fn queue(trips: &mut Trips, now: Time, way: i64, other: i64) -> Option<Time> {
-    trips.add(now, now, way, other)
+fn queue(trips: &mut Trips, now: Time, way: i64, other: i64) -> Time {
+    (trips.add(now, now, way, other) * trips.full_queue()) as Time
 }
 
 #[test]
@@ -501,7 +557,7 @@ fn clocks_that_drift_apart_do_not_look_like_a_queue() {
         // Three seconds in a hundred.
         let (now, drift) = (n * 25 * MILLISECOND, n as i64 * 750);
         let found = queue(&mut trips, now, 30_000 + drift, 30_000 - drift);
-        assert_eq!(found, Some(0), "{n}");
+        assert_eq!(found, 0, "{n}");
     }
 }
 
@@ -514,33 +570,70 @@ fn messages_that_were_held_up_together_do_not_count() {
     for _ in 0..20 {
         for _ in 0..16 {
             now += 25 * MILLISECOND;
-            assert_eq!(queue(&mut trips, now, 30_000, 30_000), Some(0));
+            assert_eq!(queue(&mut trips, now, 30_000, 30_000), 0);
         }
         now += 100 * MILLISECOND;
         for n in 0..4 {
             let late = 100_000 - 25_000 * n;
             let found = queue(&mut trips, now + n as Time, 30_000 + late, 30_000);
-            assert!(found.is_none_or(|queue| queue == 0), "{found:?}");
+            assert_eq!(found, 0);
         }
+    }
+}
+
+/// Where messages waited behind the copy's own data, that looked as if others were there. So it
+/// starts over when they do not any more. But if it has been fast, others were there.
+#[test]
+fn it_starts_over_only_if_it_was_never_fast() {
+    for fast in [1_000_000, 10_000_000] {
+        let mut pacer = Pacer::new(100, None);
+        let (mut now, mut arrived) = (SECOND, 0);
+        // Messages arrive every 25 ms, for so long and so late, while so much data does.
+        let mut answer = |pacer: &mut Pacer, count: Time, late: i64, speed: u64| {
+            let rates = (0..count).map(|_| {
+                now += 25 * MILLISECOND;
+                arrived += speed / 40;
+                pacer.answered(now, now, 50_000 + late, 50_000, arrived, arrived)
+            });
+            rates.last().unwrap()
+        };
+        answer(&mut pacer, 200, 0, fast);
+        let slow = answer(&mut pacer, 200, 50_000, fast / 100);
+        assert!(slow <= 100_000, "{slow}");
+        pacer.start_over();
+        assert_eq!(pacer.first_full_at.is_none(), fast < 2_000_000);
+        // One that is late says nothing yet.
+        let first = answer(&mut pacer, 1, 20_000, fast / 100);
+        assert!(first >= slow, "{slow} {first}");
+        assert!(
+            first < if pacer.is_fresh { 2_000_000 } else { 500_000 },
+            "{first}"
+        );
+        assert_eq!(pacer.is_fresh, fast < 2_000_000);
+        // Four in a row do.
+        let mut late = || {
+            now += 25 * MILLISECOND;
+            pacer.trips.add(now, now, 70_000, 50_000) >= 1.0
+        };
+        assert_eq!([late(), late(), late()], [false, false, true]);
     }
 }
 
 /// Some networks always pass on several packets together.
 #[test]
-fn messages_that_always_arrive_together_count_now_and_then() {
+fn messages_that_always_arrive_together_count() {
     let mut trips = Trips::default();
     let mut bunch = |number: Time, late: i64| {
         let now = number * 50 * MILLISECOND;
-        let found = (0..3).filter_map(|n| {
+        let found = (0..3).map(|n| {
             let late = late + 100 * (2 - n as i64);
             queue(&mut trips, now + n, 30_000 + late, 30_000)
         });
-        found.last()
+        found.last().unwrap()
     };
-    let before = (0..40).filter_map(|number| bunch(number, 0)).last();
-    let after = (40..80).filter_map(|number| bunch(number, 50_000)).last();
-    assert!(before.unwrap() < 1000, "{before:?}");
-    assert!(after.unwrap() >= 50_000, "{after:?}");
+    assert_eq!((0..40).map(|number| bunch(number, 0)).max(), Some(0));
+    let after = (40..44).map(|number| bunch(number, 50_000)).last();
+    assert!(after > Some(45_000), "{after:?}");
 }
 
 /// No queue shows others there, but the interface counts what it sends, all the time or once a
@@ -758,10 +851,9 @@ fn parts_of_copies(count: usize, claims: f64, counts_every: usize) -> Vec<f64> {
                 let look = look(time, shown as u64, copy.arrived as u64);
                 copy.pacer.port_shows(Some((speed, look)));
                 let arrived = copy.arrived as u64;
-                let rate = copy
+                copy.rate = copy
                     .pacer
                     .answered(time, time, 1000, 1000, arrived, arrived);
-                copy.rate = rate.unwrap_or(copy.rate);
             }
         }
     }
@@ -967,7 +1059,7 @@ fn it_begins_slowly_however_long_it_had_nothing_to_send() {
     for n in 1..500 {
         let now = n * 10 * MILLISECOND;
         let rate = pacer.answered(now, now, 5000, 5000, 0, 0);
-        assert_eq!(rate, Some(START));
+        assert_eq!(rate, START);
     }
 }
 
@@ -1001,10 +1093,22 @@ fn new_connections_do_not_look_like_a_full_line() {
         let passes = if is_new { START / 40 } else { u64::MAX / 2 };
         arrived = sent.min(arrived + passes);
         let waits = if is_new && n > 10 { 50_000 } else { 0 };
-        let answer = pacer.answered(now, now, 30_000 + waits, 30_000, sent, arrived);
-        rate = answer.unwrap_or(rate);
+        rate = pacer.answered(now, now, 30_000 + waits, 30_000, sent, arrived);
     }
     assert!(rate > 20 * START, "{rate}");
+}
+
+/// The sender at the other end learns that with the next question, so there have to be more.
+#[test]
+fn it_goes_on_asking_when_no_answer_comes() {
+    for round_trip in [1, 10, 100, 300, 1000] {
+        let mut pacer = Pacer::new(100, None);
+        let half = round_trip * MILLISECOND as i64 / 2;
+        pacer.answered(SECOND, SECOND, half, half, 0, 0);
+        let asks = UNANSWERED as Time * pacer.interval();
+        let rate = pacer.unanswered(SECOND + asks, asks * 9 / 10, 0);
+        assert!(rate.is_some(), "{round_trip} ms");
+    }
 }
 
 #[test]
@@ -1016,8 +1120,7 @@ fn it_sends_less_if_no_answer_comes() {
     for _ in 0..200 {
         now += 25 * MILLISECOND;
         arrived += rate / 40;
-        let answer = pacer.answered(now, now, 30_000, 30_000, arrived, arrived);
-        rate = answer.unwrap();
+        rate = pacer.answered(now, now, 30_000, 30_000, arrived, arrived);
     }
     let before = rate;
     assert!(before > 10 * START, "{before}");
@@ -1032,6 +1135,33 @@ fn it_sends_less_if_no_answer_comes() {
     assert!(rate < before / 5, "{rate} {before}");
 }
 
+/// What was held up arrives all at once. The copy has no more of the line for that than it may
+/// send, so it still gives way.
+#[test]
+fn it_sends_less_even_if_its_data_arrives_in_bursts() {
+    let mut pacer = Pacer::new(100, None);
+    let (mut sent, mut passed, mut arrived, mut rate) = (0, 0, 0, START);
+    let rates = (1..1000).map(|n| {
+        let now = n * 25 * MILLISECOND;
+        sent += rate / 40;
+        // The line carries ten bytes in a microsecond. After ten seconds others have a short
+        // queue there.
+        passed = sent.min(passed + 250_000);
+        let waits = (sent - passed) / 10 + if n < 400 { 0 } else { 7_000 };
+        if n % 8 == 0 {
+            arrived = passed;
+        }
+        rate = pacer.answered(now, now, 30_000 + waits as i64, 30_000, sent, arrived);
+        rate
+    });
+    let rates: Vec<_> = rates.collect();
+    let (before, after) = (rates[390], rates[998]);
+    assert!(
+        before > 5_000_000 && after < before * 3 / 4,
+        "{before} {after}"
+    );
+}
+
 /// The transport took more than it can send. A copy that others want to pass would go on
 /// with that for long.
 #[test]
@@ -1043,8 +1173,7 @@ fn it_does_not_send_more_while_much_is_held() {
         now += 25 * MILLISECOND;
         sent += rate / 40;
         arrived = sent.min(arrived + 250_000);
-        let answer = pacer.answered(now, now, 30_000, 30_000, sent, arrived);
-        rate = answer.unwrap();
+        rate = pacer.answered(now, now, 30_000, 30_000, sent, arrived);
         assert!(sent - arrived < 2_500_000, "{now} {}", sent - arrived);
     }
     assert!(arrived > 80_000_000, "{arrived}");
@@ -1061,8 +1190,7 @@ fn it_still_gets_faster_after_it_lost_a_connection() {
         // The line gets twice as fast.
         let passes = if n < 800 { 250_000 } else { 500_000 };
         arrived += passes.min(rate / 40);
-        let answer = pacer.answered(now, now, 30_000, 30_000, arrived + lost, arrived);
-        rate = answer.unwrap();
+        rate = pacer.answered(now, now, 30_000, 30_000, arrived + lost, arrived);
     }
     assert!(rate > 18_000_000, "{rate}");
 }
