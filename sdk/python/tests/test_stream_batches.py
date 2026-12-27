@@ -40,6 +40,7 @@ class BatchFraming(unittest.TestCase):
             with os.fdopen(read, "rb", buffering=0) as receipt:
                 os.set_blocking(read, False)
                 yield {"type": "batch"}, [client.detach(), write]
+                self.assertEqual(receipt.read(1), b"R")
                 self.assertEqual(receipt.read(1), b"")
             peer.shutdown(socket.SHUT_WR)
             yield {"type": "end"}, []
@@ -51,6 +52,85 @@ class BatchFraming(unittest.TestCase):
         ):
             callbacks._serve()
         callbacks.raise_error()
+
+    def test_offering_a_receipt_still_accepts_one_socket_from_an_older_syq(self):
+        entry = syq.MappingEntry("file", syq.StreamDestination(lambda reader: reader.read()))
+        callbacks = Callbacks({0: entry, 1: entry}, None)
+        self.addCleanup(callbacks.close, abort=False)
+        client, peer = socket.socketpair()
+        messages = [
+            ({"type": "hello", "version": 1}, []),
+            ({"type": "batch"}, [client.detach()]),
+            ({"type": "end"}, []),
+        ]
+        with (
+            peer,
+            patch("syq._callback_runtime.sys", platform="darwin"),
+            patch("syq._callback_runtime.receive", side_effect=messages),
+        ):
+            peer.shutdown(socket.SHUT_WR)
+            callbacks._serve()
+        callbacks.raise_error()
+
+    def test_reversed_or_unrequested_batch_descriptors_are_rejected_and_closed(self):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform):
+                entry = syq.MappingEntry("file", syq.StreamDestination(lambda reader: reader.read()))
+                callbacks = Callbacks({0: entry, 1: entry}, None)
+                self.addCleanup(callbacks.close, abort=False)
+                client, peer = socket.socketpair()
+                read, write = os.pipe()
+                fds = [client.detach(), write]
+                if platform == "darwin":
+                    fds.reverse()
+                messages = [
+                    ({"type": "hello", "version": 1}, []),
+                    ({"type": "batch"}, fds),
+                ]
+                with (
+                    peer, os.fdopen(read, "rb", buffering=0) as pipe,
+                    patch("syq._callback_runtime.sys", platform=platform),
+                    patch("syq._callback_runtime.receive", side_effect=messages),
+                ):
+                    callbacks._serve()
+                    with self.assertRaises(syq.SyqProtocolError):
+                        callbacks.raise_error()
+                    os.set_blocking(read, False)
+                    self.assertEqual(pipe.read(1), b"")
+                    peer.settimeout(3)
+                    self.assertEqual(peer.recv(1), b"")
+
+    def test_broken_receipt_requires_confirmed_interruption(self):
+        called = []
+        entry = syq.MappingEntry("file", syq.StreamDestination(called.append))
+        callbacks = Callbacks({0: entry, 1: entry}, None)
+        self.addCleanup(callbacks.close, abort=False)
+        client, peer = socket.socketpair()
+        read, write = os.pipe()
+        os.close(read)
+        messages = [
+            ({"type": "hello", "version": 1}, []),
+            ({"type": "batch"}, [client.detach(), write]),
+            ({"type": "end", "interrupted": True}, []),
+        ]
+        with (
+            peer,
+            patch("syq._callback_runtime.sys", platform="darwin"),
+            patch("syq._callback_runtime.receive", side_effect=messages),
+        ):
+            peer.sendall(struct.pack("!QI", 0, 0))
+            peer.shutdown(socket.SHUT_WR)
+            callbacks._serve()
+        self.assertEqual(called, [])
+        with patch.object(callbacks, "_process") as process:
+            process.returncode = 0
+            with self.assertRaises(syq.SyqProtocolError):
+                callbacks.raise_error()
+            process.returncode = 23
+            callbacks.raise_error()
+            callbacks._interrupted = False
+            with self.assertRaises(syq.SyqProtocolError):
+                callbacks.raise_error()
 
     def test_disconnect_releases_a_worker_waiting_for_a_pipe(self):
         stopped = threading.Event()
@@ -444,6 +524,31 @@ class CallbackBatches(unittest.TestCase):
             self.assertEqual(self.starts, [])
         for i in range(2):
             self.assertEqual((self.root / str(i)).read_bytes(), b"ok")
+
+    def test_interruption_stops_queued_pipe_callbacks_without_receipt_support(self):
+        called, queued = [], []
+
+        def old_reply(channel, reply):
+            self.assertTrue(reply["short_batches"])
+            reply.pop("batch_receipt", None)
+            send(channel, reply)
+
+        def delay(owner, function, *args):
+            queued.append((function, args))
+            if len(queued) == 1:
+                owner._process.send_signal(signal.SIGTERM)
+
+        # Use pipes even on platforms that don't need a receipt.
+        (self.root / "file").write_bytes(b"x" * 131072)
+        entries = [syq.MappingEntry("file", syq.StreamDestination(called.append)) for _ in range(2)]
+        with patch("syq._callback_runtime.send", old_reply), patch.object(Callbacks, "_submit", delay):
+            result = self.client.cp(mapping=entries, cwd=self.root, check=False)
+        for function, args in queued:
+            function(*args)
+        self.assertTrue(queued)
+        self.assertEqual(self.batches, [])
+        self.assertEqual((result.exit_code, result.errors), (23, 2))
+        self.assertEqual(called, [])
 
     def test_async_short_callbacks_do_not_need_a_pipe_worker(self):
         async def run():

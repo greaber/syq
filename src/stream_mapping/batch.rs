@@ -78,7 +78,7 @@ impl Batch {
         let socket = tokio::net::UnixStream::from_std(socket)?;
         // On macOS an in-flight Unix socket can lose its receive queue if
         // SCM_RIGHTS holds its only reference. Keep this end open until the
-        // client closes the pipe writer delivered alongside it.
+        // client confirms receipt on the pipe delivered alongside it.
         let receipt = if BATCH_RECEIPT {
             let (writer, reader) =
                 crate::process::with_inheritance_guard(tokio::net::unix::pipe::pipe)?;
@@ -167,9 +167,10 @@ async fn exchange(
         if let Some((peer, mut reader)) = receipt {
             // Sending can proceed immediately. Drop our copy before reading
             // replies so a client disconnect still ends the exchange.
+            // A fork can keep another writer open, so don't wait for EOF.
             ensure!(
-                reader.read(&mut [0]).await? == 0,
-                "unexpected callback batch receipt data"
+                reader.read_u8().await? == b'R',
+                "invalid callback batch receipt"
             );
             drop(peer);
         }
@@ -250,7 +251,7 @@ mod tests {
             socket.set_nonblocking(true).unwrap();
             let mut probe = socket.try_clone().unwrap();
             let socket = UnixStream::from_std(socket).unwrap();
-            let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+            let (mut writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
             let (tx, receive) = mpsc::channel(GROUP);
             let (stop, stopped) = watch::channel(false);
             let reply = submit(&tx, 3, None).await;
@@ -266,13 +267,45 @@ mod tests {
                 stop.send_replace(true);
             } else {
                 // Receipt without a surviving client must expose the disconnect.
-                drop(writer);
+                writer.write_all(b"R").await.unwrap();
             }
             assert_eq!(
                 task.await.unwrap_err().to_string().contains("cancelled"),
                 cancel
             );
             assert!(reply.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_can_arrive_immediately_but_replies_need_a_valid_receipt() {
+        for receipt in [b"R".as_slice(), b"X", b""] {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let peer = peer.into_std().unwrap();
+            let mut client = UnixStream::from_std(peer.try_clone().unwrap()).unwrap();
+            let (mut writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+            let (batch, receive) = mpsc::channel(GROUP);
+            let (_cancel, stopped) = watch::channel(false);
+            let task = tokio::spawn(exchange(socket, receive, stopped, Some((peer, reader))));
+            let response = submit(&batch, 7, None).await;
+            assert_eq!(client.read_u64().await.unwrap(), 7);
+            assert_eq!(client.read_u32().await.unwrap(), STREAM);
+            reply(&mut client, 7, 1).await;
+            client.write_all(b"x").await.unwrap();
+            if receipt.is_empty() {
+                drop(writer);
+            } else {
+                writer.write_all(receipt).await.unwrap();
+            }
+            if receipt == b"R" {
+                // A child could hold another writer open until the copy ends.
+                assert_eq!(response.await.unwrap().unwrap().unwrap(), b"x"[..]);
+                drop(batch);
+                task.await.unwrap().unwrap();
+            } else {
+                assert!(response.await.unwrap().is_err());
+                assert!(task.await.unwrap().is_err());
+            }
         }
     }
 

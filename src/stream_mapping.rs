@@ -209,7 +209,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
     })();
     // Interrupting a blocked batch write can leave a partial frame.
     // Confirm the interruption separately on the control connection.
-    let interrupted = channel.short.is_some() && *channel.cancelled.borrow();
+    let interrupted = channel.report_interruption && *channel.cancelled.borrow();
     let ended = channel.send(channel::Message::End { interrupted }, &[]);
     outcome.and(ended)
 }

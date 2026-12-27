@@ -55,6 +55,9 @@ pub(super) struct Channel {
     /// Opt in separately from pipelining. Older callback pools cannot
     /// necessarily run additional producer/consumer pairs concurrently.
     pub maximum: Option<usize>,
+    /// Clients that understand short batches also stop queued callbacks
+    /// on an interrupted end, even when every entry uses pipes.
+    pub report_interruption: bool,
     pub short: Option<super::batch::Batch>,
     pub cancelled: tokio::sync::watch::Sender<bool>,
 }
@@ -71,6 +74,7 @@ impl super::Payload {
             pipeline: false,
             batch: true,
             maximum: None,
+            report_interruption: false,
             short: None,
             cancelled: Default::default(),
         };
@@ -108,6 +112,7 @@ impl Channel {
             pipeline: false,
             batch: false,
             maximum: None,
+            report_interruption: false,
             short: None,
             cancelled: Default::default(),
         };
@@ -135,7 +140,8 @@ impl Channel {
         drop(socket);
         channel.pipeline = hello.pipeline.unwrap_or(false);
         channel.batch = hello.pipeline.is_some();
-        if hello.short_batches && channel.pipeline && (!BATCH_RECEIPT || hello.batch_receipt) {
+        channel.report_interruption = hello.short_batches && channel.pipeline;
+        if channel.report_interruption && (!BATCH_RECEIPT || hello.batch_receipt) {
             channel.short = Some(super::batch::Batch::default());
         }
         if let Some(maximum) = hello.max_callbacks {

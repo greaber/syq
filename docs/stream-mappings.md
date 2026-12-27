@@ -144,9 +144,10 @@ for multiple callback entries unless you set `stream_concurrency`.
 
 Syq can then send one `{"type":"batch"}` control message. The first descriptor
 is a connected Unix stream socket. If you offered `batch_receipt`, syq can
-also attach the write end of a pipe as the second descriptor. Close that
-descriptor immediately without writing to it. This tells syq it can safely
-close its copy of your socket. A single descriptor needs no receipt.
+also attach the write end of a pipe as the second descriptor. Immediately
+write the single byte `R` to that pipe and close it. Syq can send requests
+right away but waits for this receipt before closing its copy of your socket
+and reading replies. A single descriptor needs no receipt.
 
 Read and write the socket concurrently and keep servicing the control
 connection. Any entry can still start with
@@ -179,7 +180,10 @@ or validation errors. Reject unexpected
 entry numbers, invalid lengths and incomplete frames. An interrupt can stop
 syq partway through a frame. When `end` includes `"interrupted":true` and
 syq exits with status 23, discard that incomplete frame and report the
-failed entries from the results. Socket closure alone cannot confirm success.
+failed entries from the results. An interrupt can also close the receipt
+pipe before you write to it. In either case, stop any queued callbacks,
+including those using per-entry descriptors. Socket closure alone cannot
+confirm success.
 
 ## Results and applicable options
 
