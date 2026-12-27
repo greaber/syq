@@ -389,21 +389,22 @@ fn accept_within(listeners: Vec<TcpListener>, timeout: Duration) -> Result<TcpSt
     for listener in &listeners {
         listener.set_nonblocking(true)?;
     }
-    wait_for_greeting(&listeners, Vec::new(), timeout)
+    wait_for_greeting(&listeners, timeout, TcpListener::accept)
 }
 
 fn wait_for_greeting(
     listeners: &[TcpListener],
-    mut waiting: Vec<TcpStream>,
     timeout: Duration,
+    mut accept: impl FnMut(&TcpListener) -> io::Result<(TcpStream, std::net::SocketAddr)>,
 ) -> Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     // The selected probe sends the authenticated greeting. The rest
     // close without sending anything, regardless of accept order.
+    let mut waiting = Vec::new();
     loop {
         for listener in listeners {
             while waiting.len() < 128 {
-                match listener.accept() {
+                match accept(listener) {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(true)?;
                         waiting.push(stream);
@@ -1368,17 +1369,23 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let _idle = TcpStream::connect(address).unwrap();
-        let (idle, _) = listener.accept().unwrap();
+        let idle = listener.accept().unwrap();
         let mut chosen = TcpStream::connect(address).unwrap();
-        let (incoming, _) = listener.accept().unwrap();
+        let incoming = listener.accept().unwrap();
         chosen.write_all(b"greeting").unwrap();
-        // A completed write need not be readable at the peer yet. Establish
-        // readiness before asking for a single nonblocking scan, idle first.
-        incoming.set_read_timeout(Some(SETUP_TIMEOUT)).unwrap();
-        assert_eq!(incoming.peek(&mut [0]).unwrap(), 1);
-        idle.set_nonblocking(true).unwrap();
-        incoming.set_nonblocking(true).unwrap();
-        let ready = wait_for_greeting(&[], vec![idle, incoming], Duration::ZERO).unwrap();
+        // A completed write need not be readable at the peer yet.
+        incoming.0.set_read_timeout(Some(SETUP_TIMEOUT)).unwrap();
+        assert_eq!(incoming.0.peek(&mut [0]).unwrap(), 1);
+
+        // Both probes are queued on one listener. A single nonblocking
+        // pass must accept both, even though the first has no greeting.
+        let mut queued = [idle, incoming].into_iter();
+        let ready = wait_for_greeting(&[listener], Duration::ZERO, |_| {
+            queued
+                .next()
+                .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+        })
+        .unwrap();
         assert_eq!(ready.peer_addr().unwrap(), chosen.local_addr().unwrap());
     }
 
