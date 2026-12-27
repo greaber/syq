@@ -173,7 +173,7 @@ async fn cancellation_received_with_a_group_prevents_a_late_put() {
 }
 
 #[tokio::test]
-async fn a_cancelled_call_drops_only_its_own_provider_request() {
+async fn a_cancelled_call_identifies_only_its_own_request() {
     let (client, mut streams) = link().await;
     let queue = Queue::new(client);
     let key = "https://objects.example/bucket/file";
@@ -843,4 +843,91 @@ async fn successful_neighbors_keep_their_own_headers_and_bodies() {
         );
     }
     assert!(streams.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn withdrawing_every_call_after_dispatch_resets_a_stalled_stream() {
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let mut pending = Vec::new();
+    for _ in 0..28 {
+        let request = put("https://objects.example/bucket/key");
+        let mut call = Box::pin(queue.submit(request, Pool::Small));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        pending.push(call);
+    }
+    let (request, _response) = streams.recv().await.unwrap();
+    let mut input = request.into_body();
+    let mut data = input.data().await.unwrap().unwrap().to_vec();
+    let end = 5 + u32::from_be_bytes(*data.first_chunk::<4>().unwrap()) as usize;
+    // Allow through exactly the command and its dispatch marker, then
+    // withhold all the stream and connection credit for control messages.
+    while data.len() < 65_535 {
+        data.extend_from_slice(&input.data().await.unwrap().unwrap());
+    }
+    assert_eq!(data.len(), 65_535);
+    input
+        .flow_control()
+        .release_capacity(end - data.len())
+        .unwrap();
+    while data.len() < end {
+        data.extend_from_slice(&input.data().await.unwrap().unwrap());
+    }
+    assert_eq!(data.last(), Some(&wire::START));
+    drop(pending.remove(0));
+    tokio::task::yield_now().await;
+    drop(pending);
+    let reset = input.data().await.unwrap().unwrap_err();
+    assert_eq!(reset.reason(), Some(h2::Reason::CANCEL));
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_member_still_allows_a_large_response_to_finish() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let request = |key| {
+        Request::get(format!("{endpoint}/bucket/{key}"))
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let mut stalled = Box::pin(queue.submit(request("stalled"), Pool::Small));
+    let mut other = Box::pin(queue.submit(request("large"), Pool::Small));
+    assert!(futures_util::poll!(&mut stalled).is_pending());
+    assert!(futures_util::poll!(&mut other).is_pending());
+    let (r, s) = streams.recv().await.unwrap();
+    let relay = serve(provider(&endpoint, true), r.into_body(), s);
+    let size = 2 * WINDOW + 17;
+    let service = async {
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let request = header(&mut socket).await;
+            if request.starts_with("GET /bucket/stalled ") {
+                connections.insert(0, socket);
+            } else {
+                assert!(request.starts_with("GET /bucket/large "));
+                connections.push(socket);
+            }
+        }
+        // Both provider requests have already started. Withhold the
+        // second response until the cancelled one closes at the service.
+        drop(stalled);
+        let mut data = [0; 1];
+        assert_eq!(connections[0].read(&mut data).await.unwrap(), 0);
+        connections[1]
+            .write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        connections[1].write_all(&vec![7; size]).await.unwrap();
+    };
+    let read = async {
+        let response = other.await.unwrap().try_into_http1x().unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, vec![7; size]);
+    };
+    let (result, (), ()) = tokio::join!(relay, service, read);
+    result.unwrap();
 }

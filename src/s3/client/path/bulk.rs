@@ -336,20 +336,7 @@ impl Group {
         let receive = receive::responses(calls, control, response);
         tokio::pin!(receive);
         {
-            let send = async {
-                if !dispatch(&mut sender, bytes, &mut updates, count).await? {
-                    return anyhow::Ok(());
-                }
-                while let Some(control) = updates.recv().await {
-                    let mut data = BytesMut::from(&[control][..]);
-                    while data.len() < COUNT {
-                        let Ok(next) = updates.try_recv() else { break };
-                        data.extend_from_slice(&[next]);
-                    }
-                    mux::send(&mut sender, data.freeze(), false).await?;
-                }
-                Ok(())
-            };
+            let send = transmit(&mut sender, bytes, &mut updates, count);
             tokio::select! {
                 biased;
                 result = &mut receive => if result.is_err() {return},
@@ -365,48 +352,58 @@ impl Group {
     }
 }
 
-// A blocked command packet is still revocable. Keep a final dispatch
-// byte in the unsent tail and insert any cancellations ahead of it. This
-// normally takes one frame and never needs an acknowledgement from the peer.
-async fn dispatch(
+// Keep the dispatch marker in the unsent tail while waiting for HTTP/2
+// credit. After dispatch, withdrawal of one member races with admission at
+// storage. An abandoned group can still reset its stream without credit.
+async fn transmit(
     sender: &mut SendStream<Bytes>,
     mut packet: BytesMut,
     updates: &mut mpsc::UnboundedReceiver<u8>,
     mut live: usize,
-) -> Result<bool> {
+) -> Result<()> {
+    let mut dispatched = false;
+    let mut withdrawn = [false; COUNT];
     packet.extend_from_slice(&[wire::START]);
-    while !packet.is_empty() {
-        sender.reserve_capacity(packet.len());
-        let writable = async {
-            if sender.capacity() == 0 {
-                std::future::poll_fn(|cx| sender.poll_capacity(cx))
-                    .await
-                    .context("storage stream closed")??;
+    loop {
+        // try_recv cannot spuriously report an empty queue, even with
+        // concurrent senders. Check again after every wait for capacity.
+        let update = if let Ok(update) = updates.try_recv() {
+            update
+        } else if packet.is_empty() {
+            updates.recv().await.context("storage requests closed")?
+        } else if sender.capacity() == 0 {
+            sender.reserve_capacity(packet.len());
+            tokio::select! {
+                update = updates.recv() => update.context("storage requests closed")?,
+                ready = std::future::poll_fn(|cx| sender.poll_capacity(cx)) => {
+                    ready.context("storage stream closed")??;
+                    continue;
+                }
             }
-            anyhow::Ok(())
+        } else {
+            let n = packet.len().min(sender.capacity());
+            sender.send_data(packet.split_to(n).freeze(), false)?;
+            dispatched |= packet.is_empty();
+            continue;
         };
-        tokio::select! {
-            biased;
-            Some(id) = updates.recv() => {
-                ensure!((id as usize) < COUNT);
-                live -= 1;
-                if live == 0 {
-                    sender.send_reset(h2::Reason::CANCEL);
-                    return Ok(false);
-                }
-                packet.truncate(packet.len() - 1);
-                packet.extend_from_slice(&[id, wire::START]);
+        if update & wire::CREDIT == 0 {
+            if std::mem::replace(&mut withdrawn[update as usize], true) {
+                continue;
             }
-            result = writable => {
-                result?;
-                let n = packet.len().min(sender.capacity());
-                if n != 0 {
-                    sender.send_data(packet.split_to(n).freeze(), false)?;
-                }
+            live -= 1;
+            if live == 0 {
+                sender.send_reset(h2::Reason::CANCEL);
+                return Ok(());
             }
         }
+        if dispatched {
+            packet.extend_from_slice(&[update]);
+        } else {
+            ensure!((update as usize) < COUNT);
+            packet.truncate(packet.len() - 1);
+            packet.extend_from_slice(&[update, wire::START]);
+        }
     }
-    Ok(true)
 }
 
 #[cfg(test)]
