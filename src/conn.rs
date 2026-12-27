@@ -2106,7 +2106,7 @@ impl Conn for RemoteConn {
             }
             if let Some(failure) = &self.deferred.failed {
                 return Err(match self.dead {
-                    true => anyhow::anyhow!("{}: {failure}", self.label),
+                    true => anyhow::anyhow!("{failure}"),
                     false => DeferredRequestError(failure.clone()).into(),
                 });
             }

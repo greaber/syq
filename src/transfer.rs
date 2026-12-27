@@ -4972,7 +4972,10 @@ fn run_transfer(
                                 login.detach();
                                 continue;
                             }
+                            // As when the worker finds that it was refused.
                             Err(error) if crate::conn::is_deferred_request_error(&error) => {
+                                sched.abort();
+                                gate.mark_failed(id);
                                 return Err(error);
                             }
                             Err(error) => {

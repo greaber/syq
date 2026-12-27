@@ -46,8 +46,6 @@ const LARGE: u64 = 4 << 20;
 pub(super) struct QuietLine {
     /// Of the first login before any data.
     round_trip: Duration,
-    /// A server that takes longer to answer does not answer any more.
-    patience: Duration,
 }
 
 impl QuietLine {
@@ -56,10 +54,7 @@ impl QuietLine {
         let bytes = progress.bytes_total.load(Relaxed);
         let is_large = bytes / progress.files_total.load(Relaxed).max(1) >= LARGE;
         let waits = round_trip >= NEAR && after >= round_trip && is_large;
-        waits.then_some(Self {
-            round_trip,
-            patience: LONG,
-        })
+        waits.then_some(Self { round_trip })
     }
 
     /// Whether the line has room, by the `recent` round trips, oldest first. If a
@@ -83,7 +78,8 @@ impl QuietLine {
     }
 
     /// Wait on the new `login` until it may carry data, as long as that is
-    /// `needed`. False if it is not any more. Then it can still owe a reply.
+    /// `needed`. False if it is not any more. It can still owe a reply then, or if
+    /// the others have stopped.
     pub(super) fn wait(
         &self,
         login: &mut dyn Conn,
@@ -98,6 +94,9 @@ impl QuietLine {
         let files = || progress.files_done.load(Relaxed);
         // Whether one has just ended is not known.
         let mut ended = (files(), Some(began).filter(|_| files() > 0));
+        // A reply that takes long comes over a full line, or not at all. In both
+        // cases the login should not get any data while the others have some.
+        let mut owes_reply = false;
         let has_room = loop {
             if !needed() {
                 break false;
@@ -107,8 +106,8 @@ impl QuietLine {
                 last = (done(), now);
             }
             let is_idle = now - last.1 >= IDLE.max(self.round_trip * RAMP);
-            let has_time = done() < progress.bytes_total.load(Relaxed) / 2;
-            if is_idle || now - began >= LONG && has_time {
+            let has_time = done() < progress.bytes_left();
+            if is_idle || now - began >= LONG && has_time && !owes_reply {
                 break true;
             }
             // From when the others can have begun to send.
@@ -118,21 +117,17 @@ impl QuietLine {
                 let _ = setups.sleep((ramp - now).min(LOOK));
                 continue;
             }
-            // It has this setting already, or gets the same again, and answers
-            // at once.
-            login.take_timed_round_trip();
-            let request = Request::ConfigureHashing(policy);
-            let mut time = login.send_timing_ok(request, "configure hashing")?;
-            while time.is_none() && needed() {
-                if now.elapsed() >= self.patience {
-                    // Nor will it end the connection when asked to.
-                    login.abandon();
-                    bail!("the server does not answer");
-                }
-                time = login.wait_for_timed_round_trip(LOOK)?;
-            }
+            let time = if owes_reply {
+                login.wait_for_timed_round_trip(LOOK)?
+            } else {
+                login.take_timed_round_trip();
+                // It has this setting already, or gets the same again, and
+                // answers at once.
+                login.send_timing_ok(Request::ConfigureHashing(policy), "configure hashing")?
+            };
+            owes_reply = time.is_none();
             let Some(time) = time else {
-                break false;
+                continue;
             };
             if recent.len() == RECENT {
                 recent.remove(0);
@@ -168,10 +163,7 @@ mod tests {
         Duration::from_millis(time)
     }
 
-    const LINE: QuietLine = QuietLine {
-        round_trip: ms(30),
-        patience: LONG,
-    };
+    const LINE: QuietLine = QuietLine { round_trip: ms(30) };
 
     /// Of a copy of ten files of this size.
     fn progress(size: u64) -> std::sync::Arc<Progress> {
@@ -229,7 +221,6 @@ mod tests {
         is_lost: bool,
         asked: usize,
         looked: &'a AtomicUsize,
-        is_abandoned: bool,
     }
 
     impl Conn for Login<'_> {
@@ -238,9 +229,6 @@ mod tests {
         }
         fn recv(&mut self) -> Result<Response> {
             unreachable!("waited for a reply without a limit")
-        }
-        fn abandon(&mut self) {
-            self.is_abandoned = true;
         }
         fn send_timing_ok(
             &mut self,
@@ -298,12 +286,10 @@ mod tests {
                 is_lost,
                 asked: 0,
                 looked: &looked,
-                is_abandoned: false,
             };
             let setups = crate::conn::WorkerSetups::default();
             let with = (Default::default(), &setups);
             let result = LINE.wait(&mut login, with, progress, || looked.load(Relaxed) < needed);
-            assert!(!login.is_abandoned);
             (result, login.asked)
         };
         let copy = progress(LARGE);
@@ -323,38 +309,12 @@ mod tests {
         // One may have ended just before.
         copy.files_done.store(1, Relaxed);
         assert!(matches!(wait(&[30; 4], false, 100, &copy), (Ok(true), 4)));
-        // The others may have stopped.
-        let began = Instant::now();
-        assert!(matches!(
-            wait(&[46; 5000], false, 5000, &copy),
-            (Ok(true), _)
-        ));
-        assert!(began.elapsed() >= IDLE);
-    }
-    #[test]
-    fn a_server_that_does_not_answer_is_not_waited_for_when_closing() {
-        let line = QuietLine {
-            patience: ms(50),
-            ..LINE
-        };
-        let copy = progress(LARGE);
-        copy.begin_transfer();
-        std::thread::sleep(ms(30) * RAMP);
-        let mut login = Login {
-            times: [46].iter().copied(),
-            is_lost: false,
-            asked: 0,
-            looked: &AtomicUsize::new(0),
-            is_abandoned: false,
-        };
-        let setups = crate::conn::WorkerSetups::default();
-        let with = (Default::default(), &setups);
-        let result = line.wait(&mut login, with, &copy, || true);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "the server does not answer"
-        );
-        assert!(login.is_abandoned);
-        assert_eq!(login.asked, 2);
+        // The others may have stopped, also while it owes a reply.
+        for (times, most) in [(&[46; 5000][..], 5000), (&[46; 3], 4)] {
+            let began = Instant::now();
+            let (result, asked) = wait(times, false, 5000, &copy);
+            assert!(result.unwrap());
+            assert!(asked <= most && began.elapsed() >= IDLE);
+        }
     }
 }

@@ -1439,6 +1439,10 @@ fn waiting_for_a_timed_reply_ends_with_it_or_a_failure_or_in_time() {
     let error = conn.wait_for_timed_round_trip(long).unwrap_err();
     assert!(!is_deferred_request_error(&error), "{error:#}");
     assert!(conn.is_dead());
+    // The next wait says the same, and names the server once.
+    let again = conn.wait_for_timed_round_trip(long).unwrap_err();
+    let named = |error| format!("{error:#}").matches(&conn.label).count();
+    assert_eq!((named(error), named(again)), (1, 1));
     assert!(began.elapsed() < long);
 }
 
