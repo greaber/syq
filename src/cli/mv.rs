@@ -68,6 +68,9 @@ pub(crate) fn command() -> clap::Command {
         command = command.mut_arg(id, |arg| arg.hide(true));
     }
     command = command.mut_arg("s3_version_id", |arg| arg.hide(true));
+    command = command.mut_arg("results_fd", |arg| {
+        arg.help("Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream. With a local source or destination, syq refuses files with multiple hard links")
+    });
     command = command.mut_arg("from", |arg| {
         arg.help("Source endpoint ([USER@]HOST[:PORT], or s3://BUCKET or another configured PREFIX://BUCKET); omitted means local")
     });

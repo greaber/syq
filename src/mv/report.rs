@@ -8,6 +8,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::cell::OnceCell;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -251,6 +252,12 @@ pub(crate) fn check_results_file(args: &Args, file: &std::fs::File) -> Result<()
     if !metadata.is_file() {
         return Ok(());
     }
+    let (destination, sources) = args.native.locations.split_last().expect("copy target");
+    // The descriptor reveals at most one name. Another hard link could be
+    // inside a local source or destination, below the roots checked here.
+    if metadata.nlink() > 1 && (!sources[0].is_remote() || !destination.is_remote()) {
+        anyhow::bail!("the move results file has multiple hard links. Use a fresh file or a pipe");
+    }
     let file_id = id(crate::rooted::root_metadata_from_std(&metadata)?);
     let path = match &args.output.results {
         Some(ResultsTarget::File(path)) => Some(crate::fsops::resolve(path)),
@@ -300,7 +307,6 @@ pub(crate) fn check_results_file(args: &Args, file: &std::fs::File) -> Result<()
         Some(PinnedPath::Directory(directory)) => check(directory.metadata()),
         _ => Ok(()),
     };
-    let (destination, sources) = args.native.locations.split_last().expect("copy target");
     let contents = sources.iter().any(|source| source.copies_contents());
     if !sources[0].is_remote() {
         if let Some(local) = Local::new(args)? {
