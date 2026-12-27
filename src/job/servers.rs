@@ -263,14 +263,19 @@ pub(crate) struct Started {
 impl Started {
     pub(crate) fn new((code, output): (Option<i32>, Vec<u8>)) -> Self {
         // Of this, a terminal changes nothing that matters. And the job may have begun.
-        let answer = answer_in(&output).map(|(answer, _)| answer);
-        let id = String::from_utf8_lossy(answer.unwrap_or_default());
-        let id = Some(id.trim().to_owned());
+        let answer = answer_in(&output).map(|(answer, _)| String::from_utf8_lossy(answer));
+        // Something on the way can say more after that.
+        let first = answer.iter().flat_map(|answer| answer.lines()).next();
+        let first = first.unwrap_or_default().trim();
+        let has_failed = first == FAILED;
+        let id = (code == Some(0) && is_id(first)).then(|| first.to_owned());
+        // The server never ends like that without an ID, so something is lost.
+        let is_odd = code == Some(0) && answer.is_some() && id.is_none() && !has_failed;
         Self {
-            code,
+            code: code.filter(|_| !is_odd),
             was_reached: answer.is_some(),
-            has_failed: id.as_deref() == Some(FAILED),
-            id: id.filter(|id| code == Some(0) && is_id(id)),
+            has_failed,
+            id,
         }
     }
 
@@ -441,13 +446,19 @@ fn change(with: impl FnOnce(&mut Remembered)) -> Result<()> {
     replace_with(&root.join("servers"), text.as_bytes(), true)
 }
 
-/// Something on the way can hide the exit status.
+/// Something on the way can hide the exit status, or say something of its own.
 #[cfg(test)]
 #[test]
 fn only_the_id_of_a_job_says_that_one_has_begun() {
-    for (says, id) in [("k7wdq\r", Some("k7wdq")), (FAILED, None), ("", None)] {
+    for (says, id, is_unclear) in [
+        ("k7wdq\r\nbye", Some("k7wdq"), false),
+        (FAILED, None, false),
+        ("", None, true),
+        ("bye", None, true),
+    ] {
         let output = format!("hello\n{HERE}\r\n{says}\n");
         let started = Started::new((Some(0), output.into_bytes()));
         assert_eq!(started.id.as_deref(), id, "{says}");
+        assert_eq!(started.is_unclear(), is_unclear, "{says}");
     }
 }
