@@ -623,10 +623,11 @@ shorten the file.
 
 After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
 or `syq rsync --checksum`. An incomplete file can already have the source's
-size and modification time. By default, `syq cp` can skip such a file.
-So can `syq rsync` with `-t` or `-a`, and with
-[`--remove-source-files`](rsync-compat.md#remove-source-files) it can then
-delete the source.
+size, and `--compare size` can then skip it. If it also has the source's
+modification time, `syq cp` can skip it by default, and so can `syq rsync` with
+`-t` or `-a`. With
+[`--remove-source-files`](rsync-compat.md#remove-source-files), `syq rsync` can
+then delete the source.
 
 Syq writes into an existing file only when doing so gives nobody access to
 the new contents that an ordinary copy wouldn't. It replaces other files as
