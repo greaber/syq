@@ -38,6 +38,13 @@ pub(crate) fn few_workers(machine: Option<&str>, limit: u64, workers: usize) -> 
     format!("syq: {machine} lets syq open {limit} files at once, which is room for {workers} worker{s}; {doctor} says how to raise that limit")
 }
 
+/// This process may open too few files `to` do something. `or` names what else
+/// would help than to raise that limit.
+pub(crate) fn too_few(limit: u64, to: &str, or: &str) -> String {
+    let (machine, doctor) = named(None);
+    format!("{machine} lets syq open {limit} files at once, too few to {to}; {or}raise that limit ({doctor} says how)")
+}
+
 /// The first time that an `error` is due to a limit on open files, say which.
 pub(crate) fn explain(error: &anyhow::Error) {
     static EXPLAINED: AtomicBool = AtomicBool::new(false);
@@ -56,8 +63,11 @@ fn explanation(by_all: bool, unknown: bool, limit: u64) -> String {
         (false, false) if limit < PLENTY => format!("syq: {machine} lets syq open {limit} files at once, too few for this; {doctor} says how to raise that limit"),
         (false, false) => format!("syq: {machine} lets syq open {limit} files at once, and all of them were open"),
         (false, true) => "syq: too many files were open on one of the machines; `syq doctor` on each says how many syq can open there, and how to raise that limit".into(),
-        (true, false) => format!("syq: the programs on {machine} together have as many files open as it allows; {doctor} shows that limit"),
-        (true, true) => "syq: the programs on one of the machines together have as many files open as it allows; `syq doctor` on each shows that limit".into(),
+        // Linux also says so when a user's pipes take all the memory they may.
+        (true, _) => {
+            let machine = if unknown { "one of the machines" } else { machine };
+            format!("syq: the programs on {machine} together have as many files or pipes open as it allows (`fs.file-max` limits files on Linux, `kern.maxfiles` on macOS)")
+        }
     }
 }
 
@@ -96,7 +106,7 @@ pub(crate) const HOW_TO_RAISE: &str =
     "Raise it where it is set, then log in again or restart the service or container:
   Shell startup file: `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
   Logins: add `* hard nofile 524288` to /etc/security/limits.conf, and for root the same with `root`
-  systemd service: set LimitNOFILE=1024:524288
+  systemd system service: set LimitNOFILE=1024:524288
   Container: start it with --ulimit nofile=1024:524288";
 
 /// How many files all programs have open together, and may have.

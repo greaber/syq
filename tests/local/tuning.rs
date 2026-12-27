@@ -2949,14 +2949,10 @@ fn assert_resource_pressure_case(
     let output =
         wait_for_child_output(command.start().unwrap(), std::time::Duration::from_secs(30));
     assert_output_ok(&output);
-    assert_eq!(
-        stderr_of(&output).contains(&format!(
-            "syq: 127.0.0.1 lets syq open {limit} files at once, which is room for "
-        )),
-        notice,
-        "{label}: {}",
-        stderr_of(&output)
-    );
+    let text = stderr_of(&output);
+    assert_eq!(text.contains(" files at once"), notice, "{label}: {text}");
+    let named = format!("syq: 127.0.0.1 lets syq open {limit} files at once, which is room for ");
+    assert_eq!(text.contains(&named), notice, "{label}: {text}");
     let history = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
     let initial: i64 = history
         .query_row(

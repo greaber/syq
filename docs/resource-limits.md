@@ -164,8 +164,9 @@ plenty. On Linux, raise it where it is set:
 - **Shell startup file:** `ulimit -n 1024` in a file such as `~/.bashrc`
   lowers both limits. Remove it, or use `ulimit -Sn 1024`, which leaves the
   hard limit alone.
-- **Logins:** as root, add this to `/etc/security/limits.conf`. `*` doesn't
-  include root, which needs its own line.
+- **Logins:** as root, add this to `/etc/security/limits.conf`, which most
+  distributions apply when you log in. `*` doesn't include root, which needs
+  its own line.
 
   ```text
   *     hard  nofile  524288
@@ -173,7 +174,9 @@ plenty. On Linux, raise it where it is set:
   ```
 
 - **systemd service:** set `LimitNOFILE=1024:524288` in the `[Service]` section
-  of the unit.
+  of the unit. A user service, or a program started from a desktop, can't go
+  above the limit of your own systemd instance. Set that the same way with
+  `systemctl edit user@.service` as root, and restart the machine.
 - **Container:** start it with `--ulimit nofile=1024:524288`.
 
 Then log in again, or restart the service or container. A running `tmux` or
@@ -181,4 +184,6 @@ Then log in again, or restart the service or container. A running `tmux` or
 
 Linux can also limit how many files all programs together have open. If that
 is the problem, the error says `Too many open files in system`. As root, raise
-`fs.file-max` with `sysctl`.
+`fs.file-max` with `sysctl`. The same error can come from
+`fs.pipe-user-pages-hard`, if someone has set that limit on the memory of a
+user's pipes.

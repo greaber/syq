@@ -274,7 +274,7 @@ fn doctor_says_how_to_raise_a_low_open_file_limit() {
             format!("{level}: syq can open "),
             "ulimit -Sn N".into(),
             "/etc/security/limits.conf".into(),
-            "LimitNOFILE=".into(),
+            "systemd system service: set LimitNOFILE=".into(),
             "--ulimit nofile=".into(),
         ] {
             assert!(text.contains(&part), "{part}: {text}");

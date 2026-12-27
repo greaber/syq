@@ -553,8 +553,9 @@ impl Engine {
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
-                // No copy has more of them than this, whatever the limit.
-                let or = if capacity < tuning::small_object_room(0) {
+                // Otherwise the buffers have no room for more.
+                let limited = capacity < tuning::small_object_room(if fits { 0 } else { largest });
+                let or = if limited {
                     ", or raise the open-file limit (`syq doctor` says how)"
                 } else {
                     ""
