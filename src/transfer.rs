@@ -3642,6 +3642,7 @@ impl CopyFailure {
     /// Data corrupted in transit is retryable. A policy conflict needs a
     /// change before retrying. Other I/O errors may or may not persist.
     pub(crate) fn of(error: &anyhow::Error, hint: Option<&str>) -> Self {
+        crate::open_files::explain(error);
         if crate::fsops::corrupted_in_transit(error) {
             return Self {
                 class: "integrity",
@@ -6792,6 +6793,8 @@ fn run_transfer(
                     budget.source_workers(if src_ep.is_remote() { 0 } else { srcs.len() })
                 })
                 .unwrap_or(usize::MAX);
+            // The machine that has the least room, if not this one, and its limit.
+            let mut tightest = (None, local_descriptors.map_or(0, |budget| budget.limit));
             let receiver_roots = if opts.copy_policy(bwlimit.is_some()).allows_receiver_copy() {
                 srcs.len()
             } else {
@@ -6817,11 +6820,15 @@ fn run_transfer(
                         if let Some(budget) =
                             spec.diagnostics().peer.and_then(|peer| peer.descriptors)
                         {
-                            capacity = capacity.min(if receiver {
+                            let room = if receiver {
                                 budget.receiver_workers(roots)
                             } else {
                                 budget.source_workers(roots)
-                            });
+                            };
+                            if room < capacity {
+                                capacity = room;
+                                tightest = (spec.machine(), budget.limit);
+                            }
                         }
                     }
                 }
@@ -6889,8 +6896,11 @@ fn run_transfer(
                 let quiet = opts.quiet;
                 gate.limit_descriptors(capacity, move || {
                     if !quiet {
-                        progress.eprintln(&format!(
-                            "syq: open-file limits restrict this copy to {capacity} workers; increasing the endpoint limits may improve performance"
+                        let (machine, limit) = &tightest;
+                        progress.eprintln(&crate::open_files::few_workers(
+                            machine.as_deref(),
+                            *limit,
+                            capacity,
                         ));
                     }
                 });

@@ -258,3 +258,26 @@ fn doctor_finds_ssh_on_a_relative_path_entry() {
         "{text}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_says_how_to_raise_a_low_open_file_limit() {
+    let t = Tmp::new();
+    for (limit, level) in [(1024, "advice"), (4096, "info")] {
+        let mut human = doctor(&t, &[]);
+        set_child_nofile_limit(&mut human, limit);
+        let human = human.run().unwrap();
+        assert_output_ok(&human);
+        let text = String::from_utf8(human.stdout).unwrap();
+        for part in [
+            format!("Open files      {limit} (hard limit {limit})"),
+            format!("{level}: syq can open "),
+            "ulimit -Sn N".into(),
+            "/etc/security/limits.conf".into(),
+            "LimitNOFILE=".into(),
+            "--ulimit nofile=".into(),
+        ] {
+            assert!(text.contains(&part), "{part}: {text}");
+        }
+    }
+}

@@ -259,12 +259,30 @@ impl Report {
             note("advice", "Nothing accepts connections on the SSH agent socket SSH_AUTH_SOCK names. Inside tmux, syq uses the session's current agent; to fix the shell, run eval \"$(tmux show-environment -s SSH_AUTH_SOCK)\"".into());
         }
         if let Limit::Count(count) = self.open_files.soft {
-            if count < 4096 {
+            if count < crate::open_files::PLENTY {
                 let more = match self.open_files.hard {
+                    #[cfg(target_os = "linux")]
+                    Limit::Count(hard) if hard <= count => format!("This is the hard limit, which syq can't raise itself. {}", crate::open_files::HOW_TO_RAISE),
+                    #[cfg(not(target_os = "linux"))]
                     Limit::Count(hard) if hard <= count => "syq already raises its limit to the hard limit, which only an administrator can raise".to_owned(),
-                    hard => format!("the system caps it below the hard limit ({}); an administrator can raise the cap (kern.maxfilesperproc on macOS)", hard.show()),
+                    hard => format!("The system caps it below the hard limit ({}). An administrator can raise the cap (kern.maxfilesperproc on macOS)", hard.show()),
                 };
-                note("advice", format!("syq can keep only {count} files open, which limits how many files a copy works on at once: {more}"));
+                if count < 4096 {
+                    note("advice", format!("syq can open only {count} files at once, so copies use fewer workers and some can fail. {more}"));
+                } else {
+                    note(
+                        "info",
+                        format!(
+                            "syq can open {count} files at once, enough for most copies. {more}"
+                        ),
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((open, most)) = crate::open_files::of_all_programs() {
+            if most < crate::open_files::PLENTY || open > most / 2 {
+                note("advice", format!("All programs on this machine together can have {most} files open, and have {open}. As root, raise fs.file-max with sysctl, and in /etc/sysctl.d to keep it"));
             }
         }
         let temp = self.directory("temp");

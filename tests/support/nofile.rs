@@ -63,3 +63,16 @@ pub fn inherit_only_standard_descriptors(command: &mut Command) {
         });
     }
 }
+
+/// How many files a refused copy says that it needs, beside those already open.
+#[allow(dead_code)]
+pub fn refused_beyond_open(stderr: &str) -> usize {
+    let after = |text| -> usize {
+        let rest = stderr
+            .split(text)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{stderr}"));
+        rest.split(' ').next().unwrap().parse().unwrap()
+    };
+    after("this copy needs about ") - after(" open files, including ")
+}

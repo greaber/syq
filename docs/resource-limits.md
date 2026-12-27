@@ -134,9 +134,9 @@ their parts share the `s3-requests` ceiling, even across two services.
 
 ## When resources are scarce
 
-The open-file limit at either endpoint can reduce the automatic worker
-count. Syq reports when this happens unless you pass `--quiet`.
-On Linux, available memory and visible cgroup v2 limits on memory, processes
+A low [open-file limit](#raise-the-open-file-limit) on either machine can
+reduce the automatic worker count. Syq reports when this happens unless you
+pass `--quiet`. On Linux, available memory and visible cgroup v2 limits on memory, processes
 and threads can also reduce the count.
 
 When memory is tight, automatic filesystem copies can keep less data in
@@ -149,3 +149,36 @@ disk writes can exhaust the receiver's memory allowance even when syq
 itself uses little memory. The copy may pause while writes catch up, even
 with fixed settings. Waiting for writes can delay completion on slow
 storage and doesn't guarantee that data will survive a power failure.
+
+## Raise the open-file limit
+
+Each program has a limit on how many files and connections it can have open.
+If it is low, syq uses fewer workers, and a copy can stop with
+`Too many open files`. `syq doctor` shows the limit on the machine you run it
+on, so check both machines of a copy.
+
+There are two limits. Syq raises the soft limit, often 1024, by itself. You
+only have to act if the hard limit is low too: `ulimit -Hn` shows it. 65536 is
+plenty. On Linux, raise it where it is set:
+
+- **Shell startup file:** `ulimit -n 1024` in a file such as `~/.bashrc`
+  lowers both limits. Remove it, or use `ulimit -Sn 1024`, which leaves the
+  hard limit alone.
+- **Logins:** as root, add this to `/etc/security/limits.conf`. `*` doesn't
+  include root, which needs its own line.
+
+  ```text
+  *     hard  nofile  524288
+  root  hard  nofile  524288
+  ```
+
+- **systemd service:** set `LimitNOFILE=1024:524288` in the `[Service]` section
+  of the unit.
+- **Container:** start it with `--ulimit nofile=1024:524288`.
+
+Then log in again, or restart the service or container. A running `tmux` or
+`screen` keeps the old limit.
+
+Linux can also limit how many files all programs together have open. If that
+is the problem, the error says `Too many open files in system`. As root, raise
+`fs.file-max` with `sysctl`.

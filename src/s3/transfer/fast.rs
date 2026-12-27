@@ -553,7 +553,13 @@ impl Engine {
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
-                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it or increase the open-file limit");
+                // No copy has more of them than this, whatever the limit.
+                let or = if capacity < tuning::small_object_room(0) {
+                    ", or raise the open-file limit (`syq doctor` says how)"
+                } else {
+                    ""
+                };
+                bail!("s3-objects exceeds the available small-upload capacity{when} ({capacity}); lower it{or}");
             }
         }
         // Count whole chunks, including a short last one. A streamed file

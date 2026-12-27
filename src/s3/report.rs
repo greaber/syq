@@ -653,6 +653,7 @@ pub(super) fn explain_error(args: &Args, error: &anyhow::Error) {
             upload_part_copy::UploadPartCopyError,
         },
     };
+    crate::open_files::explain(error);
     let options = args.storage.options.as_ref().unwrap();
     if let Some(ObjectAtPrefix(key)) = error.downcast_ref::<ObjectAtPrefix>() {
         if let Some(split) = separate_key(options, key) {

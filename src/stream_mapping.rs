@@ -62,6 +62,7 @@ pub(crate) fn run(args: Args) -> Result<i32> {
     let code = if let Err(error) = &outcome {
         writer.emit_error_classified(&format!("{error:#}"), None, None);
         crate::output::diagnostic!("syq: {error:#}");
+        crate::open_files::explain(error);
         totals.0.errors += 1;
         1
     } else if totals.0.errors != 0 {

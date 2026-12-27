@@ -248,8 +248,23 @@ pub fn require_source_descriptor_capacity(
         independent_workers,
     )?;
     if required as u128 > limit.rlim_cur as u128 {
+        // Only name what would be enough.
+        let fits = |roots, shared, independent| {
+            source_descriptor_requirement(current_open, roots, shared, independent)
+                .is_ok_and(|required| required as u128 <= limit.rlim_cur as u128)
+        };
+        let fewer = match (
+            fits(1, shared_workers, independent_workers),
+            fits(root_count, 0, 0),
+        ) {
+            (true, true) => "name fewer sources, set fewer workers, or ",
+            (true, false) => "name fewer sources, or ",
+            (false, true) => "set fewer workers, or ",
+            (false, false) if fits(1, 0, 0) => "name fewer sources and set fewer workers, or ",
+            (false, false) => "",
+        };
         bail!(
-            "source setup needs about {required} open-file slots ({current_open} currently open) for {root_count} roots, {shared_workers} shared workers, and {independent_workers} independent workers, but this endpoint permits {}; reduce the number of source selectors or use a smaller performance-tuning workers value",
+            "this copy needs about {required} open files, including {current_open} that are open already, but the limit is {}; {fewer}raise that limit (`syq doctor` on the machine that has it says how)",
             limit.rlim_cur
         );
     }
