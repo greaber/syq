@@ -281,7 +281,7 @@ syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | Argument / option | Meaning |
 |---|---|
 | `--results <FILE>` | Write NDJSON results to a new FILE, even in a dry run. Existing files are refused. --results=- creates a file named "-". For a separate stream, use --results-fd |
-| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream. With a local source or destination, syq refuses files with multiple hard links |
+| `--results-fd <FD>` | Write NDJSON results to an open descriptor. Use 1 for stdout (messages go to stderr) or a descriptor above 2 for a separate stream. With a local source or destination, syq refuses results files with multiple hard links |
 | `-n, --dry-run` | Preview without changing files; remote setup may still install syq, and requested results files are still written |
 | `-v, --verbose...` | List files with -v; show connection details with -vv |
 | `-q, --quiet` | Suppress non-error messages |

@@ -359,18 +359,24 @@ def linked_results(s3):
     os.link(log, alias)
     OBJECTS['key'] = b'data'
     source = ['--from', 's3://bucket', '--src-non-dir', 'key']
+    destination = ['--to', 's3://bucket']
     with log.open('ab') as output:
         def move(*args):
-            return subprocess.run([SYQ, 'mv', *s3, *source, *args, '--as', 'saved', '--results-fd=1'],
+            return subprocess.run([SYQ, 'mv', *s3, *args, '--as', 'saved', '--results-fd=1'],
                                   stdout=output, stderr=subprocess.PIPE, timeout=30, cwd=TEMP, env=ENV)
 
-        # A local destination needs the check even when the source is remote.
-        local = move()
-        assert local.returncode == 1 and not alias.read_bytes(), local.stderr
+        # Either local endpoint needs the check.
+        original = Path(TEMP, 'original')
+        original.write_bytes(b'local')
+        upload = move('original', *destination)
+        assert upload.returncode == 1 and not alias.read_bytes(), upload.stderr
+        assert original.read_bytes() == b'local' and 'saved' not in OBJECTS
+        download = move(*source)
+        assert download.returncode == 1 and not alias.read_bytes(), download.stderr
         assert OBJECTS['key'] == b'data' and not Path(TEMP, 'saved').exists()
 
         # Between two remote endpoints the local log cannot be part of the move.
-        remote = move('--to', 's3://bucket')
+        remote = move(*source, *destination)
         assert remote.returncode == 0, remote.stderr
     assert json.loads(alias.read_bytes().splitlines()[-1])['entries_removed'] == 1
     assert 'key' not in OBJECTS and OBJECTS['saved'] == b'data'
