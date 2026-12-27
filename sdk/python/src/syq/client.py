@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import os
 import selectors
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -36,6 +39,7 @@ from .errors import (
 from .models import (
     AutomationEvent,
     CpResult,
+    MvResult,
     FindEntry,
     IgnoreFrom,
     MappingEntry,
@@ -776,6 +780,75 @@ def _append_snapshot_arguments(
         argv.append("--dedupe")
 
 
+@contextmanager
+def _move_results_check(argv: list[Argument], results: BinaryIO | None) -> Iterator[tuple[int, ...]]:
+    """Let mv apply its native overlap checks to a file behind the SDK pipe."""
+    try:
+        fd = results.fileno() if results is not None else None
+    except (AttributeError, io.UnsupportedOperation):
+        fd = None
+    if fd is None or not stat.S_ISREG(os.fstat(fd).st_mode):
+        yield ()
+        return
+    # Keep the caller's fd untouched, even if it is one of the standard
+    # streams. The child checks the duplicate and sets close-on-exec.
+    guard = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    try:
+        argv.insert(1, f"--sdk-results-fd={guard}")
+        yield (guard,)
+    finally:
+        os.close(guard)
+
+
+def _move_arguments(
+    sources: tuple[PathArgument, ...],
+    *,
+    if_exists: str | None,
+    s3_endpoint: str | None,
+    s3_region: str | None,
+    s3_profile: str | None,
+    s3_header: Iterable[str] | None,
+    s3_retries: int | None,
+    s3_write_header: Iterable[str] | None,
+    s3_directory_markers: str | None,
+    auth_from: str | None,
+    coordinate_at: str | None,
+    rsh: str | None,
+    pscope: PathArgument | None,
+    syq_path: str | os.PathLike[str] | None,
+    no_bootstrap: bool,
+    no_tcp_encryption: bool,
+    no_tcp: bool,
+    no_udp: bool,
+    tcp_ports: str | None,
+    tcp_congestion: str | None,
+    peer_auth: str | None,
+    **copy_options,
+) -> list[Argument]:
+    if if_exists is not None and if_exists not in {"error-if-different", "error", "update"}:
+        raise SyqInvocationError("mv if_exists must be error-if-different, error, or update")
+    if s3_directory_markers == "none":
+        raise SyqInvocationError("mv must preserve empty directories")
+    argv, source_count, _ = _copy_arguments(
+        "mv", sources, if_exists=if_exists, prune=False, only_existing=False,
+        ignore=None, ignore_from=None, max_delete=None, **copy_options,
+    )
+    if not source_count:
+        raise SyqInvocationError("syq mv needs a source selector")
+    _s3_arguments(argv, s3_endpoint, s3_region, s3_profile, s3_header, s3_retries)
+    _s3_write_arguments(argv, s3_write_header, s3_directory_markers)
+    if auth_from is not None:
+        argv.extend(("--auth-from", _text_arg(auth_from, label="auth_from")))
+    _append_remote_arguments(
+        argv, data_via=(), link=(),
+        coordinate_at=coordinate_at, rsh=rsh, pscope=pscope, syq_path=syq_path,
+        no_bootstrap=no_bootstrap, no_tcp_encryption=no_tcp_encryption, no_tcp=no_tcp,
+        no_udp=no_udp, tcp_ports=tcp_ports, tcp_congestion=tcp_congestion,
+        peer_auth=peer_auth,
+    )
+    return argv
+
+
 def _copy_arguments(
     command: str,
     sources: tuple[PathArgument, ...],
@@ -922,9 +995,8 @@ def _copy_arguments(
         raise SyqInvocationError("if_exists must be error-if-different, error, keep, update, or update-if-older")
     if only_existing and (into_new is not None or as_new is not None):
         raise SyqInvocationError("only_existing conflicts with into_new and as_new")
-    if command == "cp":
-        if if_exists is not None:
-            argv.append(f"--if-exists={if_exists}")
+    if command in {"cp", "mv"} and if_exists is not None:
+        argv.append(f"--if-exists={if_exists}")
     if only_existing:
         argv.append("--only-existing")
     if no_compress:
@@ -1547,6 +1619,7 @@ class Client:
         timeout: Timeout,
         check: bool,
         callbacks: Callbacks | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> OperationSummary:
         if callbacks is not None:
             argv = [*argv, f"--stream-mapping-fd={callbacks.child.fileno()}"]
@@ -1558,7 +1631,7 @@ class Client:
             cwd=self.process_cwd,
             env=self.env,
             timeout=resolve_timeout(timeout, self.timeout),
-            pass_fds=() if callbacks is None else (callbacks.child.fileno(),),
+            pass_fds=pass_fds if callbacks is None else (callbacks.child.fileno(),),
         )
         if callbacks is not None:
             callbacks.attach(process._process)
@@ -1826,6 +1899,96 @@ class Client:
             finally:
                 if callbacks is not None:
                     callbacks.close(abort=False)
+
+    def mv(
+        self,
+        *sources: PathArgument,
+        src: Selector | None = None,
+        srcs_in: Selector | None = None,
+        src_non_dir: Selector | None = None,
+        src_dir: Selector | None = None,
+        from_: str | None = None,
+        cwd: PathArgument | None = None,
+        root: PathArgument | None = None,
+        follow: bool = False,
+        follow_src: bool = False,
+        follow_dst: bool = False,
+        to: str | None = None,
+        into: PathArgument | None = None,
+        into_new: PathArgument | None = None,
+        into_existing: PathArgument | None = None,
+        as_: PathArgument | None = None,
+        as_new: PathArgument | None = None,
+        as_existing: PathArgument | None = None,
+        results: BinaryIO | None = None,
+        widen_dirs: str | None = None,
+        dry_run: bool = False,
+        compare: str | None = None,
+        hash_or_copy: bool = False,
+        integrity_checking: str | None = None,
+        if_exists: str | None = None,
+        no_compress: bool = False,
+        resource_limits: str | None = None,
+        performance_tuning: str | None = None,
+        transfer_strategy: str | None = None,
+        s3_endpoint: str | None = None,
+        s3_region: str | None = None,
+        s3_profile: str | None = None,
+        s3_header: Iterable[str] | None = None,
+        s3_retries: int | None = None,
+        s3_write_header: Iterable[str] | None = None,
+        s3_directory_markers: str | None = None,
+        auth_from: str | None = None,
+        coordinate_at: str | None = None,
+        rsh: str | None = None,
+        pscope: PathArgument | None = None,
+        syq_path: str | os.PathLike[str] | None = None,
+        no_bootstrap: bool = False,
+        no_tcp_encryption: bool = False,
+        no_tcp: bool = False,
+        no_udp: bool = False,
+        tcp_ports: str | None = None,
+        tcp_congestion: str | None = None,
+        peer_auth: str | None = None,
+        receiver_max_entries: int | None = None,
+        receiver_max_bytes: str | int | None = None,
+        copy_metadata: str | Iterable[str] | None = None,
+        open_noatime: bool = False,
+        sparse: bool = False,
+        in_place: str | None = None,
+        on_event: Callable[[AutomationEvent], object] | None = None,
+        timeout: Timeout = CLIENT_DEFAULT,
+        check: bool = True,
+    ) -> MvResult:
+        """Move selected sources and report rename, copy and removal outcomes."""
+        argv = _move_arguments(
+            sources,
+            src=src, srcs_in=srcs_in, src_non_dir=src_non_dir, src_dir=src_dir, from_=from_,
+            cwd=cwd, root=root, follow=follow, follow_src=follow_src, follow_dst=follow_dst,
+            to=to, into=into, into_new=into_new, into_existing=into_existing, as_=as_,
+            as_new=as_new, as_existing=as_existing, widen_dirs=widen_dirs, dry_run=dry_run,
+            compare=compare, hash_or_copy=hash_or_copy, integrity_checking=integrity_checking,
+            if_exists=if_exists, no_compress=no_compress, resource_limits=resource_limits,
+            performance_tuning=performance_tuning, transfer_strategy=transfer_strategy,
+            s3_endpoint=s3_endpoint, s3_region=s3_region, s3_profile=s3_profile,
+            s3_header=s3_header, s3_retries=s3_retries, s3_write_header=s3_write_header,
+            s3_directory_markers=s3_directory_markers, auth_from=auth_from,
+            coordinate_at=coordinate_at, rsh=rsh, pscope=pscope, syq_path=syq_path,
+            no_bootstrap=no_bootstrap, no_tcp_encryption=no_tcp_encryption, no_tcp=no_tcp,
+            no_udp=no_udp, tcp_ports=tcp_ports, tcp_congestion=tcp_congestion,
+            peer_auth=peer_auth, receiver_max_entries=receiver_max_entries,
+            receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
+            open_noatime=open_noatime, sparse=sparse, in_place=in_place,
+        )
+        results = _prepare_results_file(results)
+        with _move_results_check(argv, results) as pass_fds:
+            result = self._typed(
+                argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
+                selectors_total=None, on_event=on_event, results=results, timeout=timeout,
+                check=check, pass_fds=pass_fds,
+            )
+        assert isinstance(result, MvResult)
+        return result
 
     def rm(
         self,

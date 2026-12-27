@@ -103,9 +103,38 @@ fn child(arguments: Vec<OsString>, inherit: Vec<RawFd>) -> io::Result<Command> {
 }
 
 pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
+    // The SDK validates the stream from our pipe before writing to its
+    // caller's file. Check that file too, before emitting even the run record.
+    // Consume this private prefix here so neither child sees the descriptor
+    // or its argument, even when we rebuild the selectors for a mixed move.
+    let mut argv = argv;
+    let sink = if let Some(value) = argv
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix("--sdk-results-fd="))
+    {
+        let fd: crate::cli::InputFd = value
+            .parse()
+            .map_err(|message: &str| Usage(message.into()))?;
+        if fd.0 < 3 {
+            bail!("expected a separate SDK results descriptor");
+        }
+        fd.inherit(false)?;
+        argv = &argv[1..];
+        Some(fd)
+    } else {
+        None
+    };
     let request = crate::cli::mv::parse(argv).map_err(usage)?;
     let copy = &request.copy;
     check_same_endpoint(copy).map_err(usage)?;
+    if let Some(sink) = sink {
+        if !matches!(copy.output.results, Some(crate::cli::ResultsTarget::Descriptor(fd)) if fd != sink.0)
+        {
+            bail!("SDK results require a separate results pipe");
+        }
+        check_results_file(copy, &sink.reader()?)?;
+    }
     let mut report = Report::start(copy)?;
     let result = execute(argv, &request, &mut report);
     report.finish(&result);
