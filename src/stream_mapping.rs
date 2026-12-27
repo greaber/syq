@@ -149,8 +149,6 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             .min(manifest.callbacks.len());
         let resources = copy::session::Resources::for_entries(args, live);
         let result = (|| {
-            // Containers are checked before either phase. Per-entry placement then
-            // addresses its final path, without repeating a container's -new test.
             runtime.block_on(sessions.prepare(
                 args,
                 &manifest,
@@ -159,6 +157,16 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 resources.clone(),
                 slots.is_some() && channel.pipeline,
             ))?;
+            let destination = args.native.locations.last().unwrap();
+            let file_upload =
+                !stored(destination) && manifest.callbacks.iter().any(|e| e.dst.path().is_some());
+            // In a mixed mapping the ordinary copy checks the container first,
+            // even if the callbacks will run one at a time.
+            // Use the callback session's one check at the phase boundary so
+            // even a new directory is pinned before any callback can run.
+            if file_upload && manifest.paths.entries.is_empty() {
+                sessions.check_directory(args, None)?;
+            }
             runtime.block_on(sessions.prepare_storage(
                 args,
                 &manifest.callbacks,
@@ -169,7 +177,17 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     runtime.block_on(authorization.finish())?;
                 }
             } else {
-                run_pathname_phase(args, manifest.paths, &manifest.callbacks, &writer, totals)?;
+                let expected = run_pathname_phase(
+                    args,
+                    manifest.paths,
+                    &manifest.callbacks,
+                    &writer,
+                    totals,
+                    file_upload,
+                )?;
+                if file_upload {
+                    sessions.check_directory(args, expected)?;
+                }
             }
             let callbacks = Callbacks {
                 channel: &channel,
@@ -207,11 +225,14 @@ fn run_pathname_phase(
     callbacks: &[Entry],
     writer: &Arc<ResultsWriter>,
     totals: &mut Totals,
-) -> Result<()> {
+    file_upload: bool,
+) -> Result<Option<(u64, u64)>> {
     let mut ordinary = args.clone();
     ordinary.streams.mapping_fd = None;
-    let callback_paths = callbacks.iter().any(|e| e.dst.path().is_some());
-    if callback_paths {
+    let directory = file_upload.then(|| Arc::new(std::sync::OnceLock::new()));
+    ordinary.streams.pathname_directory = directory.clone();
+    // Only storage containers have already been checked by Sessions::prepare.
+    if !file_upload && callbacks.iter().any(|e| e.dst.path().is_some()) {
         ordinary.native.target_existence = Existence::Any;
     }
     if let Some(s3) = ordinary.storage.options.as_mut() {
@@ -244,7 +265,7 @@ fn run_pathname_phase(
         code == 0 || code == 23,
         "pathname phase failed with exit status {code}"
     );
-    Ok(())
+    Ok(directory.and_then(|slot| slot.get().copied()))
 }
 
 /// What the callback entries share.
@@ -665,44 +686,49 @@ impl Sessions {
                 slot.insert(session);
             }
         }
-        if manifest.callbacks.iter().any(|e| e.dst.path().is_some()) {
+        if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
                 session
                     .check_container(&destination.path, args.native.target_existence)
                     .await?;
-            } else {
-                let session = self.files[&identity(destination)].clone();
-                let path = destination.path.clone();
-                let existence = args.native.target_existence;
-                let follow = args.follows_native_destination_paths();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let response = crate::conn::ok(
-                        session.call(crate::proto::Request::CheckOperatorDirectory {
-                            path,
-                            allow_missing: existence != Existence::Existing,
-                            symlink_policy: if follow {
-                                crate::proto::OperatorSymlinkPolicy::FollowAll
-                            } else {
-                                crate::proto::OperatorSymlinkPolicy::Refuse
-                            },
-                            require_search: false,
-                        })?,
-                        "mapping destination container",
-                    )?;
-                    let crate::proto::Response::DirectorySelection(anchor) = response else {
-                        bail!("unexpected destination container response");
-                    };
-                    ensure!(
-                        existence != Existence::New || anchor.is_none(),
-                        "destination container already exists"
-                    );
-                    Ok(())
-                })
-                .await??;
             }
         }
         Ok(())
     }
+    fn check_directory(&self, args: &Args, expected: Option<(u64, u64)>) -> Result<()> {
+        let destination = args.native.locations.last().unwrap();
+        let session = &self.files[&identity(destination)];
+        let existence = args.native.target_existence;
+        let response = crate::conn::ok(
+            session.call(crate::proto::Request::CheckOperatorDirectory {
+                path: destination.path.clone(),
+                allow_missing: expected.is_none() && existence != Existence::Existing,
+                symlink_policy: if args.follows_native_destination_paths() {
+                    crate::proto::OperatorSymlinkPolicy::FollowAll
+                } else {
+                    crate::proto::OperatorSymlinkPolicy::Refuse
+                },
+                require_search: false,
+            })?,
+            "mapping destination container",
+        )?;
+        let crate::proto::Response::DirectorySelection(anchor) = response else {
+            bail!("unexpected destination container response");
+        };
+        if let Some(expected) = expected {
+            ensure!(
+                anchor.map(|d| (d.dev, d.ino)) == Some(expected),
+                "mapping destination directory changed during the copy"
+            );
+        } else {
+            ensure!(
+                existence != Existence::New || anchor.is_none(),
+                "destination container already exists"
+            );
+        }
+        Ok(())
+    }
+
     async fn prepare_storage(&self, args: &Args, entries: &[Entry], pipeline: bool) -> Result<()> {
         if args.storage.authorization.is_none() {
             return Ok(());
@@ -828,7 +854,8 @@ impl Sessions {
                 .or(args.native.source_cwd.as_deref())
         };
         let mut location = location.clone();
-        location.path = if !upload && args.native.source_root.is_some() {
+        let in_mapping = upload && payload.batched() && !stored(&location);
+        location.path = if in_mapping || (!upload && args.native.source_root.is_some()) {
             path.to_vec()
         } else {
             join(base.unwrap_or(b"."), path)
@@ -873,7 +900,15 @@ impl Sessions {
                 args.follows_native_source_paths()
             },
             root: (!upload).then(|| args.native.source_root.clone()).flatten(),
-            placement: Default::default(),
+            placement: copy::StreamPlacement {
+                in_mapping,
+                existence: if in_mapping {
+                    args.native.target_existence
+                } else {
+                    Existence::Any
+                },
+                ..Default::default()
+            },
         };
         if payload.batched() {
             return Box::pin(copy::batch::execute(
@@ -910,6 +945,33 @@ fn join(base: &[u8], path: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_for_the_pathname_directory_cannot_receive_callbacks() {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("new");
+        let args = Args::parse_args(&[
+            "cp".into(),
+            "source".into(),
+            "--into-new".into(),
+            path.clone().into_os_string(),
+        ])
+        .unwrap();
+        let destination = args.native.locations.last().unwrap();
+        let mut sessions = Sessions::default();
+        sessions.files.insert(
+            identity(destination),
+            copy::session::Session::connect(&args, destination).unwrap(),
+        );
+        fs::create_dir(&path).unwrap();
+        let original = fs::metadata(&path).unwrap();
+        let expected = Some((original.dev(), original.ino()));
+        sessions.check_directory(&args, expected).unwrap();
+        fs::rename(&path, tmp.path().join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(sessions.check_directory(&args, expected).is_err());
+    }
 
     #[test]
     fn only_streams_in_progress_hold_files_and_other_entries_hold_more() {

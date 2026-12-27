@@ -3374,8 +3374,19 @@ pub fn run(mut args: Args) -> Result<i32> {
     // its pathname phase, records a fatal failure there itself.
     let records_failure = args.output.results_override.is_none();
     let advice = rerun_advice(&args);
-    let mut outcome =
-        handoff.and_then(|()| run_transfer(args, Arc::clone(&progress), &mut history_details));
+    let pathname_directory = args.streams.pathname_directory.clone();
+    let destination_anchor = DestinationAnchorSlot::default();
+    let mut outcome = handoff.and_then(|()| {
+        run_transfer(
+            args,
+            Arc::clone(&progress),
+            &mut history_details,
+            destination_anchor.clone(),
+        )
+    });
+    if let (Some(directory), Some(anchor)) = (pathname_directory, destination_anchor.get()) {
+        let _ = directory.set((anchor.dev, anchor.ino));
+    }
     let unfinished = |server: &str| {
         format!("the connection to {server} was lost before the copy was finished. {advice}")
     };
@@ -3850,6 +3861,7 @@ fn run_transfer(
     args: Args,
     progress: Arc<Progress>,
     history_details: &mut Option<serde_json::Value>,
+    destination_anchor: DestinationAnchorSlot,
 ) -> Result<i32> {
     let setup = progress.clock.setup.begin();
     // Post-parse validation lives inside the wrapper's error coverage, so
@@ -4616,7 +4628,6 @@ fn run_transfer(
         // `Args::automatic_worker_limit`); fixed counts stay within it.
         gate.set_connection_allowance(maximum_workers);
     }
-    let destination_anchor: DestinationAnchorSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let source_roots: SourceRootsSlot = std::sync::Arc::new(std::sync::OnceLock::new());
     let destination_anchor_required = args.receiver.restricted_grant.is_none();
     let workers: Arc<Mutex<Vec<std::thread::JoinHandle<Result<()>>>>> =
@@ -5468,6 +5479,18 @@ fn run_transfer(
     // (lexically only; symlinks stay the self-copy guard's business) keeps
     // `dst`, `dst/`, `dst/.` and `dst//` from producing keys that disagree.
     let operator_dst_root = clean_root(&dst.path);
+    // A final ".." always names a parent. Reject it in planning too, so
+    // previews and copies that need no writes agree with exclusive mkdir.
+    if args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && (operator_dst_root == b".." || operator_dst_root.ends_with(b"/.."))
+    {
+        return Err(new_target_exists(&display_plan_target(
+            dst,
+            &operator_dst_root,
+            &args,
+        )));
+    }
     // Only exact placement onto bare `~` needs the receiver's canonical
     // spelling: it names HOME rather than a literal leaf. Other placements
     // keep the operator's spelling; registration handles their path policy.

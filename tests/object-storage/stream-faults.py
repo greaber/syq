@@ -375,6 +375,18 @@ with tempfile.TemporaryDirectory(prefix='syq-stream-') as temp, Server(('127.0.0
                             from_='s3://bucket', stream_concurrency=4, **options)
             assert values == [DATA] * 4, [len(v) for v in values]
             assert result.bytes_transferred == len(DATA) * 4
+            # The ordinary download creates this directory. The callback
+            # session must recognize it as belonging to this copy.
+            destination = Path(temp) / 'new-download'
+            result = sdk.cp(mapping=[
+                syq.MappingEntry('object', 'ordinary', kind='file'),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b'first')), 'first'),
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(b'second')), 'second'),
+            ], from_='s3://bucket', into_new=destination, **options)
+            assert result.files_transferred == 3, result
+            assert (destination / 'ordinary').read_bytes() == DATA
+            assert (destination / 'first').read_bytes() == b'first'
+            assert (destination / 'second').read_bytes() == b'second'
             before = STATE['aborts']
             result = sdk.cp(mapping=[syq.MappingEntry(syq.StreamSource(produce), 'object', expected_hash=syq.Hash('sha256', '0' * 64))],
                             to='s3://bucket', into='.', check=False, **options)
