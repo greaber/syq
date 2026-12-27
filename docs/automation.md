@@ -195,13 +195,20 @@ if the command also reported a copy error.
 
 ### `operation_result`
 
-An outcome for a completed copy change or a failed mapping entry.
+An outcome for a completed copy change or a failed mapping entry. An S3 copy
+preview can also report `disposition: "failed"` for an individual entry, for
+example if syq cannot inspect its destination or finds a directory where a
+file would go. Planned changes appear in `trace` records.
+
+An error that stops the whole preview can occur before syq checks individual
+entries. Check the terminal `result` even if there are no `operation_result`
+records.
 
 | Field | Meaning |
 |---|---|
 | `action` | `transfer_file`, `create_directory`, `create_symlink`, `create_special`, or `delete` |
 | `dst` | Path relative to the destination container |
-| `src` | Mapping source path, where available; absent for ordinary copies and deletions |
+| `src` | Source path when available for mapping entries and S3 copies, including failed previews. Absent for deletions. |
 | `kind` | `file`, `dir`, `symlink`, or `special`, when known |
 | `disposition` | `succeeded`, `failed`, or `blocked` |
 | `bytes`, `attempts` | Optional transfer information |

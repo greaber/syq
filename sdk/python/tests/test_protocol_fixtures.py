@@ -13,6 +13,25 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests/fixtures/automation"
 
 @unittest.skipUnless(FIXTURES.is_dir(), "repository automation fixtures unavailable")
 class AutomationFixtureTests(unittest.TestCase):
+    def test_copy_preview_accepts_only_failed_operations_and_cannot_hide_them(self) -> None:
+        run, *_, result = [
+            json.loads(line) for line in (FIXTURES / "dry-run.ndjson").read_bytes().splitlines()
+        ]
+        operation = json.loads((FIXTURES / "success.ndjson").read_bytes().splitlines()[1])
+        for disposition in ("succeeded", "blocked"):
+            with self.subTest(disposition=disposition):
+                decoder = AutomationDecoder(dry_run=True, mapping=True)
+                decoder.feed(json.dumps(run).encode())
+                with self.assertRaises(syq.SyqProtocolError):
+                    decoder.feed(json.dumps(operation | {"disposition": disposition}).encode())
+
+        decoder = AutomationDecoder(dry_run=True, mapping=True)
+        decoder.feed(json.dumps(run).encode())
+        event = decoder.feed(json.dumps(operation | {"disposition": "failed"}).encode())
+        self.assertIs(event.disposition, syq.Disposition.FAILED)
+        with self.assertRaises(syq.SyqProtocolError):
+            decoder.feed(json.dumps(result | {"seq": 2}).encode())
+
     def test_conditional_ownership_is_visible_on_preview_traces(self) -> None:
         run = json.loads((FIXTURES / "refused.ndjson").read_bytes().splitlines()[0])
         run.update(dry_run=True, prune=False)

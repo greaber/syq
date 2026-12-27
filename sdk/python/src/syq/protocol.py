@@ -392,12 +392,12 @@ class AutomationDecoder:
         self.stream_entries = stream_entries
         self.stream_outcomes: set[int] = set()
         self.schema_version = 5 if stream_entries is not None else SCHEMA_VERSION
+        self._copy_failed = False
         if mode == "mv":
             self.schema_version = 6
             self._renames = dict.fromkeys(RenameDisposition, 0)
             self._kept = 0
             self._copy_records = False
-            self._copy_failed = False
             self._phase_errors: set[MovePhase] = set()
         self.expected_mode = mode
         self.expected_prune = prune
@@ -598,8 +598,6 @@ class AutomationDecoder:
                 if record.get("action") == OperationAction.DELETE:
                     raise SyqProtocolError("mv cannot prune the destination")
                 self._copy_records = True
-                if record_type == "operation_result" and record.get("disposition") != Disposition.SUCCEEDED:
-                    self._copy_failed = True
             if record_type == "rename_result":
                 disposition = _enum(record, "disposition", RenameDisposition)
                 replaces = _optional_boolean(record, "replaces")
@@ -697,10 +695,12 @@ class AutomationDecoder:
                 )
             disposition = _enum(record, "disposition", Disposition)
             # A destination inspection can fail during the copy preview.
-            if self.run.dry_run and not (self.run.mode == "mv" and disposition is Disposition.FAILED):
+            if self.run.dry_run and disposition is not Disposition.FAILED:
                 raise SyqProtocolError(
-                    "a dry-run automation stream contains an operation result"
+                    "a dry-run operation result must report a failure"
                 )
+            if disposition is not Disposition.SUCCEEDED:
+                self._copy_failed = True
             return OperationResult(
                 **common,
                 action=_enum(record, "action", OperationAction),
@@ -997,6 +997,8 @@ class AutomationDecoder:
                 raise SyqProtocolError(
                     "a cp terminal result may not contain an rm mode field"
                 )
+            if dry_run and self._copy_failed and status is OperationStatus.SUCCESS:
+                raise SyqProtocolError("a successful cp preview contains failed operations")
             deletion_values = tuple(
                 _optional_integer(record, field)
                 for field in (
