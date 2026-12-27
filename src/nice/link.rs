@@ -156,6 +156,7 @@ struct Writer<W> {
     output: Arc<Mutex<Option<W>>>,
     link: Arc<Link>,
     sent: u64,
+    overhead: usize,
 }
 
 // Serialize whole frames, and never write again after a partial frame.
@@ -179,9 +180,9 @@ impl<W: Write> Write for Writer<W> {
         }
         let bytes = self
             .link
-            .wait(data.len().min(RECORD_MAX - HEADER) + HEADER)?;
+            .wait(data.len().min(RECORD_MAX - HEADER) + HEADER + self.overhead)?;
         // can_slow guarantees even the smallest budget chunk fits a header.
-        let n = bytes - HEADER;
+        let n = bytes - HEADER - self.overhead;
         let mark = if self.link.ask(self.sent) { ASK } else { 0 };
         send(&self.output, mark | n as u32, &data[..n])?;
         self.sent += bytes as u64;
@@ -200,10 +201,13 @@ pub(crate) fn pace<R: Read, W: Write + Send + 'static>(
     nice: u8,
     limit: u64,
     peer: Option<IpAddr>,
+    transport_header: usize,
 ) -> io::Result<(impl Read, impl Write)> {
     if !(1..=100).contains(&nice) || !can_slow(limit) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    // send() makes two writes, one each for the header and body.
+    let overhead = transport_header * 2;
     let limit = (limit > 0).then_some(limit);
     let budget = Budget::new(limit.unwrap_or(u64::MAX));
     budget.start_gently();
@@ -232,7 +236,9 @@ pub(crate) fn pace<R: Read, W: Write + Send + 'static>(
                 let Some(output) = writer.upgrade() else {
                     break;
                 };
-                if sender.wait(REPLY).is_err() || send(&output, 0, &at.to_le_bytes()).is_err() {
+                if sender.wait(REPLY + overhead).is_err()
+                    || send(&output, 0, &at.to_le_bytes()).is_err()
+                {
                     break;
                 }
             }
@@ -248,6 +254,7 @@ pub(crate) fn pace<R: Read, W: Write + Send + 'static>(
             output,
             link,
             sent: 0,
+            overhead,
         },
     ))
 }
@@ -272,7 +279,7 @@ mod tests {
             let timeout = Some(Duration::from_secs(10));
             socket.set_read_timeout(timeout).unwrap();
             socket.set_write_timeout(timeout).unwrap();
-            pace(socket.try_clone().unwrap(), socket, 100, 0, None).unwrap()
+            pace(socket.try_clone().unwrap(), socket, 100, 0, None, 0).unwrap()
         };
         let (mut from_right, mut to_right) = connect(left);
         let (mut from_left, mut to_left) = connect(right);
@@ -299,7 +306,7 @@ mod tests {
             (vec![0; REPLY - 1], UnexpectedEof),
             (vec![2, 0, 0, 0, 1], UnexpectedEof),
         ] {
-            let (mut input, _output) = pace(frame.as_slice(), io::sink(), 100, 0, None).unwrap();
+            let (mut input, _output) = pace(frame.as_slice(), io::sink(), 100, 0, None, 0).unwrap();
             let error = input.read_exact(&mut [0; 2]).unwrap_err();
             assert_eq!(error.kind(), expected);
         }

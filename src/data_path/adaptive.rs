@@ -91,6 +91,7 @@ impl Spare {
             .sockets
             .push(self.tcp.lifetime.sockets[0].try_clone()?);
         if self.policy.sending {
+            pipe.header = 4;
             let stream = pipe.udp_stream().clone();
             pipe.output = Box::new(Sender {
                 udp: pipe.output,

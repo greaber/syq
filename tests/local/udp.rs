@@ -1144,6 +1144,7 @@ fn only_the_automatic_middle_link_compares_udp_with_tcp() {
             .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
             .args([
                 "--no-compress",
+                "--resource-limits=nice=100",
                 "--data-via",
                 "one@127.0.0.1",
                 "--data-via",

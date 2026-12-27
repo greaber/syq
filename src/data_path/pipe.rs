@@ -207,6 +207,8 @@ pub(crate) struct Pipe {
     /// The slowest syq edge, for sizing buffers. Only the two ends of
     /// each individual link pace their writes.
     pub path_rate: u64,
+    // Framing added by the selected transport to each application write.
+    pub(super) header: usize,
     login_deadline: Option<Deadline>,
 }
 
@@ -239,6 +241,7 @@ impl Pipe {
             output: Box::new(output),
             lifetime: Lifetime::default(),
             path_rate: 0,
+            header: 0,
             login_deadline: None,
         }
     }
@@ -313,13 +316,14 @@ impl Pipe {
                 None
             };
             let (input, output) =
-                crate::nice::link::pace(self.input, self.output, nice, rate, peer)?;
+                crate::nice::link::pace(self.input, self.output, nice, rate, peer, self.header)?;
             self.input = Box::new(input);
             self.output = Box::new(output);
         } else if rate != 0 {
             self.output = Box::new(Paced {
                 inner: self.output,
                 budget: BandwidthLimit::new(rate),
+                header: self.header,
             });
         }
         Ok(self)
@@ -429,11 +433,16 @@ fn pump(mut input: impl Read, mut output: impl Write, chunk: usize) -> io::Resul
 struct Paced {
     inner: Output,
     budget: BandwidthLimit,
+    header: usize,
 }
 impl Write for Paced {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(self.budget.request_bytes() as usize);
-        self.budget.wait(n as u64);
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let max = (self.budget.request_bytes() as usize).min(RECORD_MAX);
+        let n = data.len().min(max - self.header);
+        self.budget.wait((n + self.header) as u64);
         self.inner.write_all(&data[..n])?;
         if n < data.len() {
             // Forwarders may coalesce data from several incoming records.
