@@ -333,22 +333,27 @@ pub trait Conn: Send {
     fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
-    /// Start the unfiltered scan of the one source that a request before
-    /// registers, unless it is a directory and the caller `refuses_directory`.
-    /// Once it is registered the caller says which source it is
-    /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. The scan puts the contents that it asks for along with that
-    /// where it is told. A connection that cannot does nothing.
+    /// Start the scans of all sources that a request before registers. Each comes
+    /// with what it has to be: if one is something else, none is scanned. Only a
+    /// single one can be followed. Once they are registered the caller says which
+    /// sources they are (`registered_scans_are_of`) and scans them next, in this
+    /// order, or abandons the connection. The scans put the contents that it asks
+    /// for along with that where it is told. A connection that cannot does nothing.
     fn scan_registered(
         &mut self,
-        _root: &[u8],
+        _roots: Vec<(PathBytes, crate::cli::SourceSelection)>,
         _follow_root: bool,
-        _refuses_directory: bool,
+        _ignore: &[String],
         _contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         Ok(())
     }
-    fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
+    fn registered_scans_are_of(&mut self, _sources: Vec<RegisteredPath>) {}
+    /// Wait until the first of these scans has answered, and return its error if
+    /// that is one.
+    fn await_registered_scan(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Start the scans of these roots, or of the first of them. The caller
     /// scans all of them, in order and in this way, and asks the connection
     /// for nothing else before, unless one fails.
@@ -652,11 +657,18 @@ enum Deferred {
     },
 }
 
-/// The contents of small files that came along with the listing of a source,
-/// by their paths in its registered root (`Request::ScanRegistered`).
+/// The contents of small files that came along with the listing of a source
+/// (`Request::ScanRegistered`).
 pub(crate) type ListedContents = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<PathBytes, crate::proto::SmallBlock>>,
+    std::sync::Mutex<std::collections::HashMap<RegisteredPath, crate::proto::SmallBlock>>,
 >;
+
+/// What the patterns and names of a request for several scans take at most.
+pub(crate) const SCANS_BYTES: usize = 2 << 20;
+
+pub(crate) fn patterns_size(patterns: &[String]) -> usize {
+    patterns.iter().map(|pattern| pattern.len() + 8).sum()
+}
 
 /// A scan requested before the caller asks for it.
 struct QueuedScan {
@@ -667,8 +679,16 @@ struct QueuedScan {
     /// The registration of its source, which it was sent along with, has not
     /// succeeded yet.
     registering: bool,
-    /// Where to put the contents of its files that were asked for.
-    contents: Option<(u32, ListedContents)>,
+}
+
+/// The contents of files that were asked for along with the scans of all sources.
+struct AwaitedContents {
+    /// The most that they may take.
+    bytes: u64,
+    /// Once these are registered.
+    sources: Vec<RegisteredPath>,
+    /// Where they are put.
+    contents: ListedContents,
 }
 
 impl From<ScanRoot> for QueuedScan {
@@ -678,7 +698,6 @@ impl From<ScanRoot> for QueuedScan {
             source,
             follow_root: false,
             registering: false,
-            contents: None,
         }
     }
 }
@@ -691,6 +710,10 @@ struct DeferredReplies {
     /// The patterns of these scans, and whether they report what those left
     /// out.
     scans_ignore: (Vec<String>, bool),
+    /// What can still come along with these.
+    contents: Option<AwaitedContents>,
+    /// The first reply to the first scan, if that was awaited already.
+    scan_reply: Option<ReceivedResponse>,
     capacity: crate::resources::Capacity,
     /// Until the answer to the Hello has been read, if nobody waited for that.
     hello: Option<Unopened>,
@@ -2316,37 +2339,60 @@ impl Conn for RemoteConn {
     }
     fn scan_registered(
         &mut self,
-        root: &[u8],
+        roots: Vec<(PathBytes, crate::cli::SourceSelection)>,
         follow_root: bool,
-        refuses_directory: bool,
+        ignore: &[String],
         contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         let (wanted, contents) = contents.unzip();
-        let bytes = wanted.as_ref().map(|wanted| wanted.bytes);
+        self.deferred.contents = wanted.as_ref().zip(contents).map(|(wanted, contents)| {
+            let (bytes, sources) = (wanted.bytes.into(), Vec::new());
+            AwaitedContents {
+                bytes,
+                sources,
+                contents,
+            }
+        });
         self.send(Request::ScanRegistered {
-            root: root.to_vec(),
+            roots: roots.clone(),
             follow_root,
-            refuses_directory,
+            ignore: ignore.to_vec(),
             contents: wanted,
         })?;
-        self.deferred.scans.push_back(QueuedScan {
-            root: root.to_vec(),
+        let scans = roots.into_iter().map(|(root, _)| QueuedScan {
+            root,
             source: None,
             follow_root,
             registering: true,
-            contents: bytes.zip(contents),
         });
-        self.deferred.scans_ignore = Default::default();
+        self.deferred.scans = scans.collect();
+        self.deferred.scans_ignore = (ignore.to_vec(), false);
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
         Ok(())
     }
-    fn registered_scan_is_of(&mut self, source: &RegisteredPath) {
-        let queued = self.deferred.scans.front_mut();
-        if let Some(scan) = queued.filter(|scan| scan.registering) {
-            scan.source = Some(source.clone());
-            scan.registering = false;
+    fn registered_scans_are_of(&mut self, sources: Vec<RegisteredPath>) {
+        for (scan, source) in self.deferred.scans.iter_mut().zip(&sources) {
+            if std::mem::take(&mut scan.registering) {
+                scan.source = Some(source.clone());
+            }
         }
+        if let Some(contents) = &mut self.deferred.contents {
+            contents.sources = sources;
+        }
+    }
+    fn await_registered_scan(&mut self) -> Result<()> {
+        if self.deferred.scans.is_empty() || self.deferred.scan_reply.is_some() {
+            return Ok(());
+        }
+        let reply = self.receive_response()?;
+        if let Response::Err(error) = reply.value {
+            self.deferred.scans.clear();
+            self.deferred.contents = None;
+            bail!("{}: scan: {error}", self.label);
+        }
+        self.deferred.scan_reply = Some(reply);
+        Ok(())
     }
     /// Ask for them in one request. `scan_ahead` takes each in turn.
     fn queue_scans(
@@ -2360,14 +2406,11 @@ impl Conn for RemoteConn {
             "invalid scan window"
         );
         // Many patterns fill a request by themselves.
-        let mut bytes = ignore
-            .iter()
-            .map(|pattern| pattern.len() + 8)
-            .sum::<usize>();
+        let mut bytes = patterns_size(ignore);
         let fits = |(root, source): &&ScanRoot| {
             let source = source.as_ref().map_or(0, |source| source.relative().len());
             bytes += root.len() + source + 64;
-            bytes <= 2 << 20
+            bytes <= SCANS_BYTES
         };
         roots.truncate(roots.iter().take_while(fits).count());
         // Avoid adding a wait for setup replies.
@@ -2422,7 +2465,6 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        let mut contents = None;
         if let Some(scan) = self.deferred.scans.front() {
             let (patterns, reported) = &self.deferred.scans_ignore;
             anyhow::ensure!(
@@ -2434,7 +2476,7 @@ impl Conn for RemoteConn {
                     && report_ignored == *reported,
                 "scan does not match the queued selection"
             );
-            contents = self.deferred.scans.pop_front().unwrap().contents;
+            self.deferred.scans.pop_front();
         } else {
             self.send(Request::Scan {
                 root: root.to_vec(),
@@ -2454,7 +2496,9 @@ impl Conn for RemoteConn {
         let mut held = VecDeque::new();
         let mut held_bytes = 0;
         loop {
-            let frame = if held.is_empty() {
+            let frame = if let Some(awaited) = self.deferred.scan_reply.take() {
+                Some(Ok(awaited))
+            } else if held.is_empty() {
                 Some(self.receive_response())
             } else if held.len() < crate::scan::AHEAD {
                 // The first blocking receive already settled earlier requests.
@@ -2511,26 +2555,39 @@ impl Conn for RemoteConn {
                 Response::ScanIgnored(v) => ignored(v)?,
                 Response::ScanIgnoredCount(count) => ignored_count = count,
                 Response::ScanWarnAt(w) => warn(w),
-                Response::ScanContents(files) if contents.is_some() && !saw_root => {
-                    let source = source.context("contents of an unregistered source")?;
-                    let (most, contents) = contents.take().unwrap();
-                    let bytes = files.iter().map(|(_, block)| block.bytes_with_attributes());
+                // They come once, before the last scan.
+                Response::ScanContents(files)
+                    if !saw_root
+                        && self.deferred.scans.is_empty()
+                        && self.deferred.contents.is_some() =>
+                {
+                    let awaited = self.deferred.contents.take().unwrap();
+                    let bytes = files.iter().map(|(.., it)| it.bytes_with_attributes());
                     anyhow::ensure!(
-                        bytes.sum::<u64>() <= u64::from(most),
+                        files.len() <= crate::fsops::LISTED_FILES
+                            && bytes.sum::<u64>() <= awaited.bytes,
                         "{}: remote scan sent more contents than it was asked for",
                         self.label
                     );
-                    let files: Vec<_> = files
-                        .into_iter()
-                        .map(|(path, block)| Ok((source.join(&path)?.relative().to_vec(), block)))
-                        .collect::<Result<_>>()?;
-                    contents.lock().unwrap().extend(files);
+                    let file = |(source, path, block): (u32, PathBytes, _)| {
+                        let source = awaited.sources.get(source as usize);
+                        let source = source.context("contents of an unregistered source")?;
+                        Ok((source.join(&path)?, block))
+                    };
+                    let files = files.into_iter().map(file).collect::<Result<Vec<_>>>()?;
+                    awaited.contents.lock().unwrap().extend(files);
                 }
-                Response::ScanDone if saw_root => return Ok(ignored_count),
+                Response::ScanDone if saw_root => {
+                    if self.deferred.scans.is_empty() {
+                        self.deferred.contents = None;
+                    }
+                    return Ok(ignored_count);
+                }
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
                 Response::Err(e) => {
                     // It ends the others that were queued as well.
                     self.deferred.scans.clear();
+                    self.deferred.contents = None;
                     bail!("{}: scan: {e}", self.label)
                 }
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),

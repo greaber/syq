@@ -247,11 +247,16 @@ fn a_named_file_pull_refuses_its_only_source_once_replaced() {
     }
 }
 
-/// The one source of a pull is listed in the round trip that registers it,
-/// unless something else has to come first or can make that needless.
+/// A pull whose scans are requested once its sources are registered, as something
+/// else comes in between.
+#[cfg(debug_assertions)]
+const PACED: [&str; 2] = ["--resource-limits", "bandwidth=1G"];
+
+/// The sources of a pull are listed in the round trip that registers them, unless
+/// something else has to come first.
 #[cfg(debug_assertions)]
 #[test]
-fn a_pull_scans_its_only_source_as_it_registers_it() {
+fn a_pull_scans_its_sources_as_it_registers_them() {
     let tree = &["file", "nested/file"][..];
     for (sources, options, at_once, copied) in [
         (
@@ -292,18 +297,18 @@ fn a_pull_scans_its_only_source_as_it_registers_it() {
             true,
             tree,
         ),
-        (&["src/file", "src/nested"], &["--into", "dst"], false, tree),
-        (&["src/file"], &["--into-new", "dst"], false, &["file"]),
+        (&["src/file", "src/nested"], &["--into", "dst"], true, tree),
+        (&["src/file"], &["--into-new", "dst"], true, &["file"]),
         (
             &["--srcs-in", "src"],
-            &["--into", "dst", "--resource-limits", "bandwidth=1G"],
+            &["--into", "dst", PACED[0], PACED[1]],
             false,
             tree,
         ),
         (
             &["--srcs-in", "src"],
             &["--into", "dst", "--where", "src.size < 1MiB"],
-            false,
+            true,
             tree,
         ),
     ] {
@@ -363,29 +368,6 @@ fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
         let windows = fs::read_to_string(t.path("windows")).unwrap();
         assert_eq!(windows, "registered\n", "{source}");
         assert_eq!(read(&t.path(copied)), b"file", "{source}");
-    }
-}
-
-/// The request that goes along with the registration has no patterns, so a pull
-/// that leaves something out asks once the source is registered.
-#[cfg(debug_assertions)]
-#[test]
-fn a_pull_that_leaves_something_out_scans_its_only_source_afterwards() {
-    for option in ["--exclude=*.tmp", "--syq-ignore=*.tmp", "--max-size=4"] {
-        let t = Tmp::new();
-        write(&t.path("tree/file"), b"file");
-        write(&t.path("tree/other.tmp"), b"other");
-        let out = confinement_remote_command(&t, false)
-            .args(["-rt", option])
-            .arg(format!("fake:{}", t.s("tree")))
-            .arg(t.s("dst/"))
-            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert!(!t.path("windows").exists(), "{option}");
-        assert_eq!(read(&t.path("dst/tree/file")), b"file", "{option}");
-        assert!(!t.path("dst/tree/other.tmp").exists(), "{option}");
     }
 }
 
@@ -535,11 +517,17 @@ echo finished > "$SSH_ENDED"
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {
-    for (listed, filtered) in [(false, false), (true, false), (false, true)] {
+    for (listed, filtered, paced) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
         let t = Tmp::new();
         let mut command = confinement_remote_command(&t, false);
         command
             .arg("-rt")
+            .args(paced.then_some(PACED).into_iter().flatten())
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"));
         let names: Vec<_> = (0..10).map(|i| format!("dir{i}")).collect();
         for name in &names {
@@ -576,14 +564,25 @@ fn pull_scans_queue_only_independent_selected_roots() {
         assert!(!t.path("dst/outside").exists());
         // Nothing is asked about the one that is left out.
         let windows = fs::read_to_string(t.path("windows")).unwrap();
-        assert_eq!(windows, if filtered { "9\n" } else { "10\n" });
+        let expected = match (listed, filtered, paced) {
+            (_, true, _) => "9\n",
+            (true, ..) | (.., true) => "10\n",
+            _ => "registered\n",
+        };
+        assert_eq!(windows, expected);
     }
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
-    for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
+    for (filter, paced) in [
+        ("--min-size=100", false),
+        ("--min-size=100", true),
+        ("--max-size=1", false),
+        ("--max-size=1", true),
+        ("--files-from", false),
+    ] {
         let t = Tmp::new();
         for path in ["one/file", "two/file", "parent/child/file"] {
             write(&t.path(&format!("src/{path}")), b"payload");
@@ -594,6 +593,7 @@ fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
         );
         let mut command = confinement_remote_command(&t, false);
         command.arg("-rt").arg("--dry-run").arg(filter);
+        command.args(paced.then_some(PACED).into_iter().flatten());
         if filter == "--files-from" {
             command
                 .arg(t.s("list"))
@@ -609,7 +609,13 @@ fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
         assert_output_ok(&out);
         // In the list, only these two are independent of every other root.
         let windows = fs::read_to_string(t.path("windows")).unwrap();
-        assert_eq!(windows, "2\n", "{filter}");
+        let listed = filter == "--files-from";
+        let expected = if paced || listed {
+            "2\n"
+        } else {
+            "registered\n"
+        };
+        assert_eq!(windows, expected, "{filter}");
     }
     let t = Tmp::new();
     for path in ["one/file", "two/file"] {
@@ -639,22 +645,28 @@ fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
         .unwrap();
     assert_output_ok(&out);
     let windows = fs::read_to_string(t.path("windows")).unwrap();
-    assert_eq!(windows, "2\n");
+    assert_eq!(windows, "registered\n");
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_do_not_treat_the_remote_home_as_a_sibling() {
-    let t = Tmp::new();
-    write(&t.path("remote-home/child"), b"payload");
-    let out = confinement_remote_command(&t, false)
-        .current_dir(t.path("remote-home"))
-        .args(["-rt", "--dry-run", "fake:~", "fake:child", &t.s("dst/")])
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert!(!t.path("windows").exists());
+    for paced in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("remote-home/child"), b"payload");
+        let out = confinement_remote_command(&t, false)
+            .current_dir(t.path("remote-home"))
+            .args(["-rt", "fake:~", "fake:child", &t.s("dst/")])
+            .args(paced.then_some(PACED).into_iter().flatten())
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).ok();
+        let expected = (!paced).then_some("registered\n");
+        assert_eq!(windows.as_deref(), expected);
+        assert_eq!(read(&t.path("dst/child")), b"payload");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -861,7 +873,7 @@ fn check_partial_pull_list(list: &[u8]) {
 #[cfg(debug_assertions)]
 #[test]
 fn named_file_pulls_scan_together_across_parents() {
-    for native in [true, false] {
+    for (native, paced) in [(true, false), (false, false), (true, true), (false, true)] {
         let t = Tmp::new();
         let paths: Vec<_> = (0..131)
             .map(|i| {
@@ -883,11 +895,13 @@ fn named_file_pulls_scan_together_across_parents() {
             command
         };
         let out = command
+            .args(paced.then_some(PACED).into_iter().flatten())
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "131\n");
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if paced { "131\n" } else { "registered\n" });
         for i in 0..paths.len() {
             assert_eq!(
                 read(&t.path(&format!("dst/file{i}"))),
@@ -900,7 +914,7 @@ fn named_file_pulls_scan_together_across_parents() {
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_of_files_directories_and_symlinks_go_together() {
-    for native in [true, false] {
+    for (native, paced) in [(true, false), (false, false), (true, true), (false, true)] {
         let t = Tmp::new();
         let mut paths = Vec::new();
         for i in 0..70 {
@@ -936,11 +950,13 @@ fn pull_scans_of_files_directories_and_symlinks_go_together() {
             command
         };
         let out = command
+            .args(paced.then_some(PACED).into_iter().flatten())
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "72\n");
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if paced { "72\n" } else { "registered\n" });
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         assert_eq!(
             fs::read_link(t.path("dst/link")).unwrap(),
@@ -958,50 +974,72 @@ fn pull_scans_of_files_directories_and_symlinks_go_together() {
 #[cfg(debug_assertions)]
 #[test]
 fn mixed_pull_scans_stop_at_a_replaced_file() {
-    let t = Tmp::new();
-    let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
-    for path in [
-        "left/a",
-        "right/b",
-        "tree/nested",
-        "left/c",
-        "right/d",
-        "left/e",
-    ] {
-        write(&t.path(path), b"payload");
+    for paced in [false, true] {
+        let t = Tmp::new();
+        let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
+        for path in [
+            "left/a",
+            "right/b",
+            "tree/nested",
+            "left/c",
+            "right/d",
+            "left/e",
+        ] {
+            write(&t.path(path), b"payload");
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let ready = t.path("ready");
+        let release = t.path("continue");
+        let mut child = named_file_pull(&t)
+            .args(names.map(|name| t.path(name)))
+            .args(["--into-existing", &t.s("dst")])
+            .args(paced.then_some(PACED).into_iter().flatten())
+            .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
+            .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_LISTED_CONTENTS", t.path("contents"))
+            .env("SYQ_TEST_LISTED_READING_MS", "60000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "selector validation");
+        if !paced {
+            // The source reads the files at its own pace.
+            let read = || fs::read_to_string(t.path("contents")).unwrap_or_default();
+            wait_for("the files", std::time::Duration::from_secs(60), || {
+                read().contains("sent 6\n")
+            });
+        }
+        fs::rename(t.path("right/b"), t.path("saved")).unwrap();
+        write(&t.path("right/b"), b"replacement");
+        fs::remove_file(t.path("left/c")).unwrap();
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        if !paced {
+            // They were read before, as they were registered.
+            assert_output_ok(&out);
+            assert_eq!(windows, "registered\n");
+            for name in ["a", "b", "tree/nested", "c", "d", "e"] {
+                assert_eq!(read(&t.path("dst").join(name)), b"payload");
+            }
+            continue;
+        }
+        assert!(!out.status.success());
+        assert!(
+            stderr_of(&out).contains("registered source leaf changed identity"),
+            "{out:?}"
+        );
+        assert_eq!(windows, "6\n");
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
     }
-    fs::create_dir(t.path("dst")).unwrap();
-    let ready = t.path("ready");
-    let release = t.path("continue");
-    let mut child = named_file_pull(&t)
-        .args(names.map(|name| t.path(name)))
-        .args(["--into-existing", &t.s("dst")])
-        .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
-        .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "selector validation");
-    fs::rename(t.path("right/b"), t.path("saved")).unwrap();
-    write(&t.path("right/b"), b"replacement");
-    fs::remove_file(t.path("left/c")).unwrap();
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("registered source leaf changed identity"),
-        "{out:?}"
-    );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
-    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
-    for native in [true, false] {
+    for (native, paced) in [(true, false), (false, false), (true, true), (false, true)] {
         let t = Tmp::new();
         let mut paths = Vec::new();
         for i in 0..74 {
@@ -1026,11 +1064,13 @@ fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
             command
         };
         let out = command
+            .args(paced.then_some(PACED).into_iter().flatten())
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "75\n");
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if paced { "75\n" } else { "registered\n" });
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         for i in 0..74 {
             assert_eq!(
@@ -1044,25 +1084,29 @@ fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
 #[cfg(debug_assertions)]
 #[test]
 fn mixed_pull_scans_keep_sibling_windows_around_isolated_files() {
-    let t = Tmp::new();
-    let paths = ["a", "tree", "b", "other", "c", "third"].map(|p| t.path(p));
-    for (i, path) in paths.iter().enumerate() {
-        if i % 2 == 0 {
-            write(path, b"file");
-        } else {
-            write(&path.join("child"), b"nested");
+    for paced in [false, true] {
+        let t = Tmp::new();
+        let paths = ["a", "tree", "b", "other", "c", "third"].map(|p| t.path(p));
+        for (i, path) in paths.iter().enumerate() {
+            if i % 2 == 0 {
+                write(path, b"file");
+            } else {
+                write(&path.join("child"), b"nested");
+            }
         }
+        let out = named_file_pull(&t)
+            .args(&paths)
+            .args(["--into", &t.s("dst")])
+            .args(paced.then_some(PACED).into_iter().flatten())
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if paced { "6\n" } else { "registered\n" });
+        assert_eq!(read(&t.path("dst/c")), b"file");
+        assert_eq!(read(&t.path("dst/third/child")), b"nested");
     }
-    let out = named_file_pull(&t)
-        .args(&paths)
-        .args(["--into", &t.s("dst")])
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
-    assert_eq!(read(&t.path("dst/c")), b"file");
-    assert_eq!(read(&t.path("dst/third/child")), b"nested");
 }
 
 #[cfg(debug_assertions)]
@@ -1083,6 +1127,8 @@ fn named_file_pulls_scan_again_after_selector_validation() {
         let mut child = named_file_pull(&t)
             .args(names.map(|name| t.path(name)))
             .args(["--into-existing", &t.s("dst")])
+            // Otherwise they were scanned before.
+            .args(PACED)
             .env("SYQ_TEST_TARGET_PRECONDITION_READY_FILE", &ready)
             .env("SYQ_TEST_TARGET_PRECONDITION_CONTINUE_FILE", &release)
             .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
@@ -1118,37 +1164,41 @@ fn named_file_pulls_scan_again_after_selector_validation() {
 #[cfg(debug_assertions)]
 #[test]
 fn queued_pull_scans_reject_a_replaced_leaf_before_applying_any_source() {
-    let t = Tmp::new();
-    let names = ["first", "second", "third", "fourth", "fifth"];
-    for name in names {
-        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    for paced in [false, true] {
+        let t = Tmp::new();
+        let names = ["first", "second", "third", "fourth", "fifth"];
+        for name in names {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
+        }
+        let ready = t.path("registered");
+        let release = t.path("continue");
+        fs::create_dir_all(t.path("dst")).unwrap();
+        let mut child = confinement_remote_command(&t, false)
+            .arg("-rt")
+            .args(paced.then_some(PACED).into_iter().flatten())
+            .args(names.map(|name| format!("fake:{}/{name}", t.s("src"))))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
+        fs::rename(t.path("src/second"), t.path("src/saved")).unwrap();
+        write(&t.path("src/second"), b"substitute");
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr_of(&out).contains("registered source leaf changed identity"),
+            "{out:?}"
+        );
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if paced { "5\n" } else { "registered\n" });
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
     }
-    let ready = t.path("registered");
-    let release = t.path("continue");
-    fs::create_dir_all(t.path("dst")).unwrap();
-    let mut child = confinement_remote_command(&t, false)
-        .arg("-rt")
-        .args(names.map(|name| format!("fake:{}/{name}", t.s("src"))))
-        .arg(t.s("dst/"))
-        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
-        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
-    fs::rename(t.path("src/second"), t.path("src/saved")).unwrap();
-    write(&t.path("src/second"), b"substitute");
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("registered source leaf changed identity"),
-        "{out:?}"
-    );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "5\n");
-    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
 #[cfg(debug_assertions)]
@@ -3084,6 +3134,84 @@ fn a_small_plan_is_copied_on_the_control_connection() {
     }
 }
 
+/// Nor do these options need another connection. Links are created before their
+/// directory is closed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_with_other_options_is_copied_on_the_control_connection() {
+    for (pull, option) in [
+        (false, "--inplace"),
+        (true, "--inplace"),
+        (false, "-S"),
+        (true, "-S"),
+        (false, "-Hp"),
+        (true, "-Hp"),
+        (false, "--remove-source-files"),
+    ] {
+        let context = format!("pull={pull} {option}");
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        for i in 0..5 {
+            write(&t.path(&format!("src/f{i}")), &prng(1000, i));
+        }
+        write(&t.path("src/closed/first"), b"linked");
+        fs::hard_link(t.path("src/closed/first"), t.path("src/closed/second")).unwrap();
+        write(&t.path("dst/f1"), &prng(1000, 100));
+        set_mtime(&t.path("dst/f1"), 1_600_000_000);
+        let mode = |mode| fs::Permissions::from_mode(mode);
+        let closed = if option == "-Hp" { 0o555 } else { 0o755 };
+        fs::set_permissions(t.path("src/closed"), mode(closed)).unwrap();
+        let out = small_plan_copy(&t, &ssh, pull).arg(option).run().unwrap();
+        fs::set_permissions(t.path("src/closed"), mode(0o755)).unwrap();
+        assert_output_ok(&out);
+        for i in 0..5 {
+            let copied = read(&t.path(&format!("dst/f{i}")));
+            assert!(copied == prng(1000, i), "{context}: {i}");
+            let there = t.path(&format!("src/f{i}")).exists();
+            assert_eq!(there, option != "--remove-source-files", "{context}");
+        }
+        let copied = |name: &str| fs::metadata(t.path("dst/closed").join(name)).unwrap();
+        assert_eq!(copied("").mode() & 0o777, closed, "{context}");
+        let linked = copied("first").ino() == copied("second").ino();
+        assert_eq!(linked, option == "-Hp", "{context}");
+        fs::set_permissions(t.path("dst/closed"), mode(0o755)).unwrap();
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        let sessions = log.lines().filter(|line| line.contains("--server"));
+        assert_eq!(sessions.count(), 1, "{context}: {log}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("connections: none"), "{context}: {said}");
+    }
+}
+
+/// Why a file cannot be created is said with these options too.
+#[cfg(debug_assertions)]
+#[test]
+fn a_closed_destination_is_explained_with_any_options() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root needs no permissions");
+        return;
+    }
+    for (pull, option) in [(false, "-H"), (true, "-H"), (false, "-S"), (true, "-S")] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), b"file");
+        write(&t.path("dst/other"), b"other");
+        let mode = |mode| fs::Permissions::from_mode(mode);
+        fs::set_permissions(t.path("dst"), mode(0o500)).unwrap();
+        let (from, to) = if pull { ("fake:", "") } else { ("", "fake:") };
+        let out = delayed_upload_command(&t, &ssh)
+            .arg(option)
+            .arg(format!("{from}{}", t.s("src/file")))
+            .arg(format!("{to}{}/", t.s("dst")))
+            .run()
+            .unwrap();
+        fs::set_permissions(t.path("dst"), mode(0o700)).unwrap();
+        let stderr = stderr_of(&out);
+        let explained = stderr.contains("lacks the required owner permissions");
+        assert!(explained, "pull={pull} {option}: {stderr}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
@@ -3093,7 +3221,9 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
         write(&t.path("src/one"), b"one");
         write(&t.path("src/two"), b"two");
         if pull {
-            // One into an empty directory needs no request for the files.
+            // Smaller files, or those of a copy into an empty directory, need no
+            // request of their own.
+            write(&t.path("src/larger"), &prng(20_000, 1));
             write(&t.path("dst/other"), b"other");
         }
         let marker = t.path("dropped");
@@ -3456,9 +3586,9 @@ fn a_small_file_that_grows_large_is_copied_on_the_control_connection() {
     for pull in [false, true] {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
-        write(&t.path("src/file"), b"small");
+        write(&t.path("src/file"), &prng(20_000, 1));
         if pull {
-            // One into an empty directory gets the file with its listing.
+            // A smaller one, or one into an empty directory, comes with its listing.
             write(&t.path("dst/other"), b"other");
         }
         let (ready, proceed) = (t.path("ready"), t.path("continue"));

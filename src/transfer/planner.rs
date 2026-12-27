@@ -1200,9 +1200,12 @@ impl Planner<'_> {
     /// whether it has written all files. Nothing else should be sent after
     /// that, but if it is, `apply_deferred` applies the metadata again.
     fn metadata_behind_files(&self) -> Option<Request> {
-        // Pruning changes directories once the files are there.
+        // These change directories once the files are there.
         let prunes = self.opts.delete && !self.delete_roots.is_empty();
-        let ops = self.last_metadata().filter(|_| !prunes)?;
+        if prunes || self.hardlinks.follow_files() {
+            return None;
+        }
+        let ops = self.last_metadata()?;
         Some(Request::ApplyAfterFiles { ops })
     }
 
@@ -1469,16 +1472,6 @@ impl Planner<'_> {
         ))
     }
 
-    /// Whether the filter rules leave out the source `src_root` itself, if it
-    /// is a directory or if it is not. Rsync applies them to one given without
-    /// a trailing slash too; the translated patterns cover only what is below.
-    pub(super) fn filter_excludes(&self, src_root: &[u8], contents: bool, directory: bool) -> bool {
-        let rules = self.opts.rsync_filter.as_ref().filter(|_| !contents);
-        let name = crate::cli::native_basename(src_root);
-        let excludes = rules.zip(name);
-        excludes.is_some_and(|(rules, name)| rules.excludes_top_level(name, directory))
-    }
-
     pub(super) fn scan_source(
         &mut self,
         src: &mut dyn Conn,
@@ -1494,6 +1487,9 @@ impl Planner<'_> {
             sub,
         } = source;
         let dst_root = destination.path;
+        if self.opts.src_remote {
+            self.latest_change.begin_source();
+        }
         let mut first = true;
         let mut sub = sub.to_vec();
         let mut skip_all = false;
@@ -1506,7 +1502,10 @@ impl Planner<'_> {
         // A source given without a trailing slash that the filter rules
         // exclude is settled by what it was registered as, so nothing in it is
         // read: an excluded tree costs no walk and reports no scan errors.
-        if self.filter_excludes(src_root, contents, kind == Kind::Dir) {
+        if self
+            .opts
+            .filter_excludes(src_root, contents, kind == Kind::Dir)
+        {
             let (mapping, skip) = self.settle_source_root(
                 kind,
                 src_root,
@@ -1636,7 +1635,8 @@ impl Planner<'_> {
             },
         };
         let excluded = if self.opts.rsync_filter.is_some() {
-            self.filter_excludes(src_root, contents, kind == Kind::Dir)
+            self.opts
+                .filter_excludes(src_root, contents, kind == Kind::Dir)
         } else {
             kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
         };

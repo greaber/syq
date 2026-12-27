@@ -31,8 +31,10 @@ pub(super) struct LatestChange {
     /// Later times are wrong, and would hide every change until then.
     until: i64,
     found: Option<Time>,
+    /// Of this source.
     entries: usize,
     most: usize,
+    too_many: bool,
 }
 
 impl LatestChange {
@@ -46,11 +48,18 @@ impl LatestChange {
             found: None,
             entries: 0,
             most,
+            too_many: false,
         }
+    }
+
+    /// What comes next is another source, which may have as many.
+    pub(super) fn begin_source(&mut self) {
+        self.entries = 0;
     }
 
     pub(super) fn see(&mut self, entry: &super::Entry) {
         self.entries += 1;
+        self.too_many |= self.entries >= self.most;
         let time = (entry.ctime, entry.ctime_nsec);
         if entry.kind == super::Kind::File && entry.ctime <= self.until {
             self.found = self.found.max(Some(time));
@@ -58,14 +67,14 @@ impl LatestChange {
     }
 
     pub(super) fn found(&self) -> Option<Time> {
-        self.found.filter(|_| self.entries < self.most)
+        self.found.filter(|_| !self.too_many)
     }
 }
 
 #[derive(Debug)]
 pub(super) struct LastListing {
-    /// Where the copy goes, if that is here.
-    destination: Option<PathBuf>,
+    /// Where the copy goes, as far as that is here.
+    destinations: Vec<PathBuf>,
     /// Where the memory is.
     directory: PathBuf,
     key: Key,
@@ -73,27 +82,35 @@ pub(super) struct LastListing {
 }
 
 impl LastListing {
-    /// The last listing for a copy from `source`, below `base`, on that server
-    /// to the local `destination`.
+    /// The last listing for a copy from the `sources`, below `base`, on that server
+    /// to the local `destination`, with these `rules` about what it copies.
     pub(super) fn of_download(
         server: &crate::conn::RemoteSpec,
-        (base, source): (Option<&[u8]>, &super::Location),
+        (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
-        exact: bool,
+        (exact, rules): (bool, &str),
     ) -> Option<Self> {
-        let mut destination = super::clean_root(&destination.path);
-        if !exact && !source.copies_contents() {
-            destination = super::join(&destination, &source.basename());
-        }
-        let destination = std::path::absolute(crate::fsops::resolve(&destination)).ok()?;
+        let root = super::clean_root(&destination.path);
+        let destination = |source: &super::Location| {
+            let destination = match exact || source.copies_contents() {
+                true => root.clone(),
+                false => super::join(&root, &source.basename()),
+            };
+            std::path::absolute(crate::fsops::resolve(&destination)).ok()
+        };
+        let destinations = sources
+            .iter()
+            .map(destination)
+            .collect::<Option<Vec<_>>>()?;
+        let source = |source: &super::Location| (source.path.clone(), source.copies_contents());
         let copy = (
             (&server.rsh, &server.user, &server.host, server.port),
-            (base, &source.path, source.copies_contents()),
-            &destination,
+            (base, sources.iter().map(source).collect::<Vec<_>>()),
+            (&destinations, rules),
         );
         let copy = format!("{copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
-        Some(Self::look_up_in(cache, copy, Some(destination)))
+        Some(Self::look_up_in(cache, copy, destinations))
     }
 
     /// The last listing for a copy from the local `sources`, below `base`, to the
@@ -102,7 +119,7 @@ impl LastListing {
         server: &crate::conn::RemoteSpec,
         (base, sources): (Option<&[u8]>, &[super::Location]),
         destination: &super::Location,
-        exact: bool,
+        (exact, rules): (bool, &str),
     ) -> Option<Self> {
         let base = base.map(crate::fsops::resolve).unwrap_or_default();
         let source = |source: &super::Location| {
@@ -112,16 +129,16 @@ impl LastListing {
         let copy = (
             sources.iter().map(source).collect::<Option<Vec<_>>>()?,
             (&server.rsh, &server.user, &server.host, server.port),
-            (&destination.path, exact),
+            (&destination.path, exact, rules),
         );
         let copy = format!("to {copy:?}");
         let cache = crate::user_dirs::cache_dir()?;
-        Some(Self::look_up_in(cache, copy, None))
+        Some(Self::look_up_in(cache, copy, Vec::new()))
     }
 
-    fn look_up_in(cache: PathBuf, copy: String, destination: Option<PathBuf>) -> Self {
+    fn look_up_in(cache: PathBuf, copy: String, destinations: Vec<PathBuf>) -> Self {
         let mut found = Self {
-            destination,
+            destinations,
             directory: cache.join("syq"),
             key: blake3::hash(copy.as_bytes()).as_bytes()[..KEY]
                 .try_into()
@@ -145,11 +162,7 @@ impl LastListing {
         if self.latest == Some(latest) {
             return;
         }
-        if self
-            .destination
-            .as_ref()
-            .is_some_and(|it| self.is_part_of(it))
-        {
+        if self.destinations.iter().any(|it| self.is_part_of(it)) {
             return;
         }
         let mut records = self.key.to_vec();
@@ -176,25 +189,47 @@ impl LastListing {
     }
 
     /// Whether the copy can have been of this file, or of a directory that holds
-    /// it.
+    /// it. Paths do not tell, where a file system takes other names for the same, or
+    /// a directory is mounted twice.
     fn is_part_of(&self, destination: &Path) -> bool {
-        // `rsync` can have taken a name for that of the file itself.
-        let destination = destination.canonicalize().or_else(|error| {
-            let file = destination.parent().filter(|file| file.is_file());
-            file.map_or(Err(error), |file| file.canonicalize())
-        });
-        // As much of this path as there is.
-        let Some((directory, rest)) = self.directory.ancestors().find_map(|directory| {
-            let rest = self.directory.strip_prefix(directory).ok()?;
-            Some((directory.canonicalize().ok()?, rest))
-        }) else {
-            return true;
+        use std::os::unix::fs::MetadataExt;
+        let identity = |it: std::io::Result<std::fs::Metadata>| {
+            Some((it.as_ref().ok()?.dev(), it.ok()?.ino()))
         };
+        let itself = |path: &Path| identity(path.symlink_metadata());
+        let followed = |path: &Path| identity(path.metadata());
+        let memory = self.directory.join(NAME);
+        let memory = [itself(&memory), followed(&memory)];
+        let is_memory = |path: &Path| {
+            let mut found = [itself(path), followed(path)].into_iter().flatten();
+            found.any(|it| memory.contains(&Some(it)))
+        };
+        // `rsync` can have taken a name for that of the file itself.
+        let mut named = [Some(destination), destination.parent()]
+            .into_iter()
+            .flatten();
+        let copied = followed(destination);
+        // It is also in those that its path leads to through symlinks.
+        let there = self.directory.ancestors().find(|it| it.exists());
+        let resolved = there.and_then(|there| there.canonicalize().ok());
+        let resolved = resolved.iter().flat_map(|resolved| resolved.ancestors());
+        let mut around = self.directory.ancestors().chain(resolved);
+        // The copy can have left out what is not there.
+        let left_out = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        !destination
+            .symlink_metadata()
+            .map_or_else(left_out, |_| true)
+            || named.any(is_memory)
+            || copied.is_some() && around.any(|it| followed(it) == copied)
+            || !self.can_be_created()
+    }
+
+    /// Whether it is certain where the part of its directory leads that is not there.
+    fn can_be_created(&self) -> bool {
         let is_name = |part| matches!(part, std::path::Component::Normal(_));
-        !rest.components().all(is_name)
-            || destination.map_or(true, |copied| {
-                directory.join(rest).join(NAME).starts_with(copied)
-            })
+        let there = self.directory.ancestors().find(|it| it.exists());
+        let rest = there.and_then(|there| self.directory.strip_prefix(there).ok());
+        rest.is_some_and(|rest| rest.components().all(is_name))
     }
 
     /// The records, those of the last copies first.
@@ -244,9 +279,16 @@ mod tests {
         entry.ctime = 8;
         latest.see(&entry);
         assert_eq!(latest.found().unwrap().0, 7);
-        for _ in 0..1000 {
-            latest.see(&entry);
+        // Each source can have as many.
+        for _ in 0..2 {
+            latest.begin_source();
+            for _ in 0..999 {
+                latest.see(&entry);
+            }
+            assert_eq!(latest.found().unwrap().0, 7);
         }
+        latest.see(&entry);
+        latest.begin_source();
         assert_eq!(latest.found(), None);
     }
 
@@ -257,7 +299,7 @@ mod tests {
         let look_up = |copy: &str| {
             let cache_directory = cache.path().join("new");
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(cache_directory, copy.into(), Some(destination))
+            LastListing::look_up_in(cache_directory, copy.into(), vec![destination])
         };
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((-5, 6));
@@ -270,7 +312,7 @@ mod tests {
         let nowhere = cache.path().join("missing/../new");
         let nowhere = || {
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(nowhere.clone(), "three".into(), Some(destination))
+            LastListing::look_up_in(nowhere.clone(), "three".into(), vec![destination])
         };
         nowhere().note((1, 2));
         assert!(!cache.path().join("missing").exists());
@@ -289,5 +331,46 @@ mod tests {
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((11, 12));
         assert_eq!(look_up("one").latest_change(), Some((11, 12)));
+    }
+
+    #[test]
+    fn another_name_of_the_memory_is_the_memory() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |copy: &str, destination: &str| {
+            let destination = cache.path().join(destination);
+            LastListing::look_up_in(cache.path().to_owned(), copy.into(), vec![destination])
+        };
+        look_up("one", "elsewhere").note((1, 0));
+        let memory = cache.path().join("syq").join(NAME);
+        let capital = cache.path().join("syq/LAST-LISTINGS");
+        // Some file systems take that for the same already.
+        if !capital.exists() {
+            std::fs::hard_link(&memory, &capital).unwrap();
+        }
+        look_up("two", "syq/LAST-LISTINGS").note((2, 0));
+        assert_eq!(look_up("two", "elsewhere").latest_change(), None);
+        look_up("two", "elsewhere").note((2, 0));
+        assert_eq!(look_up("two", "elsewhere").latest_change(), Some((2, 0)));
+        // The directory above it can be reached in another way.
+        let place = cache.path().join("place");
+        std::fs::create_dir_all(place.join("inner")).unwrap();
+        std::os::unix::fs::symlink("place/inner", cache.path().join("link")).unwrap();
+        let look_up_there = |destination: &str| {
+            let (cache, destination) = (cache.path().join("link"), cache.path().join(destination));
+            LastListing::look_up_in(cache, "four".into(), vec![destination])
+        };
+        look_up_there("place").note((4, 0));
+        assert_eq!(look_up_there("syq").latest_change(), None);
+        look_up_there("syq").note((4, 0));
+        for destination in ["place", "place/inner/syq", "link"] {
+            look_up_there(destination).note((5, 0));
+        }
+        assert_eq!(look_up_there("syq").latest_change(), Some((4, 0)));
+        // A link that leads somewhere else has the name, too.
+        std::fs::remove_file(&memory).unwrap();
+        std::os::unix::fs::symlink("nowhere", &memory).unwrap();
+        look_up("three", &format!("syq/{NAME}")).note((3, 0));
+        look_up("three", &format!("syq/{NAME}/name")).note((3, 0));
+        assert_eq!(std::fs::read_link(&memory).unwrap(), Path::new("nowhere"));
     }
 }

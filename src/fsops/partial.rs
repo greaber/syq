@@ -9,8 +9,36 @@ const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 /// The most files that are read as they are listed (`FsOps::read_listed`),
 /// which a receiver would have copied with one worker, and how long that may
 /// delay the listing. Several workers read faster where it takes this long.
-const LISTED_FILES: usize = 128;
+pub(crate) const LISTED_FILES: usize = 128;
 const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
+
+impl ContentsAhead {
+    /// Whether the receiver wants the contents of this entry.
+    pub(crate) fn includes(&self, entry: &Entry) -> bool {
+        entry.kind == Kind::File
+            && entry.size <= self.largest
+            && (entry.path.is_empty() || !self.only_sources)
+            && self.since < Some((entry.ctime, entry.ctime_nsec))
+    }
+
+    /// Whether these files are few, and take no more than the receiver asked for
+    /// together with their attributes.
+    pub(crate) fn admits<'a>(&self, mut files: impl Iterator<Item = &'a Entry>) -> bool {
+        let attributes = |entry: &Entry| {
+            let attributes = entry.inode_metadata.as_ref();
+            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
+        };
+        let mut count = 0;
+        let total = files.try_fold(0u64, |total, entry| {
+            count += 1;
+            let left = u64::from(self.bytes).checked_sub(total)?;
+            let left = left.checked_sub(entry.size)?;
+            left.checked_sub(attributes(entry))?;
+            Some(total + entry.size + attributes(entry))
+        });
+        total.is_some() && count <= LISTED_FILES
+    }
+}
 
 /// What `--in-place=update` would have done to a file it refuses
 /// (`vouch::replace_required`).
@@ -2781,20 +2809,9 @@ impl FsOps {
         let files: Vec<_> = listed
             .iter()
             .enumerate()
-            .filter(|(_, (_, entry))| entry.kind == Kind::File && entry.size <= wanted.largest)
-            .filter(|(_, (_, entry))| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .filter(|(_, (_, entry))| wanted.includes(entry))
             .collect();
-        let attributes = |entry: &Entry| {
-            let attributes = entry.inode_metadata.as_ref();
-            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
-        };
-        let total = files.iter().try_fold(0u64, |total, (_, (_, entry))| {
-            total
-                .checked_add(entry.size)?
-                .checked_add(attributes(entry))
-        });
-        let too_many = total.is_none_or(|total| total > bytes) || files.len() > LISTED_FILES;
-        if files.is_empty() || too_many {
+        if files.is_empty() || !wanted.admits(files.iter().map(|(_, (_, entry))| *entry)) {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
             return Ok(Vec::new());
@@ -5332,6 +5349,13 @@ impl FsOps {
                 Request::PutSmallBatch(puts),
                 Response::Applied(results) | Response::AppliedInTurns(results, _),
             ) => {
+                for (put, result) in puts.iter().zip(results) {
+                    if let Err(error) = result {
+                        self.annotate_permission_failure(&put.path, 0o300, error);
+                    }
+                }
+            }
+            (Request::PutSmallBatch(puts), Response::PublishedBatch(results)) => {
                 for (put, result) in puts.iter().zip(results) {
                     if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);

@@ -302,7 +302,7 @@ fn a_listing_is_compressed_well_before_anybody_knows_how_far_it_goes() {
     for message in [
         Response::ScanBatch(entries(1000)),
         answer(),
-        Response::ScanContents(vec![(entry.path.clone(), contents)]),
+        Response::ScanContents(vec![(0, entry.path.clone(), contents)]),
         answer(),
         Response::TreeRows(rows.collect()),
         answer(),

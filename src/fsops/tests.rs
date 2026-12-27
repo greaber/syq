@@ -526,6 +526,8 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         bytes,
         since: None,
         largest: u64::MAX,
+        only_sources: false,
+        one_link: false,
     };
     let listed: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
     let files = worker.read_listed(&listed, &wanted(100)).unwrap();
@@ -576,6 +578,8 @@ fn only_files_with_a_later_change_are_read_ahead() {
             bytes,
             since,
             largest,
+            only_sources: false,
+            one_link: false,
         };
         let files: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
         let files = worker.read_listed(&files, &wanted).unwrap();
@@ -13082,15 +13086,15 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
 }
 
 #[test]
-fn a_session_names_its_source_only_if_it_registered_one() {
+fn a_session_names_the_sources_it_registered_in_their_order() {
     let tree = crate::test_support::tempdir().unwrap();
-    let paths = ["one", "two"].map(|name| tree.path().join(name));
+    let paths = ["one", "two", "a third"].map(|name| tree.path().join(name));
     for path in &paths {
         fs::write(path, b"file").unwrap();
     }
-    for count in [1, 2] {
+    for count in [1, 3] {
         let mut ops = FsOps::new();
-        assert!(ops.only_source().is_none());
+        assert!(ops.registered_sources().unwrap().is_empty());
         let registered = ops.handle(&crate::test_support::register_source_roots(
             &paths[..count],
             0,
@@ -13098,8 +13102,13 @@ fn a_session_names_its_source_only_if_it_registered_one() {
         let Response::SourceRootsRegistered(roots) = registered else {
             panic!("{registered:?}");
         };
-        let only = (count == 1).then(|| roots[0].selection.clone());
-        assert_eq!(ops.only_source(), only);
+        let names: Vec<_> = roots.into_iter().map(|root| root.selection).collect();
+        assert_eq!(names.len(), count);
+        let sources = names.into_iter().map(|name| (name, Kind::File));
+        assert_eq!(
+            ops.registered_sources().unwrap(),
+            sources.collect::<Vec<_>>()
+        );
     }
 }
 
