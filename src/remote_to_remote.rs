@@ -2588,6 +2588,10 @@ fn run_remote(
         ];
         let options = options.iter().filter(|(_, is_given)| *is_given);
         let options: Vec<_> = options.map(|(option, _)| *option).collect();
+        let same = match &options[..] {
+            [] => String::new(),
+            options => format!(", with the same {}", options.join(" and ")),
+        };
         let started = crate::detached::start(&coordinator_target, options.is_empty(), || {
             spec.with_helper(
                 |_| run(),
@@ -2603,17 +2607,14 @@ fn run_remote(
         }
         let Some(id) = started.id else {
             if started.is_unclear() {
-                bail!("the connection to {coordinator_host} was lost. `syq jobs list {coordinator_target}` shows whether the copy has begun there");
+                bail!("the connection to {coordinator_host} was lost. `syq jobs list {coordinator_target}` shows whether the copy has begun there{same}");
             }
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");
-        let how = match &options[..] {
-            [] => "`syq jobs` shows how far it is".to_owned(),
-            options => format!(
-                "`syq jobs list {coordinator_target}` shows how far it is, with the same {}",
-                options.join(" and ")
-            ),
+        let how = match options.is_empty() {
+            true => "`syq jobs` shows how far it is".to_owned(),
+            false => format!("`syq jobs list {coordinator_target}` shows how far it is{same}"),
         };
         // The handoff is the command's result, not chatter: -q trims it to
         // the job's name rather than suppressing it.

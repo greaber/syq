@@ -333,3 +333,32 @@ HOME="$FAKE_REMOTE_HOME" exec /bin/sh -c "$line"
     );
     run(&["persist", "off"]);
 }
+
+/// The copy may have begun. Whoever looks has to say the same as at the start.
+#[test]
+fn a_start_whose_answer_got_lost_can_be_looked_for() {
+    let mut servers = Servers::new();
+    write(&servers.t.path("src"), b"contents");
+    let rsh = servers.rsh.clone();
+    // The connection ends after the greeting.
+    servers.at_first(&format!(
+        "case \"$*\" in *guarded*run*) '{}' \"$@\" | head -n 1; exit 255 ;; esac",
+        rsh.display()
+    ));
+    let (from, to) = (servers.t.s("src"), servers.t.s("dst"));
+    let mut output = servers.syq(&[
+        "cp", "--no-tcp", "--detach", "--from", "hostA", "--src", &from, "--to", "hostB", "--as",
+        &to,
+    ]);
+    let output = output.run().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let expected = "`syq jobs list hostA` shows whether the copy has begun there, with the same --rsh and --syq-path";
+    assert!(
+        stderr_of(&output).contains(expected),
+        "{}",
+        stderr_of(&output)
+    );
+    servers.rsh = rsh;
+    let list = text(&servers.jobs(&["list", "hostA"]));
+    assert_eq!(list.lines().count(), 1, "{list}");
+}
