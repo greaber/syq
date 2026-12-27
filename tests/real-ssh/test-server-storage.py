@@ -154,16 +154,17 @@ def data_paths(root, prefix):
         assert int(lab.remote('source', f'stat -c %b {target}')) * 512 < 2 << 20
 
     print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
-    command = ['syq', 'cp', '--from', 'left://' + BUCKET, *via, '--no-progress']
+    command = ['syq', 'cp', '--from', 'left://' + BUCKET, '--no-progress']
     for service in ('left', 'right'):
         command.extend(['--s3-profile', service + '=server-storage-test', '--s3-region', service + '=us-east-1',
                         '--s3-endpoint', service + '=' + ENDPOINT, '--s3-retries', service + '=0'])
-    def between(selection, destination, *arguments, success=True):
-        result = subprocess.run([*command, *selection, '--to', 'right://' + BUCKET,
-                                 '--into', destination, *arguments], env=profile_only(), text=True,
-                                capture_output=True, timeout=120)
+    def between(selection, destination, *arguments, success=True, stdin=None, placement='--into', route=via):
+        result = subprocess.run([*command, *route, *selection, '--to', 'right://' + BUCKET,
+                                 placement, destination, *arguments], env=profile_only(), text=True,
+                                capture_output=True, timeout=120, input=stdin)
         assert 'X-Amz-Signature' not in result.stdout + result.stderr
         assert (result.returncode == 0) == success, result.stderr
+        return result
 
     between(['--srcs-in', keys], prefix + '/other')
     assert checks.request('GET', prefix + '/other/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
@@ -178,13 +179,57 @@ def data_paths(root, prefix):
         return {'encoding': 'utf-8', 'value': name}
 
     mapping = ['-C', selected, '--mapping', str(manifest)]
-    between(mapping, target, success=False)
-    manifest.write_text(json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n')
-    between(mapping, target, success=False)
+    missing = between(mapping, target, '--results-fd=1', success=False)
+    assert missing.returncode == 1, missing
+    records = [json.loads(row) for row in missing.stdout.splitlines()]
+    assert any(r['type'] == 'error' and str(manifest) in r['message'] and
+               r.get('class') == 'io' and r.get('os_kind') == 'not_found' for r in records), records
+    assert records[-1]['errors'] == sum(r['type'] == 'error' for r in records), records
+    assert records[-1]['exit_code'] == 1, records[-1]
+    line = json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n'
+    manifest.write_text(line + 'broken\n')
+    malformed = between(mapping, target, '--results-fd=1', success=False)
+    assert malformed.returncode == 1, malformed
+    records = [json.loads(row) for row in malformed.stdout.splitlines()]
+    assert any(r['type'] == 'error' and '--mapping line 2' in r['message'] for r in records), records
+    assert records[-1]['errors'] == sum(r['type'] == 'error' for r in records), records
+    assert records[-1]['exit_code'] == 1, records[-1]
     assert not checks.listing(target)
-    between(mapping, target, '--data-via', '.')
+    manifest.write_text(line)
+    between(mapping, target)
     assert checks.request('GET', target + '/chosen')[1] == b'one'
     assert len(checks.listing(target)) == 1
+    between(mapping, target + '-local', '--data-via', '.')
+    assert checks.request('GET', target + '-local/chosen')[1] == b'one'
+    assert len(checks.listing(target + '-local')) == 1
+    result = between(mapping, target + '-one', '--results-fd=1', route=['--data-via', 'source'])
+    records = [json.loads(row) for row in result.stdout.splitlines()]
+    assert records[0]['type'] == 'run' and records[0]['mapping'] is True, records[0]
+    assert records[-1]['exit_code'] == 0, records[-1]
+    assert checks.request('GET', target + '-one/chosen')[1] == b'one'
+    assert len(checks.listing(target + '-one')) == 1
+
+    print('case: a piped mapping, including a plan that checks the whole destination', flush=True)
+    pipe = ['-C', selected, '--mapping-fd', '0']
+    # Force the first login to bootstrap again in this disposable lab.
+    # Even if the first write to SSH succeeds, only the matching build
+    # can ask the runner to consume the descriptor.
+    identity = lab.run('syq', '--build-identity').strip()
+    installed = f'"$HOME/.local/lib/syq/{identity}/linux-$(uname -m)/syq"'
+    lab.remote('source', f'mv {installed} {REMOTE}/previous-helper')
+    try:
+        between(pipe, target + '-fresh', stdin=line, route=['--data-via', 'source'])
+        lab.remote('source', f'cmp {installed} {REMOTE}/previous-helper')
+    finally:
+        lab.remote('source', f'mv {REMOTE}/previous-helper {installed}')
+    assert checks.request('GET', target + '-fresh/chosen')[1] == b'one'
+    assert len(checks.listing(target + '-fresh')) == 1
+    for placement in ('--into', '--into-new'):
+        dest = target + placement
+        between(pipe, dest, stdin=json.dumps({'src': path('two'), 'dst': path('sub/second')}) + '\n',
+                placement=placement)
+        assert checks.request('GET', dest + '/sub/second')[1] == b'two'
+        assert len(checks.listing(dest)) == 1
 
     print('case: metadata, tags and scoped deletion between services', flush=True)
     checks.request('PUT', selected + '/one', b'one', headers={
