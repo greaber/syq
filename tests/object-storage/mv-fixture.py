@@ -44,6 +44,8 @@ LISTED = collections.Counter()
 ON_PUT = {}
 # The keys of every deletion.
 DELETED = []
+# A batch can succeed for some keys while the store refuses others.
+DENY_DELETE = set()
 # How often each key's metadata was asked for.
 HEADS = collections.Counter()
 # Metadata requests being answered, and how many the service takes at once.
@@ -246,13 +248,18 @@ class Handler(fake_s3.Handler):
         elif 'delete' in query:
             names = [element.text or '' for element in ET.fromstring(data).iter()
                      if element.tag.endswith('Key')]
+            outcomes = []
             with LOCK:
-                DELETED.extend(names)
                 for name in names:
+                    if name in DENY_DELETE:
+                        outcomes.append(f'<Error><Key>{escape(name)}</Key><Code>AccessDenied</Code>'
+                                        '<Message>Delete denied</Message></Error>')
+                        continue
+                    DELETED.append(name)
                     OBJECTS.pop(name, None)
                     META.pop(name, None)
-            deleted = ''.join(f'<Deleted><Key>{escape(name)}</Key></Deleted>' for name in names)
-            self.reply(200, f'<DeleteResult>{deleted}</DeleteResult>'.encode())
+                    outcomes.append(f'<Deleted><Key>{escape(name)}</Key></Deleted>')
+            self.reply(200, ('<DeleteResult>' + ''.join(outcomes) + '</DeleteResult>').encode())
         else:
             self.reply(400)
 
@@ -313,6 +320,36 @@ def changed_during_comparison(s3):
              *destination, '--as', 'target'], success=False)
         assert OBJECTS[key] == b'later'
         assert target.read_bytes() == b'local'
+
+
+def denied_removal(s3):
+    OBJECTS.update({'pair/keep': b'protected', 'pair/go': b'other'})
+    DENY_DELETE.add('pair/keep')
+    args = ['mv', '--from', 's3://bucket', *s3, '--src-dir', 'pair', '--into', 'out', '--results-fd=1']
+    result = run(args, success=False)
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    summary = records[-1]
+    assert summary['type'] == 'result' and summary['mode'] == 'mv', records
+    assert result.returncode == summary['exit_code'] == 23 and summary['status'] == 'partial', records
+    assert summary['copy_status'] == 'success' and summary['removal_status'] == 'partial', records
+    assert summary['files_transferred'] == 2 and summary['entries_kept'] == 0, records
+    assert summary['entries_removed'] == summary['entries_failed'] == 1, records
+    assert sorted((r['path']['value'], r['disposition']) for r in records if r['type'] == 'removal_result') == [
+        ('pair/go', 'removed'), ('pair/keep', 'failed')], records
+    assert [r['phase'] for r in records if r['type'] == 'error'] == ['removal'], records
+    assert OBJECTS == {'pair/keep': b'protected'}, OBJECTS
+
+    def check_destination():
+        assert Path(TEMP, 'out/pair/keep').read_bytes() == b'protected'
+        assert Path(TEMP, 'out/pair/go').read_bytes() == b'other'
+
+    check_destination()
+    DENY_DELETE.clear()
+    retry = json.loads(run(args).stdout.splitlines()[-1])
+    assert retry['removal_status'] == 'success' and retry['entries_removed'] == 1, retry
+    assert retry['files_transferred'] == 0 and retry['files_unchanged'] == 1, retry
+    assert not OBJECTS and sorted(DELETED) == ['pair/go', 'pair/keep'], DELETED
+    check_destination()
 
 
 def mv_case(s3):
@@ -815,7 +852,7 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case, 'away': away_during_upload, 'written': written_to_after_upload,
+    {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
      'changed': changed_during_comparison,
      'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))

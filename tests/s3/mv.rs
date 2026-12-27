@@ -25,6 +25,11 @@ fn mv_removes_sources_only_after_copying_to_and_from_s3() {
     scenario("mv");
 }
 
+#[test]
+fn mv_reports_a_complete_download_and_a_partly_denied_removal() {
+    scenario("denied-removal");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn mv_keeps_what_was_away_when_the_upload_looked() {
