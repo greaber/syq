@@ -83,12 +83,15 @@ def failed_source_removal():
     assert [r["phase"] for r in records if r["type"] == "error"] == ["removal"], records
     ssh("source", f"from pathlib import Path; p=Path({source!r}); "
                   "assert not (p/'go').exists() and (p/'locked/keep').read_bytes() == b'protected'")
-    ssh("destination", f"from pathlib import Path; p=Path({destination!r}); "
-                       "assert (p/'go').read_bytes() == b'other' and (p/'keep').read_bytes() == b'protected'")
+    check_destination = (f"from pathlib import Path; p=Path({destination!r}); "
+                         "assert (p/'go').read_bytes() == b'other' and (p/'keep').read_bytes() == b'protected'")
+    ssh("destination", check_destination)
     move.remove(source + "/go")
     retry = json.loads(run(move).stdout.splitlines()[-1])
     assert retry["removal_status"] == "success" and retry["entries_removed"] == 1, retry
+    assert retry["files_transferred"] == 0 and retry["files_unchanged"] == 1, retry
     ssh("source", f"from pathlib import Path; assert not Path({source + '/locked/keep'!r}).exists()")
+    ssh("destination", check_destination)
 
 
 def main():

@@ -338,13 +338,18 @@ def denied_removal(s3):
         ('pair/go', 'removed'), ('pair/keep', 'failed')], records
     assert [r['phase'] for r in records if r['type'] == 'error'] == ['removal'], records
     assert OBJECTS == {'pair/keep': b'protected'}, OBJECTS
-    assert Path(TEMP, 'out/pair/keep').read_bytes() == b'protected'
-    assert Path(TEMP, 'out/pair/go').read_bytes() == b'other'
 
+    def check_destination():
+        assert Path(TEMP, 'out/pair/keep').read_bytes() == b'protected'
+        assert Path(TEMP, 'out/pair/go').read_bytes() == b'other'
+
+    check_destination()
     DENY_DELETE.clear()
     retry = json.loads(run(args).stdout.splitlines()[-1])
     assert retry['removal_status'] == 'success' and retry['entries_removed'] == 1, retry
+    assert retry['files_transferred'] == 0 and retry['files_unchanged'] == 1, retry
     assert not OBJECTS and sorted(DELETED) == ['pair/go', 'pair/keep'], DELETED
+    check_destination()
 
 
 def mv_case(s3):
