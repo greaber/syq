@@ -296,8 +296,11 @@ Keep the binary `results` stream outside the source and destination trees.
 When the stream exposes a regular file through `fileno()`, the SDK passes
 a duplicate descriptor to the local executable to check for overlap before
 moving anything. A custom executable also receives access to that file.
-Syq keeps the descriptor out of copy and removal helpers. For streams that
-hide their underlying file, only you can check where the records go.
+Syq keeps the descriptor out of copy and removal helpers. Use a results
+file with no other hard links. Another name for that file could be inside
+the move. Asking a spooled stream for its descriptor can move it to disk.
+For streams that hide their underlying file, only you can check where the
+records go.
 Use a compatible executable that supports move results (schema version 6)
 and, for regular results files, the SDK file check.
 
@@ -768,7 +771,7 @@ String enum: compare with `syq.OperationStatus.SUCCESS`, or use `.value` for
 | `PARTIAL` | `"partial"` | `23` | Some entries failed; the rest of the work finished |
 | `REFUSED` | `"refused"` | `25` | A safety limit refused the operation |
 | `ABORTED` | `"aborted"` | `1` | The copy stopped partway, for example when the destination filled up; `cp` only |
-| `FAILED` | `"failed"` | `1` | Fatal failure |
+| `FAILED` | `"failed"` | `1` or `2` | Fatal failure. A move can return `2` if a step rejects an argument after the results stream opens |
 
 ### Event callbacks
 

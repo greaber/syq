@@ -15,7 +15,6 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -343,6 +342,7 @@ class _LineProcess:
         env: Mapping[str, str] | None,
         timeout: float | None,
         machine_output: BinaryIO | None = None,
+        stdin: int = subprocess.DEVNULL,
         pass_fds: tuple[int, ...] = (),
     ) -> None:
         self.argv = argv
@@ -352,7 +352,7 @@ class _LineProcess:
             argv,
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             stdout=(
                 subprocess.PIPE
                 if machine_output is None
@@ -394,6 +394,7 @@ class _LineProcess:
         cwd: PathArgument | None,
         env: Mapping[str, str] | None,
         timeout: float | None,
+        stdin: int = subprocess.DEVNULL,
         pass_fds: tuple[int, ...] = (),
     ) -> _LineProcess:
         read_fd, write_fd = _results_pipe()
@@ -407,6 +408,7 @@ class _LineProcess:
                     env=env,
                     timeout=timeout,
                     machine_output=output,
+                    stdin=stdin,
                     pass_fds=(write_fd, *pass_fds),
                 )
             except BaseException:
@@ -780,29 +782,32 @@ def _append_snapshot_arguments(
         argv.append("--dedupe")
 
 
-@contextmanager
-def _move_results_check(argv: list[Argument], results: BinaryIO | None) -> Iterator[tuple[int, ...]]:
+def _prepare_move_results(argv: list[Argument], results: BinaryIO | None) -> int:
     """Let mv apply its native overlap checks to a file behind the SDK pipe."""
+    _prepare_results_file(results)
+    if results is None:
+        return subprocess.DEVNULL
     try:
-        fd = results.fileno() if results is not None else None
+        fd = results.fileno()
     except (AttributeError, io.UnsupportedOperation):
-        fd = None
-    if fd is None or not stat.S_ISREG(os.fstat(fd).st_mode):
-        yield ()
-        return
-    # Keep the caller's fd untouched, even if it is one of the standard
-    # streams. The child checks the duplicate and sets close-on-exec.
-    guard = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
-    try:
-        argv.insert(1, f"--sdk-results-fd={guard}")
-        yield (guard,)
-    finally:
-        os.close(guard)
+        return subprocess.DEVNULL
+    metadata = os.fstat(fd)
+    if not stat.S_ISREG(metadata.st_mode):
+        return subprocess.DEVNULL
+    # Another name inside a moved tree would escape the path ancestry check.
+    if metadata.st_nlink > 1:
+        raise SyqInvocationError("mv results must not have multiple hard links")
+    # Use the otherwise idle stdin slot so only the child duplicates the
+    # descriptor. Closing a duplicate here would discard the caller's POSIX
+    # record locks on the file, even though its original fd stays open.
+    argv.insert(1, "--sdk-results-on-stdin")
+    return fd
 
 
 def _move_arguments(
     sources: tuple[PathArgument, ...],
     *,
+    compare: str | None,
     if_exists: str | None,
     s3_endpoint: str | None,
     s3_region: str | None,
@@ -825,12 +830,14 @@ def _move_arguments(
     peer_auth: str | None,
     **copy_options,
 ) -> list[Argument]:
+    if compare in ("size", "metadata"):
+        raise SyqInvocationError("mv requires a content digest for compare")
     if if_exists is not None and if_exists not in {"error-if-different", "error", "update"}:
         raise SyqInvocationError("mv if_exists must be error-if-different, error, or update")
     if s3_directory_markers == "none":
         raise SyqInvocationError("mv must preserve empty directories")
     argv, source_count, _ = _copy_arguments(
-        "mv", sources, if_exists=if_exists, prune=False, only_existing=False,
+        "mv", sources, compare=compare, if_exists=if_exists, prune=False, only_existing=False,
         ignore=None, ignore_from=None, max_delete=None, **copy_options,
     )
     if not source_count:
@@ -1619,7 +1626,7 @@ class Client:
         timeout: Timeout,
         check: bool,
         callbacks: Callbacks | None = None,
-        pass_fds: tuple[int, ...] = (),
+        stdin: int = subprocess.DEVNULL,
     ) -> OperationSummary:
         if callbacks is not None:
             argv = [*argv, f"--stream-mapping-fd={callbacks.child.fileno()}"]
@@ -1631,7 +1638,8 @@ class Client:
             cwd=self.process_cwd,
             env=self.env,
             timeout=resolve_timeout(timeout, self.timeout),
-            pass_fds=pass_fds if callbacks is None else (callbacks.child.fileno(),),
+            stdin=stdin,
+            pass_fds=() if callbacks is None else (callbacks.child.fileno(),),
         )
         if callbacks is not None:
             callbacks.attach(process._process)
@@ -1980,13 +1988,12 @@ class Client:
             receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
             open_noatime=open_noatime, sparse=sparse, in_place=in_place,
         )
-        results = _prepare_results_file(results)
-        with _move_results_check(argv, results) as pass_fds:
-            result = self._typed(
-                argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
-                selectors_total=None, on_event=on_event, results=results, timeout=timeout,
-                check=check, pass_fds=pass_fds,
-            )
+        stdin = _prepare_move_results(argv, results)
+        result = self._typed(
+            argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
+            selectors_total=None, on_event=on_event, results=results, timeout=timeout,
+            check=check, stdin=stdin,
+        )
         assert isinstance(result, MvResult)
         return result
 

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import io
 import json
 import os
+import subprocess
+import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -23,6 +27,8 @@ class MoveArgumentsTests(unittest.TestCase):
             dict(into="dest"), dict(src="one"), dict(src="one", as_="two", into="dest"),
             dict(srcs_in="one", as_="two"), dict(src="one", into="dest", if_exists="keep"),
             dict(src="one", into="dest", s3_directory_markers="none"),
+            dict(src="one", into="dest", compare="size"),
+            dict(src="one", into="dest", compare="metadata"),
         ):
             with self.subTest(options=options), self.assertRaises(syq.SyqInvocationError):
                 client.mv(**options)
@@ -69,15 +75,30 @@ class MoveDecoderTests(unittest.TestCase):
         self.assertIs(events[-1].removal_status, syq.MovePhaseStatus.FAILED)
         self.assertIsNone(events[-1].entries_removed)
 
+    def test_move_can_report_an_argument_error_after_opening_the_stream(self):
+        error = dict(schema="syq.automation", schema_version=6, type="error",
+                     phase="copy", message="the copy did not finish")
+        result = dict(schema="syq.automation", schema_version=6, type="result",
+                      mode="mv", status="failed", exit_code=2, dry_run=False, errors=1,
+                      copy_status="failed", removal_status="not_started", timings={"total_ms": 0},
+                      renames_planned=0, entries_renamed=0, renames_failed=0, entries_kept=0)
+        events = self.decode([self.records[0], error, result], 2)
+        self.assertIs(events[1].phase, syq.MovePhase.COPY)
+        self.assertIs(events[-1].copy_status, syq.MovePhaseStatus.FAILED)
+        self.assertIs(events[-1].removal_status, syq.MovePhaseStatus.NOT_STARTED)
+        self.assertEqual(events[-1].exit_code, 2)
+        self.assertIsNone(events[-1].files_transferred)
+
     def test_inconsistent_move_streams_are_rejected(self):
         for index, fields in (
             (0, {"schema_version": 4}), (0, {"mode": "cp"}), (0, {"endpoints": []}),
+            (1, {"action": "delete"}), (1, {"disposition": "failed"}),
             (2, {"disposition": "would_rename"}), (2, {"replaces": 1}),
             (2, {"src": "untagged"}), (2, {"disposition": "not_attempted"}),
             (-1, {"entries_kept": 1}), (-1, {"entries_renamed": 0}),
             (-1, {"entries_removed": 1}), (-1, {"copy_status": "failed"}),
             (-1, {"removal_status": "not_started"}), (-1, {"removal_status": "partial"}),
-            (-1, {"errors": 1}), (-1, {"mode": "rm"}),
+            (-1, {"errors": 1}), (-1, {"mode": "rm"}), (-1, {"files_excluded": 1}),
         ):
             records = self.records.copy()
             records[index] = records[index] | fields
@@ -87,6 +108,9 @@ class MoveDecoderTests(unittest.TestCase):
             self.decode(self.records, 23)
         with self.assertRaises(syq.SyqProtocolError):
             self.decode(self.records[:-1])
+        del self.records[-1]["files_excluded"]
+        with self.assertRaises(syq.SyqProtocolError):
+            self.decode(self.records)
 
 
 @unittest.skipUnless(EXECUTABLE, "requires SYQ_CANDIDATE_EXECUTABLE")
@@ -188,6 +212,52 @@ class MoveCandidateTests(unittest.TestCase):
             self.assertEqual(records[-1]["entries_removed"], result.entries_removed)
         self.assertEqual(dest.read_bytes(), b"irreplaceable")
         self.assertFalse(source.exists())
+
+    def test_async_results_inspection_runs_off_the_event_loop(self):
+        self.write("source", b"unchanged")
+        loop_thread = threading.get_ident()
+
+        class Sink(io.BytesIO):
+            def fileno(self):
+                if threading.get_ident() == loop_thread:
+                    raise AssertionError("fileno called on the event loop")
+                return super().fileno()
+
+        output = Sink()
+        preview = asyncio.run(self.async_client.mv(
+            "source", as_="target", dry_run=True, results=output,
+        ))
+        self.assertEqual(preview.renames_planned, 1)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["renames_planned"], 1)
+        self.assertEqual((self.base / "source").read_bytes(), b"unchanged")
+
+    def test_move_rejects_an_external_results_link_to_a_nested_file(self):
+        source = self.write("tree/nested/file", b"irreplaceable")
+        log_path = self.base / "log"
+        os.link(source, log_path)
+        with log_path.open("ab") as log:
+            with self.assertRaisesRegex(syq.SyqInvocationError, "hard links"):
+                self.client.mv("tree", as_="saved", results=log)
+        self.assertEqual(source.read_bytes(), b"irreplaceable")
+        self.assertFalse((self.base / "saved").exists())
+
+    def test_results_keep_the_callers_record_lock(self):
+        self.write("source", b"data")
+        probe = """
+import errno, fcntl, sys
+with open(sys.argv[1], "ab") as other:
+    try:
+        fcntl.lockf(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            sys.exit(0)
+        raise
+    sys.exit("another process acquired the caller's lock")
+"""
+        with (self.base / "results").open("xb") as log:
+            fcntl.lockf(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            asyncio.run(self.async_client.mv("source", as_="target", results=log))
+            subprocess.run([sys.executable, "-c", probe, log.name], check=True, timeout=10)
 
     @unittest.skipIf(os.geteuid() == 0, "root can remove from read-only directories")
     def test_copy_succeeded_but_removal_failed(self):

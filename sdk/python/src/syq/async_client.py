@@ -44,7 +44,6 @@ from .client import (
     _argument,
     _copy_arguments,
     _move_arguments,
-    _move_results_check,
     _find_arguments,
     _s3_arguments,
     _s3_write_arguments,
@@ -52,6 +51,7 @@ from .client import (
     _map_stream_cwd,
     _map_options,
     _mapping_line,
+    _prepare_move_results,
     _prepare_results_file,
     _rm_arguments,
     _results_pipe,
@@ -339,7 +339,7 @@ class _AsyncLineProcess:
         cwd: PathArgument | None,
         env: Mapping[str, str] | None,
         timeout: float | None,
-        pass_fds: tuple[int, ...] = (),
+        stdin: int = asyncio.subprocess.DEVNULL,
     ) -> _AsyncLineProcess:
         read_fd, write_fd = _results_pipe()
         read_pipe = os.fdopen(read_fd, "rb", buffering=0)
@@ -357,11 +357,11 @@ class _AsyncLineProcess:
                     *command,
                     cwd=cwd,
                     env=env,
-                    stdin=asyncio.subprocess.DEVNULL,
+                    stdin=stdin,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
-                    pass_fds=(write_fd, *pass_fds),
+                    pass_fds=(write_fd,),
                 )
             )
             try:
@@ -797,12 +797,12 @@ class AsyncClient:
         )
 
     async def _start_results(
-        self, argv: list[Argument], *, timeout: Timeout, pass_fds: tuple[int, ...] = (),
+        self, argv: list[Argument], *, timeout: Timeout, stdin: int = asyncio.subprocess.DEVNULL,
     ) -> _AsyncLineProcess:
         command = (await self._executable_value(), *argv)
         return await _AsyncLineProcess.start_results(
             command,
-            pass_fds=pass_fds,
+            stdin=stdin,
             cwd=self.process_cwd,
             env=self.env,
             timeout=resolve_timeout(timeout, self.timeout),
@@ -822,7 +822,7 @@ class AsyncClient:
         timeout: Timeout,
         check: bool,
         callbacks: Callbacks | None = None,
-        pass_fds: tuple[int, ...] = (),
+        stdin: int = asyncio.subprocess.DEVNULL,
     ) -> OperationSummary:
         if callbacks is not None:
             client = Client(executable=await self._executable_value(), process_cwd=self.process_cwd, env=self.env, timeout=self.timeout)
@@ -866,7 +866,7 @@ class AsyncClient:
                     await _complete_task(asyncio.wrap_future(coordinator.submit(callbacks.close, abort=False)))
                 finally:
                     coordinator.shutdown(wait=False)
-        process = await self._start_results(argv, timeout=timeout, pass_fds=pass_fds)
+        process = await self._start_results(argv, timeout=timeout, stdin=stdin)
         writer = _ResultsFileWriter(results)
         decoder = AutomationDecoder(
             mode=mode,
@@ -1236,15 +1236,15 @@ class AsyncClient:
             receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
             open_noatime=open_noatime, sparse=sparse, in_place=in_place,
         )
-        results = await _complete_task(
-            asyncio.create_task(asyncio.to_thread(_prepare_results_file, results))
+        # A spooled file can roll over to disk when asked for its descriptor.
+        stdin = await _complete_task(
+            asyncio.create_task(asyncio.to_thread(_prepare_move_results, argv, results))
         )
-        with _move_results_check(argv, results) as pass_fds:
-            result = await self._typed(
-                argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
-                selectors_total=None, on_event=on_event, results=results, timeout=timeout,
-                check=check, pass_fds=pass_fds,
-            )
+        result = await self._typed(
+            argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
+            selectors_total=None, on_event=on_event, results=results, timeout=timeout,
+            check=check, stdin=stdin,
+        )
         assert isinstance(result, MvResult)
         return result
 

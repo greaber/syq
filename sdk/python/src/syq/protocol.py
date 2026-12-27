@@ -389,6 +389,7 @@ class AutomationDecoder:
             self._renames = dict.fromkeys(RenameDisposition, 0)
             self._kept = 0
             self._copy_records = False
+            self._copy_failed = False
         self.expected_mode = mode
         self.expected_prune = prune
         self.expected_mapping = mapping
@@ -453,6 +454,9 @@ class AutomationDecoder:
             self._copy_records or any(value is not None for value in copied.values())
         ):
             raise SyqProtocolError("mv reported work for an unstarted copy")
+        # Native mv only accepts a copy that explicitly reported zero exclusions.
+        if copy is MovePhaseStatus.SUCCESS and (self._copy_failed or copied["files_excluded"] != 0):
+            raise SyqProtocolError("mv did not account for a complete copy")
         if removal is MovePhaseStatus.NOT_STARTED:
             if (
                 self._rm_removal_started or self._kept
@@ -461,13 +465,14 @@ class AutomationDecoder:
                 raise SyqProtocolError("mv reported work for an unstarted removal")
         elif copy is not MovePhaseStatus.SUCCESS:
             raise SyqProtocolError("mv started removal without a successful copy")
+        if removal is MovePhaseStatus.SUCCESS and self._rm_entries[RemovalDisposition.FAILED]:
+            raise SyqProtocolError("mv reported a successful removal with failed entries")
         if status is OperationStatus.SUCCESS:
             if (
                 copy is not removal
                 or copy not in (MovePhaseStatus.SUCCESS, MovePhaseStatus.NOT_STARTED)
                 or self._error_records or counts["renames_failed"]
                 or self._renames[RenameDisposition.NOT_ATTEMPTED]
-                or self._rm_entries[RemovalDisposition.FAILED]
             ):
                 raise SyqProtocolError("successful mv result contains unfinished work")
         elif not self._error_records:
@@ -578,7 +583,11 @@ class AutomationDecoder:
             if record_type in {"move_sources", "stream_result"}:
                 raise SyqProtocolError(f"unexpected {record_type} in move results")
             if record_type in {"trace", "operation_result"}:
+                if record.get("action") == OperationAction.DELETE:
+                    raise SyqProtocolError("mv cannot prune the destination")
                 self._copy_records = True
+                if record_type == "operation_result" and record.get("disposition") != Disposition.SUCCEEDED:
+                    self._copy_failed = True
             if record_type == "rename_result":
                 disposition = _enum(record, "disposition", RenameDisposition)
                 replaces = _optional_boolean(record, "replaces")
@@ -829,7 +838,8 @@ class AutomationDecoder:
                 OperationStatus.PARTIAL: {23},
                 OperationStatus.REFUSED: {25},
                 OperationStatus.ABORTED: {1},
-                OperationStatus.FAILED: {1},
+                # A child can reject its arguments after mv opened the stream.
+                OperationStatus.FAILED: {1, 2} if self.run.mode == "mv" else {1},
             }
             if exit_code not in allowed_exit_codes[status]:
                 raise SyqProtocolError(
