@@ -285,12 +285,13 @@ impl Front {
                 })
         })?;
         let Some(id) = started.id else {
-            match started.code {
-                _ if started.is_unclear() => bail!("the connection to {server} was lost. `syq job list {server}` shows whether the job has begun"),
-                // That it was lost in the first moment looks the same.
-                Some(NO_CONNECTION) => bail!("no connection to {server}. If it was lost just now, `syq job list {server}` shows whether the job has begun"),
-                _ => bail!("the job did not start"),
+            if started.is_unclear() {
+                bail!("the connection to {server} was lost. `syq job list {server}` shows whether the job has begun");
             }
+            if started.has_no_end() {
+                bail!("no connection to {server}. If it was lost just now, `syq job list {server}` shows whether the job has begun");
+            }
+            bail!("the job did not start");
         };
         writeln!(io::stdout(), "{server}:{id}")?;
         Ok(0)

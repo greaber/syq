@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 
 /// The line that every answer begins with. Login shells can say something before that.
 pub(super) const HERE: &str = "job-answers-here";
+/// What it says instead of an ID if a start is known to have failed.
+pub(super) const FAILED: &str = "did-not-start";
 /// What asks a helper for this side.
 const FLAG: &str = "--job";
 /// The same with words that no login shell changes ([`run::guarded`]).
@@ -61,7 +63,10 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
             ensure_start(start)?;
             match run::begun(start, &mut io::stderr())? {
                 Some(Ok(id)) => writeln!(out, "{id}")?,
-                Some(Err(code)) => return Ok(code),
+                Some(Err(code)) => {
+                    writeln!(out, "{FAILED}")?;
+                    return Ok(code);
+                }
                 // As if there was no connection, so that somebody asks again.
                 None => return Ok(NO_CONNECTION),
             }
@@ -74,9 +79,13 @@ pub(super) fn answer(args: &[OsString], out: &mut dyn Write, watcher: Watcher) -
                 args.get(2).map(|arg| &**arg),
             )?;
         }
-        ("exec", [_, _]) => {
-            let (job, directory) = (run::unguarded(&args[0])?, run::unguarded(&args[1])?);
-            let Err(error) = run::exec(Path::new(&job), &directory);
+        ("exec", [_, _, ..]) => {
+            let words: Vec<_> = args
+                .iter()
+                .map(|arg| run::unguarded(arg))
+                .collect::<Result<_>>()?;
+            let terminal = words.get(2).map(|word| &**word);
+            let Err(error) = run::exec(Path::new(&words[0]), &words[1], terminal);
             let _ = writeln!(io::stderr(), "{error:#}");
             return Ok(127);
         }
@@ -280,6 +289,9 @@ fn filter(dir: &Dir, command: &[OsString]) -> Result<i32> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => bail!("{name}: command not found"),
         status => {
             let status = status.with_context(|| format!("run {name}"))?;
+            if let Err(error) = ensure_all(dir) {
+                let _ = writeln!(io::stderr(), "{error:#}");
+            }
             Ok(match (status.code(), status.signal()) {
                 // That of a lost connection means something else.
                 (Some(code), _) => code.min(NO_CONNECTION - 1),

@@ -2620,6 +2620,9 @@ fn run_remote(
             if started.is_unclear() {
                 bail!("the connection to {coordinator_host} was lost. `syq job list {coordinator_target}` shows whether the copy has begun there{same}");
             }
+            if started.has_no_end() {
+                bail!("no connection to {coordinator_host}. If it was lost just now, `syq job list {coordinator_target}` shows whether the copy has begun there{same}");
+            }
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");

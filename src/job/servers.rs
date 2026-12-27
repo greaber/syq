@@ -1,7 +1,7 @@
 //! How to reach the other side ([`serve`]) on servers, and which of them to ask.
 
 use super::run::guarded;
-use super::serve::{GUARDED, HERE};
+use super::serve::{FAILED, GUARDED, HERE};
 use super::*;
 use crate::conn::{RemoteSpec, SshMultiplexer};
 use anyhow::bail;
@@ -255,6 +255,8 @@ pub(crate) struct Started {
     pub(crate) code: Option<i32>,
     /// Then the job can have begun even if there is no ID.
     was_reached: bool,
+    /// The answer to [`begun_command`] says so.
+    has_failed: bool,
     pub(crate) id: Option<String>,
 }
 
@@ -267,6 +269,7 @@ impl Started {
         Self {
             code,
             was_reached: answer.is_some(),
+            has_failed: id.as_deref() == Some(FAILED),
             id: id.filter(|id| code == Some(0) && !id.is_empty()),
         }
     }
@@ -276,7 +279,8 @@ impl Started {
         self.id.is_none() && self.has_no_end() && self.was_reached
     }
 
-    fn has_no_end(&self) -> bool {
+    /// The connection was lost, or never there, which looks the same in the first moment.
+    pub(crate) fn has_no_end(&self) -> bool {
         matches!(self.code, None | Some(NO_CONNECTION))
     }
 }
@@ -304,6 +308,10 @@ pub(crate) fn start(
     let mut start = || loop {
         let mut started = Started::new(ask(was_reached)?);
         let is_news = !was_reached;
+        if was_reached && started.id.is_none() && !started.has_failed {
+            // Whatever went wrong now says nothing about the job.
+            started.code = None;
+        }
         started.was_reached |= was_reached;
         was_reached = started.was_reached;
         if !started.is_unclear() || since.elapsed() > STARTS_WITHIN {
@@ -319,7 +327,6 @@ pub(crate) fn start(
     };
     let started: Result<Started> = start();
     let can_have_begun = match &started {
-        // Even if the server was never heard, as that can have been in the first moment.
         Ok(started) => started.id.is_some() || started.has_no_end(),
         Err(_) => was_reached,
     };

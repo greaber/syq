@@ -5,7 +5,7 @@ use super::terminal::{self, Terminal};
 use super::*;
 use anyhow::bail;
 use std::ffi::{CString, OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
@@ -20,9 +20,8 @@ const TOLD_TO_END: i32 = 128 + libc::SIGTERM;
 
 /// Letters, and digits, but none that look like others.
 const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-/// Tells [`exec`] which terminal the command has. What a login shell runs does not see that,
-/// as it could start another shell then.
-const TERMINAL: &str = "JOB_TERMINAL";
+/// Of what a command said that ended before it was under way, this much is kept and shown.
+const SAID: u64 = 1 << 16;
 
 /// What a job is to run, and how.
 #[derive(Clone, Debug, Default)]
@@ -56,7 +55,7 @@ struct Start {
 }
 
 /// Start a job. Returns its ID, or the exit status if the command ended before it was under
-/// way. What that has said goes to `errors`.
+/// way. What that has said last goes to `errors`.
 pub(super) fn start(
     me: &Me,
     order: &Order,
@@ -80,15 +79,25 @@ pub(super) fn start(
         made.with_context(|| format!("create {}", starts.display()))?;
     }
     let (dir, lock) = make(&root, order)?;
-    let runner = note(dir.id(), None).and_then(|()| spawn_runner(me, order, &dir, &lock));
+    // In this order: a job that is gone, and has not failed, looks as if it had begun.
+    let fail = |code, said| match note(dir.id(), Some((code, said))) {
+        Ok(()) => dir.remove(),
+        // Then the job itself tells.
+        Err(_) => Ok(()),
+    };
+    if let Err(error) = note(dir.id(), None) {
+        dir.remove()?;
+        return Err(error);
+    }
+    let mut runner = match spawn_runner(me, order, &dir, &lock) {
+        Ok(runner) => runner,
+        Err(error) => {
+            fail(1, format!("{error:#}\n"))?;
+            return Err(error);
+        }
+    };
     // Only the runner holds it now.
     drop(lock);
-    if runner.is_err() {
-        // In this order, or it would look as if the job had begun.
-        known.as_ref().map_or(Ok(()), fs::remove_file)?;
-        dir.remove()?;
-    }
-    let mut runner = runner?;
     let (since, limit) = (Instant::now(), order.says_ready.unwrap_or(LOGIN));
     loop {
         // In this order: one that has ended by now can have been under way before.
@@ -102,7 +111,11 @@ pub(super) fn start(
                 cancel(&dir)?;
                 runner.wait()?;
             }
-            let mut said = fs::read(dir.file("log"))?;
+            let mut log = File::open(dir.file("log"))?;
+            let long = log.metadata()?.len();
+            log.seek(io::SeekFrom::Start(long.saturating_sub(SAID)))?;
+            let mut said = Vec::new();
+            log.take(2 * SAID).read_to_end(&mut said)?;
             let code = dir.outcome()?.map_or(1, |outcome| outcome.code);
             // The others mean something else to whoever has started this.
             let is_plain = !is_late && order.says_ready.is_some() && (1..=123).contains(&code);
@@ -111,15 +124,9 @@ pub(super) fn start(
                 let limit = limit.as_secs();
                 writeln!(said, "the command was not under way after {limit} s")?;
             }
-            let last = &said[said.len().saturating_sub(1 << 16)..];
-            let last = String::from_utf8_lossy(last).into_owned();
-            // Whoever has started this may be gone, and somebody else asks. If this cannot be
-            // written, the job tells.
-            let noted = note(dir.id(), Some((code, last)));
-            let _ = errors.write_all(&said);
-            if noted.is_ok() {
-                dir.remove()?;
-            }
+            // Whoever has started this may be gone, and somebody else asks.
+            fail(code, String::from_utf8_lossy(&said).into_owned())?;
+            errors.write_all(&said)?;
             return Ok(Err(code));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -367,7 +374,10 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
         false => None,
     };
     let mut child = match directory {
-        Some(directory) => in_login(me, &dir, directory),
+        Some(directory) => {
+            let terminal = terminal.as_ref().map(Terminal::path).transpose()?;
+            in_login(me, &dir, directory, terminal.as_deref())
+        }
         None => {
             let command = take_command(&dir.0)?;
             let mut child = Command::new(&command[0]);
@@ -377,9 +387,6 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     };
     child.env(STATUS, dir.file("status.json"));
     child.env(READY, dir.file("ready"));
-    if let Some(terminal) = &terminal {
-        child.env(TERMINAL, terminal.path()?);
-    }
     // A command that signals its own group, as many scripts do at the end, does not mean
     // this process. And one that leads a group cannot leave the session.
     child.process_group(0);
@@ -448,8 +455,9 @@ fn take_command(job: &Path) -> Result<Vec<OsString>> {
         .collect())
 }
 
-/// The command as it runs in the environment that people find when they log in.
-fn in_login(me: &Me, dir: &Dir, directory: &OsStr) -> Command {
+/// The command as it runs in the environment that people find when they log in. The shell
+/// does not have the `terminal`, as many start another one then.
+fn in_login(me: &Me, dir: &Dir, directory: &OsStr, terminal: Option<&OsStr>) -> Command {
     let shell = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute());
     let shell = shell.unwrap_or_else(|| "/bin/sh".into());
     let mut line = OsString::from("exec");
@@ -458,7 +466,7 @@ fn in_login(me: &Me, dir: &Dir, directory: &OsStr) -> Command {
         line.push(quoted(word));
     }
     line.push(" exec");
-    for word in [dir.0.as_os_str(), directory] {
+    for word in [dir.0.as_os_str(), directory].into_iter().chain(terminal) {
         line.push(" ");
         line.push(quoted(guarded(word).as_ref()));
     }
@@ -565,9 +573,13 @@ pub(super) fn cancel(dir: &Dir) -> Result<bool> {
     Ok(did_run)
 }
 
-/// Become the command of the `job`, in this directory. This is in the environment of a login.
-/// [`start`] waits until the command runs.
-pub(super) fn exec(job: &Path, directory: &OsStr) -> Result<std::convert::Infallible> {
+/// Become the command of the `job`, in this directory, with this terminal for its output.
+/// This is in the environment of a login. [`start`] waits until the command runs.
+pub(super) fn exec(
+    job: &Path,
+    directory: &OsStr,
+    terminal: Option<&OsStr>,
+) -> Result<std::convert::Infallible> {
     let command = take_command(job)?;
     let name = command.first().context("there is no command to run")?;
     let ready = std::env::var_os(READY).map(PathBuf::from);
@@ -580,9 +592,9 @@ pub(super) fn exec(job: &Path, directory: &OsStr) -> Result<std::convert::Infall
     let mut there = std::env::set_current_dir(directory);
     let mut run = Command::new(name);
     run.args(&command[1..]).env("PWD", directory);
-    run.env_remove(READY).env_remove(TERMINAL);
-    if let Some(terminal) = std::env::var_os(TERMINAL) {
-        there = there.and_then(|()| terminal::write_to(&terminal, &mut run));
+    run.env_remove(READY);
+    if let Some(terminal) = terminal {
+        there = there.and_then(|()| terminal::write_to(terminal, &mut run));
         // Nobody can turn a page there, and a log needs no colours.
         run.envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")]);
     }

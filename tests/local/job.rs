@@ -958,9 +958,23 @@ fn what_became_of_a_start_can_be_asked() {
         }
     }
     assert_eq!(lab.job(&["list"]), "");
-    // The connection is lost after the greeting.
+    // The connection is lost after the greeting, and nobody can read what became of the job
+    // when syq first asks.
     std::fs::write(lab.path("down/one-answer"), "").unwrap();
-    let output = lab.output(&["run", "one", "--", "sh", "-c", "echo x >> ran"]);
+    let starts = lab.path("one/.local/state/syq/jobs/.starts");
+    let mode = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&starts, mode).unwrap();
+    };
+    let logins = || std::fs::read_to_string(lab.path("logins")).unwrap();
+    let output = std::thread::scope(|scope| {
+        let run = scope.spawn(|| lab.output(&["run", "one", "--", "sh", "-c", "echo x >> ran"]));
+        lab.until("it ran", || lab.path("one/ran").exists());
+        mode(0o000);
+        lab.until("it asked twice", || logins().lines().count() == 3);
+        mode(0o700);
+        run.join().unwrap()
+    });
     let errors = text(&output.stderr);
     assert!(errors.contains("lost the connection to one; asking"));
     lab.job(&["wait", &text(&output.stdout)]);
@@ -998,6 +1012,10 @@ fn a_log_that_could_not_be_written_says_so() {
             "{errors}"
         );
     }
+    // A command that reads it cannot know.
+    let output = lab.output(&["log", &job, "--", "wc", "-c"]);
+    assert!(output.status.success());
+    assert!(text(&output.stderr).contains("the end of this log is missing"));
 }
 
 /// Where the user has a systemd of their own, a job does not end with what has started it.
