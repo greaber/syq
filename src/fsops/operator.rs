@@ -292,6 +292,17 @@ impl OperatorDirectorySelection {
         mode: u32,
         require_absent: bool,
     ) -> Result<(DirectoryAnchor, bool)> {
+        if require_absent {
+            // Only a named component can be created exclusively. A trailing
+            // "." names the directory itself. A final ".." would walk back
+            // into a parent without ever testing whether it was new.
+            while self.missing.back().is_some_and(|part| part == b".") {
+                self.missing.pop_back();
+            }
+            if self.missing.back().is_none_or(|part| part == b"..") {
+                return Err(appeared_after_precondition());
+            }
+        }
         let mut created = false;
         // A component stays missing until it is reached. A client asks for
         // the directory to be anchored right behind this request, which must

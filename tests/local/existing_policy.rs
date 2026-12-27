@@ -227,6 +227,21 @@ fn new_placement_stays_strict_when_updates_are_allowed() {
 }
 
 #[test]
+fn into_new_never_uses_an_existing_parent_as_the_new_directory() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"source");
+    write(&t.path("dst/file"), b"original");
+    for path in ["dst/missing/..", "dst/missing/../."] {
+        let output = native_syq(&["cp", &t.s("src/file"), "--into-new", &t.s(path)]);
+        assert!(!output.status.success(), "{path}: {output:?}");
+        assert_eq!(read(&t.path("dst/file")), b"original");
+        assert!(!t.path("dst/missing").exists());
+    }
+    run_native_ok(&["cp", &t.s("src/file"), "--into-new", &t.s("dst/new/.")]);
+    assert_eq!(read(&t.path("dst/new/file")), b"source");
+}
+
+#[test]
 fn into_new_copies_a_directorys_contents_into_the_directory_it_creates() {
     // The new directory is the copy's root: creating it once must not count
     // as finding it already there. Copying metadata or hard links, or
