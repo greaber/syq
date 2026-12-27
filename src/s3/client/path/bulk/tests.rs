@@ -538,3 +538,57 @@ async fn a_provider_body_failure_keeps_the_received_status() {
     assert_eq!(response.headers()["retry-after"], "2");
     assert!(response.into_body().collect().await.is_err());
 }
+
+#[tokio::test]
+async fn read_only_groups_check_the_method_and_every_host_separately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let endpoint = format!("http://{authority}");
+    let key = format!("{endpoint}/bucket/key");
+    let (client, mut streams) = link().await;
+    let queue = Queue::new(client);
+    let read = || {
+        Request::get(&key)
+            .header("host", &authority)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let mut invalid_host = read();
+    invalid_host
+        .headers_mut()
+        .append(header::HOST, "different.example".parse().unwrap());
+    let service = async {
+        let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+        let head = header(&mut conn).await;
+        assert!(head.starts_with("GET /bucket/key HTTP/1.1\r\n"));
+        assert!(!head.contains("different.example"));
+        conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    };
+    let relay = async {
+        let (r, s) = streams.recv().await.unwrap();
+        serve(provider(&endpoint, true), r.into_body(), s)
+            .await
+            .unwrap();
+    };
+    let (valid, wrong_host, write, (), ()) = tokio::join!(
+        queue.submit(read(), Pool::Small),
+        queue.submit(invalid_host, Pool::Small),
+        queue.submit(put(&key), Pool::Small),
+        service,
+        relay
+    );
+    let response = valid.unwrap().try_into_http1x().unwrap();
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "ok"
+    );
+    for denied in [wrong_host, write] {
+        let Err(error) = denied else {
+            panic!("disallowed request reached storage")
+        };
+        assert!(retry::marked_permanent(&error));
+    }
+    assert!(streams.try_recv().is_err());
+}

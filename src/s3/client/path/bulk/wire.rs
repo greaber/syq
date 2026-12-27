@@ -14,16 +14,17 @@ pub(super) const COMMAND: usize = 32 << 10;
 pub(super) const REQUEST: usize = COMMAND * COUNT + 1;
 pub(super) const REPLY: usize = crate::data_path::mux::HEADERS as usize + SHORT + 64;
 
-// Sending a literal copy of every repeated field loses the header compression
-// of the individual HTTP/2 streams. Within one group only, refer back to the
-// field at the *same position* in its first header block. Each position can
-// be referenced once per message. Never guess which values are common, or
-// reorder repeated fields. Bodies and trailers are independent.
+// Within one group only, refer back to the same position in the first
+// non-empty block. Metadata arrives in arbitrary map order. A stable sort
+// groups fields by name and keeps the order of every repeated header.
+// One position can be used only once per block. Bodies, sensitive values
+// and trailers never use references.
 #[derive(Serialize, Deserialize)]
 enum Field<'a> {
     Same,
     Value(&'a serde_bytes::Bytes),
     Pair(&'a str, &'a serde_bytes::Bytes),
+    Private(&'a str, &'a serde_bytes::Bytes),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Fields<'a>(#[serde(borrow)] Vec<Field<'a>>);
@@ -38,13 +39,23 @@ fn sensitive(name: &HeaderName) -> bool {
     )
 }
 
+fn ordered(map: &HeaderMap) -> Vec<(&HeaderName, &HeaderValue)> {
+    let mut fields: Vec<_> = map.iter().collect();
+    fields.sort_by_key(|(name, _)| name.as_str());
+    fields
+}
+
 impl Template {
     pub(super) fn encode<'a>(&self, map: &'a HeaderMap) -> Fields<'a> {
         Fields(
-            map.iter()
+            ordered(map)
+                .into_iter()
                 .enumerate()
                 .map(|(i, (key, value))| {
                     let bytes = serde_bytes::Bytes::new(value.as_bytes());
+                    if value.is_sensitive() && !sensitive(key) {
+                        return Field::Private(key.as_str(), bytes);
+                    }
                     match self.0.get(i) {
                         Some((k, v)) if k == key => {
                             if !value.is_sensitive() && !v.is_sensitive() && v == value {
@@ -62,8 +73,12 @@ impl Template {
 
     pub(super) fn first(&mut self, map: &HeaderMap) {
         if self.0.is_empty() {
-            self.0
-                .extend(map.iter().take(64).map(|(n, v)| (n.clone(), v.clone())));
+            self.0.extend(
+                ordered(map)
+                    .into_iter()
+                    .take(64)
+                    .map(|(n, v)| (n.clone(), v.clone())),
+            );
             for (name, value) in &mut self.0 {
                 if sensitive(name) {
                     value.set_sensitive(true);
@@ -85,7 +100,7 @@ impl Field<'_> {
         base: Option<&(HeaderName, HeaderValue)>,
     ) -> Result<(HeaderName, HeaderValue)> {
         let (name, mut value) = match (self, base) {
-            (Self::Pair(k, v), _) => (
+            (Self::Pair(k, v) | Self::Private(k, v), _) => (
                 HeaderName::from_bytes(k.as_bytes())?,
                 HeaderValue::from_bytes(v)?,
             ),
@@ -93,7 +108,7 @@ impl Field<'_> {
             (Self::Same, Some((k, v))) if !v.is_sensitive() => return Ok((k.clone(), v.clone())),
             _ => anyhow::bail!("missing storage header field"),
         };
-        if sensitive(&name) {
+        if sensitive(&name) || matches!(self, Self::Private(..)) {
             value.set_sensitive(true);
         }
         Ok((name, value))
@@ -255,6 +270,7 @@ mod tests {
         first.append("x-a", "two".parse().unwrap());
         first.insert("x-b", "three".parse().unwrap());
         let mut different = HeaderMap::new();
+        different.append("x-b", "three".parse().unwrap());
         different.append("x-a", "one".parse().unwrap());
         different.append("x-a", "changed".parse().unwrap());
         different.append("x-c", HeaderValue::from_bytes(b"opaque\xff").unwrap());
@@ -294,11 +310,15 @@ mod tests {
         );
         table.first(&map);
         let again = table.encode(&map);
-        assert!(again.0.iter().all(|v| matches!(v, Field::Value(_))));
+        assert!(again
+            .0
+            .iter()
+            .all(|v| matches!(v, Field::Value(_) | Field::Private(..))));
         assert!(Fields(vec![Field::Same]).decode(&table).is_err());
         let copy = again.decode(&table).unwrap();
         assert_eq!(copy, map);
         assert!(copy["authorization"].is_sensitive());
         assert!(copy["cookie"].is_sensitive());
+        assert!(copy["x-private"].is_sensitive());
     }
 }
