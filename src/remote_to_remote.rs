@@ -2580,7 +2580,15 @@ fn run_remote(
             }
             anyhow::Ok(output)
         };
-        let started = crate::detached::start(&coordinator_target, args.rsh.is_none(), || {
+        // What `syq jobs` needs as well.
+        let options = [
+            ("--rsh", args.rsh.is_some()),
+            ("--syq-path", args.syq_path.is_some()),
+            ("--no-bootstrap", args.no_bootstrap),
+        ];
+        let options = options.iter().filter(|(_, is_given)| *is_given);
+        let options: Vec<_> = options.map(|(option, _)| *option).collect();
+        let started = crate::detached::start(&coordinator_target, options.is_empty(), || {
             spec.with_helper(
                 |_| run(),
                 |out| {
@@ -2600,13 +2608,6 @@ fn run_remote(
             bail!("could not start detached transfer on {coordinator_host}");
         };
         let job = format!("{coordinator_target}:{id}");
-        let options = [
-            ("--rsh", args.rsh.is_some()),
-            ("--syq-path", args.syq_path.is_some()),
-            ("--no-bootstrap", args.no_bootstrap),
-        ];
-        let options = options.iter().filter(|(_, is_given)| *is_given);
-        let options: Vec<_> = options.map(|(option, _)| *option).collect();
         let how = match &options[..] {
             [] => "`syq jobs` shows how far it is".to_owned(),
             options => format!(

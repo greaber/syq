@@ -350,6 +350,22 @@ fn what_does_not_stop_by_itself_is_killed() {
     }
 }
 
+/// The list of servers only saves typing.
+#[test]
+fn a_job_starts_if_its_server_cannot_be_remembered() {
+    let lab = Lab::new(&["one"]);
+    // Nothing can be written there, as a file is in the way.
+    std::fs::write(lab.path("laptop/.local"), "").unwrap();
+    let output = lab.output(&["run", "one", "--", "true"]);
+    let errors = text(&output.stderr);
+    assert!(
+        errors.contains("job: cannot remember one, so name it"),
+        "{errors}"
+    );
+    let job = text(&output.stdout);
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
+}
+
 /// Many scripts end with that. They mean what they have started, and not the job itself.
 #[test]
 fn a_command_can_kill_its_own_group() {

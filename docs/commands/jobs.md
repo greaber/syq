@@ -14,8 +14,9 @@ hostA:kq7wd  done           photos → hostB:backup   2 h ago
 
 This asks all servers where you started a copy with `--detach` from this
 machine and account. The jobs themselves are on the server that runs the copy,
-so from another machine, name that server: `syq jobs list hostA`. A server that
-you only reach with `--rsh` is not remembered. Name it, with the same `--rsh`.
+so from another machine, name that server: `syq jobs list hostA`. Do the same if
+you started the copy with `--rsh`, `--syq-path` or `--no-bootstrap`, and give that
+option again.
 
 A job needs no daemon. Besides the copy itself, one small process runs until the
 copy ends, and only its log and result stay, in `~/.local/state/syq/jobs` on that

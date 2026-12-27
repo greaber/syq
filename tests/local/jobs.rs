@@ -281,56 +281,55 @@ fn a_copy_that_its_destination_runs_is_named_after_that() {
     );
 }
 
-/// It only makes the list shorter to type.
+/// `syq jobs` uses a connection that persistence keeps open, but whoever only looks starts and
+/// records nothing.
 #[test]
-fn a_detached_copy_starts_if_its_server_cannot_be_remembered() {
+fn looking_for_jobs_leaves_no_trace_of_a_connection() {
     let servers = Servers::new();
-    write(&servers.t.path("src"), b"contents");
-    // Nothing can be written there, as a file is in the way.
-    write(&servers.t.path("home/.local"), b"");
-    // Without `--rsh`, it is remembered.
-    let bin = servers.t.path("remote-bin");
-    fs::create_dir_all(&bin).unwrap();
-    let ssh = "#!/bin/sh\nfor line; do :; done\nexec \"$FAKE_RSH\" host \"$line\"\n";
-    executable(&bin.join("ssh"), ssh.as_bytes());
+    fs::create_dir_all(servers.t.path("remote-home")).unwrap();
+    let bin = servers.t.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let ssh = br#"#!/bin/sh
+echo "$*" >> "$FAKE_SSH_ARGUMENTS"
+for line; do :; done
+HOME="$FAKE_REMOTE_HOME" exec /bin/sh -c "$line"
+"#;
+    executable(&bin.join("ssh"), ssh);
+    let arguments = servers.t.path("arguments");
+    fs::create_dir_all(servers.t.runtime()).unwrap();
+    let private = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(servers.t.runtime(), private).unwrap();
     let run = |args: &[&str]| {
-        let mut command = servers.syq(args);
-        let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
-        let mut plain = Command::new(env!("CARGO_BIN_EXE_syq"));
-        plain.arg(&args[0]).args(&args[3..]);
-        let path = std::env::var("PATH").unwrap();
-        for (name, value) in command.get_envs() {
-            plain.env(name, value.unwrap());
-        }
-        plain.env("PATH", format!("{}:{path}", bin.display()));
-        plain.env("FAKE_RSH", &servers.rsh);
-        command = plain;
-        command.run().unwrap()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        command.args(args).env("PATH", path);
+        command
+            .env("HOME", servers.t.path("home"))
+            .env("XDG_CONFIG_HOME", servers.t.path("config"))
+            .env("XDG_RUNTIME_DIR", servers.t.runtime())
+            .env("FAKE_REMOTE_HOME", servers.t.path("remote-home"))
+            .env("FAKE_SSH_ARGUMENTS", &arguments);
+        let output = command.run().unwrap();
+        assert_output_ok(&output);
+        text(&output)
     };
-    let (from, to) = (servers.t.s("src"), servers.t.s("dst"));
-    let output = run(&[
-        "cp",
-        "-q",
-        "--no-tcp",
-        "--detach",
-        "--peer-auth",
-        "own-credentials",
-        "--from",
-        "hostA",
-        "--src",
-        &from,
-        "--to",
-        "hostB",
-        "--as",
-        &to,
-    ]);
-    assert_output_ok(&output);
-    let errors = stderr_of(&output);
-    assert!(
-        errors.contains("syq: cannot remember hostA, so name it"),
-        "{errors}"
+    run(&["persist", "on"]);
+    let syq = env!("CARGO_BIN_EXE_syq");
+    let list = ["jobs", "--syq-path", syq, "list", "hostA"];
+    run(&list);
+    let status = || -> serde_json::Value {
+        serde_json::from_str(&run(&["persist", "status", "--json"])).unwrap()
+    };
+    let before = status();
+    assert_eq!(
+        before["connections"].as_array().map(Vec::len),
+        Some(0),
+        "{before}"
     );
-    let job = text(&output);
-    assert_output_ok(&servers.jobs(&["wait", &job]));
-    assert!(read(&servers.t.path("dst")) == b"contents");
+    let said = fs::read_to_string(&arguments).unwrap();
+    assert!(
+        !said.contains("ControlPersist") && !said.contains("ControlMaster=auto"),
+        "{said}"
+    );
+    run(&["persist", "off"]);
 }

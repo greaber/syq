@@ -3967,13 +3967,11 @@ impl RemoteSpec {
             })
     }
 
-    /// A login that runs this over the connection that persistence keeps open.
-    /// None if there is no such connection now.
+    /// A login that runs this over a connection that is open. If that ends
+    /// meanwhile, ssh makes one of its own, which ends with the command.
+    /// None if there was none.
     pub(crate) fn on_open_connection(&self, remote_command: &str) -> Option<Command> {
-        let path = &self.ssh_multiplexer.as_ref()?.path;
-        if !crate::persistence::socket_is_ready(path).unwrap_or(false) {
-            return None;
-        }
+        self.ssh_multiplexer.as_ref()?;
         let mut login = self.ssh_command(SshConnection::Worker, false);
         login.arg(remote_command);
         Some(login)

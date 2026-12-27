@@ -99,19 +99,13 @@ impl Helpers {
         crate::transfer::ensure_port_reaches_ssh(endpoint.port, &rsh)?;
         let mut open = None;
         if self.rsh.is_none() {
-            let persistent = || {
-                let scope = crate::persistence::scope_for_implicit_ssh(None)?;
-                let (user, host) = (endpoint.user.as_deref(), &endpoint.host);
-                scope
-                    .map(|scope| {
-                        SshMultiplexer::persistent(&scope, user, host, endpoint.port, None)
-                    })
-                    .transpose()
-            };
-            open = persistent().unwrap_or_else(|error| {
-                crate::output::diagnostic!("syq jobs: warning: cannot use persistent SSH connections ({error:#}); continuing without persistence");
-                None
-            });
+            let (user, host) = (endpoint.user.as_deref(), &endpoint.host);
+            open = crate::persistence::open_connection(user, host, endpoint.port).unwrap_or_else(
+                |error| {
+                    crate::output::diagnostic!("syq jobs: warning: cannot use persistent SSH connections ({error:#}); continuing without persistence");
+                    None
+                },
+            );
             // Whoever only asks for a job need not wait for minutes, or notice much later
             // that the network is gone.
             for option in [
@@ -133,7 +127,7 @@ impl Helpers {
             syq_path: self.syq_path.clone(),
             bootstrap_helper: self.syq_path.is_none() && !self.no_bootstrap,
             quiet: silent,
-            ssh_multiplexer: open.map(Arc::new),
+            ssh_multiplexer: open.map(|control| Arc::new(SshMultiplexer::open(&control))),
             ..RemoteSpec::new(endpoint.user, endpoint.host, endpoint.port, rsh)
         })
     }
@@ -185,7 +179,8 @@ pub(crate) fn start_command(
 }
 
 /// `ask` runs [`start_command`] on `server`, and returns its output. This remembers the
-/// server, unless only a `--rsh` leads there, which `syq jobs` would need as well.
+/// server, unless `syq jobs` needs the same options as well to get there, or to install
+/// nothing.
 pub(crate) fn start(
     server: &str,
     is_found_again: bool,
