@@ -163,41 +163,42 @@ impl Offer<'_> {
 }
 
 impl Chosen {
-    /// Read what goes along. None if there is nothing to send.
+    /// Read what goes along. None if there is nothing to send. An error if a source
+    /// that is a file could not be read, as it may have gone away.
     pub(super) fn read(
         self,
         src: &mut dyn Conn,
         sources: &[RegisteredSourceRoot],
         opts: &Opts,
         existence: Existence,
-    ) -> Option<SentAhead> {
-        let mut read = Vec::new();
-        for chosen in self.files.chunk_by(|a, b| a.source == b.source) {
-            let source = &sources[chosen[0].source].selection;
-            let listed: Vec<_> = chosen.iter().map(|file| file.entry.clone()).collect();
-            let found = src.read_listed(source, &listed, &self.wanted);
+    ) -> Result<Option<SentAhead>> {
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_READ_AHEAD_READY_FILE",
+            "SYQ_TEST_READ_AHEAD_CONTINUE_FILE",
+            "sources that are about to be read ahead",
+        )?;
+        let listed = self.files.iter();
+        let listed: Vec<_> = listed
+            .map(|file| (&sources[file.source].selection, &file.entry))
+            .collect();
+        let read = match listed.is_empty() {
+            true => Vec::new(),
             // What fails here is reported when it is read in its turn.
-            let found = found.unwrap_or_default().into_iter();
-            read.extend(found.map(|(path, block)| (chosen[0].source, path, block)));
-        }
+            false => src.read_listed(&listed, &self.wanted).unwrap_or_default(),
+        };
         let mut read = read.into_iter().peekable();
         let mut files = Vec::new();
-        for ChosenFile {
-            index,
-            source,
-            entry,
-        } in self.files
-        {
-            let is_it =
-                |(of, path, _): &(usize, PathBytes, _)| *of == source && *path == entry.path;
-            let Some((.., block)) = read.next_if(is_it) else {
+        for (place, ChosenFile { index, entry, .. }) in self.files.into_iter().enumerate() {
+            let block = read.next_if(|(read, _)| *read == place);
+            let block = block.map(|(_, block)| block).filter(|block| {
+                block.data.len() as u64 == entry.size
+                    && !opts.source_changed(&entry, block.source.as_ref())
+            });
+            let Some(block) = block else {
+                ensure!(!entry.path.is_empty(), "a source was not read");
                 continue;
             };
-            if block.data.len() as u64 != entry.size
-                || opts.source_changed(&entry, block.source.as_ref())
-            {
-                continue;
-            }
             let mut meta = opts.metadata_for(&entry.path, &entry);
             meta.mode = file_mode(opts, &entry.path, &entry);
             files.push(FileAhead {
@@ -209,9 +210,9 @@ impl Chosen {
         }
         let makes = self.directories.iter().any(|it| it.new.is_some());
         if files.is_empty() && !makes && (self.directories.is_empty() || !self.finish) {
-            return None;
+            return Ok(None);
         }
-        Some(SentAhead {
+        Ok(Some(SentAhead {
             copy_id: opts.copy_id,
             flags: publication_metadata_flags(opts.flags),
             precise_mtime: opts.precise_mtime,
@@ -220,7 +221,7 @@ impl Chosen {
             finish: self.finish,
             several: sources.len() > 1,
             existence,
-        })
+        }))
     }
 }
 

@@ -476,7 +476,7 @@ fn any_sources_and_destination_take_one_request() {
     .into_iter()
     .enumerate()
     {
-        let copies = |name: &str, env: &[(&str, &str)]| {
+        let copies = |name: &str, usual: bool| {
             let _ = fs::remove_dir_all(t.path("cache"));
             let base = format!("{name}-{index}");
             for path in ["other", "old", "there/other", "there/a"] {
@@ -485,12 +485,7 @@ fn any_sources_and_destination_take_one_request() {
             change(&t, "src/one", &prng(100, 70), 1_600_000_000);
             change(&t, "src/tree/sub/b", &prng(100, 73), 1_600_000_000);
             times(1_600_000_000);
-            let target = t.s(&format!("{base}/{}", target.trim_end_matches('/')));
-            let slash = if options.starts_with("rsync") && target.ends_with('/') {
-                "/"
-            } else {
-                ""
-            };
+            let target = t.s(&format!("{base}/{target}"));
             let sources = sources.split(' ').map(|name| t.s(&format!("src/{name}")));
             let sources: Vec<_> = sources.collect();
             let mut found = Vec::new();
@@ -501,7 +496,7 @@ fn any_sources_and_destination_take_one_request() {
                     times(1_600_000_100);
                 }
                 let (command, option) = options.split_once(' ').unwrap();
-                let destination = format!("host:{target}{slash}");
+                let destination = format!("host:{target}");
                 let mut args = vec![command];
                 if command == "rsync" {
                     args.push(option);
@@ -517,17 +512,25 @@ fn any_sources_and_destination_take_one_request() {
                     });
                     args.push(&target);
                 }
-                let (output, log) = push(&t, &args, env);
+                // With a rule, the receiver is not told what the sources hold.
+                let rule = match command {
+                    "rsync" => "--exclude=none-is-called-this",
+                    _ => "--ignore=none-is-called-this",
+                };
+                args.extend(usual.then_some(rule));
+                let (output, log) = push(&t, &args, &[]);
                 assert_output_ok(&output);
-                if env.is_empty() {
+                if usual {
+                    assert_eq!(log, "");
+                } else {
                     assert_asked_once(&t);
                 }
                 found.push((summary(&output), tree(&base), log));
             }
             found
         };
-        let usual = copies("usual", &[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
-        let ahead = copies("ahead", &[]);
+        let usual = copies("usual", true);
+        let ahead = copies("ahead", false);
         let context = format!("{sources} {options} {target}");
         let seen = |found: &[(String, Vec<_>, String)]| -> Vec<_> {
             let seen = found.iter();
@@ -612,6 +615,78 @@ fn a_copy_onto_something_else_is_refused_as_ever() {
         let usual = run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]);
         assert_ne!(usual.0, Some(0), "{sources} {options} {target}");
         assert_eq!(run(&[]), usual, "{sources} {options} {target}");
+    }
+}
+
+/// If a source that is a file goes away before it is read, or cannot be read at
+/// once, the copy goes on as if nothing had been tried. A directory that has to be
+/// new is not left behind, or the same command could not be used again.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_goes_away_leaves_no_new_directory() {
+    let t = Tmp::new();
+    change(&t, "src/tree/a", b"a", 1_600_000_000);
+    let sources = [t.s("src/one"), t.s("src/tree")];
+    let dst = t.s("dst");
+    let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+    let hold = [
+        ("SYQ_TEST_READ_AHEAD_READY_FILE", &ready[..]),
+        ("SYQ_TEST_READ_AHEAD_CONTINUE_FILE", &proceed[..]),
+    ];
+    for option in ["--into-new", "--into"] {
+        change(&t, "src/one", b"one", 1_600_000_000);
+        for file in [&ready, &proceed] {
+            let _ = fs::remove_file(file);
+        }
+        let args = ["cp", &*sources[0], &*sources[1], option, &*dst];
+        let (output, log) = std::thread::scope(|scope| {
+            let copy = scope.spawn(|| push(&t, &args, &hold));
+            wait_for(
+                "the sources to be listed",
+                std::time::Duration::from_secs(30),
+                || Path::new(&ready).exists(),
+            );
+            fs::remove_file(&sources[0]).unwrap();
+            release_confinement_barrier(Path::new(&proceed));
+            copy.join().unwrap()
+        });
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(log, "", "{option}");
+        assert!(!Path::new(&dst).exists(), "{option}: {output:?}");
+    }
+    // Slow storage does not hold up the start for each of many files.
+    let names: Vec<_> = (0..60).map(|i| format!("many/{i}")).collect();
+    for name in &names {
+        change(&t, &format!("src/{name}"), name.as_bytes(), 1_600_000_000);
+    }
+    let sources: Vec<_> = names
+        .iter()
+        .map(|name| t.s(&format!("src/{name}")))
+        .collect();
+    let destination = format!("host:{dst}/");
+    let mut args = vec!["rsync", "-a"];
+    args.extend(sources.iter().map(String::as_str));
+    args.push(&destination);
+    let read = t.s("read");
+    let slow = [
+        ("SYQ_TEST_SMALL_READ_MS", "10"),
+        ("SYQ_TEST_LISTED_READING_MS", "30"),
+        ("SYQ_TEST_LISTED_CONTENTS", &read[..]),
+    ];
+    let (output, log) = push(&t, &args, &slow);
+    assert_output_ok(&output);
+    assert_eq!(log, "");
+    let read = fs::read_to_string(&read).unwrap();
+    assert_eq!(
+        read.lines()
+            .filter(|line| line.starts_with("sent "))
+            .count(),
+        1,
+        "{read}"
+    );
+    for name in &names {
+        let copied = t.path(&format!("dst/{}", name.trim_start_matches("many/")));
+        assert_eq!(fs::read(&copied).unwrap(), name.as_bytes());
     }
 }
 

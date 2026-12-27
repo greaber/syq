@@ -5704,7 +5704,9 @@ fn run_transfer(
             sources.collect(),
             &opts.ignore,
             &foreseen::Telling {
-                or_root: !is_directory(&roots[0]) && !exact && !missing_is_dir,
+                or_root: args.native.placement == Placement::Rsync
+                    && !several
+                    && !is_directory(&roots[0]),
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
@@ -5713,7 +5715,13 @@ fn run_transfer(
                 ahead: offer,
             },
         )?;
-        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, roots, &opts, existence));
+        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, existence));
+        let Ok(ahead) = ahead.transpose() else {
+            // Look at them again before the destination is created for them.
+            src_ctl.queue_scans(Vec::new(), (&[], false)).ok()?;
+            return None;
+        };
+        let ahead = ahead.flatten();
         if is_new && ahead.is_none() {
             return None;
         }

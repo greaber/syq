@@ -375,14 +375,13 @@ pub trait Conn: Send {
     ) -> crate::scan::Peeked<Vec<Vec<&Entry>>> {
         crate::scan::Peeked::No
     }
-    /// The contents of the files among `listed` that are `wanted`
+    /// The contents of the files among `listed`, each in its source, that are `wanted`
     /// (`FsOps::read_listed`), if the source is in this process.
     fn read_listed(
         &mut self,
-        _source: &RegisteredPath,
-        _listed: &[Entry],
+        _listed: &[(&RegisteredPath, &Entry)],
         _wanted: &crate::proto::ContentsAhead,
-    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
+    ) -> Result<Vec<(usize, crate::proto::SmallBlock)>> {
         bail!("this connection reads nothing ahead")
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,

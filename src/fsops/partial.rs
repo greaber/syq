@@ -2768,27 +2768,27 @@ impl FsOps {
         Ok(Response::SmallBlocks(blocks))
     }
 
-    /// The files among `listed`, which are entries of `source`, that the
-    /// receiver wants, if there are few and they take no more than it asked for
-    /// together with their attributes. Those that cannot be read are left out,
-    /// and so are the last ones if reading takes long.
+    /// The files among `listed`, by their place there, that the receiver wants, if
+    /// there are few and they take no more than it asked for together with their
+    /// attributes. Those that cannot be read are left out, and so are the last ones
+    /// if reading takes long.
     pub(crate) fn read_listed(
         &mut self,
-        source: &RegisteredPath,
-        listed: &[Entry],
+        listed: &[(&RegisteredPath, &Entry)],
         wanted: &ContentsAhead,
-    ) -> Result<Vec<(PathBytes, SmallBlock)>> {
+    ) -> Result<Vec<(usize, SmallBlock)>> {
         let bytes = u64::from(wanted.bytes);
         let files: Vec<_> = listed
             .iter()
-            .filter(|entry| entry.kind == Kind::File && entry.size <= wanted.largest)
-            .filter(|entry| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .enumerate()
+            .filter(|(_, (_, entry))| entry.kind == Kind::File && entry.size <= wanted.largest)
+            .filter(|(_, (_, entry))| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         let attributes = |entry: &Entry| {
             let attributes = entry.inode_metadata.as_ref();
             attributes.map_or(0, |attributes| attributes.size_hint()) as u64
         };
-        let total = files.iter().try_fold(0u64, |total, entry| {
+        let total = files.iter().try_fold(0u64, |total, (_, (_, entry))| {
             total
                 .checked_add(entry.size)?
                 .checked_add(attributes(entry))
@@ -2801,7 +2801,7 @@ impl FsOps {
         }
         let reads = files
             .iter()
-            .map(|entry| {
+            .map(|(_, (source, entry))| {
                 Ok(SmallRead {
                     path: entry.path.clone(),
                     source: Some(source.join(&entry.path)?),
@@ -2823,10 +2823,10 @@ impl FsOps {
         })?;
         // The attributes were read again.
         let mut room = bytes;
-        let files: Vec<_> = reads
+        let files: Vec<_> = files
             .into_iter()
             .zip(blocks)
-            .filter_map(|(read, block)| Some((read.path, block.ok()?)))
+            .filter_map(|((index, _), block)| Some((index, block.ok()?)))
             .take_while(|(_, block)| {
                 let left = room.checked_sub(block.bytes_with_attributes());
                 room = left.unwrap_or(0);

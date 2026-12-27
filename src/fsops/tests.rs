@@ -527,16 +527,12 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         since: None,
         largest: u64::MAX,
     };
-    let files = worker
-        .read_listed(&selections[0], &listed, &wanted(100))
-        .unwrap();
-    let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
-    assert_eq!(names, [b"whole"]);
+    let listed: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
+    let files = worker.read_listed(&listed, &wanted(100)).unwrap();
+    let places: Vec<_> = files.iter().map(|(place, _)| *place).collect();
+    assert_eq!(places, [0]);
     assert_eq!(files[0].1.data, b"whole");
-    assert!(worker
-        .read_listed(&selections[0], &listed, &wanted(9))
-        .unwrap()
-        .is_empty());
+    assert!(worker.read_listed(&listed, &wanted(9)).unwrap().is_empty());
     fs::write(path("new"), b"newer").unwrap();
     fs::rename(path("new"), path("short")).unwrap();
     let response = worker.handle(&Request::ReadSmallBatch(vec![SmallRead {
@@ -581,8 +577,11 @@ fn only_files_with_a_later_change_are_read_ahead() {
             since,
             largest,
         };
-        let files = worker.read_listed(&selections[0], &listed, &wanted);
-        let names = files.unwrap().into_iter().map(|(path, _)| path);
+        let files: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
+        let files = worker.read_listed(&files, &wanted).unwrap();
+        let names = files
+            .into_iter()
+            .map(|(place, _)| listed[place].path.clone());
         names.collect::<Vec<_>>()
     };
     assert_eq!(
