@@ -279,6 +279,47 @@ fn cancelling_stops_all_that_the_command_has_started() {
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
 }
 
+/// The first thread of a process can end before the others. Then the system calls it a zombie.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_job_goes_on_while_any_of_its_threads_does() {
+    let lab = Lab::new(&["one"]);
+    let script = "import ctypes, os, sys, threading, time
+if os.fork(): sys.exit()
+open('it', 'w').write(str(os.getpid()) + chr(10))
+threading.Thread(target=lambda: (time.sleep(1), os.write(1, b'last'), os._exit(0))).start()
+ctypes.CDLL(None).syscall(60 if os.uname().machine == 'x86_64' else 93, 0)";
+    let job = lab.job(&["run", "one", "--", "python3", "-c", script]);
+    lab.has_begun(&["it"]);
+    lab.until("its first thread has ended", || {
+        !is_alive(&lab.path("one/it"))
+    });
+    assert_eq!(lab.state(&job), "running");
+    lab.job(&["wait", &job]);
+    assert_eq!(lab.job(&["log", &job]), "last");
+}
+
+/// That a file cannot be read says nothing about the job.
+#[test]
+fn a_job_that_cannot_be_read_is_not_over() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run("echo one line; exec sleep 60");
+    let (lock, away) = (lab.directory(&job).join("lock"), lab.path("one/away"));
+    std::fs::rename(&lock, &away).unwrap();
+    assert_eq!(lab.state(&job), "unknown");
+    for args in [&["wait"][..], &["log", "-f"], &["cancel"], &["remove"]] {
+        let output = lab.output(&[args, &[&job]].concat());
+        let errors = text(&output.stderr);
+        assert!(
+            output.status.code() == Some(1) && errors.contains("whether the job still runs"),
+            "{args:?}: {output:?}"
+        );
+    }
+    std::fs::rename(&away, &lock).unwrap();
+    assert_eq!(lab.state(&job), "running");
+    lab.job(&["cancel", &job]);
+}
+
 /// Many scripts end with that. They mean what they have started, and not the job itself.
 #[test]
 fn a_command_can_kill_its_own_group() {

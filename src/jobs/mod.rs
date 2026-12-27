@@ -294,8 +294,7 @@ impl Dir {
         let Some(session) = read::<Session>(&self.file("session.json"))? else {
             return Ok(None);
         };
-        let is_left =
-            session.boot == processes::boot()? && !processes::left_by(session.id)?.is_empty();
+        let is_left = session.boot == processes::boot()? && processes::is_left(session.id)?;
         Ok(is_left.then_some(session.id))
     }
 
@@ -373,14 +372,11 @@ impl Dir {
         })
     }
 
-    fn is_running(&self) -> bool {
-        let job = self.job().ok().flatten();
-        job.is_some_and(|job| matches!(self.state(&job), Ok((State::Running, _))))
-    }
-
-    /// Whether it runs, for whoever is to change that.
-    fn is_ours_and_runs(&self) -> Result<bool> {
-        let job = self.ours()?;
+    /// False if somebody has removed it.
+    fn is_running(&self) -> Result<bool> {
+        let Some(job) = self.job()? else {
+            return Ok(false);
+        };
         let state = self
             .state(&job)
             .context("tell whether the job still runs")?;
@@ -398,15 +394,15 @@ impl Dir {
 }
 
 /// Forget what ended long ago, and what is left of starts and removals that were
-/// interrupted. That this fails is no reason not to do anything else. Returns the others.
-fn forget_old() -> Vec<Entry> {
+/// interrupted. Returns the others.
+fn forget_old() -> Result<Vec<Entry>> {
     let is_old = |path: &Path| {
         let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
         let age = modified.ok().and_then(|modified| modified.elapsed().ok());
         age.is_some_and(|age| age > KEPT)
     };
     let mut kept = Vec::new();
-    for dir in Dir::all().unwrap_or_default() {
+    for dir in Dir::all()? {
         let Some(entry) = dir.entry() else { continue };
         let goes = match entry.state {
             State::Running | State::Unknown => false,
@@ -431,5 +427,5 @@ fn forget_old() -> Vec<Entry> {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    kept
+    Ok(kept)
 }

@@ -43,7 +43,7 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
             return Ok(127);
         }
         ("list", []) => {
-            for entry in forget_old() {
+            for entry in forget_old()? {
                 writeln!(out, "{}", serde_json::to_string(&entry)?)?;
             }
         }
@@ -57,7 +57,7 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         ("wait", [id]) => {
             let dir = Dir::open(id)?;
             let mut watcher = Watcher::new();
-            while dir.is_running() {
+            while dir.is_running()? {
                 watcher.pause(Duration::from_millis(300))?;
             }
             let entry = dir.entry().context("the job was removed")?;
@@ -70,8 +70,11 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         }
         ("remove", [id]) => {
             let dir = Dir::open(id)?;
-            let runs = dir.is_ours_and_runs()?;
-            ensure!(!runs, "the job {id} still runs. Cancel it first");
+            dir.ours()?;
+            ensure!(
+                !dir.is_running()?,
+                "the job {id} still runs. Cancel it first"
+            );
             dir.remove()?;
         }
         _ => bail!("another version of this program asks for something else"),
@@ -148,7 +151,7 @@ fn log(dir: &Dir, from: u64, follows: bool, out: &mut impl Write) -> Result<()> 
     let (mut watcher, mut some) = (Watcher::new(), vec![0; 1 << 16]);
     loop {
         // In this order, or the last words could be missed.
-        let goes_on = follows && dir.is_running();
+        let goes_on = follows && dir.is_running()?;
         loop {
             let read = log.read(&mut some)?;
             if read == 0 {

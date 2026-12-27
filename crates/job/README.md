@@ -23,8 +23,8 @@ directory or the one that you give with `-C`. Without a server, it runs on this
 machine.
 
 A job lasts until its command has ended, and whatever that left running in the
-background. `job cancel` stops all of them. Only what makes itself a daemon is no
-longer part of the job, and goes on.
+background. `job cancel` stops all of them. Only what starts a session of its own,
+as daemons do, is no longer part of the job, and goes on.
 
 To show how far it is, a command can write JSON to the file that `$JOB_STATUS`
 names, as often as it likes:

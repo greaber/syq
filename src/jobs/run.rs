@@ -51,7 +51,8 @@ pub(super) fn start(
         ensure!(directory.is_dir(), "{shown} is no directory");
     }
     let root = make_root()?;
-    forget_old();
+    // That this fails is no reason not to start another one.
+    let _ = forget_old();
     let (id, dir, lock) = make(&root, order)?;
     let mut runner = match spawn_runner(me, order, &dir, &lock) {
         Ok(runner) => runner,
@@ -378,7 +379,8 @@ fn end(session: libc::pid_t, limit: Option<Duration>) -> bool {
 pub(super) fn cancel(dir: &Dir) -> Result<bool> {
     let since = Instant::now();
     let (mut did_run, mut was_told) = (false, false);
-    while dir.is_ours_and_runs()? {
+    dir.ours()?;
+    while dir.is_running()? {
         did_run = true;
         ensure!(since.elapsed() < 3 * PATIENCE, "the job does not stop");
         if !dir.is_held()? {

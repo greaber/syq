@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     manifest.write_text(manifest_text)
     lock_path = tree / "Cargo.lock"
     lock_text = lock_path.read_text()
-    for crate in ("syq", "syq-expr", "syq-proto", "syq-rooted", "syq-tune"):
+    for crate in ("job", "syq", "syq-expr", "syq-proto", "syq-rooted", "syq-tune"):
         before = f'name = "{crate}"\nversion = "{old}"'
         assert lock_text.count(before) == 1, before
         lock_text = lock_text.replace(before, f'name = "{crate}"\nversion = "99.0.0"')

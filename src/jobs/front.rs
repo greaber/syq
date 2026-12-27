@@ -166,7 +166,9 @@ impl Front<'_> {
                         code = 1;
                         if list_of_servers.servers.get(server) == Some(&false) {
                             // It may not exist at all.
-                            self.say(&format!("{server} never answered, and is not asked again"));
+                            self.say(&format!(
+                                "{server} never answered. It is not asked again unless you name it"
+                            ));
                             forgotten.push(server);
                         }
                     }
@@ -280,7 +282,7 @@ impl Front<'_> {
         }
         let entry: Entry = serde_json::from_slice(&answer.borrow()).context("no answer")?;
         entry.code.ok_or_else(|| match &entry.elsewhere {
-            Some(host) => anyhow!("only {} can tell how {} ended", plain(host), job.job),
+            Some(host) => anyhow!("only {} can tell how {} is", plain(host), job.job),
             None => anyhow!(
                 "{} ended without saying how. It was killed, or the machine restarted",
                 job.job

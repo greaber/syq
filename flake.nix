@@ -26,7 +26,7 @@
             if builtins.isString manifest.package.version
             then manifest.package.version
             else manifest.workspace.package.version;
-          workspacePackages = [ "syq" "syq-expr" "syq-proto" "syq-rooted" "syq-tune" ];
+          workspacePackages = [ "job" "syq" "syq-expr" "syq-proto" "syq-rooted" "syq-tune" ];
           neutralizeWorkspaceDep = _name: spec:
             if builtins.isAttrs spec && spec ? path && spec ? version
             then spec // { version = "0.0.0"; }

@@ -3,7 +3,7 @@
 //! itself a daemon has a session of its own, and is no longer part of the job.
 //!
 //! No new process gets the number of a session while anything is in that. So the number
-//! stands for the job even after its runner was killed.
+//! stands for the job as long as anything of it is left, even after its runner was killed.
 
 use anyhow::{Context, Result};
 use libc::{c_int, pid_t};
@@ -18,10 +18,17 @@ fn is_in(id: pid_t, session: pid_t) -> bool {
 fn all(session: pid_t) -> Result<Vec<pid_t>> {
     let is_over = |id: &pid_t| {
         let stat = std::fs::read(format!("/proc/{id}/stat")).unwrap_or_default();
+        let stat = String::from_utf8_lossy(&stat);
         // The name before that can hold anything.
-        let name_ends = stat.iter().rposition(|byte| *byte == b')');
-        let state = name_ends.and_then(|end| stat.get(end + 2));
-        state.is_none_or(|state| b"ZX".contains(state))
+        let mut words = stat
+            .rsplit(')')
+            .next()
+            .unwrap_or_default()
+            .split(' ')
+            .skip(1);
+        let (state, threads) = (words.next(), words.nth(16));
+        // Others of its threads can go on after the first one.
+        !matches!(state, Some(state) if state != "Z" && state != "X" || threads > Some("1"))
     };
     let mut all = Vec::new();
     for entry in std::fs::read_dir("/proc").context("read /proc")? {
@@ -53,11 +60,15 @@ pub(super) fn members(session: pid_t) -> Result<Vec<pid_t>> {
     Ok(members)
 }
 
-/// Those that a runner has left which was killed. If the number belongs to a process, that is
-/// another one, or the runner itself.
-pub(super) fn left_by(session: pid_t) -> Result<Vec<pid_t>> {
+/// Whether a runner that was killed has left anything. If the number belongs to a process, that
+/// is another one, or the runner itself.
+///
+/// Once nothing is left, another session can get the number, lose its first process as well,
+/// and be taken for the job's. For that, all numbers have to be used up first. There is no
+/// better sign: many programs overwrite the environment that would tell.
+pub(super) fn is_left(session: pid_t) -> Result<bool> {
     let all = all(session)?;
-    Ok(if all.contains(&session) { vec![] } else { all })
+    Ok(!all.is_empty() && !all.contains(&session))
 }
 
 pub(super) fn signal(session: pid_t, signal: c_int) -> Result<()> {
@@ -92,10 +103,17 @@ fn open(id: pid_t) -> Option<std::os::fd::OwnedFd> {
     (opened >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(opened as c_int) })
 }
 
-/// Tells this start of the machine from all others. Numbers of processes begin again then.
+/// Tells this start of the machine, or of the container, from all others. Numbers of
+/// processes begin again then.
 pub(super) fn boot() -> Result<String> {
     #[cfg(target_os = "linux")]
-    let id = std::fs::read("/proc/sys/kernel/random/boot_id").context("read boot_id")?;
+    let id = {
+        let mut id = std::fs::read("/proc/sys/kernel/random/boot_id").context("read boot_id")?;
+        // When the first process began. A container can start again without the machine.
+        let first = std::fs::read_to_string("/proc/1/stat").unwrap_or_default();
+        id.extend(first.split(' ').nth(21).unwrap_or_default().bytes());
+        id
+    };
     #[cfg(not(target_os = "linux"))]
     let id = {
         let (mut id, mut size) = ([0u8; 64], 64);
@@ -108,5 +126,5 @@ pub(super) fn boot() -> Result<String> {
         id[..size].to_vec()
     };
     let text = String::from_utf8_lossy(&id);
-    Ok(text.trim_matches(['\0', '\n']).to_owned())
+    Ok(text.replace(['\0', '\n'], " ").trim().to_owned())
 }
