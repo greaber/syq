@@ -58,6 +58,7 @@ pub(super) struct State {
     pub(super) listed: bool,
     pub(super) report: Report,
     pub(super) held_back: bool,
+    pub(super) acknowledged: u64,
 }
 
 pub(super) struct Shared {
@@ -95,6 +96,7 @@ impl Shared {
                 listed: false,
                 report: Report::default(),
                 held_back: false,
+                acknowledged: 0,
             }),
             readable: Condvar::new(),
             writable: Condvar::new(),
@@ -290,10 +292,12 @@ impl Stream {
         state.ended || state.failed.is_some()
     }
 
-    /// Whether the sender saw signs of a network limiting UDP since
-    /// the last check, including while its writer was blocked.
-    pub fn take_held_back(&self) -> bool {
-        std::mem::take(&mut self.0.state().held_back)
+    // Internal to syq's explicit data links. Sample the file direction
+    // alone. The bidirectional totals in Report also include peer requests.
+    #[doc(hidden)]
+    pub fn take_link_sample(&self) -> (bool, u64) {
+        let mut state = self.0.state();
+        (std::mem::take(&mut state.held_back), state.acknowledged)
     }
 
     pub fn report(&self) -> Report {

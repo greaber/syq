@@ -46,7 +46,7 @@ impl Drop for Login {
 #[derive(Default)]
 pub(crate) struct Lifetime {
     pub(super) logins: Vec<Login>,
-    pub(super) sockets: Vec<TcpStream>,
+    pub(super) socket: Option<Arc<TcpStream>>,
     pub(super) handoff: Option<UnixStream>,
     // Dropping the client or listener stops its reactor, including when
     // the reader and writer have been handed off to the pump threads.
@@ -191,7 +191,7 @@ fn losing_the_helper_login_closes_the_path_unless_the_helper_finished() {
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        for socket in &self.sockets {
+        if let Some(socket) = &self.socket {
             let _ = socket.shutdown(Shutdown::Both);
         }
         if let Some(control) = self.handoff.take() {
@@ -274,7 +274,7 @@ impl Pipe {
             RecordReader::new(stream.try_clone()?, Some(receive)),
             RecordWriter::tcp(stream.try_clone()?, Some(send)),
         );
-        pipe.lifetime.sockets.push(stream);
+        pipe.lifetime.socket = Some(Arc::new(stream));
         Ok(pipe)
     }
 
@@ -309,7 +309,7 @@ impl Pipe {
             // control login may come from a different machine altogether.
             let peer = if let Some((stream, _)) = &self.lifetime.udp {
                 Some(stream.peer().ip())
-            } else if let Some(socket) = self.lifetime.sockets.first() {
+            } else if let Some(socket) = self.lifetime.socket.as_ref() {
                 crate::conn::keep_little_unsent(socket);
                 socket.peer_addr().ok().map(|addr| addr.ip())
             } else {
@@ -336,7 +336,7 @@ impl Pipe {
         if let Some(deadline) = &self.login_deadline {
             *deadline.lock().unwrap() = value.map(|after| Instant::now() + after);
         }
-        for socket in &self.lifetime.sockets {
+        if let Some(socket) = &self.lifetime.socket {
             socket.set_read_timeout(value)?;
             socket.set_write_timeout(value)?;
         }

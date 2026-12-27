@@ -556,6 +556,7 @@ impl Reactor {
             ..report
         };
         state.held_back |= held_back;
+        state.acknowledged = self.engine.acked_prefix(slot);
         state.enough = enough;
         let waiting: usize = state.outgoing.iter().map(Vec::len).sum();
         state.unsent = waiting + backlog;

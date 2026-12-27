@@ -85,11 +85,9 @@ impl Spare {
         })
     }
 
-    pub fn attach(self, mut pipe: Pipe) -> Result<Pipe> {
+    pub fn attach(self, mut pipe: Pipe) -> Pipe {
         // A stopped helper must wake pumps blocked on either connection.
-        pipe.lifetime
-            .sockets
-            .push(self.tcp.lifetime.sockets[0].try_clone()?);
+        pipe.lifetime.socket = self.tcp.lifetime.socket.clone();
         if self.policy.sending {
             pipe.header = 4;
             let stream = pipe.udp_stream().clone();
@@ -114,26 +112,44 @@ impl Spare {
                 ready: false,
             });
         }
-        Ok(pipe)
+        pipe
     }
 
-    // Both endpoints sent greetings at setup. Authenticate them and also
-    // require a fresh exchange: an idle probe can have gone away meanwhile.
-    // Until CHANGE is sent, either endpoint can continue on UDP alone.
-    fn ready(&mut self, sending: bool) -> bool {
-        let mut check = || -> Result<()> {
-            self.tcp.timeout(Some(Duration::from_secs(2)))?;
-            if sending {
-                self.tcp.hello()?;
+    // Authenticate the setup greeting, then ask for a fresh reply. The
+    // probe may have gone away while idle. Keep sending on UDP while ASK
+    // drains behind queued data, even if this takes longer than the TCP
+    // read deadline. Never switch on an old greeting.
+    fn ask(&mut self) -> Result<()> {
+        self.tcp.timeout(Some(Duration::from_secs(2)))?;
+        self.tcp.check()?;
+        self.tcp.hello()?;
+        self.socket().set_nonblocking(true)?;
+        Ok(())
+    }
+
+    fn socket(&self) -> &TcpStream {
+        self.tcp.lifetime.socket.as_deref().expect("TCP probe")
+    }
+
+    fn answered(&mut self) -> Result<bool> {
+        match self.socket().peek(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            result => {
+                result?;
             }
-            self.tcp.check()?;
-            self.tcp.check()?;
-            if !sending {
-                self.tcp.hello()?;
-            }
-            self.tcp.timeout(None)
-        };
-        check().is_ok()
+        }
+        self.socket().set_nonblocking(false)?;
+        self.tcp.check()?;
+        self.tcp.timeout(None)?;
+        Ok(true)
+    }
+
+    fn answer(&mut self) -> Result<()> {
+        self.tcp.timeout(Some(Duration::from_secs(2)))?;
+        self.tcp.check()?;
+        self.tcp.check()?;
+        self.tcp.hello()?;
+        self.tcp.timeout(None)
     }
 
     fn remember(&self) {
@@ -146,14 +162,15 @@ impl Spare {
 #[derive(Clone, Copy)]
 enum Phase {
     Udp,
-    Trying(f64),
+    Asking(f64),
+    Trying(f64, Duration),
     Tcp,
     Back,
 }
 
 impl Phase {
     fn tcp(self) -> bool {
-        matches!(self, Self::Trying(_) | Self::Tcp)
+        matches!(self, Self::Trying(..) | Self::Tcp)
     }
 }
 
@@ -205,21 +222,31 @@ impl Sender {
                 // Take a fresh sample after an idle spell. Count time
                 // blocked *inside* the UDP writer, excluding the pacer,
                 // upstream stalls and time spent waiting for disk I/O.
-                let current = self.stream.report().counters.bytes_delivered;
+                let (held, current) = self.stream.take_link_sample();
                 let before = std::mem::replace(&mut self.previous, current);
                 let blocked = std::mem::take(&mut self.blocked);
-                let held = self.stream.take_held_back();
                 self.bytes = 0;
                 self.since = Instant::now();
-                let delivered = current - before;
+                let delivered = current.saturating_sub(before);
                 let rate = delivered as f64 / elapsed.as_secs_f64();
                 if test.is_none() && !worth_trying(held, blocked, elapsed, rate, policy.ceiling) {
                     return Ok(());
                 }
-                marker(&mut self.udp, ASK)?;
-                if !self.spare.ready(true) {
+                if self.spare.ask().is_err() {
                     self.phase = Phase::Back;
                     return Ok(());
+                }
+                marker(&mut self.udp, ASK)?;
+                self.phase = Phase::Asking(rate);
+            }
+            Phase::Asking(rate) => {
+                match self.spare.answered() {
+                    Ok(false) => return Ok(()),
+                    Err(_) => {
+                        self.phase = Phase::Back;
+                        return Ok(());
+                    }
+                    Ok(true) => {}
                 }
                 if !policy.quiet {
                     crate::output::diagnostic!(
@@ -228,15 +255,16 @@ impl Sender {
                     );
                 }
                 marker(&mut self.udp, CHANGE)?;
-                self.phase = Phase::Trying(rate);
+                let rtt = Duration::from_nanos(self.stream.report().shortest_round_trip);
+                // Give TCP time to ramp up, but avoid a minute-long sample
+                // on a high-latency path when TCP proves slower.
+                let trial = (rtt * 100).clamp(Duration::from_secs(3), Duration::from_secs(8));
+                self.phase = Phase::Trying(rate, trial);
                 self.since = Instant::now();
                 self.bytes = 0;
             }
-            Phase::Trying(udp) => {
-                let rtt = Duration::from_nanos(self.stream.report().shortest_round_trip);
-                if test.is_none() && elapsed < (rtt * 100).max(Duration::from_secs(3))
-                    || self.bytes < 65536
-                {
+            Phase::Trying(udp, trial) => {
+                if test.is_none() && elapsed < trial || self.bytes < 65536 {
                     return Ok(());
                 }
                 // Include draining the socket in the sample. In particular
@@ -276,7 +304,9 @@ impl Write for Sender {
         if data.is_empty() {
             return Ok(0);
         }
-        self.compare()?;
+        if !matches!(self.phase, Phase::Back | Phase::Tcp) {
+            self.compare()?;
+        }
         let n = data.len().min(RECORD_MAX - 4);
         let started = Instant::now();
         let output = self.out();
@@ -323,18 +353,20 @@ impl Read for Receiver {
             self.input().read_exact(&mut word)?;
             match (self.phase, u32::from_le_bytes(word)) {
                 (Phase::Udp, ASK) if !self.ready => {
-                    self.ready = self.spare.ready(false);
+                    self.ready = self.spare.answer().is_ok();
                     if !self.ready {
                         self.phase = Phase::Back;
                     }
                 }
-                (Phase::Udp, CHANGE) if self.ready => self.phase = Phase::Trying(0.0),
-                (Phase::Trying(_), MEASURE) => self.spare.tcp.hello().map_err(io::Error::other)?,
-                (Phase::Trying(_), KEEP) => {
+                (Phase::Udp, CHANGE) if self.ready => {
+                    self.phase = Phase::Trying(0.0, Duration::ZERO)
+                }
+                (Phase::Trying(..), MEASURE) => self.spare.tcp.hello().map_err(io::Error::other)?,
+                (Phase::Trying(..), KEEP) => {
                     self.spare.remember();
                     self.phase = Phase::Tcp;
                 }
-                (Phase::Trying(_), CHANGE) => self.phase = Phase::Back,
+                (Phase::Trying(..), CHANGE) => self.phase = Phase::Back,
                 (_, n) if (1..=RECORD_MAX).contains(&(n as usize)) => self.left = n as usize,
                 _ => {
                     return Err(io::Error::new(
@@ -357,6 +389,35 @@ impl Read for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_control_marker_does_not_consume_the_tcp_read_deadline() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let policy = Policy {
+            id: [0; 32],
+            number: 1,
+            sending: true,
+            ceiling: u64::MAX,
+            quiet: true,
+        };
+        let key = Key::fresh();
+        let mut sender =
+            Spare::open(socket, key.clone(), policy, Some(SlowUdp::default())).unwrap();
+        let mut receiver = Spare::open(peer, key, policy.reverse(), None).unwrap();
+        sender.ask().unwrap();
+        // The probe's old greeting cannot authorize a switch. UDP can
+        // still make progress while the receiver works through its backlog.
+        assert!(!sender.answered().unwrap());
+        receiver.answer().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while !sender.answered().unwrap() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn only_a_busy_udp_sender_well_below_its_limit_tries_tcp() {

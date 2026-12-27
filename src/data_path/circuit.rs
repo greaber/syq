@@ -128,6 +128,7 @@ enum Address {
     Ssh(BrokerTicket),
     Selected(Transport, bool),
     Spare,
+    RetryUdp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,6 +156,7 @@ struct State {
     login: Option<super::login::Waiting>,
     pending: Option<Pipe>,
     spare: Option<Spare>,
+    remembered: Option<crate::conn::SlowUdp>,
     connected: Vec<Pipe>,
     control: bool,
 }
@@ -245,6 +247,11 @@ impl State {
                             if let Some((socket, policy)) = spare.zip(compare) {
                                 let history = crate::conn::SlowUdp::path(&socket, &policy.id);
                                 if history.is_remembered() {
+                                    self.remembered = Some(history);
+                                    #[cfg(debug_assertions)]
+                                    if std::env::var_os("SYQ_TEST_REMEMBERED_TCP_FAILS").is_some() {
+                                        bail!("injected remembered TCP setup failure");
+                                    }
                                     if !policy.quiet {
                                         crate::output::diagnostic!(
                                             "syq: data link {}: using encrypted TCP because UDP was slower within the last day", policy.number
@@ -328,8 +335,9 @@ impl State {
                 let pipe = self.pending.take().context("missing data connection")?;
                 pipe.timeout(None)?;
                 ensure!(self.connected.len() < 2, "too many data connections");
+                self.remembered = None;
                 let pipe = match self.spare.take() {
-                    Some(spare) => spare.attach(pipe)?,
+                    Some(spare) => spare.attach(pipe),
                     None => pipe,
                 };
                 self.connected.push(pipe.paced(rate, copy_paced, nice)?);
@@ -340,6 +348,10 @@ impl State {
                 self.login = None;
                 self.pending = None;
                 self.spare = None;
+                if let Some(history) = self.remembered.take() {
+                    history.forget();
+                    return Ok(Some(Address::RetryUdp));
+                }
             }
             CommandMessage::Run { .. } | CommandMessage::Join(_) => {
                 bail!("unexpected data helper start")
@@ -363,14 +375,15 @@ fn accept_within(listeners: Vec<TcpListener>, timeout: Duration) -> Result<TcpSt
     let mut waiting = Vec::new();
     loop {
         for listener in &listeners {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    waiting.push(stream);
-                    ensure!(waiting.len() <= 128, "too many waiting data connections");
+            while waiting.len() < 128 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(true)?;
+                        waiting.push(stream);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error.into()),
             }
         }
         let mut i = 0;
@@ -390,6 +403,7 @@ fn accept_within(listeners: Vec<TcpListener>, timeout: Duration) -> Result<TcpSt
                 }
             }
         }
+        ensure!(waiting.len() < 128, "too many waiting data connections");
         ensure!(
             Instant::now() < deadline,
             "timed out waiting for a data connection"
@@ -698,23 +712,41 @@ impl Remote {
                     opening.push((spec, login));
                 }
             }
-            // Check identities and bootstrap missing helpers one at a time
-            // in the original order. Login reaps even unexamined children.
-            let mut opening = opening.into_iter();
+            // Let the whole batch authenticate before retrying a dropped
+            // login. Multiple names may share an sshd with MaxStartups=1.
+            let parallel = opening.len() > 1;
+            let mut ready = Vec::new();
+            for (spec, mut login) in opening {
+                let first = match identify_helper(&mut login.0) {
+                    Ok(status) => Ok(Some(status.is_none().then_some(login))),
+                    Err(_)
+                        if parallel
+                            && login.0.try_wait()?.and_then(|s| s.code()) == Some(255)
+                            && !crate::process::signals::operation_is_cancelled() =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+                ready.push((spec, first));
+            }
+            // Bootstrap in route order, with at most one login at a time.
+            let mut ready = ready.into_iter();
             for (hop, _) in group {
                 let Hop::Server(host) = hop else {
                     nodes.push(Self::here()?);
                     continue;
                 };
-                let (spec, login) = opening.next().unwrap();
-                let mut first = Some(login);
+                let (spec, first) = ready.next().unwrap();
+                let mut first =
+                    first.with_context(|| format!("start data helper {}", host.label()))?;
                 let login = spec
                     .with_helper(
                         |_| {
-                            let mut login = match first.take() {
-                                Some(login) => login,
-                                None => Self::spawn(&spec)?,
-                            };
+                            if let Some(result) = first.take() {
+                                return Ok(result);
+                            }
+                            let mut login = Self::spawn(&spec)?;
                             Ok(identify_helper(&mut login.0)?.is_none().then_some(login))
                         },
                         |result| matches!(result, Ok(None)),
@@ -921,6 +953,32 @@ impl Peer<'_> {
         args: &Args,
         compare: Option<Policy>,
     ) -> Result<Transport> {
+        let result = self.open_link(to, requested, args, compare);
+        if requested == Transport::Auto {
+            if let Err(error) = &result {
+                // A failed remembered TCP greeting must not lose working
+                // UDP, even on a network that permits only this direction.
+                if matches!(self.call(CommandMessage::Reset)?, Some(Address::RetryUdp)) {
+                    to.call(CommandMessage::Reset)?;
+                    if !args.quiet {
+                        crate::output::diagnostic!(
+                            "syq: trying UDP for this link (remembered TCP setup failed: {error:#})"
+                        );
+                    }
+                    return self.open_link(to, Transport::Udp, args, None);
+                }
+            }
+        }
+        result
+    }
+
+    fn open_link(
+        &mut self,
+        to: &mut Self,
+        requested: Transport,
+        args: &Args,
+        compare: Option<Policy>,
+    ) -> Result<Transport> {
         let destination = if requested == Transport::Ssh {
             let target = to
                 .host()
@@ -1032,7 +1090,7 @@ impl Peer<'_> {
                     "syq: trying TCP for this link (UDP setup failed: {error:#})"
                 );
             }
-            return self.attempt(to, Transport::Tcp, args, None);
+            return self.open_link(to, Transport::Tcp, args, None);
         }
         Ok(transport)
     }
@@ -1274,6 +1332,17 @@ mod tests {
             command.get_args().collect::<Vec<_>>(),
             ["--connect", "destination"]
         );
+    }
+
+    #[test]
+    fn an_idle_probe_cannot_hide_a_ready_tcp_comparison() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(address).unwrap();
+        let mut chosen = TcpStream::connect(address).unwrap();
+        chosen.write_all(b"greeting").unwrap();
+        let ready = accept_within(vec![listener], Duration::ZERO).unwrap();
+        assert_eq!(ready.peer_addr().unwrap(), chosen.local_addr().unwrap());
     }
 
     #[test]

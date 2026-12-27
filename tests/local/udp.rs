@@ -1036,8 +1036,10 @@ if [ "$1" = -l ]; then
         if [ "$i" -gt 200 ]; then exit 1; fi
         sleep 0.05
     done
-else
+elif [ ! -f "$READY" ]; then
+    # sshd refused a simultaneous login. It can start after the first.
     touch "$READY"
+    exit 255
 fi
 exec "$LOGIN" "$@"
 "#,
@@ -1100,6 +1102,9 @@ fn explicit_links_change_transport_in_order_and_remember_only_the_faster_directi
                     "--link",
                     &format!("src->dst,bwlimit=4M,transport={setting}"),
                 ]);
+            if dst == "stale" {
+                cmd.env("SYQ_TEST_REMEMBERED_TCP_FAILS", "1");
+            }
             if let Some(kind) = faster {
                 cmd.env("SYQ_TEST_UDP_HELD_BACK", kind);
             }
@@ -1127,6 +1132,14 @@ fn explicit_links_change_transport_in_order_and_remember_only_the_faster_directi
             assert!(log.contains("127.0.0.1: encrypted UDP"), "{log}");
             assert!(!log.contains("trying encrypted TCP"), "{log}");
         }
+        let stale = copy("stale", pull, None, "auto");
+        assert!(stale.contains("trying UDP for this link"), "{stale}");
+        assert!(stale.contains("127.0.0.1: encrypted UDP"), "{stale}");
+        let forgotten = copy("forgotten", pull, None, "auto");
+        assert!(
+            forgotten.contains("127.0.0.1: encrypted UDP"),
+            "{forgotten}"
+        );
     }
 }
 
