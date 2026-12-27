@@ -85,9 +85,9 @@ fn text(output: &Output) -> String {
 #[test]
 fn a_detached_copy_can_be_watched_and_waited_for() {
     let servers = Servers::new();
-    let contents = prng(3 << 20, 1);
+    let contents = prng(32 << 20, 1);
     write(&servers.t.path("src"), &contents);
-    let job = servers.copy("dst", &["--resource-limits", "bandwidth=1M"]);
+    let job = servers.copy("dst", &["--resource-limits", "bandwidth=8M"]);
     assert!(job.starts_with("hostA:"), "{job}");
     // It says once a second how far it is.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
