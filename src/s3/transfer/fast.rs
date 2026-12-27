@@ -327,15 +327,6 @@ impl Engine {
         {
             return None;
         }
-        // Keep the connection-aware start if it suggests fewer than 256.
-        let average = mix.bytes / mix.count;
-        if self.options.route == Route::Upload
-            && mix.largest == SMALL_UPLOAD
-            && average <= FIRST_TRIP
-            && self.tuning.opens_fewer(mix.count as usize, average)
-        {
-            return None;
-        }
         let separate = self.options.route == Route::Upload
             && self.options.automatic_part_size
             && mix.divided.0 == 1
@@ -633,10 +624,14 @@ impl Engine {
         // much as they do themselves.
         let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
+        // At the small-upload boundary, keep a slower start without
+        // lowering the ceiling for the whole batch.
         let opens = tiny_uploads
-            && (neighbors.is_none() || largest < SMALL_UPLOAD)
             && fixed_workers.is_none()
-            && self.tuning.far();
+            && self.tuning.far()
+            && (neighbors.is_none()
+                || largest < SMALL_UPLOAD
+                || self.tuning.opens_fewer(count as usize, average));
         let mut wait_for_pool = neighbors.is_some();
         if self.args.storage.source_authorization.is_some()
             && single_request
