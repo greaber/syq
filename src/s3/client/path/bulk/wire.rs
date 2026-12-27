@@ -7,6 +7,8 @@ use bytes::{Buf, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use serde::{Deserialize, Serialize};
 
+mod authorization;
+
 pub(super) const START: u8 = 0x40;
 pub(super) const CREDIT: u8 = 0x80;
 // The usual request is much shorter. Keep oversized headers or paths on
@@ -29,6 +31,7 @@ enum Field<'a> {
     Value(&'a serde_bytes::Bytes),
     Pair(&'a str, &'a serde_bytes::Bytes),
     Private(&'a str, &'a serde_bytes::Bytes),
+    Authorization(#[serde(borrow)] Box<authorization::Encoded<'a>>),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Fields<'a>(#[serde(borrow)] Vec<Field<'a>>);
@@ -61,12 +64,25 @@ fn ordered(map: &HeaderMap) -> Vec<(&HeaderName, &HeaderValue)> {
 }
 
 impl Template {
+    pub(super) fn request<'a>(&self, map: &'a HeaderMap) -> Fields<'a> {
+        self.fields(map, true)
+    }
+
     pub(super) fn encode<'a>(&self, map: &'a HeaderMap) -> Fields<'a> {
+        self.fields(map, false)
+    }
+
+    fn fields<'a>(&self, map: &'a HeaderMap, request: bool) -> Fields<'a> {
         Fields(
             ordered(map)
                 .into_iter()
                 .enumerate()
                 .map(|(i, (key, value))| {
+                    if request && key == http::header::AUTHORIZATION {
+                        if let Some(short) = authorization::Encoded::encode(value) {
+                            return Field::Authorization(Box::new(short));
+                        }
+                    }
                     let bytes = serde_bytes::Bytes::new(value.as_bytes());
                     if value.is_sensitive() && !sensitive(key) {
                         return Field::Private(key.as_str(), bytes);
@@ -119,6 +135,7 @@ impl Field<'_> {
                 HeaderName::from_bytes(k.as_bytes())?,
                 HeaderValue::from_bytes(v)?,
             ),
+            (Self::Authorization(short), _) => (http::header::AUTHORIZATION, short.decode()?),
             (Self::Value(v), Some((k, _))) => (k.clone(), HeaderValue::from_bytes(v)?),
             (Self::Same, Some((k, v))) if !v.is_sensitive() => return Ok((k.clone(), v.clone())),
             _ => anyhow::bail!("missing storage header field"),

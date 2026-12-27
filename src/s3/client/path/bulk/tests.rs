@@ -64,6 +64,12 @@ async fn one_stream_keeps_signed_requests_and_service_failures_separate() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let permitted = format!("{endpoint}/bucket/a%2Bb?part=x%2By");
     let other = format!("{endpoint}/elsewhere/b");
+    const SIGNED: &str =
+        "AWS4-HMAC-SHA256 Credential=test, SignedHeaders=content-length;host, Signature=example";
+    let mut request = put(&permitted);
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, SIGNED.parse().unwrap());
     let (client, mut streams) = link().await;
     let queue = Queue::new(client);
     let service = async {
@@ -73,6 +79,7 @@ async fn one_stream_keeps_signed_requests_and_service_failures_separate() {
             head.starts_with("PUT /bucket/a%2Bb?part=x%2By HTTP/1.1\r\n"),
             "{head}"
         );
+        assert!(head.contains(&format!("\r\nauthorization: {SIGNED}\r\n")));
         for field in ["syq-pool: signed", "syq-pool: also-signed"] {
             assert!(head.contains(field));
         }
@@ -89,7 +96,7 @@ async fn one_stream_keeps_signed_requests_and_service_failures_separate() {
             .unwrap();
     };
     let (a, b, (), ()) = tokio::join!(
-        queue.submit(put(&permitted), Pool::Small),
+        queue.submit(request, Pool::Small),
         queue.submit(put(&other), Pool::Callback),
         relay,
         service
