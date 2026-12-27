@@ -259,8 +259,8 @@ fn cancelling_stops_all_that_the_command_has_started() {
     // The second child is in a group of its own, as those of `timeout` are.
     let job = lab.run(
         "sleep 60 & echo $! > child
-        perl -e 'setpgrp; exec \"sleep\", 60' & echo $! > other
-        perl -MPOSIX=setsid -e 'setsid; exec \"sleep\", 60' & echo $! > daemon
+        perl -e 'setpgrp; $| = 1; print \"$$\\n\"; exec \"sleep\", 60' > other &
+        perl -MPOSIX=setsid -e 'setsid; $| = 1; print \"$$\\n\"; exec \"sleep\", 60' > daemon &
         echo $$ > parent; wait",
     );
     lab.has_begun(&["child", "other", "daemon", "parent"]);
