@@ -130,6 +130,9 @@ fn order(args: &[OsString]) -> Result<Order> {
         args = match args {
             [flag, rest @ ..] if flag == "--" => {
                 order.command = rest.to_vec();
+                if order.start.is_empty() {
+                    order.start = new_start()?;
+                }
                 return Ok(order);
             }
             [flag, value, rest @ ..] if flag == "--start" => {

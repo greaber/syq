@@ -2,15 +2,20 @@
 //! have one. It is only for output: there is nobody to type.
 
 use anyhow::{Context as _, Result};
-use std::fs::File;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::process::Stdio;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+/// If the process that has this is killed, the terminal is gone, and the command can write no
+/// more.
 pub(super) struct Terminal {
     /// Some systems forget what was written if nobody has this end open any more.
     theirs: OwnedFd,
@@ -56,9 +61,22 @@ impl Terminal {
         })
     }
 
-    /// For the output of a command.
-    pub(super) fn end(&self) -> Result<Stdio> {
-        Ok(self.theirs.try_clone().context("open the terminal")?.into())
+    /// What [`write_to`] opens.
+    pub(super) fn path(&self) -> Result<OsString> {
+        let mut path = [0u8; 256];
+        // SAFETY: the descriptor is open, and the call gets the length of what it may fill.
+        let code = unsafe {
+            libc::ttyname_r(
+                self.theirs.as_raw_fd(),
+                path.as_mut_ptr().cast(),
+                path.len() as _,
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code)).context("name the terminal");
+        }
+        let path = CStr::from_bytes_until_nul(&path)?;
+        Ok(OsStr::from_bytes(path.to_bytes()).to_owned())
     }
 
     /// The command has ended. Returns once all that it said is in the log.
@@ -66,6 +84,16 @@ impl Terminal {
         self.has_ended.store(true, Ordering::Relaxed);
         let _ = self.copies.join();
     }
+}
+
+/// Have the output of `command` go to this terminal.
+pub(super) fn write_to(path: &OsStr, command: &mut Command) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    // It is not to become the one that can interrupt the job.
+    let options = options.read(true).write(true).custom_flags(libc::O_NOCTTY);
+    let terminal = options.open(path)?;
+    command.stdout(terminal.try_clone()?).stderr(terminal);
+    Ok(())
 }
 
 fn copy(mut from: File, mut to: File, has_ended: &AtomicBool) {
@@ -92,8 +120,12 @@ fn copy(mut from: File, mut to: File, has_ended: &AtomicBool) {
         if is_more {
             match from.read(&mut some) {
                 Ok(0) => return,
-                // If the disk is full, the command goes on like all others.
-                Ok(read) => drop(to.write_all(&some[..read])),
+                Ok(read) => {
+                    // If the disk is full, the command gets an error, as without a terminal.
+                    if to.write_all(&some[..read]).is_err() {
+                        return;
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return,
             }

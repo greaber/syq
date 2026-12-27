@@ -1,7 +1,7 @@
 //! Starts jobs, and stops them.
 
 use super::processes;
-use super::terminal::Terminal;
+use super::terminal::{self, Terminal};
 use super::*;
 use anyhow::bail;
 use std::ffi::{CString, OsStr, OsString};
@@ -20,7 +20,8 @@ const TOLD_TO_END: i32 = 128 + libc::SIGTERM;
 
 /// Letters, and digits, but none that look like others.
 const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-/// Tells [`exec`] that the command has a terminal.
+/// Tells [`exec`] which terminal the command has. What a login shell runs does not see that,
+/// as it could start another shell then.
 const TERMINAL: &str = "JOB_TERMINAL";
 
 /// What a job is to run, and how.
@@ -38,13 +39,22 @@ pub(super) struct Order {
     pub(super) takes_input: bool,
     /// The command has a terminal for its output.
     pub(super) terminal: bool,
-    /// Asking again with the same one starts nothing ([`new_start`]).
+    /// Asking again with the same one starts nothing ([`new_start`], [`Start`]).
     pub(super) start: String,
     pub(super) command: Vec<OsString>,
 }
 
 /// How to run this program again, up to the argument that says what to do.
 type Me = [OsString];
+
+/// What became of a start, for whoever asks for it again. This stays after its job.
+#[derive(Default, Serialize, Deserialize)]
+struct Start {
+    /// The job. Empty as long as there is none.
+    id: String,
+    /// It ended before it was under way: how, and what it said last.
+    failed: Option<(i32, String)>,
+}
 
 /// Start a job, unless this very start was asked for before. Returns its ID, or how the
 /// command ended if it was not under way before. What that has said goes to `errors`.
@@ -61,23 +71,22 @@ pub(super) fn start(
     let root = make_root()?;
     // That this fails is no reason not to start another one.
     let _ = forget_old();
-    let since = Instant::now();
-    let (dir, mut runner) = loop {
-        if let Some(dir) = begun(order)? {
-            break (dir, None);
-        }
-        if let Some((dir, lock)) = make(&root, order)? {
-            // Only the runner holds the lock after this.
-            match spawn_runner(me, order, &dir, &lock) {
-                Ok(runner) => break (dir, Some(runner)),
-                Err(error) => {
-                    dir.remove()?;
-                    return Err(error);
-                }
+    let starts = root.join(STARTS);
+    let made = (fs::DirBuilder::new().recursive(true).mode(0o700)).create(&starts);
+    made.with_context(|| format!("create {}", starts.display()))?;
+    let known = starts.join(&order.start);
+    let mut first = OpenOptions::new();
+    let (dir, mut runner) = match first.write(true).create_new(true).mode(0o600).open(&known) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (begun(&root, &known)?, None),
+        first => {
+            first.with_context(|| format!("create {}", known.display()))?;
+            let began = begin(me, order, &root, &known);
+            if began.is_err() {
+                // Nothing has run, so whoever asks again gets a job.
+                let _ = fs::remove_file(&known);
             }
+            began.map(|(dir, runner)| (dir, Some(runner)))?
         }
-        ensure!(since.elapsed() < LOGIN, "an earlier start of this hangs");
-        std::thread::sleep(Duration::from_millis(20));
     };
     let (since, limit) = (Instant::now(), order.says_ready.unwrap_or(LOGIN));
     loop {
@@ -90,20 +99,37 @@ pub(super) fn start(
             return Ok(Ok(dir.id()));
         }
         if runner.is_none() && dir.job()?.is_none() {
-            // It did not start, and nobody has heard why.
-            return start(me, order, errors);
+            // Whoever asked first has removed it, or the user has.
+            let start: Start = read(&known)?.unwrap_or_default();
+            let (code, said) = start.failed.context("the job has ended and was removed")?;
+            errors.write_all(said.as_bytes())?;
+            return Ok(Err(code));
         }
         let is_late = !is_over && since.elapsed() > limit;
         if is_over || is_late {
             if is_late {
                 cancel(&dir)?;
-                if let Some(mut runner) = runner {
+                if let Some(runner) = &mut runner {
                     runner.wait()?;
                 }
             }
-            io::copy(&mut File::open(dir.file("log"))?, errors)?;
+            let mut said = Vec::new();
+            let log = File::open(dir.file("log")).and_then(|mut log| log.read_to_end(&mut said));
+            if runner.is_none() && log.is_err() && dir.job()?.is_none() {
+                // Somebody else was faster.
+                continue;
+            }
+            log?;
+            errors.write_all(&said)?;
             let code = dir.outcome()?.map_or(1, |outcome| outcome.code);
-            dir.remove()?;
+            let last = &said[said.len().saturating_sub(1 << 16)..];
+            let failed = Some((code, String::from_utf8_lossy(last).into_owned()));
+            let id = dir.id();
+            let _ = replace(&known, &Start { id, failed });
+            let removed = dir.remove();
+            if dir.job()?.is_some() {
+                removed?;
+            }
             let limit = limit.as_secs();
             ensure!(
                 !is_late,
@@ -115,35 +141,48 @@ pub(super) fn start(
     }
 }
 
-/// The job of this very start, if somebody has asked for it before.
-fn begun(order: &Order) -> Result<Option<Dir>> {
-    let is_it = |dir: &Dir| {
-        let job = dir.job().ok().flatten();
-        !order.start.is_empty() && job.is_some_and(|job| job.start == order.start)
-    };
-    Ok(Dir::all()?.into_iter().find(is_it))
+fn begin(me: &Me, order: &Order, root: &Path, known: &Path) -> Result<(Dir, Child)> {
+    let (dir, lock) = make(root, order)?;
+    let id = dir.id();
+    // Only the runner holds the lock after this.
+    let runner = replace(known, &Start { id, failed: None })
+        .and_then(|()| spawn_runner(me, order, &dir, &lock));
+    if runner.is_err() {
+        dir.remove()?;
+    }
+    Ok((dir, runner?))
+}
+
+/// The job of a start that somebody has asked for before.
+fn begun(root: &Path, known: &Path) -> Result<Dir> {
+    let since = Instant::now();
+    loop {
+        // It is empty for a moment.
+        match read::<Start>(known) {
+            Ok(Some(start)) => return Ok(Dir(root.join(start.id))),
+            Ok(None) => bail!("the job did not start"),
+            Err(_) => {}
+        }
+        ensure!(
+            since.elapsed() < LOGIN,
+            "an earlier start of this did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Make everything but the runner. Returns the lock, which is taken. Others only see the job
-/// then, so that nobody ever takes it for one that is over. None if somebody else does or did
-/// that for the same start.
-fn make(root: &Path, order: &Order) -> Result<Option<(Dir, File)>> {
+/// then, so that nobody ever takes it for one that is over.
+fn make(root: &Path, order: &Order) -> Result<(Dir, File)> {
     let there = || format!("create a job in {}", root.display());
     let hidden = Dir(root.join(format!(".new-{}", order.start)));
-    match fs::DirBuilder::new().mode(0o700).create(&hidden.0) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
-        made => made.with_context(there)?,
-    }
+    (fs::DirBuilder::new().mode(0o700).create(&hidden.0)).with_context(there)?;
     let make = || {
-        // Its directory can have got its name just before this one was made.
-        if begun(order)?.is_some() {
-            return Ok(None);
-        }
         let lock = fill(&hidden, order)?;
         for _ in 0..20 {
             let dir = Dir(root.join(new_id()?));
             match fs::rename(&hidden.0, &dir.0) {
-                Ok(()) => return Ok(Some((dir, lock))),
+                Ok(()) => return Ok((dir, lock)),
                 // There is one with that ID.
                 Err(_) if dir.0.exists() => {}
                 Err(error) => return Err(error.into()),
@@ -152,7 +191,7 @@ fn make(root: &Path, order: &Order) -> Result<Option<(Dir, File)>> {
         bail!("could not find a name")
     };
     let made = make();
-    if !matches!(made, Ok(Some(_))) {
+    if made.is_err() {
         let _ = fs::remove_dir_all(&hidden.0);
     }
     made.with_context(there)
@@ -218,7 +257,6 @@ fn fill(dir: &Dir, order: &Order) -> Result<File> {
         machine: machine().to_owned(),
         host: host(),
         began: now(),
-        start: order.start.clone(),
         command: (order.says_ready.is_none()).then(|| words.collect()),
         directory: Some(place(order)?.to_string_lossy().into_owned()),
         terminal: order.terminal,
@@ -322,7 +360,7 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     // If this does not work here, better no job than one that nobody can stop.
     processes::members(session)?;
     let job = dir.job()?.context("the job was removed")?;
-    scope::enter(&dir.id(), &job.name);
+    scope::enter(&dir.id());
     let log = || OpenOptions::new().append(true).open(dir.file("log"));
     let terminal = match job.terminal {
         true => Some(Terminal::open(log()?)?),
@@ -340,8 +378,7 @@ pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>)
     child.env(STATUS, dir.file("status.json"));
     child.env(READY, dir.file("ready"));
     if let Some(terminal) = &terminal {
-        child.stdout(terminal.end()?).stderr(terminal.end()?);
-        child.env(TERMINAL, "1");
+        child.env(TERMINAL, terminal.path()?);
     }
     // A command that signals its own group, as many scripts do at the end, does not mean
     // this process. And one that leads a group cannot leave the session.
@@ -542,11 +579,12 @@ pub(super) fn exec(job: &Path, directory: &OsStr) -> Result<std::convert::Infall
     // SAFETY: the descriptor is open.
     unsafe { libc::flock(new.as_raw_fd(), libc::LOCK_EX) };
     fs::rename(ready.with_extension("new"), &ready)?;
-    let there = std::env::set_current_dir(directory);
+    let mut there = std::env::set_current_dir(directory);
     let mut run = Command::new(name);
     run.args(&command[1..]).env("PWD", directory);
     run.env_remove(READY).env_remove(TERMINAL);
-    if std::env::var_os(TERMINAL).is_some() {
+    if let Some(terminal) = std::env::var_os(TERMINAL) {
+        there = there.and_then(|()| terminal::write_to(&terminal, &mut run));
         // Nobody can turn a page there, and a log needs no colours.
         run.envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")]);
     }

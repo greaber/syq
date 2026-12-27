@@ -5,22 +5,23 @@ close the laptop or lose the network. Look at it, wait for it or stop it later,
 from any terminal.
 
 ```sh
-syq job run nas -- python train.py    # prints its name, such as nas:9v4x2
+syq job run nas -- python train.py    # prints its name, such as nas:k9v4x
 syq job list
-syq job log -f nas:9v4x2
-syq job cancel nas:9v4x2
+syq job log -f nas:k9v4x
+syq job cancel nas:k9v4x
 ```
 
-A server needs nothing but SSH, as for a copy. No daemon runs there. Besides the
-command, a job has one small process, which ends with it. Copies that you start
-with [`syq cp --detach`](../remote-reference.md#detached-copies) are jobs, too.
+A server needs nothing but SSH. Syq puts itself there at first use, as for a copy.
+No daemon runs there. Besides the command, a job has one small process, which ends
+with it. Copies that you start with
+[`syq cp --detach`](../remote-reference.md#detached-copies) are jobs, too.
 
 `syq job list` asks this machine and all servers where you started a job from
 here:
 
 ```text
 :k7wdq       running 5 min   make test
-nas:9v4x2    running 3 h     python train.py   40% epoch 4; silent for 12 min
+nas:k9v4x    running 3 h     python train.py   40% epoch 4; silent for 12 min
 hostA:t3qmp  done            project → hostB:backup  2 h ago
 ```
 
@@ -82,8 +83,9 @@ current one. Use `-C` for another. For what a shell does, start one:
 syq job run nas -- sh -c 'make && make install'
 ```
 
-If the connection is lost before the answer is there, syq asks again for the same
-start. That never starts the command twice.
+If the connection is lost while the job starts, syq asks again for the same start.
+That never starts the command twice. If syq cannot tell whether the job has begun,
+it says so.
 
 <!-- CLI: job run -->
 ```text
@@ -144,9 +146,10 @@ The list shows both as running.
 
 ### Restarts and logouts
 
-After a restart, a job is lost. Some servers end everything of yours when you log
-out (`KillUserProcesses` of systemd). A job survives that only if you are allowed
-to linger, which `loginctl enable-linger` sets.
+After a restart, a job is lost. Some machines also end everything of yours when you
+log out: most Linux desktops, and servers with `KillUserProcesses` of systemd. A
+job survives that only if you are allowed to linger, which
+`loginctl enable-linger` sets.
 
 ## syq job list
 
@@ -198,8 +201,8 @@ A command after `--` runs on the server and reads the log there, so that a long
 one need not be copied. Syq exits as that command does.
 
 ```sh
-syq job log nas:9v4x2 -- tail -n 50
-syq job log nas:9v4x2 -- grep -c error
+syq job log nas:k9v4x -- tail -n 50
+syq job log nas:k9v4x -- grep -c error
 ```
 
 <!-- CLI: job log -->
@@ -225,9 +228,9 @@ syq job log [OPTIONS] <SERVER:JOB> [-- <COMMAND>...]
 ## syq job wait
 
 Wait until a job ends, and exit with the status of its command. That is never 0
-for a cancelled one. It is 255 if nobody can tell: the job was lost or removed, or
-there never was a connection. While the network is gone, syq goes on trying. For a
-limit, use `timeout 1h syq job wait nas:9v4x2`.
+for a cancelled one. It is 255, as with `ssh`, if nobody can tell: the job was
+lost or removed, or there never was a connection. While the network is gone, syq
+goes on trying. For a limit, use `timeout 1h syq job wait nas:k9v4x`.
 
 <!-- CLI: job wait -->
 ```text

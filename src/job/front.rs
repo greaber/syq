@@ -134,7 +134,7 @@ fn server(text: &str) -> std::result::Result<String, String> {
 fn named(text: &str) -> std::result::Result<Name, String> {
     let parts = text.rsplit_once(':').filter(|(_, id)| is_id(id));
     let error =
-        "name the job as `syq job list` shows it, such as nas:9v4x2, or :9v4x2 on this machine";
+        "name the job as `syq job list` shows it, such as nas:k9v4x, or :k9v4x on this machine";
     let (at, id) = parts.ok_or(error)?;
     let server = match at {
         "" => None,
@@ -155,7 +155,7 @@ fn target(text: &str) -> std::result::Result<Target, String> {
 pub(crate) fn command_for_help() -> clap::Command {
     crate::help::configure(
         Jobs::command()
-            .before_help("Examples:\n  syq job run nas -- python train.py\n  syq job list\n  syq job log -f nas:9v4x2\n  syq job log nas:9v4x2 -- tail -n 50\n  syq job cancel nas:9v4x2")
+            .before_help("Examples:\n  syq job run nas -- python train.py\n  syq job list\n  syq job log -f nas:k9v4x\n  syq job log nas:k9v4x -- tail -n 50\n  syq job cancel nas:k9v4x")
             .long_about("Run commands that go on without you, on servers or on this machine, and follow and stop them. Copies that you start with `syq cp --detach` are such jobs, too. Without a subcommand, this lists all jobs."),
     )
 }
@@ -249,7 +249,11 @@ impl Front {
             (directory, Some(_)) => directory.clone(),
             // From where the user is.
             (directory, None) => {
-                Some(std::env::current_dir()?.join(directory.clone().unwrap_or_default()))
+                let here = std::env::current_dir()?;
+                Some(match directory {
+                    Some(directory) => here.join(directory),
+                    None => here,
+                })
             }
         };
         if let Some(directory) = directory {
@@ -276,7 +280,8 @@ impl Front {
         let Some(id) = started.id else {
             match started.code {
                 _ if started.is_unclear() => bail!("the connection to {server} was lost. `syq job list {server}` shows whether the job has begun"),
-                Some(NO_CONNECTION) => bail!("no connection to {server}"),
+                // That it was lost in the first moment looks the same.
+                Some(NO_CONNECTION) => bail!("no connection to {server}. If it was lost just now, `syq job list {server}` shows whether the job has begun"),
                 _ => bail!("the job did not start"),
             }
         };

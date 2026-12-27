@@ -4,11 +4,12 @@
 /// Does nothing where this is not possible, or would be worse. The job then stays where it
 /// was started.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn enter(_: &str, _: &str) {}
+pub(super) fn enter(_: &str) {}
 
 #[cfg(target_os = "linux")]
-pub(super) fn enter(id: &str, name: &str) {
+pub(super) fn enter(id: &str) {
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
     // SAFETY: this has no conditions.
     let user = unsafe { libc::geteuid() };
     let place = || std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
@@ -21,25 +22,42 @@ pub(super) fn enter(id: &str, name: &str) {
         return;
     }
     let mut call = Command::new("busctl");
-    call.args(["--user", "--timeout=5", "call", "org.freedesktop.systemd1"]);
+    call.args(["--user", "call", "org.freedesktop.systemd1"]);
     call.args([
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
     ]);
     call.args(["StartTransientUnit", "ssa(sv)a(sa(sv))"]);
-    call.arg(format!("syq-job-{id}.scope")).args(["fail", "2"]);
+    call.arg(format!("syq-job-{id}.scope")).args(["fail", "4"]);
+    // What limits a group of programs, this one among them, goes on to limit the job.
+    let slice = before
+        .trim()
+        .rsplit('/')
+        .find(|part| part.ends_with(".slice"));
+    let slice = slice.filter(|_| is_there).unwrap_or("app.slice");
+    call.args(["Slice", "s", slice]);
     call.args(["PIDs", "au", "1", &std::process::id().to_string()]);
-    call.args(["Description", "s", &format!("syq job {id}: {name}"), "0"]);
+    // Otherwise systemd ends all of a job if the kernel kills one process for want of memory.
+    call.args(["Delegate", "b", "true"]);
+    // The command is private, and this goes to the journal of the machine.
+    call.args(["Description", "s", &format!("syq job {id}"), "0"]);
     call.env("XDG_RUNTIME_DIR", &runtime).stdin(Stdio::null());
-    let called = call.stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !called.is_ok_and(|status| status.success()) {
+    let Ok(mut call) = call.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
         return;
-    }
+    };
+    let (since, pause) = (Instant::now(), Duration::from_millis(2));
     // What this process starts before systemd has moved it would stay behind.
-    let since = std::time::Instant::now();
-    while place() == before && since.elapsed().as_secs() < 2 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    while place() == before {
+        // The job is worth more than its scope, and cannot be cancelled before it has begun.
+        let is_late = since.elapsed() > Duration::from_secs(5);
+        let has_failed = matches!(call.try_wait(), Ok(Some(status)) if !status.success());
+        if is_late || has_failed {
+            break;
+        }
+        std::thread::sleep(pause);
     }
+    let _ = call.kill();
+    let _ = call.wait();
 }
 
 /// Whether what the user has started goes on after the last login.

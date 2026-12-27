@@ -237,7 +237,7 @@ fn a_command_that_cannot_run_leaves_no_job() {
         (&["log", "one:zzzzz"], "there is no job zzzzz"),
         (&["log", ":zzzzz"], "there is no job zzzzz"),
         (&["list", "one:zzzzz"], "there is no job one:zzzzz"),
-        (&["cancel", "zzzzz"], "nas:9v4x2"),
+        (&["cancel", "zzzzz"], "nas:k9v4x"),
     ] {
         let output = lab.output(args);
         let errors = text(&output.stderr);
@@ -801,6 +801,12 @@ fn a_job_can_have_a_terminal_for_its_output() {
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(4));
     let log = lab.output(&["log", &job]).stdout;
     assert_eq!(String::from_utf8(log).unwrap(), "a terminal cat dumb\n");
+    // Many start their real shell like this. A job gets that far without a terminal.
+    let profile = lab.path("one/.profile");
+    std::fs::write(&profile, "if [ -t 1 ]; then exec cat; fi\n").unwrap();
+    let job = lab.job(&["run", "-t", "one", "--", "sh", "-c", script]);
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(4));
+    std::fs::remove_file(&profile).unwrap();
     // Perl keeps this for itself for as long as it can.
     let script = "print \"early\\n\"; sleep 60";
     for (option, says) in [(&["-t"][..], "early"), (&[], "")] {
@@ -896,4 +902,79 @@ fn the_list_tells_what_a_job_is_and_since_when_it_is_silent() {
     lab.job(&["cancel", &job]);
     let list = lab.job(&["list", &job, &other]);
     assert_eq!(list.lines().count(), 2, "{list}");
+}
+
+/// Whoever got no answer asks again for the same start, whatever has become of that.
+#[test]
+fn asking_again_for_a_start_never_runs_the_command_twice() {
+    let lab = Lab::new(&[]);
+    let start = |name: &str, options: &[&str], script: &str| {
+        let mut command = lab.syq(&["--job", "run", "--start", name]);
+        command.args(options).args(["--", "sh", "-c", script]);
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let id = |output: &Output| text(&output.stdout).lines().last().unwrap().to_owned();
+    let ran = |name: &str| {
+        let file = lab.path("laptop").join(name);
+        std::fs::read_to_string(file).unwrap().lines().count()
+    };
+    let script = "echo x >> one; sleep 1";
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let asked: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| start("one", &[], script)))
+            .collect();
+        asked
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect()
+    });
+    assert!(
+        answers.iter().all(|answer| answer.status.success()),
+        "{answers:?}"
+    );
+    let job = id(&answers[0]);
+    assert!(
+        answers.iter().all(|answer| id(answer) == job),
+        "{answers:?}"
+    );
+    lab.job(&["wait", &format!(":{job}")]);
+    assert_eq!(id(&start("one", &[], script)), job);
+    lab.job(&["remove", &format!(":{job}")]);
+    let output = start("one", &[], script);
+    assert!(text(&output.stderr).contains("was removed"), "{output:?}");
+    assert_eq!(ran("one"), 1);
+    // One that failed before it was under way leaves no job, but its reason.
+    for _ in 0..2 {
+        let output = start(
+            "two",
+            &["--ready", "20"],
+            "echo x >> two; echo why; exit 78",
+        );
+        assert_eq!(output.status.code(), Some(78));
+        assert!(text(&output.stderr).contains("why"), "{output:?}");
+    }
+    assert_eq!(ran("two"), 1);
+    assert_eq!(lab.job(&["list"]), "");
+}
+
+/// Where the user has a systemd of their own, a job does not end with what has started it.
+/// Others can read what that writes down, and it is not to stop a job that runs out of memory.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scope_of_systemd_says_nothing_about_the_command() {
+    let lab = Lab::new(&[]);
+    let job = lab.job(&["run", "--", "sh", "-c", "cat /proc/self/cgroup; sleep 60"]);
+    let scope = format!("syq-job{}.scope", job.replace(':', "-"));
+    lab.until("it said where it is", || {
+        !lab.job(&["log", &job]).is_empty()
+    });
+    if lab.job(&["log", &job]).contains(&scope) {
+        let mut show = Command::new("systemctl");
+        show.args(["--user", "show", "--property=Description,OOMPolicy", &scope]);
+        let shown = text(&show.output().unwrap().stdout);
+        let description = format!("Description=syq job {}", &job[1..]);
+        assert!(shown.lines().any(|line| line == description), "{shown}");
+        assert!(!shown.contains("OOMPolicy=stop"), "{shown}");
+    }
+    lab.job(&["cancel", &job]);
 }

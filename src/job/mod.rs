@@ -54,6 +54,10 @@ pub(crate) use run::new_start;
 pub(crate) use serve::main as served;
 
 const FORMAT: u32 = 1;
+/// What became of each start, by the name that it was given ([`run`]).
+const STARTS: &str = ".starts";
+/// Nobody asks for a start again after this long.
+const STARTED: Duration = Duration::from_secs(24 * 60 * 60);
 /// What has ended is forgotten after this long.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// How long a job that is to stop has to do so by itself.
@@ -80,10 +84,6 @@ struct Job {
     /// What people call that machine.
     host: String,
     began: u64,
-    /// What whoever starts the job calls this start. Asking again for the same one after the
-    /// connection was lost starts nothing.
-    #[serde(default)]
-    start: String,
     /// The words of the command. A copy has none that would tell anybody more than its name.
     #[serde(default)]
     command: Option<Vec<String>>,
@@ -441,11 +441,12 @@ impl Dir {
 /// Forget what ended long ago, and what is left of starts and removals that were
 /// interrupted. Returns the others.
 fn forget_old() -> Result<Vec<Entry>> {
-    let is_old = |path: &Path| {
+    let is_older = |path: &Path, limit| {
         let modified = fs::metadata(path).and_then(|metadata| metadata.modified());
         let age = modified.ok().and_then(|modified| modified.elapsed().ok());
-        age.is_some_and(|age| age > KEPT)
+        age.is_some_and(|age| age > limit)
     };
+    let is_old = |path: &Path| is_older(path, KEPT);
     let mut kept = Vec::new();
     for dir in Dir::all()? {
         let Some(entry) = dir.entry() else { continue };
@@ -470,6 +471,12 @@ fn forget_old() -> Result<Vec<Entry>> {
         let is_rest = name.starts_with(b".new-") || name.starts_with(b".old-");
         if is_rest && is_old(&entry.path()) {
             let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let starts = root().and_then(|root| Ok(fs::read_dir(root.join(STARTS))?));
+    for start in starts.into_iter().flatten().flatten() {
+        if is_older(&start.path(), STARTED) {
+            let _ = fs::remove_file(start.path());
         }
     }
     Ok(kept)
