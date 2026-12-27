@@ -51,6 +51,7 @@ mod metadata_report;
 mod planner;
 mod previews;
 mod publication;
+mod quiet_line;
 mod small_compare;
 mod source_removal;
 pub(crate) mod spelling;
@@ -375,6 +376,8 @@ struct SshChannels {
     // Retiring and restarting a worker must not repeat a refused login.
     upload_login_attempted: AtomicBool,
     setup: std::sync::OnceLock<std::time::Duration>,
+    /// When the first worker was ready.
+    busy_since: std::sync::OnceLock<std::time::Instant>,
     step: std::sync::OnceLock<u64>,
     initial: std::sync::atomic::AtomicUsize,
     next_slot: std::sync::atomic::AtomicUsize,
@@ -3171,6 +3174,33 @@ impl WorkerConnector {
         };
         Ok((src, dst))
     }
+
+    /// Wait until the new connections of worker `id` may carry data, if these
+    /// are logins of its own (`quiet_line`). False if they are not needed then.
+    fn wait_for_quiet_line(
+        &self,
+        src: Option<&mut Box<dyn Conn>>,
+        dst: Option<&mut Box<dyn Conn>>,
+        (id, gate): (usize, &Gate),
+        (sched, progress): (&Sched, &Progress),
+    ) -> Result<bool> {
+        let channels = &self.opts.ssh_channels;
+        let busy_since = *channels.busy_since.get_or_init(std::time::Instant::now);
+        let line = channels.setup.get();
+        let line = line.and_then(|&time| quiet_line::QuietLine::of(time, busy_since));
+        let needed = || gate.connection_needed(id) && !sched.finished() && !sched.is_aborted();
+        let logins = [src, dst].into_iter().flatten();
+        for login in logins.filter(|login| login.uses_ssh() && !login.shares_ssh_login()) {
+            let with = (self.opts.hash_policy, sched.worker_setups().as_ref());
+            if let Some(line) = line {
+                if !line.wait(&mut **login, with, progress, needed)? {
+                    login.detach();
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn handle_tcp_setup_error(
@@ -4924,6 +4954,21 @@ fn run_transfer(
                         next = connector.after_unopened(unopened, error);
                         continue;
                     }
+                    let copy = (&*sched, &*progress);
+                    match connector.wait_for_quiet_line(
+                        src.as_mut(),
+                        dst.as_mut(),
+                        (id, &gate),
+                        copy,
+                    ) {
+                        Ok(true) => {}
+                        // The loop returns if there is nothing left to do.
+                        Ok(false) => continue,
+                        Err(error) => {
+                            next.error = Some(error);
+                            continue;
+                        }
+                    }
                     // The control has already been configured, and has been
                     // used to scan the source or inspect the destination.
                     let take_control = || {
@@ -4958,8 +5003,19 @@ fn run_transfer(
                             .register_channel(id, startup, t0.elapsed());
                     let own_login = if on_shared_login {
                         let connector = connector.clone();
+                        let (gate, sched, progress) =
+                            (gate.clone(), sched.clone(), progress.clone());
                         OwnLogin::Unopened(Box::new(move || {
-                            connector.own_login(shared.0, shared.1)
+                            let (mut src, mut dst) = connector.own_login(shared.0, shared.1)?;
+                            let copy = (&*sched, &*progress);
+                            let is_needed = connector.wait_for_quiet_line(
+                                src.as_mut(),
+                                dst.as_mut(),
+                                (id, &gate),
+                                copy,
+                            )?;
+                            ensure!(is_needed, "it is not needed any more");
+                            Ok((src, dst))
                         }))
                     } else {
                         OwnLogin::None

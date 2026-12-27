@@ -255,6 +255,10 @@ channels per login, OpenSSH may report refused sessions and open separate
 logins. This can make the copy slightly slower. Over a connection that
 persistence keeps open, each worker logs in separately.
 
+In a copy of large files, a worker with a login of its own starts once the line
+has room for it. On a line that the first workers fill, it may do nothing, and
+the copy is no slower for it.
+
 On high-latency connections, automatic tuning can also split the upload
 of a new file among up to three workers. One of them uses the channel
 that planned the copy. This also works when a few small files accompany
