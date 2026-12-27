@@ -1740,6 +1740,15 @@ fn a_session_that_paces_a_copy_does_nothing_else() {
     let answer = ask(Request::Pace { rate: Some(1234) });
     assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
     assert_eq!(budget.rate(), 1234);
+    // Another one comes and goes.
+    let (hello, mut ask_too, other) = connect(&ticket, true, None);
+    assert!(matches!(hello, Ok(Response::HelloOk { .. })), "{hello:?}");
+    assert_eq!(budget.rate(), 1234);
+    let answer = ask_too(Request::Pace { rate: Some(2345) });
+    assert!(matches!(answer, Ok(Response::Paced { .. })), "{answer:?}");
+    drop(ask_too);
+    other.join().unwrap().unwrap();
+    assert_eq!(budget.rate(), 2345);
     let directory = crate::test_support::tempdir().unwrap();
     let path = directory.path().join("file");
     std::fs::write(&path, b"stays").unwrap();

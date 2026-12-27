@@ -84,8 +84,8 @@ connection. So keep in mind:
 
 - It begins slowly, and takes about a second to reach its full speed. Where packets
   get lost all the time, as on some wireless networks and VPNs, that can take half a
-  minute over long distances. If the data goes over SSH there, syq logs in once more
-  for these messages after ten seconds.
+  minute over long distances. If the data goes over SSH there, syq may log in once
+  more after ten seconds, for these messages.
 - With `nice=100`, traffic that was there first usually keeps nearly all of its speed.
   If it keeps the queue full all the time, as large downloads that use BBR can, the
   copy may take up to half a minute to notice it, above all over TCP. With a lower
@@ -94,7 +94,8 @@ connection. So keep in mind:
   it takes for that. So with `nice=80`, for example, it can end up with less than a
   fifth of the bandwidth.
 - To what begins later, it gives way step by step. Over long distances it can take
-  twenty seconds or more until that has most of the bandwidth.
+  twenty seconds or more until that has most of the bandwidth, and longer where packets
+  get lost all the time.
 - It can't tell where packets don't queue for long, or where every connection has a
   queue of its own, as with some routers. There it takes as much as any other copy.
 - If the tightest spot is the network card of the sending computer, as on many

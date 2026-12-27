@@ -19,6 +19,9 @@ pub(super) struct State {
     pub(super) rate: AtomicU64,
     pub(super) is_followed: AtomicBool,
     pub(super) waits_until: AtomicU64,
+    /// How many sessions are there that set it (`Pacing`). One whose process was killed still
+    /// counts, and then what it set ends by itself.
+    pub(super) pacers: AtomicU32,
     /// When the next bytes may go out.
     pub(super) next: AtomicU64,
     /// How late the last sender woke up that waited for that, and when it did, in nanoseconds.
@@ -46,6 +49,7 @@ impl State {
             rate: AtomicU64::new(limit),
             is_followed: AtomicBool::new(false),
             waits_until: AtomicU64::new(0),
+            pacers: AtomicU32::new(0),
             next: AtomicU64::new(0),
             late: AtomicU64::new(0),
             woke: AtomicU64::new(0),

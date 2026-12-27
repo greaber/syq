@@ -48,6 +48,18 @@ const MOST_AHEAD: Duration = Duration::from_secs(1);
 /// so a long scan does not buy an unbounded burst when payload starts.
 pub(crate) struct Budget(Holder);
 
+/// A session that sets the rate of a budget, until this is dropped.
+pub(crate) struct Pacing<'a>(&'a Budget);
+
+impl Drop for Pacing<'_> {
+    fn drop(&mut self) {
+        if self.0.state().pacers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // Nobody is left who would have the copy speed up again.
+            self.0.release();
+        }
+    }
+}
+
 enum Holder {
     Local(shared::State),
     Shared(shared::Shared),
@@ -130,6 +142,15 @@ impl Budget {
             let (from, to) = (shared::NOT_WANTED, shared::NOT_KNOWN);
             let _ = interface.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
         }
+    }
+
+    /// A session is there that sets the rate. Another one can take its place.
+    pub(crate) fn pace(&self) -> Pacing<'_> {
+        if self.state().pacers.fetch_add(1, Ordering::Relaxed) == 0 {
+            // What came before may have taken longer than that waits.
+            self.start_gently();
+        }
+        Pacing(self)
     }
 
     /// Whether the copy wants to know what else goes through its network interface.

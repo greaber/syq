@@ -108,10 +108,8 @@ fn pace(
     // The network interface through which the data goes, if this end sends it.
     let mut own_port = DataPort::default();
     let mut may_go_over_ssh = !pacing.remote_sender;
-    // Another session that is to take the place of this one, once it is there. Then this one has
-    // nothing to do any more, but its end would mean that nobody paces the copy.
+    // Another session that is to take the place of this one, once it is there.
     let mut another = None;
-    let mut first_session = None;
     let began = clock();
     let mut pacer = Pacer::new(nice, limit);
     let mut rate = None;
@@ -125,26 +123,36 @@ fn pace(
             spec.tell_where_ssh_goes(&pacing.budget);
             may_go_over_ssh = false;
         }
+        // A test makes both shorter.
         let is_sure = clock() >= began + UNSURE.min(counts().as_micros() as Time);
-        if another.is_none() && is_sure && pacer.is_held_up() && uses_ssh() {
+        // Before some data goes anywhere, it is not known which way it will go.
+        let has_data = pacing.budget.sent() > 0 || arrived(pacing, received_there) > 0;
+        if another.is_none() && is_sure && pacer.is_held_up() && has_data && uses_ssh() {
             // Where packets get lost, SSH has much of the copy's data waiting, and messages on
-            // the same login wait behind it, however much room the line has. Before, that is
-            // good, since what gets lost may not have fit into a queue that others keep full.
-            let (spec, pacing, setups) = (spec.clone(), pacing.clone(), setups.clone());
+            // the same login wait behind that, however much room the line has. At first that is
+            // as well: others may keep a queue full that the copy cannot see yet, and as long as
+            // its messages wait, it leaves them the line.
             let (found, is_there) = std::sync::mpsc::channel();
-            let connect = move || {
-                let _ = found.send(spec.connect_pacer_separately(&pacing, &setups));
-            };
-            let thread = std::thread::Builder::new().name("syq-nice-login".into());
-            drop(thread.spawn(connect));
+            if let Some(login) = spec.separate_pacer_login(pacing) {
+                let thread = std::thread::Builder::new().name("syq-nice-login".into());
+                drop(thread.spawn(move || drop(found.send(login()))));
+            }
             another = Some(is_there);
         }
-        let separate = another.as_ref().and_then(|another| another.try_recv().ok());
-        if let Some(mut separate) = separate.flatten() {
-            separate.detach();
-            first_session = Some(std::mem::replace(&mut session, separate));
-            asked.clear();
-            pacer.start_over();
+        match another.as_ref().and_then(|another| another.try_recv().ok()) {
+            Some(Ok(separate)) => {
+                session = separate;
+                asked.clear();
+                (asked_at, silence) = (0, 0);
+                pacer.start_over();
+            }
+            Some(Err(error)) if crate::output::debug() => {
+                let label = spec.label();
+                crate::output::diagnostic!(
+                    "syq: {label}: no login of its own to see how full the line is: {error:#}"
+                );
+            }
+            _ => {}
         }
         let now = clock();
         if now >= asked_at + pacer.interval() {
@@ -220,7 +228,6 @@ fn pace(
             }
         }
     }
-    drop(first_session);
     Ok(())
 }
 

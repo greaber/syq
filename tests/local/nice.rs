@@ -16,23 +16,17 @@ const CANNOT_TELL: &str =
 /// say. What goes that way takes longer between these seconds after the command's first word.
 /// A copy can only tell that if messages took less long before. At the last, it kills the
 /// command, or passes on nothing more if there is a minus. If it is a `lossy` way, that waits
-/// for up to a tenth of a second again and again, as if it came after a lost packet. A file
-/// named after the way tells since when and until when the script ran.
+/// for up to 0.2 seconds again and again, as if it came after a lost packet.
 const RELAY: &str = r#"
-import os, queue, subprocess, sys, threading, time
+import os, queue, select, subprocess, sys, threading, time
 way = sys.argv[1]
 since, until, end = map(float, sys.argv[2:5])
 began = None
 server = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
 hung = threading.Event()
-def tell_times():
-    file, started = f'{sys.argv[0]} {way}', time.monotonic()
-    while True:
-        with open(file + ' new', 'w') as new:
-            new.write(f'{started} {time.monotonic()}')
-        os.replace(file + ' new', file)
-        time.sleep(0.1)
-threading.Thread(target=tell_times, daemon=True).start()
+def pause(seconds):
+    # To sleep can take several times as long on macOS.
+    select.poll().poll(max(0, seconds) * 1000)
 def forward(source, target, this_way):
     is_late, is_lossy = way == this_way, way == 'lossy ' + this_way
     waiting = queue.SimpleQueue()
@@ -45,14 +39,14 @@ def forward(source, target, this_way):
                 timer.start()
             late = 0.05 * (is_late and began is not None and since <= now - began < until)
             if is_lossy and began is not None:
-                late = max(0, 0.1 - (now - began) % 0.2)
+                late = max(0, 0.2 - (now - began) % 0.4)
             waiting.put((now + late, data))
         if hung.is_set():
             kill()
         waiting.put(None)
     threading.Thread(target=receive, daemon=True).start()
     while item := waiting.get():
-        time.sleep(max(0, item[0] - time.monotonic()))
+        pause(item[0] - time.monotonic())
         while hung.is_set():
             time.sleep(1)
         os.write(target, item[1])
@@ -100,65 +94,97 @@ fn copy(t: &Tmp, over: &str, pull: bool, session: &str) -> Command {
     command
 }
 
+/// A copy whose messages are held up as if packets got lost, and what it gets if it logs in for
+/// them.
+fn on_a_lossy_line(t: &Tmp, over: &str, pull: bool, login: &str) -> Command {
+    let way = if pull { "lossy back" } else { "lossy there" };
+    let mut copy = held_up(t, over, pull, [way, "0", "0", "60"]);
+    let (ssh, otherwise) = (t.path("one-session/ssh"), t.path("one-session/otherwise"));
+    fs::rename(&ssh, &otherwise).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+    *ConnectTimeout=10*) echo $$ > "$FAKE_RSH_LOG.login"; {login} ;;
+esac
+exec '{}' "$@"
+"#,
+        otherwise.display()
+    );
+    executable(&ssh, script.as_bytes());
+    copy.env("SYQ_TEST_RATE_COUNTS_MS", "1500");
+    copy
+}
+
 /// Where packets get lost, SSH has much of the copy's data waiting, and messages on its login
 /// wait behind that. So they get a login of their own after some time, and the copy does what
 /// they show there: here that others have the line for four seconds. It needs none if its data
 /// goes another way.
 #[test]
 fn messages_of_a_nice_copy_get_a_login_of_their_own_where_packets_get_lost() {
-    each_way(|over, pull| {
-        repeat_until_it_happens(|| {
-            let t = Tmp::new();
-            let data = two_seconds(&t);
-            let way = if pull { "back" } else { "there" };
-            let lossy = format!("lossy {way}");
-            let mut copy = held_up(&t, over, pull, [&lossy, "0", "0", "60"]);
-            let (ssh, otherwise) = (t.path("one-session/ssh"), t.path("one-session/otherwise"));
-            fs::rename(&ssh, &otherwise).unwrap();
-            let script = format!(
-                r#"#!/bin/sh
-case "$*" in
-    *ConnectTimeout=10*) exec python3 '{}' {way} 0.5 4.5 60 '{}' "$@" ;;
-esac
-exec '{}' "$@"
-"#,
-                t.s("relay.py"),
-                fake_ssh(&t).display(),
-                otherwise.display()
-            );
-            executable(&ssh, script.as_bytes());
-            let started = Instant::now();
-            let out = copy
-                .args(["--resource-limits", "bandwidth=5M,nice=100"])
-                .args(paths(&t, pull))
-                .env("SYQ_TEST_RATE_COUNTS_MS", "1500")
-                .run()
-                .unwrap();
-            let took = started.elapsed();
-            assert_output_ok(&out);
-            assert!(read(&t.path("dst/file")) == data);
-            let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
-            let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
-            let logins = logins.matches("ConnectTimeout=10").count();
-            assert!(logins <= usize::from(over == "SSH"), "{logins} {log}");
-            assert!(took < Duration::from_secs(40), "{log}");
-            if over != "SSH" {
-                return true;
-            }
-            // Alone it takes four seconds.
-            if logins == 0 || took < Duration::from_secs(6) {
-                return false;
-            }
-            // The end of the first session would mean that nothing slows the copy down any more.
-            let times = |way: &str| {
-                let times = fs::read_to_string(t.path(&format!("relay.py {way}"))).unwrap();
-                let mut times = times.split(' ').map(|time| time.parse::<f64>().unwrap());
-                (times.next().unwrap(), times.next().unwrap())
-            };
-            let (first, second) = (times(&lossy), times(way));
-            assert!(first.1 > second.0 + 3.0, "{first:?} {second:?} {log}");
-            true
-        });
+    let check = |over: &str, pull| {
+        let t = Tmp::new();
+        let data = two_seconds(&t);
+        let way = if pull { "back" } else { "there" };
+        let relay = t.s("relay.py");
+        let ssh = fake_ssh(&t).display().to_string();
+        let login = format!("exec python3 '{relay}' {way} 0.5 4.5 60 '{ssh}' \"$@\"");
+        let started = Instant::now();
+        let out = on_a_lossy_line(&t, over, pull, &login)
+            .args(["--resource-limits", "bandwidth=5M,nice=100"])
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        let took = started.elapsed();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{over} {pull} {took:?}: {}", stderr_of(&out));
+        let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+        let logins = logins.matches("ConnectTimeout=10").count();
+        assert!(logins <= usize::from(over == "SSH"), "{logins} {log}");
+        assert!(took < Duration::from_secs(40), "{log}");
+        // Alone it takes four seconds.
+        over != "SSH" || logins == 1 && took > Duration::from_secs(6)
+    };
+    std::thread::scope(|scope| {
+        for (over, pull) in [("SSH", false), ("SSH", true), ("UDP", true)] {
+            scope.spawn(move || repeat_until_it_happens(|| check(over, pull)));
+        }
+    });
+}
+
+/// The copy goes on without that login, and does not wait for it at its end.
+#[test]
+fn a_nice_copy_does_not_wait_for_a_login_for_its_messages() {
+    let check = |pull| {
+        let t = Tmp::new();
+        let data = two_seconds(&t);
+        let started = Instant::now();
+        let out = on_a_lossy_line(&t, "SSH", pull, "exec sleep 60")
+            .args(["--resource-limits", "bandwidth=5M,nice=100"])
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        let took = started.elapsed();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        let log = format!("{pull} {took:?}: {}", stderr_of(&out));
+        assert!(!log.contains(CANNOT_TELL), "{log}");
+        let Ok(pid) = fs::read_to_string(t.path("rsh.log.login")) else {
+            // The copy was over before.
+            return false;
+        };
+        // A copy that waited for it would end it after some time. ssh ends by itself once it
+        // finds nobody there any more. A server counts one that is ended against this machine.
+        let pid = pid.trim().parse::<libc::pid_t>().unwrap();
+        let is_there = unsafe { libc::kill(pid, 0) } == 0;
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(is_there, "{log}");
+        true
+    };
+    std::thread::scope(|scope| {
+        for pull in [false, true] {
+            scope.spawn(move || repeat_until_it_happens(|| check(pull)));
+        }
     });
 }
 

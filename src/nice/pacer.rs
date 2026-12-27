@@ -39,13 +39,13 @@ const NO_ANSWER: Time = 200 * MILLISECOND;
 
 /// How often to ask.
 const INTERVALS: RangeInclusive<Time> = 10 * MILLISECOND..=25 * MILLISECOND;
-/// If that is often enough for a line on which packets get lost, nearly every message waits
-/// for one of those. So ask at most this often for so many round trips after one did.
+/// That is so often that nearly every message has to wait for one that got lost, on a line that
+/// loses packets by chance. So ask at most this often for so many round trips after one had to.
 const LOSSY_INTERVAL: Time = 100 * MILLISECOND;
-const LOSSY: Time = 10;
-/// It did if it was later than what came with it, by half a round trip and at least so much.
-/// On a busy computer, messages can wait for a moment as well.
-const HELD_UP: Time = 10 * MILLISECOND;
+const LOSSY: Time = 20;
+/// It had to if it was later than what came with it by a round trip and so much, since a
+/// wireless network can pause that long. After a queue, something may have found no room.
+const HELD_UP: Time = 100 * MILLISECOND;
 /// Never wait for more answers than this.
 pub(super) const UNANSWERED: usize = 64;
 
@@ -62,6 +62,8 @@ const MUCH_LESS: f64 = 0.25;
 /// It starts like one new TCP connection, in bytes per second, or it would push others
 /// off the line before it can see them.
 pub(crate) const START: u64 = 500_000;
+/// It may have had no chance to be faster yet if it was never faster than this.
+const SLOW: f64 = 4.0 * START as f64;
 /// If it may keep a part of its speed, it first sees how fast it can be. That takes so long,
 /// or so many round trips. It takes less the less it may keep, since it pushes others aside
 /// meanwhile.
@@ -142,10 +144,11 @@ struct Trips {
     shortest: Option<Time>,
     /// The queue as each of the last answers showed it.
     recent: VecDeque<(Time, Time)>,
-    /// When the last message arrived where the data goes, and how late the first one was of
-    /// those that arrived together with it.
+    /// When the last message arrived where the data goes. How late the first one was of those
+    /// that arrived together with it, and how long the queue was before that.
     arrived_at: Time,
     first_late: Time,
+    queue_before: Time,
     /// Until then, messages are likely to be held up by what gets lost.
     lossy_until: Time,
     /// What queues the other way, which is no reason to send less.
@@ -166,20 +169,26 @@ impl Trips {
         self.elsewhere = (both - shortest - queue) as Time;
         let mut queue = queue as Time;
         if at.abs_diff(self.arrived_at) < TOGETHER {
-            if self.first_late > queue + (self.usual() / 2).max(HELD_UP) {
+            let was_held_up = self.first_late > queue + self.usual().max(HELD_UP);
+            if was_held_up && (self.queue_before as f64) < self.full_queue() {
                 self.lossy_until = now + LOSSY * self.usual();
             }
             queue = queue.min(self.recent.pop_back().map_or(queue, |(_, last)| last));
         } else {
-            self.first_late = queue;
+            (self.first_late, self.queue_before) = (queue, self.queue());
         }
         self.arrived_at = at;
         self.recent.push_back((now, queue));
         while self.recent.len() > MESSAGES && self.recent[0].0 + RECENT < now {
             self.recent.pop_front();
         }
-        let shortest = self.recent.iter().map(|(_, queue)| *queue).min();
-        shortest.unwrap_or(queue)
+        self.queue()
+    }
+
+    /// How long it is as far as the last answers show.
+    fn queue(&self) -> Time {
+        let queues = self.recent.iter().map(|(_, queue)| *queue);
+        queues.min().unwrap_or(0)
     }
 
     /// The round trip without a queue.
@@ -476,11 +485,13 @@ impl Pacer {
     }
 
     /// From now on, messages do not wait behind the copy's own data any more. That may have looked
-    /// as if others were there.
+    /// as if others were there all the time.
     pub(super) fn start_over(&mut self) {
-        (self.is_fresh, self.beside_others) = (true, false);
-        (self.full_since, self.looks) = (None, None);
-        self.trips.recent.clear();
+        (self.trips.recent, self.trips.arrived_at) = (VecDeque::new(), 0);
+        if self.arrivals.line < SLOW {
+            (self.is_fresh, self.beside_others) = (true, false);
+            (self.full_since, self.looks) = (None, None);
+        }
     }
 
     /// How long after one question to ask the next.
@@ -580,7 +591,7 @@ impl Pacer {
     fn is_new(&mut self, now: Time, share: f64) -> bool {
         let since = *self.full_since.get_or_insert(now);
         let until = since + (300 * MILLISECOND).max(3 * self.trips.usual());
-        self.is_fresh && share < 4.0 * START as f64 && now < until
+        self.is_fresh && share < SLOW && now < until
     }
 
     /// The line is full.

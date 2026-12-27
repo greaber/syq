@@ -1490,9 +1490,10 @@ impl RemoteConn {
     ) -> Result<Option<(Response, std::time::Instant)>> {
         use std::sync::mpsc::RecvTimeoutError;
         let rx = self.rx.as_ref().expect("reader receiver present");
-        let began = std::time::Instant::now();
-        let received = if cfg!(target_os = "macos") {
-            // This wait can take far too long there, but no pause does. So look every now and then.
+        // macOS can let such a short wait take several times as long, but no pause. So look every
+        // now and then.
+        let received = if cfg!(target_os = "macos") && time < std::time::Duration::from_secs(1) {
+            let began = std::time::Instant::now();
             loop {
                 let received = rx.recv_timeout(std::time::Duration::ZERO);
                 let left = time.saturating_sub(began.elapsed());
@@ -3713,16 +3714,20 @@ impl RemoteSpec {
         self.connect_once(false, SshConnection::Trial, role, false, Some(setups))
     }
 
-    /// The same on a login of its own, if there can be one that the user need not notice.
-    pub(crate) fn connect_pacer_separately(
+    /// Returns what makes a login of its own for that, if there can be one that the user need not
+    /// notice. It holds nothing of the copy, which does not wait for it at its end.
+    pub(crate) fn separate_pacer_login(
         &self,
         pacing: &TransportPacing,
-        setups: &std::sync::Arc<WorkerSetups>,
-    ) -> Option<RemoteConn> {
+    ) -> Option<impl FnOnce() -> Result<RemoteConn> + Send + 'static> {
         let (spec, role) = (self.for_separate_logins()?, pacing.pacer().ok()?);
-        let login = SshConnection::Separate;
-        spec.connect_once(false, login, role, false, Some(setups))
-            .ok()
+        Some(move || {
+            let _slot = connect_slot(None)?;
+            let login = SshConnection::Separate;
+            let mut connection = spec.connect_once(false, login, role, false, None)?;
+            connection.detach();
+            Ok(connection)
+        })
     }
 
     /// Returns what tells whether the copy's data goes over SSH, once some does. It does not

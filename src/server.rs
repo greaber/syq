@@ -3063,8 +3063,7 @@ fn serve_pacer<W: Write>(
     w: &mut FrameWriter<W>,
     budget: &crate::bwlimit::transport::Budget,
 ) -> Result<()> {
-    // What came before may have taken longer than that waits.
-    budget.start_gently();
+    let _pacing = budget.pace();
     let mut port = interfaces::DataPort::default();
     let mut answer = |request| {
         let at = crate::nice::clock();
@@ -3089,8 +3088,6 @@ fn serve_pacer<W: Write>(
         }
         result = answer(request);
     }
-    // Nobody is left who would have the copy speed up again.
-    budget.release();
     Ok(result?)
 }
 
