@@ -91,8 +91,8 @@ receiving a descriptor and marking it close-on-exec.
 Syq first sends `{"type":"hello","version":1}` without descriptors, and the
 client replies `{"version":1}` the same way. Reject an unsupported version
 before producing bytes. Syq changes the version for any incompatible change.
-Older versions ignore the optional `pipeline`, `max_callbacks`, and
-`short_batches` fields they don't support.
+Older versions ignore the optional `pipeline`, `max_callbacks`, `short_batches`,
+and `batch_receipt` fields they don't support.
 If your client can handle fewer than four entries at once, also pass that
 limit with `--stream-concurrency` when running an older syq.
 Ignore unknown optional JSON fields, but reject unknown message types and
@@ -137,13 +137,20 @@ automatically; regenerate the entry.
 ## Share a socket for small entries
 
 Reply to `hello` with `{"version":1,"pipeline":true,"short_batches":true}`
-to exchange small payloads over one socket. You can include `max_callbacks`
-as usual. The Python SDK requests this automatically for multiple callback entries
-unless you set `stream_concurrency`.
+to exchange small payloads over one socket. On macOS, also include
+`"batch_receipt":true` or syq will use per-entry descriptors. You can include
+`max_callbacks` as usual. The Python SDK requests socket sharing automatically
+for multiple callback entries unless you set `stream_concurrency`.
 
-Syq can then send one `{"type":"batch"}` control message with a single
-connected Unix stream socket. Read and write that socket concurrently and
-keep servicing the control connection. Any entry can still start with
+Syq can then send one `{"type":"batch"}` control message. The first descriptor
+is a connected Unix stream socket. If you offered `batch_receipt`, syq can
+also attach the write end of a pipe as the second descriptor. Immediately
+write the single byte `R` to that pipe and close it. Syq can send requests
+right away but waits for this receipt before closing its copy of your socket
+and reading replies. A single descriptor needs no receipt.
+
+Read and write the socket concurrently and keep servicing the control
+connection. Any entry can still start with
 `start`, including all entries when using an older syq. If callbacks
 repeatedly need descriptors, syq starts most of them with descriptors
 directly and periodically tries the shared socket again. Clients that
@@ -173,7 +180,10 @@ or validation errors. Reject unexpected
 entry numbers, invalid lengths and incomplete frames. An interrupt can stop
 syq partway through a frame. When `end` includes `"interrupted":true` and
 syq exits with status 23, discard that incomplete frame and report the
-failed entries from the results. Socket closure alone cannot confirm success.
+failed entries from the results. An interrupt can also close the receipt
+pipe before you write to it. In either case, stop any queued callbacks,
+including those using per-entry descriptors. Socket closure alone cannot
+confirm success.
 
 ## Results and applicable options
 
