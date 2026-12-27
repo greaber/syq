@@ -672,6 +672,50 @@ fn a_server_that_only_greets_is_no_success() {
     }
 }
 
+/// Neither a terminal on the way nor a time limit is mistaken for something else. A job that
+/// has begun is named, as somebody would start it again.
+#[test]
+fn what_is_on_the_way_does_not_hide_a_job() {
+    let lab = Lab::new(&["one"]);
+    let wrap = |last: &str| {
+        let ssh = format!(
+            "#!/bin/sh\nsaid=$(mktemp); \"${{0%/*}}/real\" \"$@\" > \"$said\"; code=$?\n{last}\n"
+        );
+        let mut write = Command::new("/bin/sh");
+        write.args([
+            "-c",
+            "[ -e real ] || mv ssh real; cat > new; chmod 700 new; mv new ssh",
+        ]);
+        let mut write = write
+            .current_dir(lab.path("bin"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ssh.as_bytes())
+            .unwrap();
+        assert!(write.wait().unwrap().success());
+    };
+    wrap("sed \"s/\\$/$(printf '\\r')/\" \"$said\"; rm \"$said\"; exit $code");
+    let job = lab.run("exit 6");
+    for args in [&["wait"][..], &["log", "-f"], &["log"]] {
+        let output = lab.output(&[args, &[&job]].concat());
+        let errors = text(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains("a terminal on the way"),
+            "{errors}"
+        );
+    }
+    wrap("cat \"$said\"; rm \"$said\"; exit 124");
+    let output = lab.output(&["list"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    wrap("cat \"$said\"; rm \"$said\"; exit $code");
+    assert_eq!(lab.state(&job), "failed");
+}
+
 /// Not even if the job says nothing more for an hour.
 #[test]
 #[cfg(target_os = "linux")]

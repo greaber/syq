@@ -12,9 +12,10 @@ pub(crate) use serve::HERE;
 
 /// The exit status of a server that does not have the program yet.
 pub(crate) const MISSING: i32 = 125;
-/// The same as an answer, which begins with [`HERE`], if there are no jobs either. So only
-/// `run` needs the program there.
-pub(crate) const NEVER: i32 = 124;
+/// The same if there are no jobs either, so that only `run` needs the program there. This
+/// begins with [`HERE`] like an answer. Nothing else on the way ends like that, as `timeout`
+/// does with 124.
+pub(crate) const NEVER: i32 = 118;
 /// That of an `ssh` that has no connection, or lost it.
 pub(crate) const NO_CONNECTION: i32 = 255;
 /// This machine, which needs no login.
@@ -29,11 +30,6 @@ pub(crate) trait Servers: Sync {
     /// Whether this exit status says that the program has to be put there.
     fn is_missing(&self, code: Option<i32>) -> bool {
         code == Some(MISSING)
-    }
-    /// Whether [`NEVER`] is an answer. Otherwise it can come from anything on the way, such as
-    /// `timeout`.
-    fn says_never(&self) -> bool {
-        false
     }
     /// Put the program there. This prints nothing where answers go.
     fn install(&self, server: &str, silent: bool) -> Result<()>;
@@ -134,18 +130,14 @@ impl Front<'_> {
         args: &[OsString],
         mut run: impl FnMut(Command) -> Result<(Option<i32>, T)>,
     ) -> Result<(Option<i32>, T)> {
-        let known = |(code, answer): (Option<i32>, T)| match code {
-            Some(NEVER) if !self.servers.says_never() => (Some(1), answer),
-            code => (code, answer),
-        };
-        let first = known(run(self.command(server, args, silent)?)?);
+        let first = run(self.command(server, args, silent)?)?;
         let starts = args.first().is_some_and(|what| what == "run");
         let is_missing = self.servers.is_missing(first.0) || first.0 == Some(NEVER) && starts;
         if !is_missing || server == LOCAL && self.me.is_some() {
             return Ok(first);
         }
         self.servers.install(server, silent)?;
-        Ok(known(run(self.command(server, args, silent)?)?))
+        run(self.command(server, args, silent)?)
     }
 
     fn list(&self, list: &List) -> Result<i32> {
@@ -473,7 +465,12 @@ impl Answer {
                 continue;
             };
             greeting.extend_from_slice(&some[..read]);
-            if let Some(answer) = answer_in(greeting) {
+            if let Some((answer, is_as_it_was)) = answer_in(greeting) {
+                // A log that goes on after a new login begins where that many bytes were read.
+                ensure!(
+                    is_as_it_was,
+                    "a terminal on the way changes what the server says. Reach it without one, as ssh -T does"
+                );
                 take(answer)?;
                 before = None;
             }
@@ -526,13 +523,14 @@ fn wait_for_more(output: &impl AsRawFd, prints: bool) -> Result<()> {
     }
 }
 
-/// What comes after the line [`HERE`]. Before that can be what a login shell says. A terminal
-/// on the way would change this and other line breaks. Then this is no answer, as a log must
-/// come as it is.
-fn answer_in(output: &[u8]) -> Option<&[u8]> {
+/// What comes after the line [`HERE`], and whether it comes as it is. Before that can be what a
+/// login shell says. A terminal on the way changes how lines end.
+fn answer_in(output: &[u8]) -> Option<(&[u8], bool)> {
     let mut places = output.windows(HERE.len());
     let at = places.position(|place| place == HERE.as_bytes())?;
-    output[at + HERE.len()..].strip_prefix(b"\n")
+    let rest = &output[at + HERE.len()..];
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    Some((&rest[end + 1..], end == 0))
 }
 
 /// What a server says that was asked to start a job.
@@ -546,7 +544,8 @@ pub(crate) struct Started {
 
 impl Started {
     pub(crate) fn new((code, output): (Option<i32>, Vec<u8>)) -> Self {
-        let answer = answer_in(&output);
+        // Of this, a terminal changes nothing that matters. And the job may have begun.
+        let answer = answer_in(&output).map(|(answer, _)| answer);
         let id = String::from_utf8_lossy(answer.unwrap_or_default());
         let id = Some(id.trim().to_owned());
         Self {
