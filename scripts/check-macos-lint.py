@@ -60,8 +60,8 @@ def main():
         for suffix in (TARGET, TARGET.replace("-", "_")):
             environment[f"{variable}_{suffix}"] = command
     print(f"Linting every Rust target for {TARGET}", file=sys.stderr, flush=True)
-    status, _ = children.run("cargo", "clippy", "--locked", "--all-targets", "--all-features",
-                             "--target", TARGET, "--", "-D", "warnings", env=environment)
+    status, _ = children.run("cargo", "clippy", "--locked", "--workspace", "--all-targets",
+                             "--all-features", "--target", TARGET, "--", "-D", "warnings", env=environment)
     return 1 if status else 0
 
 

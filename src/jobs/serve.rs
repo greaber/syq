@@ -48,7 +48,12 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
             }
         }
         ("log", [id, from]) => log(&Dir::open(id)?, from.parse()?, false, out)?,
-        ("follow", [id, from]) => log(&Dir::open(id)?, from.parse()?, true, out)?,
+        ("follow", [id, from]) => {
+            let dir = Dir::open(id)?;
+            // Elsewhere, nobody can see when it ends.
+            dir.ours()?;
+            log(&dir, from.parse()?, true, out)?;
+        }
         ("wait", [id]) => {
             let dir = Dir::open(id)?;
             let mut watcher = Watcher::new();

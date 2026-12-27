@@ -156,6 +156,8 @@ impl Front<'_> {
                         if entries.is_empty() {
                             // It need not be asked again.
                             forgotten.push(server);
+                        } else if list_of_servers.servers.get(server) == Some(&false) {
+                            let _ = remember(server, true);
                         }
                         show(server, &entries, list.json)?;
                     }

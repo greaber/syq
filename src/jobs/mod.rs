@@ -313,23 +313,23 @@ impl Dir {
         Ok(job)
     }
 
-    fn state(&self, job: &Job) -> State {
-        self.known_state(job).unwrap_or(State::Unknown)
-    }
-
-    fn known_state(&self, job: &Job) -> Result<State> {
+    /// How the job is, and how it ended if it has. Fails if that cannot be read.
+    fn state(&self, job: &Job) -> Result<(State, Option<Outcome>)> {
         if job.format > FORMAT {
-            return Ok(State::Unknown);
+            return Ok((State::Unknown, None));
         }
         // In this order: the runner says how it ended before it lets go.
         let is_held = self.is_held();
-        Ok(match self.outcome()? {
+        let outcome = self.outcome()?;
+        let state = match &outcome {
             Some(outcome) if outcome.cancelled => State::Cancelled,
             Some(outcome) if outcome.code == 0 => State::Done,
             Some(_) => State::Failed,
-            None if is_held.as_ref().is_ok_and(|is_held| *is_held) => State::Running,
+            None if matches!(is_held, Ok(true)) => State::Running,
             // Locks need not reach other machines.
             None if job.machine != machine() => State::Unknown,
+            // This is for good, and need not be looked for again.
+            None if self.file("lost").exists() => State::Lost,
             None => {
                 is_held?;
                 match self.left()? {
@@ -337,7 +337,8 @@ impl Dir {
                     None => State::Lost,
                 }
             }
-        })
+        };
+        Ok((state, outcome))
     }
 
     /// None if somebody has just removed it, or if it is no job.
@@ -357,8 +358,7 @@ impl Dir {
             });
         };
         let job = job?;
-        let state = self.state(&job);
-        let outcome = self.outcome().ok().flatten();
+        let (state, outcome) = self.state(&job).unwrap_or((State::Unknown, None));
         // Without its files, one that was just removed looks as if it was lost.
         self.job().ok()??;
         Some(Entry {
@@ -375,14 +375,16 @@ impl Dir {
 
     fn is_running(&self) -> bool {
         let job = self.job().ok().flatten();
-        job.is_some_and(|job| self.state(&job) == State::Running)
+        job.is_some_and(|job| matches!(self.state(&job), Ok((State::Running, _))))
     }
 
     /// Whether it runs, for whoever is to change that.
     fn is_ours_and_runs(&self) -> Result<bool> {
         let job = self.ours()?;
-        let state = self.known_state(&job);
-        Ok(state.context("tell whether the job still runs")? == State::Running)
+        let state = self
+            .state(&job)
+            .context("tell whether the job still runs")?;
+        Ok(state.0 == State::Running)
     }
 
     fn remove(&self) -> Result<()> {

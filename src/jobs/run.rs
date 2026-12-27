@@ -73,6 +73,7 @@ pub(super) fn start(
         if is_over || is_late {
             if is_late {
                 cancel(&dir)?;
+                runner.wait()?;
             }
             io::copy(&mut File::open(dir.file("log"))?, errors)?;
             let code = dir.outcome()?.map_or(1, |outcome| outcome.code);

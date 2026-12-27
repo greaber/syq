@@ -283,8 +283,8 @@ class MacosLintTests(unittest.TestCase):
             "rustup target add aarch64-apple-darwin",
             "rustup component add clippy",
             "cargo fetch --locked",
-            "cargo clippy --locked --all-targets --all-features --target aarch64-apple-darwin "
-            "-- -D warnings"])
+            "cargo clippy --locked --workspace --all-targets --all-features "
+            "--target aarch64-apple-darwin -- -D warnings"])
         cargo = json.loads(calls[5])
         self.assertTrue(os.path.samefile(cargo["cwd"], self.checkout))
         # Every spelling cc-rs checks first, so a caller's compiler cannot win.

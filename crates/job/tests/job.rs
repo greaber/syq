@@ -284,7 +284,10 @@ fn cancelling_stops_all_that_the_command_has_started() {
 fn a_command_can_kill_its_own_group() {
     let lab = Lab::new(&["one"]);
     let job = lab.run("trap 'kill 0' EXIT; sleep 60 & echo $! > child; exit 0");
-    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
+    let code = lab.output(&["wait", &job]).status.code();
+    // Shells do not agree on which of the two comes first.
+    assert!(matches!(code, Some(0 | 143)), "{code:?}");
+    assert_ne!(lab.state(&job), "lost");
     assert!(!is_alive(&lab.path("one/child")));
     let job = lab.run("trap '' TERM; kill 0; exit 0");
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
@@ -488,8 +491,8 @@ fn old_jobs_are_forgotten_and_others_are_not() {
     // Nobody could see before that the last one was lost.
     assert_eq!(states(), ["gone", "done", "unknown", "running", "lost"]);
     assert!(lab.job(&["list"]).contains("ask elsewhere"));
-    for what in ["cancel", "remove"] {
-        let output = lab.output(&[what, &foreign]);
+    for what in [&["cancel"][..], &["remove"], &["log", "-f"]] {
+        let output = lab.output(&[what, &[&foreign]].concat());
         let errors = text(&output.stderr);
         assert!(
             !output.status.success() && errors.contains("only elsewhere can"),
