@@ -417,6 +417,41 @@ fn late_timers_hardly_slow_a_copy_down() {
     }
 }
 
+/// On busy wireless networks, packets wait for their turn, often for longer than a round trip
+/// takes otherwise. That is no queue. TCP hardly notices that either.
+#[test]
+fn a_copy_is_fast_where_packets_wait_for_their_turn() {
+    // How fast the path is, for how long it was slower before, the round trip, how long the queue
+    // may get, how long packets wait there and back, and which part a copy has to use.
+    let paths = [
+        (50.0, 0, 20, 80, [40, 40], 0.75),
+        (50.0, 0, 20, 80, [100, 100], 0.6),
+        (100.0, 0, 5, 50, [40, 40], 0.75),
+        (200.0, 0, 60, 60, [100, 100], 0.4),
+        (300.0, 0, 5, 50, [20, 20], 0.75),
+        (300.0, 0, 5, 50, [100, 100], 0.45),
+        (300.0, 0, 5, 50, [0, 40], 0.75),
+        (300.0, 3, 5, 50, [40, 40], 0.6),
+    ];
+    let runs = paths.map(|(megabits, slow, round_trip, queue, waits, _)| {
+        (0..8).map(move |seed| {
+            let times = [round_trip, queue].map(|time| time * MILLISECOND);
+            let mut copy = Copy::new(1 << 40, megabits, times[0], times[1]);
+            copy.there.rates = vec![(0, 1e6), (slow * SECOND, megabits * 125_000.0)];
+            [copy.there.turns, copy.back.turns] = waits.map(|wait| wait * MILLISECOND);
+            (copy.seed, copy.limit) = (seed + 1, (slow + 10) * SECOND);
+            copy
+        })
+    });
+    let outcomes = run_all(runs.into_iter().flatten().collect());
+    for (path, runs) in paths.iter().zip(outcomes.chunks(8)) {
+        let (megabits, slow, .., least) = *path;
+        let arrived = mean(runs.iter().map(|run| run.rate * run.seconds)) - slow as f64 * 1e6;
+        let share = arrived / 10.0 / best(megabits, 0.0);
+        assert!(share > least, "{path:?}: {share:.2}");
+    }
+}
+
 #[test]
 fn a_copy_outlasts_a_long_interruption() {
     // As when a router restarts.
@@ -1168,6 +1203,25 @@ fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
     check_batches(1, 4, 10, 0.03, 14.0);
 }
 
+/// Others and other copies let a queue grow and shrink. Packets do not wait for their turn there.
+#[test]
+fn a_queue_is_not_taken_for_waiting_for_a_turn() {
+    for (megabits, times, copies, cubic) in [
+        // Each packet takes 6 ms.
+        (2.0, (10, 100), 2, 0),
+        (10.0, (12, 100), 2, 0),
+        (100.0, (10, 100), 3, 0),
+        (50.0, (20, 80), 1, 4),
+        (100.0, (6, 100), 1, 8),
+    ] {
+        let shares = on_similar_paths(megabits, |megabits| {
+            crowd(megabits, times, copies, cubic, 0)
+        });
+        let path = format!("{megabits} Mbit/s, {times:?} ms, {copies} copies, {cubic} Cubic");
+        assert!(shares.iter().all(|shares| !shares.turns), "{path}");
+    }
+}
+
 /// When several copies begin on a slow path, it seems to lose a lot anyway. They
 /// must not all make up for that.
 fn check_slow_shared_path(megabits: f64, times: (u64, u64)) {
@@ -1474,6 +1528,48 @@ fn a_path_that_becomes_much_slower_is_not_flooded_100_to_1_4mb_150ms() {
 #[test]
 fn a_path_that_becomes_much_slower_is_not_flooded_100_to_10_1mb_150ms() {
     check_slower_path(100.0, 10.0, 1.0, 150);
+}
+
+/// Runs of a copy on a path on which packets wait for their turn for up to `waits` milliseconds.
+fn run_with_waits(crowd: &Crowd, waits: u64) -> Vec<Shares> {
+    std::thread::scope(|scope| {
+        let runs = (0..16).map(|seed| {
+            let mut crowd = crowd.clone();
+            (crowd.there.turns, crowd.back.turns) = (waits * MILLISECOND, waits * MILLISECOND);
+            crowd.seed += seed;
+            scope.spawn(|| crowd.run())
+        });
+        let runs: Vec<_> = runs.collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    })
+}
+
+/// Nor while packets wait for their turn.
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded_while_packets_wait() {
+    let shares = run_with_waits(&falls(300.0, 20.0, 4.0, 20), 100);
+    for shares in &shares {
+        let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
+        assert!(dropped < 2.0, "{dropped:.1} MB dropped");
+    }
+    let used = mean(shares.iter().map(|shares| shares.copies[0])) / 20.0;
+    assert!(used > 0.8, "{used:.2} of the path");
+}
+
+/// What had to wait arrives together, and must not pass for what the path carries.
+#[test]
+fn an_outage_does_not_flood_a_path_while_packets_wait() {
+    let mut crowd = falls(300.0, 300.0, 4.0, 20);
+    crowd.there.outage = Some((9400 * MILLISECOND, 10 * SECOND));
+    crowd.back.outage = crowd.there.outage;
+    (crowd.counted, crowd.time) = (10 * SECOND, 12 * SECOND);
+    let shares = run_with_waits(&crowd, 20);
+    for shares in &shares {
+        let dropped = shares.dropped * shares.offered / 8.0 * 2.0;
+        assert!(dropped < 2.0, "{dropped:.1} MB dropped");
+    }
+    let used = mean(shares.iter().map(|shares| shares.copies[0])) / 300.0;
+    assert!(used > 0.6, "{used:.2} of the path");
 }
 
 /// A network that limits what a copy sends to a small part of what the link
