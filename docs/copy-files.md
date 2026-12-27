@@ -623,7 +623,7 @@ shorten the file.
 
 After a failed or interrupted in-place copy, retry with `syq cp --compare hash`
 or `syq rsync --checksum`. An incomplete file can already have the source's
-size, and `--compare size` then skips it. If it also has the source's
+size, and `--compare size` can then skip it. If it also has the source's
 modification time, `syq cp` can skip it by default, and so can `syq rsync` with
 `-t` or `-a`. With
 [`--remove-source-files`](rsync-compat.md#remove-source-files), `syq rsync` can
