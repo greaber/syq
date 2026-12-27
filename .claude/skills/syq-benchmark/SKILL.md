@@ -27,13 +27,24 @@ unfinished work and all measurement requirements across handoffs.
 
 ## Measurements
 
-Run timed benchmarks only on quiet hosts, including any remote peer you
-control, and only one benchmark job per host at a time. Pinning CPUs does not
-isolate memory, caches, disks or network. Check for competing CPU and I/O load
-before and after each run, and during long ones, and record it with the
-results. On a busy host, use counts, functional tests or virtual-time
-simulations instead, and confirm on quiet hosts any timing or CPU result that
-a merge depends on. Renting hardware needs the user's spending approval.
+Run one benchmark job per host at a time, including on each remote peer you
+control. Record competing CPU and I/O load before and after each run and
+during long ones. Pinning CPUs does not isolate memory, caches, disks or the
+network.
+
+For a rough comparison on a shared host, repeat matched runs in both orders.
+Report the spread and any competing load. Use the result to guide further
+work only when both orders agree, the effect clearly exceeds run-to-run
+variation and contention is unlikely to favor either version. Otherwise
+report an inconclusive result or repeat on a quiet host. Counts, functional
+checks and virtual-time simulations can often answer the question directly.
+
+Use quiet hosts for close calls, precise estimates and published speed
+claims. Confirm any timing or CPU result that a merge depends on, including
+a claim of no regression, on quiet hosts.
+
+Rent only within the user's spending approval. An existing approval covers
+runs within its scope and limits. Ask before spending outside them.
 
 Choose benchmark duration to suit the behavior being measured; there is no
 fixed minimum. Short tests can measure startup or small operations, but do not
