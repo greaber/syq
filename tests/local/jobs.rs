@@ -201,15 +201,17 @@ fn a_detached_copy_finds_what_an_attached_one_finds() {
 /// The limit is that of one argument, 128 KiB.
 #[test]
 fn a_detached_copy_can_have_many_sources() {
-    let servers = Servers::new();
+    let mut servers = Servers::new();
     fs::create_dir(servers.t.path("many")).unwrap();
+    // Temporary directories can have long names.
+    servers.at_first(&format!("cd '{}'", servers.t.s("many")));
     let mut args: Vec<String> = ["cp", "--no-tcp", "--detach", "--from", "hostA"]
         .map(String::from)
         .into();
     for number in 0..700 {
-        let name = format!("many/{number:0>90}");
-        write(&servers.t.path(&name), b"x");
-        args.extend(["--src".into(), servers.t.s(&name)]);
+        let name = format!("{number:0>100}");
+        write(&servers.t.path("many").join(&name), b"x");
+        args.extend(["--src".into(), name]);
     }
     args.extend([
         "--to".into(),
