@@ -279,7 +279,7 @@ impl Group {
             .enumerate()
             .filter(|(_, (call, _))| !call.answer.is_closed())
             .map(|(id, (call, uri))| {
-                let fields = headers.encode(call.request.headers());
+                let fields = headers.request(call.request.headers());
                 headers.first(call.request.headers());
                 wire::Command {
                     id: id as u8,
