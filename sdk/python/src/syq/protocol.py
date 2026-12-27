@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from typing import Any, TypeVar
 
 from .errors import SyqProtocolError
@@ -351,8 +352,15 @@ def _endpoints(record: dict[str, Any]) -> tuple[Endpoint, ...]:
             raise SyqProtocolError("a local endpoint may not contain host or user")
         if kind is EndpointKind.SSH and not host:
             raise SyqProtocolError("an SSH endpoint must contain a host")
-        if kind is EndpointKind.S3 and (not host or not host.startswith("s3://") or user is not None):
-            raise SyqProtocolError("an S3 endpoint requires an s3:// bucket and no user")
+        if kind is EndpointKind.S3:
+            # The native storage endpoint is PREFIX://BUCKET, without its key path.
+            prefix, _, bucket = (host or "").partition("://")
+            if (
+                user is not None or prefix in {"http", "https", "file", "ssh"}
+                or not re.fullmatch(r"[a-z][a-z0-9+-]*", prefix)
+                or not re.fullmatch(r"[A-Za-z0-9._-]+", bucket)
+            ):
+                raise SyqProtocolError("an S3 endpoint requires PREFIX://BUCKET and no user")
         endpoints.append(
             Endpoint(
                 role=_enum(value, "role", EndpointRole),
@@ -390,6 +398,7 @@ class AutomationDecoder:
             self._kept = 0
             self._copy_records = False
             self._copy_failed = False
+            self._phase_errors: set[MovePhase] = set()
         self.expected_mode = mode
         self.expected_prune = prune
         self.expected_mapping = mapping
@@ -424,6 +433,9 @@ class AutomationDecoder:
             raise SyqProtocolError("invalid mv terminal mode or status")
         copy = _enum(record, "copy_status", MovePhaseStatus)
         removal = _enum(record, "removal_status", MovePhaseStatus)
+        for phase, outcome in ((MovePhase.COPY, copy), (MovePhase.REMOVAL, removal)):
+            if outcome is MovePhaseStatus.SUCCESS and phase in self._phase_errors:
+                raise SyqProtocolError(f"mv reported successful {phase.value} with errors")
         counts = {
             "renames_planned": self._renames[RenameDisposition.WOULD_RENAME],
             "entries_renamed": self._renames[RenameDisposition.RENAMED],
@@ -683,7 +695,9 @@ class AutomationDecoder:
                 raise SyqProtocolError(
                     "an rm automation stream contains a cp operation result"
                 )
-            if self.run.dry_run:
+            disposition = _enum(record, "disposition", Disposition)
+            # A destination inspection can fail during the copy preview.
+            if self.run.dry_run and not (self.run.mode == "mv" and disposition is Disposition.FAILED):
                 raise SyqProtocolError(
                     "a dry-run automation stream contains an operation result"
                 )
@@ -693,7 +707,7 @@ class AutomationDecoder:
                 dst=_tagged(record.get("dst"), label="dst"),
                 src=_tagged(record["src"], label="src") if "src" in record else None,
                 kind=_optional_enum(record, "kind", EntryKind),
-                disposition=_enum(record, "disposition", Disposition),
+                disposition=disposition,
                 bytes=_optional_integer(record, "bytes"),
                 attempts=_optional_integer(record, "attempts"),
                 retryable=_optional_enum(record, "retryable", Retryability),
@@ -827,6 +841,8 @@ class AutomationDecoder:
             )
             if self.run.mode == "rm" or (self.run.mode == "mv" and event.diagnostic_for is None):
                 self._error_records += 1
+                if event.phase is not None:
+                    self._phase_errors.add(event.phase)
             return event
         if record_type == "result":
             if self.stream_entries is not None and record.get("status") in {"success", "partial"} and self.stream_outcomes != self.stream_entries:

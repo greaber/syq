@@ -259,6 +259,8 @@ files and directories locally, over SSH, or between local, SSH and S3
 endpoints. Use `syq.mv`, `client.mv`, or `await async_client.mv`.
 Choose one placement as for `cp`, such as `into="archive"` or `as_="new.csv"`.
 To preview the rename, copy and removal work, pass `dry_run=True`.
+If syq cannot inspect an S3 destination, even a preview can report a
+failed `OperationResult`. No source is removed.
 
 ```python
 def observe(event):
@@ -286,7 +288,8 @@ Use the `cp` options above with these differences.
   `"error-if-different"`. For `compare`, select a digest. Moves refuse
   `"metadata"` and `"size"` because either can miss content changes.
 - Use `src_dir`, `src_non_dir`, or `srcs_in` to move from S3. Give only
-  the bucket in `from_` and any key prefix in `cwd`. You cannot select an
+  the bucket in `from_`, such as `"s3://bucket"` or `"backup://bucket"`
+  for a configured storage prefix. Put any key prefix in `cwd`. You cannot select an
   S3 version, use `auth_from` for an S3 source, or set
   `s3_directory_markers="none"`.
 - Moves have no `data_via` or `link`. Use `rsh` only with local sources.

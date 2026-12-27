@@ -1236,12 +1236,14 @@ class AsyncClient:
             receiver_max_bytes=receiver_max_bytes, copy_metadata=copy_metadata,
             open_noatime=open_noatime, sparse=sparse, in_place=in_place,
         )
-        # A spooled file can roll over to disk when asked for its descriptor.
-        stdin = await _complete_task(
-            asyncio.create_task(asyncio.to_thread(
-                _prepare_move_results, argv, results, local_paths=from_ is None or to is None,
-            ))
-        )
+        stdin = subprocess.DEVNULL
+        if results is not None:
+            # A spooled file can roll over to disk when asked for its descriptor.
+            stdin = await _complete_task(
+                asyncio.create_task(asyncio.to_thread(
+                    _prepare_move_results, argv, results, local_paths=from_ is None or to is None,
+                ))
+            )
         result = await self._typed(
             argv, mode="mv", prune=False, mapping=False, dry_run=dry_run,
             selectors_total=None, on_event=on_event, results=results, timeout=timeout,

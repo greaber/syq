@@ -107,6 +107,34 @@ class MoveDecoderTests(unittest.TestCase):
         self.assertEqual(events[-1].exit_code, 2)
         self.assertIsNone(events[-1].files_transferred)
 
+    def test_move_requires_valid_storage_hosts(self):
+        source, dest = self.records[0]["endpoints"]
+        source = source | {"kind": "s3", "host": "backup://bucket"}
+        self.records[0]["endpoints"] = [source, dest]
+        self.assertEqual(self.decode(self.records)[0].endpoints[0].host, "backup://bucket")
+        for invalid in (
+            {"host": "https://bucket"}, {"host": "ssh://bucket"}, {"host": "file://bucket"},
+            {"host": "A://bucket"}, {"host": "a.b://bucket"}, {"host": "a://"},
+            {"host": "a://bucket/key"}, {"host": "s3://user@bucket"}, {"user": "name"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(syq.SyqProtocolError):
+                self.records[0]["endpoints"] = [source | invalid, dest]
+                self.decode(self.records)
+
+    def test_preview_cannot_report_a_completed_transfer(self):
+        decoder = AutomationDecoder(mode="mv", dry_run=True)
+        decoder.feed(json.dumps(self.records[0] | {"dry_run": True}).encode())
+        with self.assertRaises(syq.SyqProtocolError):
+            decoder.feed(json.dumps(self.records[1]).encode())
+
+    def test_counted_phase_error_cannot_report_phase_success(self):
+        summary = self.records[-1] | {"status": "failed", "exit_code": 1, "errors": 1}
+        for phase in ("copy", "removal"):
+            error = dict(schema="syq.automation", schema_version=6, type="error",
+                         phase=phase, message="phase failed")
+            with self.subTest(phase=phase), self.assertRaises(syq.SyqProtocolError):
+                self.decode([*self.records[:-1], error, summary], 1)
+
     def test_inconsistent_move_streams_are_rejected(self):
         for index, fields in (
             (0, {"schema_version": 4}), (0, {"mode": "cp"}), (0, {"endpoints": []}),
@@ -163,6 +191,33 @@ class MoveCandidateTests(unittest.TestCase):
         self.assertIsNone(result.entries_removed)
         self.assertEqual(target.stat().st_ino, inode)
         self.assertFalse(source.exists())
+
+    def test_named_s3_preview_reports_failed_destination_inspection(self):
+        source = self.write("source", b"unchanged")
+        # A missing profile fails the preview's destination check before any request.
+        env = dict(HOME=str(self.base), AWS_CONFIG_FILE=os.devnull,
+                   AWS_SHARED_CREDENTIALS_FILE=os.devnull, AWS_EC2_METADATA_DISABLED="true")
+        for client_type in (syq.Client, syq.AsyncClient):
+            with self.subTest(client=client_type):
+                client = client_type(executable=EXECUTABLE, process_cwd=self.base, env=env, timeout=10)
+                events = []
+                result = client.mv(
+                    "source", as_="key", to="archive-2+store://bucket", dry_run=True,
+                    s3_profile="archive-2+store=missing", s3_region="archive-2+store=test",
+                    s3_endpoint="archive-2+store=http://127.0.0.1:1", s3_retries=0,
+                    on_event=events.append, check=False,
+                )
+                if client_type is syq.AsyncClient:
+                    result = asyncio.run(result)
+                self.assertEqual(events[0].endpoints[1].host, "archive-2+store://bucket")
+                failed, = (event for event in events if isinstance(event, syq.OperationResult))
+                self.assertIs(failed.disposition, syq.Disposition.FAILED)
+                self.assertIs(events[-1], result)
+                self.assertTrue(result.dry_run)
+                self.assertEqual(result.exit_code, 23)
+                self.assertIs(result.copy_status, syq.MovePhaseStatus.PARTIAL)
+                self.assertIs(result.removal_status, syq.MovePhaseStatus.NOT_STARTED)
+                self.assertEqual(source.read_bytes(), b"unchanged")
 
     def test_mixed_preview_then_async_move(self):
         self.write("s/tree/a", b"data")
