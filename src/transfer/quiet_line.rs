@@ -78,8 +78,7 @@ impl QuietLine {
     }
 
     /// Wait on the new `login` until it may carry data, as long as that is
-    /// `needed`. False if it is not any more. It can still owe a reply then, or if
-    /// the others have stopped.
+    /// `needed`. False if it is not any more. Then it can still owe a reply.
     pub(super) fn wait(
         &self,
         login: &mut dyn Conn,
@@ -94,8 +93,9 @@ impl QuietLine {
         let files = || progress.files_done.load(Relaxed);
         // Whether one has just ended is not known.
         let mut ended = (files(), Some(began).filter(|_| files() > 0));
-        // A reply that takes long comes over a full line, or not at all. In both
-        // cases the login should not get any data while the others have some.
+        // A reply that takes long comes over a full line, or after an outage, or
+        // not at all. Until then the login should not get any data. It ends by
+        // itself if the server is gone.
         let mut owes_reply = false;
         let has_room = loop {
             if !needed() {
@@ -107,7 +107,7 @@ impl QuietLine {
             }
             let is_idle = now - last.1 >= IDLE.max(self.round_trip * RAMP);
             let has_time = done() < progress.bytes_left();
-            if is_idle || now - began >= LONG && has_time && !owes_reply {
+            if !owes_reply && (is_idle || now - began >= LONG && has_time) {
                 break true;
             }
             // From when the others can have begun to send.
@@ -309,12 +309,14 @@ mod tests {
         // One may have ended just before.
         copy.files_done.store(1, Relaxed);
         assert!(matches!(wait(&[30; 4], false, 100, &copy), (Ok(true), 4)));
-        // The others may have stopped, also while it owes a reply.
-        for (times, most) in [(&[46; 5000][..], 5000), (&[46; 3], 4)] {
-            let began = Instant::now();
-            let (result, asked) = wait(times, false, 5000, &copy);
-            assert!(result.unwrap());
-            assert!(asked <= most && began.elapsed() >= IDLE);
-        }
+        // The others may have stopped.
+        let began = Instant::now();
+        let stopped = wait(&[46; 5000], false, 5000, &copy);
+        assert!(matches!(stopped, (Ok(true), _)));
+        assert!(began.elapsed() >= IDLE);
+        // But a server that does not answer gets no data.
+        let began = Instant::now();
+        assert!(matches!(wait(&[46; 3], false, 1500, &copy), (Ok(false), 4)));
+        assert!(began.elapsed() >= IDLE);
     }
 }
