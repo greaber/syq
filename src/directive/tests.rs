@@ -825,6 +825,14 @@ fn a_data_path_does_not_authorize_a_direct_udp_listener() {
     assert!(!rules.transport.allows_udp());
 }
 
+#[test]
+fn nice_on_an_explicit_path_leaves_the_receivers_authority_unchanged() {
+    let route = [ROUTE_5, &["--data-via", "relay", "--receiver-max-bytes=1"]].concat();
+    let rules = |args: &[&str]| destination_rules(&directive(args), Path::new(HOME)).unwrap();
+    let nice = [route.as_slice(), &["--resource-limits=nice=100"]].concat();
+    assert_eq!(rules(&nice), rules(&route));
+}
+
 /// A destination's TCP is unencrypted only when its signed command asks
 /// for that, and a copy to a receiving machine never is.
 #[test]

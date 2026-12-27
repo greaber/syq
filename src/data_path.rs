@@ -87,8 +87,6 @@ impl PathFlags {
             args.route.coordinate_at == crate::cli::CoordinateAt::Auto,
             "choose --data-via or --coordinate-at, not both"
         );
-        args.transfer
-            .refuse_nice("copies with --data-via or --link")?;
         ensure!(
             !args
                 .native
@@ -625,6 +623,28 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
     }
+    #[test]
+    fn nice_on_a_path_still_requires_filesystems_and_the_callers_ssh_access() {
+        let path = ["--data-via", "relay", "--resource-limits=nice=100"];
+        let copy = |route: &[&str]| parse(&[&path[..], route].concat());
+        let error = copy(&["file", "--to", "s3://bucket/set"]).unwrap_err();
+        assert!(format!("{error:#}").contains("nice requires a copy between filesystems"));
+        let error = copy(&["file", "--to", "@laptop", "--into", "set"]).unwrap_err();
+        assert!(format!("{error:#}").contains("approved route"));
+        let mut args = copy(&[
+            "file",
+            "--to",
+            "host",
+            "--into",
+            "set",
+            "--auth-from",
+            "@laptop",
+        ])
+        .unwrap();
+        let error = prepare(&mut args).unwrap_err();
+        assert!(format!("{error:#}").contains("must approve the data path"));
+    }
+
     #[test]
     fn a_remote_engine_never_substitutes_a_whole_prefix_for_a_mapping() {
         for input in [["--mapping", "missing"], ["--mapping-fd", "0"]] {

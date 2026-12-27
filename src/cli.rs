@@ -2805,9 +2805,9 @@ fn parse_descriptor_copy(
     args.native.follow = copy.selection.source.follow;
     args.pscope = parsed.pscope;
     apply_native_copy_operational(&mut args, copy.operational, matches)?;
-    crate::descriptor_copy::validate_controls(&mut args)?;
     apply_native_remote(&mut args, parsed.remote)?;
     parsed.data_path.apply(&mut args)?;
+    crate::descriptor_copy::validate_controls(&mut args)?;
     if args.storage.options.is_none()
         && !args
             .streams

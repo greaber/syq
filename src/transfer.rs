@@ -2216,7 +2216,7 @@ fn attempt_small_copy(
 
     let exceeds_cap = |bytes: u64| {
         pacing.as_ref().is_some_and(|(budget, _)| {
-            if args.transfer.nice().is_some() {
+            if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
                 // However long the answers took, it is not faster than it may begin.
                 budget.start_gently();
             }
@@ -2492,7 +2492,7 @@ fn attempt_small_copy(
             // still finishes its results once a failure cancels the copy.
             let paced = pacing
                 .map(|(budget, scheduler)| {
-                    if args.transfer.nice().is_some() {
+                    if args.route.file_paths.is_empty() && args.transfer.nice().is_some() {
                         // Reading the files may have taken longer than that waits.
                         budget.start_gently();
                     }
@@ -3916,7 +3916,7 @@ fn run_transfer(
             "--detach and --peer-auth apply only to a direct copy between two different remote endpoints"
         );
     }
-    if direct_remote_to_remote {
+    if direct_remote_to_remote && args.route.path.is_none() {
         // The server that runs it shares none of its logins.
         args.transfer.refuse_nice(
             "copies straight between two servers; run the copy on one of them, or through this machine with --coordinate-at local",
@@ -4236,9 +4236,11 @@ fn run_transfer(
     };
     let nice = args.transfer.nice();
     let nice = nice.filter(|_| !opts.dry_run && (opts.src_remote || opts.dst_remote));
-    // All of a paced copy's data goes over connections that share one budget (below).
-    // Nothing takes a shorter way.
+    // Nothing may take a shorter way around the pacer.
     let is_paced = bwlimit.is_some() || nice.is_some();
+    // Every link of an explicit path already paces its own sends. The
+    // endpoint sessions still share the copy's hard bandwidth limit.
+    let session_nice = nice.filter(|_| args.route.file_paths.is_empty());
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
     // Prepare discovers a partial. Planning still bounds its own lookups and
@@ -5322,10 +5324,10 @@ fn run_transfer(
     // connections it opens, and a restricted receiver, are paced like any
     // other connection, and a source that a receiving machine or an enrolled
     // receiver approved paces its own sends at the rate its command states.
-    // For a nice copy, `nice` sets the rate once it has seen how full the line is.
+    // With a separate timing session, `nice` also sets this budget's rate.
     let bandwidth = Some(args.transfer.bwlimit_bytes).filter(|rate| *rate > 0);
     let transport_budget = bandwidth
-        .or(nice.map(|_| u64::MAX))
+        .or(session_nice.map(|_| u64::MAX))
         .filter(|_| opts.src_remote || opts.dst_remote)
         .map(|rate| Arc::new(crate::bwlimit::transport::Budget::new(rate)));
     if let Some(budget) = &transport_budget {
@@ -5337,11 +5339,11 @@ fn run_transfer(
                 let remote_budget = if source {
                     let rate = budget.limit();
                     // Unless its login takes no session that could tell.
-                    let gently = nice.is_some() && spec.can_share_login();
+                    let gently = session_nice.is_some() && spec.can_share_login();
                     let reply = ctl.call(Request::CreateSendBudget { rate, gently })?;
                     Some(send_budget(reply)?)
                 } else {
-                    if nice.is_some() {
+                    if session_nice.is_some() {
                         budget.start_gently();
                     }
                     None
@@ -5352,7 +5354,7 @@ fn run_transfer(
                 let activity = if !source || !opts.dst_remote {
                     Some(progress.tuning_transport_bytes.clone())
                 } else {
-                    nice.map(|_| Arc::default())
+                    session_nice.map(|_| Arc::default())
                 };
                 *spec.pacing.lock().unwrap() = Some(crate::conn::TransportPacing {
                     activity,
@@ -5416,7 +5418,7 @@ fn run_transfer(
     }
     let setup = progress.clock.setup.begin();
     // A nice copy has to know how fast its data arrives there.
-    let destination_budget = match real_remote_spec(&dst_ep).filter(|_| nice.is_some()) {
+    let destination_budget = match real_remote_spec(&dst_ep).filter(|_| session_nice.is_some()) {
         Some(_) => {
             let (rate, gently) = (u64::MAX, false);
             Some(dst_ctl.send_pending(Request::CreateSendBudget { rate, gently })?)
@@ -5859,7 +5861,7 @@ fn run_transfer(
         let mut pacing = spec.pacing.lock().unwrap();
         pacing.as_mut().expect("a nice copy's pacing").remote_budget = Some(budget);
     }
-    if let Some(nice) = nice {
+    if let Some(nice) = session_nice {
         for spec in [&src_ep, &dst_ep].into_iter().filter_map(real_remote_spec) {
             let pacing = spec.pacing.lock().unwrap().clone();
             let setups = sched.worker_setups().clone();

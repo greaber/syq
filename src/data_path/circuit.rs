@@ -88,11 +88,12 @@ enum CommandMessage {
     Commit {
         rate: u64,
         copy_paced: bool,
+        nice: Option<u8>,
     },
     Reset,
     Run {
         role: Role,
-        stdio: Option<u64>,
+        stdio: Option<(u64, Option<u8>)>,
         path_rate: u64,
     },
 }
@@ -319,7 +320,11 @@ impl State {
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
                 pipe.check()?;
             }
-            CommandMessage::Commit { rate, copy_paced } => {
+            CommandMessage::Commit {
+                rate,
+                copy_paced,
+                nice,
+            } => {
                 let pipe = self.pending.take().context("missing data connection")?;
                 pipe.timeout(None)?;
                 ensure!(self.connected.len() < 2, "too many data connections");
@@ -327,7 +332,7 @@ impl State {
                     Some(spare) => spare.attach(pipe)?,
                     None => pipe,
                 };
-                self.connected.push(pipe.paced(rate, copy_paced));
+                self.connected.push(pipe.paced(rate, copy_paced, nice)?);
             }
             CommandMessage::Reset => {
                 self.listeners.clear();
@@ -501,10 +506,10 @@ fn setup(engine: bool) -> Result<Option<(State, Role)>> {
                 CONTROL_LIMIT,
                 "data path ready",
             )?;
-            if let Some(rate) = stdio {
+            if let Some((rate, nice)) = stdio {
                 state
                     .connected
-                    .insert(0, Pipe::plain(input, output).paced(rate, false));
+                    .insert(0, Pipe::plain(input, output).paced(rate, false, nice)?);
             } else if !engine {
                 state.control = true;
                 // A helper with separate data links has no other use for its control input.
@@ -883,6 +888,7 @@ impl Peer<'_> {
         };
         let commit = || CommandMessage::Commit {
             rate: link.bwlimit,
+            nice: args.transfer.nice().filter(|_| !args.dry_run),
             copy_paced: args.transfer.bwlimit_bytes > 0
                 || args
                     .route
@@ -1163,6 +1169,7 @@ fn establish(
         service,
         key: key.clone(),
     });
+    let nice = args.transfer.nice().filter(|_| !args.dry_run);
     // Every link has committed. Send all start requests before waiting
     // for the replies, even when the logins had to be interactive.
     let mut deadlines = Vec::with_capacity(nodes.len());
@@ -1171,7 +1178,7 @@ fn establish(
             &mut node.login.0,
             CommandMessage::Run {
                 role: end.take().unwrap_or(Role::Forward),
-                stdio: (i == 0 && stdio).then_some(first.bwlimit),
+                stdio: (i == 0 && stdio).then_some((first.bwlimit, nice)),
                 path_rate,
             },
         )?);
@@ -1201,7 +1208,7 @@ fn establish(
             crate::output::diagnostic!("syq: data link between . and {}: SSH", hops[0].0.label());
         }
         let child = &mut nodes[0].login.0;
-        Pipe::ssh(child).paced(first.bwlimit, false)
+        Pipe::ssh(child).paced(first.bwlimit, false, nice)?
     } else {
         local.connected.pop().unwrap()
     };

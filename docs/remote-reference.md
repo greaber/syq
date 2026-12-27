@@ -121,9 +121,11 @@ long paths lower that number. A restricted copy's signed command holds at most
 server that runs the copy, which holds 128 KiB, or about 90 characters for
 each of 1,024 paths.
 
-Restricted copies cannot use `--performance-tuning workers=N` above 128 or
-`--resource-limits nice=N`, and `syq rm` cannot go through the receiver; use a
-normal SSH login for those.
+Restricted copies cannot use `--performance-tuning workers=N` above 128,
+and `syq rm` cannot go through the receiver. Use a normal SSH login for those.
+To [give way to other traffic](resource-limits.md#give-way-to-other-traffic)
+with `--resource-limits nice=N` on a restricted copy between two SSH servers,
+choose the data path with `--link` or `--data-via`.
 The restricted receiver also cannot use
 [`--link-dest` or `--dedupe`](copy-files.md#make-a-snapshot-from-an-earlier-copy).
 The approval gives it no access to earlier snapshots.

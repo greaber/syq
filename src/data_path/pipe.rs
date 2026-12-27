@@ -293,21 +293,36 @@ impl Pipe {
         self
     }
 
-    pub(super) fn paced(mut self, rate: u64, copy_paced: bool) -> Self {
+    pub(super) fn paced(mut self, rate: u64, copy_paced: bool, nice: Option<u8>) -> Result<Self> {
         // The copy's budget is enforced at the endpoints. Suppress eager
         // duplicates on the link without charging that budget again.
-        if copy_paced || rate != 0 {
+        if copy_paced || rate != 0 || nice.is_some() {
             if let Some((stream, _)) = &self.lifetime.udp {
                 stream.send_once();
             }
         }
-        if rate != 0 {
+        if let Some(nice) = nice.filter(|_| crate::nice::link::can_slow(rate)) {
+            // Only use the interface towards this link's data peer. The
+            // control login may come from a different machine altogether.
+            let peer = if let Some((stream, _)) = &self.lifetime.udp {
+                Some(stream.peer().ip())
+            } else if let Some(socket) = self.lifetime.sockets.first() {
+                crate::conn::keep_little_unsent(socket);
+                socket.peer_addr().ok().map(|addr| addr.ip())
+            } else {
+                None
+            };
+            let (input, output) =
+                crate::nice::link::pace(self.input, self.output, nice, rate, peer)?;
+            self.input = Box::new(input);
+            self.output = Box::new(output);
+        } else if rate != 0 {
             self.output = Box::new(Paced {
                 inner: self.output,
                 budget: BandwidthLimit::new(rate),
             });
         }
-        self
+        Ok(self)
     }
 
     pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {

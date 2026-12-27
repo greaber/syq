@@ -476,16 +476,171 @@ fn a_nice_relay_waits_while_either_line_is_full() {
     });
 }
 
+fn paced_bytes(t: &Tmp) -> usize {
+    fs::read_to_string(t.path("paced"))
+        .unwrap()
+        .lines()
+        .map(|n| n.parse::<usize>().unwrap())
+        .sum()
+}
+
+/// The middle link and both outer links pace all the file bytes. A
+/// download runs through the helpers in reverse connection order.
+#[test]
+fn nice_follows_each_link_and_keeps_both_kinds_of_limit() {
+    for pull in [true, false] {
+        let t = Tmp::new();
+        let data = prng(2 << 20, 33);
+        write(&t.path("src/file"), &data);
+        let (limits, middle) = if pull {
+            ("nice=100", "bwlimit=1M")
+        } else {
+            ("nice=50,bandwidth=1M", "bwlimit=8M")
+        };
+        let started = Instant::now();
+        let out = command_over(&fake_rsh(&t), &t, pull)
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+            .args(["--no-compress", "--resource-limits", limits])
+            .args([
+                "--data-via",
+                "one@127.0.0.1",
+                "--data-via",
+                "two@127.0.0.1",
+                "--link",
+                if pull {
+                    "src->one@127.0.0.1,transport=tcp"
+                } else {
+                    "src->one@127.0.0.1,transport=ssh"
+                },
+                "--link",
+                &format!("one@127.0.0.1->two@127.0.0.1,transport=udp,{middle}"),
+                "--link",
+                if pull {
+                    "two@127.0.0.1->dst,transport=ssh"
+                } else {
+                    "two@127.0.0.1->dst,transport=tcp"
+                },
+            ])
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == data);
+        assert!(started.elapsed() >= Duration::from_millis(1800), "{out:?}");
+        let log = stderr_of(&out);
+        assert!(!log.contains(CANNOT_TELL), "{log}");
+        let paced = paced_bytes(&t);
+        let legs = if pull { 3 } else { 4 }; // plus the copy's own cap
+        assert!(paced >= legs * data.len(), "{paced} {log}");
+    }
+}
+
+/// Only the SSH link between helpers queues data. No timing message
+/// over a control login or either outer link would see this delay.
+#[test]
+fn nice_notices_a_queue_on_an_explicit_ssh_link() {
+    let t = Tmp::new();
+    let data = two_seconds(&t);
+    write(&t.path("relay.py"), RELAY.as_bytes());
+    let script = t.path("delayed/ssh");
+    let relay = shell_words::join([
+        t.s("relay.py"),
+        "back".into(),
+        "0.5".into(),
+        "4".into(),
+        "60".into(),
+        fake_ssh(&t).display().to_string(),
+    ]);
+    executable(
+        &script,
+        format!("#!/bin/sh\nexec python3 {relay} \"$@\"\n").as_bytes(),
+    );
+    let started = Instant::now();
+    let out = command_over(&fake_rsh(&t), &t, true)
+        .env("FAKE_REMOTE_BIN", script.parent().unwrap())
+        .env_remove("SYQ_TEST_REQUIRE_TCP")
+        .args(["--no-compress", "--resource-limits", "nice=100"])
+        .args(["--data-via", "one@127.0.0.1", "--data-via", "two@127.0.0.1"])
+        .args(["--link", "src->one@127.0.0.1,transport=tcp"])
+        .args([
+            "--link",
+            "one@127.0.0.1->two@127.0.0.1,transport=ssh,bwlimit=10M",
+        ])
+        .args(["--link", "two@127.0.0.1->dst,transport=udp"])
+        .args(paths(&t, true))
+        .run()
+        .unwrap();
+    let took = started.elapsed();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == data);
+    let log = format!("{took:?}: {}", stderr_of(&out));
+    assert!(!log.contains(CANNOT_TELL), "{log}");
+    assert!(took > Duration::from_secs(4), "{log}");
+    assert!(took < Duration::from_secs(40), "{log}");
+}
+
+/// The helper opens its own SSH login to the source and hands it off
+/// to the waiting process. Its control login goes to a different peer.
+#[test]
+fn nice_paces_a_stream_over_an_ssh_link_between_helpers() {
+    let t = Tmp::new();
+    let data = prng(1 << 20, 34);
+    write(&t.path("src/file"), &data);
+    let ssh = fake_ssh(&t);
+    let out = command_over(&fake_rsh(&t), &t, true)
+        .env_remove("SYQ_TEST_REQUIRE_TCP")
+        .env("FAKE_REMOTE_BIN", ssh.parent().unwrap())
+        .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+        .args(["--no-compress", "--resource-limits", "nice=50"])
+        .args([
+            "--data-via",
+            "helper@127.0.0.1",
+            "--link",
+            "src->helper@127.0.0.1,transport=ssh",
+            "--link",
+            "helper@127.0.0.1->dst,transport=udp",
+        ])
+        .args([t.s("src/file"), "--as-fd".into(), "1".into()])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(out.stdout == data);
+    let paced = paced_bytes(&t);
+    assert!(paced >= 2 * data.len(), "{paced}");
+}
+
+/// The server running the copy reconstructs the explicit link and
+/// measures its own connection, even with no helper in between.
+#[test]
+fn nice_on_a_direct_link_starts_on_the_source_server() {
+    let t = Tmp::new();
+    let data = prng(1 << 20, 35);
+    write(&t.path("src/file"), &data);
+    let out = command_over(&fake_rsh(&t), &t, true)
+        .env_remove("SYQ_TEST_REQUIRE_TCP")
+        .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+        .args(["--no-compress", "--resource-limits", "nice=100"])
+        .args(["--link", "src->dst,transport=ssh"])
+        .arg("--srcs-in")
+        .arg(t.path("src"))
+        .args(["--to", "other@127.0.0.1", "--into"])
+        .arg(t.path("dst"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == data);
+    let paced = paced_bytes(&t);
+    assert!(paced >= data.len(), "{paced}");
+}
+
 /// Rather than take all of the line, against what the user asked for.
 #[test]
 fn copies_that_cannot_be_nice_are_refused() {
     let t = Tmp::new();
     write(&t.path("file"), b"data");
-    let paths = "copies with --data-via or --link";
     for (source, route, what) in [
         (&["--src-fd", "0"][..], &[][..], "streams"),
-        (&["file"], &["--data-via", "near"], paths),
-        (&["file"], &["--link", "src->dst,transport=ssh"], paths),
         (
             &["--from", "127.0.0.2", "file"],
             &["--peer-auth", "own-credentials"],
