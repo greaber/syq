@@ -83,7 +83,7 @@ impl SlowUdp {
         self.mark.set()
     }
 
-    pub(super) fn forget(&self) {
+    pub(crate) fn forget(&self) {
         self.mark.remove();
     }
 }
