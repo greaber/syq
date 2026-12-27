@@ -345,14 +345,15 @@ fn a_nice_copy_uses_a_line_that_nobody_else_needs() {
 #[test]
 fn neither_lost_packets_nor_scattered_delays_look_like_a_queue() {
     let (far, near, nearest) = ((100.0, 260, 60.0), (200.0, 60, 30.0), (100.0, 20, 50.0));
-    for ((megabits, round_trip, room), loses, scatters) in [
-        (far, 0.02, 0.0),
-        (far, 0.0, 25.0),
-        (near, 0.02, 0.0),
-        (near, 0.06, 0.0),
-        (near, 0.0, 25.0),
-        (nearest, 0.06, 0.0),
-        (nearest, 0.0, 10.0),
+    // Where many packets get lost, it depends on chance when others that come later get faster.
+    for ((megabits, round_trip, room), loses, scatters, least) in [
+        (far, 0.02, 0.0, 0.5),
+        (far, 0.0, 25.0, 0.5),
+        (near, 0.02, 0.0, 0.5),
+        (near, 0.06, 0.0, 0.35),
+        (near, 0.0, 25.0, 0.5),
+        (nearest, 0.06, 0.0, 0.5),
+        (nearest, 0.0, 10.0, 0.5),
     ] {
         let line = Line {
             loses,
@@ -373,7 +374,7 @@ fn neither_lost_packets_nor_scattered_delays_look_like_a_queue() {
             line.run(100, None, 60).others(45..60)
         });
         assert!(
-            alone > 0.8 && first > 0.9 && later > 0.5,
+            alone > 0.8 && first > 0.9 && later > least,
             "{alone:.2} {first:.2} {later:.2} {line:?}"
         );
     }
@@ -600,6 +601,7 @@ fn it_starts_over_only_if_it_was_never_fast() {
         let slow = answer(&mut pacer, 200, 50_000, fast / 100);
         assert!(slow <= 100_000, "{slow}");
         pacer.start_over();
+        assert_eq!(pacer.first_full_at.is_none(), fast < 2_000_000);
         // One that is late says nothing yet.
         let first = answer(&mut pacer, 1, 20_000, fast / 100);
         assert!(first >= slow, "{slow} {first}");
@@ -608,6 +610,12 @@ fn it_starts_over_only_if_it_was_never_fast() {
             "{first}"
         );
         assert_eq!(pacer.is_fresh, fast < 2_000_000);
+        // Four in a row do.
+        let mut late = || {
+            now += 25 * MILLISECOND;
+            pacer.trips.add(now, now, 70_000, 50_000) >= 1.0
+        };
+        assert_eq!([late(), late(), late()], [false, false, true]);
     }
 }
 

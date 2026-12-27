@@ -504,7 +504,8 @@ impl Pacer {
     /// as if others were there all the time. The shortest trips still count, since what others
     /// have queueing now would pass for a part of the way.
     pub(super) fn start_over(&mut self) {
-        (self.trips.recent, self.trips.arrived_at) = (VecDeque::new(), 0);
+        let trips = &mut self.trips;
+        (trips.recent, trips.arrived_at, trips.elsewhere) = (VecDeque::new(), 0, 0);
         if self.arrivals.best < SLOW {
             (self.is_fresh, self.beside_others) = (true, false);
             (self.first_full_at, self.full_since, self.looks) = (None, None, None);

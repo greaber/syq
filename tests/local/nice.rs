@@ -308,8 +308,10 @@ fn a_nice_copy_does_not_wait_for_another_login() {
         let way = if pull { "back" } else { "there" };
         let copy = held_up(&t, "SSH", pull, [way, "0.5", "2.5", "60"]);
         let started = Instant::now();
-        // It ends with this test.
-        let waits = r#"while [ -e "$FAKE_RSH_LOG" ]; do sleep 0.1; done"#;
+        // It ends with this test, or after a minute.
+        let waits = r#"n=0
+        while [ -e "$FAKE_RSH_LOG" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+        exit 0"#;
         let out = with_another_login(&t, copy, waits)
             .args(LIMITS)
             .args(paths(&t, pull))
