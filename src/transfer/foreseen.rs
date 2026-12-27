@@ -9,11 +9,11 @@
 //! hashes small files that differ in size or time from their source, which a
 //! worker would ask for next (`HashedAhead`).
 //!
-//! All that a small source holds is one batch, so the answers serve as an early
-//! lookup of the planner's first one (`EarlyLookup::answered`). Where a source
-//! goes is only a guess at that time. If the paths turn out to be others, or
-//! if something was sent to the destination meanwhile that may have changed
-//! what is there, the batch asks in its turn, as it would have without this.
+//! The planner takes the answers instead of its first lookup, which is about all
+//! of these paths (`Known`): what one small source holds is one batch, and those
+//! of several sources are looked up together. If the paths turn out to be others,
+//! or if something was sent to the destination meanwhile that may have changed
+//! what is there, it asks in its turn, as it would have without this.
 //! Hashes count as long as the file they are of has not changed, which the
 //! receiver checks as it patches it.
 
@@ -48,10 +48,16 @@ const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(250);
 const HASHING: std::time::Duration = std::time::Duration::from_millis(25);
 const HASHING_AT_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// The part of a source that a copy takes, and how it tells the receiver.
+/// A source, and where it goes itself.
+pub(super) struct Source {
+    pub root: ScanRoot,
+    pub target: PathBytes,
+}
+
+/// What a copy takes of its sources, and how it tells the receiver.
 pub(super) struct Telling<'a> {
-    /// Where the source itself goes.
-    pub base: &'a [u8],
+    /// As in `PlannedNames`.
+    pub or_root: bool,
     pub links: bool,
     pub specials: bool,
     pub compress: bool,
@@ -64,35 +70,49 @@ pub(super) struct Telling<'a> {
     pub ahead: Option<ahead::Offer<'a>>,
 }
 
-/// Start the scan of `source` for the planner to take later. If all that it
-/// holds is known soon, say where the copy puts it. None if there is too much,
-/// or if there are special files and the copy takes those: only the planner
-/// knows which of them the receiver can create.
+/// Start the scans of `sources` for the planner to take later. If all that they
+/// hold is known soon, say where the copy puts it. None if there is too much, if
+/// one could find there what another one has put there, or if there are special
+/// files and the copy takes those: only the planner knows which of them the
+/// receiver can create.
 pub(super) fn scan_ahead(
     src: &mut dyn Conn,
     dst: &mut dyn Conn,
-    source: ScanRoot,
+    sources: Vec<Source>,
     ignore: &[String],
     telling: &Telling<'_>,
 ) -> Option<(PlannedNames, Option<ahead::Chosen>)> {
-    // Should this fail, the scan that is not started here reports it.
-    src.scan_in_advance(source, ignore).ok()?;
+    let (roots, targets): (Vec<_>, Vec<_>) =
+        sources.into_iter().map(|it| (it.root, it.target)).unzip();
     let most = ENTRIES.min(crate::scan::batch_entries());
+    if targets.len() > most || !are_apart(&targets) {
+        return None;
+    }
+    // Should this fail, the scan that is not started here reports it.
+    src.scan_in_advance(roots, ignore).ok()?;
     let began = std::time::Instant::now();
     loop {
-        match src.peek_scan(most, std::time::Instant::now() + LOOK_EVERY) {
+        match src.peek_scans(most, std::time::Instant::now() + LOOK_EVERY) {
             Peeked::All(_) => break,
             Peeked::NotYet if is_worth_waiting(began.elapsed(), dst.timed_round_trip()) => {}
             Peeked::NotYet | Peeked::No => return None,
         }
     }
-    let Peeked::All(entries) = src.peek_scan(most, began) else {
+    let Peeked::All(found) = src.peek_scans(most, began) else {
         return None;
     };
-    let mut names = PlannedNames::default();
+    let mut names = PlannedNames {
+        or_root: telling.or_root,
+        ..Default::default()
+    };
     let (mut directories, mut others) = (Vec::new(), Vec::new());
     let mut room = PATH_BYTES;
-    for entry in entries {
+    let found = found.into_iter().zip(&targets).enumerate();
+    let entries = found.flat_map(|(source, (entries, target))| {
+        let entries = entries.into_iter();
+        entries.map(move |entry| (source, target, entry))
+    });
+    for (source, target, entry) in entries {
         // Nothing is said about what the copy leaves out.
         let list = match entry.kind {
             Kind::Dir => &mut names.directories,
@@ -102,7 +122,7 @@ pub(super) fn scan_ahead(
             _ if telling.specials => return None,
             _ => continue,
         };
-        let target = join(telling.base, &entry.path);
+        let target = join(target, &entry.path);
         room = room.checked_sub(target.len())?;
         list.push(target);
         if entry.kind == Kind::Dir {
@@ -111,7 +131,7 @@ pub(super) fn scan_ahead(
             let stamp = (entry.size, entry.mtime, entry.mtime_nsec);
             let file = entry.kind == Kind::File;
             names.files.push(file.then_some(stamp));
-            others.push(entry);
+            others.push((source, entry));
         }
     }
     let stamps = if telling.hash_block.is_some() || telling.ahead.is_some() {
@@ -130,11 +150,23 @@ pub(super) fn scan_ahead(
             most: time_for_hashing(dst.timed_round_trip()),
         });
     let chosen = telling.ahead.as_ref().zip(room);
-    let chosen = chosen.and_then(|(offer, room)| offer.choose(&directories, &others, room));
+    let chosen =
+        chosen.and_then(|(offer, room)| offer.choose(&directories, (&others, &names.others), room));
     if names.hashing.is_none() && chosen.is_none() {
         names.files = Vec::new();
     }
     Some((names, chosen))
+}
+
+/// Whether several sources that go to these `targets` in one directory have names
+/// that no file system takes for the same (`planner::independent`).
+fn are_apart(targets: &[PathBytes]) -> bool {
+    let mut names = std::collections::HashSet::new();
+    let mut is_another = |target: &PathBytes| {
+        let name = spelling::spelling(split_name(target).1);
+        name.is_some_and(|name| names.insert(name))
+    };
+    targets.len() == 1 || targets.iter().all(&mut is_another)
 }
 
 fn time_for_hashing(round_trip: Option<std::time::Duration>) -> std::time::Duration {

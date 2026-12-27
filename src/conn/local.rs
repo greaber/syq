@@ -306,6 +306,10 @@ impl Conn for LocalConn {
         roots: Vec<ScanRoot>,
         left_out: crate::scan::LeftOut<'_>,
     ) -> Result<()> {
+        // They may be under way (`scan_in_advance`).
+        if (self.named.as_ref()).is_some_and(|named| named.is_of(&roots, left_out)) {
+            return Ok(());
+        }
         // Those before are done with, or their threads would run on.
         self.named = None;
         #[cfg(debug_assertions)]
@@ -314,20 +318,20 @@ impl Conn for LocalConn {
         Ok(())
     }
 
-    fn scan_in_advance(&mut self, root: ScanRoot, ignore: &[String]) -> Result<()> {
+    fn scan_in_advance(&mut self, roots: Vec<ScanRoot>, ignore: &[String]) -> Result<()> {
         self.named = None;
         let named = self
             .ops
-            .named_roots(vec![root], (ignore, false), self.batches, true)?;
+            .named_roots(roots, (ignore, false), self.batches, true)?;
         self.named = Some(named);
         Ok(())
     }
 
-    fn peek_scan(
+    fn peek_scans(
         &mut self,
         most: usize,
         until: std::time::Instant,
-    ) -> crate::scan::Peeked<Vec<&Entry>> {
+    ) -> crate::scan::Peeked<Vec<Vec<&Entry>>> {
         match &mut self.named {
             Some(named) => named.peek(most, until),
             None => crate::scan::Peeked::No,
@@ -336,11 +340,10 @@ impl Conn for LocalConn {
 
     fn read_listed(
         &mut self,
-        source: &RegisteredPath,
-        listed: &[Entry],
+        listed: &[(&RegisteredPath, &Entry)],
         wanted: &crate::proto::ContentsAhead,
-    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
-        self.ops.read_listed(source, listed, wanted)
+    ) -> Result<Vec<(usize, Option<crate::proto::SmallBlock>)>> {
+        self.ops.read_listed(listed, wanted)
     }
 
     fn scan(

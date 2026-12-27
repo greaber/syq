@@ -3172,6 +3172,11 @@ impl Planner<'_> {
         // each of them is, so ask for those that are no directories by themselves.
         let joins = batches.len() > 1 && !self.opts.dry_run;
         let by_itself = |batch: &Mapped| joins && batch.dirs.is_empty();
+        if self.take_known(batches)? {
+            // That is the directory which was looked at then.
+            *into = into.or_else(|| self.destination_anchor.get().map(|it| (it.dev, it.ino)));
+            return Ok(true);
+        }
         let (mut directories, mut others, mut named) = (Vec::new(), Vec::new(), Vec::new());
         for batch in &*batches {
             directories.extend(batch.dirs.iter().map(|(path, _, _)| path.clone()));
@@ -3229,6 +3234,35 @@ impl Planner<'_> {
             };
             batch.other_stats =
                 found.map(|found| found.by_ref().take(batch.others.len()).collect());
+        }
+        Ok(true)
+    }
+
+    /// Take what is there for all of these batches from the lookup before the
+    /// planner started. Return whether that has told it.
+    fn take_known(&mut self, batches: &mut [Mapped]) -> Result<bool> {
+        if !self.early_lookups.has_known() {
+            return Ok(false);
+        }
+        let directories = batches.iter().flat_map(|batch| &batch.dirs);
+        let directories: Vec<_> = directories.map(|(path, ..)| path.clone()).collect();
+        let others = batches.iter().flat_map(|batch| &batch.others);
+        let others: Vec<_> = others.map(|leaf| leaf.dst.clone()).collect();
+        let Some(response) = self.known_reply(&directories, &others) else {
+            return Ok(false);
+        };
+        let found = self.batch_stats(response, directories.len(), others.len())?;
+        let Some(BatchStats {
+            dirs,
+            others: Some(others),
+        }) = found
+        else {
+            return Ok(false);
+        };
+        let (mut dirs, mut others) = (dirs.into_iter(), others.into_iter());
+        for batch in batches {
+            batch.dir_stats = Some(dirs.by_ref().take(batch.dirs.len()).collect());
+            batch.other_stats = Some(others.by_ref().take(batch.others.len()).collect());
         }
         Ok(true)
     }
@@ -5705,11 +5739,18 @@ impl Planner<'_> {
                     if directories.is_empty() && others.is_empty() {
                         return Ok(());
                     }
-                    let Some(request) = batch_lookup(self.opts, &directories, &others) else {
-                        return Ok(());
+                    let known = self.known_reply(&directories, &others);
+                    let response = match known {
+                        Some(known) => known,
+                        None => {
+                            let request = batch_lookup(self.opts, &directories, &others);
+                            let Some(request) = request else {
+                                return Ok(());
+                            };
+                            self.count_batch_lookup();
+                            self.dst.call(request)?
+                        }
                     };
-                    self.count_batch_lookup();
-                    let response = self.dst.call(request)?;
                     (directories, others, response)
                 }
             };

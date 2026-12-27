@@ -2357,9 +2357,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     if let (Ok(_), Some(source), Some(contents)) = (&res, &source, &contents) {
                         // Without them the receiver asks as usual, and then
                         // learns what is wrong.
-                        let files = ops
-                            .read_listed(source, &first, contents)
-                            .unwrap_or_default();
+                        let listed: Vec<_> = first.iter().map(|entry| (source, entry)).collect();
+                        let files = ops.read_listed(&listed, contents).unwrap_or_default();
+                        let files = files.into_iter();
+                        let files: Vec<_> = files
+                            .filter_map(|(index, block)| Some((first[index].path.clone(), block?)))
+                            .collect();
                         if !files.is_empty() {
                             w.write_owned(Response::ScanContents(files))?;
                         }

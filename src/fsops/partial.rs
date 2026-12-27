@@ -2768,27 +2768,27 @@ impl FsOps {
         Ok(Response::SmallBlocks(blocks))
     }
 
-    /// The files among `listed`, which are entries of `source`, that the
-    /// receiver wants, if there are few and they take no more than it asked for
-    /// together with their attributes. Those that cannot be read are left out,
-    /// and so are the last ones if reading takes long.
+    /// The files among `listed`, by their place there, that the receiver wants, if
+    /// there are few and they take no more than it asked for together with their
+    /// attributes. None of one that could not be read. The last ones are left out if
+    /// reading takes long.
     pub(crate) fn read_listed(
         &mut self,
-        source: &RegisteredPath,
-        listed: &[Entry],
+        listed: &[(&RegisteredPath, &Entry)],
         wanted: &ContentsAhead,
-    ) -> Result<Vec<(PathBytes, SmallBlock)>> {
+    ) -> Result<Vec<(usize, Option<SmallBlock>)>> {
         let bytes = u64::from(wanted.bytes);
         let files: Vec<_> = listed
             .iter()
-            .filter(|entry| entry.kind == Kind::File && entry.size <= wanted.largest)
-            .filter(|entry| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
+            .enumerate()
+            .filter(|(_, (_, entry))| entry.kind == Kind::File && entry.size <= wanted.largest)
+            .filter(|(_, (_, entry))| wanted.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         let attributes = |entry: &Entry| {
             let attributes = entry.inode_metadata.as_ref();
             attributes.map_or(0, |attributes| attributes.size_hint()) as u64
         };
-        let total = files.iter().try_fold(0u64, |total, entry| {
+        let total = files.iter().try_fold(0u64, |total, (_, (_, entry))| {
             total
                 .checked_add(entry.size)?
                 .checked_add(attributes(entry))
@@ -2801,7 +2801,7 @@ impl FsOps {
         }
         let reads = files
             .iter()
-            .map(|entry| {
+            .map(|(_, (source, entry))| {
                 Ok(SmallRead {
                     path: entry.path.clone(),
                     source: Some(source.join(&entry.path)?),
@@ -2823,12 +2823,13 @@ impl FsOps {
         })?;
         // The attributes were read again.
         let mut room = bytes;
-        let files: Vec<_> = reads
+        let files: Vec<_> = files
             .into_iter()
             .zip(blocks)
-            .filter_map(|(read, block)| Some((read.path, block.ok()?)))
+            .map(|((index, _), block)| (index, block.ok()))
             .take_while(|(_, block)| {
-                let left = room.checked_sub(block.bytes_with_attributes());
+                let bytes = block.as_ref().map_or(0, SmallBlock::bytes_with_attributes);
+                let left = room.checked_sub(bytes);
                 room = left.unwrap_or(0);
                 left.is_some()
             })
@@ -2836,7 +2837,7 @@ impl FsOps {
         #[cfg(debug_assertions)]
         record_test_event(
             "SYQ_TEST_LISTED_CONTENTS",
-            format_args!("sent {}", files.len()),
+            format_args!("sent {}", files.iter().flat_map(|(_, it)| it).count()),
         )?;
         Ok(files)
     }
@@ -4725,10 +4726,17 @@ impl FsOps {
                     is_new || create.is_none_or(|create| !create.require_absent)
                 });
                 if let (Some(names), Some(selected)) = (names, selected) {
-                    selected.found = self.look_up_in_root(names, selected);
-                    if let Some(ahead) = ahead {
-                        let root = prepared.entry.as_ref();
-                        selected.ahead = self.do_ahead(names, ahead, root, selected);
+                    let mut names = std::borrow::Cow::Borrowed(names);
+                    if names.or_root {
+                        names.to_mut().settle(root, selected.is_root);
+                    }
+                    let found = prepared.entry.as_ref();
+                    // Nothing can be beneath anything else, and the sender refuses that.
+                    if found.is_none_or(|it| it.kind == Kind::Dir) || names.is_only(root) {
+                        selected.found = self.look_up_names(&names, found, selected);
+                        if let Some(ahead) = ahead {
+                            selected.ahead = self.do_ahead(&names, ahead, found, selected);
+                        }
                     }
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))

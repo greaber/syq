@@ -15,7 +15,9 @@
 
 use super::*;
 use crate::fsops::ahead::Directories;
-use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+use crate::proto::{
+    ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, SentAhead,
+};
 use std::collections::HashMap;
 
 /// The most files that one worker would send over the control connection.
@@ -39,30 +41,39 @@ pub(super) struct Offer<'a> {
 
 /// What `scan_ahead` has found.
 pub(super) struct Chosen {
-    /// By their place among the names.
-    files: Vec<(u32, Entry)>,
+    files: Vec<ChosenFile>,
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
     finish: bool,
 }
 
+struct ChosenFile {
+    /// Its place among the names.
+    index: u32,
+    /// The source that it is in.
+    source: usize,
+    entry: Entry,
+}
+
 impl Offer<'_> {
-    /// From the entries of the names' directories and others. `room` is what the
-    /// request can still take without a further round trip.
+    /// From the entries of the names' directories, and of the others with the
+    /// source that each is in and where it goes. `room` is what the request can still take without a
+    /// further round trip.
     pub(super) fn choose(
         &self,
-        directories: &[&Entry],
-        others: &[&Entry],
+        entries: &[&Entry],
+        (others, targets): (&[(usize, &Entry)], &[PathBytes]),
         room: usize,
     ) -> Option<Chosen> {
-        let mut directories = self.directories(directories);
+        let mut directories = self.directories(entries);
         // If there are too many to say how each would be made, most are there, or
         // nothing can go along.
         if directories.len() * DIRECTORY_BYTES > room {
             if self.is_new {
                 return None;
             }
-            for directory in directories.iter_mut().filter(|it| it.index != 0) {
+            let is_source = |it: &DirectoryAhead| entries[it.index as usize].path.is_empty();
+            for directory in directories.iter_mut().filter(|it| !is_source(it)) {
                 directory.new = None;
             }
             directories.retain(|it| it.there.is_some() || it.new.is_some());
@@ -83,17 +94,18 @@ impl Offer<'_> {
         let files: Vec<_> = others
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.kind == Kind::File)
-            .filter(|(_, entry)| self.since < Some((entry.ctime, entry.ctime_nsec)))
+            .filter(|(_, (_, entry))| entry.kind == Kind::File)
+            .filter(|(_, (_, entry))| self.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         // Blocks of a larger one are compared, and a syq sidecar gets a warning.
-        let can_go = |entry: &Entry| {
-            entry.size <= largest && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
+        let can_go = |(index, (_, entry)): &(usize, &(usize, &Entry))| {
+            let name = split_name(&targets[*index]).1;
+            entry.size <= largest && !is_partial_name(OsStr::from_bytes(name))
         };
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
-        let is_all = files.iter().all(|(_, entry)| can_go(entry));
+        let is_all = files.iter().all(can_go);
         let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
@@ -101,14 +113,18 @@ impl Offer<'_> {
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
-        for (index, entry) in files.into_iter().filter(|(_, entry)| can_go(entry)) {
+        for (index, (source, entry)) in files.into_iter().filter(can_go) {
             taken = taken.saturating_add(entry.size + each);
             if taken > bytes || chosen.len() == FILES {
                 // Workers send them, or some of them, after the plan.
                 chosen.clear();
                 break;
             }
-            chosen.push((index as u32, (*entry).clone()));
+            chosen.push(ChosenFile {
+                index: index as u32,
+                source: *source,
+                entry: (*entry).clone(),
+            });
         }
         Some(Chosen {
             files: chosen,
@@ -124,7 +140,7 @@ impl Offer<'_> {
 
     /// The final metadata of the directories as the planner will ask for it, if
     /// they are there, and if they have to be made. If there was a copy before,
-    /// only what has changed since can be new, and the root.
+    /// only what has changed since can be new, and the sources themselves.
     fn directories(&self, entries: &[&Entry]) -> Vec<DirectoryAhead> {
         let of = |(index, entry): (usize, &&Entry)| {
             let last = |created| {
@@ -132,7 +148,8 @@ impl Offer<'_> {
             };
             let (meta, there) = last(false);
             let is_kept = self.opts.preserve_existing_directory_metadata || there == 0;
-            let is_new = index == 0 || self.since < Some((entry.ctime, entry.ctime_nsec));
+            let is_new =
+                entry.path.is_empty() || self.since < Some((entry.ctime, entry.ctime_nsec));
             // One that is made without owner access takes another mode.
             let new = Some(last(true)).filter(|(new, _)| is_new && *new == meta);
             DirectoryAhead {
@@ -149,32 +166,45 @@ impl Offer<'_> {
 }
 
 impl Chosen {
-    /// Read what goes along. None if there is nothing to send.
+    /// Read what goes along. None if there is nothing to send. An error if a source
+    /// that is a file could not be read, as it may have gone away.
     pub(super) fn read(
         self,
         src: &mut dyn Conn,
-        source: &RegisteredPath,
+        sources: &[RegisteredSourceRoot],
         opts: &Opts,
-    ) -> Option<SentAhead> {
-        let listed: Vec<_> = self.files.iter().map(|(_, entry)| entry.clone()).collect();
+        goes_on: GoesOn,
+    ) -> Result<Option<SentAhead>> {
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_READ_AHEAD_READY_FILE",
+            "SYQ_TEST_READ_AHEAD_CONTINUE_FILE",
+            "sources that are about to be read ahead",
+        )?;
+        let listed = self.files.iter();
+        let listed: Vec<_> = listed
+            .map(|file| (&sources[file.source].selection, &file.entry))
+            .collect();
         let read = match listed.is_empty() {
             true => Vec::new(),
             // What fails here is reported when it is read in its turn.
-            false => src
-                .read_listed(source, &listed, &self.wanted)
-                .unwrap_or_default(),
+            false => src.read_listed(&listed, &self.wanted).unwrap_or_default(),
         };
         let mut read = read.into_iter().peekable();
         let mut files = Vec::new();
-        for (index, entry) in self.files {
-            let Some((_, block)) = read.next_if(|(path, _)| *path == entry.path) else {
+        for (place, ChosenFile { index, entry, .. }) in self.files.into_iter().enumerate() {
+            // There can have been no time for it.
+            let Some((_, block)) = read.next_if(|(read, _)| *read == place) else {
                 continue;
             };
-            if block.data.len() as u64 != entry.size
-                || opts.source_changed(&entry, block.source.as_ref())
-            {
+            let block = block.filter(|block| {
+                block.data.len() as u64 == entry.size
+                    && !opts.source_changed(&entry, block.source.as_ref())
+            });
+            let Some(block) = block else {
+                ensure!(!entry.path.is_empty(), "a source was not read");
                 continue;
-            }
+            };
             let mut meta = opts.metadata_for(&entry.path, &entry);
             meta.mode = file_mode(opts, &entry.path, &entry);
             files.push(FileAhead {
@@ -186,16 +216,18 @@ impl Chosen {
         }
         let makes = self.directories.iter().any(|it| it.new.is_some());
         if files.is_empty() && !makes && (self.directories.is_empty() || !self.finish) {
-            return None;
+            return Ok(None);
         }
-        Some(SentAhead {
+        Ok(Some(SentAhead {
             copy_id: opts.copy_id,
             flags: publication_metadata_flags(opts.flags),
             precise_mtime: opts.precise_mtime,
             files,
             directories: self.directories,
             finish: self.finish,
-        })
+            several: sources.len() > 1,
+            goes_on,
+        }))
     }
 }
 

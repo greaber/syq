@@ -4390,19 +4390,17 @@ fn run_transfer(
         && (opts.recursive || !srcs[0].copies_contents())
         && !opts.hardlinks
         && args.transfer.tuning_options.is_none();
-    // The same goes the other way for a directory, along with the request that
-    // prepares the destination (`ahead`).
+    // The same goes the other way along with the request that prepares the
+    // destination (`ahead`).
     let uploads_whole = opts.dst_remote
         && !opts.src_remote
         && !opts.restricted_receiver
-        && srcs.len() == 1
-        && opts.recursive
+        && srcs.len() <= foreseen::ENTRIES
         && !opts.dry_run
         && !opts.existing
         && opts.takes_whole_sources()
         && args.files_from.is_none()
-        && args.mapping.input.is_none()
-        && args.native.placement != Placement::As;
+        && args.mapping.input.is_none();
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -4470,7 +4468,7 @@ fn run_transfer(
                     last_listing::LastListing::of_download(server, (base, &srcs[0]), dst, exact)
                 }
                 (false, _, Endpoint::Remote(server)) => {
-                    last_listing::LastListing::of_upload(server, (base, &srcs[0]), dst)
+                    last_listing::LastListing::of_upload(server, (base, srcs), dst, exact)
                 }
                 _ => None,
             };
@@ -5613,39 +5611,48 @@ fn run_transfer(
     };
     let mut foreseen = None;
     let mut root_before = None;
-    // One source directory that is copied entirely. The paths are a guess
-    // where the destination's type decides them. The receiver is told no names
-    // for a copy that will not take place, or that leaves some of them out.
+    // Whether one of them could not be read any more.
+    let lost_source = std::cell::Cell::new(false);
+    // Sources that are copied entirely. Where a file goes that `rsync` copies can
+    // depend on what is at the destination. The receiver is told no names for a
+    // copy that will not take place, or that leaves some of them out.
     let foreseen_names = |src_ctl: &mut dyn Conn,
                           dst_ctl: &mut dyn Conn,
                           sends_ahead: bool,
                           last: Option<last_listing::Time>| {
-        let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
-            return None;
-        };
-        if !opts.recursive
+        let roots = source_roots.get()?;
+        let several = srcs.len() > 1;
+        let is_directory = |root: &RegisteredSourceRoot| root.directory_mode.is_some();
+        // What one source holds has no name of its own.
+        let is_unnamed = |it: &Location| it.copies_contents() || it.basename().is_empty();
+        if several && srcs.iter().any(is_unnamed)
+            || !opts.recursive && roots.iter().any(is_directory)
             || !opts.takes_whole_sources()
-            || check_native_sources(&args, srcs, source_roots.get()?).is_err()
+            || check_native_sources(&args, srcs, roots).is_err()
             || opts.inode_preservation.any()
-            || defer_destination_mutations
+            || opts.hardlinks
+            || args.copy_policy.prune_before
             || args.files_from.is_some()
             || args.mapping.input.is_some()
-            || args.native.placement == Placement::As
-            || root.directory_mode.is_none()
         {
             return None;
         }
-        let base = if source.copies_contents() {
-            operator_dst_root.clone()
-        } else {
-            join(&operator_dst_root, &source.basename())
-        };
+        let exact = args.native.placement == Placement::As;
+        let sources = srcs.iter().zip(roots).map(|(source, root)| {
+            let target = if source.copies_contents() || exact {
+                operator_dst_root.clone()
+            } else {
+                join(&operator_dst_root, &source.basename())
+            };
+            let root = (source.path.clone(), Some(root.selection.clone()));
+            foreseen::Source { root, target }
+        });
+        let on_network = || (roots.iter()).any(|root| may_be_network(root.filesystem.as_ref()));
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
         let sends_ahead = sends_ahead
             && replaces_by_size_and_time(&args, &opts)
             && !opts.update
-            && !opts.hardlinks
             && !opts.sparse
             && !opts.moving
             && opts.source_removals.is_none()
@@ -5655,7 +5662,7 @@ fn run_transfer(
             && args.transfer.tuning_options.is_none()
             && !is_paced
             && !progress.observations.enabled.load(Relaxed)
-            && !may_be_network(root.filesystem.as_ref());
+            && !on_network();
         // Tests of what comes after that, or of a lack of TCP that is to stop
         // the copy before it changes anything.
         #[cfg(debug_assertions)]
@@ -5663,15 +5670,21 @@ fn run_transfer(
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
         // Nothing is in a new directory, so this only serves to send something
-        // along, and only if nothing but a new one can take it.
-        let is_new = args.native.target_existence == Existence::New;
-        if is_new && !(sends_ahead && root_create_condition == TargetCondition::Absent) {
+        // along, and only if nothing but a new one can take it. The planner creates
+        // a directory with an exact name before all else.
+        let existence = args.native.target_existence;
+        let is_new = existence == Existence::New;
+        let must_be_new = match exact {
+            true => !is_directory(&roots[0]),
+            false => root_create_condition == TargetCondition::Absent,
+        };
+        if is_new && !(sends_ahead && must_be_new) {
             return None;
         }
         // The planner receives a scan in other batches if memory is short,
         // which it knows once it knows the destination
         // (`Sched::scan_batches`). Then this one reads less ahead.
-        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+        let short = automatic_scan && !on_network() && {
             let (estimate, room) = local_estimate();
             estimate.job_limit(false, room) < 2 * crate::scan::BATCH
         };
@@ -5692,10 +5705,12 @@ fn run_transfer(
         let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
-            (source.path.clone(), Some(root.selection.clone())),
+            sources.collect(),
             &opts.ignore,
             &foreseen::Telling {
-                base: &base,
+                or_root: args.native.placement == Placement::Rsync
+                    && !several
+                    && !is_directory(&roots[0]),
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
@@ -5704,7 +5719,29 @@ fn run_transfer(
                 ahead: offer,
             },
         )?;
-        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
+        let goes_on = |found| {
+            let how = (multiple_source_operands, missing_is_dir);
+            goes_into(&args, (dst, &operator_dst_root), found, how).is_ok()
+        };
+        let goes_on = crate::proto::GoesOn {
+            missing: goes_on(None),
+            directory: goes_on(Some(Kind::Dir)),
+            other: goes_on(Some(Kind::File)),
+        };
+        let ahead = chosen.map(|chosen| chosen.read(src_ctl, roots, &opts, goes_on));
+        let ahead = ahead.transpose().and_then(|ahead| {
+            // Not all of them are read, and the same command could not be used again.
+            if is_new {
+                confirm_sources(src_ctl, srcs, roots, &args, false)?;
+            }
+            Ok(ahead.flatten())
+        });
+        let Ok(ahead) = ahead else {
+            // Look at them again before the destination is created for them.
+            lost_source.set(true);
+            src_ctl.queue_scans(Vec::new(), (&[], false)).ok()?;
+            return None;
+        };
         if is_new && ahead.is_none() {
             return None;
         }
@@ -5747,8 +5784,7 @@ fn run_transfer(
             // are read after this one.
             let settings_can_fail =
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
-            let may_change = !args.dry_run
-                && !defer_destination_mutations
+            let mut may_change = !args.dry_run
                 && offered_directory.is_none()
                 && !settings_can_fail
                 && confirmed.as_ref().is_none_or(Result::is_ok)
@@ -5758,7 +5794,6 @@ fn run_transfer(
                     source_roots.get().expect("source roots registered"),
                 )
                 .is_ok();
-            let creates = may_change && args.native.target_existence != Existence::Existing;
             let within = match args.native.placement {
                 Placement::Into => DestinationDirectory::Root,
                 Placement::As => DestinationDirectory::Parent(parent_path(&operator_dst_root)),
@@ -5769,9 +5804,19 @@ fn run_transfer(
             };
             hold_after_target_precondition_for_test(&args)?;
             let last = last_listing.as_ref().and_then(|last| last.latest_change());
-            let (names, ahead) =
+            let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
+            if lost_source.get() && confirmed.is_some() {
+                let roots = source_roots.get().expect("source roots registered");
+                let again = confirm_sources(&mut *src_ctl, srcs, roots, &args, !confirms_sources);
+                may_change &= again.is_ok();
+                confirmed = Some(again);
+            }
+            // No two of the sources have the same destination if these are known.
+            let creates = may_change
+                && (!defer_destination_mutations || names.is_some())
+                && args.native.target_existence != Existence::Existing;
             let told = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
@@ -5789,18 +5834,29 @@ fn run_transfer(
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                let is_root = prepared.selected.as_ref().is_none_or(|s| s.is_root);
+                if let Some(names) = &mut names {
+                    names.settle(&operator_dst_root, is_root);
+                }
                 let created = match prepared.selected.as_ref().map(|s| &s.created) {
-                    Some(Some(Ok(created))) => Some(&created.entry),
+                    Some(Some(Ok(created))) if created.created => Some(&created.entry),
                     _ => None,
                 };
-                if found.is_none() && created.is_none() && done.is_some() {
+                // An empty directory with an exact name is looked up in the one it is in.
+                let filesystem = prepared.selected.as_ref().map(|s| s.filesystem.as_ref());
+                let filesystem = filesystem.flatten().and_then(Option::as_ref);
+                let is_empty = || filesystem.is_some_and(|it| it.empty == Some(true));
+                if created.is_none() && done.is_some() && (found.is_none() || is_empty()) {
                     root_before.clone_from(&prepared.entry);
                 }
                 if let (Some(names), Some(told), Some(done), Some(sent)) =
                     (&names, told, done, dst_ctl.requests_sent())
                 {
-                    let there = created.or(prepared.entry.as_ref());
-                    let root = (&operator_dst_root[..], created.is_some(), there);
+                    let (directory, there) = match is_root {
+                        true => (operator_dst_root.clone(), prepared.entry.as_ref()),
+                        false => (parent_path(&operator_dst_root), None),
+                    };
+                    let root = (&directory[..], created.is_some(), created.or(there));
                     let found = found.as_ref();
                     let directories =
                         crate::fsops::ahead::Directories::new(&names.directories, root, found);
@@ -5818,8 +5874,7 @@ fn run_transfer(
                     } else {
                         dst_ctl.requests_sent()
                     };
-                    foreseen =
-                        sent.map(|sent| early_lookups::EarlyLookup::answered(names, found, sent));
+                    foreseen = sent.and_then(|sent| early_lookups::Known::new(names, found, sent));
                 }
                 prepared_destination = prepared.selected;
                 prepared.entry
@@ -5933,65 +5988,13 @@ fn run_transfer(
     let mut dst_entry_is_dir = dst_root_entry
         .as_ref()
         .is_some_and(|entry| entry.kind == Kind::Dir);
-    match args.native.target_existence {
-        Existence::Any => {}
-        Existence::New if dst_existed => {
-            return Err(new_target_exists(&display_plan_target(
-                dst, &dst_root, &args,
-            )))
-        }
-        Existence::Existing if !dst_existed => bail!(CopyProblem::Conflict(format!(
-            "target {} does not exist, but the selected placement requires an existing path",
-            display_plan_target(dst, &dst_root, &args)
-        ))),
-        Existence::New | Existence::Existing => {}
-    }
-    let dst_is_dir = match args.native.placement {
-        Placement::Into => {
-            // A restricted receiver that follows a destination symlink shows
-            // the directory it leads to; one that does not, as a receiving
-            // machine, shows the link.
-            if args.native.interface != Interface::Rsync
-                && args.follows_native_destination_paths()
-                && args.receiver.restricted_grant.is_some()
-                && dst_root_entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == Kind::Symlink)
-            {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into destination {} is a symlink, and this receiver does not follow destination symlinks; name the directory the link points to",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            if args.native.interface != Interface::Rsync
-                && !args.follows_native_destination_paths()
-                && dst_root_entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == Kind::Symlink)
-            {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into destination {} is a symlink; pass --follow-dst (or --follow) to resolve destination symlinks",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            if dst_existed && !dst_entry_is_dir {
-                bail!(CopyProblem::Conflict(format!(
-                    "--into target {} exists but is not a directory",
-                    display_plan_target(dst, &dst_root, &args)
-                )));
-            }
-            true
-        }
-        Placement::As => false,
-        Placement::Rsync => match &dst_root_entry {
-            Some(e) if e.kind == Kind::Dir => true,
-            Some(_) if multiple_source_operands => {
-                bail!("destination must be a directory when copying multiple sources")
-            }
-            Some(_) => false,
-            None => missing_is_dir,
-        },
-    };
+    let found = dst_root_entry.as_ref().map(|entry| entry.kind);
+    let dst_is_dir = goes_into(
+        &args,
+        (dst, &dst_root),
+        found,
+        (multiple_source_operands, missing_is_dir),
+    )?;
     // Whether a source fills the destination directory itself, as a contents
     // copy does. If not, it is only the directory the copy goes into, as is
     // the parent of an `--as` target; only `all` widens that directory.
@@ -6007,25 +6010,6 @@ fn run_transfer(
     };
     if let Some(outer) = outer_directory {
         let _ = opts.outer_directory.set(outer);
-    }
-    if args.native.placement == Placement::Into
-        && args.native.target_existence == Existence::Existing
-        && !dst_entry_is_dir
-    {
-        bail!(
-            "--into-existing target {} is not an existing directory",
-            display_plan_target(dst, &dst_root, &args)
-        );
-    }
-    if args.files_from.is_some() {
-        if let Some(e) = dst_root_entry.as_ref().filter(|e| e.kind != Kind::Dir) {
-            bail!(
-                "{} needs a directory destination; {} is a {:?}",
-                if args.relative { "-R" } else { "--files-from" },
-                display_plan_target(dst, &dst_root, &args),
-                e.kind
-            );
-        }
     }
     // A missing --into target is created only after this, wherever that is.
     let roots = source_roots.get().expect("source roots registered");
@@ -6084,7 +6068,7 @@ fn run_transfer(
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory. An
     // empty one that something went to ahead needs no other look, either.
-    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
+    let mut new_root = root_before.filter(|entry| entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
@@ -6262,6 +6246,11 @@ fn run_transfer(
         || expand_exact_home
         || operator_directory == operator_dst_root
         || exact_capacity_target.is_some();
+    // An existing file is not looked at as a destination, but new files go beside it.
+    let takes_files_beside = prepared_filesystem
+        .iter()
+        .flatten()
+        .any(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
     let initial_destination_filesystem = if use_operator_anchor
         && !args.existing
         && (dst_root_entry.is_none() || (dst_entry_is_dir && can_inspect_existing_destination))
@@ -6288,7 +6277,7 @@ fn run_transfer(
         .and_then(|info| info.empty);
     let takes_files_ahead = initial_destination_filesystem
         .as_ref()
-        .is_some_and(crate::proto::DestinationFilesystemInfo::takes_files_ahead);
+        .map_or(takes_files_beside, |info| info.takes_files_ahead());
     let last_listing = last_listing.filter(|_| opts.src_remote || takes_files_ahead);
     let mut fresh_destination =
         dst_root_entry.is_none() || (dst_entry_is_dir && destination_empty == Some(true));
@@ -6369,7 +6358,7 @@ fn run_transfer(
     // Unknown when it was not looked up, as under --existing.
     let maybe_network_destination = initial_destination_filesystem
         .as_ref()
-        .is_none_or(|info| info.network);
+        .map_or(!takes_files_beside, |info| info.network);
     let fresh_capacity = initial_destination_filesystem.and_then(|info| {
         (fresh_destination && args.dry_run).then_some(FreshCapacityPlan {
             device: info.device,
@@ -6631,7 +6620,8 @@ fn run_transfer(
     let defer_operator_directory_creation = use_operator_anchor
         && directory_selection.is_none()
         && may_create_directories
-        && defer_destination_mutations;
+        && defer_destination_mutations
+        && created_destination.is_none();
     // Selection already inspected the container. Carry its identity into
     // planning, so file-only copies can request access without another lookup
     // on the ordinary writable-directory path.
@@ -6736,7 +6726,7 @@ fn run_transfer(
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
     }
-    if create_root && !defer_destination_mutations {
+    if create_root && (!defer_destination_mutations || new_root.is_some()) {
         progress.container_created.store(true, Relaxed);
     }
     if debug() {
@@ -7092,7 +7082,6 @@ fn run_transfer(
     // -vv waits, since it reports the route.
     let small_before_route = may_copy_on_control
         && routes_pending
-        && !defer_destination_mutations
         && args.verbose < 2
         && pending_tcp_setups
             .borrow()
@@ -7497,7 +7486,7 @@ fn run_transfer(
         selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
-        root_is_held: new_root.is_some(),
+        root_is_held: dst_is_dir && new_root.is_some(),
         new_root,
         buffer: if defer_destination_mutations {
             Some(Vec::new())
@@ -7705,7 +7694,7 @@ fn run_transfer(
     }
     // A copy that failed sends nothing. One that goes over the control
     // connection does so on any route, even if an answer has arrived.
-    let needs_no_route = || {
+    let needs_no_route = |st: &Planner<'_>, scan_err: &Option<anyhow::Error>| {
         scan_err.is_some() || st.collision || {
             let jobs = sched.jobs.lock().unwrap();
             jobs.is_empty()
@@ -7713,10 +7702,11 @@ fn run_transfer(
                     && st.can_lend_small_copy_control())
         }
     };
-    if transport_setup.get().is_none() && !(small_before_route && needs_no_route()) {
+    // What a buffered plan sends shows only once it is replayed.
+    let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
+    if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
         settle_route()?;
     }
-    let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
     // The most workers to start for a complete plan.
     let planned_start = |files, bytes| {
@@ -7782,11 +7772,7 @@ fn run_transfer(
                 // nothing for workers to anchor to and nothing for them to do.
                 let anchored = !destination_anchor_required || destination_anchor.get().is_some();
                 if let (Some(initial), true) = (local_start, anchored) {
-                    spawn_workers(
-                        initial,
-                        refine_start,
-                        transport_profile(all_remote_endpoints_use_tcp),
-                    );
+                    spawn_workers(initial, refined_start(), transport_profile(uses_tcp()));
                     workers_started.set(true);
                     sched.release_preflighted_work();
                 }
@@ -7803,6 +7789,16 @@ fn run_transfer(
             }
         }
     }
+    // The replay can have widened directories, which are restored at the end.
+    if let Some(error) = route_error.take() {
+        scan_err.get_or_insert(error);
+    }
+    if transport_setup.get().is_none() && !needs_no_route(&st, &scan_err) {
+        if let Err(error) = settle_route() {
+            scan_err.get_or_insert(error);
+        }
+    }
+    let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     if debug() {
         crate::output::diagnostic!(
             "syq: payload planning complete at {:.2}s",
@@ -8888,6 +8884,66 @@ fn check_native_sources(
     } else {
         Err(named_symlink_sources_error(&links, sources.len()))
     }
+}
+
+/// Whether the copy goes into the directory `dst_root`, rather than to that name,
+/// with this `found` there. An error if it is refused then. All such refusals are
+/// here, so that a receiver can be told of them in advance (`GoesOn`).
+fn goes_into(
+    args: &Args,
+    (dst, dst_root): (&Location, &[u8]),
+    found: Option<Kind>,
+    (multiple_source_operands, missing_is_dir): (bool, bool),
+) -> Result<bool> {
+    let shown = || display_plan_target(dst, dst_root, args);
+    match args.native.target_existence {
+        Existence::New if found.is_some() => return Err(new_target_exists(&shown())),
+        Existence::Existing if found.is_none() => bail!(CopyProblem::Conflict(format!(
+            "target {} does not exist, but the selected placement requires an existing path",
+            shown()
+        ))),
+        Existence::Any | Existence::New | Existence::Existing => {}
+    }
+    let native = args.native.interface != Interface::Rsync;
+    let follows = args.follows_native_destination_paths();
+    let restricted = args.receiver.restricted_grant.is_some();
+    let into = match (args.native.placement, found) {
+        // A restricted receiver that follows a destination symlink shows the
+        // directory it leads to; one that does not, as a receiving machine,
+        // shows the link.
+        (Placement::Into, Some(Kind::Symlink)) if native && follows && restricted => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into destination {} is a symlink, and this receiver does not follow destination symlinks; name the directory the link points to",
+                shown()
+            )))
+        }
+        (Placement::Into, Some(Kind::Symlink)) if native && !follows => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into destination {} is a symlink; pass --follow-dst (or --follow) to resolve destination symlinks",
+                shown()
+            )))
+        }
+        (Placement::Into, Some(kind)) if kind != Kind::Dir => {
+            bail!(CopyProblem::Conflict(format!(
+                "--into target {} exists but is not a directory",
+                shown()
+            )))
+        }
+        (Placement::Into, _) | (Placement::Rsync, Some(Kind::Dir)) => true,
+        (Placement::Rsync, Some(_)) if multiple_source_operands => {
+            bail!("destination must be a directory when copying multiple sources")
+        }
+        (Placement::Rsync, None) => missing_is_dir,
+        (Placement::Rsync, Some(_)) | (Placement::As, _) => false,
+    };
+    if let Some(kind) = found.filter(|kind| *kind != Kind::Dir && args.files_from.is_some()) {
+        bail!(
+            "{} needs a directory destination; {} is a {kind:?}",
+            if args.relative { "-R" } else { "--files-from" },
+            shown(),
+        );
+    }
+    Ok(into)
 }
 
 /// Check that every source still exists. With `only_that`, leave whatever else is

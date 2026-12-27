@@ -527,16 +527,12 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         since: None,
         largest: u64::MAX,
     };
-    let files = worker
-        .read_listed(&selections[0], &listed, &wanted(100))
-        .unwrap();
-    let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
-    assert_eq!(names, [b"whole"]);
-    assert_eq!(files[0].1.data, b"whole");
-    assert!(worker
-        .read_listed(&selections[0], &listed, &wanted(9))
-        .unwrap()
-        .is_empty());
+    let listed: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
+    let files = worker.read_listed(&listed, &wanted(100)).unwrap();
+    let read = |block: &Option<SmallBlock>| block.as_ref().map(|block| block.data.clone());
+    let read: Vec<_> = files.iter().map(|(place, it)| (*place, read(it))).collect();
+    assert_eq!(read, [(0, Some(b"whole".to_vec())), (1, None)]);
+    assert!(worker.read_listed(&listed, &wanted(9)).unwrap().is_empty());
     fs::write(path("new"), b"newer").unwrap();
     fs::rename(path("new"), path("short")).unwrap();
     let response = worker.handle(&Request::ReadSmallBatch(vec![SmallRead {
@@ -581,8 +577,11 @@ fn only_files_with_a_later_change_are_read_ahead() {
             since,
             largest,
         };
-        let files = worker.read_listed(&selections[0], &listed, &wanted);
-        let names = files.unwrap().into_iter().map(|(path, _)| path);
+        let files: Vec<_> = listed.iter().map(|entry| (&selections[0], entry)).collect();
+        let files = worker.read_listed(&files, &wanted).unwrap();
+        let names = files
+            .into_iter()
+            .map(|(place, _)| listed[place].path.clone());
         names.collect::<Vec<_>>()
     };
     assert_eq!(
@@ -12409,6 +12408,12 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                     new: None,
                 }],
                 finish: true,
+                several: false,
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12481,6 +12486,90 @@ fn another_copy() -> CopyId {
     u128::from(COPIES.fetch_add(1, Relaxed)).to_le_bytes()
 }
 
+/// Of several sources, none may find what another one has put there. So nothing is
+/// written ahead if two of their directories can be one.
+#[test]
+fn nothing_is_written_ahead_where_several_sources_can_meet() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| tree.path().join(name).as_os_str().as_bytes().to_vec();
+    for name in ["a", "b", "closed"] {
+        fs::create_dir(tree.path().join(name)).unwrap();
+    }
+    let closed = tree.path().join("closed");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+    // One directory by two names stands for one that is mounted twice.
+    for (names, several, written) in [
+        (["a", "b"], true, true),
+        (["a", "new"], true, true),
+        (["a", "a"], true, false),
+        (["a", "a"], false, true),
+        (["", "a"], true, false),
+        (["", "a"], false, true),
+        (["a", "closed"], true, false),
+    ] {
+        let _ = fs::remove_file(tree.path().join("file"));
+        let _ = fs::remove_dir(tree.path().join("new"));
+        let new = Some(0);
+        let response = FsOps::new().handle(&Request::PrepareDestination {
+            root: path("").strip_suffix(b"/").unwrap().to_vec(),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: None,
+            names: Some(PlannedNames {
+                directories: names
+                    .map(|name| match name {
+                        "" => path("").strip_suffix(b"/").unwrap().to_vec(),
+                        name => path(name),
+                    })
+                    .to_vec(),
+                others: vec![path("file")],
+                files: vec![Some((3, 1_700_000_000, 0))],
+                ..Default::default()
+            }),
+            ahead: Some(SentAhead {
+                copy_id: another_copy(),
+                flags: flags::TIMES,
+                precise_mtime: true,
+                files: vec![FileAhead {
+                    index: 0,
+                    data: b"new".to_vec(),
+                    hash: content_digest(b"new"),
+                    meta: Meta::default(),
+                }],
+                directories: (0..2)
+                    .map(|index| DirectoryAhead {
+                        index,
+                        meta: Meta {
+                            mode: 0o755,
+                            ..Default::default()
+                        },
+                        there: None,
+                        new,
+                    })
+                    .collect(),
+                finish: false,
+                several,
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        let done = prepared.selected.unwrap().ahead;
+        assert_eq!(
+            done.is_some_and(|it| !it.files.is_empty()),
+            written,
+            "{names:?}"
+        );
+        assert_eq!(tree.path().join("file").exists(), written, "{names:?}");
+    }
+}
+
 /// A directory that the sender would first close to others, or give to another
 /// group, gets no contents before that. One that it changes in another way gets
 /// that change at the end.
@@ -12541,6 +12630,12 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                     new: Some(last.1),
                 }],
                 finish,
+                several: false,
+                goes_on: GoesOn {
+                    missing: true,
+                    directory: true,
+                    other: true,
+                },
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12912,13 +13007,14 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         assert!(ops.destination_root.is_none() && ops.operator_selection.is_none());
     }
 
-    // An exact placement writes into the parent, unless a directory already
-    // has the name: the sender still inspects that one.
-    for (name, registered) in [
-        ("absent", true),
-        ("link", true),
-        ("full/file", true),
-        ("full", false),
+    // An exact placement writes into the parent. Of a directory that has the
+    // name already, it matters what that holds.
+    for (name, empty) in [
+        ("absent", None),
+        ("link", None),
+        ("full/file", None),
+        ("full", Some(false)),
+        ("empty", Some(true)),
     ] {
         let parent = path(name).parent().unwrap().to_path_buf();
         let (prepared, ops) = prepare(&path(name), &parent);
@@ -12926,9 +13022,11 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         let selected = prepared.selected.unwrap();
         let selection = selected.selection.unwrap();
         assert_eq!((selection.dev, selection.ino), identity(&parent));
-        assert_eq!(selected.filesystem.is_some(), name == "absent", "{name}");
-        assert_eq!(selected.ticket.is_some(), registered, "{name}");
-        assert_eq!(ops.destination_root.is_some(), registered, "{name}");
+        assert_eq!(selected.filesystem.unwrap().unwrap().empty, empty, "{name}");
+        assert!(
+            selected.ticket.is_some() && ops.destination_root.is_some(),
+            "{name}"
+        );
     }
 
     // A step that fails leaves the sender to ask for it by itself.
@@ -12971,7 +13069,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     entry.ino = full.ino() + 1;
     let directory = bytes(&path("full"));
     let selected = ops.select_destination(
-        Some(&entry),
+        (&directory, Some(&entry)),
         true,
         &directory,
         OperatorSymlinkPolicy::Refuse,

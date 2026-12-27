@@ -18,6 +18,7 @@
 
 use super::*;
 use crate::conn::PendingReply;
+use std::collections::HashMap;
 
 /// Consecutive short, file-only subtree walks. Their parents have already
 /// been planned by the list. Keep the original batch boundaries and
@@ -156,22 +157,51 @@ impl BatchSelection {
     }
 }
 
-impl EarlyLookup {
-    /// `found` is what the destination replied about `names`, when it had been
-    /// sent `after` other requests (`Planner::other_requests`).
-    pub(super) fn answered(names: PlannedNames, found: FoundEntries, after: u64) -> Self {
-        let response = Response::BatchPlan {
-            directories: found.directories,
-            others: found.others,
-        };
-        Self {
-            directories: names.directories,
-            others: names.others,
-            selection: None,
-            reply: Some((PendingReply::Ready(response), after)),
+/// What was looked up before the planner started (`foreseen`), by path.
+pub(super) struct Known {
+    directories: HashMap<PathBytes, Option<Entry>>,
+    /// None if the destination has something else in the place of a directory.
+    others: Option<HashMap<PathBytes, Option<Entry>>>,
+    /// How many other requests it had been sent (`Planner::other_requests`).
+    after: u64,
+}
+
+impl Known {
+    /// `found` is what the destination replied about `names`. None if it is not.
+    pub(super) fn new(names: PlannedNames, mut found: FoundEntries, after: u64) -> Option<Self> {
+        if names.preview && found.directories.len() >= names.directories.len() {
+            let others = found.directories.split_off(names.directories.len());
+            found.others = Some(others);
         }
+        let by_path = |paths: Vec<_>, found: Vec<_>| {
+            (paths.len() == found.len()).then(|| paths.into_iter().zip(found).collect())
+        };
+        Some(Self {
+            directories: by_path(names.directories, found.directories)?,
+            others: match found.others {
+                Some(found) => Some(by_path(names.others, found)?),
+                None => None,
+            },
+            after,
+        })
     }
 
+    /// What a lookup of just these paths would reply. None if some are not known.
+    fn reply(&mut self, directories: &[PathBytes], others: &[PathBytes]) -> Option<Response> {
+        let find = |known: &mut HashMap<_, _>, paths: &[PathBytes]| -> Option<Vec<_>> {
+            paths.iter().map(|path| known.remove(path)).collect()
+        };
+        Some(Response::BatchPlan {
+            directories: find(&mut self.directories, directories)?,
+            others: match &mut self.others {
+                Some(known) => Some(find(known, others)?),
+                None => None,
+            },
+        })
+    }
+}
+
+impl EarlyLookup {
     // A slice of a shared lookup has no separate send event.
     #[cfg(debug_assertions)]
     fn trace_prefix(reply: &PendingReply) -> &'static str {
@@ -226,17 +256,19 @@ pub(super) struct EarlyLookups {
     /// by others that do, so the count starts again from none, and a copy
     /// whose batches keep sending more wastes few.
     quiet_run: usize,
-    /// The lookup of the first batch, if that was made before the planner
-    /// started (`foreseen`).
-    first: Option<EarlyLookup>,
+    known: Option<Known>,
     /// The receiver asked for chunked rich metadata lookups on this run.
     pub(super) rich_batch_deferred: bool,
 }
 
 impl EarlyLookups {
-    pub(super) fn new(first: Option<EarlyLookup>) -> Self {
+    pub(super) fn has_known(&self) -> bool {
+        self.known.is_some()
+    }
+
+    pub(super) fn new(known: Option<Known>) -> Self {
         Self {
-            first,
+            known,
             ..Self::default()
         }
     }
@@ -340,15 +372,33 @@ impl Planner<'_> {
         self.send_early_lookups();
     }
 
-    /// The lookup of the batch whose turn has come, if it was `shown` or was
-    /// looked up before the planner started.
+    /// The lookup of the batch whose turn has come, if it was `shown`.
     pub(super) fn next_early_lookup(&mut self, shown: bool) -> Option<EarlyLookup> {
-        let first = self.early_lookups.first.take();
-        if shown {
-            self.early_lookups.shown.pop_front()
-        } else {
-            first
-        }
+        shown
+            .then(|| self.early_lookups.shown.pop_front())
+            .flatten()
+    }
+
+    /// The reply to the first lookup of this copy, if that is about paths that were
+    /// looked up before it started, and if nothing was sent since that may have
+    /// changed something.
+    pub(super) fn known_reply(
+        &mut self,
+        directories: &[PathBytes],
+        others: &[PathBytes],
+    ) -> Option<Response> {
+        let mut known = self.early_lookups.known.take()?;
+        let is_current = known.after == self.other_requests();
+        let reply = known.reply(directories, others).filter(|_| is_current);
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_EARLY_LOOKUPS",
+            format_args!(
+                "shared {}",
+                if reply.is_some() { "used" } else { "repeated" }
+            ),
+        );
+        reply
     }
 
     /// Send the lookups of the next shown batches that have none in flight,

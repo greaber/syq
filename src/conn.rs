@@ -359,30 +359,29 @@ pub trait Conn: Send {
     ) -> Result<()> {
         Ok(())
     }
-    /// Start the scan of `root` that `scan_ahead` is likely to be asked for
+    /// Start the scans of `roots` that `scan_ahead` is likely to be asked for
     /// next, with these patterns. If the copy ends before that, nobody waits
     /// for what is being read.
-    fn scan_in_advance(&mut self, _root: ScanRoot, _ignore: &[String]) -> Result<()> {
+    fn scan_in_advance(&mut self, _roots: Vec<ScanRoot>, _ignore: &[String]) -> Result<()> {
         bail!("this connection scans nothing in advance")
     }
-    /// The root of `scan_in_advance` and all that it holds, if that is no more
-    /// than `most` entries. This waits for it until `until`. The scan gives it
+    /// Each root of `scan_in_advance` and all that it holds, if these are no more
+    /// than `most` entries. This waits for them until `until`. The scans give them
     /// nonetheless.
-    fn peek_scan(
+    fn peek_scans(
         &mut self,
         _most: usize,
         _until: std::time::Instant,
-    ) -> crate::scan::Peeked<Vec<&Entry>> {
+    ) -> crate::scan::Peeked<Vec<Vec<&Entry>>> {
         crate::scan::Peeked::No
     }
-    /// The contents of the files among `listed` that are `wanted`
+    /// The contents of the files among `listed`, each in its source, that are `wanted`
     /// (`FsOps::read_listed`), if the source is in this process.
     fn read_listed(
         &mut self,
-        _source: &RegisteredPath,
-        _listed: &[Entry],
+        _listed: &[(&RegisteredPath, &Entry)],
         _wanted: &crate::proto::ContentsAhead,
-    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
+    ) -> Result<Vec<(usize, Option<crate::proto::SmallBlock>)>> {
         bail!("this connection reads nothing ahead")
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,

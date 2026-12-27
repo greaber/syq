@@ -3185,13 +3185,13 @@ fn a_small_plan_needs_no_tcp_workers() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_small_copy_does_not_wait_for_a_data_route() {
-    for pull in [false, true] {
+    for (pull, several) in [(false, false), (false, true), (true, false), (true, true)] {
         // The larger ones would use TCP if it can be reached.
         let most = if pull { 128 << 10 } else { 64 << 10 };
         for (size, waits) in [(0, false), (most, false), (most + 1024, true)] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
-            let context = format!("pull={pull} size={size}");
+            let context = format!("pull={pull} several={several} size={size}");
             for i in 0..2 {
                 write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
             }
@@ -3204,8 +3204,15 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                     .arg("-e")
                     .arg(&ssh)
                     .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
-                    .args(["-a", "--stats", "--no-progress"])
-                    .arg(format!("{src}{}/", t.s("src")))
+                    .args(["-a", "--stats", "--no-progress"]);
+                if several {
+                    for source in ["src/d0", "src/d1"] {
+                        command.arg(format!("{src}{}", t.s(source)));
+                    }
+                } else {
+                    command.arg(format!("{src}{}/", t.s("src")));
+                }
+                command
                     .arg(format!("{dst}{}/", t.s("dst")))
                     .env("FAKE_REMOTE_HOME", t.path("remote-home"))
                     .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
@@ -3258,7 +3265,7 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                 waits,
                 "{context}: {stdout}"
             );
-            if waits && !pull {
+            if waits && !pull && !several {
                 // A new tree over TCP starts them all, as if never delayed.
                 assert!(stdout.contains("settled at 16 "), "{context}: {stdout}");
             }
@@ -7262,6 +7269,13 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
     named_file_push_into(t, names, "dst")
 }
 
+/// Rules that leave nothing out. Yet with them the receiver is not told what the
+/// sources hold as it prepares the destination.
+#[cfg(debug_assertions)]
+const NONE_LEFT_OUT: [&str; 2] = ["--ignore", "none-is-called-this"];
+#[cfg(debug_assertions)]
+const NONE_LEFT_OUT_RSYNC: [&str; 2] = ["--exclude", "none-is-called-this"];
+
 #[cfg(debug_assertions)]
 fn named_file_push_into(t: &Tmp, names: &[String], directory: &str) -> Command {
     named_file_push_with(t, names, &["--into"], &t.path(directory))
@@ -7644,7 +7658,7 @@ fn named_files_report_only_selected_conflicts_in_argument_order() {
 #[cfg(debug_assertions)]
 #[test]
 fn named_mixed_uploads_share_lookups() {
-    for rsync in [false, true] {
+    for (rsync, together) in [(false, false), (true, false), (false, true), (true, true)] {
         let t = Tmp::new();
         let names = ["one", "a", "two", "b", "three", "c"].map(String::from);
         for (i, path) in [
@@ -7666,17 +7680,28 @@ fn named_mixed_uploads_share_lookups() {
         }
         fs::remove_file(t.path("dst/b/deeper/child")).unwrap();
         write(&t.path("src/unselected"), b"keep out");
-        let out = if rsync {
-            confinement_remote_command(&t, false)
+        let mut command = if rsync {
+            let mut command = confinement_remote_command(&t, false);
+            command
                 .arg("-rt")
                 .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
                 .arg(format!("fake:{}", t.s("dst")))
-                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
-                .run()
-                .unwrap()
+                .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+            command
         } else {
-            named_file_push(&t, &names).run().unwrap()
+            named_file_push(&t, &names)
         };
+        command.env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
+        if !together {
+            // Sources of which something may be left out are not looked up along
+            // with the destination.
+            command.args(if rsync {
+                NONE_LEFT_OUT_RSYNC
+            } else {
+                NONE_LEFT_OUT
+            });
+        }
+        let out = command.run().unwrap();
         assert_output_ok(&out);
         assert_eq!(read(&t.path("dst/b/deeper/child")), b"xxxx");
         assert!(!t.path("dst/unselected").exists());
@@ -7684,6 +7709,10 @@ fn named_mixed_uploads_share_lookups() {
         // The destination, then in one round trip what is in the directories,
         // the destination again, and the named files.
         let expected = "batch 4 3 false\nlookup 1\nstat 3\n";
+        if together {
+            assert_eq!(lookups, "lookup 1\nbatch 4 6 false\n");
+            continue;
+        }
         assert!(lookups.ends_with(expected), "{lookups}");
         assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
     }
@@ -7702,7 +7731,10 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
         }
     }
     write(&t.path("src/new/child"), b"added");
-    let out = named_file_push(&t, &names).run().unwrap();
+    let out = named_file_push(&t, &names)
+        .args(NONE_LEFT_OUT)
+        .run()
+        .unwrap();
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/new/child")), b"added");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
@@ -7746,6 +7778,11 @@ fn named_uploads_create_directories_around_a_file_in_one_request() {
             named_file_push(&t, &names)
         };
         let out = command
+            .args(if rsync {
+                NONE_LEFT_OUT_RSYNC
+            } else {
+                NONE_LEFT_OUT
+            })
             .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
             .run()
             .unwrap();
@@ -7806,6 +7843,7 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
             fs::write(log, b"").unwrap();
         }
         let out = named_file_push(&t, names)
+            .args(NONE_LEFT_OUT)
             .env("SYQ_TEST_DIRECTORY_REQUESTS", &logs[1])
             .run()
             .unwrap();
@@ -8085,6 +8123,7 @@ fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
     let held = t.path("held");
     let release = t.path("release");
     let mut child = named_file_push(&t, &names)
+        .args(NONE_LEFT_OUT)
         .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/new")
         .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
         .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
@@ -8426,6 +8465,7 @@ fn named_uploads_create_permission_preserving_directories_together() {
     }
     let out = named_file_push(&t, &modes.map(|(name, _)| name.into()))
         .arg("--copy-metadata=permissions")
+        .args(NONE_LEFT_OUT)
         .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
         .run()
         .unwrap();
@@ -8448,14 +8488,15 @@ fn named_uploads_create_permission_preserving_directories_together() {
 
 /// Named directories take a few requests whatever is kept of them, whatever
 /// the copy does about existing files and however it reports them, as one scan
-/// of their parent does. So they do the next time.
+/// of their parent does. So they do the next time. The copy is the same if what they
+/// hold is `known` as the destination is prepared.
 #[cfg(debug_assertions)]
 #[test]
 fn named_directories_share_requests_in_every_form() {
     let names: Vec<_> = (0..70).map(|i| format!("my dir ({i})")).collect();
     let group = super::directory_privacy::other_group();
     // (rsync, arguments, whether groups and permissions are kept)
-    for (rsync, args, keeps) in [
+    for (rsync, args, keeps, known) in [
         (false, &["--into"][..], false),
         (false, &["--into-new"], false),
         (false, &["-v", "--into"], false),
@@ -8475,7 +8516,10 @@ fn named_directories_share_requests_in_every_form() {
         (true, &["-au", "--delete"], true),
         (true, &["-a", "--ignore-existing"], true),
         (true, &["-aH"], true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(rsync, args, keeps)| [false, true].map(|known| (rsync, args, keeps, known)))
+    {
         let t = Tmp::new();
         for (i, name) in names.iter().enumerate() {
             let directory = t.path(&format!("src/{name}"));
@@ -8508,13 +8552,21 @@ fn named_directories_share_requests_in_every_form() {
                 named_file_push_with(&t, &names, args, &dst)
             };
             command.env("SYQ_TEST_DIRECTORY_REQUESTS", &requests);
+            command.env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
+            if !known {
+                command.args(if rsync {
+                    NONE_LEFT_OUT_RSYNC
+                } else {
+                    NONE_LEFT_OUT
+                });
+            }
             command.run().unwrap()
         };
         let out = copy();
         assert_output_ok(&out);
         // Each tree has two directories.
-        let sent = fs::read_to_string(&requests).unwrap();
-        assert_eq!(sent, "140\n", "{args:?}");
+        let sent = || fs::read_to_string(&requests).unwrap_or_default();
+        assert!(sent() == "140\n" || known && sent().is_empty(), "{args:?}");
         for name in &names {
             let (from, to) = (t.path(&format!("src/{name}")), dst.join(name));
             assert_eq!(read(&to.join("sub/file")), name.as_bytes());
@@ -8555,7 +8607,8 @@ fn named_directories_share_requests_in_every_form() {
         lookups();
         assert_output_ok(&copy());
         // The destination, then that again with everything in one round trip.
-        assert_eq!(lookups(), 3 + deletes, "{args:?}");
+        let count = lookups();
+        assert!(count == 3 + deletes || known && count <= 3, "{args:?}");
         // However little changed, it does not part them either.
         write(&t.path(&format!("src/{}/new/file", names[0])), b"new");
         std::os::unix::fs::symlink("one", t.path(&format!("src/{}/other", names[20]))).unwrap();
@@ -8564,8 +8617,9 @@ fn named_directories_share_requests_in_every_form() {
         fs::set_permissions(narrow, fs::Permissions::from_mode(0o700)).unwrap();
         assert_output_ok(&copy());
         // Then the files again, after a directory was created.
-        assert_eq!(lookups(), 4 + deletes, "{args:?}");
-        assert_eq!(fs::read_to_string(&requests).unwrap(), "140\n1\n");
+        let count = lookups();
+        assert!(count == 4 + deletes || known && count <= 4, "{args:?}");
+        assert!(known || sent() == "140\n1\n", "{args:?}");
         let copied = |name: &String, path: &str| dst.join(name).join(path);
         assert_eq!(read(&copied(&names[0], "new/file")), b"new");
         assert_eq!(
