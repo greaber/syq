@@ -189,43 +189,43 @@ impl LastListing {
     }
 
     /// Whether the copy can have been of this file, or of a directory that holds
-    /// it.
+    /// it. Paths do not tell, where a file system takes other names for the same, or
+    /// a directory is mounted twice.
     fn is_part_of(&self, destination: &Path) -> bool {
-        // It can also have been of a symlink there, or of a file with a name that
-        // is the same on this file system.
-        let identity = |path: &Path| {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            Some((metadata.dev(), metadata.ino()))
+        use std::os::unix::fs::MetadataExt;
+        let identity = |it: std::io::Result<std::fs::Metadata>| {
+            Some((it.as_ref().ok()?.dev(), it.ok()?.ino()))
+        };
+        let itself = |path: &Path| identity(path.symlink_metadata());
+        let followed = |path: &Path| identity(path.metadata());
+        let memory = self.directory.join(NAME);
+        let memory = [itself(&memory), followed(&memory)];
+        let is_memory = |path: &Path| {
+            let mut found = [itself(path), followed(path)].into_iter().flatten();
+            found.any(|it| memory.contains(&Some(it)))
         };
         // `rsync` can have taken a name for that of the file itself.
-        let named = [Some(destination), destination.parent()];
-        let is_itself = identity(&self.directory.join(NAME)).is_some_and(|memory| {
-            named
-                .into_iter()
-                .flatten()
-                .any(|it| identity(it) == Some(memory))
-        });
-        let destination = destination.canonicalize().or_else(|error| {
-            let file = destination.parent().filter(|file| file.is_file());
-            file.map_or(Err(error), |file| file.canonicalize())
-        });
-        // As much of this path as there is.
-        let Some((directory, rest)) = self.directory.ancestors().find_map(|directory| {
-            let rest = self.directory.strip_prefix(directory).ok()?;
-            Some((directory.canonicalize().ok()?, rest))
-        }) else {
-            return true;
-        };
+        let mut named = [Some(destination), destination.parent()]
+            .into_iter()
+            .flatten();
+        let copied = followed(destination);
+        let mut around = self.directory.ancestors();
+        // The copy can have left out what is not there.
+        let left_out = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        !destination
+            .symlink_metadata()
+            .map_or_else(left_out, |_| true)
+            || named.any(is_memory)
+            || copied.is_some() && around.any(|it| followed(it) == copied)
+            || !self.can_be_created()
+    }
+
+    /// Whether it is certain where the part of its directory leads that is not there.
+    fn can_be_created(&self) -> bool {
         let is_name = |part| matches!(part, std::path::Component::Normal(_));
-        let memory = directory.join(rest).join(NAME);
-        !rest.components().all(is_name)
-            || match destination {
-                Ok(copied) => memory.starts_with(copied),
-                // The copy can have left that out.
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            }
-            || is_itself
+        let there = self.directory.ancestors().find(|it| it.exists());
+        let rest = there.and_then(|there| self.directory.strip_prefix(there).ok());
+        rest.is_some_and(|rest| rest.components().all(is_name))
     }
 
     /// The records, those of the last copies first.
@@ -337,9 +337,12 @@ mod tests {
             LastListing::look_up_in(cache.path().to_owned(), copy.into(), vec![destination])
         };
         look_up("one", "elsewhere").note((1, 0));
-        // As on a file system that takes capital letters for others.
         let memory = cache.path().join("syq").join(NAME);
-        std::fs::hard_link(&memory, cache.path().join("syq/LAST-LISTINGS")).unwrap();
+        let capital = cache.path().join("syq/LAST-LISTINGS");
+        // Some file systems take that for the same already.
+        if !capital.exists() {
+            std::fs::hard_link(&memory, &capital).unwrap();
+        }
         look_up("two", "syq/LAST-LISTINGS").note((2, 0));
         assert_eq!(look_up("two", "elsewhere").latest_change(), None);
         look_up("two", "elsewhere").note((2, 0));
