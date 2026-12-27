@@ -15,6 +15,7 @@ from unittest import mock
 
 import syq
 from support import resolved_temporary_directory
+from test_find import S3ListingServer
 
 
 EXECUTABLE = os.environ.get("SYQ_CANDIDATE_EXECUTABLE")
@@ -39,6 +40,29 @@ def reported_version(executable: str | os.PathLike[str]) -> str:
     "candidate compatibility requires SYQ_CANDIDATE_EXECUTABLE and version",
 )
 class CandidateCompatibilityTests(unittest.TestCase):
+    def test_s3_copy_preview_includes_source_without_mapping(self) -> None:
+        with S3ListingServer({"photos/a.jpg": b"data"}) as server, resolved_temporary_directory() as tmp:
+            env = dict(HOME=tmp, AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                       AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                       AWS_EC2_METADATA_DISABLED="true")
+            for client_type in (syq.Client, syq.AsyncClient):
+                with self.subTest(client=client_type):
+                    events = []
+                    client = client_type(executable=EXECUTABLE, process_cwd=tmp, env=env, timeout=10)
+                    result = client.cp(
+                        "photos/a.jpg", from_="s3://bucket", as_="copy.jpg", dry_run=True,
+                        s3_endpoint=server.endpoint, s3_region="test", s3_retries=0,
+                        on_event=events.append,
+                    )
+                    if client_type is syq.AsyncClient:
+                        result = asyncio.run(result)
+                    self.assertIs(result.status, syq.OperationStatus.SUCCESS)
+                    self.assertFalse(events[0].mapping)
+                    trace, = (event for event in events if isinstance(event, syq.TraceEvent))
+                    self.assertEqual(trace.src, syq.PathValue(b"photos/a.jpg"))
+                    self.assertEqual(trace.dst.text, "copy.jpg")
+                    self.assertFalse(Path(tmp, "copy.jpg").exists())
+
     def test_s3_copy_preview_reports_destination_inspection_failure(self) -> None:
         with resolved_temporary_directory() as tmp:
             source = Path(tmp, "source")
