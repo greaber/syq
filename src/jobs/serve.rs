@@ -34,8 +34,8 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
                 Err(_) => return Ok(1),
             }
         }
-        ("runner", [_, login @ ..]) => {
-            run::runner(me, Path::new(&args[0]), !login.is_empty())?;
+        ("runner", [_, lock, ..]) => {
+            run::runner(me, Path::new(&args[0]), lock, args.get(2).map(|arg| &**arg))?;
         }
         ("exec", [command]) => {
             let Err(error) = run::exec(&run::decoded(command.as_bytes())?);
@@ -65,9 +65,8 @@ fn answer(me: &[OsString], args: &[OsString], out: &mut impl Write) -> Result<i3
         }
         ("remove", [id]) => {
             let dir = Dir::open(id)?;
-            dir.is_ours()?;
-            let is_over = dir.outcome().is_some() || !dir.is_running() && !dir.is_held()?;
-            ensure!(is_over, "the job {id} still runs. Cancel it first");
+            let runs = dir.is_ours_and_runs()?;
+            ensure!(!runs, "the job {id} still runs. Cancel it first");
             dir.remove()?;
         }
         _ => bail!("another version of this program asks for something else"),

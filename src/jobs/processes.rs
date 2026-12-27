@@ -1,176 +1,112 @@
-//! What belongs to a job among the processes of this machine.
+//! What belongs to a job among the processes of this machine: all in the session that its
+//! runner leads, even those with a process group of their own, as `timeout` has. What makes
+//! itself a daemon has a session of its own, and is no longer part of the job.
 //!
-//! The runner leads a session. What the command starts is in it as well, even if that puts
-//! itself into a group of its own, as `timeout` does. Only what makes itself a daemon
-//! leaves it.
+//! No new process gets the number of a session while anything is in that. So the number
+//! stands for the job even after its runner was killed.
 
-use std::collections::HashSet;
+use anyhow::{Context, Result};
+use libc::{c_int, pid_t};
 
-/// A process as it was at one moment. Together, both tell it apart from all others.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(super) struct Process {
-    id: libc::pid_t,
-    began: String,
+fn is_in(id: pid_t, session: pid_t) -> bool {
+    // SAFETY: this takes any number.
+    unsafe { libc::getsid(id) == session }
 }
 
-struct Row {
-    process: Process,
-    parent: libc::pid_t,
-    session: libc::pid_t,
-}
-
-/// All but those that have ended, and wait for somebody to notice.
+/// All in the session, but for those that have ended and wait for somebody to notice.
 #[cfg(target_os = "linux")]
-fn all() -> Vec<Row> {
-    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    let ids = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
-    ids.filter_map(row).collect()
-}
-
-#[cfg(target_os = "linux")]
-fn row(id: libc::pid_t) -> Option<Row> {
-    let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-    // The name before that can hold anything.
-    let mut words = stat.rsplit_once(')')?.1.split_whitespace();
-    let state = words.next()?;
-    let parent = words.next()?.parse().ok()?;
-    let session = words.nth(1)?.parse().ok()?;
-    let began = words.nth(15)?.to_owned();
-    (!matches!(state, "Z" | "X")).then_some(Row {
-        process: Process { id, began },
-        parent,
-        session,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn row(id: libc::pid_t) -> Option<Row> {
-    all().into_iter().find(|row| row.process.id == id)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn all() -> Vec<Row> {
-    let mut ps = std::process::Command::new("/bin/ps");
-    ps.args(["-axo", "pid=,ppid=,stat=,lstart="]);
-    let output = ps.env("LC_ALL", "C").env("TZ", "UTC").output();
-    let output = output.map(|output| output.stdout).unwrap_or_default();
-    let row = |line: &str| {
-        let mut words = line.split_whitespace();
-        let id = words.next()?.parse().ok()?;
-        let parent = words.next()?.parse().ok()?;
-        let state = words.next()?;
-        let began = words.collect::<Vec<_>>().join(" ");
-        (!state.starts_with('Z')).then_some(Row {
-            process: Process { id, began },
-            parent,
-            // SAFETY: this takes any number.
-            session: unsafe { libc::getsid(id) },
-        })
+fn all(session: pid_t) -> Result<Vec<pid_t>> {
+    let is_over = |id: &pid_t| {
+        let stat = std::fs::read(format!("/proc/{id}/stat")).unwrap_or_default();
+        // The name before that can hold anything.
+        let name_ends = stat.iter().rposition(|byte| *byte == b')');
+        let state = name_ends.and_then(|end| stat.get(end + 2));
+        state.is_none_or(|state| b"ZX".contains(state))
     };
-    let text = String::from_utf8_lossy(&output).into_owned();
-    text.lines().filter_map(row).collect()
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir("/proc").context("read /proc")? {
+        let id = entry.context("read /proc")?.file_name();
+        let id = id.to_str().and_then(|id| id.parse().ok());
+        all.extend(id.filter(|id| is_in(*id, session) && !is_over(id)));
+    }
+    Ok(all)
 }
 
-impl Process {
-    pub(super) fn of(id: libc::pid_t) -> Option<Self> {
-        row(id).map(|row| row.process)
-    }
+#[cfg(not(target_os = "linux"))]
+fn all(session: pid_t) -> Result<Vec<pid_t>> {
+    let mut ps = std::process::Command::new("/bin/ps");
+    let output = ps.args(["-axo", "pid=,stat="]).output().context("run ps")?;
+    anyhow::ensure!(output.status.success(), "ps failed");
+    let id = |line: &str| {
+        let (id, state) = line.trim().split_once(' ')?;
+        let id = id.parse().ok()?;
+        (!state.trim().starts_with('Z') && is_in(id, session)).then_some(id)
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text.lines().filter_map(id).collect())
+}
 
-    /// Whether it is this one that has its number.
-    pub(super) fn is_there(&self) -> bool {
-        Self::of(self.id).as_ref() == Some(self)
-    }
+/// All of the job but its runner.
+pub(super) fn members(session: pid_t) -> Result<Vec<pid_t>> {
+    let mut members = all(session)?;
+    members.retain(|id| *id != session);
+    Ok(members)
+}
 
+/// Those that a runner has left which was killed. If the number belongs to a process, that is
+/// another one, or the runner itself.
+pub(super) fn left_by(session: pid_t) -> Result<Vec<pid_t>> {
+    let all = all(session)?;
+    Ok(if all.contains(&session) { vec![] } else { all })
+}
+
+pub(super) fn signal(session: pid_t, signal: c_int) -> Result<()> {
+    for id in members(session)? {
+        // Whoever gets the number of one that ends now is in another session.
+        #[cfg(target_os = "linux")]
+        if let Some(process) = open(id) {
+            use std::os::fd::AsRawFd as _;
+            if is_in(id, session) {
+                let (process, none) = (process.as_raw_fd(), std::ptr::null::<libc::siginfo_t>());
+                // SAFETY: the descriptor is open, and there are no details.
+                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process, signal, none, 0) };
+            }
+            continue;
+        }
+        if is_in(id, session) {
+            // SAFETY: this takes any number.
+            unsafe { libc::kill(id, signal) };
+        }
+    }
+    Ok(())
+}
+
+/// This stays the same process, whoever has its number. None before Linux 5.3 and in some
+/// sandboxes.
+#[cfg(target_os = "linux")]
+fn open(id: pid_t) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: this takes any number.
+    let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, id, 0) };
+    // SAFETY: it was just opened, and nobody else has it.
+    (opened >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(opened as c_int) })
+}
+
+/// Tells this start of the machine from all others. Numbers of processes begin again then.
+pub(super) fn boot() -> Result<String> {
     #[cfg(target_os = "linux")]
-    fn signal(&self, signal: libc::c_int) {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-        // SAFETY: this takes any number.
-        let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, self.id, 0) };
-        if opened < 0 {
-            // It is gone, or this is a kernel before 5.3, or a sandbox.
-            if self.is_there() {
-                // SAFETY: `kill` takes any number.
-                unsafe { libc::kill(self.id, signal) };
-            }
-            return;
-        }
-        // SAFETY: it was just opened, and nobody else has it.
-        let opened = unsafe { OwnedFd::from_raw_fd(opened as libc::c_int) };
-        // This descriptor stays that of whoever has the number now.
-        if self.is_there() {
-            let (none, fd) = (std::ptr::null::<libc::siginfo_t>(), opened.as_raw_fd());
-            // SAFETY: the descriptor is open, and there are no details.
-            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, signal, none, 0) };
-        }
-    }
-
-    /// This was just seen, and there is no way to hold on to it.
+    let id = std::fs::read("/proc/sys/kernel/random/boot_id").context("read boot_id")?;
     #[cfg(not(target_os = "linux"))]
-    fn signal(&self, signal: libc::c_int) {
-        // SAFETY: `kill` takes any number.
-        unsafe { libc::kill(self.id, signal) };
-    }
-}
-
-/// All of a job but its runner.
-pub(super) struct Family {
-    /// Also the number of the runner.
-    session: libc::pid_t,
-    /// Some leave the session later, or lose the parent that shows whose they are.
-    known: HashSet<Process>,
-}
-
-impl Family {
-    pub(super) fn of(session: libc::pid_t) -> Self {
-        Self {
-            session,
-            known: HashSet::new(),
-        }
-    }
-
-    /// Those that are there now.
-    fn members(&mut self) -> Vec<Process> {
-        let all = all();
-        let (mut ids, mut members) = (HashSet::new(), Vec::new());
-        // Children can stand before their parents.
-        loop {
-            let before = ids.len();
-            for row in all.iter().filter(|row| row.process.id != self.session) {
-                let is_member = row.session == self.session
-                    || ids.contains(&row.parent)
-                    || self.known.contains(&row.process);
-                if is_member && ids.insert(row.process.id) {
-                    members.push(row.process.clone());
-                }
-            }
-            if ids.len() == before {
-                break;
-            }
-        }
-        self.known.extend(members.iter().cloned());
-        members
-    }
-
-    pub(super) fn is_there(&mut self) -> bool {
-        !self.members().is_empty()
-    }
-
-    pub(super) fn signal(&mut self, signal: libc::c_int) {
-        for member in self.members() {
-            member.signal(signal);
-        }
-    }
-}
-
-/// Whether anything but the runner is in its session. What a member has started as a daemon
-/// does not count.
-pub(super) fn is_in_session(session: libc::pid_t) -> bool {
-    let is_member = |row: &Row| row.session == session && row.process.id != session;
-    all().iter().any(is_member)
-}
-
-/// Tells apart what ran before the machine restarted, if the times of [`Process`] do not.
-pub(super) fn boot() -> String {
-    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
-    id.unwrap_or_default().trim().to_owned()
+    let id = {
+        let (mut id, mut size) = ([0u8; 64], 64);
+        let (name, none) = (c"kern.bootsessionuuid", std::ptr::null_mut());
+        // SAFETY: the name is terminated, and `size` is the room that there is.
+        let done = unsafe {
+            libc::sysctlbyname(name.as_ptr(), id.as_mut_ptr().cast(), &mut size, none, 0)
+        };
+        anyhow::ensure!(done == 0, "the system does not say when it started");
+        id[..size].to_vec()
+    };
+    let text = String::from_utf8_lossy(&id);
+    Ok(text.trim_matches(['\0', '\n']).to_owned())
 }

@@ -1,6 +1,6 @@
 //! Starts jobs, and stops them.
 
-use super::processes::{boot, is_in_session, Family};
+use super::processes;
 use super::*;
 use anyhow::bail;
 use std::ffi::{CString, OsStr, OsString};
@@ -60,7 +60,7 @@ pub(super) fn start(
             return Err(error);
         }
     };
-    // The runner and the command hold it now.
+    // The runner holds it now.
     drop(lock);
     let (since, limit) = (Instant::now(), order.says_ready.unwrap_or(LOGIN));
     loop {
@@ -75,7 +75,7 @@ pub(super) fn start(
                 cancel(&dir)?;
             }
             io::copy(&mut File::open(dir.file("log"))?, errors)?;
-            let code = dir.outcome().map_or(1, |outcome| outcome.code);
+            let code = dir.outcome()?.map_or(1, |outcome| outcome.code);
             dir.remove()?;
             let limit = limit.as_secs();
             ensure!(
@@ -158,16 +158,19 @@ fn fill(dir: &Dir, order: &Order) -> Result<File> {
 }
 
 fn spawn_runner(me: &Me, order: &Order, dir: &Dir, lock: &File) -> Result<Child> {
-    let mut runner = Command::new(&me[0]);
-    runner.args(&me[1..]).arg("runner").arg(&dir.0);
-    runner.env(COMMAND, encoded(&order.command));
-    if order.says_ready.is_none() {
-        runner.arg("login");
-    }
-    runner.current_dir(match &order.directory {
+    let directory = match &order.directory {
         Some(directory) => directory.clone(),
         None => home()?,
-    });
+    };
+    let lock = lock.as_raw_fd();
+    let mut runner = Command::new(&me[0]);
+    runner.args(&me[1..]).arg("runner").arg(&dir.0);
+    runner.arg(lock.to_string()).current_dir(&directory);
+    if order.says_ready.is_none() {
+        // What people run when they log in can go elsewhere.
+        runner.arg(directory);
+    }
+    runner.env(COMMAND, encoded(&order.command));
     let log = OpenOptions::new().append(true).open(dir.file("log"))?;
     runner.stdout(log.try_clone()?).stderr(log);
     runner.stdin(if order.takes_input {
@@ -175,20 +178,25 @@ fn spawn_runner(me: &Me, order: &Order, dir: &Dir, lock: &File) -> Result<Child>
     } else {
         Stdio::null()
     });
-    let lock = lock.as_raw_fd();
     // SAFETY: these functions may be called between `fork` and `exec`.
     unsafe {
         runner.pre_exec(move || {
             // The end of this login is none of its business.
             libc::setsid();
-            // It keeps the lock, and so does what it starts.
-            match libc::fcntl(lock, libc::F_SETFD, 0) {
-                -1 => Err(io::Error::last_os_error()),
-                _ => Ok(()),
-            }
+            inherit(lock, true)
         })
     };
     runner.spawn().context("start the job")
+}
+
+/// Whether what this process becomes, and what it starts, has the descriptor as well.
+fn inherit(descriptor: libc::c_int, does: bool) -> io::Result<()> {
+    let flags = if does { 0 } else { libc::FD_CLOEXEC };
+    // SAFETY: this takes any number.
+    match unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// The pipe on which this runner hears that it is to stop.
@@ -216,9 +224,12 @@ struct Course {
     is_over: bool,
 }
 
-/// What the job's own process does, in the directory that the command is to run in.
-pub(super) fn runner(me: &Me, dir: &Path, with_login: bool) -> Result<()> {
+/// What the job's own process does, which has inherited the `lock`. With a `directory`, the
+/// command runs there, in the environment of a login. Otherwise it runs right here.
+pub(super) fn runner(me: &Me, dir: &Path, lock: &str, directory: Option<&OsStr>) -> Result<()> {
     let dir = Dir(dir.to_owned());
+    // As long as this process is there, and no longer.
+    inherit(lock.parse()?, false).context("keep the lock")?;
     let command = std::env::var_os(COMMAND).context("there is no command")?;
     let command = decoded(command.as_bytes())?;
     let mut control = OpenOptions::new();
@@ -230,16 +241,26 @@ pub(super) fn runner(me: &Me, dir: &Path, with_login: bool) -> Result<()> {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
-    let mut child = if with_login {
-        in_login(me, &command)
-    } else {
-        let mut child = Command::new(&command[0]);
-        child.args(&command[1..]);
-        child
+    // SAFETY: this has no conditions.
+    let session = unsafe { libc::getpid() };
+    let boot = processes::boot()?;
+    replace(&dir.file("session.json"), &Session { boot, id: session })?;
+    // If this does not work here, better no job than one that nobody can stop.
+    processes::members(session)?;
+    let mut child = match directory {
+        Some(directory) => in_login(me, directory, &command),
+        None => {
+            let mut child = Command::new(&command[0]);
+            child.args(&command[1..]);
+            child
+        }
     };
     child.env_remove(COMMAND);
     child.env(STATUS, dir.file("status.json"));
     child.env(READY, dir.file("ready"));
+    // A command that signals its own group, as many scripts do at the end, does not mean
+    // this process. And one that leads a group cannot leave the session.
+    child.process_group(0);
     // SAFETY: `signal` may be called between `fork` and `exec`.
     unsafe {
         child.pre_exec(|| {
@@ -249,20 +270,6 @@ pub(super) fn runner(me: &Me, dir: &Path, with_login: bool) -> Result<()> {
         })
     };
     let mut child = child.spawn().context("start the command")?;
-    // SAFETY: this has no conditions.
-    let session = unsafe { libc::getpid() };
-    if let Some(command) = Process::of(child.id() as libc::pid_t) {
-        let boot = boot();
-        // Only `cancel_without_runner` misses it.
-        let _ = replace(
-            &dir.file("processes.json"),
-            &Processes {
-                boot,
-                session,
-                command,
-            },
-        );
-    }
 
     let shared = Arc::new((Mutex::new(Course::default()), Condvar::new()));
     let hears = shared.clone();
@@ -276,7 +283,7 @@ pub(super) fn runner(me: &Me, dir: &Path, with_login: bool) -> Result<()> {
     let (course, changed) = &*shared;
     let mut pause = Duration::from_millis(100);
     let mut course = course.lock().unwrap();
-    while !course.was_told && is_in_session(session) {
+    while !course.was_told && is_there(session) {
         course = changed.wait_timeout(course, pause).unwrap().0;
         pause = (pause * 2).min(Duration::from_secs(2));
     }
@@ -307,7 +314,7 @@ pub(super) fn runner(me: &Me, dir: &Path, with_login: bool) -> Result<()> {
 }
 
 /// The command as it runs in the environment that people find when they log in.
-fn in_login(me: &Me, command: &[OsString]) -> Command {
+fn in_login(me: &Me, directory: &OsStr, command: &[OsString]) -> Command {
     let shell = std::env::var_os("SHELL").filter(|shell| Path::new(shell).is_absolute());
     let shell = shell.unwrap_or_else(|| "/bin/sh".into());
     let mut line = OsString::from("exec");
@@ -317,7 +324,7 @@ fn in_login(me: &Me, command: &[OsString]) -> Command {
     }
     // Every shell has other ideas of what is special in the words of a command.
     line.push(" exec ");
-    line.push(encoded(command));
+    line.push(encoded(&[&[directory.to_owned()], command].concat()));
     // All shells take this for a login. Not all allow `-l` beside `-c`.
     let mut name = OsString::from("-");
     name.push(Path::new(&shell).file_name().unwrap_or(&shell));
@@ -336,38 +343,57 @@ fn stop((course, changed): &(Mutex<Course>, Condvar), session: libc::pid_t, is_c
         course.was_told = true;
         course.was_cancelled |= is_cancelled;
     }
-    end(&mut Family::of(session), None);
+    end(session, None);
     course.lock().unwrap().is_over = true;
     changed.notify_all();
 }
 
+/// Whether anything of the job is there but its runner. If that cannot be told now, there may
+/// be.
+fn is_there(session: libc::pid_t) -> bool {
+    processes::members(session).map_or(true, |members| !members.is_empty())
+}
+
 /// Tell all of them to end, and kill those that do not. Nothing ends one that waits for a
 /// disk that does not answer, so this can take longer than the `limit`, and returns false.
-fn end(family: &mut Family, limit: Option<Duration>) -> bool {
+fn end(session: libc::pid_t, limit: Option<Duration>) -> bool {
     let since = Instant::now();
-    family.signal(libc::SIGTERM);
-    while family.is_there() {
+    let mut were_told = false;
+    while is_there(session) {
         if since.elapsed() > PATIENCE {
-            family.signal(libc::SIGKILL);
+            let _ = processes::signal(session, libc::SIGKILL);
+        } else if !were_told {
+            were_told = processes::signal(session, libc::SIGTERM).is_ok();
         }
         if limit.is_some_and(|limit| since.elapsed() > limit) {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     true
 }
 
 /// Returns once the job has ended. False if it had before.
 pub(super) fn cancel(dir: &Dir) -> Result<bool> {
-    dir.is_ours()?;
-    if !dir.is_running() {
-        return Ok(false);
-    }
     let since = Instant::now();
-    let mut was_told = false;
-    while dir.is_running() {
+    let (mut did_run, mut was_told) = (false, false);
+    while dir.is_ours_and_runs()? {
+        did_run = true;
         ensure!(since.elapsed() < 3 * PATIENCE, "the job does not stop");
+        if !dir.is_held()? {
+            // The runner was killed, but something that it has started still runs.
+            if let Some(session) = dir.left()? {
+                ensure!(end(session, Some(2 * PATIENCE)), "the job does not stop");
+                let outcome = Outcome {
+                    code: TOLD_TO_END,
+                    cancelled: true,
+                    ended: now(),
+                };
+                let outcome = serde_json::to_vec(&outcome)?;
+                replace_with(&dir.file("result.json"), &outcome, true)?;
+            }
+            continue;
+        }
         let mut control = OpenOptions::new();
         let control = control.write(true).custom_flags(libc::O_NONBLOCK);
         match control.open(dir.file("control")) {
@@ -376,40 +402,19 @@ pub(super) fn cancel(dir: &Dir) -> Result<bool> {
                 control.write_all(&[CANCELLED])?;
                 was_told = true;
             }
-            // Nobody listens. That is so for a moment at the beginning and at the end, too.
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                if since.elapsed() > Duration::from_secs(1) || dir.processes().is_some() {
-                    cancel_without_runner(dir)?;
-                }
-            }
+            // It has just begun, or is about to end. Nobody listens then.
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
             Err(error) => return Err(error).context("reach the job"),
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(true)
+    Ok(did_run)
 }
 
-/// The runner was killed, but something that it has started still runs.
-fn cancel_without_runner(dir: &Dir) -> Result<()> {
-    let Some(processes) = dir.processes() else {
-        bail!("the job's own process was killed, and its command is gone as well. Something that this has started still runs, but nothing tells what");
-    };
-    let is_over = end(&mut Family::of(processes.session), Some(2 * PATIENCE));
-    ensure!(is_over, "the job does not stop");
-    let outcome = Outcome {
-        code: TOLD_TO_END,
-        cancelled: true,
-        ended: now(),
-    };
-    replace_with(
-        &dir.file("result.json"),
-        &serde_json::to_vec(&outcome)?,
-        true,
-    )
-}
-
-/// Become `command`, in the environment of a login. [`start`] waits until this does run.
-pub(super) fn exec(command: &[OsString]) -> Result<std::convert::Infallible> {
+/// Become what these `words` say: a directory, and the command to run there. This is in the
+/// environment of a login. [`start`] waits until the command runs.
+pub(super) fn exec(words: &[OsString]) -> Result<std::convert::Infallible> {
+    let (directory, command) = words.split_first().context("there is no directory")?;
     let name = command.first().context("there is no command to run")?;
     let ready = std::env::var_os(READY).map(PathBuf::from);
     let mut ready = ready.context("this was not started as a job")?;
@@ -418,10 +423,15 @@ pub(super) fn exec(command: &[OsString]) -> Result<std::convert::Infallible> {
     // SAFETY: the descriptor is open.
     unsafe { libc::flock(new.as_raw_fd(), libc::LOCK_EX) };
     fs::rename(ready.with_extension("new"), &ready)?;
-    let error = Command::new(name)
-        .args(&command[1..])
-        .env_remove(READY)
-        .exec();
+    let there = std::env::set_current_dir(directory);
+    let error = match there {
+        Err(error) => error,
+        Ok(()) => Command::new(name)
+            .args(&command[1..])
+            .env("PWD", directory)
+            .env_remove(READY)
+            .exec(),
+    };
     ready.set_extension("not");
     File::create(ready)?;
     let name = name.to_string_lossy();

@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{BufRead as _, Read as _};
 use std::process::{Child, Command, Stdio};
 
 /// The exit status of a server that does not have the program yet.
@@ -85,13 +85,13 @@ pub(crate) struct Front<'a> {
 
 impl Front<'_> {
     pub(crate) fn main(&self, what: &What) -> Result<i32> {
-        unless_gone(match what {
-            What::List(list) => self.list(list),
-            What::Log { follow, job } => self.log(job, *follow),
+        match what {
+            What::List(list) => unless_gone(self.list(list)),
+            What::Log { follow, job } => unless_gone(self.log(job, *follow)),
             What::Wait { job } => self.wait(job),
             What::Cancel { job } => self.simple("cancel", job),
             What::Remove { job } => self.simple("remove", job),
-        })
+        }
     }
 
     /// Something for the user that is not the answer. That it cannot be written changes
@@ -180,25 +180,21 @@ impl Front<'_> {
 
     fn entries(&self, server: &str, silent: bool) -> Result<Vec<Entry>> {
         ensure!(is_server(server), "this is no name of a server");
-        let (code, output) = self.ask((server, silent), &["list".into()], |mut command| {
-            let errors = if silent {
-                Stdio::piped()
-            } else {
-                Stdio::inherit()
-            };
-            let output = command.stderr(errors).output()?;
-            Ok((output.status.code(), output))
+        let mut output = Vec::new();
+        let (code, answer) = self.ask((server, silent), &["list".into()], |command| {
+            output.clear();
+            Answer::read(command, silent, false, &mut |some| {
+                output.extend(some);
+                Ok(())
+            })
         })?;
         if code == Some(NEVER) {
             return Ok(Vec::new());
         }
-        if code != Some(0) {
-            let errors = String::from_utf8_lossy(&output.stderr);
-            let last = errors.lines().rfind(|line| !line.trim().is_empty());
-            bail!("{}", last.unwrap_or("no answer").trim());
+        if code != Some(0) || !answer.came {
+            bail!("{}", answer.errors.last().map_or("no answer", |last| last));
         }
-        let answer = answer_in(&output.stdout).context("no answer")?;
-        let text = String::from_utf8_lossy(answer);
+        let text = String::from_utf8_lossy(&output);
         let entries = text.lines().map(serde_json::from_str);
         let mut entries: Vec<Entry> = entries.collect::<Result<_, _>>().context("no list")?;
         entries.sort_by_key(|entry| entry.age);
@@ -208,59 +204,46 @@ impl Front<'_> {
     fn simple(&self, what: &str, job: &Which) -> Result<i32> {
         let (server, id) = job.parts()?;
         let args = [what.into(), id.into()];
-        let (code, ()) = self.ask((server, false), &args, |mut command| {
-            let status = command.stdout(Stdio::null()).status()?;
-            Ok((status.code(), ()))
+        let (code, answer) = self.ask((server, false), &args, |command| {
+            Answer::read(command, false, false, &mut |_| Ok(()))
         })?;
-        match code {
-            Some(0) => Ok(0),
-            Some(NEVER) => bail!("there are no jobs on {server}"),
-            Some(NO_CONNECTION) => bail!("no connection to {server}"),
-            _ => Ok(1),
-        }
+        answer.check(server, code)?;
+        Ok(i32::from(code != Some(0)))
     }
 
     /// Ask for an answer that takes long, and give what comes to `take`. It goes on after
-    /// the connection was lost, with other `args`. False if the server has said why there
-    /// is no answer.
+    /// the connection was lost, with other `args`. If it `prints`, it ends once nobody reads
+    /// that. False if the server has said why there is no answer.
     fn long(
         &self,
         server: &str,
+        prints: bool,
         mut args: impl FnMut() -> Vec<OsString>,
         mut take: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
-        let mut has_answered = false;
+        let (mut has_answered, mut said) = (false, String::new());
         loop {
-            let (code, errors) = self.ask((server, false), &args(), |mut command| {
+            let (code, answer) = self.ask((server, false), &args(), |command| {
                 // That there is no connection is no news once this goes on by itself.
-                let errors = match has_answered {
-                    true => Stdio::piped(),
-                    false => Stdio::inherit(),
-                };
-                let child = command.stdout(Stdio::piped()).stderr(errors).spawn()?;
-                let mut child = Stopped(child);
-                has_answered |= child.read(&mut take)?;
-                let mut errors = String::new();
-                if let Some(mut said) = child.0.stderr.take() {
-                    let _ = said.read_to_string(&mut errors);
-                }
-                Ok((child.0.wait()?.code(), errors))
+                Answer::read(command, has_answered, prints, &mut take)
             })?;
-            match code {
-                Some(0) => return Ok(true),
-                Some(NEVER) => bail!("there are no jobs on {server}"),
-                Some(NO_CONNECTION) if has_answered => {
-                    self.say(&format!("no connection to {server}; trying again"));
-                    std::thread::sleep(AGAIN);
+            if code == Some(NO_CONNECTION) && (has_answered || answer.came) {
+                if answer.came {
+                    (has_answered, said) = (true, String::new());
                 }
-                Some(NO_CONNECTION) => bail!("no connection to {server}"),
-                _ => {
-                    for error in errors.lines() {
-                        self.say(error);
-                    }
-                    return Ok(false);
+                let why = answer.errors.last().map_or("no connection", |last| last);
+                if said != why {
+                    self.say(&format!("{server}: {why}; trying again"));
+                    said = why.to_owned();
                 }
+                std::thread::sleep(AGAIN);
+                continue;
             }
+            for error in &answer.errors {
+                self.say(error);
+            }
+            answer.check(server, code)?;
+            return Ok(code == Some(0));
         }
     }
 
@@ -269,7 +252,7 @@ impl Front<'_> {
         let shown = std::cell::Cell::new(0u64);
         let what = if follow { "follow" } else { "log" };
         let args = || vec![what.into(), id.into(), shown.get().to_string().into()];
-        let is_all = self.long(server, args, |some| {
+        let is_all = self.long(server, true, args, |some| {
             let mut out = io::stdout().lock();
             out.write_all(some)?;
             out.flush()?;
@@ -286,7 +269,7 @@ impl Front<'_> {
             answer.borrow_mut().clear();
             vec!["wait".into(), id.into()]
         };
-        let is_all = self.long(server, args, |some| {
+        let is_all = self.long(server, false, args, |some| {
             answer.borrow_mut().extend(some);
             Ok(())
         })?;
@@ -399,7 +382,7 @@ fn describe(entry: &Entry) -> (String, String) {
         ),
         State::Unknown => match &entry.elsewhere {
             Some(host) => format!("ask {}, where it began {} ago", plain(host), ago(entry.age)),
-            None => "a newer version has started it".into(),
+            None => "nothing here can read it".into(),
         },
         _ => format!("{} ago", ago(entry.ended.unwrap_or(0))),
     };
@@ -416,16 +399,51 @@ impl Drop for Stopped {
     }
 }
 
-impl Stopped {
-    /// Give what comes to `take`. Returns whether that was an answer.
-    fn read(&mut self, take: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
-        let mut output = self.0.stdout.take().context("no output")?;
+/// What came of asking a server, besides the answer itself.
+#[derive(Default)]
+struct Answer {
+    /// There was one, even if it did not come to its end.
+    came: bool,
+    /// The lines of its errors, if the user has not seen them.
+    errors: Vec<String>,
+}
+
+impl Answer {
+    /// Run `command` and give its answer to `take`. Also returns its exit status. If this
+    /// `prints` what comes, it fails once nobody reads that.
+    fn read(
+        mut command: Command,
+        keeps_errors: bool,
+        prints: bool,
+        take: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(Option<i32>, Self)> {
+        let errors = match keeps_errors {
+            true => Stdio::piped(),
+            false => Stdio::inherit(),
+        };
+        let mut child = Stopped(command.stdout(Stdio::piped()).stderr(errors).spawn()?);
+        let (send, said) = std::sync::mpsc::channel();
+        if let Some(errors) = child.0.stderr.take() {
+            // Nothing waits until somebody has read them.
+            std::thread::spawn(move || {
+                for line in io::BufReader::new(errors)
+                    .split(b'\n')
+                    .map_while(Result::ok)
+                {
+                    let line = String::from_utf8_lossy(&line).trim().to_owned();
+                    if !line.is_empty() && send.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut output = child.0.stdout.take().context("no output")?;
         let (mut some, mut before) = (vec![0; 1 << 16], Some(Vec::new()));
         loop {
-            wait_for_more(&output)?;
+            wait_for_more(&output, prints)?;
             let read = output.read(&mut some)?;
             if read == 0 {
-                return Ok(before.is_none());
+                break;
             }
             let Some(greeting) = &mut before else {
                 take(&some[..read])?;
@@ -437,18 +455,37 @@ impl Stopped {
                 before = None;
             }
         }
+        let code = child.0.wait()?.code();
+        // A connection that ssh leaves for others can keep them open for hours.
+        let errors = || said.recv_timeout(Duration::from_millis(200)).ok();
+        let answer = Self {
+            came: before.is_none(),
+            errors: std::iter::from_fn(errors).collect(),
+        };
+        Ok((code, answer))
+    }
+
+    /// Fails if that is not what the server itself has said.
+    fn check(&self, server: &str, code: Option<i32>) -> Result<()> {
+        match code {
+            Some(NEVER) => bail!("there are no jobs on {server}"),
+            Some(NO_CONNECTION) => bail!("no connection to {server}"),
+            Some(0) if !self.came => bail!("{server} does not answer"),
+            _ => Ok(()),
+        }
     }
 }
 
-/// Returns once there is something to read from `output`, or fails once nobody reads what
-/// this process writes. A command that says nothing for hours would not tell.
-fn wait_for_more(output: &impl AsRawFd) -> Result<()> {
+/// Returns once there is something to read from `output`. If this `prints` that, it fails
+/// once nobody reads it. A command that says nothing for hours would not tell.
+fn wait_for_more(output: &impl AsRawFd, prints: bool) -> Result<()> {
     let poll = |fd, events| libc::pollfd {
         fd,
         events,
         revents: 0,
     };
-    let own = libc::STDOUT_FILENO;
+    // One below 0 stands for nothing.
+    let own = if prints { libc::STDOUT_FILENO } else { -1 };
     let mut both = [poll(output.as_raw_fd(), libc::POLLIN), poll(own, 0)];
     loop {
         // SAFETY: there are two of these, and they live throughout the call.
@@ -509,9 +546,9 @@ pub(crate) fn start(
 ) -> Result<Started> {
     remember(server, false)?;
     let started = Started::new(ask()?);
-    if started.was_reached {
-        remember(server, true)?;
-    }
+    // Whoever looked meanwhile may have found no job there yet, and forgotten the server. If
+    // this fails, that did not happen, most likely, and the user needs the name of the job.
+    let _ = remember(server, started.was_reached);
     Ok(started)
 }
 

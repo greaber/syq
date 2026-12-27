@@ -260,9 +260,10 @@ fn cancelling_stops_all_that_the_command_has_started() {
     let job = lab.run(
         "sleep 60 & echo $! > child
         perl -e 'setpgrp; exec \"sleep\", 60' & echo $! > other
+        perl -MPOSIX=setsid -e 'setsid; exec \"sleep\", 60' & echo $! > daemon
         echo $$ > parent; wait",
     );
-    lab.has_begun(&["child", "other", "parent"]);
+    lab.has_begun(&["child", "other", "daemon", "parent"]);
     assert_eq!(lab.state(&job), "running");
     let output = lab.output(&["remove", &job]);
     assert!(text(&output.stderr).contains("still runs"), "{output:?}");
@@ -271,9 +272,39 @@ fn cancelling_stops_all_that_the_command_has_started() {
     for file in ["one/parent", "one/child", "one/other"] {
         assert!(!is_alive(&lab.path(file)), "{file}");
     }
+    assert!(is_alive(&lab.path("one/daemon")));
+    lab.signal("daemon", libc::SIGKILL);
     // Whoever does it again gets what they want.
     lab.job(&["cancel", &job]);
     assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
+}
+
+/// Many scripts end with that. They mean what they have started, and not the job itself.
+#[test]
+fn a_command_can_kill_its_own_group() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run("trap 'kill 0' EXIT; sleep 60 & echo $! > child; exit 0");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(128 + 15));
+    assert!(!is_alive(&lab.path("one/child")));
+    let job = lab.run("trap '' TERM; kill 0; exit 0");
+    assert_eq!(lab.output(&["wait", &job]).status.code(), Some(0));
+}
+
+/// Whatever people run when they log in.
+#[test]
+fn a_command_runs_where_it_is_to() {
+    let lab = Lab::new(&["one"]);
+    for name in ["one/here", "one/elsewhere"] {
+        std::fs::create_dir(lab.path(name)).unwrap();
+    }
+    std::fs::write(lab.path("one/.profile"), "cd \"$HOME/elsewhere\"\n").unwrap();
+    for (options, place) in [(&["-C", "here"][..], "one/here"), (&[], "one")] {
+        let command = ["one", "--", "sh", "-c", "pwd; echo $PWD"];
+        let job = lab.job(&[&["run"], options, &command].concat());
+        lab.job(&["wait", &job]);
+        let place = lab.path(place).display().to_string();
+        assert_eq!(lab.job(&["log", &job]), format!("{place}\n{place}"));
+    }
 }
 
 /// Many tidy up then, and end as if all was well.
@@ -324,6 +355,24 @@ fn a_job_whose_own_process_was_killed_is_seen_and_stopped() {
     lab.signal("runner", libc::SIGKILL);
     lab.until("it was killed", || !is_alive(&lab.path("one/runner")));
     assert_eq!(lab.state(&job), "running");
+    lab.job(&["cancel", &job]);
+    assert_eq!(lab.state(&job), "cancelled");
+    assert!(!is_alive(&lab.path("one/it")));
+
+    // Neither what its command has left behind, nor that this knows nothing of the job, hides
+    // it. The name is cut in the middle of a letter.
+    let job = lab.run(
+        "perl -e 'use POSIX; $0 = \"12345678901234\\xc3\\xa9\";
+            POSIX::close($_) for 3..99; sleep 60' & echo $! > it; echo $PPID > runner",
+    );
+    lab.has_begun(&["runner", "it"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(lab.state(&job), "running");
+    lab.signal("runner", libc::SIGKILL);
+    lab.until("it was killed", || !is_alive(&lab.path("one/runner")));
+    assert_eq!(lab.state(&job), "running");
+    let output = lab.output(&["remove", &job]);
+    assert!(text(&output.stderr).contains("still runs"), "{output:?}");
     lab.job(&["cancel", &job]);
     assert_eq!(lab.state(&job), "cancelled");
     assert!(!is_alive(&lab.path("one/it")));
@@ -499,6 +548,38 @@ fn whoever_stops_reading_causes_no_error() {
         (output.status.code(), text(&output.stderr)),
         (Some(0), String::new())
     );
+}
+
+/// That nobody reads what it prints, which is nothing, says nothing about the job.
+#[test]
+fn waiting_goes_on_if_nobody_reads() {
+    let lab = Lab::new(&["one"]);
+    let job = lab.run("sleep 1; exit 9");
+    let mut wait = lab.command(&["wait", &job]);
+    let mut wait = wait.stdout(Stdio::piped()).spawn().unwrap();
+    drop(wait.stdout.take());
+    assert_eq!(wait.wait().unwrap().code(), Some(9));
+}
+
+/// Such as one that only allows other commands, or a menu.
+#[test]
+fn a_server_that_only_greets_is_no_success() {
+    let lab = Lab::new(&["one"]);
+    let ssh = "#!/bin/sh\necho Welcome, and goodbye\n";
+    let mut write = Command::new("/bin/sh");
+    write.args(["-c", "printf %s \"$1\" > \"$2\"", "sh", ssh]);
+    assert!(write.arg(lab.path("bin/ssh")).status().unwrap().success());
+    for args in [
+        &["cancel", "one:aaaaa"][..],
+        &["remove", "one:aaaaa"],
+        &["log", "one:aaaaa"],
+        &["wait", "one:aaaaa"],
+        &["list", "one"],
+        &["run", "one", "--", "true"],
+    ] {
+        let output = lab.output(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    }
 }
 
 /// Not even if the job says nothing more for an hour.

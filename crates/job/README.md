@@ -13,7 +13,8 @@ job cancel hosta:9v4x2
 ```
 
 A server needs nothing but SSH. The first job copies this one program to
-`~/.local/lib/job` there. While a job runs, so does one small process for it, and
+`~/.local/lib/job` there, and so does the first one after an update. You can
+delete older ones there. While a job runs, so does one small process for it, and
 its files are in `~/.local/state/jobs`. When it ends, only the files stay, for 14
 days. No daemon runs and no port is open.
 

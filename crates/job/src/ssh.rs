@@ -187,11 +187,9 @@ impl Servers for Ssh {
         let (size, version) = (file.metadata()?.len(), &program.version);
         // Others may do the same now. None of them ever finds half of it, and neither does
         // anybody if the connection is lost, which ends `cat` like the end of the file.
-        // What nobody has installed for a month goes. If it is still used, it comes back.
         let script = format!(
             r#"umask 077;
             all="$HOME/.local/lib/job"; mkdir -p "$all/{version}" || exit 1;
-            find "$all" -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec rm -rf {{}} +;
             new=$(mktemp "$all/{version}/.new-XXXXXX") || exit 1;
             cat > "$new" && [ "$(($(wc -c < "$new")))" -eq {size} ] &&
             chmod 700 "$new" && mv -f "$new" "$all/{version}/job" && exit 0;
