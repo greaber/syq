@@ -55,12 +55,12 @@ struct ChosenFile {
 
 impl Offer<'_> {
     /// From the entries of the names' directories, and of the others with the
-    /// source that each is in. `room` is what the request can still take without a
+    /// source that each is in and where it goes. `room` is what the request can still take without a
     /// further round trip.
     pub(super) fn choose(
         &self,
         entries: &[&Entry],
-        others: &[(usize, &Entry)],
+        (others, targets): (&[(usize, &Entry)], &[PathBytes]),
         room: usize,
     ) -> Option<Chosen> {
         let mut directories = self.directories(entries);
@@ -96,13 +96,14 @@ impl Offer<'_> {
             .filter(|(_, (_, entry))| self.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         // Blocks of a larger one are compared, and a syq sidecar gets a warning.
-        let can_go = |entry: &Entry| {
-            entry.size <= largest && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
+        let can_go = |(index, (_, entry)): &(usize, &(usize, &Entry))| {
+            let name = split_name(&targets[*index]).1;
+            entry.size <= largest && !is_partial_name(OsStr::from_bytes(name))
         };
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
-        let is_all = files.iter().all(|(_, (_, entry))| can_go(entry));
+        let is_all = files.iter().all(can_go);
         let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
@@ -110,7 +111,7 @@ impl Offer<'_> {
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
-        for (index, (source, entry)) in files.into_iter().filter(|(_, (_, it))| can_go(it)) {
+        for (index, (source, entry)) in files.into_iter().filter(can_go) {
             taken = taken.saturating_add(entry.size + each);
             if taken > bytes || chosen.len() == FILES {
                 // Workers send them, or some of them, after the plan.

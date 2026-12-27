@@ -466,6 +466,10 @@ fn any_sources_and_destination_take_one_request() {
         ("tree", "cp --as-existing", "D/there"),
         ("tree", "cp --as", "D/new"),
         ("tree", "cp --as", "D/there"),
+        ("tree", "cp --as", "D/empty"),
+        ("tree", "cp --as-existing", "D/empty"),
+        ("tree more", "cp --into", "D/empty"),
+        ("one", "rsync -a", "D/empty"),
         ("tree", "cp --as", "missing/deeper/new"),
         ("tree one", "cp --into", "D"),
         ("one two tree more", "cp --into", "D"),
@@ -482,6 +486,7 @@ fn any_sources_and_destination_take_one_request() {
             for path in ["other", "old", "there/other", "there/a"] {
                 change(&t, &format!("{base}/D/{path}"), b"older", 1_500_000_000);
             }
+            fs::create_dir(t.path(&format!("{base}/D/empty"))).unwrap();
             change(&t, "src/one", &prng(100, 70), 1_600_000_000);
             change(&t, "src/tree/sub/b", &prng(100, 73), 1_600_000_000);
             times(1_600_000_000);

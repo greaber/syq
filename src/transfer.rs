@@ -4395,6 +4395,7 @@ fn run_transfer(
     let uploads_whole = opts.dst_remote
         && !opts.src_remote
         && !opts.restricted_receiver
+        && srcs.len() <= foreseen::ENTRIES
         && !opts.dry_run
         && !opts.existing
         && opts.takes_whole_sources()
@@ -5621,7 +5622,8 @@ fn run_transfer(
         let several = srcs.len() > 1;
         let is_directory = |root: &RegisteredSourceRoot| root.directory_mode.is_some();
         // What one source holds has no name of its own.
-        if several && srcs.iter().any(Location::copies_contents)
+        let is_unnamed = |it: &Location| it.copies_contents() || it.basename().is_empty();
+        if several && srcs.iter().any(is_unnamed)
             || !opts.recursive && roots.iter().any(is_directory)
             || !opts.takes_whole_sources()
             || check_native_sources(&args, srcs, roots).is_err()
@@ -5813,10 +5815,14 @@ fn run_transfer(
                     names.settle(&operator_dst_root, is_root);
                 }
                 let created = match prepared.selected.as_ref().map(|s| &s.created) {
-                    Some(Some(Ok(created))) => Some(&created.entry),
+                    Some(Some(Ok(created))) if created.created => Some(&created.entry),
                     _ => None,
                 };
-                if found.is_none() && created.is_none() && done.is_some() {
+                // An empty directory with an exact name is looked up in the one it is in.
+                let filesystem = prepared.selected.as_ref().map(|s| s.filesystem.as_ref());
+                let filesystem = filesystem.flatten().and_then(Option::as_ref);
+                let is_empty = || filesystem.is_some_and(|it| it.empty == Some(true));
+                if created.is_none() && done.is_some() && (found.is_none() || is_empty()) {
                     root_before.clone_from(&prepared.entry);
                 }
                 if let (Some(names), Some(told), Some(done), Some(sent)) =
@@ -6109,7 +6115,7 @@ fn run_transfer(
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory. An
     // empty one that something went to ahead needs no other look, either.
-    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
+    let mut new_root = root_before.filter(|entry| entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
@@ -7527,7 +7533,7 @@ fn run_transfer(
         selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
-        root_is_held: new_root.is_some(),
+        root_is_held: dst_is_dir && new_root.is_some(),
         new_root,
         buffer: if defer_destination_mutations {
             Some(Vec::new())
@@ -7830,8 +7836,14 @@ fn run_transfer(
             }
         }
     }
+    // The replay can have widened directories, which are restored at the end.
+    if let Some(error) = route_error.take() {
+        scan_err.get_or_insert(error);
+    }
     if transport_setup.get().is_none() && !needs_no_route(&st, &scan_err) {
-        settle_route()?;
+        if let Err(error) = settle_route() {
+            scan_err.get_or_insert(error);
+        }
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     if debug() {

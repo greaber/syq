@@ -2880,8 +2880,9 @@ impl PlannedNames {
     /// Name what is meant once it is known whether the `root` is the directory
     /// that the copy writes into.
     pub(crate) fn settle(&mut self, root: &PathBytes, is_root: bool) {
-        if std::mem::take(&mut self.or_root) && !is_root {
-            self.others = vec![root.clone()];
+        let is_file = std::mem::take(&mut self.or_root) && !is_root;
+        if let ([only], true) = (&mut self.others[..], is_file) {
+            only.clone_from(root);
         }
     }
 
