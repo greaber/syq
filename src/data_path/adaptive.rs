@@ -270,14 +270,16 @@ fn worth_trying(held: bool, blocked: Duration, elapsed: Duration, rate: f64, cei
     held && blocked >= elapsed / 3 && rate > 0. && rate * 1.2 < ceiling as f64
 }
 
-fn verdict(udp: f64, bytes: u64, elapsed: Duration, blocked: Duration) -> u32 {
+fn verdict(udp: f64, bytes: u64, writing: Duration, blocked: Duration, total: Duration) -> u32 {
     if bytes < 65536 {
         return CHANGE;
     }
-    let tcp = bytes as f64 / elapsed.as_secs_f64();
+    // The final drain counts towards delivery time. No writes can block
+    // during the drain, so judge writer backpressure only while sending.
+    let tcp = bytes as f64 / total.as_secs_f64();
     if tcp > udp * 1.2 {
         KEEP
-    } else if blocked >= elapsed / 3 && tcp * 1.2 < udp {
+    } else if blocked >= writing / 3 && tcp * 1.2 < udp {
         UDP_WON
     } else {
         CHANGE
@@ -375,7 +377,7 @@ impl Sender {
                 let result = match test {
                     Some("tcp") => KEEP,
                     Some(_) => UDP_WON,
-                    None => verdict(udp, self.bytes, self.since.elapsed(), self.blocked),
+                    None => verdict(udp, self.bytes, elapsed, self.blocked, self.since.elapsed()),
                 };
                 marker(&mut self.spare.tcp.output, result)?;
                 if result != CHANGE {
@@ -529,12 +531,22 @@ mod tests {
     #[test]
     fn sparse_or_idle_tcp_trials_leave_no_preference() {
         let span = Duration::from_secs(8);
-        let decide = |bytes, blocked| verdict(100_000., bytes, span, blocked);
+        let decide = |bytes, blocked| verdict(100_000., bytes, span, blocked, span);
         assert_eq!(decide(32_768, span), CHANGE);
         assert_eq!(decide(200_000, Duration::ZERO), CHANGE);
         assert_eq!(decide(750_000, span), CHANGE);
         assert_eq!(decide(200_000, span), UDP_WON);
         assert_eq!(decide(1_000_000, span), KEEP);
+    }
+
+    #[test]
+    fn a_slow_tcp_drain_counts_towards_rate_without_hiding_a_busy_writer() {
+        let writing = Duration::from_secs(2);
+        let total = Duration::from_secs(8);
+        // Accepted at 150 kB/s, delivered at 37.5 kB/s.
+        let decide = |blocked| verdict(100_000., 300_000, writing, blocked, total);
+        assert_eq!(decide(writing), UDP_WON);
+        assert_eq!(decide(Duration::ZERO), CHANGE);
     }
 
     #[test]
