@@ -209,7 +209,11 @@ impl LastListing {
             .into_iter()
             .flatten();
         let copied = followed(destination);
-        let mut around = self.directory.ancestors();
+        // It is also in those that its path leads to through symlinks.
+        let there = self.directory.ancestors().find(|it| it.exists());
+        let resolved = there.and_then(|there| there.canonicalize().ok());
+        let resolved = resolved.iter().flat_map(|resolved| resolved.ancestors());
+        let mut around = self.directory.ancestors().chain(resolved);
         // The copy can have left out what is not there.
         let left_out = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
         !destination
@@ -347,6 +351,21 @@ mod tests {
         assert_eq!(look_up("two", "elsewhere").latest_change(), None);
         look_up("two", "elsewhere").note((2, 0));
         assert_eq!(look_up("two", "elsewhere").latest_change(), Some((2, 0)));
+        // The directory above it can be reached in another way.
+        let place = cache.path().join("place");
+        std::fs::create_dir_all(place.join("inner")).unwrap();
+        std::os::unix::fs::symlink("place/inner", cache.path().join("link")).unwrap();
+        let look_up_there = |destination: &str| {
+            let (cache, destination) = (cache.path().join("link"), cache.path().join(destination));
+            LastListing::look_up_in(cache, "four".into(), vec![destination])
+        };
+        look_up_there("place").note((4, 0));
+        assert_eq!(look_up_there("syq").latest_change(), None);
+        look_up_there("syq").note((4, 0));
+        for destination in ["place", "place/inner/syq", "link"] {
+            look_up_there(destination).note((5, 0));
+        }
+        assert_eq!(look_up_there("syq").latest_change(), Some((4, 0)));
         // A link that leads somewhere else has the name, too.
         std::fs::remove_file(&memory).unwrap();
         std::os::unix::fs::symlink("nowhere", &memory).unwrap();
