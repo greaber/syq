@@ -51,7 +51,7 @@ impl Run {
         let Some(id) = started.id else {
             match started.code {
                 _ if started.is_unclear() => bail!(
-                    "the connection to {server} was lost. `{} list` shows whether the job has begun",
+                    "the connection to {server} was lost. `{} list {server}` shows whether the job has begun",
                     front.program
                 ),
                 Some(NO_CONNECTION) => bail!("no connection to {server}"),

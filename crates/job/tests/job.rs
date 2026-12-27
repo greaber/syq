@@ -287,7 +287,10 @@ fn a_job_goes_on_while_any_of_its_threads_does() {
     let script = "import ctypes, os, sys, threading, time
 if os.fork(): sys.exit()
 open('it', 'w').write(str(os.getpid()) + chr(10))
-threading.Thread(target=lambda: (time.sleep(1), os.write(1, b'last'), os._exit(0))).start()
+def work():
+    while not os.path.exists('go'): time.sleep(.05)
+    os.write(1, b'last'); os._exit(0)
+threading.Thread(target=work).start()
 ctypes.CDLL(None).syscall(60 if os.uname().machine == 'x86_64' else 93, 0)";
     let job = lab.job(&["run", "one", "--", "python3", "-c", script]);
     lab.has_begun(&["it"]);
@@ -295,6 +298,7 @@ ctypes.CDLL(None).syscall(60 if os.uname().machine == 'x86_64' else 93, 0)";
         !is_alive(&lab.path("one/it"))
     });
     assert_eq!(lab.state(&job), "running");
+    std::fs::write(lab.path("one/go"), "").unwrap();
     lab.job(&["wait", &job]);
     assert_eq!(lab.job(&["log", &job]), "last");
 }
