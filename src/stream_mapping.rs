@@ -104,7 +104,6 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 runtime.block_on(crate::s3::authorization::connect(&shared, options))?;
         }
         let args = &shared;
-        let mut sessions = Sessions::default();
         // max_callbacks identifies a client that can adapt. Even a small
         // Python pool passes its size as --stream-concurrency as well, so
         // older binaries can't open more callbacks than it can serve.
@@ -143,6 +142,13 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                     maximum.filter(|_| args.streams.concurrency.is_none()),
                 )
             });
+        let mut sessions = Sessions {
+            // Mixed uploads must stay with the ordinary files even when
+            // callbacks run one at a time. Previews never run callbacks.
+            use_mapping_directory: slots.is_some()
+                || (!manifest.paths.entries.is_empty() && !args.dry_run),
+            ..Sessions::default()
+        };
         let live = slots
             .as_ref()
             .map_or(fixed, |slots| slots.maximum)
@@ -584,6 +590,7 @@ fn open_files(live: usize, others: usize, objects: usize) -> usize {
 
 #[derive(Default)]
 struct Sessions {
+    use_mapping_directory: bool,
     object_window: usize,
     prepared: std::sync::Mutex<
         std::collections::HashMap<u64, Result<crate::s3::stream::Prepared, String>>,
@@ -854,7 +861,7 @@ impl Sessions {
                 .or(args.native.source_cwd.as_deref())
         };
         let mut location = location.clone();
-        let in_mapping = upload && payload.batched() && !stored(&location);
+        let in_mapping = upload && self.use_mapping_directory && !stored(&location);
         location.path = if in_mapping || (!upload && args.native.source_root.is_some()) {
             path.to_vec()
         } else {
