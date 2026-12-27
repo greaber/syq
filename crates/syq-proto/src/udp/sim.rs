@@ -185,13 +185,17 @@ impl Link {
         if self.reorder {
             return Some(arrival);
         }
-        let next = self.last_arrival + MILLISECOND / 100;
         self.last_arrival = if self.batch > 0 {
-            arrival.next_multiple_of(self.batch).max(next)
-        } else if self.turns > 0 && arrival > next {
-            arrival + rng.below(self.turns)
+            let together = arrival.next_multiple_of(self.batch);
+            together.max(self.last_arrival + MILLISECOND / 100)
         } else if self.turns > 0 {
-            next
+            let next = self.last_arrival + MILLISECOND / 1000;
+            let waits = if arrival > next {
+                rng.below(self.turns)
+            } else {
+                0
+            };
+            next.max(arrival + waits)
         } else {
             self.last_arrival.max(arrival)
         };
@@ -832,6 +836,8 @@ struct Shares {
     queued: f64,
     /// When each copy first seemed to be held back.
     held: Vec<Option<Time>>,
+    /// Whether packets of any copy seemed to wait for their turn.
+    turns: bool,
 }
 
 impl Crowd {
@@ -877,12 +883,14 @@ impl Crowd {
         let mut before = None;
         let mut traced = 0;
         let mut held = vec![None; copies.len()];
+        let mut turns = false;
         while now < time {
             // The receiver learns it from the sender.
             for (ends, held) in engines.iter().zip(&mut held) {
                 if held.is_none() && ends[1].is_held_back() {
                     *held = Some(now);
                 }
+                turns |= ends[0].path().takes_turns();
             }
             if trace && now >= traced {
                 traced = now + SECOND / 20;
@@ -1003,6 +1011,7 @@ impl Crowd {
             dropped: (link.overflowed - overflowed) as f64 / packets,
             queued: (link.waited - waited) / packets * 1000.0,
             held,
+            turns,
         }
     }
 }

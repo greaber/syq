@@ -37,8 +37,9 @@
 //! On busy wireless networks, packets have to wait for their turn, often for longer than
 //! a round trip takes otherwise. They pass for packets in a queue then, and those that
 //! waited arrive together, as if the link was very fast. A queue grows step by step, but there one
-//! packet suddenly takes much longer than the one before, again and again. Where that shows,
-//! more is under way (`Bunches`), and only the quickest packets tell how long the queue is.
+//! packet suddenly takes much longer than the one before, again and again (`Turns`). Where that
+//! shows, only the quickest packets tell how long the queue is, and more is under way, as also
+//! where only acknowledgements have to wait (`Bunches`).
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
@@ -125,9 +126,12 @@ const MAX_QUANTUM: u64 = 65_000;
 const PACKET: u64 = 1500;
 /// Acknowledgements come in bunches, which this time covers. Where packets wait for their turn,
 /// one takes longer than the one before by more than that, again and again. Then allow for as
-/// much as comes at once, but as in BBR for no more than arrives in `MOST_BUNCHED`.
+/// much as comes at once both ways, each for no more than arrives in `MOST_BUNCHED`, as in BBR.
 const BUNCH_TIME: Time = 5 * MILLISECOND;
 const MOST_BUNCHED: Time = 100 * MILLISECOND;
+/// Those that waited arrive together, so many times as fast as the path carries them at least,
+/// since others have their turns meanwhile.
+const TOGETHER: f64 = 5.0;
 /// Never have more than this in flight, which bounds the memory it takes:
 /// 10 Gbit/s for a fifth of a second.
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
@@ -183,7 +187,7 @@ enum Phase {
     /// Waiting to see how the packets sent between these times fared.
     Settle { began: Time, ended: Time },
     /// Keeping little in flight to see the round trip without a queue: until
-    /// then, once no more than that is. Before, it had measured this rate.
+    /// then, once no more than that is. It had measured this rate by then.
     Look {
         until: Option<Time>,
         shortest: Time,
@@ -216,8 +220,10 @@ pub(super) struct Controller {
     trip: ShortestTrip,
     rates: MaxRate,
     bunches: Bunches,
-    /// When it last showed that packets wait for their turn.
-    waited_at: Option<Time>,
+    /// Whether packets, and acknowledgements on their way back, wait for their turn, and when
+    /// that last showed.
+    turns: [Turns; 2],
+    waited_at: [Option<Time>; 2],
     /// What the path carried when it turned out to carry less than the
     /// highest rate measured.
     ceiling: f64,
@@ -355,7 +361,8 @@ impl Controller {
             trip: ShortestTrip::default(),
             rates: MaxRate::default(),
             bunches: Bunches::default(),
-            waited_at: None,
+            turns: Default::default(),
+            waited_at: [None; 2],
             ceiling: f64::INFINITY,
             loss_floor: 0.0,
             loss_doubt: 0.0,
@@ -570,8 +577,8 @@ impl Controller {
         };
         let in_time = |time: Time| self.rate() * time as f64 / SECOND as f64;
         let mut slack = in_time(BUNCH_TIME);
-        if self.takes_turns() {
-            // Packets wait on their way, and their acknowledgements on the way back.
+        if self.takes_turns() || self.waits(self.waited_at[1]) {
+            // Both can wait for so long.
             slack = slack.max(2.0 * self.bunches.most().min(in_time(MOST_BUNCHED)));
         }
         ((most + slack) as u64 + 2 * self.usual_quantum()).max(FIRST_WINDOW / 4)
@@ -641,9 +648,12 @@ impl Controller {
     }
 
     /// Whether packets wait for their turn.
-    fn takes_turns(&self) -> bool {
-        self.waited_at
-            .is_some_and(|at| self.latest < at + ROUND_TRIP_AGE)
+    pub(super) fn takes_turns(&self) -> bool {
+        self.waits(self.waited_at[0])
+    }
+
+    fn waits(&self, waited_at: Option<Time>) -> bool {
+        waited_at.is_some_and(|at| self.latest < at + ROUND_TRIP_AGE)
     }
 
     /// How long packets queue.
@@ -870,9 +880,11 @@ impl Controller {
         self.heard_at = now;
         self.arrived_at = self.arrived_at.max(ack.arrival);
         let trip = ack.arrival.wrapping_sub(at) as i64;
+        self.trip.add(now, trip);
         // Waits that are short for this path do no harm.
         let much = BUNCH_TIME.max(self.min_round_trip / 4);
-        self.trip.add(now, at, trip, much);
+        self.turns[0].add(at, trip, much);
+        self.turns[1].add(ack.arrival, round_trip as i64 - trip, much);
         if let Some(tally) = self.tallies.iter_mut().rev().find(|t| t.since <= at) {
             tally.trip = Some(tally.trip.map_or(trip, |shortest| shortest.min(trip)));
         }
@@ -967,6 +979,7 @@ impl Controller {
         self.rates.add(self.round, now, half);
         self.ceiling = f64::INFINITY;
         self.bursts = Bursts::default();
+        self.turns = Default::default();
         self.queueing = Queueing::new(now);
         self.full_rate = 0.0;
         self.full_rounds = 0;
@@ -1047,8 +1060,16 @@ impl Controller {
         let rate = arrived as f64 * SECOND as f64 / (now - began).max(1) as f64;
         self.round_rates = [rate, self.round_rates[0]];
         self.queueing.end_round(self.round, now - began, arrived);
-        if self.trip.end_round() {
-            self.waited_at = Some(now);
+        self.trip.begin_round(now);
+        let [there, back] = self.turns.each_mut().map(Turns::end_round);
+        // Others let a queue grow by large steps as well, but then what waits does not arrive faster
+        // than over the link. One that seems much slower than what arrives was so long ago.
+        let is_queue = |link: f64| (0.5..TOGETHER).contains(&(link / self.measured_rate()));
+        if there && !self.bursts.rate().is_some_and(is_queue) {
+            self.waited_at[0] = Some(now);
+        }
+        if back {
+            self.waited_at[1] = Some(now);
         }
         self.rates.expire(self.round);
         if self.rates.max() <= self.ceiling {
@@ -1249,7 +1270,7 @@ impl Controller {
                     self.phase = Phase::Look {
                         until: Some(now + LOOK_TIME.max(self.round_trip)),
                         shortest: Time::MAX,
-                        rate,
+                        rate: self.measured_rate(),
                     };
                 }
                 Some(until) if now >= until && shortest != Time::MAX => {
@@ -1281,7 +1302,7 @@ impl Controller {
             Phase::Look {
                 until: None,
                 shortest: Time::MAX,
-                rate: self.measured_rate(),
+                rate: 0.0,
             },
         );
     }
@@ -1525,8 +1546,7 @@ impl Loss {
 /// Linux measures it.
 #[derive(Default)]
 struct Bunches {
-    /// Since when at least as much is acknowledged as that explains, and how much had been
-    /// before.
+    /// Since when more is acknowledged than that explains, and how much had been before.
     since: Time,
     before: u64,
     /// How much has been so far.
@@ -1539,7 +1559,7 @@ struct Bunches {
 impl Bunches {
     fn add(&mut self, round: u64, now: Time, delivered: u64, rate: f64) {
         let explained = |since: Time| rate * (now - since) as f64 / SECOND as f64;
-        if (delivered - self.before) as f64 <= explained(self.since) {
+        if (self.delivered - self.before) as f64 <= explained(self.since) {
             (self.since, self.before) = (now, self.delivered);
         }
         self.delivered = delivered;
@@ -1637,6 +1657,39 @@ impl Arrivals {
     }
 }
 
+/// Whether packets wait for their turn on their way. Then one takes much longer than the one
+/// before, again and again. While they queue, that takes longer too, but step by step.
+#[derive(Default)]
+struct Turns {
+    /// When the last one left, and how long it took.
+    last: Option<(Time, i64)>,
+    /// In which of the last eight rounds one waited, the latest in the lowest bit.
+    rounds: u8,
+}
+
+impl Turns {
+    /// One that left `at` that time took so long. It waited if that is `much` longer than what the
+    /// one before took.
+    fn add(&mut self, at: Time, trip: i64, much: Time) {
+        // Connections hear of their packets at different times, so this one may be older.
+        if self.last.is_some_and(|(before, _)| at < before) {
+            return;
+        }
+        if let Some((before, last)) = self.last.replace((at, trip)) {
+            // A queue can grow meanwhile, by half of that if half as much more comes as fits.
+            let grown = (at - before) / 2;
+            self.rounds |= u8::from(trip > last + (much + grown) as i64);
+        }
+    }
+
+    /// Returns whether some waited in this round and in two of the seven before.
+    fn end_round(&mut self) -> bool {
+        let often = self.rounds & 1 == 1 && self.rounds.count_ones() >= 3;
+        self.rounds <<= 1;
+        often
+    }
+}
+
 /// How long packets take to arrive. The two ends' clocks differ by an unknown
 /// amount, so only differences between trips mean anything.
 #[derive(Default)]
@@ -1645,18 +1698,14 @@ struct ShortestTrip {
     current: Option<(Time, i64)>,
     previous: Option<i64>,
     recent: VecDeque<i64>,
-    /// The shortest in this round and in the one before.
+    /// The shortest in this round and in the one before. A queue can make a round last for
+    /// seconds, so they count for no longer than `LOOK_TIME` each.
     rounds: [Option<i64>; 2],
-    /// When the last one began, and how long it took.
-    last: Option<(Time, i64)>,
-    /// In which of the last eight rounds one waited for its turn, the latest in the lowest bit.
-    turns: u8,
+    since: Time,
 }
 
 impl ShortestTrip {
-    /// One that began `at` that time took so long. If it took so `much` longer than the one
-    /// before, it had to wait for its turn.
-    fn add(&mut self, now: Time, at: Time, trip: i64, much: Time) {
+    fn add(&mut self, now: Time, trip: i64) {
         match &mut self.current {
             Some((began, shortest)) if now < *began + 5 * SECOND => {
                 *shortest = (*shortest).min(trip);
@@ -1666,27 +1715,20 @@ impl ShortestTrip {
                 *current = Some((now, trip));
             }
         }
-        // Connections hear of their packets at different times, so this one may be older.
-        if self.last.is_none_or(|(before, _)| before <= at) {
-            let last = self.last.replace((at, trip));
-            let waited = last.is_some_and(|(_, last)| trip > last + much as i64);
-            self.turns |= u8::from(waited);
-        }
         if self.recent.len() == 8 {
             self.recent.pop_front();
         }
         self.recent.push_back(trip);
+        if now >= self.since + LOOK_TIME {
+            self.begin_round(now);
+        }
         let shortest = self.rounds[0].map_or(trip, |shortest| shortest.min(trip));
         self.rounds[0] = Some(shortest);
     }
 
-    /// Returns whether some waited for their turn in three of the last eight rounds, so not just
-    /// now and then.
-    fn end_round(&mut self) -> bool {
+    fn begin_round(&mut self, now: Time) {
         self.rounds = [None, self.rounds[0].or(self.rounds[1])];
-        let often = self.turns.count_ones() >= 3;
-        self.turns <<= 1;
-        often
+        self.since = now;
     }
 
     /// How much longer than the shortest trip even the quickest of the last
@@ -1793,28 +1835,94 @@ mod tests {
     /// Of packets that leave every millisecond, `trip` says how many each takes. Do they seem to
     /// wait for their turn after some rounds?
     fn take_turns(trip: impl Fn(i64) -> i64) -> bool {
-        let mut trips = ShortestTrip::default();
-        let mut turns = false;
+        let (mut turns, mut wait) = (Turns::default(), false);
         for at in 0..1000 {
-            let sent = at as Time * MILLISECOND;
             let took = trip(at) * MILLISECOND as i64;
-            trips.add(sent, sent, took, 5 * MILLISECOND);
+            turns.add(at as Time * MILLISECOND, took, 5 * MILLISECOND);
             if at % 40 == 39 {
-                turns = trips.end_round();
+                wait = turns.end_round();
             }
         }
-        turns
+        wait
     }
 
     #[test]
     fn packets_that_wait_for_their_turn_take_much_longer_than_those_before() {
         // All that left within 30 ms arrive together.
         assert!(take_turns(|at| 10 + 29 - at % 30));
+        // That is long ago.
+        assert!(!take_turns(
+            |at| 10 + if at < 900 { 29 - at % 30 } else { 0 }
+        ));
         assert!(!take_turns(|_| 10));
         // A queue gets longer and shorter by up to 100 ms, but step by step.
         assert!(!take_turns(|at| 10 + (at % 200 - 100).abs()));
         // Now and then, something else holds packets up.
         assert!(!take_turns(|at| 10 + (50 - at % 200).max(0)));
+        // It grows meanwhile if only a few packets leave.
+        let mut turns = Turns::default();
+        for at in 0..100 {
+            turns.add(
+                at * 20 * MILLISECOND,
+                (at % 8 * 14 * MILLISECOND) as i64,
+                BUNCH_TIME,
+            );
+            assert!(!turns.end_round());
+        }
+    }
+
+    #[test]
+    fn those_that_waited_arrive_together() {
+        // The link carries ten thousand packets a second, or did so before.
+        for (rate, waits) in [(1000.0, true), (4500.0, false), (30_000.0, true)] {
+            let mut path = crowded(rate, &[1; 31]);
+            for round in 0..4 {
+                path.turns[0].rounds |= 1;
+                path.end_round(round * 100 * MILLISECOND);
+            }
+            assert_eq!(path.takes_turns(), waits, "{rate}");
+        }
+    }
+
+    #[test]
+    fn what_waited_before_an_outage_does_not_count() {
+        let mut path = crowded(1000.0, &[1; 31]);
+        path.turns[0].rounds = 0b110;
+        path.recover(SECOND);
+        path.turns[0].rounds |= 1;
+        path.end_round(SECOND);
+        assert!(!path.takes_turns());
+    }
+
+    #[test]
+    fn a_copy_goes_on_as_fast_as_before_the_pause_where_packets_wait() {
+        for waits in [false, true] {
+            // Only little arrived during the pause.
+            let mut path = crowded(100.0, &[1; 31]);
+            let now = SECOND;
+            path.waited_at[0] = waits.then_some(now);
+            path.phase = Phase::Look {
+                until: Some(now),
+                shortest: 100 * MILLISECOND,
+                rate: 1000.0 * PACKET as f64,
+            };
+            path.advance(now, &Stamp::default());
+            let rate = path.measured_rate() / PACKET as f64;
+            assert_eq!(rate, if waits { 1000.0 } else { 100.0 });
+        }
+    }
+
+    #[test]
+    fn all_that_comes_at_once_counts_as_a_bunch() {
+        let mut bunches = Bunches::default();
+        let mut delivered = 1500;
+        bunches.add(0, 0, delivered, 1.25e6);
+        // As much as the path carries, but all of it every 20 ms.
+        for at in 1..20 {
+            delivered += 25_000;
+            bunches.add(0, at * 20 * MILLISECOND, delivered, 1.25e6);
+        }
+        assert_eq!(bunches.most(), 25_000.0);
     }
 
     #[test]
