@@ -162,9 +162,9 @@ only have to act if the hard limit is low too: `ulimit -Hn` shows it. 65536 is
 plenty.
 
 On Linux and macOS, `ulimit -n 1024` in a shell startup file such as
-`~/.bashrc` lowers both limits. Remove it, or use `ulimit -Sn 1024`, which
-leaves the hard limit alone. On Linux, a low hard limit can also come from
-where the session started:
+`~/.bashrc` lowers both limits, except in zsh. Remove it, or use
+`ulimit -Sn 1024`, which leaves the hard limit alone. On Linux, a low hard limit
+can also come from where the session started:
 
 - **Logins:** as root, add a line for the user to `/etc/security/limits.conf`,
   which most distributions apply at login. A file in `/etc/security/limits.d`
@@ -180,7 +180,8 @@ where the session started:
   `LimitNOFILE=1024:65536` in the `[Service]` section, and restart the service.
 - **Desktops:** programs started from a systemd desktop, and user services,
   can't go above the limit of your own systemd instance. As root, set it the
-  same way with `systemctl edit user@.service`, and restart the machine.
+  same way with `systemctl edit user@1000.service`, with your number from
+  `id -u`, and restart the machine.
 - **Containers:** create the container with `--ulimit nofile=1024:65536`. An
   existing one keeps its limit when it restarts.
 

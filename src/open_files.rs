@@ -53,13 +53,12 @@ pub(crate) fn few_workers(machine: Option<&str>, limit: u64, workers: usize) -> 
 /// This process may open too few files `to` do something. `or` names what else
 /// would help than to raise that limit.
 pub(crate) fn too_few(limit: u64, to: &str, or: &str) -> String {
-    let (machine, _) = named(None);
-    let raise = raise_it();
-    format!("{machine} lets syq open {limit} files at once, too few to {to}; {or}{raise}")
+    let (machine, doctor) = named(None);
+    format!("{machine} lets syq open {limit} files at once, too few to {to}; {or}raise that limit ({doctor} says how)")
 }
 pub(crate) fn raise_it() -> String {
-    let (_, doctor) = named(None);
-    format!("raise the open-file limit ({doctor} says how)")
+    let (machine, doctor) = named(None);
+    format!("raise the open-file limit on {machine} ({doctor} says how)")
 }
 
 /// The first time that an `error` is due to a limit on open files, say which.
@@ -133,18 +132,19 @@ fn reached(error: &anyhow::Error) -> Option<Reached> {
 /// kernel allows by default. More than that can prevent logins.
 #[cfg(target_os = "linux")]
 pub(crate) fn how_to_raise() -> String {
-    let user = crate::restricted::current_account_name().unwrap_or_else(|| "USER".into());
+    // Looking up the user's name could ask a directory service on the network.
+    let user = unsafe { libc::geteuid() };
     format!(
         "Raise it where it is set, then log in again, restart the service or create the container again:
-  Shell startup file: `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
-  Logins: add `{user} hard nofile {PLENTY}` to /etc/security/limits.conf as root. Test a new login before you end this one
-  systemd: set LimitNOFILE=1024:{PLENTY} for the system service, or for user@.service if you start syq from a desktop
+  Shell startup file: except in zsh, `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
+  Logins: as root, add `NAME hard nofile {PLENTY}` with your user name to /etc/security/limits.conf. Test a new login before you end this one
+  systemd: set LimitNOFILE=1024:{PLENTY} for the system service, or for user@{user}.service if you start syq from a desktop
   Container: create it with --ulimit nofile=1024:{PLENTY}"
     )
 }
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn how_to_raise() -> String {
-    "`ulimit -n N` in a shell startup file lowers it. Use `ulimit -Sn N` there, then open a new terminal".into()
+    "Except in zsh, `ulimit -n N` in a shell startup file lowers it. Use `ulimit -Sn N` there, then open a new terminal".into()
 }
 
 /// How many files all programs have open together, and may have.

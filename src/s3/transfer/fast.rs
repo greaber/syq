@@ -553,8 +553,9 @@ impl Engine {
             let capacity = if fits { small_capacity(0)? } else { capacity };
             if requested > capacity {
                 let when = if reserve > 0 { " before pruning" } else { "" };
-                // Otherwise the buffers have no room for more.
-                let limited = capacity < tuning::small_object_room(if fits { 0 } else { largest });
+                // The buffers may have no room for that many either.
+                let limited =
+                    requested <= tuning::small_object_room(if fits { 0 } else { largest });
                 let or = if limited {
                     format!(", or {}", crate::open_files::raise_it())
                 } else {
