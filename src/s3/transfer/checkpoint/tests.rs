@@ -676,6 +676,22 @@ fn the_identity_of_a_copy_does_not_change_between_builds() {
 }
 
 #[test]
+fn a_remote_mapping_keeps_its_own_checkpoint_without_sending_the_path() {
+    let remote = |name: &str| {
+        let mut args = copy(&["--mapping", name]);
+        let key = *blake3::hash(args.mapping.input.as_ref().unwrap().checkpoint_key()).as_bytes();
+        args.mapping.input = Some(crate::mapping::MappingInput::Remote(key));
+        copy_identity(&args)
+    };
+    assert_ne!(remote("first"), remote("second"));
+    assert_ne!(
+        remote("first"),
+        copy_identity(&copy(&["--mapping-fd", "0"]))
+    );
+    assert_eq!(remote("-"), remote("./-"));
+}
+
+#[test]
 fn a_mapping_stream_and_a_file_named_dash_keep_separate_checkpoints() {
     let stream = copy_identity(&copy(&["--mapping-fd", "0"]));
     // The key for this copy with --mapping - on v0.12.0.

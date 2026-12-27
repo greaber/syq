@@ -42,6 +42,7 @@ use tokio::sync::mpsc;
 
 mod lookup;
 mod mapped;
+pub(crate) use mapped::{read as read_mapping, Read as MappingRecord};
 #[cfg(test)]
 mod tests;
 mod watermark;
@@ -289,7 +290,10 @@ pub(super) enum Streamed {
 /// existing, counted again as unchanged, or judged after an overwrite. So
 /// the copy stops instead.
 #[derive(Default)]
-struct Started(AtomicU8);
+struct Started {
+    state: AtomicU8,
+    mapping_failed: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 impl Started {
     const WAITING: u8 = 0;
@@ -306,11 +310,20 @@ impl Started {
     /// that a plan that fails meanwhile cannot hide that its word was
     /// distrusted.
     fn begin(&self) -> Begin {
-        let before = self.0.fetch_update(SeqCst, SeqCst, |state| match state {
-            Self::WAITING => Some(Self::BEGUN),
-            Self::DISTRUSTED => Some(Self::DISTRUSTED_BEGUN),
-            _ => None,
-        });
+        // A failure can arrive while the planner is asleep. Hold the
+        // watch read lock across admission so the worker and the relay
+        // agree which happened first.
+        let failed = self.mapping_failed.as_ref().map(|f| f.borrow());
+        if failed.as_deref() == Some(&true) {
+            return Begin::Never;
+        }
+        let before = self
+            .state
+            .fetch_update(SeqCst, SeqCst, |state| match state {
+                Self::WAITING => Some(Self::BEGUN),
+                Self::DISTRUSTED => Some(Self::DISTRUSTED_BEGUN),
+                _ => None,
+            });
         match before {
             Ok(Self::WAITING) | Err(Self::BEGUN) => Begin::Trusting,
             Ok(_) | Err(Self::DISTRUSTED_BEGUN) => Begin::Distrusting,
@@ -322,7 +335,7 @@ impl Started {
     /// The plan failed: no further job begins. Returns whether any had.
     fn close(&self) -> bool {
         matches!(
-            self.0.swap(Self::CLOSED, SeqCst),
+            self.state.swap(Self::CLOSED, SeqCst),
             Self::BEGUN | Self::DISTRUSTED_BEGUN
         )
     }
@@ -333,7 +346,7 @@ impl Started {
     /// ([`Begin::Distrusting`]). False once one has.
     fn distrust(&self) -> bool {
         matches!(
-            self.0
+            self.state
                 .compare_exchange(Self::WAITING, Self::DISTRUSTED, SeqCst, SeqCst),
             Ok(_) | Err(Self::DISTRUSTED | Self::DISTRUSTED_BEGUN)
         )

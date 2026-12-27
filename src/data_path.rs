@@ -128,13 +128,6 @@ impl PathFlags {
         }
         if let Some(storage) = &mut args.storage.options {
             use crate::s3::Route;
-            // A mapping stands in for the source operands. Never hand a
-            // remote engine its placeholder as if it were the selection.
-            ensure!(
-                !storage.route.is_relay() || args.mapping.input.is_none()
-                    || path.via.is_empty() || path.here().is_some(),
-                "a mapping between storage services must be read here. Include --data-via . in the path or omit the helpers"
-            );
             ensure!(
                 !storage.route.is_server_copy(),
                 "a server-side copy stays inside object storage and has no syq data path"
@@ -647,10 +640,11 @@ mod tests {
                 "--s3-profile",
                 "second=two",
             ];
-            let error = parse(&args).err().unwrap().to_string();
-            assert!(
-                error.contains("a mapping between storage services"),
-                "{error}"
+            let remote = parse(&args).unwrap();
+            assert!(remote.mapping.input.is_some());
+            assert_eq!(
+                storage_engine(&remote).unwrap().host.as_deref(),
+                Some("nearby")
             );
             let mut here = args.to_vec();
             here.extend(["--data-via", "."]);
