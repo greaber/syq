@@ -176,12 +176,13 @@ can also come from where the session started:
 
   Keep your session open until a new login works. A limit that the system
   can't grant, such as one above `fs.nr_open`, can prevent logins.
+
+  On most distributions, this also holds for programs started from a desktop,
+  once you have restarted the machine. If it doesn't, look for
+  `DefaultLimitNOFILE=` in `/etc/systemd/user.conf` and
+  `/etc/systemd/system.conf`.
 - **systemd services:** use `systemctl edit NAME` to set
   `LimitNOFILE=1024:65536` in the `[Service]` section, and restart the service.
-- **Desktops:** programs started from a systemd desktop, and user services,
-  can't go above the limit of your own systemd instance. As root, set it the
-  same way with `systemctl edit user@1000.service`, with your number from
-  `id -u`, and restart the machine.
 - **Containers:** create the container with `--ulimit nofile=1024:65536`. An
   existing one keeps its limit when it restarts.
 

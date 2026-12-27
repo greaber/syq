@@ -274,7 +274,7 @@ fn doctor_says_how_to_raise_a_low_open_file_limit() {
             format!("{level}: syq can open "),
             "except in zsh, `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`".into(),
             "/etc/security/limits.conf".into(),
-            format!("user@{}.service", unsafe { libc::geteuid() }),
+            "systemd system service: set LimitNOFILE=1024:65536".into(),
             "--ulimit nofile=".into(),
         ] {
             assert!(text.contains(&part), "{part}: {text}");

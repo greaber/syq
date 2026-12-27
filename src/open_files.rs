@@ -132,13 +132,13 @@ fn reached(error: &anyhow::Error) -> Option<Reached> {
 /// kernel allows by default. More than that can prevent logins.
 #[cfg(target_os = "linux")]
 pub(crate) fn how_to_raise() -> String {
-    // Looking up the user's name could ask a directory service on the network.
-    let user = unsafe { libc::geteuid() };
+    // It gives no user name, as looking that up could take a request to a
+    // directory service.
     format!(
         "Raise it where it is set, then log in again, restart the service or create the container again:
   Shell startup file: except in zsh, `ulimit -n N` also lowers the hard limit. Use `ulimit -Sn N`
-  Logins: as root, add `NAME hard nofile {PLENTY}` with your user name to /etc/security/limits.conf. Test a new login before you end this one
-  systemd: set LimitNOFILE=1024:{PLENTY} for the system service, or for user@{user}.service if you start syq from a desktop
+  Logins: as root, add `NAME hard nofile {PLENTY}` with your user name to /etc/security/limits.conf. Test a new login before you end this one. For a desktop, then restart the machine
+  systemd system service: set LimitNOFILE=1024:{PLENTY}
   Container: create it with --ulimit nofile=1024:{PLENTY}"
     )
 }
