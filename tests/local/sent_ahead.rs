@@ -478,6 +478,8 @@ fn any_sources_and_destination_take_one_request() {
         ("one", "cp --into-existing", "D"),
         ("one", "cp --as-existing", "D/old"),
         ("one", "cp --as-new", "D/new"),
+        ("tree", "cp --as-new", "D/new"),
+        ("tree", "cp --as-new", "missing/deeper/new"),
         ("tree", "cp --as-existing", "D/there"),
         ("tree", "cp --as", "D/new"),
         ("tree", "cp --as", "D/there"),
@@ -615,6 +617,11 @@ fn a_copy_onto_something_else_is_refused_as_ever() {
             let last = if command == "rsync" { &remote } else { &target };
             let (output, log) = push(&t, &[&args[..], &[last]].concat(), env);
             assert_eq!(log, "", "{sources:?} {options} {target}");
+            // Nothing in a directory that has to be new is looked up.
+            if options.ends_with("-new") {
+                let requests = fs::read_to_string(t.path("requests")).unwrap();
+                assert_eq!(requests, "lookup 1\n", "{sources:?} {options} {target}");
+            }
             let listed = [t.path("dst"), t.path("dst/directory")].map(|path| {
                 let mut names: Vec<_> = (fs::read_dir(path).unwrap())
                     .map(|entry| entry.unwrap().file_name())
@@ -884,16 +891,18 @@ fn files_go_along_with_many_directories() {
 /// A directory that cannot be made is reported as without that.
 #[test]
 fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
-    let run = |rsync: bool, env: &[(&str, &str)]| {
+    let run = |form: &str, env: &[(&str, &str)]| {
         let t = Tmp::new();
         for name in ["a", "sub/b", "other/c"] {
             change(&t, &format!("src/{name}"), b"contents", 1_600_000_000);
         }
         let (src, dst) = (t.s("src/"), t.s("dst"));
         let remote = format!("host:{dst}/");
-        let args = match rsync {
-            false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
-            true => vec!["rsync", "-a", &*src, &*remote],
+        let args = match form {
+            "--into" => vec!["cp", "--srcs-in", &*src, form, &*dst],
+            // This one exists by then, as nothing else has made it.
+            "--as-new" => vec!["cp", &*src, form, &*dst],
+            _ => vec!["rsync", "-a", &*src, &*remote],
         };
         let env = [&[("SYQ_TEST_FAIL_APPLY_ENOSPC", "dst/sub")], env].concat();
         let (output, log) = push(&t, &args, &env);
@@ -902,9 +911,9 @@ fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
         let made = t.path("dst/sub").exists();
         (log, output.status.code(), errors, made)
     };
-    for rsync in [false, true] {
-        let ahead = run(rsync, &[]);
-        assert_eq!(ahead, run(rsync, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+    for form in ["--into", "--as-new", "rsync"] {
+        let ahead = run(form, &[]);
+        assert_eq!(ahead, run(form, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
         assert_ne!(ahead.1, Some(0));
         assert!(ahead.2.contains("dst/sub"), "{}", ahead.2);
     }
@@ -1662,6 +1671,7 @@ fn many_contents_do_not_go_ahead_in_vain() {
         (&["cp", "--in-place=update"], false),
         (&["rsync", "-a", "--inplace"], false),
         (&["rsync", "-a", "-c"], false),
+        (&["rsync", "-a", "--remove-source-files"], false),
         (&["rsync", "-a", "-u"], true),
         (&["rsync", "-a", "--exclude=*.o"], true),
     ] {
@@ -1775,4 +1785,215 @@ fn an_unreadable_directory_at_a_place_left_out_stops_deletions() {
     assert_eq!(output.status.code(), Some(23), "{output:?}");
     assert!(stderr_of(&output).contains("skipping deletions"));
     assert_eq!(read(&t.path("dst/sub/large")), prng(100, 1));
+}
+
+/// If another program makes a target that must be new just before the copy does, the
+/// copy fails and leaves it alone.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_target_that_another_program_made_first_is_left_alone() {
+    let t = Tmp::new();
+    for path in ["src/a", "src/sub/b"] {
+        change(&t, path, b"contents", 1_600_000_000);
+    }
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+    let hold = [
+        ("SYQ_TEST_NEW_TARGET_READY_FILE", &ready[..]),
+        ("SYQ_TEST_NEW_TARGET_CONTINUE_FILE", &proceed[..]),
+    ];
+    let args = ["cp", &src, "--as-new", &dst];
+    let (output, log) = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| push(&t, &args, &hold));
+        let deadline = std::time::Duration::from_secs(30);
+        wait_for("the target to be made", deadline, || {
+            t.path("ready").exists()
+        });
+        write(&t.path("dst/theirs"), b"theirs");
+        write(&t.path("proceed"), b"");
+        copy.join().unwrap()
+    });
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr_of(&output).contains("exists"), "{output:?}");
+    assert_eq!(log, "");
+    let names: Vec<_> = fs::read_dir(&dst).unwrap().map(|it| it.unwrap()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    // Otherwise it is one request.
+    fs::remove_dir_all(&dst).unwrap();
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "made 2, wrote 2 and finished");
+    assert_asked_once(&t);
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Moves send files ahead too, but only where nothing is: whether something there is
+/// the source itself is for the sender to find out.
+#[test]
+fn a_move_into_a_free_place_takes_one_request() {
+    for (command, there, expected) in [
+        ("mv src/tree src/one --into", None, "made 2, wrote 3"),
+        ("mv src/one --into", None, "wrote 1"),
+        ("mv src/tree --as-new", None, "made 2, wrote 2"),
+        ("mv src/tree --into", Some("tree/a"), ""),
+        ("mv src/tree --into", Some("tree/other"), "made 1, wrote 2"),
+        (
+            "mv src/tree --transfer-strategy=whole-file --into",
+            None,
+            "made 2, wrote 2",
+        ),
+        (
+            "rsync -a --remove-source-files --max-size=8 src/",
+            Some("tree/sub/b"),
+            "wrote 1",
+        ),
+        (
+            "rsync -a --remove-source-files src/",
+            None,
+            "made 2, wrote 3",
+        ),
+        ("rsync -a --remove-source-files src/", Some("one"), ""),
+    ] {
+        let copy = |env: &[(&str, &str)]| {
+            let t = Tmp::new();
+            for path in ["src/one", "src/tree/a", "src/tree/sub/b"] {
+                change(&t, path, path.as_bytes(), 1_600_000_000);
+            }
+            change(&t, "dst/mine", b"mine", 1_500_000_000);
+            if let Some(path) = there {
+                change(&t, &format!("dst/{path}"), b"older", 1_500_000_000);
+            }
+            let target = if command.contains("--as-new") {
+                "dst/new"
+            } else {
+                "dst"
+            };
+            let (native, remote) = (t.s(target), format!("host:{}/", t.s("dst")));
+            let mut args: Vec<_> = command.split(' ').collect();
+            args.push(if command.starts_with("mv") {
+                &native
+            } else {
+                &remote
+            });
+            let (output, log) = push(&t, &args, env);
+            assert_output_ok(&output);
+            if env.is_empty() && !expected.is_empty() {
+                assert_asked_once(&t);
+            }
+            let left = ["src/one", "src/tree/a", "src/tree/sub/b", "src/tree"];
+            let left = left.map(|path| t.path(path).exists());
+            ((summary(&output), tree(&t, "dst"), left), log)
+        };
+        let (usual, log) = copy(&[("SYQ_TEST_NOTHING_FORESEEN", "1")]);
+        assert_eq!(log, "", "{command} {there:?}");
+        let (ahead, log) = copy(&[]);
+        // `cp` and `mv` leave the times of directories that were there.
+        let finishes = expected.starts_with("made") || command.contains("rsync");
+        let end = match finishes && !expected.is_empty() {
+            true => " and finished",
+            false => "",
+        };
+        assert_eq!(log, format!("{expected}{end}"), "{command} {there:?}");
+        assert_eq!(ahead, usual, "{command} {there:?}");
+    }
+}
+
+/// A source that changes after it was sent ahead stays.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_changes_after_it_was_sent_ahead_is_not_removed() {
+    for command in ["mv", "rsync"] {
+        let t = Tmp::new();
+        for path in ["src/a", "src/b"] {
+            change(&t, path, b"contents", 1_600_000_000);
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let remote = format!("host:{dst}/");
+        let args = match command {
+            "mv" => vec!["mv", &*src, "--into", &*dst],
+            _ => vec!["rsync", "-a", "--remove-source-files", &*src, &*remote],
+        };
+        let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+        let hold = [
+            ("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready[..]),
+            ("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &proceed[..]),
+        ];
+        let (output, log) = std::thread::scope(|scope| {
+            let copy = scope.spawn(|| push(&t, &args, &hold));
+            let deadline = std::time::Duration::from_secs(30);
+            wait_for("the destination", deadline, || t.path("ready").exists());
+            change(&t, "src/a", b"CONTENTS", 1_600_000_500);
+            write(&t.path("proceed"), b"");
+            copy.join().unwrap()
+        });
+        assert!(log.contains("wrote 2"), "{command}: {log}");
+        assert!(stderr_of(&output).contains("changed"), "{output:?}");
+        assert_eq!(read(&t.path("src/a")), b"CONTENTS");
+        assert!(!t.path("src/b").exists(), "{command}: {output:?}");
+        assert_eq!(read(&t.path("dst/src/b")), b"contents");
+    }
+}
+
+/// Another program can put something else in the place of a new target while the copy
+/// goes on. Then nothing there is deleted, and the sources of a move stay.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_target_that_is_replaced_is_left_alone() {
+    // That can happen while files are written ahead, or long after if others are not.
+    let commands = ["mv --as-new", "cp --prune --as-new", "cp --as-new"];
+    let cases = [(true, false), (true, true), (false, true)];
+    let cases = commands.iter().flat_map(|it| cases.map(|case| (*it, case)));
+    for (command, (early, with_others)) in cases {
+        let t = Tmp::new();
+        for path in ["src/a", "src/sub/b"] {
+            change(&t, path, b"contents", 1_600_000_000);
+        }
+        if with_others {
+            change(&t, "src/large", &prng(400_000, 1), 1_600_000_000);
+        }
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+        let hold = if early {
+            [
+                ("SYQ_TEST_WROTE_AHEAD_READY_FILE", &ready[..]),
+                ("SYQ_TEST_WROTE_AHEAD_CONTINUE_FILE", &proceed[..]),
+            ]
+        } else {
+            [
+                ("SYQ_TEST_FINALIZATION_READY_FILE", &ready[..]),
+                ("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &proceed[..]),
+            ]
+        };
+        let (name, options) = command.split_once(' ').unwrap();
+        let mut args = vec![name, &src];
+        args.extend(options.split(' '));
+        args.push(&dst);
+        let (output, log) = std::thread::scope(|scope| {
+            let copy = scope.spawn(|| push(&t, &args, &hold));
+            let deadline = std::time::Duration::from_secs(30);
+            wait_for("the files", deadline, || t.path("ready").exists());
+            fs::rename(&dst, t.path("moved-away")).unwrap();
+            write(&t.path("dst/theirs"), b"theirs");
+            write(&t.path("dst/large"), b"theirs");
+            fs::create_dir(t.path("dst/sub")).unwrap();
+            set_mtime(&t.path("dst/sub"), 1_500_000_000);
+            set_mtime(&t.path("dst"), 1_500_000_000);
+            write(&t.path("proceed"), b"");
+            copy.join().unwrap()
+        });
+        let context = format!("{command} {early} {with_others}");
+        assert!(!output.status.success(), "{context}: {output:?}");
+        assert!(stderr_of(&output).contains("changed"), "{output:?}");
+        assert!(!log.contains("finished"), "{context}: {log}");
+        assert_eq!(log.starts_with("made 2, "), !early, "{context}: {log}");
+        for path in ["dst/theirs", "dst/large"] {
+            assert_eq!(read(&t.path(path)), b"theirs", "{context} {path}");
+        }
+        for path in ["dst", "dst/sub"] {
+            let time = fs::metadata(t.path(path)).unwrap().mtime();
+            assert_eq!(time, 1_500_000_000, "{context} {path}");
+        }
+        assert!(t.path("src/a").exists() && t.path("src/sub/b").exists());
+    }
 }

@@ -1465,6 +1465,15 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// The same, unless the receiver has seen to it with the last request (`ahead`).
+    fn assert_mutation_root_since(&mut self) -> Result<()> {
+        let sent = self.dst.requests_sent();
+        if self.opts.done_ahead.target_stayed(sent) {
+            return Ok(());
+        }
+        self.assert_mutation_root()
+    }
+
     /// The same, with the root's entry as the batches before have left it, if
     /// this copy created it.
     fn inspect_mutation_root(&mut self) -> Result<Option<Entry>> {
@@ -1488,11 +1497,15 @@ impl Planner<'_> {
         };
         match current {
             Some(entry) if entry.dev == dev && entry.ino == ino => Ok(Some(entry)),
-            _ => bail!(
-                "target {} changed after the placement precondition was checked",
-                self.shown_dst_root
-            ),
+            _ => Err(self.target_changed()),
         }
+    }
+
+    fn target_changed(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "target {} changed after the placement precondition was checked",
+            self.shown_dst_root
+        )
     }
 
     fn selected_file_is_ignored(&mut self, path: &[u8]) -> Result<bool> {
@@ -5216,7 +5229,14 @@ impl Planner<'_> {
             {
                 ops.push(early.created.remove(index));
             }
-            let error = self.apply(ops)?.into_iter().next().flatten();
+            let (error, created) = match self.opts.done_ahead.made_target(&ops) {
+                TargetAhead::Made((dev, ino)) | TargetAhead::Stayed((dev, ino)) => {
+                    (None, Ok(Some(TargetCondition::Matches { dev, ino })))
+                }
+                // Before anything else is written there.
+                TargetAhead::Lost => (None, Err(self.target_changed())),
+                TargetAhead::NotMade => self.create_target(ops)?,
+            };
             self.emit_directory_result(
                 &self.dst_root,
                 b"",
@@ -5249,19 +5269,40 @@ impl Planner<'_> {
                 self.progress
                     .println(&format!("{}/", display(&self.dst_root)));
             }
-            let created = stat_many(&mut *self.dst, vec![self.dst_root.clone()], false)?
-                .pop()
-                .flatten()
-                .filter(|entry| entry.kind == Kind::Dir)
-                .context("new exact target was not a directory after creation")?;
-            self.exact_condition = target_identity(&created);
-            self.mutation_root_condition = target_identity(&created);
+            let created =
+                created?.context("new exact target was not a directory after creation")?;
+            self.exact_condition = created;
+            self.mutation_root_condition = created;
         }
         Ok(Some(NewDirectories {
             mkdirs: new_dirs,
             created_metadata: std::mem::take(&mut early.created),
             root_default: early.root_default.take(),
         }))
+    }
+
+    /// Create the destination root, which must be new, with the first of these
+    /// operations. The error of that, and the identity of what is there after, or why
+    /// that is not known.
+    fn create_target(
+        &mut self,
+        ops: Vec<Op>,
+    ) -> Result<(Option<WireError>, Result<Option<TargetCondition>>)> {
+        let count = ops.len();
+        let applied = self.dst.send_pending(Request::Apply { ops })?;
+        // A plain lookup, as in `inspect_mutation_root`.
+        let found = self.dst.send_pending(Request::PruneLookup {
+            paths: vec![self.dst_root.clone()],
+        });
+        let applied = self.dst.take_reply(applied)?;
+        let found = found.and_then(|found| stat_reply(self.dst.take_reply(found)?));
+        let error = self.applied(applied, count)?.into_iter().next().flatten();
+        let created = found.map(|mut found| {
+            let created = found.pop().flatten();
+            let created = created.filter(|entry| entry.kind == Kind::Dir);
+            created.as_ref().map(target_identity)
+        });
+        Ok((error, created))
     }
 
     /// Report the outcome of one request's directory creations, `targets`,
@@ -6293,7 +6334,7 @@ impl Planner<'_> {
         // name, when the receiver can vouch for it.
         let src_rel = self.mapping_source_rel(&rel_bytes);
         // One that the receiver has replaced already needs no decision.
-        let done = self.opts.done_ahead.has(&dst);
+        let done = self.opts.done_ahead.has(&dst, &entry);
         let replace = dst_entry
             .as_ref()
             .filter(|_| !done)
@@ -6964,7 +7005,7 @@ impl Planner<'_> {
         }
         let mut original_times = std::collections::HashMap::new();
         match self
-            .assert_mutation_root()
+            .assert_mutation_root_since()
             .and_then(|()| self.plan_deletes(before, &mut original_times))
         {
             Ok(()) if self.delete_walk_failed => {
@@ -6974,7 +7015,11 @@ impl Planner<'_> {
             }
             Ok(()) => {
                 let planned = DeletePlan::Planned(self.deletes.len());
-                self.assert_mutation_root()?;
+                if self.deletes.len() == 0 {
+                    self.assert_mutation_root_since()?;
+                } else {
+                    self.assert_mutation_root()?;
+                }
                 Ok((self.run_deletes(original_times)?, planned))
             }
             Err(error) => {
@@ -8199,7 +8244,7 @@ impl Planner<'_> {
             .or(behind_removals.map(|(_, response)| response))
             .filter(|_| !aborted);
         if behind_files.is_none() {
-            self.assert_mutation_root()?;
+            self.assert_mutation_root_since()?;
         }
         let mut d = if aborted {
             Vec::new()

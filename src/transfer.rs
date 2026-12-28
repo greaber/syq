@@ -902,6 +902,11 @@ impl Opts {
         self.src_remote && !self.dst_remote && !self.restricted_source
     }
 
+    /// Whether the sources that are files are removed at the end, here or by `syq mv`.
+    fn removes_sources(&self) -> bool {
+        self.moving || self.source_removals.is_some()
+    }
+
     /// Whether a condition may leave out files that a scan of the sources finds.
     fn leaves_out_scanned(&self) -> bool {
         self.expressions.selection.is_some()
@@ -1624,15 +1629,13 @@ fn replace_rule(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
         || opts.hash_or_copy
         || opts.expressions.update.is_some()
         || opts.tuning.force_ranges();
-    // As `Planner::in_place_allowed`.
-    let is_new_target = opts.new_target && args.native.placement == Placement::As;
     (!takes_a_plan).then(|| ReplaceRule {
         trusts_time: passes_over_unchanged(opts),
         precise_mtime: opts.precise_mtime,
         keeps_newer: opts.update,
         keeps_all: opts.ignore_existing,
         in_place: opts.inplace_update,
-        new_in_place: opts.inplace && !is_new_target,
+        new_in_place: opts.inplace,
     })
 }
 
@@ -5736,17 +5739,24 @@ fn run_transfer(
         let on_network = || (roots.iter()).any(|root| may_be_network(root.filesystem.as_ref()));
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
-        let rule = replace_rule(&args, &opts);
+        let mut rule = replace_rule(&args, &opts);
+        // As `Planner::in_place_allowed`.
+        if let Some(rule) = &mut rule {
+            let is_new_target = opts.new_target && exact && !is_directory(&roots[0]);
+            rule.new_in_place &= !is_new_target;
+        }
         // What a worker compares before it replaces it.
         let hashes = rule.is_some_and(|rule| !rule.keeps_all) && opts.reuses_blocks();
         let hash_block = hashes.then(|| small_compare::patch_block(&opts));
-        // Whether contents differ can only tell a receiver that may hash them.
+        // Whether contents differ can only tell a receiver that may hash them. It need
+        // not if it writes only where nothing is.
+        let existence = args.native.target_existence;
+        let is_new = existence == Existence::New;
+        let is_free = is_new || opts.removes_sources();
         let sends_ahead = sends_ahead
-            && rule.is_some_and(|rule| rule.trusts_time || rule.keeps_all || hashes)
+            && rule.is_some_and(|it| it.trusts_time || it.keeps_all || hashes || is_free)
             && !opts.inode_preservation.any()
             && !opts.sparse
-            && !opts.moving
-            && opts.source_removals.is_none()
             && !opts.snapshots.enabled()
             // Workers then connect in any case, and would find nothing to do.
             && !destination_path_prepared
@@ -5761,14 +5771,8 @@ fn run_transfer(
             && std::env::var_os("SYQ_TEST_NO_SENT_AHEAD").is_none()
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
         // Nothing is in a new directory, so this only serves to send something
-        // along, and only if nothing but a new one can take it. The planner creates
-        // a directory with an exact name before all else.
-        let existence = args.native.target_existence;
-        let is_new = existence == Existence::New;
-        let must_be_new = match exact {
-            true => !is_directory(&roots[0]),
-            false => root_create_condition == TargetCondition::Absent,
-        };
+        // along, and only if nothing but a new one can take it.
+        let must_be_new = exact || root_create_condition == TargetCondition::Absent;
         if is_new && !(sends_ahead && must_be_new) {
             return None;
         }
@@ -5789,6 +5793,7 @@ fn run_transfer(
             since: last,
             bytes: control_copy_bytes(&opts, use_tcp, !is_new),
             is_new,
+            new_target: is_new && exact && is_directory(&roots[0]),
             prunes: opts.delete.then_some(match opts.delete_excluded {
                 true => &[],
                 false => &opts.ignore[..],
@@ -5912,7 +5917,12 @@ fn run_transfer(
             let creates = may_change
                 && (!defer_destination_mutations || names.is_some())
                 && args.native.target_existence != Existence::Existing;
-            let told = ahead.as_ref().map(|ahead| ahead.directories.clone());
+            let (ahead, files) = ahead.unzip();
+            let told = ahead.as_ref().map(|ahead| ahead::Told {
+                directories: ahead.directories.clone(),
+                new_target: ahead.new_target,
+                files: files.unwrap_or_default(),
+            });
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5956,8 +5966,8 @@ fn run_transfer(
                     let directories =
                         crate::fsops::ahead::Directories::new(&names.directories, root, found);
                     if let Some(directories) = directories {
-                        let directories = (directories, &told[..]);
-                        opts.done_ahead.keep(names, directories, done, found, sent);
+                        opts.done_ahead
+                            .keep(names, directories, told, done, found, sent);
                     }
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {

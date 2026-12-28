@@ -14,10 +14,10 @@
 //! metadata (`Planner::applied_ahead`).
 
 use super::*;
-use crate::fsops::ahead::Directories;
+use crate::fsops::ahead::{Directories, Making};
 use crate::proto::{
     ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, ListedAhead,
-    ListedEntries, SentAhead,
+    ListedEntries, SentAhead, TargetAhead,
 };
 use std::collections::HashMap;
 
@@ -36,6 +36,8 @@ pub(super) struct Offer<'a> {
     pub bytes: u64,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
+    /// So must a directory with an exact name, which is the only source's.
+    pub new_target: bool,
     /// The copy deletes what else is in its directories, but nothing that these
     /// patterns name.
     pub prunes: Option<&'a [String]>,
@@ -48,6 +50,7 @@ pub(super) struct Chosen {
     directories: Vec<DirectoryAhead>,
     finish: bool,
     prunes: Option<Vec<String>>,
+    new_target: bool,
 }
 
 struct ChosenFile {
@@ -114,8 +117,10 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        // Those that are there may stay, or be changed in place.
-        let replaces = !names.rule.keeps_all && !names.rule.in_place;
+        // Those that are there may stay, or be changed in place, and nothing goes ahead
+        // of a move then (`SentAhead::removes_sources`).
+        let replaces =
+            !names.rule.keeps_all && !names.rule.in_place && !self.opts.removes_sources();
         let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
@@ -148,6 +153,7 @@ impl Offer<'_> {
             directories,
             finish,
             prunes: self.prunes.map(<[_]>::to_vec),
+            new_target: self.new_target,
         })
     }
 
@@ -179,15 +185,16 @@ impl Offer<'_> {
 }
 
 impl Chosen {
-    /// Read what goes along. None if there is nothing to send. An error if a source
-    /// that is a file could not be read, as it may have gone away.
+    /// Read what goes along, and tell which files that was. None if there is nothing
+    /// to send. An error if a source that is a file could not be read, as it may have
+    /// gone away.
     pub(super) fn read(
         self,
         src: &mut dyn Conn,
         sources: &[RegisteredSourceRoot],
         opts: &Opts,
         goes_on: GoesOn,
-    ) -> Result<Option<SentAhead>> {
+    ) -> Result<Option<(SentAhead, SentFiles)>> {
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
             "SYQ_TEST_READ_AHEAD_READY_FILE",
@@ -204,7 +211,7 @@ impl Chosen {
             false => src.read_listed(&listed, &self.wanted).unwrap_or_default(),
         };
         let mut read = read.into_iter().peekable();
-        let mut files = Vec::new();
+        let (mut files, mut sent) = (Vec::new(), Vec::new());
         for (place, ChosenFile { index, entry, .. }) in self.files.into_iter().enumerate() {
             // There can have been no time for it.
             let Some((_, block)) = read.next_if(|(read, _)| *read == place) else {
@@ -220,6 +227,7 @@ impl Chosen {
             };
             let mut meta = opts.metadata_for(&entry.path, &entry);
             meta.mode = file_mode(opts, &entry.path, &entry);
+            sent.push((index, entry.identity()));
             files.push(FileAhead {
                 index,
                 data: block.data,
@@ -232,7 +240,7 @@ impl Chosen {
         if files.is_empty() && !makes && !finishes {
             return Ok(None);
         }
-        Ok(Some(SentAhead {
+        let ahead = SentAhead {
             copy_id: opts.copy_id,
             flags: publication_metadata_flags(opts.flags),
             files,
@@ -240,9 +248,25 @@ impl Chosen {
             finish: self.finish,
             prunes: self.prunes,
             several: sources.len() > 1,
+            new_target: self.new_target,
+            removes_sources: opts.removes_sources(),
             goes_on,
-        }))
+        };
+        Ok(Some((ahead, sent)))
     }
+}
+
+/// The identity of each file that was `SentAhead`, by its place among the others.
+pub(super) type SentFiles = Vec<(u32, FileIdentity)>;
+
+/// Its device, inode and change time.
+type FileIdentity = (u64, u64, i64, u32);
+
+/// What the sender remembers of what it has `SentAhead`.
+pub(super) struct Told {
+    pub directories: Vec<DirectoryAhead>,
+    pub new_target: bool,
+    pub files: SentFiles,
 }
 
 /// `ListedAhead`, by path.
@@ -259,11 +283,17 @@ pub(super) type OwnNames = Vec<PathBytes>;
 #[derive(Default)]
 pub(super) struct Done(std::sync::OnceLock<DoneByPath>);
 
+/// Its source, and the inode that it got if the receiver was asked for it.
+type DoneFile = (FileIdentity, Option<(u64, u64)>);
+
 #[derive(Debug)]
 struct DoneByPath {
-    files: Mutex<HashMap<PathBytes, Option<(u64, u64)>>>,
-    /// The requests for the new directories, if it has carried them out.
-    made: Option<(Vec<Op>, Vec<Op>)>,
+    files: Mutex<HashMap<PathBytes, DoneFile>>,
+    /// The requests for the new directories. It has carried out those for a `target`
+    /// that must be new if it has made that, and the others if they were `made`.
+    making: Option<Making>,
+    target: TargetAhead,
+    made: bool,
     directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
     /// What was at the place of each of these files, and the time of each
     /// directory that was there, which its files can have changed.
@@ -282,12 +312,12 @@ impl std::fmt::Debug for Done {
 }
 
 impl Done {
-    /// `ahead` are the `directories` as they were `SentAhead`. If the receiver
-    /// `found` nothing at the names, there was at most an empty root.
+    /// If the receiver `found` nothing at the names, there was at most an empty root.
     pub(super) fn keep(
         &self,
         names: &PlannedNames,
-        (directories, ahead): (Directories<'_>, &[DirectoryAhead]),
+        directories: Directories<'_>,
+        told: Told,
         done: DoneAhead,
         found: Option<&FoundEntries>,
         sent: u64,
@@ -308,11 +338,16 @@ impl Done {
             |(path, _): &(&PathBytes, _)| !(directories.created && *path == directories.root);
         let before = directories.paths.iter().zip(&directories.found);
         let times_before = before.filter(is_there).map(time).collect();
+        let sources: HashMap<_, _> = told.files.into_iter().collect();
         let files = done.files.into_iter().filter_map(|(index, identity)| {
-            Some((names.others.get(index as usize)?.clone(), identity))
+            let source = *sources.get(&index)?;
+            Some((
+                names.others.get(index as usize)?.clone(),
+                (source, identity),
+            ))
         });
-        let last = directories.last(ahead).unwrap_or_default();
-        let made = directories.making(&last).filter(|_| done.made);
+        let last = directories.last(&told.directories).unwrap_or_default();
+        let making = directories.making(&last, told.new_target);
         let last = last.into_iter().filter(|last| last.flags != 0);
         let finished = last
             .zip(done.directories.into_iter().flatten())
@@ -337,7 +372,9 @@ impl Done {
         });
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),
-            made,
+            making,
+            target: done.target,
+            made: done.made,
             directories: finished.collect(),
             files_before,
             times_before,
@@ -368,8 +405,31 @@ impl Done {
     /// Whether the receiver has made these `missing` directories, and these
     /// `changes` of new ones.
     pub(super) fn has_made(&self, missing: &[Op], changes: &[Op]) -> bool {
-        let made = self.0.get().and_then(|done| done.made.as_ref());
-        made.is_some_and(|made| made.0 == missing && made.1 == changes)
+        let done = self.0.get().filter(|done| done.made);
+        let making = done.and_then(|done| done.making.as_ref());
+        making.is_some_and(|making| making.missing == missing && making.changes == changes)
+    }
+
+    /// What has become of a target that must be new. If the receiver has made it, the
+    /// same request, which these `ops` are, would fail.
+    pub(super) fn made_target(&self, ops: &[Op]) -> TargetAhead {
+        let Some(done) = self.0.get() else {
+            return TargetAhead::NotMade;
+        };
+        debug_assert!(
+            done.target == TargetAhead::NotMade
+                || done.making.as_ref().is_some_and(|it| it.target == ops)
+        );
+        done.target
+    }
+
+    /// Whether the receiver has made a target that must be new, has done all of the copy
+    /// and then found it still there, and nothing was `sent` to it since.
+    pub(super) fn target_stayed(&self, sent: Option<u64>) -> bool {
+        let done = self.0.get();
+        done.is_some_and(|done| {
+            matches!(done.target, TargetAhead::Stayed(_)) && sent == Some(done.sent)
+        })
     }
 
     /// What is in the directories of the sources, if nothing was `sent` to the
@@ -379,20 +439,29 @@ impl Done {
         done.listed.lock().unwrap().take()
     }
 
-    /// Whether the receiver has published the file that goes there already.
-    pub(super) fn has(&self, dst: &[u8]) -> bool {
-        let done = self.0.get();
-        done.is_some_and(|done| done.files.lock().unwrap().contains_key(dst))
+    /// Whether the receiver has published this very `source` there already.
+    pub(super) fn has(&self, dst: &[u8], source: &impl ScannedFile) -> bool {
+        self.0.get().is_some_and(|done| {
+            let files = done.files.lock().unwrap();
+            let file = files.get(dst);
+            file.is_some_and(|(sent, _)| *sent == source.identity())
+        })
     }
 
     /// The same for the first attempt to copy it.
     pub(super) fn has_job(&self, job: &FileJobData) -> bool {
-        self.0.get().is_some() && job.attempt == 0 && self.has(&job.dst())
+        self.0.get().is_some() && job.attempt == 0 && self.has(&job.dst(), &job.entry)
     }
 
     /// Take the inode that it got, if the receiver was asked for it.
     pub(super) fn take(&self, job: &WorkerJob) -> Option<Option<(u64, u64)>> {
-        self.0.get()?.files.lock().unwrap().remove(&job.dst())
+        let mut files = self.0.get()?.files.lock().unwrap();
+        let dst = job.dst();
+        let (source, _) = files.get(&dst)?;
+        if *source != job.entry.identity() {
+            return None;
+        }
+        files.remove(&dst).map(|(_, inode)| inode)
     }
 
     /// Whether the receiver has given an existing directory this metadata.
