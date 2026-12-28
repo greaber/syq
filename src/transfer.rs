@@ -934,22 +934,31 @@ impl Opts {
         })
     }
 
-    /// Whether the copy leaves out this entry, which is no directory, whatever is
-    /// at the destination. An error if a condition does not apply to it.
-    fn leaves_out(&self, entry: &Entry, root: &[u8]) -> Result<bool> {
-        let of_size = |size| {
-            self.max_size.is_some_and(|most| size > most)
-                || self.min_size.is_some_and(|least| size < least)
-        };
-        if entry.kind == Kind::File && of_size(entry.size) {
-            return Ok(true);
-        }
+    /// Whether `--where` selects this entry of the source `root`, as with
+    /// `Planner::selects_scanned_entry`.
+    fn selects(&self, entry: &Entry, root: &[u8]) -> Result<bool> {
         if self.expressions.selection.is_none() {
-            return Ok(false);
+            return Ok(true);
         }
         let path = crate::expression::source_path(root, &entry.path);
         let entry = crate::expression::file_from_entry(entry);
-        Ok(!self.expressions.selects(&entry, path)?)
+        self.expressions.selects(&entry, path)
+    }
+
+    /// Whether the copy takes files of this size.
+    fn takes_size(&self, size: u64) -> bool {
+        self.max_size.is_none_or(|most| size <= most)
+            && self.min_size.is_none_or(|least| size >= least)
+    }
+
+    /// Whether no lookup of a whole batch, or before that, may look at the
+    /// destination. Looking at a symlink can change its access time, so a preview
+    /// that compares those must not look twice, as it has to if such a lookup fails.
+    /// With `--copy-if` and preserved metadata, `stat_many` compares the strict
+    /// observation's identity and ctime against a second, rich snapshot.
+    fn looks_up_in_steps(&self) -> bool {
+        self.dry_run && self.inode_preservation.atimes
+            || self.inode_preservation.any() && self.expressions.update.is_some()
     }
 
     /// Whether a preview reports what it cannot look up. Previews never change
@@ -1615,13 +1624,15 @@ fn replace_rule(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
         || opts.hash_or_copy
         || opts.expressions.update.is_some()
         || opts.tuning.force_ranges();
+    // As `Planner::in_place_allowed`.
+    let is_new_target = opts.new_target && args.native.placement == Placement::As;
     (!takes_a_plan).then(|| ReplaceRule {
         trusts_time: passes_over_unchanged(opts),
         precise_mtime: opts.precise_mtime,
         keeps_newer: opts.update,
         keeps_all: opts.ignore_existing,
         in_place: opts.inplace_update,
-        new_in_place: opts.inplace,
+        new_in_place: opts.inplace && !is_new_target,
     })
 }
 
@@ -5704,6 +5715,7 @@ fn run_transfer(
         if several && srcs.iter().any(is_unnamed)
             || !opts.recursive && roots.iter().any(is_directory)
             || opts.may_leave_out_any(srcs)
+            || opts.looks_up_in_steps()
             || check_native_sources(&args, srcs, roots).is_err()
             || args.copy_policy.prune_before
             || args.files_from.is_some()
@@ -5796,7 +5808,8 @@ fn run_transfer(
                 compress: args.compress,
                 rule: rule.unwrap_or_default(),
                 hash_block,
-                leaves_out: &|source, entry| opts.leaves_out(entry, &srcs[source].path).ok(),
+                selects: &|source, entry| opts.selects(entry, &srcs[source].path).ok(),
+                takes_size: &|size| opts.takes_size(size),
                 hardlinks: opts.hardlinks,
                 ahead: offer,
             },

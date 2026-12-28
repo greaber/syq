@@ -224,6 +224,14 @@ impl FsOps {
         root: Option<&Entry>,
         selected: &SelectedDestination,
     ) -> Option<DoneAhead> {
+        #[cfg(debug_assertions)]
+        let _ = record_test_event(
+            "SYQ_TEST_CONTENTS_AHEAD",
+            format_args!(
+                "{}",
+                ahead.files.iter().map(|it| it.data.len()).sum::<usize>()
+            ),
+        );
         let filesystem = selected.filesystem.as_ref()?.as_ref()?;
         if !filesystem.takes_files_ahead() || names.sources.len() != names.others.len() {
             return None;
@@ -456,21 +464,25 @@ impl FsOps {
         if !self.holds_others(names, directories).ok()?? {
             return Some(ListedAhead::Nothing);
         }
-        let all: HashSet<&[u8]> = directories.iter().map(Vec::as_slice).collect();
-        let is_within = |path: &[u8]| {
+        let is_within = |path: &[u8], directories: &HashSet<&[u8]>| {
             let parents = path.iter().rposition(|&byte| byte == b'/');
             let parent = parents.map_or(&b""[..], |at| &path[..at]);
-            !path.is_empty() && all.contains(parent)
+            !path.is_empty() && directories.contains(parent)
         };
+        let all: HashSet<_> = directories.iter().map(Vec::as_slice).collect();
+        let own_directories: HashSet<_> = names.directories.iter().map(Vec::as_slice).collect();
         // What the copy has there itself is all there by now, but on some file systems
         // with another spelling, which the sender has to see.
         let own = names.others.iter().zip(&names.sources);
-        let own = own.filter(|(_, source)| **source != LeafSource::Nothing);
+        let own = own.filter(|(path, source)| {
+            // Beside the directories, there can be files that are sources themselves.
+            **source != LeafSource::Nothing && is_within(path, &own_directories)
+        });
         let mut own: HashSet<&[u8]> = own.map(|(path, _)| &path[..]).collect();
         let mut left = LISTED_BYTES;
         let mut listed = Vec::new();
         for (index, path) in directories.iter().enumerate() {
-            if is_within(path) {
+            if is_within(path, &all) {
                 continue;
             }
             let roots = vec![(names.directories[index].clone(), None)];
@@ -517,11 +529,10 @@ impl FsOps {
             return None;
         }
         // What the patterns leave out stays.
-        let directories: HashSet<&[u8]> = names.directories.iter().map(|it| &it[..]).collect();
         let is_own = |(index, found): &(u32, ListedEntries)| {
             let root = &names.directories[*index as usize];
             let mut entries = found.entries.iter();
-            entries.all(|it| directories.contains(&join(root, &it.path)[..]))
+            entries.all(|it| own_directories.contains(&join(root, &it.path)[..]))
         };
         Some(match listed.iter().all(is_own) {
             true => ListedAhead::Nothing,

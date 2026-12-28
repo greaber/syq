@@ -7766,9 +7766,8 @@ fn named_files_filtered_in_the_middle_keep_lookup_positions() {
         assert!(stdout.contains("unchanged (64 files)"), "{stdout}");
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
         assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
-        // The receiver is told all names at first, and that this one is left alone.
-        let widest = if foreseen { 65 } else { 64 };
-        assert_eq!(widest_destination_lookup(&lookups), widest, "{lookups}");
+        // The receiver never hears the name that is left out.
+        assert_eq!(widest_destination_lookup(&lookups), 64, "{lookups}");
     }
 }
 

@@ -316,10 +316,11 @@ const HASHED_AHEAD_FILES: usize = 64;
 const HASHED_AHEAD_BYTES: u64 = 4 << 20;
 
 /// More files than that are hashed if the reply is about this small nevertheless,
-/// at so many bytes for each of them and for each that was looked up. TCP sends that
-/// much at first, and the rest a round trip later.
+/// at so many bytes for each of them and its blocks, and for each that was looked up.
+/// TCP sends that much at first, and the rest a round trip later.
 const HASHED_AHEAD_REPLY: usize = 12 << 10;
-const HASHES_BYTES: usize = 48;
+const HASHED_BYTES: usize = 32;
+const HASH_BYTES: usize = 16;
 const FOUND_BYTES: usize = 12;
 
 /// What `FsOps::look_in_operator_directory` finds.
@@ -1823,7 +1824,11 @@ impl FsOps {
             })
             .collect();
         let bytes: u64 = reads.iter().map(|(_, read)| read.len).sum();
-        let reply = reads.len() * HASHES_BYTES + found.iter().flatten().count() * FOUND_BYTES;
+        let blocks = reads.iter();
+        let blocks = blocks.map(|(_, read)| read.len.div_ceil(hashing.block.max(1)) as usize);
+        let reply = reads.len() * HASHED_BYTES
+            + blocks.sum::<usize>() * HASH_BYTES
+            + found.iter().flatten().count() * FOUND_BYTES;
         let many = reads.len() > HASHED_AHEAD_FILES && reply > HASHED_AHEAD_REPLY;
         if many || bytes > HASHED_AHEAD_BYTES {
             return Vec::new();

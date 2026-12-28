@@ -114,7 +114,9 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        let (bytes, each) = match (since.is_some() || self.is_new, is_all) {
+        // Those that are there may stay, or be changed in place.
+        let replaces = !names.rule.keeps_all && !names.rule.in_place;
+        let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
             _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),

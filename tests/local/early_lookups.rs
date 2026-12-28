@@ -1047,6 +1047,13 @@ fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
         ("rsync -a src/ host:DST/", true, 0),
         ("rsync -a src/ host:DST/ --max-size=1", true, 0),
         ("rsync -a src host:DST/ --exclude=src", false, 0),
+        // It must look at a symlink only once.
+        ("rsync -a --atimes src/ host:DST/", false, 0),
+        (
+            "cp --srcs-in src --to host --into DST --copy-if src.size>9B --copy-metadata=xattrs",
+            false,
+            0,
+        ),
     ] {
         let _ = fs::remove_file(t.path("foreseen"));
         let command = command.replace("DST", &t.s("dst"));

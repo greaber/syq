@@ -198,6 +198,7 @@ pub(super) enum LookupBehind {
     Wanted(Vec<PathBytes>),
     /// Sent as one of so many requests.
     Sent(Vec<PathBytes>, crate::conn::PendingReply, Option<u64>),
+    Found(Vec<(PathBytes, Option<Entry>)>, Option<u64>),
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -3206,8 +3207,7 @@ impl Planner<'_> {
         if self.dst.requests_sent().is_none()
             // An inaccessible child must not be taken for absent.
             || self.container_access.is_some()
-            || self.compares_two_lookups()
-            || self.previews_access_times()
+            || self.looks_up_in_steps()
             // A preview uses nothing in a destination that it cannot search.
             || self.opts.dry_run && self.blocked_directory_paths.contains(&self.dst_root)
         {
@@ -3486,10 +3486,7 @@ impl Planner<'_> {
                 return self.flush_leaf_ops(leaf_ops.ops, &leaf_ops.names);
             } else {
                 // Leaves are planned once every directory exists.
-                if self.can_look_behind(&others) {
-                    let paths = others.iter().map(|planned| planned.dst.clone());
-                    self.behind_creations = LookupBehind::Wanted(paths.collect());
-                }
+                self.behind_creations = self.lookup_behind(&others);
                 let created = self.create_directories(
                     &planned,
                     dst_root,
@@ -3497,9 +3494,7 @@ impl Planner<'_> {
                     &mut LeafOps::default(),
                     joined,
                 )?;
-                if let LookupBehind::Wanted(_) = self.behind_creations {
-                    self.behind_creations = LookupBehind::None;
-                }
+                self.await_lookup_behind()?;
                 if !created {
                     return Ok(());
                 }
@@ -3557,7 +3552,7 @@ impl Planner<'_> {
         }
         let stats = if self.destination_children_known_missing {
             self.stat_fresh_descendants(root_entry, others.iter().map(|planned| &planned.dst))?
-        } else if let Some(stats) = self.looked_up_behind(&others)? {
+        } else if let Some(stats) = self.looked_up_behind(&others) {
             stats
         } else {
             self.stat_many_with_dry_run_overlay(
@@ -3568,53 +3563,73 @@ impl Planner<'_> {
         Ok(others.into_iter().zip(stats).collect())
     }
 
-    /// Whether one plain lookup asks about these leaves, and takes a round trip.
-    fn can_look_behind(&self, leaves: &[Planned]) -> bool {
-        let bytes = leaves.iter().map(|it| source_request_bytes(&it.dst, None));
-        self.opts.dst_remote
+    /// The lookup of these leaves, if a single plain one asks about them and takes a
+    /// round trip.
+    fn lookup_behind(&self, leaves: &[Planned]) -> LookupBehind {
+        let paths = leaves.iter().map(|planned| &planned.dst);
+        let paths = paths.filter(|path| !self.under_blocked_directory(path));
+        let bytes = paths.clone().map(|path| source_request_bytes(path, None));
+        let is_plain = self.opts.dst_remote
             && !self.opts.dry_run
             && self.opts.expressions.update.is_none()
-            && !self.destination_children_known_missing
-            && !leaves.is_empty()
-            && bytes.sum::<usize>() <= SOURCE_BATCH_PATH_BYTES
+            && !self.destination_children_known_missing;
+        match bytes.sum() {
+            1..=SOURCE_BATCH_PATH_BYTES if is_plain => {
+                LookupBehind::Wanted(paths.cloned().collect())
+            }
+            _ => LookupBehind::None,
+        }
     }
 
     /// Send the lookup that is wanted behind the last creation.
     fn look_up_behind(&mut self) -> Result<()> {
-        if let LookupBehind::Wanted(paths) = std::mem::take(&mut self.behind_creations) {
-            let reply = self.dst.send_pending(Request::StatMany {
-                paths: paths.clone(),
-                sources: None,
-                follow: false,
-            })?;
-            let sent = self.dst.requests_sent();
-            self.behind_creations = LookupBehind::Sent(paths, reply, sent);
-        }
+        let LookupBehind::Wanted(paths) = &mut self.behind_creations else {
+            return Ok(());
+        };
+        let paths = std::mem::take(paths);
+        let reply = self.dst.send_pending(Request::StatMany {
+            paths: paths.clone(),
+            sources: None,
+            follow: false,
+        })?;
+        let sent = self.dst.requests_sent();
+        self.behind_creations = LookupBehind::Sent(paths, reply, sent);
         Ok(())
     }
 
-    /// What such a lookup found for these leaves, if there was one for all of them
-    /// and it still counts.
-    fn looked_up_behind(&mut self, leaves: &[Planned]) -> Result<Option<Vec<Option<Entry>>>> {
-        let LookupBehind::Sent(paths, reply, sent) = std::mem::take(&mut self.behind_creations)
-        else {
-            return Ok(None);
+    /// Take the reply to such a lookup, if it was sent.
+    fn await_lookup_behind(&mut self) -> Result<()> {
+        self.behind_creations = match std::mem::take(&mut self.behind_creations) {
+            LookupBehind::Sent(paths, reply, sent) => {
+                let found = stat_reply(self.dst.take_reply(reply)?)?;
+                anyhow::ensure!(found.len() == paths.len(), "destination stat count changed");
+                LookupBehind::Found(paths.into_iter().zip(found).collect(), sent)
+            }
+            _ => LookupBehind::None,
         };
-        let last = sent.is_some() && self.dst.requests_sent() == sent;
-        let found = stat_reply(self.dst.take_reply(reply)?)?;
-        anyhow::ensure!(found.len() == paths.len(), "destination stat count changed");
+        Ok(())
+    }
+
+    /// What it found for these leaves, if it was about all of them and still counts.
+    fn looked_up_behind(&mut self, leaves: &[Planned]) -> Option<Vec<Option<Entry>>> {
+        let LookupBehind::Found(found, sent) = std::mem::take(&mut self.behind_creations) else {
+            return None;
+        };
+        if sent.is_none() || self.dst.requests_sent() != sent {
+            return None;
+        }
         // Those beneath a directory that could not be created are left out since.
-        let mut found = paths.into_iter().zip(found);
+        let mut found = found.into_iter();
         let stats: Vec<_> = leaves
             .iter()
             .map_while(|leaf| Some(found.find(|(path, _)| *path == leaf.dst)?.1))
             .collect();
-        if !last || stats.len() != leaves.len() {
-            return Ok(None);
+        if stats.len() != leaves.len() {
+            return None;
         }
         self.progress
             .observe_destination_devices(stats.iter().flatten());
-        Ok(Some(stats))
+        Some(stats)
     }
 
     /// Plan leaves whose directories exist, queuing their files as one
@@ -4791,6 +4806,8 @@ impl Planner<'_> {
             .collect();
         if root_default.is_some() {
             held_directories.insert(self.dst_root.clone());
+            // The last request then follows the creations.
+            self.behind_creations = LookupBehind::None;
         }
         let mut waiting: Vec<Vec<(Planned, Option<Entry>)>> =
             (0..mkdirs.len()).map(|_| Vec::new()).collect();
@@ -5033,7 +5050,10 @@ impl Planner<'_> {
                 count,
             });
         }
-        if stream.queue.is_empty() && !stream.stopped && !stream.in_flight.is_empty() {
+        if stream.queue.is_empty()
+            && !stream.stopped
+            && (1..REQUESTS_IN_FLIGHT).contains(&stream.in_flight.len())
+        {
             self.look_up_behind()?;
         }
         Ok(())
@@ -5802,8 +5822,7 @@ impl Planner<'_> {
     /// as the batch arrives (`inspect_destination_batch`).
     pub(super) fn batch_lookups_configured(&self) -> bool {
         self.opts.dst_remote
-            && !self.compares_two_lookups()
-            && !self.previews_access_times()
+            && !self.looks_up_in_steps()
             && self.buffer.is_none()
             && !self.destination_children_known_missing
     }
@@ -5869,18 +5888,9 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Looking at a symlink can change its access time. A preview that
-    /// compares those must not look twice, as it has to if a lookup of a whole
-    /// batch fails.
-    fn previews_access_times(&self) -> bool {
-        self.opts.dry_run && self.opts.inode_preservation.atimes
-    }
-
-    /// With both options stat_many compares the strict observation's
-    /// identity and ctime against a second, rich snapshot.
-    fn compares_two_lookups(&self) -> bool {
-        self.opts.inode_preservation.any()
-            && (self.opts.expressions.update.is_some() || self.early_lookups.rich_batch_deferred)
+    fn looks_up_in_steps(&self) -> bool {
+        self.opts.looks_up_in_steps()
+            || self.opts.inode_preservation.any() && self.early_lookups.rich_batch_deferred
     }
 
     fn batch_stats(

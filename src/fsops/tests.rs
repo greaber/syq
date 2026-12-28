@@ -12906,7 +12906,7 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
 
     names.sources.clear();
     names.others.clear();
-    let most = HASHED_AHEAD_REPLY / (HASHES_BYTES + FOUND_BYTES);
+    let most = HASHED_AHEAD_REPLY / (HASHED_BYTES + HASH_BYTES + FOUND_BYTES);
     for index in 0..=most {
         let file = path(&format!("many-{index}"));
         fs::write(&file, b"old").unwrap();

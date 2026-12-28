@@ -1613,3 +1613,147 @@ fn an_idle_upload_leaves_a_rounded_directory_time() {
     assert_eq!(log, "wrote 0 and finished");
     assert_same(&t, "src", "dst", true);
 }
+
+/// A file whose name must be new is there as a whole or not at all, also if new files
+/// may be written in place, so the same command can be used again.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_exact_file_is_never_written_in_place_ahead() {
+    for place in ["--in-place=new", "--in-place=update"] {
+        let t = Tmp::new();
+        change(&t, "src/file", b"contents", 1_600_000_000);
+        let args = ["cp", &t.s("src/file"), place, "--as-new", &t.s("file")];
+        let fail = [("SYQ_TEST_FAIL_INPLACE_PUT", "1")];
+        let (output, log) = push(&t, &args, &fail);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 1", "{args:?}");
+        assert_eq!(read(&t.path("file")), b"contents");
+    }
+}
+
+/// A condition can fail for what the copy does not take, and then nothing is changed.
+#[test]
+fn a_condition_that_fails_changes_nothing() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    change(&t, "dst/file", b"older", 1_500_000_000);
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(t.path("src/pipe"))
+        .status();
+    assert!(fifo.unwrap().success());
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let args = ["cp", "--srcs-in", &src, "--into", &dst];
+    let condition = ["--where", "1KiB / src.size > 0"];
+    let (output, log) = push(&t, &[&args[..], &condition].concat(), &[]);
+    let said = stderr_of(&output);
+    assert!(said.contains("division by zero"), "{said}");
+    assert_eq!((output.status.success(), log.as_str()), (false, ""));
+    assert_eq!(read(&t.path("dst/file")), b"older");
+}
+
+/// Contents that the destination may turn out not to take only go ahead if they are
+/// few, whatever has changed.
+#[cfg(debug_assertions)]
+#[test]
+fn many_contents_do_not_go_ahead_in_vain() {
+    for (options, all_go) in [
+        (&["cp", "--if-exists=keep"][..], false),
+        (&["rsync", "-a", "--ignore-existing"], false),
+        (&["cp", "--in-place=update"], false),
+        (&["rsync", "-a", "--inplace"], false),
+        (&["rsync", "-a", "-c"], false),
+        (&["rsync", "-a", "-u"], true),
+        (&["rsync", "-a", "--exclude=*.o"], true),
+    ] {
+        let t = Tmp::new();
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let (contents, remote) = (format!("{src}/"), format!("host:{dst}/"));
+        let ends = match options[0] {
+            "rsync" => vec![&*contents, &*remote],
+            _ => vec!["--srcs-in", &*src, "--into", &*dst],
+        };
+        let args = [options, &ends[..]].concat();
+        let (ahead, count) = (t.s("ahead"), 4);
+        for (second, size) in [(0, 40_000), (1, 40_000), (2, 1000)] {
+            for i in 0..count {
+                let contents = prng(size, 100 + second * 10 + i);
+                let time = 1_600_000_000 + second as i64;
+                change(&t, &format!("src/{i}"), &contents, time);
+            }
+            let _ = fs::remove_file(&ahead);
+            let (output, _) = push(&t, &args, &[("SYQ_TEST_CONTENTS_AHEAD", &ahead)]);
+            assert_output_ok(&output);
+            let sent = fs::read_to_string(&ahead).unwrap_or_default();
+            let sent: usize = sent.trim().parse().unwrap_or_default();
+            let expected = match second {
+                0 => 0,
+                1 if !all_go => 0,
+                _ => count as usize * size,
+            };
+            assert_eq!(sent, expected, "{options:?} {second}");
+        }
+    }
+}
+
+/// Files are looked up once, however many requests their directories take.
+#[test]
+fn many_new_directories_take_one_lookup() {
+    let t = Tmp::new();
+    let long = "d".repeat(230);
+    let dst = format!("dst{}", format!("/{long}").repeat(15));
+    change(&t, &format!("{dst}/other"), b"other", 1_500_000_000);
+    for i in 0..1200 {
+        fs::create_dir_all(t.path(&format!("src/{long}-{i}"))).unwrap();
+    }
+    for i in 0..8 {
+        change(&t, &format!("src/{i}"), b"contents", 1_600_000_000);
+    }
+    let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s(&dst)];
+    let (output, _) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let creations = requests.lines().filter(|line| line.parse::<u32>().is_ok());
+    assert!(creations.count() > 1, "{requests}");
+    let lookups = requests.lines().filter(|line| *line == "stat 8");
+    assert_eq!(lookups.count(), 1, "{requests}");
+}
+
+/// What is beneath something in the way of its directory is not looked up.
+#[test]
+fn nothing_beneath_a_conflict_is_looked_up() {
+    let t = Tmp::new();
+    for path in ["src/conflict/a", "src/conflict/b", "src/new/c"] {
+        change(&t, path, b"contents", 1_600_000_000);
+    }
+    write(&t.path("dst/conflict"), b"in the way");
+    let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s("dst")];
+    let (output, _) = push(&t, &args, &[("SYQ_TEST_NOTHING_FORESEEN", "1")]);
+    assert!(!output.status.success());
+    assert_eq!(read(&t.path("dst/new/c")), b"contents");
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let mut lookups = requests.lines().filter(|line| line.starts_with("stat "));
+    assert_eq!(lookups.next(), Some("stat 1"), "{requests}");
+    assert_eq!(lookups.next(), None, "{requests}");
+}
+
+/// A source that is a file is in none of the directories that a copy prunes.
+#[test]
+fn a_file_beside_a_pruned_directory_takes_no_other_look() {
+    let t = Tmp::new();
+    for path in ["src/tree/a", "src/file"] {
+        change(&t, path, b"contents", 1_600_000_000);
+    }
+    let destination = format!("host:{}/", t.s("dst"));
+    let sources = [t.s("src/tree"), t.s("src/file")];
+    let args = ["rsync", "-a", "--delete", &sources[0], &sources[1]];
+    let args = [&args[..], &[&destination]].concat();
+    for extra in ["dst/tree/extra", "dst/kept"] {
+        write(&t.path(extra), b"extra");
+        let (output, _) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        assert!(!requests.contains("stat "), "{requests}");
+        assert_eq!(t.path(extra).exists(), extra == "dst/kept");
+        assert_same(&t, "src/tree", "dst/tree", true);
+    }
+}

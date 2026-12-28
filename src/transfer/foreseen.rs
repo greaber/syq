@@ -70,9 +70,11 @@ pub(super) struct Telling<'a> {
     /// The receiver is to hash files that the copy may replace, in blocks of this
     /// size. For that it is told what each source is like, if there is room.
     pub hash_block: Option<u64>,
-    /// Whether the copy leaves out an entry of the source at this place that the
-    /// scan finds. None if that cannot be told.
-    pub leaves_out: &'a dyn Fn(usize, &Entry) -> Option<bool>,
+    /// Whether `--where` selects this entry of the source at this place, which is no
+    /// directory. None if that fails, which stops the copy.
+    pub selects: &'a dyn Fn(usize, &Entry) -> Option<bool>,
+    /// Whether the copy takes files of this size.
+    pub takes_size: &'a dyn Fn(u64) -> bool,
     /// The copy links files that are linked in the source.
     pub hardlinks: bool,
     /// What may go along with the names.
@@ -126,6 +128,10 @@ pub(super) fn scan_ahead(
         if telling.hardlinks && entry.nlink > 1 && entry.kind != Kind::Dir {
             return None;
         }
+        // Even those that the copy never takes can stop it.
+        if entry.kind != Kind::Dir && !(telling.selects)(source, entry)? {
+            continue;
+        }
         // Nothing is said about what the copy never takes.
         let list = match entry.kind {
             Kind::Dir => &mut names.directories,
@@ -142,7 +148,7 @@ pub(super) fn scan_ahead(
             directories.push(entry);
         } else {
             names.sources.push(match entry.kind {
-                _ if (telling.leaves_out)(source, entry)? => LeafSource::Nothing,
+                Kind::File if !(telling.takes_size)(entry.size) => LeafSource::Nothing,
                 Kind::File => LeafSource::File {
                     size: entry.size,
                     mtime: entry.mtime,
