@@ -617,7 +617,7 @@ fn a_copy_onto_something_else_is_refused_as_ever() {
             let last = if command == "rsync" { &remote } else { &target };
             let (output, log) = push(&t, &[&args[..], &[last]].concat(), env);
             assert_eq!(log, "", "{sources:?} {options} {target}");
-            // What is in a directory that has to be new is not even looked at.
+            // Nothing in a directory that has to be new is looked up.
             if options.ends_with("-new") {
                 let requests = fs::read_to_string(t.path("requests")).unwrap();
                 assert_eq!(requests, "lookup 1\n", "{sources:?} {options} {target}");
@@ -1877,6 +1877,9 @@ fn a_move_into_a_free_place_takes_one_request() {
             });
             let (output, log) = push(&t, &args, env);
             assert_output_ok(&output);
+            if env.is_empty() && !expected.is_empty() {
+                assert_asked_once(&t);
+            }
             let left = ["src/one", "src/tree/a", "src/tree/sub/b", "src/tree"];
             let left = left.map(|path| t.path(path).exists());
             ((summary(&output), tree(&t, "dst"), left), log)
@@ -1884,8 +1887,13 @@ fn a_move_into_a_free_place_takes_one_request() {
         let (usual, log) = copy(&[("SYQ_TEST_NOTHING_FORESEEN", "1")]);
         assert_eq!(log, "", "{command} {there:?}");
         let (ahead, log) = copy(&[]);
-        let log = log.trim_end_matches(" and finished");
-        assert_eq!(log, expected, "{command} {there:?}");
+        // `cp` and `mv` leave the times of directories that were there.
+        let finishes = expected.starts_with("made") || command.contains("rsync");
+        let end = match finishes && !expected.is_empty() {
+            true => " and finished",
+            false => "",
+        };
+        assert_eq!(log, format!("{expected}{end}"), "{command} {there:?}");
         assert_eq!(ahead, usual, "{command} {there:?}");
     }
 }
@@ -1932,19 +1940,21 @@ fn a_source_that_changes_after_it_was_sent_ahead_is_not_removed() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_new_target_that_is_replaced_is_left_alone() {
-    // With a file that does not go ahead, that can happen long after what does.
+    // That can happen while files are written ahead, or long after if others are not.
     let commands = ["mv --as-new", "cp --prune --as-new", "cp --as-new"];
-    for (command, all) in commands.iter().flat_map(|it| [(*it, true), (*it, false)]) {
+    let cases = [(true, false), (true, true), (false, true)];
+    let cases = commands.iter().flat_map(|it| cases.map(|case| (*it, case)));
+    for (command, (early, with_others)) in cases {
         let t = Tmp::new();
         for path in ["src/a", "src/sub/b"] {
             change(&t, path, b"contents", 1_600_000_000);
         }
-        if !all {
+        if with_others {
             change(&t, "src/large", &prng(400_000, 1), 1_600_000_000);
         }
         let (src, dst) = (t.s("src"), t.s("dst"));
         let (ready, proceed) = (t.s("ready"), t.s("proceed"));
-        let hold = if all {
+        let hold = if early {
             [
                 ("SYQ_TEST_WROTE_AHEAD_READY_FILE", &ready[..]),
                 ("SYQ_TEST_WROTE_AHEAD_CONTINUE_FILE", &proceed[..]),
@@ -1965,19 +1975,24 @@ fn a_new_target_that_is_replaced_is_left_alone() {
             wait_for("the files", deadline, || t.path("ready").exists());
             fs::rename(&dst, t.path("moved-away")).unwrap();
             write(&t.path("dst/theirs"), b"theirs");
+            write(&t.path("dst/large"), b"theirs");
             fs::create_dir(t.path("dst/sub")).unwrap();
             set_mtime(&t.path("dst/sub"), 1_500_000_000);
             set_mtime(&t.path("dst"), 1_500_000_000);
             write(&t.path("proceed"), b"");
             copy.join().unwrap()
         });
-        assert!(!output.status.success(), "{command} {all}: {output:?}");
+        let context = format!("{command} {early} {with_others}");
+        assert!(!output.status.success(), "{context}: {output:?}");
         assert!(stderr_of(&output).contains("changed"), "{output:?}");
-        assert!(!log.contains("finished"), "{command}: {log}");
-        assert_eq!(read(&t.path("dst/theirs")), b"theirs");
+        assert!(!log.contains("finished"), "{context}: {log}");
+        assert_eq!(log.starts_with("made 2, "), !early, "{context}: {log}");
+        for path in ["dst/theirs", "dst/large"] {
+            assert_eq!(read(&t.path(path)), b"theirs", "{context} {path}");
+        }
         for path in ["dst", "dst/sub"] {
             let time = fs::metadata(t.path(path)).unwrap().mtime();
-            assert_eq!(time, 1_500_000_000, "{command} {all} {path}");
+            assert_eq!(time, 1_500_000_000, "{context} {path}");
         }
         assert!(t.path("src/a").exists() && t.path("src/sub/b").exists());
     }

@@ -1497,11 +1497,15 @@ impl Planner<'_> {
         };
         match current {
             Some(entry) if entry.dev == dev && entry.ino == ino => Ok(Some(entry)),
-            _ => bail!(
-                "target {} changed after the placement precondition was checked",
-                self.shown_dst_root
-            ),
+            _ => Err(self.target_changed()),
         }
+    }
+
+    fn target_changed(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "target {} changed after the placement precondition was checked",
+            self.shown_dst_root
+        )
     }
 
     fn selected_file_is_ignored(&mut self, path: &[u8]) -> Result<bool> {
@@ -5226,8 +5230,12 @@ impl Planner<'_> {
                 ops.push(early.created.remove(index));
             }
             let (error, created) = match self.opts.done_ahead.made_target(&ops) {
-                Some((dev, ino)) => (None, Ok(Some(TargetCondition::Matches { dev, ino }))),
-                None => self.create_target(ops)?,
+                TargetAhead::Made((dev, ino)) | TargetAhead::Stayed((dev, ino)) => {
+                    (None, Ok(Some(TargetCondition::Matches { dev, ino })))
+                }
+                // Before anything else is written there.
+                TargetAhead::Lost => (None, Err(self.target_changed())),
+                TargetAhead::NotMade => self.create_target(ops)?,
             };
             self.emit_directory_result(
                 &self.dst_root,
@@ -5285,9 +5293,9 @@ impl Planner<'_> {
         // A plain lookup, as in `inspect_mutation_root`.
         let found = self.dst.send_pending(Request::PruneLookup {
             paths: vec![self.dst_root.clone()],
-        })?;
+        });
         let applied = self.dst.take_reply(applied)?;
-        let found = self.dst.take_reply(found).and_then(stat_reply);
+        let found = found.and_then(|found| stat_reply(self.dst.take_reply(found)?));
         let error = self.applied(applied, count)?.into_iter().next().flatten();
         let created = found.map(|mut found| {
             let created = found.pop().flatten();

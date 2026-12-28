@@ -26,7 +26,9 @@
 //! would send. Whatever was not done, or failed, it requests as usual.
 
 use super::*;
-use crate::proto::{DirectoryAhead, DoneAhead, FileAhead, FoundEntries, ListedEntries, SentAhead};
+use crate::proto::{
+    DirectoryAhead, DoneAhead, FileAhead, FoundEntries, ListedEntries, SentAhead, TargetAhead,
+};
 
 /// About what the entries that are listed for a copy that prunes take at most, and
 /// what one takes besides its name. The sender would ask for the same otherwise, so
@@ -366,7 +368,13 @@ impl FsOps {
             if self.apply(&target).first()?.is_err() {
                 return Some(done);
             }
-            done.target = Some(self.identity_ahead(&paths[0])?);
+            match self.identity_ahead(&paths[0]) {
+                Some(identity) => done.target = TargetAhead::Made(identity),
+                None => {
+                    done.target = TargetAhead::Lost;
+                    return Some(done);
+                }
+            }
         }
         // If one fails, the sender asks for all of it again.
         if !making.is_empty() && self.apply(&making).iter().any(Result::is_err) {
@@ -405,9 +413,13 @@ impl FsOps {
             "files that were written ahead",
         );
         // Another program can have put something else in the place of a new target.
-        let target = done.target;
-        let stayed = |ops: &mut Self| ops.identity_ahead(&paths[0]) == target;
-        if target.is_some() && !stayed(self) {
+        let target = match done.target {
+            TargetAhead::Made(identity) => Some(identity),
+            _ => None,
+        };
+        let stayed = |ops: &mut Self| target.is_none() || ops.identity_ahead(&paths[0]) == target;
+        if !stayed(self) {
+            done.target = TargetAhead::Lost;
             return Some(done);
         }
         let only_times = |(found, last): &(&Entry, &Last<'_>)| {
@@ -429,8 +441,12 @@ impl FsOps {
             }
         }
         // Otherwise the sender goes on, perhaps for long, and has to look at the end.
-        let finished = done.directories.is_some();
-        done.target_stayed = finished && target.is_some() && stayed(self);
+        if let (Some(identity), Some(_)) = (target, &done.directories) {
+            done.target = match stayed(self) {
+                true => TargetAhead::Stayed(identity),
+                false => TargetAhead::Lost,
+            };
+        }
         #[cfg(debug_assertions)]
         let _ = record_test_event(
             "SYQ_TEST_SENT_AHEAD",

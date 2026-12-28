@@ -17,7 +17,7 @@ use super::*;
 use crate::fsops::ahead::{Directories, Making};
 use crate::proto::{
     ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, ListedAhead,
-    ListedEntries, SentAhead,
+    ListedEntries, SentAhead, TargetAhead,
 };
 use std::collections::HashMap;
 
@@ -289,11 +289,10 @@ type DoneFile = (FileIdentity, Option<(u64, u64)>);
 #[derive(Debug)]
 struct DoneByPath {
     files: Mutex<HashMap<PathBytes, DoneFile>>,
-    /// The requests for the new directories. It has carried out those for a target
-    /// that must be new if this has an identity, and the others if they were `made`.
+    /// The requests for the new directories. It has carried out those for a `target`
+    /// that must be new if it has made that, and the others if they were `made`.
     making: Option<Making>,
-    target: Option<(u64, u64)>,
-    target_stayed: bool,
+    target: TargetAhead,
     made: bool,
     directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
     /// What was at the place of each of these files, and the time of each
@@ -375,7 +374,6 @@ impl Done {
             files: Mutex::new(files.collect()),
             making,
             target: done.target,
-            target_stayed: done.target_stayed,
             made: done.made,
             directories: finished.collect(),
             files_before,
@@ -412,20 +410,26 @@ impl Done {
         making.is_some_and(|making| making.missing == missing && making.changes == changes)
     }
 
-    /// The identity of a target that must be new, if the receiver has made it. Then
-    /// it is there, so the same request, which these `ops` are, would fail.
-    pub(super) fn made_target(&self, ops: &[Op]) -> Option<(u64, u64)> {
-        let done = self.0.get()?;
-        let (dev, ino) = done.target?;
-        debug_assert!(done.making.as_ref().is_some_and(|it| it.target == ops));
-        Some((dev, ino))
+    /// What has become of a target that must be new. If the receiver has made it, the
+    /// same request, which these `ops` are, would fail.
+    pub(super) fn made_target(&self, ops: &[Op]) -> TargetAhead {
+        let Some(done) = self.0.get() else {
+            return TargetAhead::NotMade;
+        };
+        debug_assert!(
+            done.target == TargetAhead::NotMade
+                || done.making.as_ref().is_some_and(|it| it.target == ops)
+        );
+        done.target
     }
 
     /// Whether the receiver has made a target that must be new, has done all of the copy
     /// and then found it still there, and nothing was `sent` to it since.
     pub(super) fn target_stayed(&self, sent: Option<u64>) -> bool {
         let done = self.0.get();
-        done.is_some_and(|done| done.target_stayed && sent == Some(done.sent))
+        done.is_some_and(|done| {
+            matches!(done.target, TargetAhead::Stayed(_)) && sent == Some(done.sent)
+        })
     }
 
     /// What is in the directories of the sources, if nothing was `sent` to the

@@ -3038,11 +3038,7 @@ pub(crate) struct DirectoryAhead {
 /// What a receiver did with `SentAhead`. The rest it left alone.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct DoneAhead {
-    /// It has made the target that must be new (`fsops::ahead::Making`), which has
-    /// this identity.
-    pub target: Option<(u64, u64)>,
-    /// Nothing is left to do for the copy, and that was still there at the end.
-    pub target_stayed: bool,
+    pub target: TargetAhead,
     /// It has made the other missing directories.
     pub made: bool,
     /// The files that it published, by their place among the others, with the
@@ -3054,6 +3050,19 @@ pub(crate) struct DoneAhead {
     /// If the copy prunes and nothing else is left to do: what is in the
     /// directories of its sources, by the place of each.
     pub listed: Option<ListedAhead>,
+}
+
+/// What has become of a target that must be new, with its device and inode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TargetAhead {
+    /// The receiver has not made it (`fsops::ahead::Making`).
+    #[default]
+    NotMade,
+    Made((u64, u64)),
+    /// That has done all of the copy, and it was still there at the end.
+    Stayed((u64, u64)),
+    /// It has made it, and then found something else at its place, or nothing.
+    Lost,
 }
 
 /// What there is besides the `PlannedNames`.
