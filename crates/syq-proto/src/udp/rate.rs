@@ -2076,6 +2076,26 @@ mod tests {
     }
 
     #[test]
+    fn what_connections_report_about_one_wait_adds_up() {
+        let mut path = crowded(1000.0, &[]);
+        for wait in 1..4 {
+            // Eighty left over as many milliseconds and arrive over eight, and every eighth belongs
+            // to the same connection.
+            let now = wait * 200 * MILLISECOND;
+            for n in 0..8 {
+                let ack = Ack {
+                    arrival: now + 7 * MILLISECOND + n * MILLISECOND / 10,
+                    spread_ns: 7 * MILLISECOND as u32,
+                    ..Ack::default()
+                };
+                let sent = [80 - n, 8 - n].map(|before| now - before * MILLISECOND);
+                path.look_for_turns(ack.arrival, sent, 10 * PACKET, &ack);
+            }
+        }
+        assert!(path.takes_turns());
+    }
+
+    #[test]
     fn an_acknowledgement_for_nothing_new_says_nothing_about_waiting() {
         let mut path = crowded(1000.0, &[]);
         for now in (1..10).map(|n| n * 200 * MILLISECOND) {
