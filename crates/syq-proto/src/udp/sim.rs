@@ -839,6 +839,8 @@ struct Crowd {
     back: Link,
     /// When each copy begins.
     copies: Vec<Time>,
+    /// Every other connection of a copy takes so much longer there.
+    longer: Time,
     cubic: usize,
     bbr: usize,
     time: Time,
@@ -874,6 +876,7 @@ impl Crowd {
             there,
             back,
             copies,
+            longer,
             cubic,
             bbr,
             time,
@@ -946,6 +949,9 @@ impl Crowd {
                     while ends[end].transmit(now, &mut out).is_some() {
                         for datagram in out.chunks(ends[end].sent_segment()) {
                             if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
+                                let id = super::packet::header(datagram).map_or(0, |(id, _)| id);
+                                let is_longer = end == 0 && id % 2 == 1;
+                                let at = at + if is_longer { longer } else { 0 };
                                 order += 1;
                                 events.push(Reverse((at, order, copy, 1 - end)));
                                 carried.insert(order, Event::Datagram(1 - end, datagram.to_vec()));

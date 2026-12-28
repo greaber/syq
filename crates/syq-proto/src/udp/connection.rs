@@ -556,6 +556,8 @@ impl Connection {
         }
         let mut answered = false;
         let mut fresh = 0;
+        // Bytes that arrived since the acknowledgement before this one.
+        let mut arrived = 0;
         while let Some((start, end)) = ranges.next_range() {
             if end > self.next_number {
                 return Err(Broken("a packet acknowledged before it was sent"));
@@ -574,6 +576,9 @@ impl Connection {
                 for number in from..to {
                     let packet = settle(number);
                     path.acknowledged(&packet.stamp, packet.size);
+                    if number >= ack.first {
+                        arrived += u64::from(packet.size);
+                    }
                 }
             });
             let mut mistaken = 0;
@@ -627,8 +632,8 @@ impl Connection {
                 self.newest_acked = Some((ack.newest, at));
                 let round_trip = now.saturating_sub(at + u64::from(ack.delay_us) * 1000);
                 path.heard(now, at, round_trip, ack);
-                let first = asking(ack.first).map(|packet| packet.stamp.at);
-                path.look_for_turns(now, first, at, ack);
+                let first = asking(ack.first).map_or(at, |packet| packet.stamp.at);
+                path.look_for_turns(now, [first, at], arrived, ack);
                 // Over a slow link one burst takes several acknowledgements.
                 let (burst, since, later) = &mut self.burst_arrived;
                 if *burst == packet.burst {

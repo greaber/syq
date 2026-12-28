@@ -1061,6 +1061,7 @@ fn crowd(megabits: f64, times: (u64, u64), copies: u64, cubic: usize, bbr: usize
         there: link.clone(),
         back: link,
         copies: (0..copies).map(|n| n * 1500 * MILLISECOND).collect(),
+        longer: 0,
         cubic,
         bbr,
         time: 24 * SECOND,
@@ -1250,16 +1251,22 @@ fn a_queue_is_not_taken_for_waiting_for_a_turn() {
     }
 }
 
-/// Nor where they overtake others, and so arrive together with some that left long before.
+/// Nor where they arrive together with some that left long before, since they overtake those or are
+/// on a shorter way, even if acknowledgements get lost.
 #[test]
 fn overtaking_is_not_taken_for_waiting_for_a_turn() {
-    let shares = on_similar_paths(100.0, |megabits| {
-        let mut crowd = crowd(megabits, (20, 50), 1, 0, 0);
-        (crowd.there.jitter, crowd.there.reorder) = (8 * MILLISECOND, true);
-        (crowd.counted, crowd.time) = (2 * SECOND, 3 * SECOND);
-        crowd
-    });
-    assert!(shares.iter().all(|shares| !shares.turns));
+    for (jitter, longer, loss) in [(8, 0, 0.0), (0, 8, 0.0), (0, 30, 0.1)] {
+        let shares = on_similar_paths(100.0, |megabits| {
+            let mut crowd = crowd(megabits, (20, 50), 1, 0, 0);
+            (crowd.there.jitter, crowd.there.reorder) = (jitter * MILLISECOND, jitter > 0);
+            crowd.longer = longer * MILLISECOND;
+            (crowd.back.loss, crowd.back.burst) = (loss, 20.0);
+            (crowd.counted, crowd.time) = (2 * SECOND, 3 * SECOND);
+            crowd
+        });
+        let path = format!("{jitter} ms, {longer} ms longer, {loss} lost");
+        assert!(shares.iter().all(|shares| !shares.turns), "{path}");
+    }
 }
 
 /// When several copies begin on a slow path, it seems to lose a lot anyway. They
