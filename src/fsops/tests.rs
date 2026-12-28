@@ -12918,6 +12918,14 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     assert_eq!(hashed(&names), 0);
     names.sources[0] = LeafSource::Nothing;
     assert_eq!(hashed(&names), most);
+    // Fewer of files with several blocks.
+    let blocks = names.hashing.unwrap().block * 5;
+    names.sources[1] = file_source(blocks, 0, 0);
+    fs::write(path("many-1"), vec![b'o'; blocks as usize]).unwrap();
+    assert_eq!(hashed(&names), 0);
+    names.sources[1] = file_source(3, 0, 0);
+    fs::write(path("many-1"), b"old").unwrap();
+    assert_eq!(hashed(&names), most);
     // Fewer among more that are there.
     for index in 0..HASHED_AHEAD_REPLY / FOUND_BYTES {
         names.others.push(names.others[index % most].clone());

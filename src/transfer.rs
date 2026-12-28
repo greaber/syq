@@ -5695,9 +5695,9 @@ fn run_transfer(
     let mut root_before = None;
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
-    // Sources that are copied entirely. Where a file goes that `rsync` copies can
-    // depend on what is at the destination. The receiver is told no names for a
-    // copy that will not take place, or that leaves some of them out.
+    // Where the sources go. For a file that `rsync` copies, that can depend on what
+    // is at the destination. The receiver is told no names for a copy that will not
+    // take place, or if a source itself may be left out.
     let foreseen_names = |src_ctl: &mut dyn Conn,
                           dst_ctl: &mut dyn Conn,
                           sends_ahead: bool,

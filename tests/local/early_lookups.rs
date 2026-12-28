@@ -90,10 +90,11 @@ fn copy_with_batch(
         let _ = fs::remove_file(t.path(log));
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    // How much is looked up together does not depend on the temporary directory then.
     command
-        .args(["cp", "--srcs-in", &t.s("src"), "--to", "host", "--into"])
-        .arg(t.path("dst"))
-        .arg("--rsh")
+        .current_dir(&t.0)
+        .args(["cp", "--srcs-in", &t.s("src"), "--to", "host"])
+        .args(["--into", "dst", "--rsh"])
         .arg(rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .args(["--no-tcp", "--no-progress"])

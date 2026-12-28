@@ -3493,8 +3493,10 @@ impl Planner<'_> {
                     Vec::new(),
                     &mut LeafOps::default(),
                     joined,
-                )?;
-                self.await_lookup_behind()?;
+                );
+                let looked = self.await_lookup_behind();
+                let created = created?;
+                looked?;
                 if !created {
                     return Ok(());
                 }

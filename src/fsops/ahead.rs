@@ -299,7 +299,8 @@ impl FsOps {
                     found.is_some_and(|kind| kind != Kind::File)
                 }
                 LeafSource::Symlink => found == Some(Kind::Dir),
-                LeafSource::Nothing => false,
+                // Something in that can stop the deletions.
+                LeafSource::Nothing => ahead.prunes.is_some() && found == Some(Kind::Dir),
             }
         };
         if names.sources.iter().zip(others).any(in_the_way) {
@@ -443,7 +444,7 @@ impl FsOps {
             hash: file.hash,
             meta: file.meta,
             flags,
-            inplace: names.rule.new_in_place,
+            inplace: names.rule.new_in_place && found.is_none(),
             condition,
             replaces: found.is_some(),
             scanned,

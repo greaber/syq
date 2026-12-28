@@ -971,8 +971,8 @@ fn a_larger_tree_is_updated_with_one_request() {
         set_mtime(&t.path("src"), second);
     };
     times(1_600_000_000);
-    let destination = format!("host:{}/", t.s("dst"));
-    let args = ["rsync", "-a", "--delete", &t.s("src/"), &destination];
+    // With the path of the temporary directory it could be too much to look up at once.
+    let args = ["rsync", "-a", "--delete", &t.s("src/"), "host:dst/"];
     let copy = |expected: &str| {
         let (output, log) = push(&t, &args, &[]);
         assert_output_ok(&output);
@@ -1700,9 +1700,9 @@ fn many_contents_do_not_go_ahead_in_vain() {
 fn many_new_directories_take_one_lookup() {
     let t = Tmp::new();
     let long = "d".repeat(230);
-    let dst = format!("dst{}", format!("/{long}").repeat(15));
+    let dst = format!("dst/{long}/{long}");
     change(&t, &format!("{dst}/other"), b"other", 1_500_000_000);
-    for i in 0..1200 {
+    for i in 0..2000 {
         fs::create_dir_all(t.path(&format!("src/{long}-{i}"))).unwrap();
     }
     for i in 0..8 {
@@ -1756,4 +1756,23 @@ fn a_file_beside_a_pruned_directory_takes_no_other_look() {
         assert_eq!(t.path(extra).exists(), extra == "dst/kept");
         assert_same(&t, "src/tree", "dst/tree", true);
     }
+}
+
+/// A directory that cannot be read stops the deletions, also at the place of a file
+/// that the copy leaves out.
+#[test]
+fn an_unreadable_directory_at_a_place_left_out_stops_deletions() {
+    let t = Tmp::new();
+    change(&t, "src/sub/small", b"small", 1_600_000_000);
+    change(&t, "src/sub/large", &prng(100, 1), 1_600_000_000);
+    fs::create_dir_all(t.path("dst/sub/small")).unwrap();
+    let closed = t.path("dst/sub/small");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", "--delete", "--min-size=50", &t.s("src/")];
+    let (output, _) = push(&t, &[&args[..], &[&destination]].concat(), &[]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert!(stderr_of(&output).contains("skipping deletions"));
+    assert_eq!(read(&t.path("dst/sub/large")), prng(100, 1));
 }
