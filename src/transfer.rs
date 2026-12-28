@@ -902,6 +902,11 @@ impl Opts {
         self.src_remote && !self.dst_remote && !self.restricted_source
     }
 
+    /// Whether the sources that are files are removed at the end, here or by `syq mv`.
+    fn removes_sources(&self) -> bool {
+        self.moving || self.source_removals.is_some()
+    }
+
     /// Whether a condition may leave out files that a scan of the sources finds.
     fn leaves_out_scanned(&self) -> bool {
         self.expressions.selection.is_some()
@@ -5743,9 +5748,13 @@ fn run_transfer(
         // What a worker compares before it replaces it.
         let hashes = rule.is_some_and(|rule| !rule.keeps_all) && opts.reuses_blocks();
         let hash_block = hashes.then(|| small_compare::patch_block(&opts));
-        // Whether contents differ can only tell a receiver that may hash them.
+        // Whether contents differ can only tell a receiver that may hash them. It need
+        // not if it writes only where nothing is.
+        let existence = args.native.target_existence;
+        let is_new = existence == Existence::New;
+        let is_free = is_new || opts.removes_sources();
         let sends_ahead = sends_ahead
-            && rule.is_some_and(|rule| rule.trusts_time || rule.keeps_all || hashes)
+            && rule.is_some_and(|it| it.trusts_time || it.keeps_all || hashes || is_free)
             && !opts.inode_preservation.any()
             && !opts.sparse
             && !opts.snapshots.enabled()
@@ -5763,8 +5772,6 @@ fn run_transfer(
             && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
         // Nothing is in a new directory, so this only serves to send something
         // along, and only if nothing but a new one can take it.
-        let existence = args.native.target_existence;
-        let is_new = existence == Existence::New;
         let must_be_new = exact || root_create_condition == TargetCondition::Absent;
         if is_new && !(sends_ahead && must_be_new) {
             return None;

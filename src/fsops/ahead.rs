@@ -328,9 +328,12 @@ impl FsOps {
                 LeafSource::Nothing => ahead.prunes.is_some() && found == Some(Kind::Dir),
             }
         };
-        if names.sources.iter().zip(others).any(in_the_way)
-            || ahead.removes_sources && others.iter().any(Option::is_some)
-        {
+        // Nor may anything be there that could be the source which will be removed.
+        let taken = |(source, found): (&LeafSource, &Option<Entry>)| {
+            *source != LeafSource::Nothing && found.is_some()
+        };
+        let mut places = names.sources.iter().zip(others);
+        if places.clone().any(in_the_way) || ahead.removes_sources && places.any(taken) {
             return None;
         }
         let unchanged = names.sources.iter().zip(others);
@@ -363,8 +366,7 @@ impl FsOps {
             if self.apply(&target).first()?.is_err() {
                 return Some(done);
             }
-            let target = self.prune_lookup(&paths[..1]).ok()?.pop()??;
-            done.target = Some((target.dev, target.ino));
+            done.target = Some(self.identity_ahead(&paths[0])?);
         }
         // If one fails, the sender asks for all of it again.
         if !making.is_empty() && self.apply(&making).iter().any(Result::is_err) {
@@ -396,6 +398,18 @@ impl FsOps {
                 done.files.push((index as u32, identity));
             }
         }
+        #[cfg(debug_assertions)]
+        let _ = test_race_barrier(
+            "SYQ_TEST_WROTE_AHEAD_READY_FILE",
+            "SYQ_TEST_WROTE_AHEAD_CONTINUE_FILE",
+            "files that were written ahead",
+        );
+        // Another program can have put something else in the place of a new target.
+        let target = done.target;
+        let stayed = |ops: &mut Self| ops.identity_ahead(&paths[0]) == target;
+        if target.is_some() && !stayed(self) {
+            return Some(done);
+        }
         let only_times = |(found, last): &(&Entry, &Last<'_>)| {
             needs_only_a_time(found, last, names.rule.precise_mtime)
         };
@@ -411,9 +425,12 @@ impl FsOps {
                 done.listed = self.list_ahead(names, &paths, ignore);
             }
             if ahead.prunes.is_none() || matches!(done.listed, Some(ListedAhead::Nothing)) {
-                done.directories = self.finish_ahead(&directories, &last);
+                done.directories = self.finish_ahead(&directories, &last, target);
             }
         }
+        // Otherwise the sender goes on, perhaps for long, and has to look at the end.
+        let finished = done.directories.is_some();
+        done.target_stayed = finished && target.is_some() && stayed(self);
         #[cfg(debug_assertions)]
         let _ = record_test_event(
             "SYQ_TEST_SENT_AHEAD",
@@ -628,10 +645,21 @@ impl FsOps {
         Ok(Some(unknown))
     }
 
+    /// The device and inode of the directory at `path`.
+    fn identity_ahead(&mut self, path: &PathBytes) -> Option<(u64, u64)> {
+        let found = self.prune_lookup(std::slice::from_ref(path)).ok()?;
+        let directory = found.first()?.as_ref();
+        let directory = directory.filter(|found| found.kind == Kind::Dir)?;
+        Some((directory.dev, directory.ino))
+    }
+
+    /// Give the directories their last metadata. `target` is the identity of the first
+    /// one, if that had to be new.
     fn finish_ahead(
         &mut self,
         directories: &Directories<'_>,
         last: &[Last<'_>],
+        target: Option<(u64, u64)>,
     ) -> Option<Vec<ApplyResult>> {
         let ops: Vec<_> = last
             .iter()
@@ -640,8 +668,11 @@ impl FsOps {
                 path: directories.paths[last.index].clone(),
                 meta: last.meta.clone(),
                 flags: last.flags,
-                condition: match &directories.found[last.index] {
-                    Some(found) if !last.is_new => TargetCondition::Matches {
+                condition: match (&directories.found[last.index], target) {
+                    (_, Some((dev, ino))) if last.index == 0 => {
+                        TargetCondition::Matches { dev, ino }
+                    }
+                    (Some(found), _) if !last.is_new => TargetCondition::Matches {
                         dev: found.dev,
                         ino: found.ino,
                     },

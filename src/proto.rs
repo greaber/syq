@@ -3041,6 +3041,8 @@ pub(crate) struct DoneAhead {
     /// It has made the target that must be new (`fsops::ahead::Making`), which has
     /// this identity.
     pub target: Option<(u64, u64)>,
+    /// Nothing is left to do for the copy, and that was still there at the end.
+    pub target_stayed: bool,
     /// It has made the other missing directories.
     pub made: bool,
     /// The files that it published, by their place among the others, with the

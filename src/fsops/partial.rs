@@ -4749,7 +4749,10 @@ impl FsOps {
                     }
                     let found = prepared.entry.as_ref();
                     // Nothing can be beneath anything else, and the sender refuses that.
-                    if found.is_none_or(|it| it.kind == Kind::Dir) || names.is_only(root) {
+                    let may_go_on =
+                        found.is_none_or(|it| it.kind == Kind::Dir) || names.is_only(root);
+                    let goes_on = ahead.as_ref().is_none_or(|it| it.goes_on.with(found));
+                    if may_go_on && goes_on {
                         selected.found = self.look_up_names(&names, found, selected);
                         if let Some(ahead) = ahead {
                             selected.ahead = self.do_ahead(&names, ahead, found, selected);

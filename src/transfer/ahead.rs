@@ -117,8 +117,10 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        // Those that are there may stay, or be changed in place.
-        let replaces = !names.rule.keeps_all && !names.rule.in_place;
+        // Those that are there may stay, or be changed in place, and nothing goes ahead
+        // of a move then (`SentAhead::removes_sources`).
+        let replaces =
+            !names.rule.keeps_all && !names.rule.in_place && !self.opts.removes_sources();
         let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
@@ -247,7 +249,7 @@ impl Chosen {
             prunes: self.prunes,
             several: sources.len() > 1,
             new_target: self.new_target,
-            removes_sources: opts.moving || opts.source_removals.is_some(),
+            removes_sources: opts.removes_sources(),
             goes_on,
         };
         Ok(Some((ahead, sent)))
@@ -291,6 +293,7 @@ struct DoneByPath {
     /// that must be new if this has an identity, and the others if they were `made`.
     making: Option<Making>,
     target: Option<(u64, u64)>,
+    target_stayed: bool,
     made: bool,
     directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
     /// What was at the place of each of these files, and the time of each
@@ -372,6 +375,7 @@ impl Done {
             files: Mutex::new(files.collect()),
             making,
             target: done.target,
+            target_stayed: done.target_stayed,
             made: done.made,
             directories: finished.collect(),
             files_before,
@@ -417,10 +421,11 @@ impl Done {
         Some((dev, ino))
     }
 
-    /// Whether nothing was `sent` to the receiver since.
-    pub(super) fn is_last(&self, sent: Option<u64>) -> bool {
+    /// Whether the receiver has made a target that must be new, has done all of the copy
+    /// and then found it still there, and nothing was `sent` to it since.
+    pub(super) fn target_stayed(&self, sent: Option<u64>) -> bool {
         let done = self.0.get();
-        done.is_some_and(|done| sent == Some(done.sent))
+        done.is_some_and(|done| done.target_stayed && sent == Some(done.sent))
     }
 
     /// What is in the directories of the sources, if nothing was `sent` to the
@@ -447,8 +452,12 @@ impl Done {
     /// Take the inode that it got, if the receiver was asked for it.
     pub(super) fn take(&self, job: &WorkerJob) -> Option<Option<(u64, u64)>> {
         let mut files = self.0.get()?.files.lock().unwrap();
-        let (_, identity) = files.remove(&job.dst())?;
-        Some(identity)
+        let dst = job.dst();
+        let (source, _) = files.get(&dst)?;
+        if *source != job.entry.identity() {
+            return None;
+        }
+        files.remove(&dst).map(|(_, inode)| inode)
     }
 
     /// Whether the receiver has given an existing directory this metadata.
