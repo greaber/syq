@@ -1256,17 +1256,18 @@ fn a_queue_is_not_taken_for_waiting_for_a_turn() {
 /// on a shorter way, even if acknowledgements get lost.
 #[test]
 fn overtaking_is_not_taken_for_waiting_for_a_turn() {
+    // Of the acknowledgements, a part gets lost in runs of so many.
     for (megabits, connections, jitter, longer, loss) in [
-        (100.0, 8, 8, 0, 0.0),
-        (100.0, 8, 0, 8, 0.0),
-        (100.0, 8, 0, 30, 0.1),
-        (25.0, 1, 12, 0, 0.1),
+        (100.0, 8, 8, 0, (0.0, 1.0)),
+        (100.0, 8, 0, 8, (0.0, 1.0)),
+        (100.0, 8, 0, 30, (0.1, 20.0)),
+        (25.0, 1, 12, 0, (0.1, 10.0)),
     ] {
         let shares = on_similar_paths(megabits, |megabits| {
             let mut crowd = crowd(megabits, (20, 50), 1, 0, 0);
             (crowd.there.jitter, crowd.there.reorder) = (jitter * MILLISECOND, jitter > 0);
             (crowd.connections, crowd.longer) = (connections, longer * MILLISECOND);
-            (crowd.back.loss, crowd.back.burst) = (loss, 10.0);
+            (crowd.back.loss, crowd.back.burst) = loss;
             (crowd.counted, crowd.time) = (2 * SECOND, 3 * SECOND);
             crowd
         });

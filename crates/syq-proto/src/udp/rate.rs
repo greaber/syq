@@ -918,6 +918,10 @@ impl Controller {
     /// Look whether packets wait for their turn, there or back, now that `ack` arrived. It is for
     /// so many `bytes` since the one before it, the first and the newest of which were sent then.
     pub(super) fn look_for_turns(&mut self, now: Time, sent: [Time; 2], bytes: u64, ack: &Ack) {
+        if bytes == 0 {
+            // It makes up for one that got lost, and knows no times of what arrived since.
+            return;
+        }
         let now = self.in_order(now);
         // Waits that are short for this path do no harm. Where it is slow, a few packets take as
         // long.
@@ -1724,15 +1728,18 @@ impl Turns {
         let mut together = these;
         if let Some(others) = self.together {
             let all = others.with(these);
-            if all.is_together(much, rate) {
+            if all.arrived_within(much.max(all.time())) {
                 together = all;
             } else if (1..OFTEN).contains(&others.arrived[0].saturating_sub(at)) {
                 // Another connection only now hears of earlier ones.
                 return false;
             }
         }
-        self.together = Some(together).filter(|together| together.is_together(much, rate));
-        if self.together.is_none() || together.time(rate) < much {
+        // More that left meanwhile may still join them.
+        self.together = Some(together).filter(|all| all.arrived_within(much.max(all.time())));
+        let carried = (together.bytes as f64 / rate * SECOND as f64) as Time;
+        let time = together.time().min(carried);
+        if time < much || !together.arrived_within(time) {
             return false;
         }
         // More of those that waited until then may come for a while.
@@ -1759,14 +1766,14 @@ impl Together {
         }
     }
 
-    /// Over which time they left, or how long the path takes to carry as much if that is shorter.
-    fn time(&self, rate: f64) -> Time {
-        let carried = self.bytes as f64 / rate * SECOND as f64;
-        (self.left[1] - self.left[0]).min(carried as Time)
+    /// Over how long they left.
+    fn time(&self) -> Time {
+        self.left[1] - self.left[0]
     }
 
-    fn is_together(&self, much: Time, rate: f64) -> bool {
-        self.arrived[1] - self.arrived[0] <= self.time(rate).max(much) / TOGETHER
+    /// Whether they arrived `TOGETHER` times as fast as in this time.
+    fn arrived_within(&self, time: Time) -> bool {
+        self.arrived[1] - self.arrived[0] <= time / TOGETHER
     }
 }
 
@@ -2066,6 +2073,21 @@ mod tests {
             path.sent(11 * SECOND, PACKET as u32);
             assert!(!path.takes_turns());
         }
+    }
+
+    #[test]
+    fn an_acknowledgement_for_nothing_new_says_nothing_about_waiting() {
+        let mut path = crowded(1000.0, &[]);
+        for now in (1..10).map(|n| n * 200 * MILLISECOND) {
+            let ack = Ack {
+                arrival: now,
+                ..Ack::default()
+            };
+            // Fifty that left together arrive together. An old one had arrived before.
+            path.look_for_turns(now, [now; 2], 50 * PACKET, &ack);
+            path.look_for_turns(now, [now - 50 * MILLISECOND, now], 0, &ack);
+        }
+        assert!(!path.takes_turns());
     }
 
     #[test]
