@@ -627,6 +627,7 @@ impl Connection {
                 self.newest_acked = Some((ack.newest, at));
                 let round_trip = now.saturating_sub(at + u64::from(ack.delay_us) * 1000);
                 path.heard(now, at, round_trip, ack);
+                path.look_for_turns(now, &packet.stamp, ack);
                 // Over a slow link one burst takes several acknowledgements.
                 let (burst, since, later) = &mut self.burst_arrived;
                 if *burst == packet.burst {

@@ -452,6 +452,25 @@ fn a_copy_is_fast_where_packets_wait_for_their_turn() {
     }
 }
 
+/// Others often have their turns only now and then, but for long.
+#[test]
+fn a_copy_is_fast_where_packets_wait_now_and_then() {
+    let paths = [(50.0, 10), (100.0, 10), (100.0, 20), (300.0, 10)];
+    let copies = paths.map(|(megabits, round_trip)| {
+        let times = [round_trip, 50].map(|time| time * MILLISECOND);
+        let mut copy = Copy::new(1 << 40, megabits, times[0], times[1]);
+        let turns = |every, last| Some((every * MILLISECOND, last * MILLISECOND));
+        (copy.there.others_turns, copy.back.others_turns) = (turns(270, 100), turns(650, 90));
+        copy.limit = 6 * SECOND;
+        copy
+    });
+    for (path, outcome) in paths.iter().zip(run_all(copies.into())) {
+        let share = outcome.rate / best(path.0, 0.0);
+        println!("{path:?}: {share:.2}");
+        assert!(share > 0.8, "{path:?}: {share:.2}");
+    }
+}
+
 #[test]
 fn a_copy_outlasts_a_long_interruption() {
     // As when a router restarts.
