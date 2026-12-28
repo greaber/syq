@@ -315,6 +315,14 @@ impl Drop for StageScope {
 const HASHED_AHEAD_FILES: usize = 64;
 const HASHED_AHEAD_BYTES: u64 = 4 << 20;
 
+/// More files than that are hashed if the reply is about this small nevertheless,
+/// at so many bytes for each of them and its blocks, and for each that was looked up.
+/// TCP sends that much at first, and the rest a round trip later.
+const HASHED_AHEAD_REPLY: usize = 12 << 10;
+const HASHED_BYTES: usize = 32;
+const HASH_BYTES: usize = 16;
+const FOUND_BYTES: usize = 12;
+
 /// What `FsOps::look_in_operator_directory` finds.
 pub(crate) enum FoundThere {
     NoDirectory,
@@ -1788,17 +1796,13 @@ impl FsOps {
         let Some(hashing) = names.hashing else {
             return Vec::new();
         };
-        let files = paths.iter().zip(&names.files).zip(found).enumerate();
+        let files = paths.iter().zip(&names.sources).zip(found).enumerate();
         let reads: Vec<_> = files
             .filter_map(|(index, ((path, source), found))| {
-                let (Some((size, mtime, nsec)), Some(found)) = (*source, found) else {
+                let (&LeafSource::File { size, .. }, Some(found)) = (source, found) else {
                     return None;
                 };
-                let same = found.size == size
-                    && found.mtime == mtime
-                    && destination_fraction_matches(nsec, found.mtime_nsec);
-                let kept =
-                    same || hashing.keeps_newer && (found.mtime, found.mtime_nsec) > (mtime, nsec);
+                let kept = names.rule.keeps(*source, found);
                 // It holds none of the source's only block (`compares_first`).
                 let whole = found.size != size && size <= hashing.block;
                 // Comparing a larger one may take a lease, which belongs to
@@ -1820,7 +1824,13 @@ impl FsOps {
             })
             .collect();
         let bytes: u64 = reads.iter().map(|(_, read)| read.len).sum();
-        if reads.len() > HASHED_AHEAD_FILES || bytes > HASHED_AHEAD_BYTES {
+        let blocks = reads.iter();
+        let blocks = blocks.map(|(_, read)| read.len.div_ceil(hashing.block.max(1)) as usize);
+        let reply = reads.len() * HASHED_BYTES
+            + blocks.sum::<usize>() * HASH_BYTES
+            + found.iter().flatten().count() * FOUND_BYTES;
+        let many = reads.len() > HASHED_AHEAD_FILES && reply > HASHED_AHEAD_REPLY;
+        if many || bytes > HASHED_AHEAD_BYTES {
             return Vec::new();
         }
         let began = std::time::Instant::now();

@@ -902,16 +902,6 @@ impl Opts {
         self.src_remote && !self.dst_remote && !self.restricted_source
     }
 
-    /// Whether no pattern, filter or condition leaves out a part of a source.
-    fn takes_whole_sources(&self) -> bool {
-        self.ignore.is_empty()
-            && self.rsync_filter.is_none()
-            && self.expressions.selection.is_none()
-            && self.expressions.update.is_none()
-            && self.min_size.is_none()
-            && self.max_size.is_none()
-    }
-
     /// Whether a condition may leave out files that a scan of the sources finds.
     fn leaves_out_scanned(&self) -> bool {
         self.expressions.selection.is_some()
@@ -942,6 +932,33 @@ impl Opts {
             let ignores = |path| crate::scan::selected_file_is_ignored(matcher.as_ref(), path);
             sources.iter().any(|source| ignores(&source.path))
         })
+    }
+
+    /// Whether `--where` selects this entry of the source `root`, as with
+    /// `Planner::selects_scanned_entry`.
+    fn selects(&self, entry: &Entry, root: &[u8]) -> Result<bool> {
+        if self.expressions.selection.is_none() {
+            return Ok(true);
+        }
+        let path = crate::expression::source_path(root, &entry.path);
+        let entry = crate::expression::file_from_entry(entry);
+        self.expressions.selects(&entry, path)
+    }
+
+    /// Whether the copy takes files of this size.
+    fn takes_size(&self, size: u64) -> bool {
+        self.max_size.is_none_or(|most| size <= most)
+            && self.min_size.is_none_or(|least| size >= least)
+    }
+
+    /// Whether no lookup of a whole batch, or before that, may look at the
+    /// destination. Looking at a symlink can change its access time, so a preview
+    /// that compares those must not look twice, as it has to if such a lookup fails.
+    /// With `--copy-if` and preserved metadata, `stat_many` compares the strict
+    /// observation's identity and ctime against a second, rich snapshot.
+    fn looks_up_in_steps(&self) -> bool {
+        self.dry_run && self.inode_preservation.atimes
+            || self.inode_preservation.any() && self.expressions.update.is_some()
     }
 
     /// Whether a preview reports what it cannot look up. Previews never change
@@ -1594,19 +1611,29 @@ fn passes_over_unchanged(opts: &Opts) -> bool {
         && opts.expressions.update.is_none()
 }
 
-/// Whether a copy replaces just those files that differ in size or time from
-/// their source, once it has compared their contents.
-fn replaces_by_size_and_time(args: &Args, opts: &Opts) -> bool {
-    passes_over_unchanged(opts)
-        && !opts.size_only
-        && !opts.dry_run
-        && !opts.inplace
-        && !opts.ignore_existing
-        && !opts.tuning.force_ranges()
-        && matches!(
-            args.copy_policy.if_exists,
-            None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
-        )
+/// Which files that are there already a copy replaces, if that takes no plan.
+fn replace_rule(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
+    use crate::cli::IfExists;
+    let refuses = matches!(
+        args.copy_policy.if_exists,
+        Some(IfExists::Error | IfExists::ErrorIfDifferent)
+    );
+    let takes_a_plan = refuses
+        || opts.dry_run
+        || opts.size_only
+        || opts.hash_or_copy
+        || opts.expressions.update.is_some()
+        || opts.tuning.force_ranges();
+    // As `Planner::in_place_allowed`.
+    let is_new_target = opts.new_target && args.native.placement == Placement::As;
+    (!takes_a_plan).then(|| ReplaceRule {
+        trusts_time: passes_over_unchanged(opts),
+        precise_mtime: opts.precise_mtime,
+        keeps_newer: opts.update,
+        keeps_all: opts.ignore_existing,
+        in_place: opts.inplace_update,
+        new_in_place: opts.inplace && !is_new_target,
+    })
 }
 
 /// Open a control connection. It bypasses the data-connection connect
@@ -4441,7 +4468,6 @@ fn run_transfer(
         && srcs.len() <= foreseen::ENTRIES
         && !opts.dry_run
         && !opts.existing
-        && opts.takes_whole_sources()
         && args.files_from.is_none()
         && args.mapping.input.is_none();
     // Tells which files have changed since this copy was made before.
@@ -4499,10 +4525,10 @@ fn run_transfer(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
         // What has changed since the last copy is all that a download needs then, and
-        // all that an upload replaces. The cache can be on a network filesystem. A
-        // new destination is copied to once.
+        // what an upload probably has to send. The cache can be on a network
+        // filesystem. A new destination is copied to once.
         let needs_changes = contents_ahead && passes_over_unchanged(&opts)
-            || uploads_whole && replaces_by_size_and_time(&args, &opts);
+            || uploads_whole && replace_rule(&args, &opts).is_some();
         if needs_changes && args.native.target_existence != Existence::New {
             let base = opts.source_base.as_deref();
             // What one copy leaves alone can be news to another one.
@@ -5669,13 +5695,18 @@ fn run_transfer(
     let mut root_before = None;
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
-    // Sources that are copied entirely. Where a file goes that `rsync` copies can
-    // depend on what is at the destination. The receiver is told no names for a
-    // copy that will not take place, or that leaves some of them out.
+    // Where the sources go. For a file that `rsync` copies, that can depend on what
+    // is at the destination. The receiver is told no names for a copy that will not
+    // take place, or if a source itself may be left out.
     let foreseen_names = |src_ctl: &mut dyn Conn,
                           dst_ctl: &mut dyn Conn,
                           sends_ahead: bool,
                           last: Option<last_listing::Time>| {
+        // Tests of what a copy does without it.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_NOTHING_FORESEEN").is_some() {
+            return None;
+        }
         let roots = source_roots.get()?;
         let several = srcs.len() > 1;
         let is_directory = |root: &RegisteredSourceRoot| root.directory_mode.is_some();
@@ -5683,10 +5714,9 @@ fn run_transfer(
         let is_unnamed = |it: &Location| it.copies_contents() || it.basename().is_empty();
         if several && srcs.iter().any(is_unnamed)
             || !opts.recursive && roots.iter().any(is_directory)
-            || !opts.takes_whole_sources()
+            || opts.may_leave_out_any(srcs)
+            || opts.looks_up_in_steps()
             || check_native_sources(&args, srcs, roots).is_err()
-            || opts.inode_preservation.any()
-            || opts.hardlinks
             || args.copy_policy.prune_before
             || args.files_from.is_some()
             || args.mapping.input.is_some()
@@ -5706,9 +5736,14 @@ fn run_transfer(
         let on_network = || (roots.iter()).any(|root| may_be_network(root.filesystem.as_ref()));
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
+        let rule = replace_rule(&args, &opts);
+        // What a worker compares before it replaces it.
+        let hashes = rule.is_some_and(|rule| !rule.keeps_all) && opts.reuses_blocks();
+        let hash_block = hashes.then(|| small_compare::patch_block(&opts));
+        // Whether contents differ can only tell a receiver that may hash them.
         let sends_ahead = sends_ahead
-            && replaces_by_size_and_time(&args, &opts)
-            && !opts.update
+            && rule.is_some_and(|rule| rule.trusts_time || rule.keeps_all || hashes)
+            && !opts.inode_preservation.any()
             && !opts.sparse
             && !opts.moving
             && opts.source_removals.is_none()
@@ -5749,14 +5784,15 @@ fn run_transfer(
         } else {
             crate::scan::Batching::Normal
         });
-        // What a worker compares by blocks before it replaces it.
-        let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
             bytes: control_copy_bytes(&opts, use_tcp, !is_new),
             is_new,
-            prunes: opts.delete,
+            prunes: opts.delete.then_some(match opts.delete_excluded {
+                true => &[],
+                false => &opts.ignore[..],
+            }),
         });
         let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
@@ -5770,8 +5806,11 @@ fn run_transfer(
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
-                hash_block: hashes_differing.then(|| small_compare::patch_block(&opts)),
-                keeps_newer: opts.update,
+                rule: rule.unwrap_or_default(),
+                hash_block,
+                selects: &|source, entry| opts.selects(entry, &srcs[source].path).ok(),
+                takes_size: &|size| opts.takes_size(size),
+                hardlinks: opts.hardlinks,
                 ahead: offer,
             },
         )?;
@@ -7622,6 +7661,7 @@ fn run_transfer(
         job_roots: Default::default(),
         early_lookups: early_lookups::EarlyLookups::new(foreseen),
         behind_removals: None,
+        behind_creations: Default::default(),
     };
 
     let mut scan_err = None;

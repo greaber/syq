@@ -12337,6 +12337,20 @@ fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
     assert!(ops.destination_root.is_none());
 }
 
+/// What most copies replace.
+const BY_TIME: ReplaceRule = ReplaceRule {
+    trusts_time: true,
+    precise_mtime: true,
+    keeps_newer: false,
+    keeps_all: false,
+    in_place: false,
+    new_in_place: false,
+};
+
+fn file_source(size: u64, mtime: i64, nsec: u32) -> LeafSource {
+    LeafSource::File { size, mtime, nsec }
+}
+
 /// Contents that come along are written only where a sender that knows what is
 /// there would replace the file, and directories get their final time only if
 /// there is nothing else to do.
@@ -12346,7 +12360,6 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
     const NEW: i64 = 1_700_000_000;
     let hashing = HashingAhead {
         block: MIN_HASH_BLOCK_BYTES,
-        keeps_newer: false,
         most: std::time::Duration::from_secs(60),
     };
     // What is there, what comes, and what that writes: by name, contents and time.
@@ -12385,17 +12398,17 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                     .iter()
                     .map(|(name, ..)| bytes(&root.join(name)))
                     .collect(),
-                files: all
+                sources: all
                     .iter()
-                    .map(|(_, contents, time)| Some((contents.len() as u64, *time, 0)))
+                    .map(|(_, contents, time)| file_source(contents.len() as u64, *time, 0))
                     .collect(),
+                rule: BY_TIME,
                 hashing: Some(hashing),
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
                 copy_id: another_copy(),
                 flags: flags::TIMES | flags::MODE,
-                precise_mtime: true,
                 files: sent
                     .iter()
                     .map(|&index| FileAhead {
@@ -12413,7 +12426,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 }],
                 finish: true,
                 several: false,
-                prunes: false,
+                prunes: None,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,
@@ -12458,10 +12471,7 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
     let same = ("a", "new", NEW);
     assert_eq!(run(&[same, current], all, &[0], nothing), (vec![], true));
     let touched = ("a", "new", OLD);
-    assert_eq!(
-        run(&[touched, current], all, &[0], nothing),
-        (vec![], false)
-    );
+    assert_eq!(run(&[touched, current], all, &[0], nothing), (vec![], true));
     // It may be better to compare the blocks of a large one that is there.
     let large = "x".repeat(MIN_HASH_BLOCK_BYTES as usize + 1);
     let large: Files = &[("a", &large, NEW), current];
@@ -12529,13 +12539,13 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
                     })
                     .to_vec(),
                 others: vec![path("file")],
-                files: vec![Some((3, 1_700_000_000, 0))],
+                sources: vec![file_source(3, 1_700_000_000, 0)],
+                rule: BY_TIME,
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
                 copy_id: another_copy(),
                 flags: flags::TIMES,
-                precise_mtime: true,
                 files: vec![FileAhead {
                     index: 0,
                     data: b"new".to_vec(),
@@ -12555,7 +12565,7 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
                     .collect(),
                 finish: false,
                 several,
-                prunes: false,
+                prunes: None,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,
@@ -12583,7 +12593,6 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
 fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
     let hashing = |most| HashingAhead {
         block: MIN_HASH_BLOCK_BYTES,
-        keeps_newer: false,
         most,
     };
     let long = std::time::Duration::from_secs(60);
@@ -12612,14 +12621,14 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
             names: Some(PlannedNames {
                 directories: vec![bytes(&root)],
                 others: vec![bytes(&root.join("file"))],
-                files: vec![Some((3, 1_700_000_000, 0))],
+                sources: vec![file_source(3, 1_700_000_000, 0)],
+                rule: BY_TIME,
                 hashing: Some(hashing(most)),
                 ..Default::default()
             }),
             ahead: Some(SentAhead {
                 copy_id: another_copy(),
                 flags: flags::TIMES,
-                precise_mtime: true,
                 files: vec![FileAhead {
                     index: 0,
                     data: b"new".to_vec(),
@@ -12637,7 +12646,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 }],
                 finish,
                 several: false,
-                prunes: false,
+                prunes: None,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,
@@ -12830,28 +12839,28 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     ];
     let hashing = HashingAhead {
         block,
-        keeps_newer: false,
         most: std::time::Duration::from_secs(60),
     };
     let mut names = PlannedNames {
         directories: vec![bytes(tree.path())],
         hashing: Some(hashing),
+        rule: BY_TIME,
         ..Default::default()
     };
     for (index, (name, size, longer, later)) in files.into_iter().enumerate() {
         fs::write(path(name), vec![index as u8; size as usize]).unwrap();
         let metadata = fs::metadata(path(name)).unwrap();
         names.others.push(bytes(&path(name)));
-        names.files.push(Some((
+        names.sources.push(file_source(
             size + longer,
             metadata.mtime() + later,
             metadata.mtime_nsec() as u32,
-        )));
+        ));
     }
     fs::remove_file(path("missing")).unwrap();
     std::os::unix::fs::symlink("same", path("link")).unwrap();
     names.others.push(bytes(&path("link")));
-    names.files.push(None);
+    names.sources.push(LeafSource::Symlink);
     let prepare = |names: &PlannedNames| {
         let mut ops = FsOps::new();
         let response = ops.handle(&Request::PrepareDestination {
@@ -12877,7 +12886,10 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
             .iter()
             .map(|&index| ExistingRead {
                 path: names.others[index as usize].clone(),
-                len: names.files[index as usize].unwrap().0,
+                len: match names.sources[index as usize] {
+                    LeafSource::File { size, .. } => size,
+                    source => panic!("{source:?}"),
+                },
                 condition: TargetCondition::Any,
             })
             .collect(),
@@ -12892,36 +12904,64 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     assert_eq!(format!("{ahead:?}"), format!("{asked:?}"));
     assert_eq!(ahead[0].hashes.len(), 3);
 
-    names.files.clear();
+    names.sources.clear();
     names.others.clear();
-    for index in 0..=HASHED_AHEAD_FILES {
+    let most = HASHED_AHEAD_REPLY / (HASHED_BYTES + HASH_BYTES + FOUND_BYTES);
+    for index in 0..=most {
         let file = path(&format!("many-{index}"));
         fs::write(&file, b"old").unwrap();
         names.others.push(bytes(&file));
-        names.files.push(Some((3, 0, 0)));
+        names.sources.push(file_source(3, 0, 0));
     }
     let hashed = |names: &PlannedNames| prepare(names).0.hashes.len();
     // None of too many, as a worker would still have to ask.
     assert_eq!(hashed(&names), 0);
-    names.files[0] = None;
+    names.sources[0] = LeafSource::Nothing;
+    assert_eq!(hashed(&names), most);
+    // Fewer of files with several blocks.
+    let blocks = names.hashing.unwrap().block * 5;
+    names.sources[1] = file_source(blocks, 0, 0);
+    fs::write(path("many-1"), vec![b'o'; blocks as usize]).unwrap();
+    assert_eq!(hashed(&names), 0);
+    names.sources[1] = file_source(3, 0, 0);
+    fs::write(path("many-1"), b"old").unwrap();
+    assert_eq!(hashed(&names), most);
+    // Fewer among more that are there.
+    for index in 0..HASHED_AHEAD_REPLY / FOUND_BYTES {
+        names.others.push(names.others[index % most].clone());
+        names.sources.push(LeafSource::Nothing);
+    }
+    assert_eq!(hashed(&names), 0);
+    names.sources[HASHED_AHEAD_FILES + 1..].fill(LeafSource::Nothing);
     assert_eq!(hashed(&names), HASHED_AHEAD_FILES);
     // The bytes to read are limited too.
     let size = HASHED_AHEAD_BYTES / 6;
-    names.files.fill(None);
-    names.files[..6].fill(Some((size, 0, 0)));
+    names.sources.fill(LeafSource::Unchanged);
+    names.sources[..6].fill(file_source(size, 0, 0));
     assert_eq!(hashed(&names), 6);
-    names.files[6] = Some((size, 0, 0));
+    names.sources[6] = file_source(size, 0, 0);
     assert_eq!(hashed(&names), 0);
     // So is the time.
-    names.files[6] = None;
+    names.sources[6] = LeafSource::Symlink;
     names.hashing.as_mut().unwrap().most = std::time::Duration::ZERO;
     assert_eq!(hashed(&names), 0);
     // These files are newer than their sources.
-    names.hashing = Some(HashingAhead {
-        keeps_newer: true,
-        ..hashing
-    });
-    names.files[0] = Some((size, i64::MAX, 0));
+    names.hashing = Some(hashing);
+    assert_eq!(hashed(&names), 6);
+    names.rule.keeps_newer = true;
+    assert_eq!(hashed(&names), 0);
+    names.sources[0] = file_source(size, i64::MAX, 0);
+    assert_eq!(hashed(&names), 1);
+    // A copy that keeps all has no use for the hashes.
+    names.rule.keeps_all = true;
+    assert_eq!(hashed(&names), 0);
+    // One that does not go by the time has one for those of all files.
+    let there = fs::metadata(path("many-0")).unwrap();
+    names.sources[0] = file_source(there.len(), there.mtime(), there.mtime_nsec() as u32);
+    names.sources[1..].fill(LeafSource::Nothing);
+    names.rule = BY_TIME;
+    assert_eq!(hashed(&names), 0);
+    names.rule.trusts_time = false;
     assert_eq!(hashed(&names), 1);
 }
 

@@ -17,7 +17,7 @@ use super::*;
 use crate::fsops::ahead::Directories;
 use crate::proto::{
     ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, GoesOn, ListedAhead,
-    SentAhead,
+    ListedEntries, SentAhead,
 };
 use std::collections::HashMap;
 
@@ -36,8 +36,9 @@ pub(super) struct Offer<'a> {
     pub bytes: u64,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
-    /// The copy deletes what else is in its directories.
-    pub prunes: bool,
+    /// The copy deletes what else is in its directories, but nothing that these
+    /// patterns name.
+    pub prunes: Option<&'a [String]>,
 }
 
 /// What `scan_ahead` has found.
@@ -46,7 +47,7 @@ pub(super) struct Chosen {
     wanted: ContentsAhead,
     directories: Vec<DirectoryAhead>,
     finish: bool,
-    prunes: bool,
+    prunes: Option<Vec<String>>,
 }
 
 struct ChosenFile {
@@ -58,13 +59,14 @@ struct ChosenFile {
 }
 
 impl Offer<'_> {
-    /// From the entries of the names' directories, and of the others with the
-    /// source that each is in and where it goes. `room` is what the request can still take without a
+    /// From the entries of the `names`' directories, and of the others with the
+    /// source that each is in. `room` is what the request can still take without a
     /// further round trip.
     pub(super) fn choose(
         &self,
         entries: &[&Entry],
-        (others, targets): (&[(usize, &Entry)], &[PathBytes]),
+        others: &[(usize, &Entry)],
+        names: &PlannedNames,
         room: usize,
     ) -> Option<Chosen> {
         let mut directories = self.directories(entries);
@@ -93,25 +95,31 @@ impl Offer<'_> {
             true => small_compare::patch_block(self.opts),
             false => u64::MAX,
         };
-        let files: Vec<_> = others
+        let files = others
             .iter()
             .enumerate()
-            .filter(|(_, (_, entry))| entry.kind == Kind::File)
-            .filter(|(_, (_, entry))| self.since < Some((entry.ctime, entry.ctime_nsec)))
+            .filter(|(index, _)| matches!(names.sources[*index], LeafSource::File { .. }));
+        // If only the contents tell which ones differ, others that have not changed
+        // take another round trip, unless the receiver has all of them.
+        let since = self.since.filter(|_| names.rule.trusts_time);
+        let files: Vec<_> = files
+            .filter(|(_, (_, entry))| since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
         // Blocks of a larger one are compared, and a syq sidecar gets a warning.
         let can_go = |(index, (_, entry)): &(usize, &(usize, &Entry))| {
-            let name = split_name(&targets[*index]).1;
+            let name = split_name(&names.others[*index]).1;
             entry.size <= largest && !is_partial_name(OsStr::from_bytes(name))
         };
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        let (bytes, each) = match (self.since.is_some() || self.is_new, is_all) {
+        // Those that are there may stay, or be changed in place.
+        let replaces = !names.rule.keeps_all && !names.rule.in_place;
+        let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
-            _ => (room as u64, FILE_BYTES as u64),
+            _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
@@ -139,7 +147,7 @@ impl Offer<'_> {
             },
             directories,
             finish,
-            prunes: self.prunes,
+            prunes: self.prunes.map(<[_]>::to_vec),
         })
     }
 
@@ -220,14 +228,13 @@ impl Chosen {
             });
         }
         let makes = self.directories.iter().any(|it| it.new.is_some());
-        let finishes = self.finish && (self.prunes || !self.directories.is_empty());
+        let finishes = self.finish && (self.prunes.is_some() || !self.directories.is_empty());
         if files.is_empty() && !makes && !finishes {
             return Ok(None);
         }
         Ok(Some(SentAhead {
             copy_id: opts.copy_id,
             flags: publication_metadata_flags(opts.flags),
-            precise_mtime: opts.precise_mtime,
             files,
             directories: self.directories,
             finish: self.finish,
@@ -242,8 +249,11 @@ impl Chosen {
 #[derive(Debug)]
 pub(super) enum Listed {
     Nothing,
-    All(HashMap<PathBytes, Vec<Entry>>),
+    Others(HashMap<PathBytes, ListedEntries>, OwnNames),
 }
+
+/// The paths of the files and links that a copy has at the destination.
+pub(super) type OwnNames = Vec<PathBytes>;
 
 /// What the receiver has done already, by path.
 #[derive(Default)]
@@ -310,15 +320,20 @@ impl Done {
                 let path = directories.paths[last.index].clone();
                 (path, (last.meta.clone(), last.flags, result))
             });
+        let own = names.others.iter().zip(&names.sources);
+        let own = own.filter(|(_, source)| **source != LeafSource::Nothing);
         let listed = done.listed.map(|listed| match listed {
             ListedAhead::Nothing => Listed::Nothing,
-            ListedAhead::All(all) => Listed::All(
-                all.into_iter()
-                    .filter_map(|(index, found)| {
-                        Some((directories.paths.get(index as usize)?.clone(), found))
-                    })
-                    .collect(),
-            ),
+            ListedAhead::Others(others) => {
+                let others = others.into_iter();
+                let others = others.filter_map(|(index, found)| {
+                    Some((directories.paths.get(index as usize)?.clone(), found))
+                });
+                Listed::Others(
+                    others.collect(),
+                    own.map(|(path, _)| path.clone()).collect(),
+                )
+            }
         });
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),

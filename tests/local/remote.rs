@@ -7399,12 +7399,10 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
     named_file_push_into(t, names, "dst")
 }
 
-/// Rules that leave nothing out. Yet with them the receiver is not told what the
-/// sources hold as it prepares the destination.
+/// With this the receiver is not told what the sources hold as it prepares the
+/// destination, as if their scan took long.
 #[cfg(debug_assertions)]
-const NONE_LEFT_OUT: [&str; 2] = ["--ignore", "none-is-called-this"];
-#[cfg(debug_assertions)]
-const NONE_LEFT_OUT_RSYNC: [&str; 2] = ["--exclude", "none-is-called-this"];
+const NOTHING_FORESEEN: &str = "SYQ_TEST_NOTHING_FORESEEN";
 
 #[cfg(debug_assertions)]
 fn named_file_push_into(t: &Tmp, names: &[String], directory: &str) -> Command {
@@ -7744,27 +7742,33 @@ fn named_files_past_the_small_copy_limit_share_a_destination_lookup() {
 #[cfg(debug_assertions)]
 #[test]
 fn named_files_filtered_in_the_middle_keep_lookup_positions() {
-    let t = Tmp::new();
-    let names: Vec<_> = (0..65).map(|i| format!("file-{i}")).collect();
-    for (i, name) in names.iter().enumerate() {
-        for side in ["src", "dst"] {
-            let path = t.path(&format!("{side}/{name}"));
-            write(&path, &vec![b'x'; i + 1]);
-            set_mtime(&path, 1_600_000_000);
+    for foreseen in [false, true] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..65).map(|i| format!("file-{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            for side in ["src", "dst"] {
+                let path = t.path(&format!("{side}/{name}"));
+                write(&path, &vec![b'x'; i + 1]);
+                set_mtime(&path, 1_600_000_000);
+            }
         }
+        write(&t.path("dst/file-32"), b"excluded");
+        let mut command = named_file_push(&t, &names);
+        command.args(["--where", "src.name != 'file-32'"]);
+        command.env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
+        if !foreseen {
+            command.env(NOTHING_FORESEEN, "1");
+        }
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/file-32")), b"excluded");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("unchanged (64 files)"), "{stdout}");
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
+        // The receiver never hears the name that is left out.
+        assert_eq!(widest_destination_lookup(&lookups), 64, "{lookups}");
     }
-    write(&t.path("dst/file-32"), b"excluded");
-    let out = named_file_push(&t, &names)
-        .args(["--where", "src.name != 'file-32'"])
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst/file-32")), b"excluded");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("unchanged (64 files)"), "{stdout}");
-    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    assert_eq!(destination_lookup_count(&lookups), 2, "{lookups}");
-    assert_eq!(widest_destination_lookup(&lookups), 64, "{lookups}");
 }
 
 #[cfg(debug_assertions)]
@@ -7823,13 +7827,7 @@ fn named_mixed_uploads_share_lookups() {
         };
         command.env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
         if !together {
-            // Sources of which something may be left out are not looked up along
-            // with the destination.
-            command.args(if rsync {
-                NONE_LEFT_OUT_RSYNC
-            } else {
-                NONE_LEFT_OUT
-            });
+            command.env(NOTHING_FORESEEN, "1");
         }
         let out = command.run().unwrap();
         assert_output_ok(&out);
@@ -7862,7 +7860,7 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
     }
     write(&t.path("src/new/child"), b"added");
     let out = named_file_push(&t, &names)
-        .args(NONE_LEFT_OUT)
+        .env(NOTHING_FORESEEN, "1")
         .run()
         .unwrap();
     assert_output_ok(&out);
@@ -7908,11 +7906,7 @@ fn named_uploads_create_directories_around_a_file_in_one_request() {
             named_file_push(&t, &names)
         };
         let out = command
-            .args(if rsync {
-                NONE_LEFT_OUT_RSYNC
-            } else {
-                NONE_LEFT_OUT
-            })
+            .env(NOTHING_FORESEEN, "1")
             .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
             .run()
             .unwrap();
@@ -7973,7 +7967,7 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
             fs::write(log, b"").unwrap();
         }
         let out = named_file_push(&t, names)
-            .args(NONE_LEFT_OUT)
+            .env(NOTHING_FORESEEN, "1")
             .env("SYQ_TEST_DIRECTORY_REQUESTS", &logs[1])
             .run()
             .unwrap();
@@ -8253,7 +8247,7 @@ fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
     let held = t.path("held");
     let release = t.path("release");
     let mut child = named_file_push(&t, &names)
-        .args(NONE_LEFT_OUT)
+        .env(NOTHING_FORESEEN, "1")
         .env("SYQ_TEST_CREATED_DIRECTORY_SUFFIX", "/new")
         .env("SYQ_TEST_CREATED_DIRECTORY_READY_FILE", &held)
         .env("SYQ_TEST_CREATED_DIRECTORY_CONTINUE_FILE", &release)
@@ -8595,7 +8589,7 @@ fn named_uploads_create_permission_preserving_directories_together() {
     }
     let out = named_file_push(&t, &modes.map(|(name, _)| name.into()))
         .arg("--copy-metadata=permissions")
-        .args(NONE_LEFT_OUT)
+        .env(NOTHING_FORESEEN, "1")
         .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
         .run()
         .unwrap();
@@ -8684,11 +8678,7 @@ fn named_directories_share_requests_in_every_form() {
             command.env("SYQ_TEST_DIRECTORY_REQUESTS", &requests);
             command.env("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
             if !known {
-                command.args(if rsync {
-                    NONE_LEFT_OUT_RSYNC
-                } else {
-                    NONE_LEFT_OUT
-                });
+                command.env(NOTHING_FORESEEN, "1");
             }
             command.run().unwrap()
         };
@@ -9394,7 +9384,7 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
         // which is held open from then on; an empty one is re-read once for
         // its metadata, unless the files went along; a populated one takes the
         // batch lookup.
-        let along = policy.is_empty();
+        let along = policy.first() != Some(&"--copy-if");
         let expected = match destination {
             "missing" => 1,
             "empty" if along => 1,

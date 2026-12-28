@@ -185,6 +185,20 @@ pub(super) struct Planner<'a> {
     /// The reply to the final directory metadata if that was sent behind the last
     /// removals, and how many requests the destination had been sent with it.
     pub(super) behind_removals: Option<(u64, Response)>,
+    /// What to look up as soon as a batch's directories exist.
+    pub(super) behind_creations: LookupBehind,
+}
+
+/// A lookup that goes right behind the last request to create directories. Its
+/// answer counts if nothing was sent to the destination since.
+#[derive(Default)]
+pub(super) enum LookupBehind {
+    #[default]
+    None,
+    Wanted(Vec<PathBytes>),
+    /// Sent as one of so many requests.
+    Sent(Vec<PathBytes>, crate::conn::PendingReply, Option<u64>),
+    Found(Vec<(PathBytes, Option<Entry>)>, Option<u64>),
 }
 
 /// What a source entry asserts about its destination path. Two dirs merge;
@@ -391,6 +405,19 @@ impl<'a> PruneWalk<'a> {
         };
     }
 
+    /// Something is there at `full`, beneath the `root`. False if it may be a partial
+    /// file or in the way of one, which is for others to judge.
+    fn find(&mut self, full: &PathBytes, root: &[u8]) -> bool {
+        let mut names = full[root.len()..].split(|byte| *byte == b'/');
+        if names.any(|name| is_recovery_name(OsStr::from_bytes(name))) {
+            self.recovery_parents
+                .extend(ancestor_prefixes(full).map(<[u8]>::to_vec));
+            return false;
+        }
+        self.unmatched.remove(full);
+        true
+    }
+
     /// Returns how a source claims this, if both are directories.
     pub(super) fn push(
         &mut self,
@@ -402,16 +429,9 @@ impl<'a> PruneWalk<'a> {
             return self.seen.get_key_value(root).map(|(path, _)| path);
         }
         let full = join(root, &entry.path);
-        if entry
-            .path
-            .split(|byte| *byte == b'/')
-            .any(|name| is_recovery_name(OsStr::from_bytes(name)))
-        {
-            self.recovery_parents
-                .extend(ancestor_prefixes(&full).map(<[u8]>::to_vec));
+        if !self.find(&full, root) {
             return None;
         }
-        self.unmatched.remove(&full);
         if nested
             .iter()
             .any(|n| *n == full || path_is_inside(&full, n))
@@ -589,6 +609,17 @@ impl<'a> DeleteWalk<'a> {
         }
     }
 
+    /// Take in that those of the sources' files and links with these paths that are
+    /// beneath the root are there, as `scan` would.
+    fn find(&mut self, own: &[PathBytes]) {
+        for path in own.iter().filter(|path| path_is_inside(path, &self.root)) {
+            if let Some(sorted) = self.index.take() {
+                self.walk.index(&self.root, sorted);
+            }
+            self.walk.find(path, &self.root);
+        }
+    }
+
     /// Take in what is beneath `base`, the root or a directory in it, unless that is
     /// `listed` already. Add the directories that are among `directories_read` to
     /// `source_paths`, those that the sources have too to `directories`, and keep
@@ -596,7 +627,7 @@ impl<'a> DeleteWalk<'a> {
     #[allow(clippy::too_many_arguments)]
     fn scan(
         &mut self,
-        (dst, listed): (&mut dyn Conn, Option<Vec<Entry>>),
+        (dst, listed): (&mut dyn Conn, Option<crate::proto::ListedEntries>),
         base: &PathBytes,
         ignore: &[String],
         directories_read: &SourceDirectories,
@@ -645,8 +676,17 @@ impl<'a> DeleteWalk<'a> {
             }
             Ok(())
         };
+        let mut protect = |paths: Vec<PathBytes>| {
+            for p in paths {
+                // Every ancestor of an ignored path is protected.
+                let p = join(&prefix, &p);
+                protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
+            }
+            Ok(())
+        };
         if let Some(listed) = listed {
-            return take(listed);
+            take(listed.entries)?;
+            return protect(listed.ignored);
         }
         dst.scan(
             base,
@@ -655,14 +695,7 @@ impl<'a> DeleteWalk<'a> {
             ignore,
             true,
             &mut take,
-            &mut |paths: Vec<PathBytes>| {
-                for p in paths {
-                    // Every ancestor of an ignored path is protected.
-                    let p = join(&prefix, &p);
-                    protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
-                }
-                Ok(())
-            },
+            &mut protect,
             &mut |w| warnings.push((base.clone(), w)),
         )?;
         Ok(())
@@ -3174,8 +3207,7 @@ impl Planner<'_> {
         if self.dst.requests_sent().is_none()
             // An inaccessible child must not be taken for absent.
             || self.container_access.is_some()
-            || self.compares_two_lookups()
-            || self.previews_access_times()
+            || self.looks_up_in_steps()
             // A preview uses nothing in a destination that it cannot search.
             || self.opts.dry_run && self.blocked_directory_paths.contains(&self.dst_root)
         {
@@ -3454,13 +3486,18 @@ impl Planner<'_> {
                 return self.flush_leaf_ops(leaf_ops.ops, &leaf_ops.names);
             } else {
                 // Leaves are planned once every directory exists.
-                if !self.create_directories(
+                self.behind_creations = self.lookup_behind(&others);
+                let created = self.create_directories(
                     &planned,
                     dst_root,
                     Vec::new(),
                     &mut LeafOps::default(),
                     joined,
-                )? {
+                );
+                let looked = self.await_lookup_behind();
+                let created = created?;
+                looked?;
+                if !created {
                     return Ok(());
                 }
                 self.itemize_existing_directories(&planned, dst_root);
@@ -3517,6 +3554,8 @@ impl Planner<'_> {
         }
         let stats = if self.destination_children_known_missing {
             self.stat_fresh_descendants(root_entry, others.iter().map(|planned| &planned.dst))?
+        } else if let Some(stats) = self.looked_up_behind(&others) {
+            stats
         } else {
             self.stat_many_with_dry_run_overlay(
                 others.iter().map(|p| p.dst.clone()).collect(),
@@ -3524,6 +3563,75 @@ impl Planner<'_> {
             )?
         };
         Ok(others.into_iter().zip(stats).collect())
+    }
+
+    /// The lookup of these leaves, if a single plain one asks about them and takes a
+    /// round trip.
+    fn lookup_behind(&self, leaves: &[Planned]) -> LookupBehind {
+        let paths = leaves.iter().map(|planned| &planned.dst);
+        let paths = paths.filter(|path| !self.under_blocked_directory(path));
+        let bytes = paths.clone().map(|path| source_request_bytes(path, None));
+        let is_plain = self.opts.dst_remote
+            && !self.opts.dry_run
+            && self.opts.expressions.update.is_none()
+            && !self.destination_children_known_missing;
+        match bytes.sum() {
+            1..=SOURCE_BATCH_PATH_BYTES if is_plain => {
+                LookupBehind::Wanted(paths.cloned().collect())
+            }
+            _ => LookupBehind::None,
+        }
+    }
+
+    /// Send the lookup that is wanted behind the last creation.
+    fn look_up_behind(&mut self) -> Result<()> {
+        let LookupBehind::Wanted(paths) = &mut self.behind_creations else {
+            return Ok(());
+        };
+        let paths = std::mem::take(paths);
+        let reply = self.dst.send_pending(Request::StatMany {
+            paths: paths.clone(),
+            sources: None,
+            follow: false,
+        })?;
+        let sent = self.dst.requests_sent();
+        self.behind_creations = LookupBehind::Sent(paths, reply, sent);
+        Ok(())
+    }
+
+    /// Take the reply to such a lookup, if it was sent.
+    fn await_lookup_behind(&mut self) -> Result<()> {
+        self.behind_creations = match std::mem::take(&mut self.behind_creations) {
+            LookupBehind::Sent(paths, reply, sent) => {
+                let found = stat_reply(self.dst.take_reply(reply)?)?;
+                anyhow::ensure!(found.len() == paths.len(), "destination stat count changed");
+                LookupBehind::Found(paths.into_iter().zip(found).collect(), sent)
+            }
+            _ => LookupBehind::None,
+        };
+        Ok(())
+    }
+
+    /// What it found for these leaves, if it was about all of them and still counts.
+    fn looked_up_behind(&mut self, leaves: &[Planned]) -> Option<Vec<Option<Entry>>> {
+        let LookupBehind::Found(found, sent) = std::mem::take(&mut self.behind_creations) else {
+            return None;
+        };
+        if sent.is_none() || self.dst.requests_sent() != sent {
+            return None;
+        }
+        // Those beneath a directory that could not be created are left out since.
+        let mut found = found.into_iter();
+        let stats: Vec<_> = leaves
+            .iter()
+            .map_while(|leaf| Some(found.find(|(path, _)| *path == leaf.dst)?.1))
+            .collect();
+        if stats.len() != leaves.len() {
+            return None;
+        }
+        self.progress
+            .observe_destination_devices(stats.iter().flatten());
+        Some(stats)
     }
 
     /// Plan leaves whose directories exist, queuing their files as one
@@ -4700,6 +4808,8 @@ impl Planner<'_> {
             .collect();
         if root_default.is_some() {
             held_directories.insert(self.dst_root.clone());
+            // The last request then follows the creations.
+            self.behind_creations = LookupBehind::None;
         }
         let mut waiting: Vec<Vec<(Planned, Option<Entry>)>> =
             (0..mkdirs.len()).map(|_| Vec::new()).collect();
@@ -4941,6 +5051,12 @@ impl Planner<'_> {
                 targets,
                 count,
             });
+        }
+        if stream.queue.is_empty()
+            && !stream.stopped
+            && (1..REQUESTS_IN_FLIGHT).contains(&stream.in_flight.len())
+        {
+            self.look_up_behind()?;
         }
         Ok(())
     }
@@ -5708,8 +5824,7 @@ impl Planner<'_> {
     /// as the batch arrives (`inspect_destination_batch`).
     pub(super) fn batch_lookups_configured(&self) -> bool {
         self.opts.dst_remote
-            && !self.compares_two_lookups()
-            && !self.previews_access_times()
+            && !self.looks_up_in_steps()
             && self.buffer.is_none()
             && !self.destination_children_known_missing
     }
@@ -5775,18 +5890,9 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Looking at a symlink can change its access time. A preview that
-    /// compares those must not look twice, as it has to if a lookup of a whole
-    /// batch fails.
-    fn previews_access_times(&self) -> bool {
-        self.opts.dry_run && self.opts.inode_preservation.atimes
-    }
-
-    /// With both options stat_many compares the strict observation's
-    /// identity and ctime against a second, rich snapshot.
-    fn compares_two_lookups(&self) -> bool {
-        self.opts.inode_preservation.any()
-            && (self.opts.expressions.update.is_some() || self.early_lookups.rich_batch_deferred)
+    fn looks_up_in_steps(&self) -> bool {
+        self.opts.looks_up_in_steps()
+            || self.opts.inode_preservation.any() && self.early_lookups.rich_batch_deferred
     }
 
     fn batch_stats(
@@ -6357,12 +6463,19 @@ impl Planner<'_> {
     ) -> Result<()> {
         // The receiver may have looked as it prepared the destination.
         let sent = self.dst.requests_sent().filter(|_| !before);
-        let mut listed = match self.opts.done_ahead.take_listed(sent) {
+        let (mut listed, own) = match self.opts.done_ahead.take_listed(sent) {
             Some(super::ahead::Listed::Nothing) => {
                 self.delete_roots.clear();
                 return Ok(());
             }
-            Some(super::ahead::Listed::All(listed)) => listed,
+            Some(super::ahead::Listed::Others(listed, own)) => {
+                // What the sources do not claim after all would look as if it was extra.
+                let seen = self.dst_seen.full();
+                match own.iter().all(|path| seen.contains_key(path)) {
+                    true => (listed, own),
+                    false => Default::default(),
+                }
+            }
             None => Default::default(),
         };
         let save_times = before
@@ -6476,6 +6589,9 @@ impl Planner<'_> {
                     let seen = self.dst_seen.full();
                     let mut walk = DeleteWalk::new(root, &roots, seen, sorted_claims.as_deref());
                     let times = save_times.then_some(&mut *original_times);
+                    if listed.contains_key(root) {
+                        walk.find(&own);
+                    }
                     let scanned = walk.scan(
                         (&mut *self.dst, listed.remove(root)),
                         root,
