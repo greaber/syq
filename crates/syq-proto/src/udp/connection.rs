@@ -186,6 +186,8 @@ pub(super) struct Connection {
     /// The newest packet's number and arrival time.
     newest: Option<(u64, Time)>,
     unacknowledged: u32,
+    /// How many of them had arrived when the newest did.
+    until_newest: u32,
     /// The first of them and when it arrived, and how many arrived later.
     group: (u64, Time),
     later: u16,
@@ -255,6 +257,7 @@ impl Connection {
             forgotten: 0,
             newest: None,
             unacknowledged: 0,
+            until_newest: 0,
             group: (0, 0),
             later: 0,
             ack_due: None,
@@ -528,6 +531,7 @@ impl Connection {
     fn arrived_asking(&mut self, now: Time, arrival: Time, number: u64) {
         if self.newest.is_none_or(|(newest, _)| newest < number) {
             self.newest = Some((number, arrival));
+            self.until_newest = self.unacknowledged + 1;
         }
         if self.unacknowledged == 0 {
             self.group = (number, arrival);
@@ -613,12 +617,12 @@ impl Connection {
         }
         // Later acknowledgements may arrive before earlier ones, which then
         // have nothing new to say about timing.
-        let newest = ack
-            .newest
-            .checked_sub(self.first_number)
-            .and_then(|index| self.sent.get(index as usize))
-            .filter(|packet| packet.asked());
-        if let Some(packet) = newest {
+        let asking = |number: u64| {
+            let index = number.checked_sub(self.first_number)?;
+            let packet = self.sent.get(index as usize)?;
+            packet.asked().then_some(packet)
+        };
+        if let Some(packet) = asking(ack.newest) {
             let at = packet.stamp.at;
             if self
                 .newest_acked
@@ -627,6 +631,9 @@ impl Connection {
                 self.newest_acked = Some((ack.newest, at));
                 let round_trip = now.saturating_sub(at + u64::from(ack.delay_us) * 1000);
                 path.heard(now, at, round_trip, ack);
+                let first = asking(ack.first).map_or(at, |packet| packet.stamp.at);
+                let bytes = u64::from(ack.arrived) * u64::from(packet.size);
+                path.look_for_turns(now, [first, at], bytes, ack);
                 // Over a slow link one burst takes several acknowledgements.
                 let (burst, since, later) = &mut self.burst_arrived;
                 if *burst == packet.burst {
@@ -915,10 +922,11 @@ impl Connection {
             next: contiguous + u64::from(self.input_end == Some(contiguous)),
             window: self.window,
             first: self.group.0,
+            arrived: u16::try_from(self.until_newest).unwrap_or(u16::MAX),
             later: self.later,
             spread_ns: u32::try_from(arrival.saturating_sub(self.group.1)).unwrap_or(u32::MAX),
         };
-        self.unacknowledged = 0;
+        (self.unacknowledged, self.until_newest) = (0, 0);
         self.ack_due = None;
         let start = self.begin_packet(out);
         packet::push_ack(out, &ack, &self.arrived, segment - packet::HEADER - 16);

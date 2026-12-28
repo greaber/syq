@@ -73,6 +73,8 @@ struct Link {
     /// Packets wait for their turn, up to this long by chance, as on a busy wireless network.
     /// Then all that wait follow each other closely, and those that come meanwhile go along.
     turns: Time,
+    /// Every so often, others have their turns for so long. Those that wait then arrive together.
+    others_turns: Option<(Time, Time)>,
     /// Nothing passes between these times.
     outage: Option<(Time, Time)>,
     /// From then on, larger datagrams than this vanish.
@@ -107,6 +109,7 @@ impl Link {
             allowance: 0.0,
             batch: 0,
             turns: 0,
+            others_turns: None,
             outage: None,
             narrow: None,
             busy_until: 0,
@@ -209,6 +212,9 @@ impl Link {
         self.last_arrival = if self.batch > 0 {
             let together = arrival.next_multiple_of(self.batch);
             together.max(self.last_arrival + MILLISECOND / 100)
+        } else if let Some((every, last)) = self.others_turns {
+            let end = arrival / every * every + last;
+            arrival.max(end).max(self.last_arrival + MILLISECOND / 1000)
         } else if self.turns > 0 {
             let next = self.last_arrival + MILLISECOND / 1000;
             let waits = if arrival > next {
@@ -833,6 +839,9 @@ struct Crowd {
     back: Link,
     /// When each copy begins.
     copies: Vec<Time>,
+    /// How many connections each has, every other of which takes so much longer there.
+    connections: usize,
+    longer: Time,
     cubic: usize,
     bbr: usize,
     time: Time,
@@ -863,11 +872,12 @@ struct Shares {
 
 impl Crowd {
     fn run(self) -> Shares {
-        const CONNECTIONS: usize = 8;
         let Self {
             there,
             back,
             copies,
+            connections,
+            longer,
             cubic,
             bbr,
             time,
@@ -883,7 +893,7 @@ impl Crowd {
             .map(|began| {
                 let mut client =
                     Engine::new(Side::Client, &[9; 32], *began, Some(round_trip), 1472);
-                for id in 0..CONNECTIONS {
+                for id in 0..connections {
                     client.open(*began, id as u32 + 1);
                 }
                 [
@@ -930,7 +940,7 @@ impl Crowd {
                 if now < copies[copy] {
                     continue;
                 }
-                for id in 0..CONNECTIONS {
+                for id in 0..connections {
                     let connection = ends[0].connection(id);
                     while connection.backlog() < PIECE {
                         connection.write(vec![0; PIECE as usize]);
@@ -940,6 +950,9 @@ impl Crowd {
                     while ends[end].transmit(now, &mut out).is_some() {
                         for datagram in out.chunks(ends[end].sent_segment()) {
                             if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
+                                let id = super::packet::header(datagram).map_or(0, |(id, _)| id);
+                                let is_longer = end == 0 && id % 2 == 1;
+                                let at = at + if is_longer { longer } else { 0 };
                                 order += 1;
                                 events.push(Reverse((at, order, copy, 1 - end)));
                                 carried.insert(order, Event::Datagram(1 - end, datagram.to_vec()));
