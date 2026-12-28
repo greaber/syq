@@ -478,6 +478,8 @@ fn any_sources_and_destination_take_one_request() {
         ("one", "cp --into-existing", "D"),
         ("one", "cp --as-existing", "D/old"),
         ("one", "cp --as-new", "D/new"),
+        ("tree", "cp --as-new", "D/new"),
+        ("tree", "cp --as-new", "missing/deeper/new"),
         ("tree", "cp --as-existing", "D/there"),
         ("tree", "cp --as", "D/new"),
         ("tree", "cp --as", "D/there"),
@@ -884,16 +886,18 @@ fn files_go_along_with_many_directories() {
 /// A directory that cannot be made is reported as without that.
 #[test]
 fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
-    let run = |rsync: bool, env: &[(&str, &str)]| {
+    let run = |form: &str, env: &[(&str, &str)]| {
         let t = Tmp::new();
         for name in ["a", "sub/b", "other/c"] {
             change(&t, &format!("src/{name}"), b"contents", 1_600_000_000);
         }
         let (src, dst) = (t.s("src/"), t.s("dst"));
         let remote = format!("host:{dst}/");
-        let args = match rsync {
-            false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
-            true => vec!["rsync", "-a", &*src, &*remote],
+        let args = match form {
+            "--into" => vec!["cp", "--srcs-in", &*src, form, &*dst],
+            // This one exists by then, as nothing else has made it.
+            "--as-new" => vec!["cp", &*src, form, &*dst],
+            _ => vec!["rsync", "-a", &*src, &*remote],
         };
         let env = [&[("SYQ_TEST_FAIL_APPLY_ENOSPC", "dst/sub")], env].concat();
         let (output, log) = push(&t, &args, &env);
@@ -902,9 +906,9 @@ fn a_directory_that_cannot_be_made_ahead_is_asked_for_again() {
         let made = t.path("dst/sub").exists();
         (log, output.status.code(), errors, made)
     };
-    for rsync in [false, true] {
-        let ahead = run(rsync, &[]);
-        assert_eq!(ahead, run(rsync, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+    for form in ["--into", "--as-new", "rsync"] {
+        let ahead = run(form, &[]);
+        assert_eq!(ahead, run(form, &[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
         assert_ne!(ahead.1, Some(0));
         assert!(ahead.2.contains("dst/sub"), "{}", ahead.2);
     }
@@ -1775,4 +1779,134 @@ fn an_unreadable_directory_at_a_place_left_out_stops_deletions() {
     assert_eq!(output.status.code(), Some(23), "{output:?}");
     assert!(stderr_of(&output).contains("skipping deletions"));
     assert_eq!(read(&t.path("dst/sub/large")), prng(100, 1));
+}
+
+/// If another program makes a target that must be new just before the copy does, the
+/// copy fails and leaves it alone.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_target_that_another_program_made_first_is_left_alone() {
+    let t = Tmp::new();
+    for path in ["src/a", "src/sub/b"] {
+        change(&t, path, b"contents", 1_600_000_000);
+    }
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+    let hold = [
+        ("SYQ_TEST_NEW_TARGET_READY_FILE", &ready[..]),
+        ("SYQ_TEST_NEW_TARGET_CONTINUE_FILE", &proceed[..]),
+    ];
+    let args = ["cp", &src, "--as-new", &dst];
+    let (output, log) = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| push(&t, &args, &hold));
+        let deadline = std::time::Duration::from_secs(30);
+        wait_for("the target to be made", deadline, || {
+            t.path("ready").exists()
+        });
+        write(&t.path("dst/theirs"), b"theirs");
+        write(&t.path("proceed"), b"");
+        copy.join().unwrap()
+    });
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr_of(&output).contains("exists"), "{output:?}");
+    assert_eq!(log, "");
+    let names: Vec<_> = fs::read_dir(&dst).unwrap().map(|it| it.unwrap()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    // Otherwise it is one request.
+    fs::remove_dir_all(&dst).unwrap();
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "made 2, wrote 2 and finished");
+    assert_asked_once(&t);
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Moves send files ahead too, but only where nothing is: whether something there is
+/// the source itself is for the sender to find out.
+#[test]
+fn a_move_into_a_free_place_takes_one_request() {
+    for (command, there, expected) in [
+        ("mv src/tree src/one --into", None, "made 2, wrote 3"),
+        ("mv src/one --into", None, "wrote 1"),
+        ("mv src/tree --as-new", None, "made 2, wrote 2"),
+        ("mv src/tree --into", Some("tree/a"), ""),
+        ("mv src/tree --into", Some("tree/other"), "made 1, wrote 2"),
+        (
+            "rsync -a --remove-source-files src/",
+            None,
+            "made 2, wrote 3",
+        ),
+        ("rsync -a --remove-source-files src/", Some("one"), ""),
+    ] {
+        let copy = |env: &[(&str, &str)]| {
+            let t = Tmp::new();
+            for path in ["src/one", "src/tree/a", "src/tree/sub/b"] {
+                change(&t, path, path.as_bytes(), 1_600_000_000);
+            }
+            change(&t, "dst/mine", b"mine", 1_500_000_000);
+            if let Some(path) = there {
+                change(&t, &format!("dst/{path}"), b"older", 1_500_000_000);
+            }
+            let target = if command.contains("--as-new") {
+                "dst/new"
+            } else {
+                "dst"
+            };
+            let (native, remote) = (t.s(target), format!("host:{}/", t.s("dst")));
+            let mut args: Vec<_> = command.split(' ').collect();
+            args.push(if command.starts_with("mv") {
+                &native
+            } else {
+                &remote
+            });
+            let (output, log) = push(&t, &args, env);
+            assert_output_ok(&output);
+            let left = ["src/one", "src/tree/a", "src/tree/sub/b", "src/tree"];
+            let left = left.map(|path| t.path(path).exists());
+            ((summary(&output), tree(&t, "dst"), left), log)
+        };
+        let (usual, log) = copy(&[("SYQ_TEST_NOTHING_FORESEEN", "1")]);
+        assert_eq!(log, "", "{command} {there:?}");
+        let (ahead, log) = copy(&[]);
+        let log = log.trim_end_matches(" and finished");
+        assert_eq!(log, expected, "{command} {there:?}");
+        assert_eq!(ahead, usual, "{command} {there:?}");
+    }
+}
+
+/// A source that changes after it was sent ahead stays.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_changes_after_it_was_sent_ahead_is_not_removed() {
+    for command in ["mv", "rsync"] {
+        let t = Tmp::new();
+        for path in ["src/a", "src/b"] {
+            change(&t, path, b"contents", 1_600_000_000);
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let remote = format!("host:{dst}/");
+        let args = match command {
+            "mv" => vec!["mv", &*src, "--into", &*dst],
+            _ => vec!["rsync", "-a", "--remove-source-files", &*src, &*remote],
+        };
+        let (ready, proceed) = (t.s("ready"), t.s("proceed"));
+        let hold = [
+            ("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready[..]),
+            ("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &proceed[..]),
+        ];
+        let (output, log) = std::thread::scope(|scope| {
+            let copy = scope.spawn(|| push(&t, &args, &hold));
+            let deadline = std::time::Duration::from_secs(30);
+            wait_for("the destination", deadline, || t.path("ready").exists());
+            change(&t, "src/a", b"CONTENTS", 1_600_000_500);
+            write(&t.path("proceed"), b"");
+            copy.join().unwrap()
+        });
+        assert!(log.contains("wrote 2"), "{command}: {log}");
+        assert!(stderr_of(&output).contains("changed"), "{output:?}");
+        assert_eq!(read(&t.path("src/a")), b"CONTENTS");
+        assert!(!t.path("src/b").exists(), "{command}: {output:?}");
+        assert_eq!(read(&t.path("dst/src/b")), b"contents");
+    }
 }

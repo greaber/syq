@@ -12427,6 +12427,8 @@ fn contents_sent_ahead_only_replace_files_that_differ() {
                 finish: true,
                 several: false,
                 prunes: None,
+                new_target: false,
+                removes_sources: false,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,
@@ -12566,6 +12568,8 @@ fn nothing_is_written_ahead_where_several_sources_can_meet() {
                 finish: false,
                 several,
                 prunes: None,
+                new_target: false,
+                removes_sources: false,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,
@@ -12647,6 +12651,8 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
                 finish,
                 several: false,
                 prunes: None,
+                new_target: false,
+                removes_sources: false,
                 goes_on: GoesOn {
                     missing: true,
                     directory: true,

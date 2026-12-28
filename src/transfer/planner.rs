@@ -1457,9 +1457,11 @@ impl Planner<'_> {
     }
 
     /// Fail if the destination root is no longer the directory that this copy
-    /// created. Where the receiver holds that one, there is nothing to ask.
+    /// created. Where the receiver holds that one, or has created it with the last
+    /// request (`ahead`), there is nothing to ask.
     pub(super) fn assert_mutation_root(&mut self) -> Result<()> {
-        if !self.root_is_held {
+        let is_just_made = self.opts.done_ahead.is_last(self.dst.requests_sent());
+        if !self.root_is_held && !is_just_made {
             self.inspect_mutation_root()?;
         }
         Ok(())
@@ -5216,7 +5218,10 @@ impl Planner<'_> {
             {
                 ops.push(early.created.remove(index));
             }
-            let error = self.apply(ops)?.into_iter().next().flatten();
+            let (error, created) = match self.opts.done_ahead.made_target(&ops) {
+                Some((dev, ino)) => (None, Some(TargetCondition::Matches { dev, ino })),
+                None => self.create_target(ops)?,
+            };
             self.emit_directory_result(
                 &self.dst_root,
                 b"",
@@ -5249,19 +5254,39 @@ impl Planner<'_> {
                 self.progress
                     .println(&format!("{}/", display(&self.dst_root)));
             }
-            let created = stat_many(&mut *self.dst, vec![self.dst_root.clone()], false)?
-                .pop()
-                .flatten()
-                .filter(|entry| entry.kind == Kind::Dir)
-                .context("new exact target was not a directory after creation")?;
-            self.exact_condition = target_identity(&created);
-            self.mutation_root_condition = target_identity(&created);
+            let created = created.context("new exact target was not a directory after creation")?;
+            self.exact_condition = created;
+            self.mutation_root_condition = created;
         }
         Ok(Some(NewDirectories {
             mkdirs: new_dirs,
             created_metadata: std::mem::take(&mut early.created),
             root_default: early.root_default.take(),
         }))
+    }
+
+    /// Create the destination root, which must be new, with the first of these
+    /// operations. The error of that, or else the identity of what is there after.
+    fn create_target(
+        &mut self,
+        ops: Vec<Op>,
+    ) -> Result<(Option<WireError>, Option<TargetCondition>)> {
+        let count = ops.len();
+        let applied = self.dst.send_pending(Request::Apply { ops })?;
+        let found = self.dst.send_pending(Request::StatMany {
+            paths: vec![self.dst_root.clone()],
+            sources: None,
+            follow: false,
+        })?;
+        let applied = self.dst.take_reply(applied)?;
+        let found = self.dst.take_reply(found)?;
+        let error = self.applied(applied, count)?.into_iter().next().flatten();
+        if error.is_some() {
+            return Ok((error, None));
+        }
+        let found = stat_reply(found)?.pop().flatten();
+        let created = found.filter(|entry| entry.kind == Kind::Dir);
+        Ok((None, created.as_ref().map(target_identity)))
     }
 
     /// Report the outcome of one request's directory creations, `targets`,
@@ -6293,7 +6318,7 @@ impl Planner<'_> {
         // name, when the receiver can vouch for it.
         let src_rel = self.mapping_source_rel(&rel_bytes);
         // One that the receiver has replaced already needs no decision.
-        let done = self.opts.done_ahead.has(&dst);
+        let done = self.opts.done_ahead.has(&dst, &entry);
         let replace = dst_entry
             .as_ref()
             .filter(|_| !done)

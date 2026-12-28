@@ -2984,6 +2984,12 @@ pub(crate) struct SentAhead {
     /// The names are those of several sources, each with one of its own in the
     /// destination. None of them may find what another one has put there.
     pub several: bool,
+    /// The first of the directories is a target that must be new, so the copy may
+    /// only write into it if it has created it.
+    pub new_target: bool,
+    /// The copy then removes the sources. Whether what is in the place of one is that
+    /// one itself is for the sender to find out, so nothing may be there.
+    pub removes_sources: bool,
     pub goes_on: GoesOn,
 }
 
@@ -3032,7 +3038,10 @@ pub(crate) struct DirectoryAhead {
 /// What a receiver did with `SentAhead`. The rest it left alone.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct DoneAhead {
-    /// It has made the missing directories (`fsops::ahead::making`).
+    /// It has made the target that must be new (`fsops::ahead::Making`), which has
+    /// this identity.
+    pub target: Option<(u64, u64)>,
+    /// It has made the other missing directories.
     pub made: bool,
     /// The files that it published, by their place among the others, with the
     /// new inode if the flags asked for it.

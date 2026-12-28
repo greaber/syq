@@ -121,10 +121,14 @@ impl<'a> Directories<'a> {
     /// What the sender would request before it copies something to the new ones
     /// (`Planner::create_directories`): to make those that are missing, and
     /// changes of these and of a root that is private until then. None if there
-    /// is more to it.
-    pub(crate) fn making(&self, last: &[Last<'_>]) -> Option<(Vec<Op>, Vec<Op>)> {
-        let (mut missing, mut changes) = (Vec::new(), Vec::new());
+    /// is more to it, or if there is a target that must be new (`SentAhead`).
+    pub(crate) fn making(&self, last: &[Last<'_>], new_target: bool) -> Option<Making> {
+        let mut making = Making::default();
+        if new_target && self.found.first()?.is_some() {
+            return None;
+        }
         for last in last.iter().filter(|last| last.is_new) {
+            let is_target = new_target && last.index == 0;
             // One that takes a mode from its creation gets that in two steps.
             let has = |flag| last.flags & flag != 0;
             let found = self.found[last.index].as_ref();
@@ -137,10 +141,14 @@ impl<'a> Directories<'a> {
             let path = &self.paths[last.index];
             if found.is_none() {
                 let bits = if has(flags::MODE) { 0o7777 } else { 0o777 };
+                let (missing, condition) = match is_target {
+                    true => (&mut making.target, TargetCondition::Absent),
+                    false => (&mut making.missing, TargetCondition::Any),
+                };
                 missing.push(Op::Mkdir {
                     path: path.clone(),
                     mode: last.meta.mode & bits,
-                    condition: TargetCondition::Any,
+                    condition,
                 });
             }
             let mut flags = early_ownership(last.meta, last.flags, found);
@@ -150,11 +158,24 @@ impl<'a> Directories<'a> {
                 flags |= flags::MODE;
             }
             if flags != 0 {
+                let changes = match is_target {
+                    true => &mut making.target,
+                    false => &mut making.changes,
+                };
                 changes.push(early_change(path.clone(), mode, last.meta, flags, found));
             }
         }
-        Some((missing, changes))
+        Some(making)
     }
+}
+
+/// Requests that make the directories of a copy.
+#[derive(Debug, Default)]
+pub(crate) struct Making {
+    /// Create a target that must be new, and change it. These come first.
+    pub target: Vec<Op>,
+    pub missing: Vec<Op>,
+    pub changes: Vec<Op>,
 }
 
 /// The final metadata of one of the directories.
@@ -280,9 +301,13 @@ impl FsOps {
             return None;
         }
         let last = directories.last(&ahead.directories)?;
-        let (mut making, mut changes) = directories.making(&last)?;
+        let Making {
+            target,
+            missing: mut making,
+            mut changes,
+        } = directories.making(&last, ahead.new_target)?;
         #[cfg(debug_assertions)]
-        let missing_directories = making.len();
+        let missing_directories = making.len() + usize::from(!target.is_empty());
         making.append(&mut changes);
         let there = last.iter().filter(|last| !last.is_new);
         let there: Vec<_> = there
@@ -303,7 +328,9 @@ impl FsOps {
                 LeafSource::Nothing => ahead.prunes.is_some() && found == Some(Kind::Dir),
             }
         };
-        if names.sources.iter().zip(others).any(in_the_way) {
+        if names.sources.iter().zip(others).any(in_the_way)
+            || ahead.removes_sources && others.iter().any(Option::is_some)
+        {
             return None;
         }
         let unchanged = names.sources.iter().zip(others);
@@ -325,6 +352,20 @@ impl FsOps {
         };
         let mut missing: HashSet<usize> = (0..others.len()).filter(|&i| !is_current(i)).collect();
         let mut done = DoneAhead::default();
+        if !target.is_empty() {
+            #[cfg(debug_assertions)]
+            let _ = test_race_barrier(
+                "SYQ_TEST_NEW_TARGET_READY_FILE",
+                "SYQ_TEST_NEW_TARGET_CONTINUE_FILE",
+                "a new target that is about to be made",
+            );
+            // The sender would try a change that has failed again at the end.
+            if self.apply(&target).first()?.is_err() {
+                return Some(done);
+            }
+            let target = self.prune_lookup(&paths[..1]).ok()?.pop()??;
+            done.target = Some((target.dev, target.ino));
+        }
         // If one fails, the sender asks for all of it again.
         if !making.is_empty() && self.apply(&making).iter().any(Result::is_err) {
             return Some(done);
