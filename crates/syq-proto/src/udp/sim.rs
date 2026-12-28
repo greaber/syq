@@ -839,7 +839,8 @@ struct Crowd {
     back: Link,
     /// When each copy begins.
     copies: Vec<Time>,
-    /// Every other connection of a copy takes so much longer there.
+    /// How many connections each has, every other of which takes so much longer there.
+    connections: usize,
     longer: Time,
     cubic: usize,
     bbr: usize,
@@ -871,11 +872,11 @@ struct Shares {
 
 impl Crowd {
     fn run(self) -> Shares {
-        const CONNECTIONS: usize = 8;
         let Self {
             there,
             back,
             copies,
+            connections,
             longer,
             cubic,
             bbr,
@@ -892,7 +893,7 @@ impl Crowd {
             .map(|began| {
                 let mut client =
                     Engine::new(Side::Client, &[9; 32], *began, Some(round_trip), 1472);
-                for id in 0..CONNECTIONS {
+                for id in 0..connections {
                     client.open(*began, id as u32 + 1);
                 }
                 [
@@ -939,7 +940,7 @@ impl Crowd {
                 if now < copies[copy] {
                     continue;
                 }
-                for id in 0..CONNECTIONS {
+                for id in 0..connections {
                     let connection = ends[0].connection(id);
                     while connection.backlog() < PIECE {
                         connection.write(vec![0; PIECE as usize]);

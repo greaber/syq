@@ -915,8 +915,8 @@ impl Controller {
         }
     }
 
-    /// Look whether packets wait for their turn, there or back, now that `ack` arrived. The first
-    /// and the newest of the `bytes` that arrived since the one before it were sent at these times.
+    /// Look whether packets wait for their turn, there or back, now that `ack` arrived. It is for
+    /// so many `bytes` since the one before it, the first and the newest of which were sent then.
     pub(super) fn look_for_turns(&mut self, now: Time, sent: [Time; 2], bytes: u64, ack: &Ack) {
         let now = self.in_order(now);
         // Waits that are short for this path do no harm. Where it is slow, a few packets take as

@@ -177,9 +177,10 @@ pub(super) struct Ack {
     pub(super) next: u64,
     /// The stream offset the sender may not send past yet.
     pub(super) window: u64,
-    /// The first packet since the last acknowledgement, how many arrived
-    /// later than it did, and over how many nanoseconds.
+    /// The first packet since the last acknowledgement, how many had arrived since when the newest
+    /// did, how many arrived later than the first, and over how many nanoseconds.
     pub(super) first: u64,
+    pub(super) arrived: u16,
     pub(super) later: u16,
     pub(super) spread_ns: u32,
 }
@@ -326,6 +327,7 @@ pub(super) fn push_ack(out: &mut Vec<u8>, ack: &Ack, received: &RangeSet, room: 
     out.extend_from_slice(&ack.next.to_be_bytes());
     out.extend_from_slice(&ack.window.to_be_bytes());
     out.extend_from_slice(&ack.first.to_be_bytes());
+    out.extend_from_slice(&ack.arrived.to_be_bytes());
     out.extend_from_slice(&ack.later.to_be_bytes());
     out.extend_from_slice(&ack.spread_ns.to_be_bytes());
     let mut below = None;
@@ -379,6 +381,7 @@ pub(super) fn parse(plain: &[u8]) -> Option<Packet<'_>> {
                 next: take_u64(&mut rest)?,
                 window: take_u64(&mut rest)?,
                 first: take_u64(&mut rest)?,
+                arrived: u16::from_be_bytes(take(&mut rest)?),
                 later: u16::from_be_bytes(take(&mut rest)?),
                 spread_ns: take_u32(&mut rest)?,
             };
@@ -520,6 +523,7 @@ mod tests {
                 next: rng.next(),
                 window: rng.next(),
                 first: rng.next(),
+                arrived: rng.next() as u16,
                 later: rng.next() as u16,
                 spread_ns: rng.next() as u32,
             };
