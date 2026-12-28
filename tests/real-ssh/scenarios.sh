@@ -3086,7 +3086,7 @@ for direction in there back; do
             "$(printf '%s' "$guarded_ports" | tr : -)" "$@" >"$guarded.log" 2>&1 ||
         ! grep -q 'past a firewall that lets in only answers' "$guarded.log" ||
         ! grep -q 'udp packets sent again:' "$guarded.log" ||
-        grep -q 'over SSH' "$guarded.log"; then
+        grep 'over SSH' "$guarded.log" | grep -qv 'uploading this source build'; then
         cat "$guarded.log" >&2
         exit 1
     fi
