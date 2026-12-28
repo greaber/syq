@@ -131,9 +131,8 @@ const MOST_BUNCHED: Time = 100 * MILLISECOND;
 /// Those that waited arrive at least so many times as fast as they left. From a queue, they would
 /// only if this copy had hardly any of the link before and then all of it at once.
 const TOGETHER: Time = 5;
-/// They do for the third time within so long, or within so many round trips.
+/// They do for the third time within so long.
 const OFTEN: Time = 2 * SECOND;
-const OFTEN_ROUNDS: Time = 8;
 /// Never have more than this in flight, which bounds the memory it takes:
 /// 10 Gbit/s for a fifth of a second.
 pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
@@ -158,8 +157,6 @@ const REPEATS_SHARE: u64 = 16;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Stamp {
     pub(super) at: Time,
-    /// Bytes sent until then, with it.
-    sent: u64,
     /// Bytes delivered when it was sent, and when that was: on this end's
     /// clock and, unless zero, the receiver's.
     delivered: u64,
@@ -203,7 +200,6 @@ pub(super) struct Controller {
     /// The latest time it was told.
     latest: Time,
     phase: Phase,
-    total_sent: u64,
     // What is in the network.
     inflight: u64,
     delivered: u64,
@@ -228,6 +224,8 @@ pub(super) struct Controller {
     /// Whether packets, and acknowledgements on their way back, wait for their turn, and when
     /// that last showed.
     turns: [Turns; 2],
+    /// How much had been delivered when it last looked for that, before the latest acknowledgement.
+    known_delivered: u64,
     waited_at: [Option<Time>; 2],
     /// What the path carried when it turned out to carry less than the
     /// highest rate measured.
@@ -351,7 +349,6 @@ impl Controller {
         Self {
             latest: now,
             phase: Phase::Start,
-            total_sent: 0,
             inflight: 0,
             delivered: 0,
             delivered_at: now,
@@ -368,6 +365,7 @@ impl Controller {
             rates: MaxRate::default(),
             bunches: Bunches::default(),
             turns: Default::default(),
+            known_delivered: 0,
             waited_at: [None; 2],
             ceiling: f64::INFINITY,
             loss_floor: 0.0,
@@ -810,12 +808,10 @@ impl Controller {
             self.arrived_at = 0;
             self.arrivals = Arrivals::default();
         }
-        self.total_sent += u64::from(size);
         self.inflight += u64::from(size);
         self.repeats = (self.repeats + u64::from(size) / REPEATS_SHARE).min(REPEATS);
         Stamp {
             at: now,
-            sent: self.total_sent,
             delivered: self.delivered,
             delivered_at: self.delivered_at,
             arrived_at: self.arrived_at,
@@ -921,23 +917,38 @@ impl Controller {
         }
     }
 
-    /// Look whether packets wait for their turn, there or back, now that `ack` says when this one
-    /// arrived.
-    pub(super) fn look_for_turns(&mut self, now: Time, stamp: &Stamp, ack: &Ack) {
-        let now = self.in_order(now);
+    /// Look whether packets wait for their turn, there or back, now that `ack` arrived. The first
+    /// and the newest of those that it reports were sent at these times.
+    pub(super) fn look_for_turns(
+        &mut self,
+        now: Time,
+        first: Option<Time>,
+        newest: Time,
+        ack: &Ack,
+    ) {
         // Waits that are short for this path do no harm. Where it is slow, a few packets take as
         // long.
         let rate = self.measured_rate().max(MIN_RATE);
         let few = 4.0 * PACKET as f64 / rate;
         let much = BUNCH_TIME.max(self.min_round_trip / 4);
         let much = much.max((few * SECOND as f64) as Time);
-        let carried = (rate * much as f64 / SECOND as f64) as u64;
+        let much = (much, (rate * much as f64 / SECOND as f64) as u64);
         let [there, back] = &mut self.turns;
-        let left = (stamp.at, stamp.sent);
-        if there.add(left, ack.arrival, (much, carried), self.round_trip) {
-            self.waited_at[0] = Some(now);
+        let (delivered, round_trip) = (self.delivered, self.round_trip);
+        let before = std::mem::replace(&mut self.known_delivered, delivered);
+        let began = ack.arrival.saturating_sub(ack.spread_ns.into());
+        let ends = [
+            (first, began, before),
+            (Some(newest), ack.arrival, delivered),
+        ];
+        for (left, arrival, delivered) in ends {
+            if left.is_some_and(|left| there.add(left, arrival, delivered, much, round_trip)) {
+                self.waited_at[0] = Some(now);
+            }
         }
-        if back.add((ack.arrival, 0), now, (much, 0), self.round_trip) {
+        // Not to hear of them because this end is late has the same effect.
+        let answered = ack.arrival.saturating_add(u64::from(ack.delay_us) * 1000);
+        if back.add(answered, now, delivered, much, round_trip) {
             self.waited_at[1] = Some(now);
         }
     }
@@ -1693,46 +1704,54 @@ impl Arrivals {
     }
 }
 
-/// When a packet left, and how many bytes until then, with it.
-type Departure = (Time, u64);
-
 /// Whether packets wait for their turn on their way. Those that do leave one after the other but
 /// arrive together.
 #[derive(Default)]
 struct Turns {
-    /// When the first and the last of those that arrived together did, and the first and the last
-    /// to leave.
-    together: Option<([Time; 2], [Departure; 2])>,
+    /// Of those that arrived together, when the first and the last did, when the first and the last
+    /// had left, and how much was known to have arrived before.
+    together: Option<([Time; 2], [Time; 2], u64)>,
     /// When some had waited the last two times.
     waited: [Option<Time>; 2],
 }
 
 impl Turns {
-    /// One that left then arrived `at` this time. Some waited if they left over so long, and were
-    /// so many bytes, but arrived together. Returns whether that happens often.
-    fn add(&mut self, left: Departure, at: Time, much: (Time, u64), round_trip: Time) -> bool {
-        let alone = ([at; 2], [left; 2]);
-        let ([from, to], [first, last]) = self.together.unwrap_or(alone);
+    /// One that left at that time arrived `at` this one, and `delivered` bytes so far. Some waited
+    /// if they left over so long, and were so many bytes, but arrived together. Returns whether
+    /// that happens often.
+    fn add(
+        &mut self,
+        left: Time,
+        at: Time,
+        delivered: u64,
+        much: (Time, u64),
+        round_trip: Time,
+    ) -> bool {
+        let alone = ([at; 2], [left; 2], delivered);
+        let ([from, to], [first, last], before) = self.together.unwrap_or(alone);
         let arrivals = [from.min(at), to.max(at)];
-        let mut together = (arrivals, [first.min(left), last.max(left)]);
+        let mut together = (arrivals, [first.min(left), last.max(left)], before);
         if arrivals[1] - arrivals[0] > much.0 / TOGETHER {
+            if (1..OFTEN).contains(&from.saturating_sub(at)) {
+                // Another connection only now hears of an earlier one.
+                return false;
+            }
             together = alone;
         }
         self.together = Some(together);
-        let [first, last] = together.1;
-        if last.0 - first.0 < much.0 || last.1 - first.1 < much.1 {
+        let (_, [first, last], before) = together;
+        if last - first < much.0 || delivered - before < much.1 {
             return false;
         }
         // More of those that waited until then may come for a while.
-        let [before, earlier] = self.waited;
-        let is_within = |time: Time, since: Option<Time>| {
-            since.is_some_and(|since| at.saturating_sub(since) < time)
-        };
-        if is_within(round_trip, before) {
+        let [latest, earlier] = self.waited;
+        let is_within =
+            |time: Time, since: Option<Time>| since.is_some_and(|since| at.abs_diff(since) < time);
+        if is_within(round_trip.max(much.0), latest) {
             return false;
         }
-        self.waited = [Some(at), before];
-        is_within(OFTEN.max(OFTEN_ROUNDS * round_trip), earlier)
+        self.waited = [Some(at), latest];
+        is_within(OFTEN, earlier)
     }
 }
 
@@ -1880,16 +1899,19 @@ mod tests {
     }
 
     /// Whether packets seem to wait for their turn again and again, of which `trip` says how many
-    /// milliseconds each takes. One leaves every millisecond, over ten seconds, but word of eight
-    /// comes in the opposite order each time.
+    /// milliseconds each takes. One leaves every millisecond, over ten seconds.
     fn take_turns(trip: impl Fn(f64) -> f64) -> bool {
+        let packets = (0..10_000).map(|at| (at as f64 + trip(at as f64), at));
+        let mut packets: Vec<(f64, Time)> = packets.collect();
+        packets.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+        // Word of every eight comes in the opposite order.
+        packets.chunks_mut(8).for_each(<[_]>::reverse);
         let mut turns = Turns::default();
-        let mut waits = (0..10_000).map(|n| {
-            let at = n / 8 * 8 + 7 - n % 8;
-            let arrival = (at as f64 + trip(at as f64)) * MILLISECOND as f64;
-            let left = (at * MILLISECOND, at * PACKET);
+        let mut waits = packets.iter().zip(1..).map(|((arrival, left), n)| {
+            let arrival = (arrival * MILLISECOND as f64) as Time;
             let much = (5 * MILLISECOND, 5 * PACKET);
-            turns.add(left, arrival as Time, much, 10 * MILLISECOND)
+            let round_trip = 10 * MILLISECOND;
+            turns.add(left * MILLISECOND, arrival, n * PACKET, much, round_trip)
         });
         waits.any(|waits| waits)
     }
@@ -1910,6 +1932,28 @@ mod tests {
         let queue = |part: f64| move |at: f64| 10.0 + (100.0 - at % 200.0 * (1.0 - part)).max(0.0);
         assert!(!take_turns(queue(0.25)));
         assert!(take_turns(queue(0.1)));
+        // Every other one belongs to a connection on a longer way, or with a longer queue.
+        for longer in [6.0, 20.0, 100.0] {
+            assert!(!take_turns(|at| 10.0 + at % 2.0 * longer), "{longer}");
+        }
+    }
+
+    #[test]
+    fn late_word_of_an_earlier_packet_does_not_hide_that_others_waited() {
+        let mut turns = Turns::default();
+        let mut often = false;
+        for wait in 0..3 {
+            let arrival = wait * 200 * MILLISECOND + 100 * MILLISECOND;
+            for n in 0..50 {
+                // Another connection hears only then of one that arrived 10 ms before.
+                let at = arrival - if n == 25 { 10 * MILLISECOND } else { 0 };
+                let left = arrival - (50 - n) * MILLISECOND;
+                let much = (30 * MILLISECOND, 30 * PACKET);
+                let arrived = (wait * 50 + n) * PACKET;
+                often |= turns.add(left, at, arrived, much, 10 * MILLISECOND);
+            }
+        }
+        assert!(often);
     }
 
     #[test]
@@ -1921,9 +1965,9 @@ mod tests {
             for n in 0..101 {
                 let left = began + n / 100 * 10 * MILLISECOND;
                 let arrival = began + 10 * MILLISECOND + n * MILLISECOND / 10;
-                let left = (left, (round * 101 + n) * PACKET);
+                let arrived = (round * 101 + n) * PACKET;
                 let much = (5 * MILLISECOND, 50 * PACKET);
-                assert!(!turns.add(left, arrival, much, 10 * MILLISECOND));
+                assert!(!turns.add(left, arrival, arrived, much, 10 * MILLISECOND));
             }
         }
     }
@@ -1931,21 +1975,78 @@ mod tests {
     #[test]
     fn what_waited_before_a_short_silence_counts() {
         // So much later, some wait for the third time, and nothing arrives meanwhile.
-        for (silence, waits) in [(200 * MILLISECOND, true), (2 * SECOND, false)] {
+        for (silence, waits) in [(200, true), (2000, false), (10_000, false)] {
             let mut path = crowded(1000.0, &[]);
-            for began in [0, 200 * MILLISECOND, 200 * MILLISECOND + silence] {
+            for began in [0, 200, 200 + silence] {
+                let began = began * MILLISECOND;
                 path.recover(began);
-                // Fifty leave over as many milliseconds.
+                // Fifty leave over as many milliseconds, and arrive when the last does.
+                let send = |at| path.sent(began + at * MILLISECOND, PACKET as u32);
+                let sent: Vec<_> = (0..50).map(send).collect();
+                let arrival = began + 60 * MILLISECOND;
                 let ack = Ack {
-                    arrival: began + 100 * MILLISECOND,
+                    arrival,
                     ..Ack::default()
                 };
-                for at in 0..50 {
-                    let stamp = path.sent(began + at * MILLISECOND, PACKET as u32);
-                    path.look_for_turns(ack.arrival, &stamp, &ack);
+                for stamp in sent {
+                    path.acknowledged(&stamp, PACKET as u32);
+                    path.heard(arrival, stamp.at, arrival - stamp.at, &ack);
+                    path.look_for_turns(arrival, None, stamp.at, &ack);
                 }
             }
+            assert_eq!(path.takes_turns(), waits, "{silence} ms");
+        }
+    }
+
+    #[test]
+    fn one_acknowledgement_shows_that_packets_waited() {
+        for (spread, waits) in [(MILLISECOND, true), (49 * MILLISECOND, false)] {
+            let mut path = crowded(1000.0, &[]);
+            for wait in 0..4 {
+                // It is for fifty that left over as many milliseconds. The first is mistaken about
+                // when they arrived.
+                let began = wait * 200 * MILLISECOND;
+                let arrival = if wait == 0 { Time::MAX } else { began };
+                let send = |at| path.sent(began + at * MILLISECOND, PACKET as u32);
+                let sent: Vec<_> = (0..50).map(send).collect();
+                for stamp in &sent {
+                    path.acknowledged(stamp, PACKET as u32);
+                }
+                let ack = Ack {
+                    arrival,
+                    spread_ns: spread as u32,
+                    ..Ack::default()
+                };
+                path.look_for_turns(began, Some(sent[0].at), sent[49].at, &ack);
+            }
             assert_eq!(path.takes_turns(), waits);
+            // That is long ago.
+            path.sent(11 * SECOND, PACKET as u32);
+            assert!(!path.takes_turns());
+        }
+    }
+
+    #[test]
+    fn acknowledgements_that_leave_together_did_not_wait() {
+        for late in [false, true] {
+            let mut path = crowded(1000.0, &[]);
+            // The other end looks for packets only every 50 ms, or acknowledges them at once, and
+            // then the acknowledgements wait.
+            for at in 0..1000 {
+                let (sent, arrival) = (at * MILLISECOND, (at + 10) * MILLISECOND);
+                let stamp = path.sent(sent, PACKET as u32);
+                path.acknowledged(&stamp, PACKET as u32);
+                let answered = arrival.next_multiple_of(50 * MILLISECOND);
+                let delay = if late { answered - arrival } else { 0 };
+                let ack = Ack {
+                    arrival,
+                    delay_us: (delay / 1000) as u32,
+                    ..Ack::default()
+                };
+                let now = answered + 10 * MILLISECOND;
+                path.look_for_turns(now, None, sent, &ack);
+            }
+            assert_eq!(path.waited_at[1].is_none(), late);
         }
     }
 

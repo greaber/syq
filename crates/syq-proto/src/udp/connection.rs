@@ -613,12 +613,12 @@ impl Connection {
         }
         // Later acknowledgements may arrive before earlier ones, which then
         // have nothing new to say about timing.
-        let newest = ack
-            .newest
-            .checked_sub(self.first_number)
-            .and_then(|index| self.sent.get(index as usize))
-            .filter(|packet| packet.asked());
-        if let Some(packet) = newest {
+        let asking = |number: u64| {
+            let index = number.checked_sub(self.first_number)?;
+            let packet = self.sent.get(index as usize)?;
+            packet.asked().then_some(packet)
+        };
+        if let Some(packet) = asking(ack.newest) {
             let at = packet.stamp.at;
             if self
                 .newest_acked
@@ -627,7 +627,8 @@ impl Connection {
                 self.newest_acked = Some((ack.newest, at));
                 let round_trip = now.saturating_sub(at + u64::from(ack.delay_us) * 1000);
                 path.heard(now, at, round_trip, ack);
-                path.look_for_turns(now, &packet.stamp, ack);
+                let first = asking(ack.first).map(|packet| packet.stamp.at);
+                path.look_for_turns(now, first, at, ack);
                 // Over a slow link one burst takes several acknowledgements.
                 let (burst, since, later) = &mut self.burst_arrived;
                 if *burst == packet.burst {

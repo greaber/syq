@@ -465,8 +465,8 @@ fn a_copy_is_fast_where_packets_wait_now_and_then() {
         copy
     });
     for (path, outcome) in paths.iter().zip(run_all(copies.into())) {
+        assert!(outcome.failed.is_none(), "{path:?}: {:?}", outcome.failed);
         let share = outcome.rate / best(path.0, 0.0);
-        println!("{path:?}: {share:.2}");
         assert!(share > 0.8, "{path:?}: {share:.2}");
     }
 }
@@ -1248,6 +1248,18 @@ fn a_queue_is_not_taken_for_waiting_for_a_turn() {
         );
         assert!(shares.iter().all(|shares| !shares.turns), "{path}");
     }
+}
+
+/// Nor where they overtake others, and so arrive together with some that left long before.
+#[test]
+fn overtaking_is_not_taken_for_waiting_for_a_turn() {
+    let shares = on_similar_paths(100.0, |megabits| {
+        let mut crowd = crowd(megabits, (20, 50), 1, 0, 0);
+        (crowd.there.jitter, crowd.there.reorder) = (8 * MILLISECOND, true);
+        (crowd.counted, crowd.time) = (2 * SECOND, 3 * SECOND);
+        crowd
+    });
+    assert!(shares.iter().all(|shares| !shares.turns));
 }
 
 /// When several copies begin on a slow path, it seems to lose a lot anyway. They
