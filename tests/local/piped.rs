@@ -73,6 +73,21 @@ else
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
         exit 255
     fi
+    if [ -e "$root/cut.py" ]; then
+        # The first login gets real work. Stop partway through a reply, then
+        # give the others time to fill the queue before closing this connection.
+        if ln "$root/cut.py" "$root/first" 2>/dev/null; then
+            /bin/sh -c "$3" | python3 "$root/cut.py"
+            status=$?
+            # Let the others finish even if the relay failed early.
+            : > "$root/go"
+            [ "$status" -eq 0 ] || exit "$status"
+            sleep 1
+            echo died >> $root/log
+            exit 255
+        fi
+        while [ ! -e "$root/go" ] && later; do :; done
+    fi
     if is_for_this dies; then
         rm $root/dies
         # In the background, it would have no input otherwise.
@@ -915,25 +930,42 @@ fn a_worker_that_had_nothing_to_do_can_lose_its_connection() {
 #[test]
 fn a_failed_download_does_not_wait_for_its_consumer() {
     let t = Tmp::new();
-    write(&t.path("go"), b"");
-    write(&t.path("dies"), b"1\n");
+    // Forward even a short handshake immediately. On macOS, head -c would
+    // wait for a whole block before the client could request any data.
+    write(
+        &t.path("cut.py"),
+        br#"import os, sys
+remaining = 4 << 20
+while remaining:
+    data = os.read(0, min(65536, remaining))
+    if not data:
+        sys.exit("worker stopped before the cutoff")
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    remaining -= len(data)
+"#,
+    );
     write(&t.path("source"), &vec![7; 60 << 20]);
     let source = t.s("source");
-    let small = ["--performance-tuning", "request-size=256K"];
+    // Without compression the 4 MiB cutoff fills the pipe but leaves room in
+    // the queue for the other workers.
+    let small = ["--no-compress", "--performance-tuning", "request-size=256K"];
     let place = ["--from", "server", &source, "--as-fd", "1"];
     let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
     let mut output = child.stdout.take().unwrap();
-    // Slowly, so that much waits for it when the connection breaks.
-    std::thread::spawn(move || {
-        let mut piece = vec![0; 256 << 10];
-        while output.read_exact(&mut piece).is_ok() {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    });
+    // Leave stdout open and unread. Only diagnostics can drain while the
+    // other workers wait for the consumer.
+    keep_reading(&mut child);
     wait_until("the end", || child.try_wait().unwrap().is_some());
-    let output = child.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    assert!(logged(&t).contains(&"died".into()), "{output:?}");
+    let result = child.wait_with_output().unwrap();
+    let log = logged(&t);
+    let deaths = log.iter().filter(|line| *line == "died").count();
+    assert_eq!(deaths, 1, "{log:?} {result:?}");
+    assert!(!result.status.success());
+    // The broken connection had already delivered data.
+    let mut first = [0];
+    output.read_exact(&mut first).unwrap();
+    assert_eq!(first, [7]);
 }
 
 /// There is memory for fewer requests than there are workers, so none may keep
