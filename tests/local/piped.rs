@@ -77,8 +77,11 @@ else
         # The first login gets real work. Stop partway through a reply, then
         # give the others time to fill the queue before closing this connection.
         if ln "$root/cut.py" "$root/first" 2>/dev/null; then
-            /bin/sh -c "$3" | python3 "$root/cut.py" || exit 1
+            /bin/sh -c "$3" | python3 "$root/cut.py"
+            status=$?
+            # Let the others finish even if the relay failed early.
             : > "$root/go"
+            [ "$status" -eq 0 ] || exit "$status"
             sleep 1
             echo died >> $root/log
             exit 255
@@ -955,14 +958,14 @@ while remaining:
     keep_reading(&mut child);
     wait_until("the end", || child.try_wait().unwrap().is_some());
     let result = child.wait_with_output().unwrap();
+    let log = logged(&t);
+    let deaths = log.iter().filter(|line| *line == "died").count();
+    assert_eq!(deaths, 1, "{log:?} {result:?}");
     assert!(!result.status.success());
     // The broken connection had already delivered data.
     let mut first = [0];
     output.read_exact(&mut first).unwrap();
     assert_eq!(first, [7]);
-    let log = logged(&t);
-    let deaths = log.iter().filter(|line| *line == "died").count();
-    assert_eq!(deaths, 1, "{log:?} {result:?}");
 }
 
 /// There is memory for fewer requests than there are workers, so none may keep
