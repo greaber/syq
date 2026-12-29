@@ -73,8 +73,20 @@ else
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
         exit 255
     fi
-    # Several logins can see the file. Only the one that removes it dies.
-    if is_for_this dies && rm "$root/dies" 2>/dev/null; then
+    if [ -e "$root/cut" ]; then
+        # The first login gets real work. Stop partway through a reply, then
+        # give the others time to fill the queue before closing this connection.
+        if ln "$root/cut" "$root/first" 2>/dev/null; then
+            /bin/sh -c "$3" | head -c "$((4 << 20))"
+            : > "$root/go"
+            sleep 1
+            echo died >> $root/log
+            exit 255
+        fi
+        while [ ! -e "$root/go" ] && later; do :; done
+    fi
+    if is_for_this dies; then
+        rm $root/dies
         # In the background, it would have no input otherwise.
         exec 3<&0
         $3 <&3 &
@@ -915,30 +927,28 @@ fn a_worker_that_had_nothing_to_do_can_lose_its_connection() {
 #[test]
 fn a_failed_download_does_not_wait_for_its_consumer() {
     let t = Tmp::new();
-    write(&t.path("go"), b"");
-    write(&t.path("dies"), b"1\n");
+    write(&t.path("cut"), b"");
     write(&t.path("source"), &vec![7; 60 << 20]);
     let source = t.s("source");
-    let small = ["--performance-tuning", "request-size=256K"];
+    // Without compression the 4 MiB cutoff fills the pipe but leaves room in
+    // the queue for the other workers.
+    let small = ["--no-compress", "--performance-tuning", "request-size=256K"];
     let place = ["--from", "server", &source, "--as-fd", "1"];
     let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
     let mut output = child.stdout.take().unwrap();
-    // After taking stdout, drain only stderr so the helpers can report errors
-    // while the test waits for syq to exit.
+    // Leave stdout open and unread. Only diagnostics can drain while the
+    // other workers wait for the consumer.
     keep_reading(&mut child);
-    // Slowly, so that much waits for it when the connection breaks.
-    std::thread::spawn(move || {
-        let mut piece = vec![0; 256 << 10];
-        while output.read_exact(&mut piece).is_ok() {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    });
     wait_until("the end", || child.try_wait().unwrap().is_some());
-    let output = child.wait_with_output().unwrap();
-    assert!(!output.status.success());
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    // The broken connection had already delivered data.
+    let mut first = [0];
+    output.read_exact(&mut first).unwrap();
+    assert_eq!(first, [7]);
     let log = logged(&t);
     let deaths = log.iter().filter(|line| *line == "died").count();
-    assert_eq!(deaths, 1, "{log:?} {output:?}");
+    assert_eq!(deaths, 1, "{log:?} {result:?}");
 }
 
 /// There is memory for fewer requests than there are workers, so none may keep
