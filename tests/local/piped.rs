@@ -73,11 +73,11 @@ else
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
         exit 255
     fi
-    if [ -e "$root/cut" ]; then
+    if [ -e "$root/cut.py" ]; then
         # The first login gets real work. Stop partway through a reply, then
         # give the others time to fill the queue before closing this connection.
-        if ln "$root/cut" "$root/first" 2>/dev/null; then
-            /bin/sh -c "$3" | head -c "$((4 << 20))"
+        if ln "$root/cut.py" "$root/first" 2>/dev/null; then
+            /bin/sh -c "$3" | python3 "$root/cut.py" || exit 1
             : > "$root/go"
             sleep 1
             echo died >> $root/log
@@ -927,7 +927,21 @@ fn a_worker_that_had_nothing_to_do_can_lose_its_connection() {
 #[test]
 fn a_failed_download_does_not_wait_for_its_consumer() {
     let t = Tmp::new();
-    write(&t.path("cut"), b"");
+    // Forward even a short handshake immediately. On macOS, head -c would
+    // wait for a whole block before the client could request any data.
+    write(
+        &t.path("cut.py"),
+        br#"import os, sys
+remaining = 4 << 20
+while remaining:
+    data = os.read(0, min(65536, remaining))
+    if not data:
+        sys.exit("worker stopped before the cutoff")
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    remaining -= len(data)
+"#,
+    );
     write(&t.path("source"), &vec![7; 60 << 20]);
     let source = t.s("source");
     // Without compression the 4 MiB cutoff fills the pipe but leaves room in
