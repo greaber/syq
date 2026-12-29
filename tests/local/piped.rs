@@ -73,8 +73,8 @@ else
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
         exit 255
     fi
-    if is_for_this dies; then
-        rm $root/dies
+    # Several logins can see the file. Only the one that removes it dies.
+    if is_for_this dies && rm "$root/dies" 2>/dev/null; then
         # In the background, it would have no input otherwise.
         exec 3<&0
         $3 <&3 &
@@ -923,6 +923,9 @@ fn a_failed_download_does_not_wait_for_its_consumer() {
     let place = ["--from", "server", &source, "--as-fd", "1"];
     let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
     let mut output = child.stdout.take().unwrap();
+    // After taking stdout, drain only stderr so the helpers can report errors
+    // while the test waits for syq to exit.
+    keep_reading(&mut child);
     // Slowly, so that much waits for it when the connection breaks.
     std::thread::spawn(move || {
         let mut piece = vec![0; 256 << 10];
@@ -933,7 +936,9 @@ fn a_failed_download_does_not_wait_for_its_consumer() {
     wait_until("the end", || child.try_wait().unwrap().is_some());
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
-    assert!(logged(&t).contains(&"died".into()), "{output:?}");
+    let log = logged(&t);
+    let deaths = log.iter().filter(|line| *line == "died").count();
+    assert_eq!(deaths, 1, "{log:?} {output:?}");
 }
 
 /// There is memory for fewer requests than there are workers, so none may keep
