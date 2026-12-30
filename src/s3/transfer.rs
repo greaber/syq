@@ -3569,7 +3569,14 @@ impl Engine {
                     // file; a server copy reads its checksums later if needed.
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
-                    let head = engine.source_head(key, ask_checksums);
+                    let lookup = async |key: &str, checksums| {
+                        let head = engine.source_head(key, checksums);
+                        if download && (mapped || several) && engine.options.gateway.is_none() {
+                            client::source_lookup(head).await
+                        } else {
+                            head.await
+                        }
+                    };
                     let here = maybe
                         && start.is_none()
                         && recall::holds_files(destination.as_ref(), &selector.1);
@@ -3595,7 +3602,7 @@ impl Engine {
                         }
                     };
                     let head = async {
-                        let source = head.await?;
+                        let source = lookup(key, ask_checksums).await?;
                         if let Some(confirmed) = confirmed.filter(|_| source.is_none()) {
                             confirmed();
                         }
@@ -3613,7 +3620,7 @@ impl Engine {
                         early = listed.transpose()?.map(Early::Whole);
                     }
                     if source.is_none() && mapped {
-                        source = engine.source_head(&format!("{key}/"), false).await?;
+                        source = lookup(&format!("{key}/"), false).await?;
                     }
                     if engine.options.route.between_buckets() {
                         exact = source.as_ref().map(|(object, _)| object.clone());

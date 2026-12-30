@@ -1348,9 +1348,9 @@ pub(super) fn sends(method: &str) {
     });
 }
 
-/// A callback retries on the ordinary pool even if the service offered
-/// HTTP/2. This also covers a version or checksum fallback.
-pub(super) fn callback_retry() -> bool {
+/// Callbacks and source lookups retry on the ordinary pool even if the
+/// service offered HTTP/2. This also covers a version or checksum fallback.
+pub(super) fn retrying() -> bool {
     CURRENT
         .try_with(|turn| turn.place.lock().unwrap().attempts > 1)
         .unwrap_or(false)

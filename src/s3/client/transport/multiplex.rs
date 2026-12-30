@@ -30,12 +30,13 @@ use tokio::{sync::Notify, time::Instant};
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
 // The pool size for 4,096 requests once the protocol is known.
-const MAX_CALLBACK_PROBES: usize = 64;
+const MAX_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
+    static SOURCE_LOOKUP: ();
     static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
@@ -55,6 +56,16 @@ pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
 }
 
+/// A download of several named objects can start with a HEAD for each,
+/// without a listing to negotiate HTTP/2 first.
+pub(in crate::s3) fn source_lookup<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    SOURCE_LOOKUP.scope((), call)
+}
+
+fn lookup_head<B>(request: &Request<B>) -> bool {
+    request.method() == Method::HEAD && SOURCE_LOOKUP.try_with(|_| ()).is_ok()
+}
+
 /// A batch can share connections for a buffered PUT or a bounded first
 /// GET, even before the callback knows the size of the whole object.
 pub(in crate::s3) fn callback_request<F: Future>(
@@ -65,7 +76,7 @@ pub(in crate::s3) fn callback_request<F: Future>(
 }
 
 pub(super) fn callback() -> bool {
-    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::callback_retry()
+    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::retrying()
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -125,7 +136,8 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
 
 fn eligible(request: &Request<SdkBody>) -> bool {
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object(), callback()) || listing(request))
+        && (short_object(request, small_object() || lookup_head(request), callback())
+            || listing(request))
         && shareable(request.headers())
 }
 
@@ -353,6 +365,10 @@ impl Pools {
         if !eligible(request) {
             return None;
         }
+        let lookup = lookup_head(request);
+        if lookup && crate::s3::tuning::retrying() {
+            return None;
+        }
         let authority = request.uri().authority()?;
         let origin = self
             .origins
@@ -373,10 +389,9 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // A copy may switch from fetching missing files to checking many
-        // existing ones. Use the same pool without making a metadata
-        // request probe a new destination for protocol support.
-        if request.method() == Method::HEAD && state.ready.is_empty() {
+        // Ordinary comparisons may reuse a listing connection. Only a
+        // batch of source lookups can start a pool with HEAD requests.
+        if request.method() == Method::HEAD && state.ready.is_empty() && !lookup {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
@@ -416,12 +431,13 @@ impl Pools {
         };
         let spread = paths.saturating_mul(paths) < state.active;
         let grow = if state.ready.is_empty() {
-            // A callback batch has no initial listing. Offer HTTP/2 on the
-            // sockets the first requests need, but first reuse connections
-            // from metadata checks. Cap the estimate since some may be gone.
-            if state.active > INDEPENDENT && callback() {
+            // Callbacks and source lookups can start without a listing.
+            // Offer HTTP/2 on the sockets the first requests need, but
+            // first reuse any connections from metadata checks. Cap the
+            // estimate since some may be gone.
+            if state.active > INDEPENDENT && (lookup || callback()) {
                 let connected = self.connect.ahead.connections(request.uri());
-                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
+                paths < MAX_PROBES && state.active > connected.min(MAX_PROBES)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
