@@ -1793,6 +1793,10 @@ impl Worker {
         }
         let lent = self.opts.ssh_channels.worker_control(self.id);
         let request = lent.and_then(|lent| lent.closing.lock().unwrap().take());
+        if let (Some(lent), true) = (lent, request.is_some()) {
+            // Only file data keeps to a bandwidth limit.
+            lent.pacing.lock().unwrap().iter().for_each(|it| it.lift());
+        }
         // The replies to the files say if the connection is lost.
         self.closing = request.is_some_and(|request| self.dst.send(request).is_ok());
     }

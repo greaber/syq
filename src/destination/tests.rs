@@ -1841,13 +1841,15 @@ fn a_copy_to_a_receiving_machine_looks_up_its_names_at_once() {
     fs::write(source.join("one"), b"one").unwrap();
     fs::write(source.join("sub/two"), b"two").unwrap();
     let (_broker, _receiver, registration, _) = broker(&root, Approval::Always);
-    for contents in ["one", "one", "changed"] {
+    for (contents, options) in [
+        ("one", &["--if-exists=update"][..]),
+        ("one", &["--if-exists=update"]),
+        ("one", &["--if-exists=update", "--dry-run"]),
+        ("changed", &["--if-exists=update"]),
+    ] {
         fs::write(source.join("one"), contents).unwrap();
         let _ = fs::remove_file(&log);
-        assert_eq!(
-            named_copy(&registration, &source, &["--if-exists=update"]),
-            0
-        );
+        assert_eq!(named_copy(&registration, &source, options), 0);
         assert_eq!(fs::read_to_string(&log).unwrap(), "shared used\n");
         assert_eq!(
             fs::read(root.join("source/one")).unwrap(),

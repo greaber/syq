@@ -63,6 +63,13 @@ pub(crate) use udp::{Replaceable, UdpRoute};
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
 pub(crate) struct OutgoingPacing(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
+impl OutgoingPacing {
+    /// Send unpaced from now on, although `end_outgoing_pacing` is still to come.
+    pub(crate) fn lift(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub trait Conn: Send {
     /// Set when this control connection's hashing setup is acknowledged.
     fn capacity(&self) -> crate::resources::Capacity {
@@ -1926,7 +1933,7 @@ impl Conn for RemoteConn {
         Ok(OutgoingPacing(unpaced))
     }
     fn end_outgoing_pacing(&mut self, pacing: OutgoingPacing) {
-        pacing.0.store(true, std::sync::atomic::Ordering::Release);
+        pacing.lift();
         self.transport_stop = None;
     }
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
@@ -3732,12 +3739,6 @@ impl RemoteSpec {
             return false;
         };
         kept.take(self.login_key(login, setups), &mux.path)
-    }
-
-    /// Whether its login has served several commands, the last one until just now, as in a
-    /// loop.
-    pub(crate) fn is_in_loop(&self) -> bool {
-        self.kept_login().is_some_and(|kept| kept.is_in_loop())
     }
 
     fn kept_login(&self) -> Option<&kept_login::KeptLogin> {

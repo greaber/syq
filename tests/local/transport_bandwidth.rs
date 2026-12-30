@@ -803,3 +803,35 @@ fn a_capped_directory_uses_the_control_connection_only_within_a_second() {
         }
     }
 }
+
+/// Only file data keeps to a limit. The names in the first request count towards what may
+/// go along with them, and the last metadata of the directories goes at once.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cap_does_not_slow_down_names_and_directories() {
+    let t = Tmp::new();
+    for n in 0..200 {
+        write(&t.path(&format!("src/directory-{n}/file")), b"");
+    }
+    write(&t.path("src/changes"), &prng(100, 1));
+    let copy = |paced: &str| {
+        // 2 KiB in each second.
+        let out = automatic_command(&t, 1, false, "2")
+            .args(["--no-compress", "--copy-metadata=mtime"])
+            .env("SYQ_TEST_PACED_BYTES", t.path(paced))
+            .args(paths(&t, false, true))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path("dst"));
+        let paced = fs::read_to_string(t.path(paced)).unwrap_or_default();
+        paced
+            .lines()
+            .map(|bytes| bytes.parse::<usize>().unwrap())
+            .sum::<usize>()
+    };
+    copy("first");
+    write(&t.path("src/changes"), &prng(101, 2));
+    let paced = copy("second");
+    assert!((101..1000).contains(&paced), "{paced}");
+}

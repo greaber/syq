@@ -1217,51 +1217,6 @@ fn a_directory_that_cannot_hold_logins_does_not_stop_a_copy() {
     }
 }
 
-/// Copies in a loop stay on the connection that their login has, even if the server is
-/// far away and answers over TCP. It carries more at once than a new one.
-#[cfg(debug_assertions)]
-#[test]
-fn copies_in_a_loop_stay_on_their_login() {
-    let server = Server::new();
-    let t = &server.t;
-    fs::create_dir_all(t.runtime()).unwrap();
-    let copy = |number: u64, seconds: &str| {
-        write(&t.path("src/file"), &prng(1 << 20, number));
-        let destination = t.s(&format!("copy{number}"));
-        let output = server
-            .syq(&["cp", "--srcs-in", &t.s("src"), "--to", "server", "--into"])
-            .args([&destination, "--syq-path", env!("CARGO_BIN_EXE_syq")])
-            .args(["--no-udp", "--tcp-ports", EPHEMERAL_TCP_PORTS])
-            .args(["--stats", "--no-progress"])
-            .env("SYQ_TEST_KEPT_LOGIN_SECONDS", seconds)
-            // As if it took so long to answer.
-            .env("SYQ_TEST_SSH_SETUP_MS", "100")
-            .run()
-            .unwrap();
-        assert_output_ok(&output);
-        let copied = read(&t.path(&format!("copy{number}/file")));
-        assert!(copied == prng(1 << 20, number));
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let line = stdout
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("connections: "));
-        line.unwrap_or_else(|| panic!("{stdout}")).to_owned()
-    };
-    // Two in a row are no loop yet.
-    for number in 1..3 {
-        let first = copy(number, "60");
-        assert!(!first.starts_with("none"), "{first}");
-    }
-    for number in 3..5 {
-        let next = copy(number, "60");
-        assert_eq!(next, "none (small files sent on the control connection)");
-    }
-    // Its connection has been idle for longer.
-    std::thread::sleep(Duration::from_millis(1100));
-    let later = copy(5, "5");
-    assert!(!later.starts_with("none"), "{later}");
-}
-
 /// The login has read the configuration of ssh, and what looks for a route for data need
 /// not do that again. A short copy would have to wait for it.
 #[cfg(debug_assertions)]

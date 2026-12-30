@@ -196,7 +196,9 @@ pub(super) fn scan_ahead(
             most: time_for_hashing(dst.timed_round_trip()),
         });
     let chosen = telling.ahead.as_ref().zip(room);
-    let chosen = chosen.and_then(|(offer, room)| offer.choose(&directories, &others, &names, room));
+    let chosen = chosen.and_then(|(offer, room)| {
+        offer.choose(&directories, &others, &names, (sent + stamps, room))
+    });
     if names.hashing.is_none() && chosen.is_none() {
         names.sources = Vec::new();
         names.unchanged = None;

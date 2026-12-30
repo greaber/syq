@@ -1587,41 +1587,54 @@ fn nothing_goes_ahead_into_a_closed_directory() {
 /// has nothing to do does not touch it.
 #[test]
 fn an_idle_upload_leaves_a_rounded_directory_time() {
-    let t = Tmp::new();
-    change(&t, "src/file", b"contents", 1_600_000_000);
-    change(&t, "dst/file", b"contents", 1_600_000_000);
-    let set = |path: &str, time: std::time::Duration| {
-        let directory = fs::File::open(t.path(path)).unwrap();
-        directory
-            .set_modified(std::time::UNIX_EPOCH + time)
-            .unwrap();
-    };
-    set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
-    set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
-    let changed = || {
-        let found = fs::metadata(t.path("dst")).unwrap();
-        (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
-    };
-    let before = changed();
-    let (src, dst) = (t.s("src"), t.s("dst"));
-    let args = [
-        "cp",
-        "--copy-metadata=mtime",
-        "--srcs-in",
-        &src,
-        "--into",
-        &dst,
-    ];
-    let (output, log) = push(&t, &args, &[]);
-    assert_output_ok(&output);
-    assert_eq!(log, "wrote 0");
-    assert_eq!(changed(), before);
-    // With the time of the source it is finished ahead, too.
-    set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
-    let (output, log) = push(&t, &args, &[]);
-    assert_output_ok(&output);
-    assert_eq!(log, "wrote 0 and finished");
-    assert_same(&t, "src", "dst", true);
+    for policy in [
+        "--if-exists=update",
+        "--if-exists=error",
+        "--if-exists=error-if-different",
+    ] {
+        let t = Tmp::new();
+        if policy == "--if-exists=update" {
+            change(&t, "src/file", b"contents", 1_600_000_000);
+            change(&t, "dst/file", b"contents", 1_600_000_000);
+        } else {
+            // Directories alone are nothing that it refuses.
+            fs::create_dir(t.path("src")).unwrap();
+            fs::create_dir(t.path("dst")).unwrap();
+        }
+        let set = |path: &str, time: std::time::Duration| {
+            let directory = fs::File::open(t.path(path)).unwrap();
+            directory
+                .set_modified(std::time::UNIX_EPOCH + time)
+                .unwrap();
+        };
+        set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
+        set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
+        let changed = || {
+            let found = fs::metadata(t.path("dst")).unwrap();
+            (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
+        };
+        let before = changed();
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let args = [
+            "cp",
+            "--copy-metadata=mtime",
+            "--srcs-in",
+            &src,
+            "--into",
+            &dst,
+            policy,
+        ];
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 0", "{policy}");
+        assert_eq!(changed(), before, "{policy}");
+        // With the time of the source it is finished ahead, too.
+        set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 0 and finished", "{policy}");
+        assert_same(&t, "src", "dst", true);
+    }
 }
 
 /// A file whose name must be new is there as a whole or not at all, also if new files

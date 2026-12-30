@@ -248,7 +248,7 @@ What counts as small depends on how the data would travel otherwise:
 | TCP to a nearby server | 512 | 2 MiB |
 | UDP, or TCP to a distant server | 128 | 256 KiB for a download, 128 KiB for an upload |
 | SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
-| Not known yet, or from the third command of a loop on | 2,048 | 4 MiB |
+| Not known yet | 2,048 | 4 MiB |
 
 No single file may have more than 4 MiB. The limits are lower when the copy
 replaces existing files, for downloads with some options, and with a bandwidth

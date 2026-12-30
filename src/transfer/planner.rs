@@ -1216,9 +1216,9 @@ impl Planner<'_> {
         budget: Option<&Arc<crate::bwlimit::transport::Budget>>,
         sched: &Arc<Sched>,
         is_far: bool,
-    ) -> bool {
+    ) -> Result<bool> {
         if !self.can_lend_small_copy_control() || !self.sched.plan_fits_control() {
-            return false;
+            return Ok(false);
         }
         let opts = self.opts;
         let closing = if opts.src_remote {
@@ -1231,12 +1231,12 @@ impl Planner<'_> {
         } else {
             &mut *self.dst.0
         };
-        let mut control = control.take().expect("planning owns the control");
-        // Should that fail, nothing goes over this connection any more.
-        let pacing = budget.and_then(|budget| {
-            let paced = control.pace_outgoing(budget.clone(), Arc::downgrade(sched));
-            paced.ok()
+        let pacing = budget.map(|budget| {
+            let control = control.as_mut().expect("planning owns the control");
+            control.pace_outgoing(budget.clone(), Arc::downgrade(sched))
         });
+        let pacing = pacing.transpose()?;
+        let control = control.take().expect("planning owns the control");
         // A receiver needs it for the last metadata, and it holds unfinished files.
         let may_be_lost = opts.src_remote && !opts.hardlinks && !opts.removes_sources();
         let lent = LentControl {
@@ -1248,7 +1248,7 @@ impl Planner<'_> {
             ..Default::default()
         };
         opts.ssh_channels.lend_control(control, lent);
-        true
+        Ok(true)
     }
 
     /// The final metadata of the directories, if one request holds it. Sent

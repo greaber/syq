@@ -276,10 +276,6 @@ enum DataRoute {
     Unknown,
     /// Probably TCP, to a server that is nearer than `LONG_ROUND_TRIP`.
     Near,
-    /// Any, but the login has served several commands, the last one until just now, as in
-    /// a loop. If that has carried files, it carries more at once than a new connection.
-    /// If not, it does so from the next copy on.
-    Loop,
     /// Probably UDP. Or TCP, where the user or the network rules that out.
     Far,
 }
@@ -319,7 +315,7 @@ impl ControlLimits {
     fn new(opts: &Opts, route: DataRoute, round_trip: Option<std::time::Duration>) -> Self {
         let (new_bytes, replacing_bytes) = match (route, opts.src_remote) {
             (DataRoute::Ssh, _) => (16 << 20, 16 << 20),
-            (DataRoute::Unknown | DataRoute::Loop, _) => (4 << 20, 4 << 20),
+            (DataRoute::Unknown, _) => (4 << 20, 4 << 20),
             (DataRoute::Near, _) => (2 << 20, 512 << 10),
             (DataRoute::Far, false) => (128 << 10, 32 << 10),
             // Copies with some options wait for the route unless they take less than
@@ -329,7 +325,7 @@ impl ControlLimits {
         };
         let round_trip = round_trip.unwrap_or_default();
         let (files, replaced, patience) = match route {
-            DataRoute::Ssh | DataRoute::Unknown | DataRoute::Loop => {
+            DataRoute::Ssh | DataRoute::Unknown => {
                 let logins = 6 * round_trip.as_millis() as usize;
                 (2048, (64 + logins).min(2048), 100)
             }
@@ -1699,11 +1695,6 @@ fn passes_over_unchanged(opts: &Opts) -> bool {
 
 /// Which files that are there already a copy replaces, if that takes no plan.
 fn replace_rule(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
-    rule_but_for_conditions(args, opts).filter(|_| opts.expressions.update.is_none())
-}
-
-/// The same, but `--copy-if` can keep some of them.
-fn rule_but_for_conditions(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
     use crate::cli::IfExists;
     let refuses = matches!(
         args.copy_policy.if_exists,
@@ -1713,9 +1704,10 @@ fn rule_but_for_conditions(args: &Args, opts: &Opts) -> Option<ReplaceRule> {
         || opts.dry_run
         || opts.size_only
         || opts.hash_or_copy
+        || opts.expressions.update.is_some()
         || opts.tuning.force_ranges();
     (!takes_a_plan).then(|| ReplaceRule {
-        trusts_time: opts.trusts_size_and_time() && opts.flags & flags::TIMES != 0,
+        trusts_time: passes_over_unchanged(opts),
         precise_mtime: opts.precise_mtime,
         keeps_newer: opts.update,
         keeps_all: opts.ignore_existing,
@@ -5833,15 +5825,14 @@ fn run_transfer(
         let on_network = || (roots.iter()).any(|root| may_be_network(root.filesystem.as_ref()));
         // Whatever else the copy does with a file that is there already is for
         // the planner to decide.
-        let mut told_rule = rule_but_for_conditions(&args, &opts);
+        let mut rule = replace_rule(&args, &opts);
         // As `Planner::in_place_allowed`.
-        if let Some(rule) = &mut told_rule {
+        if let Some(rule) = &mut rule {
             let is_new_target = opts.new_target && exact && !is_directory(&roots[0]);
             rule.new_in_place &= !is_new_target;
         }
         // What a worker compares before it replaces it.
-        let hashes = told_rule.is_some_and(|rule| !rule.keeps_all) && opts.reuses_blocks();
-        let rule = replace_rule(&args, &opts);
+        let hashes = rule.is_some_and(|rule| !rule.keeps_all) && opts.reuses_blocks();
         let hash_block = hashes.then(|| small_compare::patch_block(&opts));
         // Whether contents differ can only tell a receiver that may hash them. It need
         // not if it writes only where nothing is.
@@ -5890,13 +5881,17 @@ fn run_transfer(
             opts: &opts,
             since: last,
             bytes: bytes_ahead(&opts, use_tcp, !is_new),
-            most: transport_budget.as_ref().map_or(u64::MAX, |budget| {
-                if session_nice.is_some() {
-                    budget.start_gently();
+            // If that is in vain, it does not take long.
+            most: match &transport_budget {
+                Some(budget) => {
+                    if session_nice.is_some() {
+                        budget.start_gently();
+                    }
+                    Some(budget.rate() / 10)
                 }
-                // If that is in vain, it does not take long.
-                budget.rate() / 10
-            }),
+                // An explicit path paces its links.
+                None => nice.map(|_| crate::nice::START / 10),
+            },
             is_new,
             new_target: is_new && exact && is_directory(&roots[0]),
             prunes: opts.delete.then_some(match opts.delete_excluded {
@@ -5916,7 +5911,11 @@ fn run_transfer(
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
-                rule: told_rule.unwrap_or_default(),
+                // Only about directories then.
+                rule: rule.unwrap_or(ReplaceRule {
+                    precise_mtime: opts.precise_mtime,
+                    ..Default::default()
+                }),
                 hash_block,
                 selects: &|source, entry| opts.selects(entry, &srcs[source].path).ok(),
                 takes_size: &|size| opts.takes_size(size),
@@ -6107,14 +6106,13 @@ fn run_transfer(
                 .then(|| foreseen_names(&mut *src_ctl, &mut *dst_ctl, false, None))
                 .flatten();
             let lookup = names.and_then(|(names, _)| {
-                let (directories, others) = (&names.directories, &names.others);
-                let request = Request::plan_batch(directories, others, names.strict_metadata)?;
+                let request = planner::batch_lookup(&opts, &names.directories, &names.others)?;
                 let sent = dst_ctl.send_pending(request);
                 Some(sent.map(|reply| (names, reply)))
             });
             let lookup = lookup.transpose()?;
             let entry = inspect_placement_target(&mut *dst_ctl, &operator_dst_root);
-            if let (Some((names, reply)), Ok(entry)) = (lookup, &entry) {
+            if let (Some((names, reply)), true) = (lookup, entry.is_ok()) {
                 // If it fails, the planner asks again and reports that.
                 let found = match dst_ctl.take_reply(reply)? {
                     Response::BatchPlan {
@@ -6127,15 +6125,13 @@ fn run_transfer(
                     }),
                     _ => None,
                 };
-                let is_directory = entry.as_ref().is_some_and(|it| it.kind == Kind::Dir);
-                // If not, a file that `rsync` copies goes to the root itself.
-                let is_right = is_directory || !names.or_root;
                 let sent = match opts.dry_run {
                     true => Some(0),
                     false => dst_ctl.requests_sent(),
                 };
-                foreseen = (found.filter(|_| is_right).zip(sent))
-                    .and_then(|(found, sent)| early_lookups::Known::new(names, found, sent));
+                let known = found.zip(sent);
+                foreseen =
+                    known.and_then(|(found, sent)| early_lookups::Known::new(names, found, sent));
             }
             entry
         }
@@ -7367,13 +7363,8 @@ fn run_transfer(
     }
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
     let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
-    let is_in_loop = [&src_ep, &dst_ep]
-        .into_iter()
-        .filter_map(real_remote_spec)
-        .any(RemoteSpec::is_in_loop);
     // The route for data if the server's data port answers, and by what is known now.
     let route_with_answer = match round_trip {
-        _ if is_in_loop => DataRoute::Loop,
         Some(_) if !is_far => DataRoute::Near,
         _ => DataRoute::Far,
     };
@@ -8260,14 +8251,15 @@ fn run_transfer(
                     let suits_control = control_limits().suit(&jobs, control_batch_limit, &opts);
                     (share, suits_control, files, bytes)
                 };
-                let lent = may_copy_on_control
-                    && suits_control
-                    && st.lend_small_copy_control(
-                        &mut src_ctl,
-                        transport_budget.as_ref(),
-                        &sched,
-                        is_far,
-                    );
+                let lent = may_copy_on_control && suits_control && {
+                    let budget = transport_budget.as_ref();
+                    let lent = st.lend_small_copy_control(&mut src_ctl, budget, &sched, is_far);
+                    lent.unwrap_or_else(|error| {
+                        progress.error(&format!("syq: {error:#}"));
+                        sched.abort();
+                        false
+                    })
+                };
                 if lent {
                     // Workers waiting to connect end, and a tuner that has
                     // started for them adds no more.

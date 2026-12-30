@@ -34,8 +34,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
-    /// The most file data in any case.
-    pub most: u64,
+    /// The most that the request may take with file data, if that is limited.
+    pub most: Option<u64>,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
     /// So must a directory with an exact name, which is the only source's.
@@ -65,14 +65,14 @@ struct ChosenFile {
 
 impl Offer<'_> {
     /// From the entries of the `names`' directories, and of the others with the
-    /// source that each is in. `room` is what the request can still take without a
-    /// further round trip.
+    /// source that each is in. The request has `taken` some bytes for these already, and
+    /// has `room` for so many without a further round trip.
     pub(super) fn choose(
         &self,
         entries: &[&Entry],
         others: &[(usize, &Entry)],
         names: &PlannedNames,
-        room: usize,
+        (taken, room): (usize, usize),
     ) -> Option<Chosen> {
         let mut directories = self.directories(entries);
         // If there are too many to say how each would be made, most are there, or
@@ -128,7 +128,17 @@ impl Offer<'_> {
             (false, false) => (0, FILE_BYTES as u64),
             _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),
         };
-        let bytes = bytes.min(self.most);
+        // All of a request that has file data keeps to a bandwidth limit.
+        let (bytes, each) = match self.most {
+            Some(most) => {
+                let taken = taken + directories.len() * DIRECTORY_BYTES;
+                (
+                    bytes.min(most.saturating_sub(taken as u64)),
+                    FILE_BYTES as u64,
+                )
+            }
+            None => (bytes, each),
+        };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
         for (index, (source, entry)) in files.into_iter().filter(can_go) {

@@ -36,11 +36,6 @@ pub(crate) fn kept() -> Duration {
     KEPT
 }
 
-/// A connection that has carried much lately carries as much at once again. Linux
-/// halves that whenever it has been idle for as long as it would wait for an answer,
-/// which is some hundred milliseconds.
-const JUST_NOW: Duration = Duration::from_secs(1);
-
 /// How old a login may be when the next command takes it over. In a long loop,
 /// the host's name may lead to another machine after a while, or the account
 /// may have changed there.
@@ -85,9 +80,6 @@ struct State {
     /// When that login was made, and a name that no other login has.
     made: Duration,
     id: String,
-    /// How many commands have used it before this one, and how long before that the last
-    /// one had left it.
-    before: (usize, Duration),
     /// `sent` for this command.
     sent: String,
     /// The sessions that waited or were being opened for the next command have
@@ -139,23 +131,11 @@ impl KeptLogin {
             .filter(|_| !state.own_only)
             .and_then(|key| self.claim(key, socket));
         state.key = key;
-        state.before = taken.as_ref().map_or_else(Default::default, |login| {
-            (login.users, login.since.abs_diff(now()))
-        });
         (state.made, state.id) = match &taken {
             Some(login) => (login.made, login.id.clone()),
             None => (now(), new_id()),
         };
         taken.is_some()
-    }
-
-    /// Whether this looks like one of the commands in a loop: at least the third one on
-    /// this login, which the last one used until just now.
-    pub(super) fn is_in_loop(&self) -> bool {
-        // A test's commands may be slow to start.
-        let just_now = JUST_NOW.max(kept().saturating_sub(KEPT));
-        let (users, waited) = self.state().before;
-        users >= 2 && waited < just_now
     }
 
     /// This command makes a login for `key` that ends with what it is for.
@@ -174,7 +154,6 @@ impl KeptLogin {
         let key = key().filter(|key| *key == ended);
         let mut state = self.state();
         (state.made, state.id) = (now(), new_id());
-        state.before = Default::default();
         state.key = key;
         state.key.is_some()
     }
@@ -298,11 +277,10 @@ impl KeptLogin {
         };
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&self.waiting);
         let name = format!(
-            "{key}-{}-{}-{}-{}",
+            "{key}-{}-{}-{}",
             now.as_millis(),
             made.as_millis(),
-            state.id,
-            state.before.0 + 1,
+            state.id
         );
         // Once the login waits, the next command can move it at any time.
         let sessions = sessions.and_then(|(endpoint, (name, sent))| {
@@ -348,9 +326,6 @@ impl KeptLogin {
                     id: (parts.next())
                         .filter(|id| id.len() == new_id().len())
                         .map_or_else(new_id, str::to_owned),
-                    users: (parts.next())
-                        .and_then(|users| users.parse().ok())
-                        .unwrap_or(1),
                     path: entry.path(),
                 })
             })
@@ -365,8 +340,6 @@ struct Waiting {
     since: Duration,
     made: Duration,
     id: String,
-    /// How many commands have used it.
-    users: usize,
     path: PathBuf,
 }
 
