@@ -294,7 +294,6 @@ impl Engine {
         } else {
             slot.run(head).await?
         };
-        drop(slot);
         output
             .map(|mut output| {
                 // MinIO omits the header for the literal null version; later
@@ -302,7 +301,14 @@ impl Engine {
                 if let Some(version) = &self.options.source_version {
                     output.version_id = Some(version.clone());
                 }
-                Ok((client::from_head(key, &output)?, output))
+                let object = client::from_head(key, &output)?;
+                // Tell waiting lookups before giving up the slot, even
+                // if the planner is still waiting for an earlier name.
+                // Zero means unseen. An empty file can share too.
+                if let Some(size) = largest.filter(|_| object.kind() != ObjectKind::Dir) {
+                    size.fetch_max(object.size.max(1), Relaxed);
+                }
+                Ok((object, output))
             })
             .transpose()
     }

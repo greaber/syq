@@ -605,6 +605,11 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
+// On a short copy the GETs can finish on the connections the HEADs
+// opened, even if some files turn out to be large. Allow three rounds
+// of small GETs on a distant service for switching to pay off.
+const SHARE_LOOKUPS_FROM: usize = 3 * super::tuning::FAR_SMALL_REQUESTS;
+
 /// The most sources that the open files leave room to look up at once.
 /// Each lookup may need a connection.
 fn lookup_room() -> usize {
@@ -3415,6 +3420,7 @@ impl Engine {
         // Consume entries as they enter the metadata window, releasing the raw
         // input immediately when this planner owns it. An in-process mapping
         // can remain shared; clone only its admitted entries in that case.
+        let names = manifest.as_ref().map_or(count, |m| m.entries.len());
         let (owned_entries, shared_manifest) = match manifest {
             Some(manifest) => match Arc::try_unwrap(manifest) {
                 Ok(manifest) => (manifest.entries, None),
@@ -3533,7 +3539,7 @@ impl Engine {
         let target: Arc<str> = destination_prefix.into();
         // The planner can queue more names than there are request slots.
         // Share the sizes seen so far with the lookups still waiting.
-        let largest = (download && self.options.gateway.is_none())
+        let largest = (download && names >= SHARE_LOOKUPS_FROM && self.options.gateway.is_none())
             .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
@@ -3669,15 +3675,6 @@ impl Engine {
                 early,
                 started,
             ) = selector?;
-            if let (Some(largest), Some(object)) = (
-                &largest,
-                exact
-                    .as_ref()
-                    .filter(|object| object.kind() != ObjectKind::Dir),
-            ) {
-                // Zero means no file has been seen. Empty files can share too.
-                largest.fetch_max(object.size.max(1), Relaxed);
-            }
             start = start.or(started);
             let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
@@ -6566,14 +6563,18 @@ mod tests {
             "s3-requests=1",
         ]);
         let service = SourceChecks {
-            size: 4096,
-            large: None,
+            size: 0,
+            large: Some("second"),
             shared: Arc::default(),
         };
         download.client = client::throttling_tests::client(service.clone());
         let requests = download.source_requests();
-        let largest = std::sync::atomic::AtomicU64::new(0);
-        for (key, size, share) in [("first", 4096, true), ("second", 65536, false)] {
+        for (key, before, size, share, after) in [
+            ("first", 0, 0, false, 1),
+            ("second", 0, 4096, true, 65536),
+            ("third", 4096, 65536, false, 65536),
+        ] {
+            let largest = std::sync::atomic::AtomicU64::new(before);
             let slot = requests.acquire().await;
             let mut check = pin!(download.source_head_within(requests, key, false, Some(&largest)));
             assert!(futures_util::poll!(&mut check).is_pending());
@@ -6581,37 +6582,26 @@ mod tests {
             drop(slot);
             check.await.unwrap().unwrap();
             assert_eq!(service.shared.lock().unwrap()[key], share);
+            assert_eq!(largest.load(Relaxed), after);
         }
     }
 
     #[tokio::test]
     async fn named_downloads_keep_connections_for_large_gets() {
-        for (size, large, share) in [
-            (0, None, true),
-            (4096, None, true),
-            (65536, None, false),
-            (4096, Some("b"), false),
+        let names = (0..SHARE_LOOKUPS_FROM)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        for (count, large, share) in [
+            (SHARE_LOOKUPS_FROM - 1, None, false),
+            (SHARE_LOOKUPS_FROM, None, true),
+            (SHARE_LOOKUPS_FROM, Some("1"), false),
         ] {
-            let mut download = engine(&[
-                "cp",
-                "--from",
-                "s3://bucket",
-                "--src-non-dirs",
-                "a",
-                "b",
-                "c",
-                "d",
-                "e",
-                "f",
-                "g",
-                "h",
-                "--into",
-                "local",
-                "--performance-tuning",
-                "s3-requests=2",
-            ]);
+            let mut args = vec!["cp", "--from", "s3://bucket", "--src-non-dirs"];
+            args.extend(names[..count].iter().map(String::as_str));
+            args.extend(["--into", "local", "--performance-tuning", "s3-requests=2"]);
+            let mut download = engine(&args);
             let service = SourceChecks {
-                size,
+                size: 4096,
                 large,
                 shared: Arc::default(),
             };
@@ -6621,11 +6611,12 @@ mod tests {
                 .await
                 .unwrap();
             let checks = service.shared.lock().unwrap();
-            assert_eq!(checks.len(), 8);
-            assert!(!checks["a"]);
-            // With two request slots the planner admits four names at
-            // first. By h it has seen b, and small files after b.
-            assert_eq!(checks["h"], share);
+            assert_eq!(checks.len(), count);
+            // Either of the initial lookups may run first.
+            assert!(checks.values().any(|&shared| !shared));
+            // The final lookup has seen the first few replies, including
+            // the large object when present, and many small ones since.
+            assert_eq!(checks[&names[count - 1]], share);
         }
     }
 

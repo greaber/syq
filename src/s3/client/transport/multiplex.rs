@@ -433,7 +433,11 @@ impl Pools {
             if state.active > INDEPENDENT && (lookup || callback()) {
                 let connected = self.connect.ahead.connections(request.uri());
                 let reuse = if lookup {
-                    connected
+                    // A probe occupies a slot before TCP connects.
+                    // Don't let it displace a warm connection. During
+                    // TLS a socket can count twice, which just favors
+                    // the ordinary pool.
+                    connected.saturating_add(state.opening)
                 } else {
                     connected.min(MAX_PROBES)
                 };

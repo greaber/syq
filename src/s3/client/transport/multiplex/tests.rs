@@ -986,13 +986,18 @@ async fn source_lookups_reuse_even_a_large_first_group() {
     }
     SHARE_LOOKUP
         .scope((), async {
-            let turns = (0..128)
+            let mut turns = (0..128)
                 .map(|_| pools.choose(&head).unwrap())
                 .collect::<Vec<_>>();
             assert!(turns
                 .iter()
                 .all(|t| t.opening.is_none() && t.wait.is_none()));
-            assert!(pools.choose(&head).unwrap().opening.is_some());
+            let probe = pools.choose(&head).unwrap();
+            assert!(probe.opening.is_some());
+            // A warm connection finishes while the probe is still
+            // connecting. Reuse it instead of starting another probe.
+            drop(turns.pop());
+            assert!(pools.choose(&head).unwrap().opening.is_none());
         })
         .await;
 }
