@@ -985,13 +985,21 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
         };
         // Hold the first few independent checks without polling them.
         let few: Vec<_> = (0..INDEPENDENT).map(|_| next()).collect();
-        let check = |response: HttpResponse| {
+        let check = async |response: HttpResponse| {
             assert_eq!(response.headers().get("socket"), Some("0"));
             assert_eq!(response.body().content_length(), Some(0));
+            // This peer ends a response with an empty DATA frame.
+            // Dropping it unread would retire the connection.
+            assert!(ByteStream::new(response.into_body())
+                .collect()
+                .await
+                .unwrap()
+                .into_bytes()
+                .is_empty());
         };
-        check(next().await.unwrap());
+        check(next().await.unwrap()).await;
         drop(few);
-        check(next().await.unwrap());
+        check(next().await.unwrap()).await;
     })
     .await;
     assert_eq!(peer.get().await.headers().get("socket"), Some("0"));
