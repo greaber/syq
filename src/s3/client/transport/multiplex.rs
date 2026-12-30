@@ -427,11 +427,17 @@ impl Pools {
         let grow = if state.ready.is_empty() {
             // Callbacks and source lookups can start without a listing.
             // Offer HTTP/2 on the sockets the first requests need, but
-            // first reuse any connections from metadata checks. Cap the
-            // estimate since some may be gone.
+            // first reuse connections from metadata checks. Source
+            // lookups have just made theirs, while connections from
+            // earlier callbacks may be long gone.
             if state.active > INDEPENDENT && (lookup || callback()) {
                 let connected = self.connect.ahead.connections(request.uri());
-                paths < MAX_PROBES && state.active > connected.min(MAX_PROBES)
+                let reuse = if lookup {
+                    connected
+                } else {
+                    connected.min(MAX_PROBES)
+                };
+                paths < MAX_PROBES && state.active > reuse
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }

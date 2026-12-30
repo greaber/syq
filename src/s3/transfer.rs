@@ -6529,13 +6529,21 @@ mod tests {
         #[derive(Clone, Debug)]
         struct Heads {
             size: u64,
-            shared: Arc<std::sync::Mutex<Vec<bool>>>,
+            large: Option<&'static str>,
+            shared: Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
         }
         impl HttpConnector for Heads {
             fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
                 assert_eq!(request.method(), "HEAD");
                 let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
-                self.shared.lock().unwrap().push(share);
+                let path = request.uri().split('?').next().unwrap();
+                let key = path.rsplit('/').next().unwrap();
+                self.shared.lock().unwrap().insert(key.to_owned(), share);
+                let size = if self.large == Some(key) {
+                    65536
+                } else {
+                    self.size
+                };
                 let mut response = HttpResponse::new(
                     200.try_into().unwrap(),
                     aws_smithy_types::body::SdkBody::empty(),
@@ -6543,11 +6551,16 @@ mod tests {
                 response.headers_mut().insert("etag", "\"first\"");
                 response
                     .headers_mut()
-                    .insert("content-length", self.size.to_string());
+                    .insert("content-length", size.to_string());
                 HttpConnectorFuture::ready(Ok(response))
             }
         }
-        for (size, share) in [(0, true), (4096, true), (65536, false)] {
+        for (size, large, share) in [
+            (0, None, true),
+            (4096, None, true),
+            (65536, None, false),
+            (4096, Some("b"), false),
+        ] {
             let mut download = engine(&[
                 "cp",
                 "--from",
@@ -6568,6 +6581,7 @@ mod tests {
             ]);
             let service = Heads {
                 size,
+                large,
                 shared: Arc::default(),
             };
             download.client = client::throttling_tests::client(service.clone());
@@ -6577,8 +6591,10 @@ mod tests {
                 .unwrap();
             let checks = service.shared.lock().unwrap();
             assert_eq!(checks.len(), 8);
-            assert!(!checks[0]);
-            assert_eq!(checks.iter().any(|&s| s), share);
+            assert!(!checks["a"]);
+            // With two request slots the planner admits four names at
+            // first. By h it has seen b, and small files after b.
+            assert_eq!(checks["h"], share);
         }
     }
 

@@ -975,6 +975,29 @@ async fn source_lookups_bound_probes_without_waiting_for_them() {
 }
 
 #[tokio::test]
+async fn source_lookups_reuse_even_a_large_first_group() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let head = Request::head("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    for _ in 0..128 {
+        ahead.connected(head.uri(), Duration::from_millis(150));
+    }
+    SHARE_LOOKUP
+        .scope((), async {
+            let turns = (0..128)
+                .map(|_| pools.choose(&head).unwrap())
+                .collect::<Vec<_>>();
+            assert!(turns
+                .iter()
+                .all(|t| t.opening.is_none() && t.wait.is_none()));
+            assert!(pools.choose(&head).unwrap().opening.is_some());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn source_lookups_share_with_the_download_without_a_listing() {
     let peer = Peer::start(10).await;
     peer.bodies.add_permits(3);
