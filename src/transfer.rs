@@ -5881,16 +5881,17 @@ fn run_transfer(
             opts: &opts,
             since: last,
             bytes: bytes_ahead(&opts, use_tcp, !is_new),
-            // If that is in vain, it does not take long.
-            most: match &transport_budget {
-                Some(budget) => {
+            // If that is in vain, it does not take long. An explicit path paces its links
+            // to be nice, not all of the copy.
+            most: {
+                let limit = transport_budget.as_ref().map(|budget| {
                     if session_nice.is_some() {
                         budget.start_gently();
                     }
-                    Some(budget.rate() / 10)
-                }
-                // An explicit path paces its links.
-                None => nice.map(|_| crate::nice::START / 10),
+                    budget.rate()
+                });
+                let rates = limit.into_iter().chain(nice.map(|_| crate::nice::START));
+                rates.min().map(|rate| rate / 10)
             },
             is_new,
             new_target: is_new && exact && is_directory(&roots[0]),

@@ -835,3 +835,39 @@ fn a_cap_does_not_slow_down_names_and_directories() {
     let paced = copy("second");
     assert!((101..1000).contains(&paced), "{paced}");
 }
+
+/// The last metadata of the directories does not wait for the limit, but a file that has
+/// to go again then does.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cap_holds_for_a_file_that_goes_again() {
+    let t = Tmp::new();
+    let new = prng(384 << 10, 4451);
+    let mut old = new.clone();
+    old[5] ^= 1;
+    write(&t.path("src/file"), &new);
+    write(&t.path("dst/file"), &old);
+    set_mtime(&t.path("dst/file"), 1_500_000_000);
+    let child = automatic_command(&t, 1, false, "2M")
+        .args(["--no-compress", "--copy-metadata=mtime"])
+        .env("SYQ_TEST_PACED_BYTES", t.path("paced"))
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .env("SYQ_TEST_HASHED_AHEAD_READY_FILE", t.path("ready"))
+        .env("SYQ_TEST_HASHED_AHEAD_CONTINUE_FILE", t.path("continue"))
+        .args(paths(&t, false, true))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let ready = || t.path("ready").exists();
+    wait_for("the hashes", Duration::from_secs(30), ready);
+    // The copy was going to keep this block.
+    old[300 << 10] ^= 1;
+    fs::write(t.path("dst/file"), &old).unwrap();
+    release_confinement_barrier(&t.path("continue"));
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == new);
+    let paced = paced_bytes(&t);
+    assert!(paced > new.len(), "{paced}: {out:?}");
+}

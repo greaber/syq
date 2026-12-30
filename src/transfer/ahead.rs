@@ -131,7 +131,8 @@ impl Offer<'_> {
         // All of a request that has file data keeps to a bandwidth limit.
         let (bytes, each) = match self.most {
             Some(most) => {
-                let taken = taken + directories.len() * DIRECTORY_BYTES;
+                let patterns = self.prunes.map_or(0, crate::conn::patterns_size);
+                let taken = taken + directories.len() * DIRECTORY_BYTES + patterns;
                 (
                     bytes.min(most.saturating_sub(taken as u64)),
                     FILE_BYTES as u64,

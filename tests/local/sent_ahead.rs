@@ -2055,6 +2055,53 @@ fn contents_go_ahead_no_faster_than_they_may() {
     }
 }
 
+/// Patterns that go along with the contents count towards what a limit lets go ahead.
+#[test]
+fn patterns_leave_less_room_ahead_within_a_limit() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let src = t.s("src");
+    for (count, expected) in [(1, "wrote 1 and finished"), (100, "wrote 0")] {
+        let patterns: String = (0..count).map(|n| format!("never-{n}\n")).collect();
+        write(&t.path("patterns"), patterns.as_bytes());
+        let dst = t.s(&format!("dst{count}"));
+        let patterns = t.s("patterns");
+        let args = [
+            &["cp", "--srcs-in", &src, "--into", &dst, "--prune"][..],
+            &["--ignore-from", &patterns, "--resource-limits"],
+            &["bandwidth=10K"],
+        ];
+        let (output, log) = push(&t, &args.concat(), &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected, "{count}");
+    }
+}
+
+/// What goes ahead over an explicit link, which paces itself, keeps to the lower one of two
+/// limits as well.
+#[test]
+fn a_higher_limit_sends_no_more_ahead_over_a_nice_link() {
+    let t = Tmp::new();
+    let src = t.s("src");
+    let mut dst = 0;
+    // At first, a nice copy sends 50 KB in a tenth of a second.
+    for (len, expected) in [(30_000, "wrote 1 and finished"), (60_000, "wrote 0")] {
+        write(&t.path("src/file"), &prng(len, 34));
+        for limits in ["nice=100", "nice=100,bandwidth=8M"] {
+            dst += 1;
+            let dst = t.s(&dst.to_string());
+            let args = [
+                &["cp", "--srcs-in", &src, "--into-new", &dst][..],
+                &["--link", "src->dst,transport=ssh", "--no-compress"],
+                &["--resource-limits", limits],
+            ];
+            let (output, log) = push(&t, &args.concat(), &[]);
+            assert_output_ok(&output);
+            assert_eq!(log, expected, "{limits} {len}");
+        }
+    }
+}
+
 /// A copy that refuses to replace anything can send its files ahead, as nothing is
 /// written if there is anything in the place of one.
 #[test]

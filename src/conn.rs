@@ -64,9 +64,12 @@ pub(crate) use udp::{Replaceable, UdpRoute};
 pub(crate) struct OutgoingPacing(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl OutgoingPacing {
-    /// Send unpaced from now on, although `end_outgoing_pacing` is still to come.
-    pub(crate) fn lift(&self) {
+    /// What `send` sends is not paced.
+    pub(crate) fn suspended<T>(&self, send: impl FnOnce() -> T) -> T {
         self.0.store(true, std::sync::atomic::Ordering::Release);
+        let sent = send();
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+        sent
     }
 }
 
@@ -1933,7 +1936,7 @@ impl Conn for RemoteConn {
         Ok(OutgoingPacing(unpaced))
     }
     fn end_outgoing_pacing(&mut self, pacing: OutgoingPacing) {
-        pacing.lift();
+        pacing.0.store(true, std::sync::atomic::Ordering::Release);
         self.transport_stop = None;
     }
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
