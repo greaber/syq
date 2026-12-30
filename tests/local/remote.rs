@@ -3292,7 +3292,21 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 fn a_small_download_goes_on_without_its_control_connection() {
     let t = Tmp::new();
     let rsh = t.path("rsh");
-    // The first login loses its network in the middle of the files.
+    // The first login loses its network in the middle of the files. Some versions of
+    // `head -c` would hold back the short replies before them.
+    write(
+        &t.path("cut.py"),
+        b"import os
+left = 3000000
+while left:
+    data = os.read(0, min(left, 65536))
+    if not data:
+        break
+    left -= len(data)
+    while data:
+        data = data[os.write(1, data):]
+",
+    );
     executable(
         &rsh,
         br#"#!/bin/sh
@@ -3305,7 +3319,7 @@ echo $! > "$LOGINS.open"
 /bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" 2> /dev/null &
 exec 5<&0
 cat <&5 > "$LOGINS.in" &
-head -c 3000000 < "$LOGINS.out"
+python3 "$CUT" < "$LOGINS.out"
 kill $!
 "#,
     );
@@ -3320,6 +3334,9 @@ kill $!
         .args(["-a", "--stats", "--no-progress", "--syq-no-tcp"])
         .args([format!("127.0.0.1:{}/", t.s("src")), t.s("dst/")])
         .env("LOGINS", t.path("logins"))
+        .env("CUT", t.path("cut.py"))
+        // However long the plan takes, no worker opens a login of its own meanwhile.
+        .env("SYQ_TEST_SSH_SETUP_MS", "5000")
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .run()

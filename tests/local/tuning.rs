@@ -3818,6 +3818,9 @@ fn remote_copies_retire_completed_file_jobs_during_the_scan() {
         }
         if pull {
             command.args(["--from", "fake"]);
+            // Workers start after some two thousand files. On a busy machine they may not
+            // finish enough of them before the next batch.
+            command.env("SYQ_TEST_SCAN_BATCH_ENTRIES", "300");
         }
         command.arg("--srcs-in").arg(t.path("src"));
         if !pull {
