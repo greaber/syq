@@ -6532,7 +6532,7 @@ mod tests {
             assert_eq!(request.method(), "HEAD");
             let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
             let path = request.uri().split('?').next().unwrap();
-            let key = path.rsplit('/').next().unwrap();
+            let key = path.trim_end_matches('/').rsplit('/').next().unwrap();
             self.shared.lock().unwrap().insert(key.to_owned(), share);
             let size = if self.large == Some(key) {
                 65536
@@ -6570,6 +6570,7 @@ mod tests {
         download.client = client::throttling_tests::client(service.clone());
         let requests = download.source_requests();
         for (key, before, size, share, after) in [
+            ("directory/", 0, 0, false, 0),
             ("first", 0, 0, false, 1),
             ("second", 0, 4096, true, 65536),
             ("third", 4096, 65536, false, 65536),
@@ -6581,7 +6582,8 @@ mod tests {
             largest.store(size, Relaxed);
             drop(slot);
             check.await.unwrap().unwrap();
-            assert_eq!(service.shared.lock().unwrap()[key], share);
+            let name = key.trim_end_matches('/');
+            assert_eq!(service.shared.lock().unwrap()[name], share);
             assert_eq!(largest.load(Relaxed), after);
         }
     }
@@ -6591,15 +6593,33 @@ mod tests {
         let names = (0..SHARE_LOOKUPS_FROM)
             .map(|i| i.to_string())
             .collect::<Vec<_>>();
-        for (count, large, share) in [
-            (SHARE_LOOKUPS_FROM - 1, None, false),
-            (SHARE_LOOKUPS_FROM, None, true),
-            (SHARE_LOOKUPS_FROM, Some("1"), false),
+        for (count, mapped, large, share) in [
+            (SHARE_LOOKUPS_FROM - 1, false, None, false),
+            (SHARE_LOOKUPS_FROM, false, None, true),
+            (SHARE_LOOKUPS_FROM, false, Some("1"), false),
+            (SHARE_LOOKUPS_FROM - 1, true, None, false),
+            (SHARE_LOOKUPS_FROM, true, None, true),
         ] {
-            let mut args = vec!["cp", "--from", "s3://bucket", "--src-non-dirs"];
-            args.extend(names[..count].iter().map(String::as_str));
+            let mut args = vec!["cp", "--from", "s3://bucket"];
+            if mapped {
+                args.extend(["--mapping", "names"]);
+            } else {
+                args.push("--src-non-dirs");
+                args.extend(names[..count].iter().map(String::as_str));
+            }
             args.extend(["--into", "local", "--performance-tuning", "s3-requests=2"]);
             let mut download = engine(&args);
+            if mapped {
+                let mut lines = Vec::new();
+                for name in &names[..count] {
+                    let path = serde_json::json!({"encoding": "utf-8", "value": name});
+                    let entry = serde_json::json!({"src": path, "dst": path, "kind": "file"});
+                    serde_json::to_writer(&mut lines, &entry).unwrap();
+                    lines.push(b'\n');
+                }
+                let parsed = crate::mapping::read_mapping_manifest(lines).unwrap();
+                Arc::make_mut(&mut download.args).mapping.parsed = Some(Arc::new(parsed));
+            }
             let service = SourceChecks {
                 size: 4096,
                 large,
