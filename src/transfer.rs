@@ -307,7 +307,8 @@ impl ControlLimits {
     ///   way. Several workers read slow storage faster. So let no more files be compared
     ///   than could wait a millisecond each for as long as the logins would take.
     /// - Where a faster way may turn up, do not go as far.
-    /// - Over TCP to a near server, up to 2 MiB came sooner.
+    /// - Over TCP to a near server, 2 MiB of new files and 512 KiB that replace others
+    ///   came sooner.
     /// - Over UDP, 128 KiB sent took as many round trips this way, and 256 KiB one more.
     ///   One worker receives new files this small in one batch, whose new stream only
     ///   delays them: 256 KiB came sooner over the login, and 512 KiB sometimes later.
@@ -315,7 +316,7 @@ impl ControlLimits {
         let (new_bytes, replacing_bytes) = match (route, opts.src_remote) {
             (DataRoute::Ssh, _) => (16 << 20, 16 << 20),
             (DataRoute::Unknown, _) => (4 << 20, 4 << 20),
-            (DataRoute::Near, _) => (2 << 20, 2 << 20),
+            (DataRoute::Near, _) => (2 << 20, 512 << 10),
             (DataRoute::Far, false) => (128 << 10, 32 << 10),
             // Copies with some options wait for the route unless they take less than
             // what three round trips bring over the login: UDP is faster then.
@@ -401,7 +402,7 @@ const SHARED_UPLOAD_WORKERS: usize = 3;
 const CONTROL_WORKER: usize = 1; // Worker zero can already be connecting.
 
 /// A control connection a worker uses for file data after planning. The
-/// worker must put it back before finalization runs.
+/// worker must put it back before finalization runs, unless it `may_be_lost`.
 struct LentControl {
     worker: usize,
     /// Whether it reaches the source instead of the destination.
@@ -413,6 +414,9 @@ struct LentControl {
     /// The reply to it, if the receiver applied it, and how many requests had
     /// been sent by then.
     closed: Mutex<Option<(u64, Response)>>,
+    /// The copy needs it for nothing else. If it is lost, the worker opens a
+    /// connection of its own.
+    may_be_lost: bool,
 }
 
 /// An automatic SSH plan can anticipate data in directories that the
@@ -539,6 +543,7 @@ impl SshChannels {
         source: bool,
         control: Box<dyn Conn>,
         closing: Option<Request>,
+        may_be_lost: bool,
     ) {
         let lent = LentControl {
             worker,
@@ -546,6 +551,7 @@ impl SshChannels {
             conn: Mutex::new(Some(control)),
             closing: Mutex::new(closing),
             closed: Default::default(),
+            may_be_lost,
         };
         assert!(self.lent_control.set(lent).is_ok(), "one plan lends it");
     }
@@ -4904,7 +4910,7 @@ fn run_transfer(
                     opts: opts.clone(),
                     setups: sched.worker_setups().clone(),
                 };
-                let control = opts.ssh_channels.worker_control(id);
+                let mut control = opts.ssh_channels.worker_control(id);
                 #[cfg(debug_assertions)]
                 if id == 0 {
                     crate::fsops::test_race_barrier(
@@ -5167,6 +5173,9 @@ fn run_transfer(
                     let result = worker.run(setup.take());
                     if let Some(benchmark) = &opts.benchmark {
                         benchmark.lock().unwrap().add(worker.benchmark);
+                    }
+                    if result.is_err() && worker.transport_dead() {
+                        control = control.filter(|lent| !lent.may_be_lost);
                     }
                     if let Some(control) = control {
                         // The control owns the receiver's stages. Reconnecting
@@ -7281,8 +7290,16 @@ fn run_transfer(
     };
     let likely_route = || {
         let pending = pending_tcp_setups.borrow();
+        let is_settled = || pending.iter().all(|it| it.1.is_settled());
+        // Tests of an answer that comes while planning goes on.
+        #[cfg(debug_assertions)]
+        while std::env::var_os("SYQ_TEST_ROUTE_ANSWERS_EARLY").is_some() && !is_settled() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         match transport_setup.get() {
             Some((false, _)) => DataRoute::Ssh,
+            // If the plan is too large for this one, it takes no time to look.
+            None if is_settled() => route_with_answer,
             None if pending.iter().any(|it| it.1.is_blocked()) => DataRoute::Ssh,
             None if !pending.iter().all(|it| it.1.may_answer()) => DataRoute::Unknown,
             _ => route_with_answer,
@@ -7300,14 +7317,19 @@ fn run_transfer(
     };
     // While planning can still turn out that small, workers wait for it a
     // little: connecting takes longer than the rest of most small plans.
-    if may_copy_on_control {
+    let hold_early_connections = || {
         let limits = control_limits();
-        sched.hold_early_connections(
-            limits.patience,
-            limits.files,
-            (limits.new_bytes, limits.replacing_bytes),
-        );
-    }
+        let (files, bytes) = sched.jobs.lock().unwrap().planned_size();
+        if let (true, Some(files), Some(new), Some(replacing)) = (
+            may_copy_on_control,
+            limits.files.checked_sub(files),
+            limits.new_bytes.checked_sub(bytes),
+            limits.replacing_bytes.checked_sub(bytes),
+        ) {
+            sched.hold_early_connections(limits.patience, files, (new, replacing));
+        }
+    };
+    hold_early_connections();
     let workers_started = std::cell::Cell::new(false);
     // Start the workers that connect while planning goes on, once the route
     // is known.
@@ -7454,29 +7476,42 @@ fn run_transfer(
     // Files were queued while their batch's directories were still being
     // created (`Planner::create_directories`).
     let streaming_during_creation = std::cell::Cell::new(false);
+    // When planning first queued files.
+    let queued_since = std::cell::Cell::new(None);
     let start_streaming = |anticipated: Option<directory_stream::Anticipated>| {
-        let route_needed = || {
-            let planned = progress
-                .bytes_total
-                .load(Relaxed)
-                .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
+        // Whether the control connection will not carry this plan, or that has taken so
+        // long that others had better connect meanwhile.
+        let outgrows_control = || {
             let limits = control_limits();
-            planned > limits.new_bytes
-                || sched.outgrew_control()
-                || (planned > limits.replacing_bytes && {
-                    let jobs = sched.jobs.lock().unwrap();
-                    (0..jobs.len()).any(|idx| jobs.destination(idx).is_some())
-                })
+            let more = anticipated.as_ref();
+            let files = progress.files_total.load(Relaxed) as usize;
+            let bytes = progress.bytes_total.load(Relaxed);
+            if files != 0 && queued_since.get().is_none() {
+                queued_since.set(Some(std::time::Instant::now()));
+            }
+            // Nobody can connect before the route is known.
+            let since = queued_since
+                .get()
+                .filter(|_| transport_setup.get().is_some());
+            since.is_some_and(|since| since.elapsed() > limits.patience)
+                || files + more.map_or(0, |more| more.files) > limits.files
+                || bytes.saturating_add(more.map_or(0, |more| more.bytes)) > limits.new_bytes
+                || more.is_some_and(|more| more.largest > streaming_batch_limit)
+                || !limits.suit(&sched.jobs.lock().unwrap(), streaming_batch_limit, &opts)
         };
+        let may_fit = || may_copy_on_control && !sched.outgrew_control();
         if small_before_route
             && transport_setup.get().is_none()
             && !sched.is_aborted()
-            && route_needed()
+            && (!may_fit() || outgrows_control())
         {
             match settle_route() {
                 Ok(()) => {
                     if uses_tcp() {
                         sched.open_early_connections();
+                    } else {
+                        // More goes over the control connection then.
+                        hold_early_connections();
                     }
                     start_early_workers();
                 }
@@ -7485,6 +7520,9 @@ fn run_transfer(
                     sched.abort();
                 }
             }
+        }
+        if may_fit() && outgrows_control() {
+            sched.open_early_connections();
         }
         let streaming_connections = connections.get();
         let streaming_profile = transport_profile(uses_tcp());
@@ -7547,12 +7585,9 @@ fn run_transfer(
         // complete count, which can limit a small-file tree to a worker per file.
         let start = sched.streaming_start_files(STREAMING_START_FILES);
         // So does one that may still go over the control connection.
-        let start = if may_copy_on_control && !sched.outgrew_control() {
-            start.max(control_limits().files + 1)
-        } else {
-            start
-        };
-        if queued != 0 && (files >= start || early) && (autotune || streaming_connections <= files)
+        if queued != 0
+            && (files >= start && !may_fit() || early)
+            && (autotune || streaming_connections <= files)
         {
             let batch_update = streaming_replacement.get() && all_batched;
             let initial = if batch_update && learned_start.get() {
@@ -7890,37 +7925,34 @@ fn run_transfer(
     if let Some(error) = route_error.take() {
         scan_err.get_or_insert(error);
     }
+    let suits_control = |st: &Planner<'_>, route| {
+        let jobs = sched.jobs.lock().unwrap();
+        let limits = ControlLimits::new(&opts, route, round_trip);
+        jobs.is_empty()
+            || limits.suit(&jobs, streaming_batch_limit, &opts) && st.can_lend_small_copy_control()
+    };
     // A copy that failed sends nothing. One that goes over the control
     // connection does so even if an answer arrives now.
     let needs_no_route = |st: &Planner<'_>, scan_err: &Option<anyhow::Error>| {
         if scan_err.is_some() || st.collision {
             return true;
         }
-        let suits = |route| {
-            let jobs = sched.jobs.lock().unwrap();
-            let limits = ControlLimits::new(&opts, route, round_trip);
-            jobs.is_empty()
-                || limits.suit(&jobs, streaming_batch_limit, &opts)
-                    && st.can_lend_small_copy_control()
-        };
-        let pending = pending_tcp_setups.borrow();
-        let is_known = || pending.iter().all(|it| it.1.is_settled());
-        let likely = likely_route();
-        if is_known() || !suits(likely) {
-            return false;
-        }
-        if likely == DataRoute::Unknown && !suits(route_with_answer) {
+        let suits = |route| suits_control(st, route);
+        let route = likely_route();
+        if route == DataRoute::Unknown && !suits(route_with_answer) && suits(route) {
             // An answer that comes soon is worth waiting for.
+            let pending = pending_tcp_setups.borrow();
             pending.iter().for_each(|it| it.1.await_soon());
-            return !is_known();
         }
-        true
+        suits(likely_route())
     };
     // What a buffered plan sends shows only once it is replayed.
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
     if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
         settle_route()?;
-        if uses_tcp() && !workers_started.get() && !sched.jobs.lock().unwrap().is_empty() {
+        if !uses_tcp() {
+            hold_early_connections();
+        } else if !workers_started.get() && !suits_control(&st, likely_route()) {
             sched.open_early_connections();
             start_early_workers();
         }
@@ -8382,9 +8414,6 @@ fn run_transfer(
 
     st.recover_control(&mut src_ctl);
     progress.finish_transfer();
-    for (_, pending) in pending_tcp_setups.take() {
-        pending.remember();
-    }
     let finalization = progress.clock.finalization.begin();
     #[cfg(debug_assertions)]
     crate::fsops::test_race_barrier(
@@ -8402,7 +8431,8 @@ fn run_transfer(
     if opts.dry_run {
         st.flush_dry_directory_traces();
     }
-    if !aborted && scan_err.is_none() && !collision {
+    // Without the source's (`LentControl::may_be_lost`), there is nothing to do.
+    if !aborted && scan_err.is_none() && !collision && src_ctl.0.is_some() {
         if let Err(error) = st.complete_hardlinks(&mut *src_ctl) {
             progress.note_lost_server(&error);
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
@@ -8458,6 +8488,9 @@ fn run_transfer(
     }
     let latest_change = st.latest_change.found();
     drop(st);
+    for (_, pending) in pending_tcp_setups.take() {
+        pending.remember();
+    }
     args.transfer.connections = connections.get();
     if let Some(dst_ctl) = &mut dst_ctl {
         // Every change is settled: end the destination's results, which also

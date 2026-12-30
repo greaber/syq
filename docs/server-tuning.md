@@ -20,8 +20,8 @@ Allow the range in any cloud firewall too. UDP often gets through
 [without that](#when-only-ssh-is-open). When neither does, copies that would use
 them fall back to SSH and say so. If a firewall drops the connection without an
 answer, the first copy waits a moment for one, and those in the next 24 hours
-usually wait less. [Small copies](tuning.md#remembered-connection-counts) go over
-SSH right away. `syq cp -vv` shows which one a copy used. On Linux, syq also uses
+usually wait less. [Small copies](tuning.md#remembered-connection-counts) hardly
+wait and go over SSH. `syq cp -vv` shows which one a copy used. On Linux, syq also uses
 IP over InfiniBand (IPoIB) addresses.
 
 Syq sends data over UDP when a round trip to the server takes 8 ms or more. Over

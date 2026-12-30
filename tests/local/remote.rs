@@ -2373,7 +2373,10 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         ("1", LARGE, automatic, false, "", false),
         ("1", LARGE, automatic, true, "--delete", false),
         ("60", LARGE, automatic, false, "", false),
+        ("1", LARGE + 1, automatic, false, "", false),
+        ("1", LARGE + 1, automatic, true, "--delete", false),
         // These still log workers in separately.
+        ("2", LARGE + 1, automatic, false, "", true),
         ("1", HUGE, automatic, false, "", true),
         ("60", LARGE + 1, automatic, false, "", true),
         ("60", LARGE + 1, automatic, true, "--delete", true),
@@ -2420,7 +2423,8 @@ fn updates_leave_no_ssh_login_unauthenticated() {
 fn a_larger_file_updated_nearby_with_a_content_comparison_shares_the_login() {
     let t = Tmp::new();
     let ssh = fake_ssh(&t);
-    let contents = prng(2 << 20, 9585);
+    // A smaller one would go over the control connection.
+    let contents = prng(5 << 20, 9585);
     write(&t.path("src/file"), &contents);
     write(&t.path("dst/file"), &vec![0; contents.len()]);
     let out = delayed_upload_command(&t, &ssh)
@@ -3239,13 +3243,69 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
         let stderr = stderr_of(&out);
         assert!(marker.exists(), "pull={pull}: {out:?}");
         assert_eq!(out.status.code(), Some(1), "pull={pull}: {out:?}");
+        // A download tries another one, but the source has gone with the first.
+        let explained = if pull {
+            "Run the same command again"
+        } else {
+            "copy on the control connection"
+        };
         assert!(
-            stderr.contains("copy on the control connection") && !stderr.contains("panicked"),
+            stderr.contains(explained) && !stderr.contains("panicked"),
             "pull={pull}: {stderr}"
         );
         assert_output_ok(&small_plan_copy(&t, &ssh, pull).run().unwrap());
         assert_eq!(read(&t.path("dst/one")), b"one");
         assert_eq!(read(&t.path("dst/two")), b"two");
+    }
+}
+
+/// When a laptop joins another network, the server does not hear of it, and goes on
+/// waiting. The rest of a small download then comes over another connection.
+#[test]
+fn a_small_download_goes_on_without_its_control_connection() {
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    // The first login loses its network in the middle of the files.
+    executable(
+        &rsh,
+        br#"#!/bin/sh
+shift
+echo >> "$LOGINS"
+[ "$(wc -l < "$LOGINS")" -eq 1 ] || exec /bin/sh -c "$1"
+mkfifo "$LOGINS.in" "$LOGINS.out"
+sleep 60 3<> "$LOGINS.in" 4<> "$LOGINS.out" > /dev/null 2>&1 < /dev/null &
+echo $! > "$LOGINS.open"
+/bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" 2> /dev/null &
+exec 5<&0
+cat <&5 > "$LOGINS.in" &
+head -c 3000000 < "$LOGINS.out"
+kill $!
+"#,
+    );
+    let contents = |file: u64| prng(2 << 20, file);
+    for file in 0..4 {
+        write(&t.path(&format!("src/{file}")), &contents(file));
+    }
+    let out = compat_command()
+        .arg("-e")
+        .arg(&rsh)
+        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["-a", "--no-progress", "--syq-no-tcp"])
+        .args([format!("127.0.0.1:{}/", t.s("src")), t.s("dst/")])
+        .env("LOGINS", t.path("logins"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    let open = fs::read_to_string(t.path("logins.open")).unwrap();
+    let ended = Command::new("kill").arg(open.trim()).status();
+    assert!(ended.unwrap().success(), "{open}");
+    assert_output_ok(&out);
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
+    assert_eq!(fs::read_to_string(t.path("logins")).unwrap(), "\n\n");
+    for file in 0..4 {
+        assert!(read(&t.path(&format!("dst/{file}"))) == contents(file));
     }
 }
 
@@ -3407,6 +3467,92 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
     }
 }
 
+/// An answer from the server's data port while syq still plans changes nothing for a
+/// small copy, and others start at once.
+#[cfg(debug_assertions)]
+#[test]
+fn a_data_route_found_while_planning_serves_larger_copies_only() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let copy = |options: &[&str]| {
+        let mut command = compat_command();
+        command
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["-a", "--stats", "--no-progress"])
+            .args(options)
+            .args([
+                format!("{}/", t.s("src")),
+                format!("127.0.0.1:{}/", t.s("dst")),
+            ])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TUNING_CACHE", "")
+            .env("SYQ_TEST_ROUTE_ANSWERS_EARLY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    // A busy machine can seem to be far from itself.
+    let tcp = ["--syq-no-udp", "--syq-tcp-ports", EPHEMERAL_TCP_PORTS];
+    let connections = |out: &Output| {
+        assert_output_ok(out);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("connections: "));
+        line.unwrap_or_else(|| panic!("{stdout}")).to_owned()
+    };
+    for i in 0..4 {
+        write(&t.path(&format!("src/{i}")), &prng(16 << 10, i));
+    }
+    let small = connections(&copy(&tcp).run().unwrap());
+    assert_eq!(small, "none (small files sent on the control connection)");
+    let unchanged = connections(&copy(&tcp).run().unwrap());
+    assert_eq!(unchanged, "none (no files to send)");
+
+    // Planning stops after these. One file is too large for the control connection,
+    // or too many replace others.
+    let with_large = [&tcp[..], &["--exclude=/small/"]].concat();
+    let ssh_only = ["--syq-no-tcp", "--exclude=/large"];
+    for (name, options) in [("large", &with_large[..]), ("small/599", &ssh_only[..])] {
+        for i in 0..600 {
+            write(&t.path(&format!("src/more/{i}")), b"new");
+            write(&t.path(&format!("src/small/{i}")), &prng(500, i));
+            write(&t.path(&format!("dst/small/{i}")), b"old");
+        }
+        let contents = match name {
+            "large" => prng(3 << 20, 7),
+            _ => prng(500, 599),
+        };
+        write(&t.path("src/large"), &prng(3 << 20, 7));
+        let (held, go_on) = (t.path(&format!("held-{}", &name[..5])), t.path("go-on"));
+        let _ = fs::remove_file(&go_on);
+        let mut child = copy(options)
+            .env("SYQ_TEST_PLANNED_BATCH_READY_FILE", &held)
+            .env("SYQ_TEST_PLANNED_BATCH_CONTINUE_FILE", &go_on)
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "the first batch");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let copied = t.path(&format!("dst/{name}"));
+        while fs::read(&copied).ok().as_ref() != Some(&contents) {
+            assert!(std::time::Instant::now() < deadline, "{name} waits");
+            assert!(child.try_wait().unwrap().is_none(), "{name}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        release_confinement_barrier(&go_on);
+        assert_output_ok(&wait_for_child_output(
+            child,
+            std::time::Duration::from_secs(30),
+        ));
+    }
+}
+
 /// A copy that TCP would bring sooner waits for the server's data port if that answered
 /// before. Otherwise it does so only for as long as an answer usually takes.
 #[cfg(debug_assertions)]
@@ -3494,10 +3640,12 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
-    for (size, reported) in [(100, 0), (5 << 20, 1)] {
+    for (files, size, reported) in [(1, 100, 0), (1, 5 << 20, 1), (8, 1 << 20, 1)] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
-        write(&t.path("src/file"), &prng(size, 5));
+        for file in 0..files {
+            write(&t.path(&format!("src/{file}")), &prng(size, file));
+        }
         let out = compat_command()
             .arg("-e")
             .arg(&rsh)
@@ -3515,7 +3663,14 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst/file")), prng(size, 5));
+        for file in 0..files {
+            assert!(read(&t.path(&format!("dst/{file}"))) == prng(size, file));
+        }
+        if files > 1 {
+            // By then it knows that they can go over the first login.
+            let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+            assert_eq!(logins.lines().count(), 1, "{logins}");
+        }
         // The probe can finish before planning ends. Only the larger copy
         // has to report it.
         let reports = stderr_of(&out)
@@ -3523,7 +3678,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .count();
         assert!(
             reports == reported || (reported == 0 && reports <= 1),
-            "{size}: {out:?}"
+            "{files} of {size}: {out:?}"
         );
     }
 }
@@ -3534,7 +3689,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
 fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    // A smaller one would not wait at all.
+    // Much smaller ones would not wait at all.
     write(&t.path("src/file"), &prng(17 << 20, 5));
     let copy = |name: &str| {
         let out = compat_command()
@@ -4187,13 +4342,8 @@ fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
             "--performance-tuning=workers=1",
             false,
         ),
-        // With a bandwidth limit, no worker takes the control connection.
-        (
-            "patch-end",
-            3 << 20,
-            "--resource-limits=workers=1,bandwidth=10G",
-            true,
-        ),
+        // Less would come over the control connection.
+        ("patch-end", 9 << 20, "--resource-limits=workers=1", true),
     ] {
         let t = Tmp::new();
         let rsh = t.path("rsh");
@@ -4242,7 +4392,7 @@ exec cat > "$LOGINS.in"
             .env("XDG_CACHE_HOME", t.path("cache"))
             // A remote source ends in the second of its two files.
             .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
-            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "5")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "11")
             .env("SYQ_TEST_DROP_MARKER", t.path("source-ended"))
             .env("SYQ_TEST_HANDED_WORKER_EVENTS", t.path("events"))
             .env("SYQ_TEST_HOLD_REQUEST", request)
