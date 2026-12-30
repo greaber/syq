@@ -253,7 +253,7 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
-        self.source_head_within(self.source_requests(), key, checksums)
+        self.source_head_within(self.source_requests(), key, checksums, None)
             .await
     }
 
@@ -263,6 +263,7 @@ impl Engine {
         requests: &Arc<crate::s3::tuning::Budget>,
         key: &str,
         checksums: bool,
+        largest: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let bucket = self
             .options
@@ -283,7 +284,16 @@ impl Engine {
             checksums.then_some(self.source_checksum_unsupported()),
             purpose,
         );
-        let output = slot.run(head).await?;
+        // Check after acquiring the slot. Keep initial HTTP/1.1 connections
+        // for large GETs. Only try sharing once we've found a small file
+        // and while all the files seen so far fit on that path.
+        let share = largest
+            .is_some_and(|size| matches!(size.load(Relaxed), 1..=crate::s3::tuning::FIRST_TRIP));
+        let output = if share {
+            slot.run(client::SHARE_LOOKUP.scope((), head)).await?
+        } else {
+            slot.run(head).await?
+        };
         drop(slot);
         output
             .map(|mut output| {

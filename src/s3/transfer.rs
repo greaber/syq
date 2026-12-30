@@ -3531,19 +3531,15 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
-        // Keep the first connections available to large GETs, which use
-        // HTTP/1.1. Only try sharing after the planner has seen a small
-        // object and while every object seen so far fits on that path.
-        // The planner reads this when admitting another lookup, before
-        // spawning it, and updates it when taking the results in order.
-        let largest = std::sync::atomic::AtomicU64::new(0);
+        // The planner can queue more names than there are request slots.
+        // Share the sizes seen so far with the lookups still waiting.
+        let largest = (download && self.options.gateway.is_none())
+            .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
-            let share = download
-                && engine.options.gateway.is_none()
-                && matches!(largest.load(Relaxed), 1..=super::tuning::FIRST_TRIP);
+            let largest = largest.clone();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3579,12 +3575,14 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let lookup = async |key: &str, checksums| {
-                        let head = engine.source_head(key, checksums);
-                        if share {
-                            client::SHARE_LOOKUP.scope((), head).await
-                        } else {
-                            head.await
-                        }
+                        engine
+                            .source_head_within(
+                                engine.source_requests(),
+                                key,
+                                checksums,
+                                largest.as_deref(),
+                            )
+                            .await
                     };
                     let here = maybe
                         && start.is_none()
@@ -3671,10 +3669,12 @@ impl Engine {
                 early,
                 started,
             ) = selector?;
-            if let Some(object) = exact
-                .as_ref()
-                .filter(|object| download && object.kind() != ObjectKind::Dir)
-            {
+            if let (Some(largest), Some(object)) = (
+                &largest,
+                exact
+                    .as_ref()
+                    .filter(|object| object.kind() != ObjectKind::Dir),
+            ) {
                 // Zero means no file has been seen. Empty files can share too.
                 largest.fetch_max(object.size.max(1), Relaxed);
             }
@@ -6524,37 +6524,68 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SourceChecks {
+        size: u64,
+        large: Option<&'static str>,
+        shared: Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
+    }
+    impl HttpConnector for SourceChecks {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            assert_eq!(request.method(), "HEAD");
+            let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
+            let path = request.uri().split('?').next().unwrap();
+            let key = path.rsplit('/').next().unwrap();
+            self.shared.lock().unwrap().insert(key.to_owned(), share);
+            let size = if self.large == Some(key) {
+                65536
+            } else {
+                self.size
+            };
+            let mut response = HttpResponse::new(
+                200.try_into().unwrap(),
+                aws_smithy_types::body::SdkBody::empty(),
+            );
+            response.headers_mut().insert("etag", "\"first\"");
+            response
+                .headers_mut()
+                .insert("content-length", size.to_string());
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+    #[tokio::test]
+    async fn queued_source_checks_use_sizes_seen_while_waiting() {
+        let mut download = engine(&[
+            "cp",
+            "--from",
+            "s3://bucket",
+            "object",
+            "--as",
+            "local",
+            "--performance-tuning",
+            "s3-requests=1",
+        ]);
+        let service = SourceChecks {
+            size: 4096,
+            large: None,
+            shared: Arc::default(),
+        };
+        download.client = client::throttling_tests::client(service.clone());
+        let requests = download.source_requests();
+        let largest = std::sync::atomic::AtomicU64::new(0);
+        for (key, size, share) in [("first", 4096, true), ("second", 65536, false)] {
+            let slot = requests.acquire().await;
+            let mut check = pin!(download.source_head_within(requests, key, false, Some(&largest)));
+            assert!(futures_util::poll!(&mut check).is_pending());
+            largest.store(size, Relaxed);
+            drop(slot);
+            check.await.unwrap().unwrap();
+            assert_eq!(service.shared.lock().unwrap()[key], share);
+        }
+    }
+
     #[tokio::test]
     async fn named_downloads_keep_connections_for_large_gets() {
-        #[derive(Clone, Debug)]
-        struct Heads {
-            size: u64,
-            large: Option<&'static str>,
-            shared: Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
-        }
-        impl HttpConnector for Heads {
-            fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-                assert_eq!(request.method(), "HEAD");
-                let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
-                let path = request.uri().split('?').next().unwrap();
-                let key = path.rsplit('/').next().unwrap();
-                self.shared.lock().unwrap().insert(key.to_owned(), share);
-                let size = if self.large == Some(key) {
-                    65536
-                } else {
-                    self.size
-                };
-                let mut response = HttpResponse::new(
-                    200.try_into().unwrap(),
-                    aws_smithy_types::body::SdkBody::empty(),
-                );
-                response.headers_mut().insert("etag", "\"first\"");
-                response
-                    .headers_mut()
-                    .insert("content-length", size.to_string());
-                HttpConnectorFuture::ready(Ok(response))
-            }
-        }
         for (size, large, share) in [
             (0, None, true),
             (4096, None, true),
@@ -6579,7 +6610,7 @@ mod tests {
                 "--performance-tuning",
                 "s3-requests=2",
             ]);
-            let service = Heads {
+            let service = SourceChecks {
                 size,
                 large,
                 shared: Arc::default(),
