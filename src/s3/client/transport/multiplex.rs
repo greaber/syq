@@ -584,6 +584,9 @@ impl Turn {
                     return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
                 }
             };
+            if lookup_head(&request) {
+                pools.connect.ahead.shared_lookups(request.uri());
+            }
             Origin::add(&self.origin, socket.clone(), setup);
             self.opening = None;
             self.socket = Some(socket);

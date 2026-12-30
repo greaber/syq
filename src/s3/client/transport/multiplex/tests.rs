@@ -1007,6 +1007,8 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
     let peer = Peer::start(10).await;
     peer.bodies.add_permits(3);
     let connector = peer.connector();
+    let url = peer.url.parse().unwrap();
+    assert!(peer.ahead.asked(&url).is_none());
     SHARE_LOOKUP
         .scope((), async {
             let next = || {
@@ -1028,6 +1030,7 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
                     .is_empty());
             };
             check(next().await.unwrap()).await;
+            assert!(peer.ahead.asked(&url).is_some());
             drop(few);
             check(next().await.unwrap()).await;
         })
