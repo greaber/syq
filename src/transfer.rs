@@ -8671,10 +8671,13 @@ fn run_transfer(
     print_timings(&args, &progress);
     print_benchmark_observations(&opts);
     if args.stats && !args.quiet && !aborted {
-        let on_control = opts.ssh_channels.worker_control(0);
-        let on_control = on_control.is_some_and(|lent| !lent.was_lost.load(Relaxed));
+        let lent = opts.ssh_channels.worker_control(0);
+        let was_lost = lent.is_some_and(|lent| lent.was_lost.load(Relaxed));
+        let on_control = lent.is_some() && !was_lost;
         let connections = match &tuned {
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
+            // Its worker is the only one, and has opened another one.
+            _ if was_lost => "1 (instead of the control connection)".to_owned(),
             None if transport_setup.get().is_none() => "none (no files to send)".to_owned(),
             Some(p) => format!(
                 "auto: settled at {} (path {}, peak {})",
@@ -8688,12 +8691,12 @@ fn run_transfer(
             ),
             None => connections.get().to_string(),
         };
-        let has_ssh_data = [&src_ep, &dst_ep].into_iter().any(|endpoint| {
+        let has_ssh_data = was_lost || [&src_ep, &dst_ep].into_iter().any(|endpoint| {
             matches!(endpoint, Endpoint::Remote(spec) if !spec.local_process && spec.data_transport() == DataTransport::Ssh)
         });
         let tcp_stats = if on_control {
             NO_DATA_CONNECTION.to_owned()
-        } else if transport_setup.get().is_none() {
+        } else if transport_setup.get().is_none() && !was_lost {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else if !args.route.file_paths.is_empty() {
             "\n  tcp statistics: unavailable (explicit data path)".to_owned()

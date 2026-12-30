@@ -3305,7 +3305,14 @@ kill $!
     assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
     assert_eq!(fs::read_to_string(t.path("logins")).unwrap(), "\n\n");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("connections: none"), "{stdout}");
+    assert!(
+        stdout.contains("  connections: 1 (instead of the control connection)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  tcp statistics: unavailable (data used SSH"),
+        "{stdout}"
+    );
     for file in 0..4 {
         assert!(read(&t.path(&format!("dst/{file}"))) == contents(file));
     }
