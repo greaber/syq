@@ -1170,7 +1170,9 @@ impl Engine {
                             .send()
                     });
                     let held = held.as_ref().expect("the request has a slot");
-                    let send = held.run(send);
+                    // A small download normally has the answer already.
+                    // Allocate this request only when we need another GET.
+                    let send = Box::pin(held.run(send));
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
                         .map_err(|e| {

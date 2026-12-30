@@ -3565,10 +3565,15 @@ impl Engine {
                 };
                 if !mapped && directory(selection) {
                     let mut early = None;
+                    // There can be thousands of these futures. Keep the
+                    // directory requests out of an ordinary file lookup.
                     if ahead() {
-                        let checked = engine.check_prefix(bucket, key);
-                        let page = engine.first_page(bucket, &path);
-                        early = Some(Early::Page(tokio::try_join!(checked, page)?.1));
+                        let both = async {
+                            let checked = engine.check_prefix(bucket, key);
+                            let page = engine.first_page(bucket, &path);
+                            tokio::try_join!(checked, page)
+                        };
+                        early = Some(Early::Page(Box::pin(both).await?.1));
                     }
                     return Ok((selector, None, None, early, start));
                 }
@@ -3633,11 +3638,11 @@ impl Engine {
                         early = listed.transpose()?.map(Early::Whole);
                     }
                     if source.is_none() && mapped {
-                        source = lookup(&format!("{key}/"), false).await?;
+                        source = Box::pin(lookup(&format!("{key}/"), false)).await?;
                     }
                     if engine.options.route.between_buckets() {
                         exact = source.as_ref().map(|(object, _)| object.clone());
-                        copy_source = source;
+                        copy_source = source.map(Box::new);
                     } else {
                         exact = source.map(|(object, _)| object);
                         // Its file need not be read again if that was compared.
@@ -3650,7 +3655,9 @@ impl Engine {
                     }
                 }
                 if maybe && exact.is_none() && ahead() {
-                    early = Some(Early::Page(engine.first_page(bucket, &path).await?));
+                    early = Some(Early::Page(
+                        Box::pin(engine.first_page(bucket, &path)).await?,
+                    ));
                 }
                 // What a listing showed beneath the name of an object is not copied.
                 let start = start.filter(|_| exact.is_none());
@@ -3911,7 +3918,7 @@ impl Engine {
                             declared_size: false,
                         })
                     }),
-                    copy_source: copy_source.take().map(Box::new),
+                    copy_source: copy_source.take(),
                     source_object: if self.options.route.between_buckets() {
                         None
                     } else {
@@ -4238,7 +4245,8 @@ impl Engine {
         let clock = self.tuning.service_clock();
         let known_version = job.source_object.as_deref();
         let known_version = known_version.and_then(|object| object.version.as_deref());
-        let initial = if get_first {
+        // Keep the GET response out of the state held while awaiting a HEAD.
+        let (object, initial) = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self.source_version.request(known_version, |version| {
                 self.client
@@ -4252,17 +4260,13 @@ impl Engine {
                     .send()
             });
             let get = client::whole_object(job.size, get);
-            Some(slot.run(get).await.map_err(client::get_error)?)
-        } else {
-            None
-        };
-        let object = if let Some(output) = &initial {
+            let output = slot.run(get).await.map_err(client::get_error)?;
             let chosen = self.options.source_version.as_deref();
             let received = output.version_id();
             client::check_planned_version(&job.key, chosen, known_version, received)?;
             let expected_version = chosen.or(known_version);
             let object =
-                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
+                client::from_get(&job.key, job.size, range_size, expected_version, &output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -4270,17 +4274,18 @@ impl Engine {
                 );
             }
             self.learn(&object, clock);
-            object
+            (object, Some(output))
         } else if let Some(object) = job.source_object.as_deref() {
-            object.clone()
+            (object.clone(), None)
         } else if let Some(marker) = marker {
-            marker
+            (marker, None)
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
+            let head = client::whole_object(job.size, self.source_head(&job.key, ask_checksums));
+            let object = Box::pin(head)
                 .await?
                 .map(|(object, _)| object)
                 .inspect(|object| self.learn(object, clock))
@@ -4289,7 +4294,8 @@ impl Engine {
                         std::io::ErrorKind::NotFound,
                         "S3 source disappeared after listing",
                     )
-                })?
+                })?;
+            (object, None)
         };
         // A HEAD can supersede a stale listing. Balance the actual size
         // then, but keep the original layout for a latency-only change.
