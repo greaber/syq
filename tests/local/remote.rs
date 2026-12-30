@@ -3290,7 +3290,7 @@ kill $!
         .arg("-e")
         .arg(&rsh)
         .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
-        .args(["-a", "--no-progress", "--syq-no-tcp"])
+        .args(["-a", "--stats", "--no-progress", "--syq-no-tcp"])
         .args([format!("127.0.0.1:{}/", t.s("src")), t.s("dst/")])
         .env("LOGINS", t.path("logins"))
         .env("XDG_CONFIG_HOME", t.path("config"))
@@ -3304,6 +3304,8 @@ kill $!
     let stderr = stderr_of(&out);
     assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
     assert_eq!(fs::read_to_string(t.path("logins")).unwrap(), "\n\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("connections: none"), "{stdout}");
     for file in 0..4 {
         assert!(read(&t.path(&format!("dst/{file}"))) == contents(file));
     }
@@ -3640,11 +3642,22 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
-    for (files, size, reported) in [(1, 100, 0), (1, 5 << 20, 1), (8, 1 << 20, 1)] {
+    // Files, bytes in each, how many of them are planned at once, and how often it says so.
+    // Several sources are planned before anything is queued.
+    for (files, size, batch, several, reported) in [
+        (1, 100, "10", false, 0),
+        (1, 5 << 20, "10", false, 1),
+        (8, 1 << 20, "10", false, 1),
+        (8, 1 << 20, "2", false, 1),
+        (8, 1 << 20, "10", true, 1),
+    ] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         for file in 0..files {
-            write(&t.path(&format!("src/{file}")), &prng(size, file));
+            write(
+                &t.path(&format!("src/{}/{file}", file % 2)),
+                &prng(size, file),
+            );
         }
         let out = compat_command()
             .arg("-e")
@@ -3652,19 +3665,24 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
             .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
             .args(["--syq-no-udp", "-a", "--no-progress"])
-            .arg(format!("{}/", t.s("src")))
+            .args(match several {
+                true => vec![t.s("src/0"), t.s("src/1")],
+                false => vec![t.s("src/")],
+            })
             .arg(format!("127.0.0.1:{}/", t.s("dst")))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .envs(UNANSWERED_TCP)
+            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", batch)
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
             .run()
             .unwrap();
         assert_output_ok(&out);
         for file in 0..files {
-            assert!(read(&t.path(&format!("dst/{file}"))) == prng(size, file));
+            let copied = t.path(&format!("dst/{}/{file}", file % 2));
+            assert!(read(&copied) == prng(size, file));
         }
         if files > 1 {
             // By then it knows that they can go over the first login.
@@ -3678,7 +3696,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .count();
         assert!(
             reports == reported || (reported == 0 && reports <= 1),
-            "{files} of {size}: {out:?}"
+            "{files} of {size} by {batch}, {several}: {out:?}"
         );
     }
 }

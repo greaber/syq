@@ -87,19 +87,20 @@ impl DataPort {
 
     /// An address accepted a connection, or answered over UDP.
     pub(super) fn answered(&self) {
-        // Another copy may have found it blocked since `look_up`.
-        if self.blocked.exists || !self.answered.counts {
-            self.blocked.remove();
-        }
-        if !self.answered.counts {
+        // Each sets its own mark before it removes the other one, so that two copies at
+        // the same time never leave both.
+        if !self.answered.counts || !self.answered.is_there() {
             self.answered.set();
+        }
+        if self.blocked.is_there() {
+            self.blocked.remove();
         }
     }
 
     /// No address did in the usual time.
     pub(super) fn did_not_answer(&self) {
-        self.answered.remove();
         self.blocked.set();
+        self.answered.remove();
     }
 }
 
@@ -196,8 +197,11 @@ mod tests {
         one.did_not_answer();
         two.answered();
         assert!(look_up("busy").may_answer() && !look_up("busy").is_blocked());
+        let later = look_up("busy");
         one.did_not_answer();
         assert!(!look_up("busy").may_answer() && look_up("busy").is_blocked());
+        later.answered();
+        assert!(look_up("busy").may_answer() && !look_up("busy").is_blocked());
         // Nothing is known without a cache.
         assert!(DataPort::default().may_answer());
     }

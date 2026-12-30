@@ -354,16 +354,19 @@ impl ControlLimits {
         if jobs.len() > self.files {
             return false;
         }
-        // What the receiver has already takes no more time.
-        let (done, left): (Vec<_>, Vec<_>) =
-            (0..jobs.len()).partition(|&idx| opts.done_ahead.has_job(&jobs[idx]));
-        let done: u64 = done.iter().map(|&idx| jobs[idx].entry.size).sum();
-        let bytes = jobs.planned_size().1.saturating_sub(done);
-        let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
-        let replaced = replaced.count();
-        replaced <= self.replaced
-            && bytes <= self.bytes(replaced > 0)
-            && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
+        let (mut replaced, mut bytes) = (0, jobs.planned_size().1);
+        for idx in 0..jobs.len() {
+            let size = jobs[idx].entry.size;
+            if opts.done_ahead.has_job(&jobs[idx]) {
+                // What the receiver has already takes no more time.
+                bytes = bytes.saturating_sub(size);
+            } else if size > batch_limit {
+                return false;
+            } else {
+                replaced += usize::from(jobs.destination(idx).is_some());
+            }
+        }
+        replaced <= self.replaced && bytes <= self.bytes(replaced > 0)
     }
 }
 
@@ -417,6 +420,7 @@ struct LentControl {
     /// The copy needs it for nothing else. If it is lost, the worker opens a
     /// connection of its own.
     may_be_lost: bool,
+    was_lost: AtomicBool,
 }
 
 /// An automatic SSH plan can anticipate data in directories that the
@@ -552,6 +556,7 @@ impl SshChannels {
             closing: Mutex::new(closing),
             closed: Default::default(),
             may_be_lost,
+            was_lost: AtomicBool::new(false),
         };
         assert!(self.lent_control.set(lent).is_ok(), "one plan lends it");
     }
@@ -5174,8 +5179,11 @@ fn run_transfer(
                     if let Some(benchmark) = &opts.benchmark {
                         benchmark.lock().unwrap().add(worker.benchmark);
                     }
-                    if result.is_err() && worker.transport_dead() {
-                        control = control.filter(|lent| !lent.may_be_lost);
+                    if let Some(lent) = control.filter(|lent| lent.may_be_lost) {
+                        if result.is_err() && worker.transport_dead() {
+                            lent.was_lost.store(true, Relaxed);
+                            control = None;
+                        }
                     }
                     if let Some(control) = control {
                         // The control owns the receiver's stages. Reconnecting
@@ -7274,9 +7282,10 @@ fn run_transfer(
             .borrow()
             .iter()
             .any(|(_, pending)| !pending.is_settled());
+    // A test of an answer that comes while planning goes on takes one that came before.
     #[cfg(debug_assertions)]
-    let small_before_route =
-        small_before_route && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+    let small_before_route = std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none()
+        && (small_before_route || std::env::var_os("SYQ_TEST_ROUTE_ANSWERS_EARLY").is_some());
     // Whether data goes over TCP, and a remembered count to refine.
     let transport_setup = std::cell::Cell::new(None::<(bool, Option<usize>)>);
     if !defer_transport_setup && !small_before_route {
@@ -7308,13 +7317,7 @@ fn run_transfer(
     let control_limits = || ControlLimits::new(&opts, likely_route(), round_trip);
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
     let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
-    // Settle the route while planning waits.
-    let settle_route = || -> Result<()> {
-        drop(planning.take());
-        transport_setup.set(Some(finish_transport_setup()?));
-        *planning.borrow_mut() = Some(progress.clock.planning.begin());
-        Ok(())
-    };
+    let workers_started = std::cell::Cell::new(false);
     // While planning can still turn out that small, workers wait for it a
     // little: connecting takes longer than the rest of most small plans.
     let hold_early_connections = || {
@@ -7330,7 +7333,17 @@ fn run_transfer(
         }
     };
     hold_early_connections();
-    let workers_started = std::cell::Cell::new(false);
+    // Settle the route while planning waits.
+    let settle_route = || -> Result<()> {
+        drop(planning.take());
+        transport_setup.set(Some(finish_transport_setup()?));
+        if !uses_tcp() && !workers_started.get() {
+            // More goes over the control connection then.
+            hold_early_connections();
+        }
+        *planning.borrow_mut() = Some(progress.clock.planning.begin());
+        Ok(())
+    };
     // Start the workers that connect while planning goes on, once the route
     // is known.
     let start_early_workers = || {
@@ -7476,8 +7489,9 @@ fn run_transfer(
     // Files were queued while their batch's directories were still being
     // created (`Planner::create_directories`).
     let streaming_during_creation = std::cell::Cell::new(false);
-    // When planning first queued files.
-    let queued_since = std::cell::Cell::new(None);
+    // When planning had queued files and the route was known, as nobody can connect
+    // before that.
+    let waiting_since = std::cell::Cell::new(None);
     let start_streaming = |anticipated: Option<directory_stream::Anticipated>| {
         // Whether the control connection will not carry this plan, or that has taken so
         // long that others had better connect meanwhile.
@@ -7486,13 +7500,10 @@ fn run_transfer(
             let more = anticipated.as_ref();
             let files = progress.files_total.load(Relaxed) as usize;
             let bytes = progress.bytes_total.load(Relaxed);
-            if files != 0 && queued_since.get().is_none() {
-                queued_since.set(Some(std::time::Instant::now()));
+            if files != 0 && transport_setup.get().is_some() && waiting_since.get().is_none() {
+                waiting_since.set(Some(std::time::Instant::now()));
             }
-            // Nobody can connect before the route is known.
-            let since = queued_since
-                .get()
-                .filter(|_| transport_setup.get().is_some());
+            let since = waiting_since.get();
             since.is_some_and(|since| since.elapsed() > limits.patience)
                 || files + more.map_or(0, |more| more.files) > limits.files
                 || bytes.saturating_add(more.map_or(0, |more| more.bytes)) > limits.new_bytes
@@ -7509,9 +7520,6 @@ fn run_transfer(
                 Ok(()) => {
                     if uses_tcp() {
                         sched.open_early_connections();
-                    } else {
-                        // More goes over the control connection then.
-                        hold_early_connections();
                     }
                     start_early_workers();
                 }
@@ -7950,9 +7958,7 @@ fn run_transfer(
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
     if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
         settle_route()?;
-        if !uses_tcp() {
-            hold_early_connections();
-        } else if !workers_started.get() && !suits_control(&st, likely_route()) {
+        if uses_tcp() && !workers_started.get() && !suits_control(&st, likely_route()) {
             sched.open_early_connections();
             start_early_workers();
         }
@@ -8665,7 +8671,8 @@ fn run_transfer(
     print_timings(&args, &progress);
     print_benchmark_observations(&opts);
     if args.stats && !args.quiet && !aborted {
-        let on_control = opts.ssh_channels.worker_control(0).is_some();
+        let on_control = opts.ssh_channels.worker_control(0);
+        let on_control = on_control.is_some_and(|lent| !lent.was_lost.load(Relaxed));
         let connections = match &tuned {
             _ if on_control => COPIED_ON_CONTROL.to_owned(),
             None if transport_setup.get().is_none() => "none (no files to send)".to_owned(),

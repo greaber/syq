@@ -18,8 +18,6 @@ pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) struct Mark {
     /// Exists while it is remembered. None without a cache directory.
     pub(super) path: Option<PathBuf>,
-    /// It is there, but it may be too old.
-    pub(super) exists: bool,
     pub(super) counts: bool,
 }
 
@@ -35,7 +33,6 @@ impl Mark {
         let path = cache.join("syq").join(kind).join(name);
         let exists = open_directory(&path, false).is_some() && path.symlink_metadata().is_ok();
         Self {
-            exists,
             counts: exists && is_recent(&path, time),
             path: Some(path),
         }
@@ -44,6 +41,13 @@ impl Mark {
     fn path_and_name(&self) -> Option<(&Path, &OsStr)> {
         let path = self.path.as_deref()?;
         Some((path, path.file_name()?))
+    }
+
+    /// Whether it is there now, as another copy may have changed that since `look_up`.
+    pub(super) fn is_there(&self) -> bool {
+        self.path
+            .as_ref()
+            .is_some_and(|path| path.symlink_metadata().is_ok())
     }
 
     /// Remember it from now on. Returns whether that worked.
