@@ -814,9 +814,8 @@ fn a_cap_does_not_slow_down_names_and_directories() {
         write(&t.path(&format!("src/directory-{n}/file")), b"");
     }
     write(&t.path("src/changes"), &prng(100, 1));
-    let copy = |paced: &str| {
-        // 2 KiB in each second.
-        let out = automatic_command(&t, 1, false, "2")
+    let copy = |rate: &str, paced: &str| {
+        let out = automatic_command(&t, 1, false, rate)
             .args(["--no-compress", "--copy-metadata=mtime"])
             .env("SYQ_TEST_PACED_BYTES", t.path(paced))
             .args(paths(&t, false, true))
@@ -830,9 +829,10 @@ fn a_cap_does_not_slow_down_names_and_directories() {
             .map(|bytes| bytes.parse::<usize>().unwrap())
             .sum::<usize>()
     };
-    copy("first");
+    copy("0", "first");
     write(&t.path("src/changes"), &prng(101, 2));
-    let paced = copy("second");
+    // 2 KiB in each second.
+    let paced = copy("2", "second");
     assert!((101..1000).contains(&paced), "{paced}");
 }
 
