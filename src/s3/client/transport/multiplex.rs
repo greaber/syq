@@ -9,7 +9,10 @@ use super::{
     ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
     CONNECT_TIMEOUT,
 };
-use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
+use crate::s3::{
+    client::{BODY_IDLE_TIMEOUT, SHARE_LOOKUP},
+    tuning::FIRST_TRIP as SMALL,
+};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
@@ -36,7 +39,6 @@ const IDLE: Duration = Duration::from_secs(90);
 
 tokio::task_local! {
     static OBJECT_SIZE: u64;
-    static SOURCE_LOOKUP: ();
     static CALLBACK: bool;
     // If the service chose HTTP/1.1, give the connection to hyper's usual
     // pool for this request. A connection already idle there may win.
@@ -56,14 +58,8 @@ pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
 }
 
-/// A download of several named objects can start with a HEAD for each,
-/// without a listing to negotiate HTTP/2 first.
-pub(in crate::s3) fn source_lookup<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    SOURCE_LOOKUP.scope((), call)
-}
-
 fn lookup_head<B>(request: &Request<B>) -> bool {
-    request.method() == Method::HEAD && SOURCE_LOOKUP.try_with(|_| ()).is_ok()
+    request.method() == Method::HEAD && SHARE_LOOKUP.try_with(|_| ()).is_ok()
 }
 
 /// A batch can share connections for a buffered PUT or a bounded first
@@ -135,9 +131,10 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
 }
 
 fn eligible(request: &Request<SdkBody>) -> bool {
+    let lookup = lookup_head(request);
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object() || lookup_head(request), callback())
-            || listing(request))
+        && !(lookup && crate::s3::tuning::retrying())
+        && (short_object(request, small_object() || lookup, callback()) || listing(request))
         && shareable(request.headers())
 }
 
@@ -365,10 +362,6 @@ impl Pools {
         if !eligible(request) {
             return None;
         }
-        let lookup = lookup_head(request);
-        if lookup && crate::s3::tuning::retrying() {
-            return None;
-        }
         let authority = request.uri().authority()?;
         let origin = self
             .origins
@@ -391,6 +384,7 @@ impl Pools {
         let best = state.best(request.method() == Method::PUT);
         // Ordinary comparisons may reuse a listing connection. Only a
         // batch of source lookups can start a pool with HEAD requests.
+        let lookup = lookup_head(request);
         if request.method() == Method::HEAD && state.ready.is_empty() && !lookup {
             return None;
         }

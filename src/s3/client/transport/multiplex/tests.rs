@@ -959,17 +959,18 @@ async fn source_lookups_bound_probes_without_waiting_for_them() {
         .unwrap();
     let choose = || pools.choose(&request).unwrap();
     assert!(pools.choose(&request).is_none());
-    source_lookup(async {
-        let few: Vec<_> = (0..INDEPENDENT).map(|_| choose()).collect();
-        assert!(few.iter().all(|t| t.opening.is_none() && t.wait.is_none()));
-        let probes: Vec<_> = (0..MAX_PROBES).map(|_| choose()).collect();
-        assert!(probes.iter().all(|t| t.opening.is_some()));
-        let next = choose();
-        assert!(next.opening.is_none() && next.wait.is_none());
-        drop(probes);
-        assert!(choose().opening.is_some());
-    })
-    .await;
+    SHARE_LOOKUP
+        .scope((), async {
+            let few: Vec<_> = (0..INDEPENDENT).map(|_| choose()).collect();
+            assert!(few.iter().all(|t| t.opening.is_none() && t.wait.is_none()));
+            let probes: Vec<_> = (0..MAX_PROBES).map(|_| choose()).collect();
+            assert!(probes.iter().all(|t| t.opening.is_some()));
+            let next = choose();
+            assert!(next.opening.is_none() && next.wait.is_none());
+            drop(probes);
+            assert!(choose().opening.is_some());
+        })
+        .await;
     assert!(pools.choose(&request).is_none());
 }
 
@@ -978,30 +979,31 @@ async fn source_lookups_share_with_the_download_without_a_listing() {
     let peer = Peer::start(10).await;
     peer.bodies.add_permits(3);
     let connector = peer.connector();
-    source_lookup(async {
-        let next = || {
-            let head = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
-            connector.call(HttpRequest::try_from(head).unwrap())
-        };
-        // Hold the first few independent checks without polling them.
-        let few: Vec<_> = (0..INDEPENDENT).map(|_| next()).collect();
-        let check = async |response: HttpResponse| {
-            assert_eq!(response.headers().get("socket"), Some("0"));
-            assert_eq!(response.body().content_length(), Some(0));
-            // This peer ends a response with an empty DATA frame.
-            // Dropping it unread would retire the connection.
-            assert!(ByteStream::new(response.into_body())
-                .collect()
-                .await
-                .unwrap()
-                .into_bytes()
-                .is_empty());
-        };
-        check(next().await.unwrap()).await;
-        drop(few);
-        check(next().await.unwrap()).await;
-    })
-    .await;
+    SHARE_LOOKUP
+        .scope((), async {
+            let next = || {
+                let head = Request::head(&peer.url).body(SdkBody::empty()).unwrap();
+                connector.call(HttpRequest::try_from(head).unwrap())
+            };
+            // Hold the first few independent checks without polling them.
+            let few: Vec<_> = (0..INDEPENDENT).map(|_| next()).collect();
+            let check = async |response: HttpResponse| {
+                assert_eq!(response.headers().get("socket"), Some("0"));
+                assert_eq!(response.body().content_length(), Some(0));
+                // This peer ends a response with an empty DATA frame.
+                // Dropping it unread would retire the connection.
+                assert!(ByteStream::new(response.into_body())
+                    .collect()
+                    .await
+                    .unwrap()
+                    .into_bytes()
+                    .is_empty());
+            };
+            check(next().await.unwrap()).await;
+            drop(few);
+            check(next().await.unwrap()).await;
+        })
+        .await;
     assert_eq!(peer.get().await.headers().get("socket"), Some("0"));
 }
 
@@ -1012,29 +1014,31 @@ async fn only_the_first_attempt_at_a_plain_source_head_can_share() {
     let budget = Arc::new(tuning::Budget::new(None, None));
     let permit = budget.acquire().await;
     let url = "https://example.test/a";
-    source_lookup(async {
-        for other in [
-            Request::get(url),
-            Request::head("http://example.test/a"),
-            Request::head(url).header("range", "bytes=0-7"),
-            Request::head(url).header("connection", "close"),
-        ] {
-            assert!(pools
-                .choose(&other.body(SdkBody::empty()).unwrap())
-                .is_none());
-        }
-        let head = Request::head(url).body(SdkBody::empty()).unwrap();
-        for first in [true, false] {
-            permit
-                .run(async {
-                    tuning::sends("HEAD");
-                    assert_eq!(pools.choose(&head).is_some(), first);
-                    tuning::attempted(None, Duration::ZERO);
-                })
-                .await;
-        }
-    })
-    .await;
+    SHARE_LOOKUP
+        .scope((), async {
+            for other in [
+                Request::get(url),
+                Request::head("http://example.test/a"),
+                Request::head(url).header("range", "bytes=0-7"),
+                Request::head(url).header("connection", "close"),
+            ] {
+                assert!(pools
+                    .choose(&other.body(SdkBody::empty()).unwrap())
+                    .is_none());
+            }
+            let head = Request::head(url).body(SdkBody::empty()).unwrap();
+            for first in [true, false] {
+                permit
+                    .run(async {
+                        tuning::sends("HEAD");
+                        assert_eq!(eligible(&head), first);
+                        assert_eq!(pools.choose(&head).is_some(), first);
+                        tuning::attempted(None, Duration::ZERO);
+                    })
+                    .await;
+            }
+        })
+        .await;
 }
 
 #[tokio::test]

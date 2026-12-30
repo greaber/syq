@@ -605,8 +605,8 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
-/// The most sources that the open files leave room to look up at once. Each
-/// lookup takes a connection.
+/// The most sources that the open files leave room to look up at once.
+/// Each lookup may need a connection.
 fn lookup_room() -> usize {
     super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
@@ -3531,10 +3531,19 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
+        // Keep the first connections available to large GETs, which use
+        // HTTP/1.1. Only try sharing after the planner has seen a small
+        // object and while every object seen so far fits on that path.
+        // The planner reads this when admitting another lookup, before
+        // spawning it, and updates it when taking the results in order.
+        let largest = std::sync::atomic::AtomicU64::new(0);
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
+            let share = download
+                && engine.options.gateway.is_none()
+                && matches!(largest.load(Relaxed), 1..=super::tuning::FIRST_TRIP);
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3571,8 +3580,8 @@ impl Engine {
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let lookup = async |key: &str, checksums| {
                         let head = engine.source_head(key, checksums);
-                        if download && (mapped || several) && engine.options.gateway.is_none() {
-                            client::source_lookup(head).await
+                        if share {
+                            client::SHARE_LOOKUP.scope((), head).await
                         } else {
                             head.await
                         }
@@ -3662,6 +3671,13 @@ impl Engine {
                 early,
                 started,
             ) = selector?;
+            if let Some(object) = exact
+                .as_ref()
+                .filter(|object| download && object.kind() != ObjectKind::Dir)
+            {
+                // Zero means no file has been seen. Empty files can share too.
+                largest.fetch_max(object.size.max(1), Relaxed);
+            }
             start = start.or(started);
             let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
@@ -6505,6 +6521,64 @@ mod tests {
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn named_downloads_keep_connections_for_large_gets() {
+        #[derive(Clone, Debug)]
+        struct Heads {
+            size: u64,
+            shared: Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+        impl HttpConnector for Heads {
+            fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+                assert_eq!(request.method(), "HEAD");
+                let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
+                self.shared.lock().unwrap().push(share);
+                let mut response = HttpResponse::new(
+                    200.try_into().unwrap(),
+                    aws_smithy_types::body::SdkBody::empty(),
+                );
+                response.headers_mut().insert("etag", "\"first\"");
+                response
+                    .headers_mut()
+                    .insert("content-length", self.size.to_string());
+                HttpConnectorFuture::ready(Ok(response))
+            }
+        }
+        for (size, share) in [(0, true), (4096, true), (65536, false)] {
+            let mut download = engine(&[
+                "cp",
+                "--from",
+                "s3://bucket",
+                "--src-non-dirs",
+                "a",
+                "b",
+                "c",
+                "d",
+                "e",
+                "f",
+                "g",
+                "h",
+                "--into",
+                "local",
+                "--performance-tuning",
+                "s3-requests=2",
+            ]);
+            let service = Heads {
+                size,
+                shared: Arc::default(),
+            };
+            download.client = client::throttling_tests::client(service.clone());
+            Arc::new(download)
+                .download_plan("", None, None)
+                .await
+                .unwrap();
+            let checks = service.shared.lock().unwrap();
+            assert_eq!(checks.len(), 8);
+            assert!(!checks[0]);
+            assert_eq!(checks.iter().any(|&s| s), share);
         }
     }
 
