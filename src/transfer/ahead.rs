@@ -34,6 +34,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
+    /// The most file data in any case.
+    pub most: u64,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
     /// So must a directory with an exact name, which is the only source's.
@@ -117,15 +119,16 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        // Those that are there may stay, or be changed in place, and nothing goes ahead
-        // of a move then (`SentAhead::removes_sources`).
+        // Those that are there may stay, or be changed in place, or stop the copy, and
+        // then nothing goes ahead (`SentAhead::only_where_free`).
         let replaces =
-            !names.rule.keeps_all && !names.rule.in_place && !self.opts.removes_sources();
+            !names.rule.keeps_all && !names.rule.in_place && !self.opts.only_where_free();
         let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
             _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),
         };
+        let bytes = bytes.min(self.most);
         let mut chosen = Vec::new();
         let mut taken = 0u64;
         for (index, (source, entry)) in files.into_iter().filter(can_go) {
@@ -249,7 +252,7 @@ impl Chosen {
             prunes: self.prunes,
             several: sources.len() > 1,
             new_target: self.new_target,
-            removes_sources: opts.removes_sources(),
+            only_where_free: opts.only_where_free(),
             goes_on,
         };
         Ok(Some((ahead, sent)))

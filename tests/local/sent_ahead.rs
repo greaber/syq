@@ -942,7 +942,8 @@ fn a_copy_with_other_rules_replaces_the_same_files_ahead() {
         (&["--in-place=update"], true, "wrote 0"),
         (&["--ignore=file"], false, "wrote 0"),
         (&["--where", "src.size < 5B"], false, "wrote 0"),
-        (&["--resource-limits", "bandwidth=10M"], true, ""),
+        (&["--resource-limits", "bandwidth=10M"], true, "wrote 1"),
+        (&["--resource-limits", "nice=100"], true, "wrote 1"),
     ] {
         let dst = t.s("dst");
         for path in ["dst", "cache"] {
@@ -1995,5 +1996,99 @@ fn a_new_target_that_is_replaced_is_left_alone() {
             assert_eq!(time, 1_500_000_000, "{context} {path}");
         }
         assert!(t.path("src/a").exists() && t.path("src/sub/b").exists());
+    }
+}
+
+/// Contents that go ahead keep to a bandwidth limit, and those of a nice copy to the rate
+/// at which that begins. More than goes in a tenth of a second does not go ahead.
+#[test]
+fn contents_go_ahead_no_faster_than_they_may() {
+    let t = Tmp::new();
+    let src = t.s("src");
+    for (seed, limit, expected) in [
+        (1, "bandwidth=200K", "wrote 1 and finished"),
+        (2, "nice=100", "wrote 1 and finished"),
+        (3, "bandwidth=150K", "wrote 0"),
+    ] {
+        let contents = prng(18_000, seed);
+        write(&t.path("src/file"), &contents);
+        let dst = t.s(&format!("dst{seed}"));
+        let args = [
+            "cp",
+            "--srcs-in",
+            &src,
+            "--into-new",
+            &dst,
+            "--no-compress",
+            "--resource-limits",
+            limit,
+        ];
+        let paced = t.s(&format!("paced{seed}"));
+        let (output, log) = push(&t, &args, &[("SYQ_TEST_PACED_BYTES", &paced)]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected, "{limit}");
+        assert_eq!(read(&t.path(&format!("dst{seed}/file"))), contents);
+        let paced = fs::read_to_string(&paced).unwrap();
+        let paced: Vec<usize> = paced.lines().map(|bytes| bytes.parse().unwrap()).collect();
+        // A hundredth of a second, or two packets.
+        assert!(
+            paced.iter().all(|bytes| *bytes <= 2800),
+            "{limit}: {paced:?}"
+        );
+        assert!(
+            paced.iter().sum::<usize>() >= contents.len(),
+            "{limit}: {paced:?}"
+        );
+    }
+}
+
+/// A copy that refuses to replace anything can send its files ahead, as nothing is
+/// written if there is anything in the place of one.
+#[test]
+fn a_copy_that_refuses_to_replace_files_takes_one_request() {
+    let t = Tmp::new();
+    change(&t, "src/a", b"contents", 1_600_000_000);
+    change(&t, "src/b", b"others", 1_600_000_000);
+    let src = t.s("src");
+    let dst = t.s("dst");
+    for policy in ["--if-exists=error", "--if-exists=error-if-different"] {
+        let _ = fs::remove_dir_all(t.path("dst"));
+        fs::create_dir(t.path("dst")).unwrap();
+        let args = ["cp", "--srcs-in", &src, "--into", &dst, policy];
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 2", "{policy}");
+        assert_asked_once(&t);
+        assert_same(&t, "src", "dst", false);
+
+        // Everything is there.
+        let (output, log) = push(&t, &args, &[]);
+        assert_eq!(
+            output.status.success(),
+            policy == "--if-exists=error-if-different",
+            "{output:?}"
+        );
+        assert_eq!(log, "", "{policy}");
+        assert_same(&t, "src", "dst", false);
+
+        // One file is there, and the other one goes after the plan.
+        change(&t, "dst/a", b"theirs", 1_500_000_000);
+        fs::remove_file(t.path("dst/b")).unwrap();
+        let (output, log) = push(&t, &args, &[]);
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(log, "", "{policy}");
+        assert_eq!(read(&t.path("dst/a")), b"theirs");
+        assert_eq!(read(&t.path("dst/b")), b"others");
+
+        // More than goes ahead still needs no login of its own.
+        let _ = fs::remove_dir_all(t.path("dst"));
+        write(&t.path("large/file"), &prng(50_000, 1));
+        fs::remove_file(t.path("rsh.log")).unwrap();
+        let args = ["cp", "--srcs-in", &t.s("large"), "--into", &dst, policy];
+        let (output, _) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dst/file")), prng(50_000, 1));
+        let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+        assert_eq!(logins.lines().count(), 1, "{policy}: {logins}");
     }
 }

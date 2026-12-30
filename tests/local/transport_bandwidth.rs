@@ -763,3 +763,43 @@ fn a_copy_that_gets_no_further_ends_at_the_third_loss() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(reopened(&out, ""), 2, "{}", stderr_of(&out));
 }
+
+/// Under a cap, a directory goes over the control connection only when that takes at most
+/// about a second at the cap. Without a cap it takes any small copy.
+#[test]
+fn a_capped_directory_uses_the_control_connection_only_within_a_second() {
+    // Rate, bytes in each of two files, and whether the control connection takes them.
+    for (rate, len, on_control) in [
+        ("256K", 96 << 10, true),
+        ("256K", 160 << 10, false),
+        ("0", 160 << 10, true),
+    ] {
+        let t = Tmp::new();
+        for n in 0..2 {
+            write(&t.path(&format!("src/{n}")), &prng(len, 4441 + n));
+        }
+        let start = std::time::Instant::now();
+        let out = automatic_command(&t, 1, false, rate)
+            .args(["--stats", "--no-compress"])
+            .args(paths(&t, false, true))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for n in 0..2 {
+            assert!(read(&t.path(&format!("dst/{n}"))) == prng(len, 4441 + n));
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            on_control,
+            "{rate} {len}: {out:?}"
+        );
+        // Either way keeps to the cap: 192 KiB takes 0.75 s at 256 KiB/s.
+        if rate != "0" {
+            let least = Duration::from_millis(2 * len as u64 * 900 / (256 << 10));
+            assert!(
+                start.elapsed() >= least,
+                "{rate} {len} exceeded the cap: {out:?}"
+            );
+        }
+    }
+}

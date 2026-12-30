@@ -3255,7 +3255,7 @@ pub(crate) struct PendingTcpSetup {
     _lookup: Option<RouteLookup>,
 }
 
-/// The part of a route probe that a copy must not leave behind: it runs
+/// The part of a route probe that a copy must not leave behind: it can run
 /// `ssh -G`, and its endpoint keeps the copy's private SSH directory. A copy
 /// that ends without the answer waits for the lookup, as the login that has
 /// read the same configuration did, but not for addresses that may never
@@ -3732,6 +3732,12 @@ impl RemoteSpec {
             return false;
         };
         kept.take(self.login_key(login, setups), &mux.path)
+    }
+
+    /// Whether its login has served several commands, the last one until just now, as in a
+    /// loop.
+    pub(crate) fn is_in_loop(&self) -> bool {
+        self.kept_login().is_some_and(|kept| kept.is_in_loop())
     }
 
     fn kept_login(&self) -> Option<&kept_login::KeptLogin> {
@@ -5354,6 +5360,14 @@ impl RemoteSpec {
         };
         if !self.rsh[0].ends_with("ssh") {
             return Some(reached_as_named);
+        }
+        if let Some((hostname, port)) = self.connections.host_and_port() {
+            // The copy's own login has just read the same configuration.
+            return Some(SshDestination {
+                hostname,
+                port,
+                direct: true,
+            });
         }
         // A lookup that outlasts the copy's own login, which has just read
         // the same configuration, is stuck, as on a `Match exec` command

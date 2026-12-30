@@ -3191,6 +3191,33 @@ fn a_small_plan_with_other_options_is_copied_on_the_control_connection() {
     }
 }
 
+/// Whoever sends all changed files alone does not wait for the replies to some of them
+/// before it sends the others.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_update_on_the_control_connection_streams_no_patch() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    for i in 0..60 {
+        write(&t.path(&format!("src/{i}")), &prng(20_000, i));
+        write(&t.path(&format!("dst/{i}")), &prng(20_000, i + 60));
+        set_mtime(&t.path(&format!("dst/{i}")), 1_600_000_000);
+    }
+    let out = small_plan_copy(&t, &ssh, false)
+        .env("SYQ_DEBUG", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for i in 0..60 {
+        assert!(read(&t.path(&format!("dst/{i}"))) == prng(20_000, i));
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("connections: none"), "{said}");
+    let observed = tuning_observed(&out);
+    assert_eq!(observed["patched_files"], 60, "{observed}");
+    assert_eq!(observed["streamed_patches"], 0, "{observed}");
+}
+
 /// Why a file cannot be created is said with these options too.
 #[cfg(debug_assertions)]
 #[test]
