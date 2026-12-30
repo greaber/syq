@@ -22,7 +22,7 @@ use crate::proto::{
 use std::collections::HashMap;
 
 /// The most files that one worker would send over the control connection.
-const FILES: usize = CONTROL_COPY_FILES;
+const FILES: usize = STARTUP_BATCH_FILES;
 /// About what a file and a directory take besides contents and name.
 const FILE_BYTES: usize = 64;
 const DIRECTORY_BYTES: usize = 16;

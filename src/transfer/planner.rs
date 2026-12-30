@@ -1193,7 +1193,7 @@ impl Planner<'_> {
         }
         let control = self.dst.0.take().expect("planning owns the control");
         opts.ssh_channels
-            .lend_control(CONTROL_WORKER, false, control, None);
+            .lend_control(CONTROL_WORKER, false, control, None, false);
         Some(idx)
     }
 
@@ -1223,8 +1223,10 @@ impl Planner<'_> {
             &mut *self.dst.0
         };
         let control = control.take().expect("planning owns the control");
+        // A receiver needs it for the last metadata, and it holds unfinished files.
+        let may_be_lost = opts.src_remote && !opts.hardlinks && !opts.removes_sources();
         opts.ssh_channels
-            .lend_control(0, opts.src_remote, control, closing);
+            .lend_control(0, opts.src_remote, control, closing, may_be_lost);
         true
     }
 
@@ -1314,7 +1316,7 @@ impl Planner<'_> {
                 &mut *self.dst.0
             };
             *control = lent.conn.lock().unwrap().take();
-            if control.is_none() {
+            if control.is_none() && !lent.may_be_lost {
                 self.sched.abort();
             }
         }

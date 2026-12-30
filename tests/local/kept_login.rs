@@ -486,8 +486,8 @@ fn an_installed_helper_waits_for_the_next_command() {
 #[test]
 fn sessions_that_wait_make_room_for_a_command_that_needs_several() {
     let server = Server::new();
-    for i in 0..400 {
-        write(&server.t.path(&format!("many/{i}")), &prng(3000, i));
+    for i in 0..2100 {
+        write(&server.t.path(&format!("many/{i}")), &prng(500, i));
     }
     copy_keeping_sessions(&server, "first", "60", &[]);
     wait_for_more_sessions(&server, 0);
