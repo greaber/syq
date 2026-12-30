@@ -270,8 +270,9 @@ pub(super) mod tests {
                 congestion_control,
                 remote_congestion_control: None,
                 probe: std::thread::spawn(move || probed),
-                blocked: Default::default(),
+                data_port: Default::default(),
                 usual_wait: WAIT,
+                answers_by: std::time::Instant::now(),
                 _lookup: None,
             })
             .unwrap();

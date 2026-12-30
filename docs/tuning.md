@@ -241,10 +241,18 @@ history off, set `SYQ_TUNING_CACHE` to an empty value.
 With automatic tuning, a small copy between two machines usually opens no
 further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
-Small means up to 128 files, of which up to 16 replace existing ones, with a
-few hundred KiB of data at most, and less when uploading over TCP. Copies from
-a network filesystem keep their workers, since each file can take a while
-there, and so do copies to one on Linux.
+What counts as small depends on how the data would travel otherwise:
+
+| Route | Files | Data |
+|---|---|---|
+| TCP to a nearby server | 512 | 2 MiB |
+| UDP, or TCP to a distant server | 128 | 256 KiB for a download, 128 KiB for an upload |
+| SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
+| Not known yet | 2,048 | 4 MiB |
+
+The limits are lower when the copy replaces existing files, and for downloads
+with some options. Copies from a network filesystem keep their workers, since
+each file can take a while there, and so do copies to one on Linux.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer

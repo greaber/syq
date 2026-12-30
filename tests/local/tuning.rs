@@ -3732,10 +3732,14 @@ fn remote_network_destinations_start_within_the_ssh_limit() {
             .unwrap();
         assert_output_ok(&output);
         assert_same_tree(&t.path("small"), &t.path("remote"));
-        // At most the SSH starting count, 8, either way.
-        let (workers, flagged) = started_workers(&t.path("history.sqlite"));
-        assert_eq!(flagged, network);
-        assert_eq!(workers, if network { 8 } else { 1 });
+        if network {
+            // At most the SSH starting count.
+            assert_eq!(started_workers(&t.path("history.sqlite")), (8, true));
+        } else {
+            // One worker on the control connection does.
+            let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+            assert_eq!(logins.lines().count(), 1, "{logins}");
+        }
     }
 }
 

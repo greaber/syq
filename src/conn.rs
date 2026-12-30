@@ -30,7 +30,7 @@ mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
-mod blocked_port;
+mod data_port;
 mod kept_login;
 mod mark;
 mod opening;
@@ -43,6 +43,7 @@ mod ssh_multiplexer;
 mod tcp_socket;
 mod tested;
 mod udp;
+pub(crate) use udp::LONG_ROUND_TRIP;
 mod udp_or_tcp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
@@ -3226,7 +3227,7 @@ impl RequestedTcpListener {
 enum TcpListenReply {
     Pending(PendingReply),
     /// Named destinations set up their reverse listener at once.
-    Reverse(PendingTcpSetup),
+    Reverse(Box<PendingTcpSetup>),
 }
 
 /// TCP listener state whose route probes are running in the background.
@@ -3245,9 +3246,11 @@ pub(crate) struct PendingTcpSetup {
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
     /// Told what the probes found.
-    blocked: blocked_port::BlockedPort,
+    data_port: data_port::DataPort,
     /// How long they would wait if it knew nothing.
     usual_wait: std::time::Duration,
+    /// When an answer has usually come.
+    answers_by: std::time::Instant,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -3273,6 +3276,51 @@ impl PendingTcpSetup {
     /// Whether `finish_tcp_setup` would return without waiting for answers.
     pub(crate) fn is_settled(&self) -> bool {
         self.probe.is_finished()
+    }
+
+    /// Whether the server is likely to answer, as it did before.
+    pub(crate) fn may_answer(&self) -> bool {
+        self.data_port.may_answer()
+    }
+
+    /// Whether it did not answer lately.
+    pub(crate) fn is_blocked(&self) -> bool {
+        self.data_port.is_blocked()
+    }
+
+    /// Wait until `finish_tcp_setup` would not, but no longer than an answer usually
+    /// takes.
+    pub(crate) fn await_soon(&self) {
+        loop {
+            let left = self
+                .answers_by
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || self.is_settled() {
+                return;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_micros(500)));
+        }
+    }
+
+    /// The copy has gone over SSH without waiting for an answer. Remember what is
+    /// known by now for the next one.
+    pub(crate) fn remember(self) {
+        if !self.is_settled() {
+            return;
+        }
+        let Ok(Ok(routes)) = self.probe.join() else {
+            return;
+        };
+        if routes.udp.is_some()
+            || routes
+                .candidates
+                .iter()
+                .any(|it| it.reachable == Some(true))
+        {
+            self.data_port.answered();
+        } else if routes.unanswered_after.is_some() && !self.data_port.is_blocked() {
+            self.data_port.did_not_answer();
+        }
     }
 }
 
@@ -4963,11 +5011,11 @@ impl RemoteSpec {
                 key: None,
                 token: Vec::new(),
                 congestion_control: None,
-                reply: TcpListenReply::Reverse(self.begin_reverse_tcp_setup(
+                reply: TcpListenReply::Reverse(Box::new(self.begin_reverse_tcp_setup(
                     ports,
                     congestion_control,
                     pacing,
-                )?),
+                )?)),
                 sent: std::time::Instant::now(),
                 udp: None,
             });
@@ -5023,7 +5071,7 @@ impl RemoteSpec {
             udp,
         } = requested;
         let reply = match reply {
-            TcpListenReply::Reverse(pending) => return Ok(pending),
+            TcpListenReply::Reverse(pending) => return Ok(*pending),
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
@@ -5045,14 +5093,14 @@ impl RemoteSpec {
             },
         };
         validate_advertised_tcp_port(port, ports)?;
-        let blocked = if self.local_process {
+        let data_port = if self.local_process {
             Default::default()
         } else {
             let addresses = advertised.iter().map(|(address, _)| address.as_str());
-            blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
+            data_port::DataPort::look_up(&self.host, self.port, ports, addresses)
         };
         let usual_wait = self.route_probe_wait(Some(round_trip));
-        let wait = blocked.wait(Some(round_trip), usual_wait);
+        let wait = data_port.wait(Some(round_trip), usual_wait);
         // A shorter wait has no time for that.
         let again = wait == usual_wait;
         let spec = self.clone();
@@ -5113,8 +5161,9 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
-            blocked,
+            data_port,
             usual_wait,
+            answers_by: std::time::Instant::now() + data_port::answer_time(round_trip),
             _lookup: Some(lookup),
         })
     }
@@ -5210,8 +5259,9 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
-            blocked,
+            data_port,
             usual_wait,
+            answers_by: _,
             _lookup,
         } = pending;
         let ProbedRoutes {
@@ -5244,15 +5294,15 @@ impl RemoteSpec {
                 slow_udp,
             };
             match unanswered_after {
-                Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
+                Some(_) if !data_port.is_blocked() => data_port.did_not_answer(),
                 Some(waited) if waited < usual_wait => {
-                    await_late_answer(blocked, candidates, port, usual_wait, tried_udp);
+                    await_late_answer(data_port, candidates, port, usual_wait, tried_udp);
                 }
                 _ => {}
             }
             return Err(no_route.into());
         }
-        blocked.answered();
+        data_port.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -5950,7 +6000,7 @@ fn signal_udp(
 /// so that the next copy waits for it. More than that copy's `usual` wait would
 /// be of no use.
 fn await_late_answer(
-    blocked: blocked_port::BlockedPort,
+    data_port: data_port::DataPort,
     candidates: Vec<TcpCandidate>,
     port: u16,
     usual: std::time::Duration,
@@ -5959,23 +6009,23 @@ fn await_late_answer(
     // Each on its own, since the copy may end before the last one. That leaves
     // nothing behind.
     if let Some(udp) = udp {
-        let blocked = blocked.clone();
+        let data_port = data_port.clone();
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
                 if udp.comes_within(usual) {
-                    blocked.answered();
+                    data_port.answered();
                 }
             });
     }
     for candidate in candidates {
-        let blocked = blocked.clone();
+        let data_port = data_port.clone();
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
                 let answers = probe_candidates(vec![candidate], port, usual, true, None);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
-                    blocked.answered();
+                    data_port.answered();
                 }
             });
     }

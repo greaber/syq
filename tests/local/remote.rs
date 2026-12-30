@@ -2357,9 +2357,9 @@ exec /bin/sh -c "$1"
 #[cfg(debug_assertions)]
 #[test]
 fn updates_leave_no_ssh_login_unauthenticated() {
-    // Eight files of 64 KiB are the largest small update.
+    // Eight files of 2 MiB are the most that goes over the control connection.
     const SMALL: usize = 64 << 10;
-    const LARGE: usize = 1 << 20;
+    const LARGE: usize = 2 << 20;
     const HUGE: usize = 4 << 20;
     let automatic = "--resource-limits=workers=4";
     let fixed = "--performance-tuning=workers=4";
@@ -2372,11 +2372,11 @@ fn updates_leave_no_ssh_login_unauthenticated() {
         ("60", SMALL, fixed, false, "", false),
         ("1", LARGE, automatic, false, "", false),
         ("1", LARGE, automatic, true, "--delete", false),
+        ("60", LARGE, automatic, false, "", false),
         // These still log workers in separately.
         ("1", HUGE, automatic, false, "", true),
-        ("60", SMALL + 1, automatic, false, "", true),
-        ("2", LARGE, automatic, false, "", true),
-        ("60", LARGE, automatic, true, "--delete", true),
+        ("60", LARGE + 1, automatic, false, "", true),
+        ("60", LARGE + 1, automatic, true, "--delete", true),
         ("1", LARGE, fixed, false, "", true),
     ];
     for case in cases {
@@ -2875,7 +2875,7 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     // Too large for one worker on the control connection.
-    let contents = prng(160 << 10, 1616);
+    let contents = prng(5 << 20, 1616);
     write(&t.path("src"), &contents);
     let remote = format!("127.0.0.1:{}", t.s("dst"));
 
@@ -3076,21 +3076,21 @@ fn small_plan_copy(t: &Tmp, ssh: &Path, pull: bool) -> Command {
 fn a_small_plan_is_copied_on_the_control_connection() {
     // (pull, bytes per file, files, whether the control carries them)
     for (pull, size, files, on_control) in [
-        (false, 32 << 10, 8, true),
-        (false, 33 << 10, 8, false),
-        (true, 64 << 10, 8, true),
-        (true, 65 << 10, 8, false),
-        (false, 100, 128, true),
-        (false, 100, 129, false),
-        (true, 100, 129, false),
-        (false, 100, 16, true),
-        (true, 100, 17, true),
-        (true, 100, 18, true),
+        (false, 2 << 20, 8, true),
+        (false, (2 << 20) + 1, 8, false),
+        (true, 2 << 20, 8, true),
+        (true, (2 << 20) + 1, 8, false),
+        (false, 100, 2048, true),
+        (false, 100, 2049, false),
+        (true, 100, 2049, false),
+        (false, 100, 65, true),
+        (true, 100, 71, true),
+        (true, 100, 72, true),
     ] {
         // Into a new directory, beside other files, or over most of them.
         for (existing, update) in [(false, false), (true, false), (true, true)] {
-            // More replacements keep several workers.
-            let on_control = on_control && (!update || files <= 17);
+            // More replacements keep several workers, unless the server is far.
+            let on_control = on_control && (!update || files <= 71);
             let context = format!(
                 "pull={pull} {files} files of {size}, existing={existing}, update={update}"
             );
@@ -3112,7 +3112,11 @@ fn a_small_plan_is_copied_on_the_control_connection() {
                     set_mtime(&t.path(&format!("dst/d{}/f{i}", i % 3)), 1);
                 }
             }
-            let out = small_plan_copy(&t, &ssh, pull).run().unwrap();
+            // A busy machine can seem to be far from itself.
+            let out = small_plan_copy(&t, &ssh, pull)
+                .env("SYQ_TEST_SSH_SETUP_MS", "1")
+                .run()
+                .unwrap();
             assert_output_ok(&out);
             for i in 0..files {
                 assert_eq!(
@@ -3317,8 +3321,7 @@ fn a_small_plan_needs_no_tcp_workers() {
 fn a_small_copy_does_not_wait_for_a_data_route() {
     for (pull, several) in [(false, false), (false, true), (true, false), (true, true)] {
         // The larger ones would use TCP if it can be reached.
-        let most = if pull { 128 << 10 } else { 64 << 10 };
-        for (size, waits) in [(0, false), (most, false), (most + 1024, true)] {
+        for (size, waits) in [(0, false), (1 << 20, false), (3 << 20, true)] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
             let context = format!("pull={pull} several={several} size={size}");
@@ -3404,11 +3407,94 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
     }
 }
 
+/// A copy that TCP would bring sooner waits for the server's data port if that answered
+/// before. Otherwise it does so only for as long as an answer usually takes.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_waits_for_a_data_route_that_answered_before() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let copy = |size: usize, name: &str| {
+        write(&t.path(&format!("{name}/file")), &prng(size, 5));
+        let mut command = compat_command();
+        command
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            // A busy machine can seem to be far from itself.
+            .args(["--syq-no-udp", "-a", "--stats", "--no-progress"])
+            .arg(format!("{}/", t.s(name)))
+            .arg(format!("127.0.0.1:{}/", t.s(&format!("{name}-copy"))))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            // The server advertises the same address each time (`UNANSWERED_TCP`).
+            .envs(UNANSWERED_TCP.into_iter().take(1))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    // Between what goes over the control connection on any route, and what does so
+    // if nothing is known.
+    let middle = 3 << 20;
+    let (ready, proceed) = (t.path("probing"), t.path("answer"));
+    let held = |name: &str| {
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(&proceed);
+        copy(middle, name)
+            .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
+            .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
+            .start()
+            .unwrap()
+    };
+    let used_tcp = |out: &Output| {
+        assert_output_ok(out);
+        String::from_utf8_lossy(&out.stdout).contains("tcp retransmissions (loss signal):")
+    };
+    let marks =
+        |kind: &str| fs::read_dir(t.path(&format!("cache/syq/{kind}"))).map_or(0, Iterator::count);
+    let goes_at_once = |name: &str| {
+        let out = wait_for_child_output(held(name), std::time::Duration::from_secs(20));
+        assert!(!used_tcp(&out), "{name}: {out:?}");
+    };
+    goes_at_once("unknown");
+    assert_eq!((marks("data-port"), marks("no-tcp")), (0, 0));
+
+    let large = 5 << 20;
+    assert!(used_tcp(&copy(large, "answered").run().unwrap()));
+    assert_eq!((marks("data-port"), marks("no-tcp")), (1, 0));
+    let mut child = held("waits");
+    wait_for_confinement_marker(&mut child, &ready, "the route probe");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none());
+    release_confinement_barrier(&proceed);
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(20));
+    assert!(used_tcp(&out), "{out:?}");
+
+    let out = copy(large, "unanswered")
+        .envs(UNANSWERED_TCP)
+        .run()
+        .unwrap();
+    assert!(!used_tcp(&out), "{out:?}");
+    assert_eq!((marks("data-port"), marks("no-tcp")), (0, 1));
+    goes_at_once("blocked");
+    // A copy that does not wait for an answer notices it, if that comes in time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while marks("data-port") == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        assert_output_ok(&copy(middle, "next").run().unwrap());
+    }
+    assert_eq!(marks("no-tcp"), 0);
+}
+
 /// A copy that would have used TCP says once that it could not.
 #[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
-    for (size, reported) in [(100, 0), (160 << 10, 1)] {
+    for (size, reported) in [(100, 0), (5 << 20, 1)] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         write(&t.path("src/file"), &prng(size, 5));
@@ -3448,7 +3534,8 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
 fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    write(&t.path("src/file"), &prng(160 << 10, 5));
+    // A smaller one would not wait at all.
+    write(&t.path("src/file"), &prng(17 << 20, 5));
     let copy = |name: &str| {
         let out = compat_command()
             .arg("-e")
@@ -4100,7 +4187,13 @@ fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
             "--performance-tuning=workers=1",
             false,
         ),
-        ("patch-end", 3 << 20, "--resource-limits=workers=1", true),
+        // With a bandwidth limit, no worker takes the control connection.
+        (
+            "patch-end",
+            3 << 20,
+            "--resource-limits=workers=1,bandwidth=10G",
+            true,
+        ),
     ] {
         let t = Tmp::new();
         let rsh = t.path("rsh");

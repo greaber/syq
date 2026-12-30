@@ -267,58 +267,120 @@ const NEARBY_UPDATE_BYTES: u64 = 24 << 20;
 /// An update this small shares one login on any link and with any options.
 const SMALL_UPDATE_BYTES: u64 = 512 << 10;
 
-/// The most that one worker copies over the control connection instead of
-/// opening a session of its own, which takes three round trips and starts
-/// processes on both machines.
-const CONTROL_COPY_FILES: usize = STARTUP_BATCH_FILES;
+/// What the data of a copy can go over, as far as that is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DataRoute {
+    /// Only SSH, or the server's data port did not answer the last copy.
+    Ssh,
+    /// Nobody knows yet whether that port answers.
+    Unknown,
+    /// Probably TCP, to a server that is nearer than `LONG_ROUND_TRIP`.
+    Near,
+    /// Probably UDP. Or TCP, where the user or the network rules that out.
+    Far,
+}
 
-/// The most of them that can replace files. New small files would have had
-/// one worker anyway, but these up to eight, which matters once each file
-/// waits for storage.
-const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
+/// How much one worker copies over the control connection, instead of opening a
+/// session of its own. Over SSH that takes three round trips and starts processes on
+/// both machines. And before that, a copy has to wait for an answer from the server's
+/// data port, or longer if none comes.
+#[derive(Clone, Copy)]
+struct ControlLimits {
+    files: usize,
+    /// How many of them can replace files. New small files would have had one worker
+    /// anyway, but these several, which matters once each file waits for storage.
+    replaced: usize,
+    /// How much file data, if all of it is new, and if some replaces files.
+    new_bytes: u64,
+    replacing_bytes: u64,
+    /// How long to wait for the plan before other workers connect. Connecting takes
+    /// longer than that, with the processes that a login starts. And even on a local
+    /// network, planning takes some milliseconds.
+    patience: std::time::Duration,
+}
 
-/// How much file data that worker may copy. A new TCP stream takes several
-/// round trips to carry more, and at some size other workers save as many.
-/// Measured at 60 ms, that was at about 512 KiB sent over the shared login, and
-/// more than that received over it. Over TCP or UDP, where each worker has a
-/// stream of its own, 128 KiB sent took from one to three round trips less this
-/// way at 1 and 5 ms, and as many from 20 to 200 ms, and 256 KiB one more. Where
-/// files are replaced, several workers save more time if the storage is slow.
-/// One worker receives new files this small in one batch even over TCP, whose
-/// new stream only delays them: from 0.3 to 120 ms, 256 KiB came sooner over
-/// the login, and 512 KiB sometimes later. So did an update of 256 KiB, which
-/// over TCP starts up to sixteen workers.
-///
-/// Copies with some options wait for the route for data first unless they take less
-/// than what three round trips bring over the login: UDP is faster then.
-fn control_copy_bytes(opts: &Opts, tcp: bool, replaces: bool) -> u64 {
-    let waits = opts.inplace || opts.sparse || opts.hardlinks || opts.source_removals.is_some();
+impl ControlLimits {
+    /// Measured with real `ssh` over emulated lines of 0.3 to 250 ms:
+    ///
+    /// - Over SSH, 16 MiB took from a quarter to two thirds less time than with several
+    ///   logins, in up to 1,500 files, and 32 MiB as long. One login holds 2 MiB on the
+    ///   way. Several workers read slow storage faster. So let no more files be compared
+    ///   than could wait a millisecond each for as long as the logins would take.
+    /// - Where a faster way may turn up, do not go as far.
+    /// - Over TCP to a near server, up to 2 MiB came sooner.
+    /// - Over UDP, 128 KiB sent took as many round trips this way, and 256 KiB one more.
+    ///   One worker receives new files this small in one batch, whose new stream only
+    ///   delays them: 256 KiB came sooner over the login, and 512 KiB sometimes later.
+    fn new(opts: &Opts, route: DataRoute, round_trip: Option<std::time::Duration>) -> Self {
+        let (new_bytes, replacing_bytes) = match (route, opts.src_remote) {
+            (DataRoute::Ssh, _) => (16 << 20, 16 << 20),
+            (DataRoute::Unknown, _) => (4 << 20, 4 << 20),
+            (DataRoute::Near, _) => (2 << 20, 2 << 20),
+            (DataRoute::Far, false) => (128 << 10, 32 << 10),
+            // Copies with some options wait for the route unless they take less than
+            // what three round trips bring over the login: UDP is faster then.
+            (DataRoute::Far, true) if waits_for_route(opts) => (48 << 10, 48 << 10),
+            (DataRoute::Far, true) => (256 << 10, 256 << 10),
+        };
+        let round_trip = round_trip.unwrap_or_default();
+        let (files, replaced, patience) = match route {
+            DataRoute::Ssh | DataRoute::Unknown => {
+                let logins = 6 * round_trip.as_millis() as usize;
+                (2048, (64 + logins).min(2048), 100)
+            }
+            DataRoute::Near => (512, 2 * tune::START_SSH, 10),
+            DataRoute::Far => (STARTUP_BATCH_FILES, 2 * tune::START_SSH, 10),
+        };
+        Self {
+            files,
+            replaced,
+            new_bytes,
+            replacing_bytes,
+            patience: 2 * round_trip + std::time::Duration::from_millis(patience),
+        }
+    }
+
+    fn bytes(&self, replaces: bool) -> u64 {
+        match replaces {
+            true => self.replacing_bytes,
+            false => self.new_bytes,
+        }
+    }
+
+    /// Whether that suits these jobs, each small enough for a batch (`batch_limit`).
+    fn suit(&self, jobs: &crate::sched::Jobs, batch_limit: u64, opts: &Opts) -> bool {
+        // Look at each only where there are few.
+        if jobs.len() > self.files {
+            return false;
+        }
+        // What the receiver has already takes no more time.
+        let (done, left): (Vec<_>, Vec<_>) =
+            (0..jobs.len()).partition(|&idx| opts.done_ahead.has_job(&jobs[idx]));
+        let done: u64 = done.iter().map(|&idx| jobs[idx].entry.size).sum();
+        let bytes = jobs.planned_size().1.saturating_sub(done);
+        let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
+        let replaced = replaced.count();
+        replaced <= self.replaced
+            && bytes <= self.bytes(replaced > 0)
+            && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
+    }
+}
+
+fn waits_for_route(opts: &Opts) -> bool {
+    opts.inplace || opts.sparse || opts.hardlinks || opts.source_removals.is_some()
+}
+
+/// How much file data goes along with the first request, or comes with its reply, if
+/// it is probably needed. No more than one worker would copy over that connection,
+/// whatever the route for data will be. `tcp` is whether there can be another one.
+fn bytes_ahead(opts: &Opts, tcp: bool, replaces: bool) -> u64 {
     match (tcp, opts.src_remote) {
-        (true, true) if waits => 48 << 10,
+        (true, true) if waits_for_route(opts) => 48 << 10,
         (true, false) if replaces => 32 << 10,
         (true, false) => 128 << 10,
         (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
     }
-}
-
-/// Whether one worker on the control connection suits these jobs, each small
-/// enough for a batch (`batch_limit`).
-fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, opts: &Opts, tcp: bool) -> bool {
-    // Look at each only where there are few.
-    if jobs.len() > CONTROL_COPY_FILES {
-        return false;
-    }
-    // What the receiver has already takes no more time.
-    let (done, left): (Vec<_>, Vec<_>) =
-        (0..jobs.len()).partition(|&idx| opts.done_ahead.has_job(&jobs[idx]));
-    let done: u64 = done.iter().map(|&idx| jobs[idx].entry.size).sum();
-    let bytes = jobs.planned_size().1.saturating_sub(done);
-    let replaced = left.iter().filter(|&&idx| jobs.destination(idx).is_some());
-    let replaced = replaced.count();
-    replaced <= CONTROL_COPY_REPLACEMENTS
-        && bytes <= control_copy_bytes(opts, tcp, replaced > 0)
-        && left.iter().all(|&idx| jobs[idx].entry.size <= batch_limit)
 }
 
 /// Whether a source's filesystem may be a network one, where each file takes a
@@ -5367,7 +5429,7 @@ fn run_transfer(
                 requested("scan")?;
                 // What one worker would receive over this connection anyway.
                 // Larger files are not copied in a batch.
-                let bytes = control_copy_bytes(&opts, tcp_ports.is_some(), false)
+                let bytes = bytes_ahead(&opts, tcp_ports.is_some(), false)
                     .min(fast_file_size_limit(&opts, None));
                 let contents = if contents_ahead {
                     let last = last_listing.as_ref();
@@ -5791,7 +5853,7 @@ fn run_transfer(
         let offer = sends_ahead.then(|| ahead::Offer {
             opts: &opts,
             since: last,
-            bytes: control_copy_bytes(&opts, use_tcp, !is_new),
+            bytes: bytes_ahead(&opts, use_tcp, !is_new),
             is_new,
             new_target: is_new && exact && is_directory(&roots[0]),
             prunes: opts.delete.then_some(match opts.delete_excluded {
@@ -7194,7 +7256,7 @@ fn run_transfer(
     // answer, as behind a firewall that admits only SSH, would hold it up for
     // much longer than the whole copy takes. Planning goes on without the
     // route, unless that is known by now, for as long as the plan would go
-    // over the control connection on any route.
+    // over the control connection on the one that is likely.
     // -vv waits, since it reports the route.
     let small_before_route = may_copy_on_control
         && routes_pending
@@ -7212,6 +7274,21 @@ fn run_transfer(
         transport_setup.set(Some(finish_transport_setup()?));
     }
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
+    // The route for data if the server's data port answers, and by what is known now.
+    let route_with_answer = match round_trip {
+        Some(time) if time < crate::conn::LONG_ROUND_TRIP => DataRoute::Near,
+        _ => DataRoute::Far,
+    };
+    let likely_route = || {
+        let pending = pending_tcp_setups.borrow();
+        match transport_setup.get() {
+            Some((false, _)) => DataRoute::Ssh,
+            None if pending.iter().any(|it| it.1.is_blocked()) => DataRoute::Ssh,
+            None if !pending.iter().all(|it| it.1.may_answer()) => DataRoute::Unknown,
+            _ => route_with_answer,
+        }
+    };
+    let control_limits = || ControlLimits::new(&opts, likely_route(), round_trip);
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
     let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
     // Settle the route while planning waits.
@@ -7224,15 +7301,11 @@ fn run_transfer(
     // While planning can still turn out that small, workers wait for it a
     // little: connecting takes longer than the rest of most small plans.
     if may_copy_on_control {
+        let limits = control_limits();
         sched.hold_early_connections(
-            // Even on a local network, planning takes some milliseconds and
-            // starting a session's processes takes more.
-            2 * round_trip.unwrap_or_default() + std::time::Duration::from_millis(10),
-            CONTROL_COPY_FILES,
-            (
-                control_copy_bytes(&opts, uses_tcp(), false),
-                control_copy_bytes(&opts, uses_tcp(), true),
-            ),
+            limits.patience,
+            limits.files,
+            (limits.new_bytes, limits.replacing_bytes),
         );
     }
     let workers_started = std::cell::Cell::new(false);
@@ -7387,10 +7460,10 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            let exceeds = |replaces| planned > control_copy_bytes(&opts, true, replaces);
-            exceeds(false)
+            let limits = control_limits();
+            planned > limits.new_bytes
                 || sched.outgrew_control()
-                || (exceeds(true) && {
+                || (planned > limits.replacing_bytes && {
                     let jobs = sched.jobs.lock().unwrap();
                     (0..jobs.len()).any(|idx| jobs.destination(idx).is_some())
                 })
@@ -7473,6 +7546,12 @@ fn run_transfer(
         // An explicit count above the files queued so far waits for the
         // complete count, which can limit a small-file tree to a worker per file.
         let start = sched.streaming_start_files(STREAMING_START_FILES);
+        // So does one that may still go over the control connection.
+        let start = if may_copy_on_control && !sched.outgrew_control() {
+            start.max(control_limits().files + 1)
+        } else {
+            start
+        };
         if queued != 0 && (files >= start || early) && (autotune || streaming_connections <= files)
         {
             let batch_update = streaming_replacement.get() && all_batched;
@@ -7812,19 +7891,39 @@ fn run_transfer(
         scan_err.get_or_insert(error);
     }
     // A copy that failed sends nothing. One that goes over the control
-    // connection does so on any route, even if an answer has arrived.
+    // connection does so even if an answer arrives now.
     let needs_no_route = |st: &Planner<'_>, scan_err: &Option<anyhow::Error>| {
-        scan_err.is_some() || st.collision || {
-            let jobs = sched.jobs.lock().unwrap();
-            jobs.is_empty()
-                || (suits_control_copy(&jobs, streaming_batch_limit, &opts, true)
-                    && st.can_lend_small_copy_control())
+        if scan_err.is_some() || st.collision {
+            return true;
         }
+        let suits = |route| {
+            let jobs = sched.jobs.lock().unwrap();
+            let limits = ControlLimits::new(&opts, route, round_trip);
+            jobs.is_empty()
+                || limits.suit(&jobs, streaming_batch_limit, &opts)
+                    && st.can_lend_small_copy_control()
+        };
+        let pending = pending_tcp_setups.borrow();
+        let is_known = || pending.iter().all(|it| it.1.is_settled());
+        let likely = likely_route();
+        if is_known() || !suits(likely) {
+            return false;
+        }
+        if likely == DataRoute::Unknown && !suits(route_with_answer) {
+            // An answer that comes soon is worth waiting for.
+            pending.iter().for_each(|it| it.1.await_soon());
+            return !is_known();
+        }
+        true
     };
     // What a buffered plan sends shows only once it is replayed.
     let may_need_none = || defer_destination_mutations || needs_no_route(&st, &scan_err);
     if transport_setup.get().is_none() && !(small_before_route && may_need_none()) {
         settle_route()?;
+        if uses_tcp() && !workers_started.get() && !sched.jobs.lock().unwrap().is_empty() {
+            sched.open_early_connections();
+            start_early_workers();
+        }
     }
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
     // The most workers to start for a complete plan.
@@ -8031,12 +8130,7 @@ fn run_transfer(
                         sched.set_batch_start(0);
                     }
                     let (files, bytes) = jobs.planned_size();
-                    let suits_control = suits_control_copy(
-                        &jobs,
-                        streaming_batch_limit,
-                        &opts,
-                        all_remote_endpoints_use_tcp,
-                    );
+                    let suits_control = control_limits().suit(&jobs, streaming_batch_limit, &opts);
                     (share, suits_control, files, bytes)
                 };
                 let lent = may_copy_on_control
@@ -8288,6 +8382,9 @@ fn run_transfer(
 
     st.recover_control(&mut src_ctl);
     progress.finish_transfer();
+    for (_, pending) in pending_tcp_setups.take() {
+        pending.remember();
+    }
     let finalization = progress.clock.finalization.begin();
     #[cfg(debug_assertions)]
     crate::fsops::test_race_barrier(

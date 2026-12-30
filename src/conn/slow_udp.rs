@@ -4,7 +4,7 @@
 //! TCP or SSH, but only after some slow seconds. So within a day, copies that go the
 //! same way between the same network and the same server leave UDP out from the start.
 
-use super::mark::Mark;
+use super::mark::{Mark, DAY};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
@@ -55,7 +55,7 @@ impl SlowUdp {
         };
         let server = format!("{label}\n{ports:?}\n{addresses:?}\n{client}\n{way:?}");
         Self {
-            mark: Mark::look_up(cache, "slow-udp", &server),
+            mark: Mark::look_up(cache, "slow-udp", &server, DAY),
         }
     }
 

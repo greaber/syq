@@ -225,8 +225,9 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control: effective,
             probe,
-            blocked: Default::default(),
+            data_port: Default::default(),
             usual_wait: wait,
+            answers_by: std::time::Instant::now(),
             _lookup: None,
         })
     }

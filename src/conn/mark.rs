@@ -1,4 +1,4 @@
-//! Something that copies remember about a server for a day.
+//! Something that copies remember about a server for a while.
 //!
 //! It is an empty file for each server in the cache directory. A copy works
 //! without it.
@@ -11,8 +11,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a server is remembered.
-pub(super) const REMEMBERED: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What is remembered about one server, if it is.
 #[derive(Clone, Debug, Default)]
@@ -25,8 +24,9 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    /// The one of this `kind` for what `server` says, in the user's `cache`.
-    pub(super) fn look_up(cache: &Path, kind: &str, server: &str) -> Self {
+    /// The one of this `kind` for what `server` says, in the user's `cache`. It counts
+    /// for this long.
+    pub(super) fn look_up(cache: &Path, kind: &str, server: &str, time: Duration) -> Self {
         use sha2::{Digest, Sha256};
         let name: String = Sha256::digest(server.as_bytes())[..16]
             .iter()
@@ -36,7 +36,7 @@ impl Mark {
         let exists = open_directory(&path, false).is_some() && path.symlink_metadata().is_ok();
         Self {
             exists,
-            counts: exists && is_recent(&path),
+            counts: exists && is_recent(&path, time),
             path: Some(path),
         }
     }
@@ -89,9 +89,9 @@ fn write_mark(directory: &File, name: &OsStr) -> std::io::Result<bool> {
     crate::state_file::write_atomic_at(directory, name, b"", 0o600, publish, durability)
 }
 
-fn is_recent(mark: &Path) -> bool {
+fn is_recent(mark: &Path, time: Duration) -> bool {
     std::fs::symlink_metadata(mark)
         .and_then(|mark| mark.modified())
         // A mark from the future was made before the clock was set back.
-        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age < REMEMBERED))
+        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age < time))
 }

@@ -22,7 +22,8 @@ use syq_proto::udp;
 
 /// The shortest round trip that UDP is used for. On shorter ones TCP recovers
 /// from loss quickly, and takes less CPU time.
-const LONG_ROUND_TRIP: Duration = Duration::from_millis(8);
+/// From this on, a copy uses UDP if it can.
+pub(crate) const LONG_ROUND_TRIP: Duration = Duration::from_millis(8);
 /// How long a new connection may take to be answered.
 pub(super) const HELLO_WAIT: Duration = Duration::from_secs(5);
 
@@ -1606,12 +1607,12 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_port_is_remembered_until_udp_answers() {
+    fn a_data_port_is_remembered_until_udp_answers() {
         let cache = crate::test_support::tempdir().unwrap();
         let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
         let look_up = || {
             let addresses = ["127.0.0.1"].into_iter();
-            blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+            data_port::DataPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
         };
         // If data goes over SSH, whether the copy says that UDP did not work.
         let finish = |probed: ProbedRoutes| {
@@ -1624,8 +1625,9 @@ mod tests {
                 congestion_control: None,
                 remote_congestion_control: None,
                 probe: std::thread::spawn(move || Ok(probed)),
-                blocked: look_up(),
+                data_port: look_up(),
                 usual_wait: TCP_PROBE_CEILING,
+                answers_by: std::time::Instant::now(),
                 _lookup: None,
             };
             let error = spec.finish_tcp_setup(pending).err()?;
@@ -1642,18 +1644,18 @@ mod tests {
             ..probed
         };
         assert_eq!(finish(probed), Some(true));
-        assert!(look_up().is_remembered());
+        assert!(look_up().is_blocked());
         // This copy goes over SSH, but the next one waits for an answer.
         server.answer();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while look_up().is_remembered() {
+        while look_up().is_blocked() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
 
         look_up().did_not_answer();
         assert_eq!(finish(server.answered(None)), None);
-        assert!(!look_up().is_remembered());
+        assert!(!look_up().is_blocked());
         // Nobody needs an answer from a server that is too near.
         let probed = || server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
         assert!(!probed().tried_udp.unwrap().comes_within(HELLO_WAIT));
