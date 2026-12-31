@@ -106,32 +106,49 @@ async fn readable_headers_survive_metadata_replacement() {
     }
 }
 
-/// The first half of an object that holds "database", with the checksum of the
-/// whole object.
+/// Answers with `range` of an object that holds "database", and the checksum of
+/// the whole object.
 #[derive(Debug, Clone)]
-struct HalfAnObject {
+struct RangeOfAnObject {
     google: bool,
+    range: &'static str,
+    body: &'static str,
 }
 
-impl HttpConnector for HalfAnObject {
+impl HttpConnector for RangeOfAnObject {
     fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
         let mut response = http::Response::builder()
             .status(206)
-            .header("content-length", "4")
-            .header("content-range", "bytes 0-3/8")
+            .header("content-length", self.body.len())
+            .header("content-range", self.range)
             .header("etag", "\"fixture\"")
             .header("x-amz-checksum-crc32c", "5za2Bw==");
         if self.google {
             response = response.header("x-goog-hash", "crc32c=5za2Bw==");
         }
-        let response = response.body(SdkBody::from("data")).unwrap();
+        let response = response.body(SdkBody::from(self.body)).unwrap();
         HttpConnectorFuture::ready(Ok(HttpResponse::try_from(response).unwrap()))
     }
 }
 
 #[tokio::test]
 async fn google_sends_the_checksum_of_the_object_with_a_range() {
-    for google in [true, false] {
+    const WHOLE: &str = "bytes 0-7/8";
+    for (google, range, body, accepted) in [
+        (true, "bytes 0-3/8", "data", true),
+        (true, "bytes 4-7/8", "base", true),
+        // What another service sends with a range has to match it.
+        (false, "bytes 0-3/8", "data", false),
+        // A range that is the whole object has to match on Google as well.
+        (true, WHOLE, "database", true),
+        (true, WHOLE, "databasX", false),
+        (false, WHOLE, "databasX", false),
+    ] {
+        let service = RangeOfAnObject {
+            google,
+            range,
+            body,
+        };
         let client = Client::from_conf(
             aws_sdk_s3::config::Builder::new()
                 .behavior_version_latest()
@@ -141,19 +158,30 @@ async fn google_sends_the_checksum_of_the_object_with_a_range() {
                 ))
                 .retry_config(RetryConfig::disabled())
                 .http_client(http_client_fn(move |_, _| {
-                    SharedHttpConnector::new(HalfAnObject { google })
+                    SharedHttpConnector::new(service.clone())
                 }))
                 .interceptor(ChecksumsOfRanges)
                 .build(),
         );
         let get = client.get_object().bucket("bucket").key("object");
-        let answer = get.range("bytes=0-3").send().await.unwrap();
-        assert_eq!(answer.checksum_crc32_c().is_some(), !google);
-        let body = answer.body.collect().await;
-        // What another service sends with a range has to match it.
-        assert_eq!(body.is_ok(), google);
-        if let Ok(body) = body {
-            assert_eq!(body.to_vec(), b"data");
-        }
+        let answer = get.range("bytes=0-7").send().await.unwrap();
+        let received = answer.body.collect().await.map(|body| body.to_vec()).ok();
+        let expected = accepted.then(|| body.as_bytes().to_vec());
+        assert_eq!(received, expected, "google {google}, {range}, {body}");
+    }
+}
+
+#[test]
+fn a_range_that_cannot_be_read_keeps_its_checksum() {
+    for (range, partial) in [
+        ("bytes 0-3/8", true),
+        ("bytes 1-7/8", true),
+        ("bytes 0-7/8", false),
+        ("bytes 0-3/*", false),
+        ("bytes */8", false),
+        ("0-3/8", false),
+        ("bytes 0-18446744073709551615/8", false),
+    ] {
+        assert_eq!(leaves_some_out(range), partial, "{range}");
     }
 }

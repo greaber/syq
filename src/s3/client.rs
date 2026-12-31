@@ -280,7 +280,7 @@ impl Intercept for ObserveOutage {
 
 /// Google Cloud Storage sends the checksum of the whole object with each range
 /// of it. The SDK and [`super::transfer`] would compare it with the range, and
-/// give up every one.
+/// give up every one. A range that is the whole object keeps its checksum.
 #[derive(Debug)]
 struct ChecksumsOfRanges;
 impl Intercept for ChecksumsOfRanges {
@@ -293,15 +293,32 @@ impl Intercept for ChecksumsOfRanges {
         _: &RuntimeComponents,
         _: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        let response = context.response_mut();
-        if response.status().as_u16() == 206 && response.headers().contains_key("x-goog-hash") {
-            for sum in ["crc32", "crc32c", "crc64nvme", "sha1", "sha256"] {
-                let name = format!("x-amz-checksum-{sum}");
-                response.headers_mut().remove(name);
+        let headers = context.response_mut().headers_mut();
+        let google = headers.contains_key("x-goog-hash");
+        if google && headers.get("content-range").is_some_and(leaves_some_out) {
+            for sum in [
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc32c",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-checksum-sha1",
+                "x-amz-checksum-sha256",
+            ] {
+                headers.remove(sum);
             }
         }
         Ok(())
     }
+}
+
+/// Whether a `Content-Range` such as `bytes 0-3/8` is part of an object only.
+fn leaves_some_out(range: &str) -> bool {
+    let parsed = || {
+        let (range, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+        let (first, last) = range.split_once('-')?;
+        let [first, last, size] = [first, last, size].map(|n| n.parse::<u64>().ok());
+        Some(first? > 0 || last?.checked_add(1)? < size?)
+    };
+    parsed().unwrap_or(false)
 }
 
 impl Intercept for ControlLatency {
