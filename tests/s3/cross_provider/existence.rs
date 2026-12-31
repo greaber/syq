@@ -1037,7 +1037,13 @@ fn a_new_target_is_never_what_someone_else_has_created() {
         state.objects.insert(id("backup", "new/file"), theirs);
     };
     for place in [&["--as-new", "new/file"], &["--into-new", "new"]] {
-        for from in ["", "src://data", "dst://data"] {
+        // A move that did not make the object keeps the file.
+        for (verb, from) in [
+            ("cp", ""),
+            ("mv", ""),
+            ("cp", "src://data"),
+            ("cp", "dst://data"),
+        ] {
             for late in [false, true] {
                 let temp = crate::test_support::tempdir().unwrap();
                 let file = temp.path().join("file");
@@ -1063,14 +1069,16 @@ fn a_new_target_is_never_what_someone_else_has_created() {
                 }
                 let mut command = syq(temp.path());
                 configure(&mut command, &store, &other);
-                command.args(["cp", "--no-progress"]);
+                command.args([verb, "--no-progress"]);
                 if !from.is_empty() {
                     command.args(["--from", from]);
                 }
                 command.args(["file", "--to", "src://backup"]).args(place);
                 let output = command.capture_output().unwrap();
-                let case = format!("{place:?} {from:?} {late}\n{}", output_text(&output));
+                let case = format!("{verb} {place:?} {from:?} {late}");
+                let case = format!("{case}\n{}", output_text(&output));
                 assert_eq!(output.status.success(), !late, "{case}");
+                assert_eq!(file.exists(), late || verb == "cp", "{case}");
                 assert!(store.object("backup", "new/file").is_some(), "{case}");
                 // One look at the target is enough.
                 let log = store.log();
