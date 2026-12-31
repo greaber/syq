@@ -188,10 +188,11 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. Each is one small exchange, unlike data requests, whose duration
-/// follows their bodies. Only an answer about the object or listing counts:
-/// errors and throttling describe the service, and a redirect comes from a
-/// region that does not hold the bucket.
+/// signature. One that had to wait for a local port tells nothing. Each is one
+/// small exchange, unlike data requests, whose duration follows their bodies.
+/// Only an answer about the object or listing counts: errors and throttling
+/// describe the service, and a redirect comes from a region that does not hold
+/// the bucket.
 #[derive(Debug)]
 struct ControlLatency {
     samples: std::sync::Arc<super::tuning::ControlSamples>,
@@ -359,7 +360,8 @@ impl Intercept for ControlLatency {
             }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
-            if (200..300).contains(&status) || status == 404 {
+            let held = response.extension::<transport::Held>().is_some();
+            if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from support import SCRIPTS
+import local_storage
 from test_network import container, isolated
 from tooling import ToolError
 
@@ -38,6 +40,16 @@ with socket.socket() as listener:
         parent = str(os.stat("/proc/self/ns/net").st_ino)
         subprocess.run(isolated([sys.executable, "-c", probe, parent]), check=True, timeout=15)
 
+    def test_arguments_and_environment_reach_the_command_unchanged(self):
+        probe = "import json, os, sys; print(json.dumps([sys.argv[1:], dict(os.environ)]))"
+        arguments = ["", "two words", "$1", "--rtt", "'"]
+        env = dict(os.environ, delay="mine", memory="mine", capabilities="mine")
+        # A plain shell adds a few variables of its own, such as PWD.
+        plain = ["sh", "-c", 'exec "$@"', "sh", sys.executable, "-c", probe, *arguments]
+        expected = json.loads(subprocess.check_output(plain, env=env))
+        result = json.loads(subprocess.check_output(isolated([sys.executable, "-c", probe, *arguments]), env=env))
+        self.assertEqual(result, expected)
+
     def test_setup_failure_does_not_run_the_command(self):
         with tempfile.TemporaryDirectory() as work:
             sentinel = Path(work, "ran")
@@ -48,6 +60,108 @@ with socket.socket() as listener:
                                     env=dict(os.environ, PATH=work + ":" + os.environ["PATH"]))
             self.assertEqual(result.returncode, 31)
             self.assertFalse(sentinel.exists())
+
+    def test_round_trip_and_network_settings(self):
+        probe = """
+import json, os, subprocess
+from pathlib import Path
+rules = json.loads(subprocess.check_output(["tc", "-j", "qdisc", "show", "dev", "lo"]))
+assert rules[0]["kind"] == "netem", rules
+# Half the round trip each way, in seconds.
+assert abs(rules[0]["options"]["delay"]["delay"] - 0.0125) < 1e-6, rules
+assert rules[0]["options"]["limit"] == 1_000_000, rules
+assert Path("/proc/sys/net/ipv4/tcp_tw_reuse").read_text().strip() == "0"
+ports = Path("/proc/sys/net/ipv4/ip_local_port_range")
+try:
+    ports.write_text("30000 30099")
+    changed = True
+except PermissionError:
+    changed = False
+assert changed == (os.environ["ADMIN"] == "yes")
+"""
+        if subprocess.run(["unshare", "-rn", "tc", "qdisc", "add", "dev", "lo", "root", "netem"],
+                          stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("this kernel has no netem")
+        for admin in (False, True):
+            with self.subTest(admin=admin):
+                subprocess.run(isolated([sys.executable, "-c", probe], rtt=25, net_admin=admin),
+                               env=dict(os.environ, ADMIN="yes" if admin else "no"), check=True, timeout=15)
+
+    def storage(self, *command, server=None, **kwargs):
+        """Start test_network.py --s3 with a stand-in for the server that Docker provides."""
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        env = dict(os.environ, SYQ_TOOLS_DIR=work.name, AWS_PROFILE="mine", SYQ_S3_DIAGNOSTICS="1",
+                   SYQ_S3_ENDPOINT="http://mine.invalid", http_proxy="http://mine.invalid")
+        with patch.dict(os.environ, env):
+            program = local_storage.cached_server()
+        program.write_text(server or f"""#!{sys.executable}
+import http.server, os, sys
+assert sys.argv[1] == "server" and os.path.ismount(sys.argv[-1])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/crash":
+            os._exit(3)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    do_PUT = do_GET
+    def log_message(self, *_):
+        print(self.command, self.path, file=sys.stderr, flush=True)
+http.server.HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
+""")
+        program.chmod(0o755)
+        process = subprocess.Popen([sys.executable, str(SCRIPTS / "test_network.py"), "--s3", *command],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_storage_server_beside_a_command(self):
+        process = self.storage("--", sys.executable, "-c", """
+import os, sys, urllib.request
+urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/" + os.environ["SYQ_TEST_BUCKET"]).close()
+assert not {"AWS_PROFILE", "SYQ_S3_ENDPOINT", "http_proxy"} & set(os.environ)
+assert os.environ["SYQ_S3_DIAGNOSTICS"] == "1"
+print("copied")
+sys.exit(7)
+""")
+        # The server holds stderr open, so this also waits for it to end.
+        out, err = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, out), (7, "copied\n"), err)
+        self.assertIn("PUT /syq-test", err)
+
+    def test_storage_server_that_fails(self):
+        process = self.storage("true", server="#!/bin/sh\nexit 3\n")
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("storage server ended with status 3", err)
+        # The command's own success does not hide that the server crashed.
+        process = self.storage(sys.executable, "-c", """
+import os, urllib.request
+try:
+    urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/crash")
+except OSError:
+    pass
+""")
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, err)
+        self.assertIn("storage server ended with status 3", err)
+
+    def test_interruption_also_ends_workers_in_their_own_session(self):
+        process = self.storage(sys.executable, "-c", """
+import subprocess, time
+worker = subprocess.Popen(["sleep", "300"], start_new_session=True)
+print(worker.pid, flush=True)
+time.sleep(300)
+""")
+        worker = int(process.stdout.readline())
+        os.kill(worker, 0)
+        process.terminate()
+        _, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 128 + signal.SIGTERM, err)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(worker, 0)
 
     def test_container_has_no_host_network_or_control_socket(self):
         with tempfile.TemporaryDirectory() as work:
