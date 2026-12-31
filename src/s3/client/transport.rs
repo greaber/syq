@@ -37,10 +37,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, OnceLock, Weak,
-    },
+    sync::{atomic::Ordering::Relaxed, Arc, OnceLock, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -56,7 +53,7 @@ use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
-pub(super) use ports::Held;
+pub(in crate::s3) use ports::{is_shortage, Held, Waited};
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -295,9 +292,9 @@ fn http1(
         let connection = connection.clone();
         capture.set_connection_retriever(move || metadata(&connection));
     }
+    let Waited(held) = request.extensions().get().cloned().unwrap_or_default();
     let response = pool.request(request);
     HttpConnectorFuture::new(async move {
-        let held = Arc::<AtomicBool>::default();
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,

@@ -3,10 +3,10 @@
 //! That one gives no access to a socket before it connects, which it takes to choose where
 //! its local port comes from. It also reports only what came of the addresses that it tried
 //! last, even if this machine cannot reach those in any case.
-use super::{ports, BoxError};
+use super::ports;
 use crate::conn::{ASKS, ASKS_EVERY};
 use futures_util::future::{select, Either};
-use std::{net::SocketAddr, pin::pin, time::Duration};
+use std::{io, net::SocketAddr, pin::pin, time::Duration};
 use tokio::net::{TcpSocket, TcpStream};
 
 /// How long a service has to answer at its addresses of one family, IPv4 or IPv6, before
@@ -18,7 +18,7 @@ const HEAD_START: Duration = Duration::from_millis(300);
 pub(super) async fn connect(
     addresses: Vec<SocketAddr>,
     lowest: Option<u16>,
-) -> Result<TcpStream, BoxError> {
+) -> io::Result<TcpStream> {
     let family = addresses.first().is_some_and(SocketAddr::is_ipv4);
     let (first, second): (Vec<_>, Vec<_>) = addresses
         .into_iter()
@@ -45,28 +45,28 @@ pub(super) async fn connect(
     }
     // If there was no port for one of them, it can still answer once there is.
     let told = errors.into_iter().min_by_key(|error| match () {
-        () if ports::is_shortage(&**error) => 0,
-        () if !ports::lacks_route(&**error) => 1,
+        () if ports::is_shortage(error) => 0,
+        () if !ports::lacks_route(error) => 1,
         () => 2,
     });
-    Err(told.unwrap_or_else(|| "the service has no address".into()))
+    Err(told.unwrap_or_else(|| io::Error::other("the service has no address")))
 }
 
 async fn in_turn(
     addresses: &[SocketAddr],
     lowest: Option<u16>,
-) -> Result<TcpStream, Vec<BoxError>> {
+) -> Result<TcpStream, Vec<io::Error>> {
     let mut errors = Vec::new();
     for address in addresses {
         match open(*address, lowest).await {
             Ok(stream) => return Ok(stream),
-            Err(error) => errors.push(ports::or_shortage(error, address.ip())),
+            Err(error) => errors.push(ports::or_unreachable(error, address.ip())),
         }
     }
     Err(errors)
 }
 
-async fn open(address: SocketAddr, lowest: Option<u16>) -> std::io::Result<TcpStream> {
+async fn open(address: SocketAddr, lowest: Option<u16>) -> io::Result<TcpStream> {
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -88,7 +88,6 @@ async fn open(address: SocketAddr, lowest: Option<u16>) -> std::io::Result<TcpSt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::ErrorKind;
 
     /// A machine without IPv6 gets to know why it cannot connect over IPv4, in whatever
     /// order the addresses come.
@@ -101,11 +100,10 @@ mod tests {
         // Linux and macOS refuse to connect to it over TCP before they send anything.
         let nowhere: SocketAddr = "[ff02::1]:443".parse().unwrap();
         let alone = connect(vec![nowhere], None).await.unwrap_err();
-        assert!(ports::lacks_route(&*alone), "{alone:?}");
+        assert!(ports::lacks_route(&alone), "{alone:?}");
         for addresses in [vec![nowhere, closed], vec![closed, nowhere]] {
             let error = connect(addresses, None).await.unwrap_err();
-            let kind = error.downcast_ref::<std::io::Error>().unwrap().kind();
-            assert_eq!(kind, ErrorKind::ConnectionRefused);
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
         }
     }
 
@@ -166,7 +164,7 @@ mod tests {
                     Err(error) => break error,
                 }
             };
-            assert!(ports::is_shortage(&*error), "{error:?}");
+            assert!(ports::is_shortage(&error), "{error:?}");
             assert!((25..=50).contains(&streams.len()), "{}", streams.len());
             connect(vec![service], None).await.unwrap();
         }

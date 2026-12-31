@@ -46,6 +46,11 @@ const FORGOTTEN: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug)]
 pub(in crate::s3) struct Held;
 
+/// With a request, if somebody wants to know: whether it had to wait for a port. Unlike
+/// [`Held`], this also tells if it gets no response.
+#[derive(Clone, Debug, Default)]
+pub(in crate::s3) struct Waited(pub Arc<AtomicBool>);
+
 /// How the connection for a request waits for a port: until the request has taken one from
 /// the pool, which leaves this one in the background.
 #[derive(Clone, Debug)]
@@ -135,37 +140,31 @@ struct Shortage {
     look: Instant,
 }
 
-/// There was no port for a connection.
-#[derive(Debug)]
-pub(super) struct NoPort;
-impl std::fmt::Display for NoPort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no local port to spare")
-    }
+fn none_free() -> BoxError {
+    std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into()
 }
-impl Error for NoPort {}
-pub(super) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
-    super::source::<NoPort>(error).is_some()
+/// Whether a TCP connection failed as if there were no port for it.
+pub(in crate::s3) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
+    super::source::<std::io::Error>(error).is_some_and(|error| {
+        // macOS has another error for IPv6.
+        let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
+        ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable
+    })
 }
-/// What it means that a TCP connection to `address` failed with this `error`. The system
-/// reports a lack of ports in the same way as that of an address of its own.
-pub(super) fn or_shortage(error: std::io::Error, address: IpAddr) -> BoxError {
-    // macOS has another error for IPv6.
-    let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
-    let no_port = ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable;
-    match no_port && has_route(address) {
-        true => NoPort.into(),
-        false => error.into(),
+/// A machine without an address that reaches this one reports the same error as one without
+/// a port. Return another for that.
+pub(super) fn or_unreachable(error: std::io::Error, address: IpAddr) -> std::io::Error {
+    match is_shortage(&error) && !has_route(address) {
+        true => std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, error),
+        false => error,
     }
 }
 
 /// Whether a connection failed as this machine has no address or route for it.
-pub(super) fn lacks_route(error: &(dyn Error + 'static)) -> bool {
+pub(super) fn lacks_route(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
     let kinds = [AddrNotAvailable, HostUnreachable, NetworkUnreachable];
-    super::source::<std::io::Error>(error).is_some_and(|error| {
-        kinds.contains(&error.kind()) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
-    })
+    kinds.contains(&error.kind()) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 /// Whether this machine has an address and a route to reach this one. UDP has ports of its own,
 /// so a lack of those for TCP does not matter. This sends nothing. Other errors, as from a
@@ -282,7 +281,7 @@ impl Ports {
                 Ok(looks) => {
                     let connected = match self.has_room() {
                         true => connect().await,
-                        false => Err(NoPort.into()),
+                        false => Err(none_free()),
                     };
                     match connected {
                         // The name of the service could not be looked up.
@@ -350,7 +349,7 @@ impl Towards {
             return Ok(None);
         };
         if now < shortage.look {
-            return Err(NoPort.into());
+            return Err(none_free());
         }
         if now > shortage.look + FORGOTTEN {
             state.shortage = None;
@@ -384,6 +383,7 @@ impl Towards {
     /// error if the request got something else.
     async fn wait(&self, patience: &Patience) -> Result<bool, BoxError> {
         patience.held.store(true, Relaxed);
+        let _waits = crate::s3::stall::waits_for_port();
         patience.waited.lock().unwrap().1 = Some(Instant::now());
         let turn = async {
             let _first = self.line.lock().await;
@@ -449,6 +449,16 @@ mod tests {
             ("30000\t30099", "30050-30010", None),
         ] {
             assert_eq!(lowest_of(range, reserved), lowest, "{range} {reserved}");
+        }
+    }
+
+    /// The network that tests run in has no way to other machines.
+    #[test]
+    fn a_machine_without_an_address_is_not_short_of_ports() {
+        for (address, short) in [("127.0.0.1", true), ("2001:db8::1", false)] {
+            let error = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+            let error = or_unreachable(error, address.parse().unwrap());
+            assert_eq!(is_shortage(&error), short);
         }
     }
 

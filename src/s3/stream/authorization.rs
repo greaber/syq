@@ -319,6 +319,9 @@ pub(crate) fn request(
         upload: upload && !args.dry_run,
         delete: false,
         create_only: args.ignore_existing || existence == crate::cli::Existence::New,
+        conditional: args.ignore_existing
+            || existence == crate::cli::Existence::New
+            || args.protects_existing_contents(),
         lifetime: DEFAULT_LIFETIME,
         headers: crate::s3::authorization::command_headers(options),
         max_delete: None,

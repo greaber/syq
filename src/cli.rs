@@ -4159,15 +4159,6 @@ fn apply_native_copy_operational(
         !(existing && if_exists == IfExists::Keep),
         "--only-existing cannot combine with --if-exists=keep"
     );
-    // A program whose callbacks take part hears of errors once it has connected.
-    let storage = args.storage.options.as_ref();
-    if let Some(storage) = storage.filter(|_| args.streams.mapping_fd.is_none()) {
-        let stream = args.streams.plan.as_ref();
-        let existence = stream.map_or(args.native.target_existence, |plan| {
-            plan.placement.existence
-        });
-        storage.ensure_replaces_nothing(Some(if_exists), existence)?;
-    }
     args.existing = existing;
     args.update = if_exists == IfExists::UpdateIfOlder;
     args.no_compress = no_compress;
