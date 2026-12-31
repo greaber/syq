@@ -86,9 +86,15 @@ pub(super) struct Telling<'a> {
 pub(super) struct Foreseen {
     pub names: PlannedNames,
     pub chosen: Option<ahead::Chosen>,
-    /// How many files the copy probably sends, and how much is in them: those that have
-    /// changed since it was made before, if it was.
+    pub sizes: Sizes,
+}
+
+/// How many files, and how much is in them.
+#[derive(Clone, Copy)]
+pub(super) struct Sizes {
+    /// What the copy probably sends: what has changed since it was made before, if it was.
     pub to_send: (usize, u64),
+    pub in_all: (usize, u64),
 }
 
 /// Start the scans of `sources` for the planner to take later. If all that they
@@ -200,12 +206,19 @@ pub(super) fn scan_ahead(
     }
     let again = since.is_some() && telling.rule.trusts_time;
     let is_new = |entry: &Entry| !again || since < Some((entry.ctime, entry.ctime_nsec));
-    let to_send = names.sources.iter().zip(&others);
-    let to_send = to_send.filter_map(|(source, (_, entry))| match source {
-        LeafSource::File { size, .. } if is_new(entry) => Some(size),
-        _ => None,
-    });
-    let to_send = to_send.fold((0, 0), |sum, size| (sum.0 + 1, sum.1 + size));
+    let mut sizes = Sizes {
+        to_send: (0, 0),
+        in_all: (0, 0),
+    };
+    for (source, (_, entry)) in names.sources.iter().zip(&others) {
+        if let LeafSource::File { size, .. } = source {
+            let add = |sum: &mut (usize, u64)| *sum = (sum.0 + 1, sum.1 + size);
+            add(&mut sizes.in_all);
+            if is_new(entry) {
+                add(&mut sizes.to_send);
+            }
+        }
+    }
     let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
     // Only the names would be sent later in any case.
     let few = sent + stamps <= SENT_BYTES || again && stamps <= SENT_BYTES / 4;
@@ -229,7 +242,7 @@ pub(super) fn scan_ahead(
     Some(Foreseen {
         names,
         chosen,
-        to_send,
+        sizes,
     })
 }
 

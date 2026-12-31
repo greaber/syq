@@ -306,6 +306,11 @@ impl ControlLimits {
         files <= limits.replaced && bytes <= limits.bytes
     }
 
+    /// Whether an upload of so many files `in_all` does without workers on a network filesystem.
+    fn fit_on_network(opts: &Opts, in_all: (usize, u64)) -> bool {
+        in_all.0 <= 1 && Self::fit_near_by(opts, in_all)
+    }
+
     /// Measured with real `ssh` over emulated lines of 0.3 to 250 ms:
     ///
     /// - Over SSH, 16 MiB took from a quarter to two thirds less time than with several
@@ -358,9 +363,10 @@ impl ControlLimits {
         self
     }
 
-    fn at_most(mut self, files: usize) -> Self {
-        self.files = self.files.min(files);
-        self.replaced = self.replaced.min(files);
+    /// On a network filesystem, each file may take a while (`may_be_network`), which several
+    /// workers spend at once. A single one has nothing to gain from them (`fit_on_network`).
+    fn on_network(mut self) -> Self {
+        (self.files, self.replaced) = (1, 1);
         self
     }
 
@@ -406,13 +412,6 @@ fn bytes_ahead(opts: &Opts, tcp: bool, replaces: bool) -> u64 {
         (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
     }
-}
-
-/// How many files one worker copies to or from a network filesystem by itself. Each can take
-/// 140 ms there (`may_be_network`), which several workers spend at once. But they need about
-/// three round trips to connect, and one file has nothing to gain from them.
-fn files_alone_on_network(round_trip: Option<std::time::Duration>) -> usize {
-    1 + round_trip.unwrap_or_default().as_millis() as usize / 40
 }
 
 /// Whether a source's filesystem may be a network one, where each file takes a
@@ -3591,15 +3590,18 @@ fn run_transfer(
     // Whether the copy knows better how much there is to do before it asks for what only
     // workers need. That spares the server some milliseconds of work, which is most of
     // what a small copy to one near by takes. Asking after all takes one more round trip.
-    let asks_later = uploads_whole
+    let distance = real_remote_spec(&dst_ep).filter(|_| uploads_whole && use_tcp);
+    let distance = distance.map(RemoteSpec::distance);
+    let asks_later = distance
+        .as_ref()
+        .is_some_and(crate::conn::Distance::was_near)
         && autotune
         && args.transfer.tuning_options.is_none()
         && !opts.snapshots.enabled()
         && !widens_destination_container(&opts)
         && args.verbose < 2
         && args.tcp_congestion.is_none()
-        && detached_ready_file().is_none()
-        && real_remote_spec(&dst_ep).is_some_and(RemoteSpec::was_near);
+        && detached_ready_file().is_none();
     // Tests of the route and of workers.
     #[cfg(debug_assertions)]
     let asks_later = asks_later
@@ -4794,10 +4796,16 @@ fn run_transfer(
     let local_estimate = || {
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
+    let is_from_network = || {
+        let roots = source_roots.get().expect("source roots registered");
+        roots
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()))
+    };
     let mut foreseen = None;
     let mut root_before = None;
-    // How many files the copy probably sends, and how much is in them, if it knows.
-    let to_send = std::cell::Cell::new(None);
+    // How much the copy probably sends, if it knows.
+    let sizes = std::cell::Cell::new(None);
     // Whether one of them could not be read any more.
     let lost_source = std::cell::Cell::new(false);
     // Where the sources go. For a file that `rsync` copies, that can depend on what
@@ -4918,7 +4926,7 @@ fn run_transfer(
         let foreseen::Foreseen {
             mut names,
             chosen,
-            to_send: seen,
+            sizes: seen,
         } = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
@@ -4944,7 +4952,7 @@ fn run_transfer(
                 takes_long: &ask_for_workers,
             },
         )?;
-        to_send.set(Some(seen));
+        sizes.set(Some(seen));
         let goes_on = |found| {
             let how = (multiple_source_operands, missing_is_dir);
             goes_into(&args, (dst, &operator_dst_root), found, how).is_ok()
@@ -5034,8 +5042,11 @@ fn run_transfer(
             let (mut names, ahead) =
                 foreseen_names(&mut *src_ctl, &mut *dst_ctl, may_change, last).unzip();
             let ahead = ahead.flatten();
-            let fit = |to_send| ControlLimits::fit_near_by(&opts, to_send);
-            if names.is_none() || !to_send.get().is_some_and(fit) {
+            let fit = |sizes: foreseen::Sizes| {
+                ControlLimits::fit_near_by(&opts, sizes.to_send)
+                    && (!is_from_network() || ControlLimits::fit_on_network(&opts, sizes.in_all))
+            };
+            if names.is_none() || !sizes.get().is_some_and(fit) {
                 ask_for_workers(&mut *dst_ctl)?;
             }
             if lost_source.get() && confirmed.is_some() {
@@ -5217,10 +5228,8 @@ fn run_transfer(
             .and_then(|ms| ms.parse().ok())
             .map_or(time, std::time::Duration::from_millis)
     });
-    if let (Some(time), Some(spec)) = (round_trip, real_remote_spec(&dst_ep)) {
-        if uploads_whole {
-            spec.note_round_trip(time);
-        }
+    if let (Some(time), Some(distance)) = (round_trip, distance) {
+        distance.note(time);
     }
     if let Some(time) = round_trip {
         sched.worker_setups().set_round_trip(time);
@@ -6358,12 +6367,7 @@ fn run_transfer(
                 .map(|hint| hint.workers),
         ))
     };
-    let is_on_network = maybe_network_destination
-        || source_roots
-            .get()
-            .expect("source roots registered")
-            .iter()
-            .any(|root| may_be_network(root.filesystem.as_ref()));
+    let is_on_network = maybe_network_destination || is_from_network();
     // A small copy needs no connection besides its control connection.
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
@@ -6380,13 +6384,18 @@ fn run_transfer(
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
         && (!is_on_network
-            || to_send
+            || sizes
                 .get()
-                .is_some_and(|(files, _)| files <= files_alone_on_network(round_trip)));
+                .is_some_and(|sizes| ControlLimits::fit_on_network(&opts, sizes.in_all)));
     #[cfg(debug_assertions)]
     let may_copy_on_control =
         may_copy_on_control && std::env::var_os("SYQ_TEST_DISABLE_SMALL_COPY").is_none();
-    if !may_copy_on_control {
+    // What the last copy left there is gone.
+    let sends_all = fresh_destination
+        && sizes
+            .get()
+            .is_some_and(|sizes| !ControlLimits::fit_near_by(&opts, sizes.in_all));
+    if !may_copy_on_control || sends_all {
         ask_after_all(&mut *src_ctl, &mut *dst_ctl)?;
     }
     // Nor does it need to know the route for data. An address that does not
@@ -6416,10 +6425,12 @@ fn run_transfer(
     let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
     // The route for data if the server's data port answers, and by what is known now.
     let is_over_udp = |it: &Arc<AtomicBool>| it.load(Relaxed);
+    // Nobody has asked for UDP yet if the server was near by the last time.
+    let may_be_over_udp = || !has_asked.get() || over_udp.borrow().iter().any(is_over_udp);
     let route_with_answer = || match round_trip {
         Some(_) if !is_far => DataRoute::Tcp,
         // Under a limit, a connection over UDP begins no faster than others.
-        _ if !is_paced && over_udp.borrow().iter().any(is_over_udp) => DataRoute::Udp,
+        _ if !is_paced && may_be_over_udp() => DataRoute::Udp,
         _ => DataRoute::Tcp,
     };
     // What the copy does without settling the route is decided once. An answer may come at
@@ -6448,7 +6459,7 @@ fn run_transfer(
     let control_limits_on = |route| {
         let mut limits = ControlLimits::new(&opts, route, round_trip);
         if is_on_network {
-            limits = limits.at_most(files_alone_on_network(round_trip));
+            limits = limits.on_network();
         }
         // Nothing tells how fast the data of a nice copy arrives over this connection. So
         // it sends no more this way than it may begin with.

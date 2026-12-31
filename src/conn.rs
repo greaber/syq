@@ -336,8 +336,8 @@ pub trait Conn: Send {
     fn reply_queue(&self) -> Option<usize> {
         None
     }
-    /// How many requests this connection has sent, when `send_pending` can
-    /// leave a reply for later. A caller that sent a request early compares
+    /// How many requests this connection has sent, except questions about workers, when
+    /// `send_pending` can leave a reply for later. A caller that sent a request early compares
     /// counts to learn whether anything was sent after it. None when each
     /// request is answered as it is sent.
     fn requests_sent(&self) -> Option<u64> {
@@ -3415,6 +3415,21 @@ impl PendingTcpSetup {
     }
 }
 
+/// How far away a server was by the last time.
+pub(crate) struct Distance(Memory);
+
+impl Distance {
+    /// Whether an answer took less than half of what makes a server far away. A busy machine
+    /// can take longer than usual.
+    pub(crate) fn was_near(&self) -> bool {
+        self.0.was_near()
+    }
+
+    pub(crate) fn note(&self, round_trip: std::time::Duration) {
+        self.0.note_near(round_trip < LONG_ROUND_TRIP / 2);
+    }
+}
+
 /// What the route probes found.
 pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
@@ -3664,14 +3679,8 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().clone()
     }
 
-    /// Whether it took lately less than half of what makes a server far away to hear from
-    /// this one. A busy machine can take longer than usual.
-    pub(crate) fn was_near(&self) -> bool {
-        Memory::of_name(&self.host, self.port).was_near()
-    }
-
-    pub(crate) fn note_round_trip(&self, time: std::time::Duration) {
-        Memory::of_name(&self.host, self.port).note_near(time < LONG_ROUND_TRIP / 2);
+    pub(crate) fn distance(&self) -> Distance {
+        Distance(Memory::of_name(&self.host, self.port, &self.rsh))
     }
 
     /// The copy has moved all its data there or from there.

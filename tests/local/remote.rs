@@ -2097,7 +2097,6 @@ fn an_early_worker_connects_before_planning_finishes() {
             // Settle the route before planning, which a plan this small
             // would otherwise start without.
             .envs(tcp.then_some(("SYQ_TEST_REQUIRE_TCP", "1")))
-            .env(NOTHING_FORESEEN, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3746,13 +3745,18 @@ fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
     write(&t.path("src/a"), &prng(10_000, 2));
     assert_eq!(copy(&near), (true, false));
     write(&t.path("src/b"), &prng(100_000, 3));
-    assert_eq!(copy(&far), (false, false));
+    assert_eq!(copy(&near), (false, false));
     write(&t.path("src/a"), &prng(10_000, 4));
+    assert_eq!(copy(&far), (false, false));
     assert_eq!(copy(&far), (true, false));
+    // Now that it is far, more goes over UDP, or to workers.
+    copy(&near);
+    write(&t.path("src/b"), &prng(100_000, 5));
+    assert!(copy(&far).0);
 
-    // On a network filesystem, one worker copies more by itself if the others need long.
+    // On a network filesystem, one worker copies a single file by itself.
     for (step, files, ms, expected) in [
-        (1, 3, "90", (true, false)),
+        (1, 1, "90", (true, false)),
         (2, 3, "1", (true, true)),
         (3, 3, "1", (true, true)),
         (4, 1, "1", (false, false)),

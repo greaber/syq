@@ -373,10 +373,13 @@ impl Memory {
         place.write(&facts).is_ok()
     }
 
-    /// Only how far the server was that SSH reaches as `host` at `port`. That is known
+    /// Only how far the server was that `rsh` reaches as `host` at `port`. That is known
     /// before the server has said anything, but not from which network.
-    pub(super) fn of_name(host: &str, port: Option<u16>) -> Self {
-        Self::look_up(Directory::find(), &format!("name {host:?} {port:?}"))
+    pub(super) fn of_name(host: &str, port: Option<u16>, rsh: &[String]) -> Self {
+        Self::look_up(
+            Directory::find(),
+            &format!("name {host:?} {port:?} {rsh:?}"),
+        )
     }
 
     pub(super) fn was_near(&self) -> bool {
@@ -633,6 +636,9 @@ impl Place {
 
     fn write(&self, facts: &Facts) -> Result<()> {
         let directory = self.directory.open(true)?.context("it is not there")?;
+        if *facts == Facts::default() {
+            return Ok(remove(&directory, &self.name)?);
+        }
         let is_new = self.path().symlink_metadata().is_err();
         let text = serde_json::to_vec(facts)?;
         let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
@@ -859,7 +865,7 @@ mod tests {
         assert!(!look_up().was_near());
         look_up().note_near(true);
         look_up().note_near(false);
-        assert!(!look_up().was_near());
+        assert!(!look_up().was_near() && look_up().place.unwrap().read().is_none());
     }
 
     #[test]
