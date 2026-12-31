@@ -3773,7 +3773,7 @@ fn replay_probe_results(
         true => Found::Tcp(target, ProbeAnswer::Accepted),
         false => Found::Tcp(target, ProbeAnswer::Failed),
     });
-    replay_with_silent(speeds, owners, &vec![false; speeds.len()], results)
+    replay_with_silent(speeds, owners, &vec![false; owners.len()], results)
 }
 
 /// The same with those that were `silent` before, and any other results.

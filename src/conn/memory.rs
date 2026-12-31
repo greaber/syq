@@ -615,7 +615,8 @@ impl UdpMemory {
         is_known.then_some((route, known.tcp))
     }
 
-    /// Data has gone there, whose address accepts TCP connections as well if `tcp`.
+    /// Data has gone there, whose address accepts TCP connections as well if `tcp`. Not if one
+    /// that the copy did not wait for has answered since, as that may be a better way.
     pub(super) fn note_route(&self, route: &Route, tcp: bool) {
         let Some(place) = &self.memory.place else {
             return;
@@ -628,10 +629,14 @@ impl UdpMemory {
             guarded: route.guarded,
             tcp,
         };
+        let silent = self.memory.facts.silent.iter();
+        let mut silent = silent.filter(|(_, at)| at.is_within(SILENT));
         self.memory.note(|facts| {
             facts.port_answered();
             facts.udp_silent = None;
-            if !facts.udp_route.as_ref().is_some_and(|it| now.repeats(it)) {
+            let is_final = silent.all(|(address, _)| facts.silent.contains_key(address));
+            let is_known = |it: &UdpRoute| now.repeats(it);
+            if is_final && !facts.udp_route.as_ref().is_some_and(is_known) {
                 facts.udp_route = Some(now);
             }
         });
@@ -847,6 +852,24 @@ mod tests {
         assert!(!before.is_silent(public));
         before.address_answered(public);
         assert!(!look_up().is_silent(public));
+
+        // UDP asks again after a copy that did not wait for one that has answered since.
+        let here = SocketAddr::new(public, 1);
+        let route = Route {
+            address: here,
+            round_trip: Duration::from_millis(50),
+            segment: 1200,
+            guarded: false,
+        };
+        let is_known = || look_up().going(Way::ToServer).route(&[here]).is_some();
+        look_up().note_answers(&[public], &[private]);
+        let copy = look_up().going(Way::ToServer);
+        look_up().address_answered(private);
+        copy.note_route(&route, true);
+        assert!(!is_known());
+        look_up().note_answers(&[public], &[private]);
+        look_up().going(Way::ToServer).note_route(&route, true);
+        assert!(is_known());
     }
 
     #[test]

@@ -62,6 +62,14 @@ impl Tested {
         }
     }
 
+    /// None is kept, but these have accepted one some time ago.
+    pub(super) fn answered(addresses: impl Iterator<Item = std::net::IpAddr>) -> Self {
+        Self {
+            kept: Default::default(),
+            answered: addresses.collect(),
+        }
+    }
+
     /// Of the `addresses` of a name, put those first that are known to accept connections.
     pub(super) fn put_first(&self, addresses: &mut [SocketAddr]) {
         addresses.sort_by_key(|address| !self.answered.contains(&address.ip()));

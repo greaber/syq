@@ -6185,13 +6185,14 @@ fn untested_routes(
     resolved: &[Vec<SocketAddr>],
     route: UdpRoute,
 ) -> ProbedRoutes {
+    let stands_for = |address: &&SocketAddr| route.stands_for(address);
     for (candidate, addresses) in candidates.iter_mut().zip(resolved) {
-        let stands_for = |address| route.stands_for(address);
-        candidate.reachable = addresses.iter().any(stands_for).then_some(true);
+        candidate.reachable = addresses.iter().find(stands_for).map(|_| true);
     }
+    let answered = resolved.iter().flatten().filter(stands_for);
     ProbedRoutes {
         candidates,
-        tested: Default::default(),
+        tested: tested::Tested::answered(answered.map(SocketAddr::ip)),
         unanswered_after: None,
         tried_udp: None,
         slow_udp: false,
@@ -6247,8 +6248,7 @@ fn await_late_answer(
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers =
-                    probe_candidates(vec![candidate], port, usual, true, None, &Memory::default());
+                let answers = probe_candidates(vec![candidate], port, usual, true, None, &memory);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     memory.port_answered();
                 }
