@@ -41,11 +41,11 @@ class ProgressTests(unittest.TestCase):
 
     def test_measurements_distinguish_zero_from_unavailable_and_allow_overlap(self):
         self.assertIsNone(self.decode().timings.setup_ms)
-        self.assertIsNone(self.decode().timings.stalled_ms)
         timings = dict(total_ms=1000, setup_ms=700, planning_ms=600, transfer_ms=400,
-                       finalization_ms=0, helper_install_ms=300, stalled_ms=41_000)
+                       finalization_ms=0, helper_install_ms=300)
         current = self.decode(timings=timings)
         self.assertEqual(current.timings, syq.Timings(**timings))
+        self.assertIsNone(current.timings.stalled_ms)
         for field in timings:
             for value in (-1, True, 1.5, "2", None, 2**64):
                 with self.subTest(field=field, value=value), self.assertRaises(syq.SyqProtocolError):
@@ -61,3 +61,20 @@ class ProgressTests(unittest.TestCase):
         for line in fixture.read_bytes().splitlines():
             decoder.feed(line)
         self.assertEqual(decoder.finish(0).timings, syq.Timings(0, 0, 0, 0, 0, 0))
+
+    def test_only_the_final_record_tells_of_stalls(self):
+        root = Path(__file__).resolve().parents[3]
+        lines = (root / "tests/fixtures/automation/success.ndjson").read_bytes().splitlines()
+        def result(stalled):
+            decoder = AutomationDecoder(prune=False, mapping=True, dry_run=False)
+            for line in lines[:-1]:
+                decoder.feed(line)
+            record = json.loads(lines[-1])
+            record["timings"]["stalled_ms"] = stalled
+            decoder.feed(json.dumps(record).encode())
+            return decoder.finish(0)
+        for stalled in (0, 41_000):
+            self.assertEqual(result(stalled).timings.stalled_ms, stalled)
+        for value in (-1, True, 1.5, "2", None, 2**64):
+            with self.subTest(value=value), self.assertRaises(syq.SyqProtocolError):
+                result(value)

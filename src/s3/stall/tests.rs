@@ -450,7 +450,7 @@ pub(in crate::s3) fn is_watched() -> bool {
     WATCHED.load(Relaxed)
 }
 
-/// Copies that make no S3 requests have nothing to measure.
+/// Only copies to or from object storage measure it.
 #[test]
 fn results_and_statistics_tell_of_stalls() {
     assert_eq!((stalled_ms(), stalled_line()), (None, None));

@@ -72,7 +72,7 @@ pub(super) fn any_failed() -> bool {
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
 }
-/// The same in milliseconds for the results of a copy, if this one makes S3 requests.
+/// The same in milliseconds for the results of a copy to or from object storage.
 pub(crate) fn stalled_ms() -> Option<u64> {
     WATCHED.load(Relaxed).then(|| STALLED_MS.load(Relaxed))
 }

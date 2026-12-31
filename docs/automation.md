@@ -391,9 +391,9 @@ object without `stalled_ms`, advancing as the work runs:
 The measurements overlap, so don't add them up: copying can start while
 planning continues, for example. Filesystem copies report all of them but
 `stalled_ms`, with zero for work that wasn't needed or took under a millisecond.
-S3 copies report `transfer_ms` once file work starts, and `stalled_ms`, with
-zero if there was no stall. Moves, removal and other copies report `total_ms`
-and omit the rest.
+Copies to or from object storage report `transfer_ms` once file work starts, and
+always `stalled_ms`, with zero if there was no stall. Moves, removal and other
+copies report `total_ms` and omit the rest.
 
 `stalled_ms` leaves out the time in which uploads only wait for an answer, since
 syq can't tell a slow service from a slow connection then. If an

@@ -219,9 +219,9 @@ impl Controls {
                 seconds,
                 bytes as f64 / seconds.max(f64::EPSILON)
             );
-            if let Some(line) = crate::s3::stalled_line() {
-                crate::output::diagnostic!("{line}");
-            }
+        }
+        if let Some(line) = crate::s3::stalled_line().filter(|_| self.stats && !self.quiet) {
+            crate::output::diagnostic!("{line}");
         }
     }
 }

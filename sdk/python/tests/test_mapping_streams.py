@@ -917,6 +917,62 @@ for i in range(12):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_a_mixed_mapping_tells_once_for_how_long_storage_stalled(self):
+        import http.server
+        import shlex
+        import threading
+        import time
+        class Storage(http.server.BaseHTTPRequestHandler):
+            first = None
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b""):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", '"stored"')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.answer(404)
+
+            def do_GET(self):
+                self.answer(200, b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                # It fails for longer than syq waits before it calls this a stall.
+                Storage.first = Storage.first or time.monotonic()
+                self.answer(500 if time.monotonic() < Storage.first + 11 else 200)
+
+        # The phases of the copy don't print to the same stream.
+        output = self.root / "output"
+        binary = self.root / "syq-with-statistics"
+        binary.write_text(f'#!/bin/sh\nexec {shlex.quote(str(self.binary))} "$@" --stats >{shlex.quote(str(output))} 2>&1\n')
+        binary.chmod(0o755)
+        (self.root / "file").write_bytes(b"path")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                env = {k: v for k, v in self.env.items() if not k.startswith("AWS_")}
+                env.update(AWS_ACCESS_KEY_ID="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                           AWS_EC2_METADATA_DISABLED="true", AWS_CONFIG_FILE=os.devnull,
+                           AWS_SHARED_CREDENTIALS_FILE=os.devnull)
+                client = syq.Client(executable=binary, env=env, timeout=60)
+                result = client.cp(mapping=[
+                    syq.MappingEntry("file", "path"),
+                    syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"stream")), "stream"),
+                ], cwd=self.root, to="s3://bucket", into=".", s3_region="fixture",
+                    s3_endpoint=f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+        self.assertEqual(result.files_transferred, 2)
+        self.assertGreaterEqual(result.timings.stalled_ms, 10_000)
+        lines = [line for line in output.read_text().splitlines() if line.startswith("stalled: ")]
+        self.assertEqual(lines, [f"stalled: {int(result.timings.stalled_ms / 1000 + 0.5)} s"])
+
     def test_async_mapping_preserves_callback_timeout(self):
         import asyncio
         from concurrent.futures import TimeoutError as FuturesTimeoutError

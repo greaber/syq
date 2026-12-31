@@ -357,7 +357,7 @@ class Timings:
 
     Total includes helper installation. None means a measurement is unavailable,
     while zero means no work or less than a millisecond. Only the final result
-    of an S3 copy has ``stalled_ms``.
+    of a copy to or from object storage has ``stalled_ms``.
     """
 
     total_ms: int
