@@ -1949,7 +1949,10 @@ pub(super) async fn list_limited(
                 }
                 if !delimiter {
                     self.note(&page, prefix, first);
-                } else if prefix == self.root && page.entries.len() >= engine::split::PAGE {
+                } else if self.continuations.is_none()
+                    && prefix == self.root
+                    && page.entries.len() >= engine::split::PAGE
+                {
                     // A short reply naming only directories can leave the
                     // idle connection several round trips behind the one
                     // already sending full pages.
@@ -2089,6 +2092,9 @@ pub(super) async fn list_limited(
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {
+                    // A discarded split can leave a cold metadata socket
+                    // idle, even if it got a full page on a different one.
+                    store.full_probe.store(false, Relaxed);
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     forget();

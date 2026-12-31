@@ -638,3 +638,98 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
         assert_eq!(*prepared.lock().unwrap(), expected);
     }
 }
+
+// Only an ordinary listing that keeps the first page from the parallel
+// check can count on its spare. A fallback starts over with another socket.
+#[tokio::test]
+async fn only_a_full_parallel_probe_allows_http1_page_overlap() {
+    use crate::s3::{
+        client::{list_limited, throttling_tests::client, ListOptions},
+        listing::{engine::split::Expected, S3},
+        seen::Seen,
+    };
+
+    #[derive(Debug, Clone)]
+    struct Flat {
+        entries: usize,
+        used: Arc<Mutex<Vec<bool>>>,
+    }
+    impl HttpConnector for Flat {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let uri = request.uri();
+            let probe = uri.contains("delimiter=");
+            let (n, truncated) = if uri.contains("continuation-token=") {
+                self.used
+                    .lock()
+                    .unwrap()
+                    .push(super::FULL_PROBE.try_with(|full| *full).unwrap_or(false));
+                (0, false)
+            } else if probe {
+                (self.entries, true)
+            } else {
+                (1000, true)
+            };
+            let mut xml = format!("<ListBucketResult><IsTruncated>{truncated}</IsTruncated>");
+            if truncated {
+                xml.push_str("<NextContinuationToken>A</NextContinuationToken>");
+            }
+            for i in 0..n {
+                xml.push_str(&format!(
+                    "<Contents><Key>dir/{i:04}</Key><Size>1</Size></Contents>"
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(
+                200.try_into().unwrap(),
+                SdkBody::from(xml),
+            )))
+        }
+    }
+
+    for (entries, old_plan, allowed) in [
+        (1000, false, true),
+        (999, false, false),
+        (1000, true, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = Seen::open_in(temp.path(), "dir/");
+        let used = Arc::new(Mutex::new(Vec::new()));
+        let service = client(Flat {
+            entries,
+            used: used.clone(),
+        });
+        if old_plan {
+            // The previous copy found two subdirectories. They are gone.
+            let store = S3 {
+                client: service.clone(),
+                bucket: "bucket".into(),
+                divides: false,
+            };
+            let keys: Vec<_> = (0..600)
+                .map(|i| format!("dir/{}/{i:04}", i / 300))
+                .collect();
+            seen.expect(Expected::new(&store, "dir/", keys.len(), |i| &keys[i]).unwrap());
+        }
+        let listing = list_limited(
+            &service,
+            Some("https://store.invalid"),
+            "bucket",
+            "dir/",
+            8,
+            ListOptions {
+                overlap_pages: true,
+                seen: Some(&seen),
+                again: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.into_objects().len(), 1000);
+        assert_eq!(
+            *used.lock().unwrap(),
+            [allowed],
+            "entries {entries}, previous plan {old_plan}"
+        );
+    }
+}
