@@ -5530,7 +5530,7 @@ impl RemoteSpec {
         let udp::OverTcp { addresses, tested } = udp.over_tcp();
         let is_first = !std::sync::Arc::ptr_eq(&tested, &info.tested);
         if is_first && addresses.is_empty() {
-            udp.note_silent_port();
+            udp.note_no_tcp();
         }
         let info = TcpInfo {
             addrs: addresses,
@@ -6067,7 +6067,7 @@ fn find_tcp(
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
 ) -> Result<udp::OverTcp> {
-    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, false, |_| ())?;
+    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| ())?;
     let chosen = select_tcp_candidates(candidates);
     let selected = || chosen.iter().zip(resolved).filter(|(it, _)| it.selected);
     Ok(udp::OverTcp {

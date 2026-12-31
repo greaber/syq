@@ -769,7 +769,8 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
         // No connection waited until it had to give up on its own.
         assert!(took.get().as_secs() < 5, "{:?}: {log}", took.get());
         assert!(facts()["udp_route"].is_null());
-        assert_eq!(facts()["port_silent"].is_null(), over_tcp);
+        // It did answer what was asked from the port that the firewall knows.
+        assert!(facts()["port_silent"].is_null());
 
         // This one asks, and finds what the firewall does let in.
         let log = copy("third", true);
@@ -795,6 +796,36 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
     ] {
         repeat_until_it_happens(|| copies(pull, before, over_tcp, limited));
     }
+}
+
+/// Nothing but SSH gets through any more. The next copy waits less for the port.
+#[test]
+fn a_copy_remembers_that_a_port_where_udp_got_through_is_closed() {
+    let t = Tmp::new();
+    tree(&t);
+    let copy = |to: &str, blocked: bool| {
+        let mut args = paths(&t, false);
+        *args.last_mut().unwrap() = t.s(to);
+        let mut command = command_over(&fake_ssh(&t), &t, false);
+        command.env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22");
+        command.env_remove("SYQ_TEST_REQUIRE_TCP");
+        if blocked {
+            command.env("SYQ_TEST_UDP_BLOCKED", "1");
+            command.env("SYQ_TEST_TCP_BLOCKED", "1");
+        }
+        let out = command.args(&args).run().unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path(to));
+        stderr_of(&out)
+    };
+    copy("first", false);
+    let log = copy("second", true);
+    assert!(log.contains("used at once"), "{log}");
+    let said = log.matches("over SSH from now on").count();
+    assert_eq!(said, 1, "{log}");
+    let facts = connection_memories(&t).pop().unwrap().1;
+    assert!(facts["udp_route"].is_null() && facts["port_answered"].is_null());
+    assert!(facts["port_silent"].is_u64(), "{facts}");
 }
 
 /// For a day, copies that go the same way then use TCP from the start.

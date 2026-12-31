@@ -84,7 +84,8 @@ impl UdpListener {
     /// How fast the data of files can begin to come or go, if a round trip still takes as
     /// long.
     fn speed(&self, round_trip: Duration) -> Option<udp::Speed> {
-        let speed = self.memory.speed().filter(|it| it.is_of(round_trip))?;
+        let speed = self.memory.speed();
+        let speed = speed.filter(|it| self.takes_as_long(it.round_trip, round_trip))?;
         Some(udp::Speed {
             round_trip,
             ..speed
@@ -105,6 +106,12 @@ impl UdpListener {
             },
             None => Default::default(),
         }
+    }
+
+    /// Whether these may be round trips on the same path. Those of a test depend on how busy
+    /// the machine is.
+    fn takes_as_long(&self, one: Duration, other: Duration) -> bool {
+        self.shortest.is_zero() || udp::takes_as_long(one, other)
     }
 
     #[cfg(debug_assertions)]
@@ -144,11 +151,13 @@ impl UdpListener {
     pub(super) fn known_route(&self, addresses: &[SocketAddr]) -> Option<(udp::Route, bool)> {
         let known = self.memory.route(&self.at(addresses.iter().copied()));
         known.filter(|(route, _)| {
-            // Round trips of a test depend on how busy the machine is.
-            let is_same =
-                self.shortest.is_zero() || udp::takes_as_long(route.round_trip, self.round_trip);
+            let is_same = self.takes_as_long(route.round_trip, self.round_trip);
             // A firewall that lets in only answers has to know a port of ours.
-            let is_open = !route.guarded || !self.let_in.is_empty();
+            let is_known = |socket: &UdpSocket| {
+                let own = socket.local_addr();
+                own.is_ok_and(|own| own.is_ipv4() == route.address.is_ipv4())
+            };
+            let is_open = !route.guarded || self.let_in.iter().any(is_known);
             is_same && is_open && self.is_long(route.round_trip) && !self.memory.was_slower()
         })
     }
@@ -290,16 +299,20 @@ pub(crate) struct UdpRoute {
 /// An earlier copy's data took the route. Probes ask whether that still works, but data does
 /// not wait for the answer.
 struct Untested {
-    /// None once the client needs their socket.
-    probes: Mutex<Option<Arc<udp::Probes>>>,
-    /// What they found.
-    answer: OnceLock<udp::Route>,
+    probes: Mutex<Asked>,
     /// Whether somebody waits for the first answer (`UdpRoute::await_answer`).
     is_awaited: AtomicBool,
     /// Where the server may accept TCP connections. Nobody has asked for that.
     candidates: (Vec<TcpCandidate>, Vec<Vec<SocketAddr>>),
     /// What was found once it mattered.
     tcp: OnceLock<OverTcp>,
+}
+
+/// The probes of an earlier copy's way, and what they last found.
+struct Asked {
+    /// None once the client needs their socket.
+    probes: Option<Arc<udp::Probes>>,
+    answer: Option<udp::Route>,
 }
 
 /// How data can go over TCP: the addresses, and the connections that found that out.
@@ -357,25 +370,31 @@ pub(super) enum Choice {
 impl Untested {
     /// What the probes have found by now of the same address as `route`'s.
     fn answer(&self, route: &udp::Route) -> Option<udp::Route> {
-        if let Some(probes) = &*self.probes.lock().unwrap() {
-            let found = probes.first(&[route.address], Instant::now());
-            found.map(|found| *self.answer.get_or_init(|| found));
-        }
-        self.answer.get().copied()
+        let mut asked = self.probes.lock().unwrap();
+        // They can find that larger datagrams get through as well.
+        let found = asked.probes.as_ref();
+        let found = found.and_then(|it| it.first(&[route.address], Instant::now()));
+        asked.answer = found.or(asked.answer);
+        asked.answer
     }
 
     /// Whether they have asked long enough without an answer.
     fn is_unanswered(&self) -> bool {
-        let probes = self.probes.lock().unwrap();
-        probes.as_ref().is_some_and(|probes| probes.is_over())
+        let asked = self.probes.lock().unwrap();
+        asked.probes.as_ref().is_some_and(|probes| probes.is_over())
     }
 
     /// What a client of a guarded `route` needs. The probes cannot go on with that socket.
     fn doorbell(&self, route: &udp::Route) -> Option<UdpSocket> {
-        let mut probes = self.probes.lock().unwrap();
-        let doorbell = probes.as_ref()?.doorbell(route)?;
-        *probes = None;
+        let mut asked = self.probes.lock().unwrap();
+        let doorbell = asked.probes.as_ref()?.doorbell(route)?;
+        asked.probes = None;
         Some(doorbell)
+    }
+
+    /// The copy does without it.
+    fn stop(&self) {
+        self.probes.lock().unwrap().probes = None;
     }
 }
 
@@ -431,8 +450,10 @@ impl UdpRoute {
             Instead::Ssh(ssh)
         };
         let untested = Untested {
-            probes: Mutex::new(Some(probes)),
-            answer: OnceLock::new(),
+            probes: Mutex::new(Asked {
+                probes: Some(probes),
+                answer: None,
+            }),
             is_awaited: AtomicBool::new(false),
             candidates,
             tcp: OnceLock::new(),
@@ -860,9 +881,7 @@ impl UdpRoute {
                     Some(answer) => *route = answer,
                     // It has taken a while until there was something to send.
                     None if untested.is_unanswered() => {
-                        *choice = Choice::Tcp;
-                        self.connection_failed(&anyhow!(NOT_ANY_MORE));
-                        self.listener.memory.forget_route(true);
+                        self.close(&mut choice, &anyhow!(NOT_ANY_MORE));
                         return None;
                     }
                     None => {}
@@ -887,9 +906,10 @@ impl UdpRoute {
                 Err(error) => {
                     // Nothing will come through the way that they keep open.
                     *probes = None;
-                    self.connection_failed(&error.into());
                     if self.untested.is_some() {
-                        self.listener.memory.forget_route(true);
+                        self.close(&mut choice, &error.into());
+                    } else {
+                        self.connection_failed(&error.into());
                     }
                     return None;
                 }
@@ -916,14 +936,14 @@ impl UdpRoute {
         if let Some(speed) = speed.filter(|_| !is_limited) {
             self.listener.memory.note_speed(speed);
         }
-        // If the probes were not answered, nobody has found out more than was known.
-        let route = match &self.untested {
-            Some(untested) => untested.answer(route),
-            None => Some(*route),
-        };
-        if let Some(route) = route {
+        if let Some(untested) = &self.untested {
+            // Nobody has asked about TCP. So this does not count for another day.
+            if let Some(answer) = untested.answer(route) {
+                self.listener.memory.correct_route(&answer);
+            }
+        } else {
             let tcp = matches!(self.instead, Instead::Tcp(_));
-            self.listener.memory.note_route(&route, tcp);
+            self.listener.memory.note_route(route, tcp);
         }
     }
 
@@ -933,9 +953,13 @@ impl UdpRoute {
         self.untested.is_some() && self.gave_up()
     }
 
-    /// The server's data port does not answer at all.
-    pub(super) fn note_silent_port(&self) {
-        self.listener.memory.forget_route(false);
+    /// TCP does not get through, either. If probes over UDP were not answered, the server's
+    /// data port seems to be closed.
+    pub(super) fn note_no_tcp(&self) {
+        let untested = self.untested.as_ref();
+        if untested.is_some_and(|it| it.probes.lock().unwrap().answer.is_none()) {
+            self.listener.memory.forget_route(false);
+        }
     }
 
     /// How data gets there over TCP where an earlier copy's data went over UDP. The first
@@ -944,7 +968,7 @@ impl UdpRoute {
         let untested = self.untested.as_ref().expect("an earlier copy's way");
         let found = untested.tcp.get_or_init(|| {
             let (candidates, resolved) = untested.candidates.clone();
-            let wait = self.listener.round_trip + UNANSWERED_FOR;
+            let wait = tcp_probe_wait(Some(self.listener.round_trip));
             find_tcp(candidates, &resolved, wait).unwrap_or_default()
         });
         found.clone()
@@ -969,13 +993,22 @@ impl UdpRoute {
                 std::thread::sleep(until.saturating_sub(began.elapsed()));
                 let Some(copy) = copy.upgrade() else { return };
                 let is_answered = client.upgrade().is_none_or(|client| client.is_answered());
-                if is_answered || copy.gave_up() || copy.gets_through(&route) {
+                if copy.gave_up() {
+                    return;
+                }
+                if is_answered || copy.gets_through(&route) {
+                    if until != soon {
+                        copy.over_tcp().tested.clear();
+                    }
                     return;
                 }
                 if until == soon {
                     copy.over_tcp();
                 } else {
-                    copy.close();
+                    let mut choice = copy.choice.lock().unwrap();
+                    if copy.is_unanswered(&choice) {
+                        copy.close(&mut choice, &anyhow!(NOT_ANY_MORE));
+                    }
                 }
             }
         });
@@ -987,22 +1020,29 @@ impl UdpRoute {
         answer.is_some_and(|it| it.guarded <= route.guarded && it.segment >= route.segment)
     }
 
-    /// Nothing gets through any more where an earlier copy's data did. End the connections,
-    /// so that their workers open others, which take another way.
-    fn close(&self) {
-        let mut choice = self.choice.lock().unwrap();
-        let Choice::Udp(_, _, Some(client)) = &*choice else {
-            return;
+    /// Whether this goes an earlier copy's way, and nothing has been answered there yet.
+    fn is_unanswered(&self, choice: &Choice) -> bool {
+        let is_unanswered = match choice {
+            Choice::Udp(_, _, Some(client)) => !client.is_answered(),
+            _ => false,
         };
-        if self.gave_up() || client.is_answered() {
-            return;
-        }
-        // Before the connections end, whose errors say less.
-        self.connection_failed(&anyhow!(NOT_ANY_MORE));
-        client.end();
-        *choice = Choice::Tcp;
-        drop(choice);
+        self.untested.is_some() && is_unanswered
+    }
+
+    /// Nothing gets through any more where an earlier copy's data did, or `error` says that
+    /// more precisely. End the connections, so that their workers open others, which take
+    /// another way.
+    fn close(&self, choice: &mut Choice, error: &anyhow::Error) {
+        // All this before the connections end. Their workers may note more, or be the last
+        // of a copy.
         self.listener.memory.forget_route(true);
+        self.connection_failed(error);
+        if let Some(untested) = &self.untested {
+            untested.stop();
+        }
+        if let Choice::Udp(_, _, Some(client)) = std::mem::replace(choice, Choice::Tcp) {
+            client.end();
+        }
     }
 
     /// Go the other way from now on after `error` ended a connection.
@@ -1013,16 +1053,15 @@ impl UdpRoute {
         }
     }
 
-    /// The same if the connection never opened. If none has, an earlier copy's way may be
-    /// closed, so the next copy had better ask.
+    /// The same if the connection never opened. If none has on an earlier copy's way, that
+    /// may be closed.
     pub(super) fn opening_failed(&self, error: &anyhow::Error) {
-        self.connection_failed(error);
-        let is_closed = match &*self.choice.lock().unwrap() {
-            Choice::Udp(_, _, Some(client)) => self.untested.is_some() && !client.is_answered(),
-            _ => false,
-        };
-        if is_closed {
-            self.listener.memory.forget_route(true);
+        let mut choice = self.choice.lock().unwrap();
+        if self.is_unanswered(&choice) {
+            self.close(&mut choice, error);
+        } else {
+            drop(choice);
+            self.connection_failed(error);
         }
     }
 
@@ -1687,8 +1726,6 @@ mod tests {
     #[test]
     fn the_way_of_an_earlier_copy_is_taken_at_once() {
         let cache = crate::test_support::tempdir().unwrap();
-        // It would take long to find out that this one does not answer.
-        let server = Server::silent(true);
         let known = |round_trip, guarded| udp::Route {
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, 47_600)),
             round_trip: Duration::from_millis(round_trip),
@@ -1696,6 +1733,8 @@ mod tests {
             guarded,
         };
         let asked = |of: &str, route: Option<(udp::Route, bool)>, change: fn(&mut UdpListener)| {
+            // It would take long to find out that this one does not answer.
+            let server = Server::silent(true);
             let look_up = || Memory::for_test(cache.path(), of).going(Way::ToServer);
             if let Some((route, tcp)) = route {
                 look_up().note_route(&route, tcp);

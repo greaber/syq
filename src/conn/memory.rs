@@ -509,6 +509,16 @@ impl UdpMemory {
         });
     }
 
+    /// Data still goes there, as this `route` shows. That it does over TCP is as old as it
+    /// was.
+    pub(super) fn correct_route(&self, route: &Route) {
+        self.memory.note(|facts| {
+            if let Some(known) = &mut facts.udp_route {
+                (known.segment, known.guarded) = (route.segment, route.guarded);
+            }
+        });
+    }
+
     /// Nothing gets through there any more, unless it does `over_tcp`.
     pub(super) fn forget_route(&self, over_tcp: bool) {
         self.memory.note(|facts| {
@@ -872,6 +882,19 @@ mod tests {
         look_up("box").note_route(&route, true);
         pass(DAY - HOUR);
         assert!(look_up("box").route(&addresses).is_some());
+        pass(2 * HOUR);
+        assert_eq!(look_up("box").route(&addresses), None);
+
+        // What a copy on this way finds out counts, but not for longer.
+        look_up("box").note_route(&route, true);
+        pass(DAY - HOUR);
+        let smaller = Route {
+            segment: 1232,
+            guarded: false,
+            ..route
+        };
+        look_up("box").correct_route(&smaller);
+        assert_eq!(look_up("box").route(&addresses), Some((smaller, true)));
         pass(2 * HOUR);
         assert_eq!(look_up("box").route(&addresses), None);
 
