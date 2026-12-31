@@ -484,9 +484,9 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
     );
 }
 
-/// A metadata request either leaves a connection idle or closes it.
-/// The listing must not open another one for a preview.
-#[tokio::test(start_paused = true)]
+/// The listing can use an idle metadata connection. It must not open
+/// another one for a preview, even if the idle connection goes away.
+#[tokio::test]
 async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
     use crate::s3::{client::continuations, listing::engine::Page};
     use aws_smithy_types::byte_stream::ByteStream;
@@ -510,7 +510,13 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
         <NextContinuationToken>B</NextContinuationToken><Contents>";
     const END: &str = "<Key>item</Key></Contents></ListBucketResult>";
     const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    for spare in [false, true] {
+    #[derive(PartialEq, Eq)]
+    enum Spare {
+        None,
+        Ready,
+        ClosesAfterRequest,
+    }
+    for spare in [Spare::None, Spare::Ready, Spare::ClosesAfterRequest] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let client = http_client_for(Default::default(), None, false);
@@ -519,7 +525,9 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
         let wire = async {
             let (mut current, _) = listener.accept().await.unwrap();
             read(&mut current, "?list-type=2&continuation-token=A").await;
-            tokio::time::advance(crate::s3::tuning::HIGH_LATENCY).await;
+            // Delay the reply to qualify for overlap. Keep the real clock
+            // while using TCP so it cannot jump to the connection deadline.
+            tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY).await;
             current
                 .write_all(
                     format!(
@@ -532,18 +540,22 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
                 .unwrap();
             let (mut idle, _) = listener.accept().await.unwrap();
             read(&mut idle, "metadata").await;
-            let answer: &[u8] = if spare {
-                EMPTY
-            } else {
+            let answer: &[u8] = if spare == Spare::None {
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                EMPTY
             };
             idle.write_all(answer).await.unwrap();
             read_header.notified().await;
             assert_eq!(*prepared.lock().unwrap(), [true]);
-            if spare {
+            if spare != Spare::None {
                 // Do not finish A until the service actually receives B.
                 read(&mut idle, "?list-type=2&continuation-token=B").await;
-                idle.write_all(EMPTY).await.unwrap();
+                if spare == Spare::ClosesAfterRequest {
+                    drop(idle);
+                } else {
+                    idle.write_all(EMPTY).await.unwrap();
+                }
                 current.write_all(END.as_bytes()).await.unwrap();
             } else {
                 assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
@@ -564,7 +576,7 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
                     if token == "B" {
                         prepared.lock().unwrap().push(continuations::previewing());
                     }
-                    let response = get(client, &url).await.unwrap();
+                    let response = get(client, &url).await?;
                     if token == "B" {
                         assert!(response.status().is_success());
                         return Ok(Page::default());
@@ -589,10 +601,22 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
                 pages.page("A", send).await.unwrap().next.as_deref(),
                 Some("B")
             );
-            pages.page("B", send).await.unwrap();
+            // A broken connection belongs to B. The caller still gets A.
+            let next = pages.page("B", send).await;
+            if spare == Spare::ClosesAfterRequest {
+                assert!(matches!(next, Err(e) if e.is::<ConnectorError>()));
+            } else {
+                next.unwrap();
+            }
         };
-        tokio::join!(wire, walk);
-        let expected: &[bool] = if spare { &[true] } else { &[true, false] };
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wire, walk) })
+            .await
+            .expect("listing did not finish");
+        let expected: &[bool] = if spare == Spare::None {
+            &[true, false]
+        } else {
+            &[true]
+        };
         assert_eq!(*prepared.lock().unwrap(), expected);
     }
 }
