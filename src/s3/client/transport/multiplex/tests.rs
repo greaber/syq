@@ -1765,5 +1765,8 @@ async fn small_objects_share_other_connections_while_there_is_no_port() {
     let batch = futures_util::future::join_all(batch);
     let batch = tokio::time::timeout(limit, batch).await.unwrap();
     assert!(batch.iter().all(Result::is_ok), "{batch:?}");
+    // Also of the one that looked for a port for HTTP/2.
+    let held = |response: &HttpResponse| response.extension::<ports::Held>().is_some();
+    assert!(batch.iter().flatten().any(held));
     server.abort();
 }

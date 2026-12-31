@@ -8,7 +8,8 @@ use super::{
     super::continuations::{self, listing},
     ahead::Ready,
     connect_to, http1, pool, ports, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
-    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
+    ConnectionMetadata, ConnectorError, HttpConnectorFuture, HttpResponse, SdkBody, Stream,
+    TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -598,8 +599,16 @@ impl Turn {
             self.opening = None;
             self.socket = Some(socket);
         }
+        // Whoever has waited for a stream above keeps the mark.
+        let marked = |response: HttpConnectorFuture| async move {
+            let mut response = response.await?;
+            if held {
+                response.add_extension(ports::Held);
+            }
+            Ok(response)
+        };
         let Some(socket) = &self.socket else {
-            return http1(&usual, request, reuse, self.is_alone()).await;
+            return marked(http1(&usual, request, reuse, self.is_alone())).await;
         };
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             let weak = Arc::downgrade(socket);
@@ -639,7 +648,7 @@ impl Turn {
             return std::future::pending().await;
         }
         if drained {
-            return http1(&usual, request, reuse, self.is_alone()).await;
+            return marked(http1(&usual, request, reuse, self.is_alone())).await;
         }
         let upload = put_size(&request);
         let follow =
