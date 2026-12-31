@@ -556,10 +556,11 @@ impl Turn {
             }
             None => None,
         };
-        if opened.as_ref().is_some_and(|opened| {
+        let held = opened.as_ref().is_some_and(|opened| {
             let error = opened.as_ref().err();
             error.is_some_and(|error| ports::is_shortage(error))
-        }) {
+        });
+        if held {
             // Go on without another connection. One that is open may have room, and the
             // usual pool knows how to wait for a port.
             self.opening = None;
@@ -684,6 +685,10 @@ impl Turn {
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
         let follow = continuations::can_watch(follow, &response);
+        let mut response = response;
+        if held {
+            response.extensions_mut().insert(ports::Held);
+        }
         HttpResponse::try_from(response.map(|body| {
             let answer = Answer {
                 body,

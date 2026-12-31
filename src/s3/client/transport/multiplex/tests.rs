@@ -1674,7 +1674,8 @@ async fn requests_share_streams_while_there_is_no_port() {
         let limit = Duration::from_secs(10);
         let (second, first) = tokio::join!(tokio::time::timeout(limit, second), end);
         let second = second.unwrap();
-        assert!(second.is_ok(), "{streams} {second:?}");
+        let second = second.unwrap();
+        assert!(second.extension::<ports::Held>().is_some());
         // Whoever has to do without another connection says why.
         assert!(ports.told());
         drop(second);
