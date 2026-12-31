@@ -694,7 +694,6 @@ impl Sessions {
         }
         if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
-                session.ensure_replaces_nothing(args)?;
                 session
                     .check_container(&destination.path, args.native.target_existence)
                     .await?;

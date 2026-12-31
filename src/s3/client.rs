@@ -10,6 +10,7 @@ use super::{
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
+    operation::get_object::GetObjectOutput,
     Client,
 };
 use aws_smithy_http_client::{
@@ -42,7 +43,7 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
 use transport::http_client_for;
-pub(super) use transport::{callback_request, whole_object, Ahead, Cost};
+pub(super) use transport::{callback_request, is_shortage, whole_object, Ahead, Cost, Waited};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -136,6 +137,13 @@ impl std::fmt::Display for BodyStalled {
 }
 impl std::error::Error for BodyStalled {}
 
+/// The error for that, which is also noted.
+pub(super) fn body_stalled() -> BodyStalled {
+    super::stall::failed(super::stall::Failure::TIMEOUT);
+    super::diagnostics::no_data(super::stall::Failure::TIMEOUT);
+    BodyStalled
+}
+
 /// Await `read`, one read of a response body, for at most
 /// [`BODY_IDLE_TIMEOUT`]. The limit is on each read, so a body that keeps
 /// arriving may take any time in all.
@@ -144,7 +152,7 @@ pub(super) async fn body_read<F: std::future::Future>(
 ) -> std::result::Result<F::Output, BodyStalled> {
     tokio::time::timeout(BODY_IDLE_TIMEOUT, read)
         .await
-        .map_err(|_| BodyStalled)
+        .map_err(|_| body_stalled())
 }
 
 /// Default per-request timeouts: bounded connection setup and header wait, with
@@ -224,9 +232,13 @@ impl Intercept for ObserveOutage {
         &self,
         context: &BeforeTransmitInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         super::tuning::sends(context.request().method());
+        if super::stall::any_failed() {
+            // Another machine may have to sign it now. `cancel::Connector` counts it next.
+            cfg.interceptor_state().unset::<super::stall::Again>();
+        }
         Ok(())
     }
     // Once an attempt is over, with the body of a refusal, and before the wait
@@ -236,7 +248,7 @@ impl Intercept for ObserveOutage {
         &self,
         context: &FinalizerInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
         let status = response.map(|response| response.status().as_u16());
@@ -253,6 +265,19 @@ impl Intercept for ObserveOutage {
             self.0.refused();
         }
         super::tuning::Peers::attempted(accepted, refused);
+        match context.output_or_error() {
+            // The data of an object has yet to come.
+            Some(Ok(output)) if output.downcast_ref::<GetObjectOutput>().is_some() => {}
+            Some(Err(error)) if !status.is_some_and(super::stall::is_final) => {
+                let failure = super::stall::Failure::new(status, error);
+                if failure != super::stall::Failure::GIVEN_UP {
+                    super::stall::failed(failure);
+                    // While the SDK waits, if it sends the request again.
+                    cfg.interceptor_state().store_put(super::stall::again());
+                }
+            }
+            _ => super::stall::progress(),
+        }
         Ok(())
     }
     fn read_after_execution(
@@ -391,14 +416,25 @@ impl Intercept for Headers {
     fn name(&self) -> &'static str {
         "SyqS3Headers"
     }
+    fn read_before_attempt(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = super::diagnostics::request(context.request(), cfg) {
+            cfg.interceptor_state().store_put(attempt);
+        }
+        Ok(())
+    }
     fn modify_before_transmit(
         &self,
         context: &mut BeforeTransmitInterceptorContextMut<'_>,
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = super::diagnostics::request(context.request_mut()) {
-            cfg.interceptor_state().store_put(attempt);
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            attempt.sends(context.request_mut());
         }
         Ok(())
     }
@@ -408,8 +444,22 @@ impl Intercept for Headers {
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = cfg.load::<super::diagnostics::Attempt>() {
-            super::diagnostics::response(attempt, context.response().status().as_u16());
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            let response = context.response();
+            let held = response.extension::<transport::Held>().is_some();
+            attempt.answered(response.status().as_u16(), held);
+        }
+        Ok(())
+    }
+    fn read_after_attempt(
+        &self,
+        context: &FinalizerInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(attempt) = super::diagnostics::attempt(cfg) {
+            let error = context.output_or_error().and_then(|result| result.err());
+            attempt.ends(error.map(|error| error as _));
         }
         Ok(())
     }
@@ -602,44 +652,6 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
-/// What Google Cloud Storage calls the version of an object. It says so in a header
-/// of its own.
-#[derive(Clone, Debug, Default)]
-struct Generation(std::sync::Arc<std::sync::Mutex<Option<String>>>);
-impl Intercept for Generation {
-    fn name(&self) -> &'static str {
-        "SyqS3Generation"
-    }
-    fn read_after_transmit(
-        &self,
-        context: &BeforeDeserializationInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> std::result::Result<(), BoxError> {
-        let generation = context.response().headers().get("x-goog-generation");
-        *self.0.lock().unwrap() = generation.map(str::to_owned);
-        Ok(())
-    }
-}
-
-/// The version of an object on Google Cloud Storage, if it still has `etag`.
-pub(super) async fn google_version(
-    client: &Client,
-    bucket: &str,
-    key: &str,
-    etag: &str,
-) -> Result<String> {
-    let generation = Generation::default();
-    let head = client.head_object().bucket(bucket).key(key).customize();
-    let head = head.interceptor(generation.clone()).send().await;
-    let head = head.map_err(|error| request_error("S3 HEAD", error))?;
-    if head.e_tag() != Some(etag) {
-        return Err(source_changed("S3 server-side copy"));
-    }
-    let version = generation.0.lock().unwrap().take();
-    version.context("Google Cloud Storage omitted the object's generation")
-}
-
 /// The source of a copy is no longer the one that the copy is for.
 pub(super) fn source_changed(operation: &str) -> anyhow::Error {
     anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
@@ -708,6 +720,7 @@ pub(super) async fn connect_authorized(
     authorization: Option<std::sync::Arc<super::authorization::Authorization>>,
     outage: Option<std::sync::Arc<super::outage::Outage>>,
 ) -> Result<Connection> {
+    options.signed_elsewhere = authorization.is_some();
     let shared = if let Some(authorization) = &authorization {
         options.endpoint = Some(authorization.configuration.endpoint.clone());
         options.region = Some(authorization.configuration.region.clone());
@@ -972,6 +985,9 @@ async fn connect_with(
     }
     if let Some(endpoint) = endpoint {
         config = config.endpoint_url(endpoint).force_path_style(true);
+    }
+    if options.is_google() {
+        config = config.push_auth_scheme(super::google::Signing::default());
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
 }

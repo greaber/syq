@@ -150,6 +150,7 @@ pub(in crate::s3::client) fn short_object<B>(
             (whole || batched) && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
+                    && !headers.contains_key("x-goog-copy-source")
                     && !request.uri().query().is_some_and(|query| {
                         query.split('&').any(|pair| pair.starts_with("uploadId="))
                     })
@@ -562,6 +563,9 @@ impl Turn {
             error.is_some_and(|error| ports::is_shortage(error))
         });
         if held {
+            if let Some(ports::Waited(waited)) = request.extensions().get() {
+                waited.store(true, Relaxed);
+            }
             // Go on without another connection. One that is open may have room, and the
             // usual pool knows how to wait for a port.
             self.opening = None;

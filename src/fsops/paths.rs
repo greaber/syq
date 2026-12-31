@@ -55,7 +55,7 @@ pub fn join(root: &[u8], rel: &[u8]) -> PathBytes {
     v
 }
 
-pub(super) fn base32(bytes: &[u8]) -> String {
+pub(crate) fn base32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut bits = 0u32;
