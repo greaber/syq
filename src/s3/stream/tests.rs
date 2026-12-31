@@ -272,6 +272,70 @@ async fn refused_multipart_does_not_hold_the_signer_for_a_sibling() {
     );
 }
 
+/// Google Cloud Storage would replace the object regardless of the condition. The
+/// client looks for it once the machine that signs may be gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_has_its_look_for_the_object_signed_ahead() {
+    use crate::s3::authorization::{Authorization, Signer, Unsigned};
+    use std::os::unix::net::UnixStream;
+    let mut args = arguments(true);
+    args.copy_policy.if_exists = Some(crate::cli::IfExists::ErrorIfDifferent);
+    let controls = Controls::new(&args, Report::start(&args).unwrap());
+    let options = args.storage.options.clone().unwrap();
+    let mut signer = Signer::fixture(authorization_request(
+        &args,
+        &options,
+        "object",
+        crate::cli::Existence::Any,
+    ));
+    signer.configuration.endpoint = "https://storage.googleapis.com".into();
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let authorization = Arc::new(Authorization::new(
+        options.bucket.clone(),
+        signer.configuration.clone(),
+        client,
+    ));
+    let signed = std::thread::spawn(move || {
+        crate::destination::storage::serve_signing(&mut server, &signer, || false)
+    });
+    let session = Session::connect(
+        options.clone(),
+        &controls,
+        2,
+        2,
+        usize::MAX,
+        Some(authorization.clone()),
+    )
+    .await
+    .unwrap();
+    let plan = Plan {
+        session: &session,
+        options,
+        controls: &controls,
+        key: "object".into(),
+        target: "object".into(),
+        placement: Default::default(),
+        source_meta: None,
+    };
+    session.prepare(&plan, Some(2), false).await.unwrap();
+    authorization.finish().await.unwrap();
+    signed.join().unwrap().unwrap();
+    let requests = authorization.signed_so_far();
+    let creates = |r: &&Unsigned| r.headers.get("if-none-match").is_some_and(|v| v == "*");
+    assert_eq!(requests.iter().filter(creates).count(), 1, "{requests:?}");
+    let look = Unsigned::new("HEAD", "object");
+    assert!(requests.contains(&look), "{requests:?}");
+    // One is enough if the copy asks about the object anyway.
+    let mut requests = vec![
+        look.clone(),
+        Unsigned::new("PUT", "object").header("if-none-match", "*"),
+        Unsigned::new("PUT", "other"),
+    ];
+    authorization.add_looks(&mut requests);
+    assert_eq!(requests.iter().filter(|r| **r == look).count(), 1);
+    assert_eq!(requests.len(), 3);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

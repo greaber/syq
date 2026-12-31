@@ -630,7 +630,8 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
             // This optional preflight avoids reading and uploading a rejected
             // stream. Write-only credentials can still use conditional writes:
             // a failed HEAD is not proof of absence, and publication below
-            // always retains If-None-Match for this policy.
+            // always retains If-None-Match for this policy. (Google Cloud
+            // Storage ignores that, so there the client insists on a HEAD.)
             head.unwrap_or(None)
         }
     };

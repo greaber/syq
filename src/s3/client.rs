@@ -915,15 +915,16 @@ async fn connect_with(
         })
         .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
+    if let Some(endpoint) = endpoint {
+        let look = replaces_regardless(Some(&endpoint));
+        config = config.endpoint_url(endpoint).force_path_style(true);
+        if look {
+            config = new_objects::look_first(config);
+        }
+    }
+    // After that, since a look that fails is counted as the write that it is for.
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));
-    }
-    if let Some(endpoint) = endpoint {
-        let ask = replaces_regardless(Some(&endpoint));
-        config = config.endpoint_url(endpoint).force_path_style(true);
-        if ask {
-            config = new_objects::ask_first(config);
-        }
     }
     Ok(connect_region(config, options, shared.region(), fixed_region).await)
 }

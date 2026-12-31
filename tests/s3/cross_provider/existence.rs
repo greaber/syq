@@ -1045,7 +1045,8 @@ fn a_service_that_would_replace_objects_is_asked_before_each_write() {
     }
 }
 
-/// A copy from a pipe learns only from the refused write that an object is there.
+/// A copy from a pipe learns only from the refused write that an object is there. Then
+/// it compares the two.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_leaves_an_object_that_differs_to_a_service_that_would_replace_it() {
@@ -1053,10 +1054,10 @@ fn a_stream_leaves_an_object_that_differs_to_a_service_that_would_replace_it() {
     let source = Store::start("source-key", &[]);
     // In one request, and in parts.
     for size in [4, 6 << 20] {
-        std::fs::write(temp.path().join("input"), vec![b'x'; size]).unwrap();
-        for policy in ["--if-exists=error-if-different", "--if-exists=error"] {
-            let destination =
-                Store::start("destination-key", &[("backup", "kept", b"theirs", &[])]);
+        let ours: &'static [u8] = vec![b'x'; size].leak();
+        std::fs::write(temp.path().join("input"), ours).unwrap();
+        for (there, code) in [(&b"theirs"[..], 1), (ours, 0)] {
+            let destination = Store::start("destination-key", &[("backup", "kept", there, &[])]);
             destination.faults.lock().unwrap().ignore_conditions = true;
             let mut command = syq(temp.path());
             configure(&mut command, &source, &destination);
@@ -1072,14 +1073,21 @@ fn a_stream_leaves_an_object_that_differs_to_a_service_that_would_replace_it() {
                     "--as",
                     "kept",
                 ])
-                .args([policy, "--performance-tuning", "s3-part-size=5M"])
-                .capture_output()
+                .args(["--if-exists=error-if-different"])
+                .args(["--performance-tuning", "s3-part-size=5M"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_guarded()
+                .unwrap()
+                .wait_with_output()
                 .unwrap();
-            let case = format!("{size} {policy}\n{}", output_text(&output));
-            assert_eq!(output.status.code(), Some(1), "{case}");
-            assert_eq!(
-                destination.object("backup", "kept").unwrap().body,
-                b"theirs",
+            let case = format!("{size} {code}\n{}", output_text(&output));
+            assert_eq!(output.status.code(), Some(code), "{case}");
+            if code != 0 {
+                assert!(case.contains("destination contents differ"), "{case}");
+            }
+            assert!(
+                destination.object("backup", "kept").unwrap().body == there,
                 "{case}"
             );
         }

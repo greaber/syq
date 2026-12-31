@@ -378,7 +378,9 @@ with one HEAD request for the bucket itself.
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix. Google Cloud Storage
   doesn't offer that to S3 clients, so syq looks for each object right before
-  it writes it. An object that appears during that write is still replaced.
+  it writes it, which takes a HEAD request and the permission to read the
+  object. An object that appears during that write is still replaced. The same
+  applies to `--if-exists=error` and `error-if-different`.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.

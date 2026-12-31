@@ -1010,6 +1010,21 @@ impl Authorization {
             }
         }
     }
+    /// Adds the HEAD that the client sends right before each of `requests` that must
+    /// create its object, where it does so.
+    pub(super) fn add_looks(&self, requests: &mut Vec<Unsigned>) {
+        if !super::client::replaces_regardless(Some(&self.configuration.endpoint)) {
+            return;
+        }
+        let creates = |r: &&Unsigned| r.headers.get("if-none-match").is_some_and(|v| v == "*");
+        let looks = requests.iter().filter(creates).map(|write| Unsigned {
+            bucket: write.bucket.clone(),
+            ..Unsigned::new("HEAD", &write.key)
+        });
+        let looks: BTreeSet<_> = looks.collect();
+        requests.retain(|request| !looks.contains(request));
+        requests.extend(looks);
+    }
     /// Signs `requests` before they are sent, described as the client that
     /// `options` configures will send them.
     pub(super) async fn prepare(
@@ -1017,19 +1032,7 @@ impl Authorization {
         options: &super::Options,
         mut requests: Vec<Unsigned>,
     ) -> Result<()> {
-        // The client asks for these objects before it creates them.
-        if super::client::replaces_regardless(Some(&self.configuration.endpoint)) {
-            let new = |r: &&Unsigned| r.headers.get("if-none-match").is_some_and(|v| v == "*");
-            let asks: Vec<_> = requests
-                .iter()
-                .filter(new)
-                .map(|write| Unsigned {
-                    bucket: write.bucket.clone(),
-                    ..Unsigned::new("HEAD", &write.key)
-                })
-                .collect();
-            requests.extend(asks);
-        }
+        self.add_looks(&mut requests);
         for request in &mut requests {
             // Use the same canonical fields as the executing HTTP transport.
             // Content headers still travel with metadata updates, but are not

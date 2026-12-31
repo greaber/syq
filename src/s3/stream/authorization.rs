@@ -21,6 +21,7 @@ impl Session {
         let Some(authorization) = &self.authorization else {
             return Ok(());
         };
+        authorization.add_looks(&mut requests);
         for request in &mut requests {
             // Use the same canonical fields as the executing HTTP transport.
             // Content headers still travel with metadata updates, but are not
