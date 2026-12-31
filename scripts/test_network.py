@@ -1,19 +1,47 @@
 #!/usr/bin/env python3
-"""Run a test command with only loopback on Linux. No online retry."""
+"""Run a test or benchmark in a private network with only loopback. No online retry.
+
+COMMAND and everything it starts share the network. Nothing in it can reach
+the Internet or the host's servers, or take the host's ports. A benchmark runs
+its server and syq in the same COMMAND, or uses the server that --s3 starts:
+
+  scripts/test_network.py python3 my-server-and-syq.py
+  scripts/test_network.py --s3 --rtt 50 python3 scripts/benchmark-s3.py \\
+    --syq target/release/syq --output target/s3-benchmark
+  scripts/test_network.py --s3 --net-admin sh -c '
+    sysctl -qw net.ipv4.ip_local_port_range="30000 30999"
+    syq cp --srcs-in data --to s3://$SYQ_TEST_BUCKET --into copy'
+
+Every invocation gets a new network with all its ports free. To see how copies
+affect the next ones, run them in one COMMAND. Without --rtt, loopback has the
+host's settings. On macOS COMMAND runs on the host's network.
+"""
+import argparse
+import contextlib
+import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
+
+from tooling import ForwardSignals, ToolError, output, report_errors, tools_directory
 
 
-def isolated(command):
+def isolated(command, *, rtt=None, net_admin=False, storage=False):
     if sys.platform != "linux":
         return command
+    # Every packet crosses loopback once, so each direction takes half the time.
+    delay = "" if rtt is None else f"{rtt / 2:f}ms"
+    capabilities = "-all,+net_admin" if net_admin else "-all"
     # Keep the host filesystem (in particular, sparse files and deep trees).
     # A network namespace alone would still let libc ask the host's resolver
     # over a Unix socket. Hide those sockets and supply local name service.
     return [
         "unshare", "--map-current-user", "--keep-caps", "--net", "--mount",
         "--propagation", "private", "sh", "-ec", r"""
+            delay=$1 capabilities=$2 storage=$3
+            shift 3
             ip link set lo up
             test "$(ip -o link show up | wc -l)" = 1
             mount -t tmpfs -o nosuid,nodev,size=1M tmpfs /run
@@ -22,11 +50,24 @@ def isolated(command):
             mount --bind /run/hosts /etc/hosts
             mount --bind /run/nsswitch /etc/nsswitch.conf
             if [ -e /etc/resolv.conf ]; then mount --bind /dev/null /etc/resolv.conf; fi
-            exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"
-        """, "test-network", *command,
+            if [ -n "$storage" ]; then
+                mkdir "$storage"
+                mount -t tmpfs -o nosuid,nodev,mode=700 tmpfs "$storage"
+            fi
+            if [ -n "$delay" ]; then
+                # The usual queue of 1000 packets drops some of a fast copy's.
+                tc qdisc add dev lo root netem delay "$delay" limit 1000000
+                # By default Linux reuses held ports early, but only on loopback.
+                echo 0 >/proc/sys/net/ipv4/tcp_tw_reuse
+            fi
+            exec setpriv --no-new-privs --bounding-set="$capabilities" \
+                --inh-caps="$capabilities" --ambient-caps="$capabilities" "$@"
+        """, "test-network", delay, capabilities, STORAGE if storage else "", *command,
     ]
 
 
+# Where a storage server keeps its files: in memory, gone with the network.
+STORAGE = "/run/storage"
 # Start with a pinned, multi-architecture root filesystem. Run the host's
 # programs with the same system libraries they were linked against.
 BASE = "docker.io/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
@@ -91,8 +132,89 @@ def container(directory, *, mounts=(), options=(), network="none"):
             ''', "test-network", str(os.getuid())]
 
 
+def storage_tests():
+    spec = importlib.util.spec_from_file_location("test_s3", ROOT / "scripts/test-s3.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def storage_server():
+    """The pinned storage server's executable, which needs no container to run."""
+    image = storage_tests().IMAGE
+    program = tools_directory() / f"storage-server-{image.rpartition(':')[2][:12]}"
+    if not program.exists():
+        program.parent.mkdir(parents=True, exist_ok=True)
+        created = output("docker", "create", "--network", "none", image).strip()
+        try:
+            with tempfile.TemporaryDirectory(dir=program.parent) as scratch:
+                output("docker", "cp", "--quiet", f"{created}:/usr/bin/silo", f"{scratch}/server")
+                os.rename(f"{scratch}/server", program)
+        finally:
+            output("docker", "rm", created)
+    return str(program)
+
+
+def beside_storage(server, command):
+    """Inside the network: run `command` with an empty storage server, which ends with it."""
+    for name in ("AWS_SESSION_TOKEN", "AWS_PROFILE", "SYQ_TEST_HEADERS"):
+        os.environ.pop(name, None)
+    os.environ.update(
+        AWS_ENDPOINT_URL_S3="http://127.0.0.1:9000", AWS_REGION="us-east-1",
+        AWS_ACCESS_KEY_ID="syq-test-user", AWS_SECRET_ACCESS_KEY="syq-test-password",
+        AWS_CONFIG_FILE="/dev/null", AWS_SHARED_CREDENTIALS_FILE="/dev/null",
+        AWS_EC2_METADATA_DISABLED="true", SYQ_TEST_BUCKET="syq-test")
+    children = ForwardSignals()
+    # Neither the server nor the command outlives this process, even if it is killed.
+    tied = ["setpriv", "--pdeathsig", "KILL"]
+    process = subprocess.Popen(
+        [*tied, server, "server", "--quiet", "--address", "127.0.0.1:9000", STORAGE],
+        env=dict(os.environ, HOME="/run", MINIO_BROWSER="off", MINIO_ROOT_USER=os.environ["AWS_ACCESS_KEY_ID"],
+                 MINIO_ROOT_PASSWORD=os.environ["AWS_SECRET_ACCESS_KEY"]),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def check():
+        children.check()
+        if process.poll() is not None:
+            raise ToolError(f"the storage server ended with status {process.returncode}")
+
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            storage_tests().create_bucket(server, check)
+        status, _ = children.run(*tied, *command)
+        return status if status >= 0 else 128 - status
+    finally:
+        process.kill()
+        process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     usage="%(prog)s [--rtt MS] [--s3] [--net-admin] COMMAND [ARG ...]",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rtt", type=float, metavar="MS",
+                        help="give loopback a round trip of MS milliseconds, like a distant server's")
+    parser.add_argument("--s3", action="store_true",
+                        help="start an empty local S3 server first and set AWS_* and SYQ_TEST_BUCKET to use it")
+    parser.add_argument("--net-admin", action="store_true",
+                        help="let COMMAND change its network with tc, ip and sysctl")
+    parser.add_argument("--beside", metavar="SERVER", help=argparse.SUPPRESS)
+    parser.add_argument("command", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error("name a COMMAND to run")
+    if args.beside:
+        return beside_storage(args.beside, args.command)
+    if args.rtt is not None and not 0 < args.rtt < 60_000:
+        parser.error("--rtt takes a number of milliseconds")
+    if sys.platform != "linux" and (args.rtt is not None or args.s3 or args.net_admin):
+        parser.error("--rtt, --s3 and --net-admin need Linux")
+    command = args.command
+    if args.s3:
+        command = [sys.executable, str(ROOT / "scripts/test_network.py"), "--beside", storage_server(), *command]
+    command = isolated(command, rtt=args.rtt, net_admin=args.net_admin, storage=args.s3)
+    os.execvp(command[0], command)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("usage: scripts/test_network.py COMMAND [ARG ...]")
-    args = isolated(sys.argv[1:])
-    os.execvp(args[0], args)
+    sys.exit(report_errors(main))

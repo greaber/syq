@@ -60,13 +60,13 @@ def cleanup_stale(labels):
             pass
 
 
-def create_bucket(binary, children):
+def create_bucket(binary, check):
     # The shared checks read the syq binary from their command line.
     sys.argv[1:] = [binary]
-    spec = importlib.util.spec_from_file_location("checks", "tests/object-storage/check.py")
+    spec = importlib.util.spec_from_file_location("checks", ROOT / "tests/object-storage/check.py")
     checks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checks)
-    checks.create_fixture_bucket(60, children.check)
+    checks.create_fixture_bucket(60, check)
 
 
 def linux_checks(binary, server, children, label_args):
@@ -100,7 +100,7 @@ def main():
                for _, name in socket.if_nameindex() if name != "lo"):
             raise SystemExit("S3 checks require an isolated loopback interface")
         children = ForwardSignals()
-        create_bucket(args.binary, children)
+        create_bucket(args.binary, children.check)
         os.execv(sys.executable, [sys.executable, "tests/object-storage/run.py", args.binary])
     scope = pid_scope()
     labels = ["syq.ephemeral=true", "syq.script=test-s3.py"]
@@ -146,7 +146,7 @@ def main():
         if status:
             return status
         os.environ["AWS_ENDPOINT_URL_S3"] = f"http://127.0.0.1:{port.strip()}"
-        create_bucket(binary, children)
+        create_bucket(binary, children.check)
         # The fault server owns its endpoint and cache; overlap it with the server checks.
         status, _ = children.run(sys.executable, "tests/object-storage/run.py", binary)
         return status

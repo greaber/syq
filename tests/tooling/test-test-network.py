@@ -49,6 +49,70 @@ with socket.socket() as listener:
             self.assertEqual(result.returncode, 31)
             self.assertFalse(sentinel.exists())
 
+    def test_round_trip_and_network_settings(self):
+        probe = """
+import json, os, subprocess
+from pathlib import Path
+rules = json.loads(subprocess.check_output(["tc", "-j", "qdisc", "show", "dev", "lo"]))
+assert rules[0]["kind"] == "netem", rules
+# Half the round trip each way, in seconds.
+assert abs(rules[0]["options"]["delay"]["delay"] - 0.0125) < 1e-6, rules
+assert Path("/proc/sys/net/ipv4/tcp_tw_reuse").read_text().strip() == "0"
+ports = Path("/proc/sys/net/ipv4/ip_local_port_range")
+try:
+    ports.write_text("30000 30099")
+    changed = True
+except PermissionError:
+    changed = False
+assert changed == (os.environ["ADMIN"] == "yes")
+"""
+        if subprocess.run(["unshare", "-rn", "tc", "qdisc", "add", "dev", "lo", "root", "netem"],
+                          stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("this kernel has no netem")
+        for admin in (False, True):
+            with self.subTest(admin=admin):
+                subprocess.run(isolated([sys.executable, "-c", probe], rtt=25, net_admin=admin),
+                               env=dict(os.environ, ADMIN="yes" if admin else "no"), check=True, timeout=15)
+
+    def test_storage_server_lives_as_long_as_the_command(self):
+        # Stands in for the pinned server, which needs Docker to fetch.
+        server = """#!{python}
+import http.server, os, sys
+assert sys.argv[1] == "server" and os.path.ismount(sys.argv[-1])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    do_PUT = do_GET
+    def log_message(self, *_):
+        print(self.command, self.path, file=sys.stderr, flush=True)
+http.server.HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
+"""
+        command = """
+import os, sys, urllib.request
+urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/" + os.environ["SYQ_TEST_BUCKET"]).close()
+assert "AWS_PROFILE" not in os.environ
+print("copied")
+sys.exit(7)
+"""
+        with tempfile.TemporaryDirectory() as work:
+            program = Path(work, "server")
+            program.write_text(server.format(python=sys.executable))
+            program.chmod(0o755)
+            inside = [sys.executable, str(SCRIPTS / "test_network.py"), "--beside", str(program)]
+            env = dict(os.environ, AWS_PROFILE="mine")
+            # The server holds stderr open, so this also waits for it to end.
+            result = subprocess.run(isolated([*inside, sys.executable, "-c", command], storage=True),
+                                    env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual((result.returncode, result.stdout), (7, "copied\n"), result.stderr)
+            self.assertIn("PUT /syq-test", result.stderr)
+            program.write_text("#!/bin/sh\nexit 3\n")
+            result = subprocess.run(isolated([*inside, "true"], storage=True),
+                                    env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("storage server ended with status 3", result.stderr)
+
     def test_container_has_no_host_network_or_control_socket(self):
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work) / "fixtures"

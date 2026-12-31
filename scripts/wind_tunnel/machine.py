@@ -26,7 +26,7 @@ import threading
 import time
 from typing import NamedTuple
 
-from tooling import ToolError, output, sha256_file
+from tooling import ToolError, output, sha256_file, tools_directory
 from wind_tunnel import judge
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,11 +90,6 @@ class Locked:
 
 def say(text):
     print(text, file=sys.stderr, flush=True)
-
-
-def tools_directory():
-    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-    return Path(os.environ.get("SYQ_TOOLS_DIR") or Path(cache) / "syq/tools")
 
 
 def require(*programs):
