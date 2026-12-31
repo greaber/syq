@@ -2806,6 +2806,7 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
+                let twice = std::sync::atomic::AtomicBool::new(false);
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
@@ -2827,7 +2828,7 @@ impl Engine {
                     let upload = &upload;
                     let uploaded = &uploaded;
                     let state = &state;
-                    let failed = &failed;
+                    let (failed, twice) = (&failed, &twice);
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
                     // Without request checksums any precomputed value is a
@@ -2905,7 +2906,8 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    held.upload(length, Some(failed), move |report| {
+                                    let part = super::tuning::Part { failed, twice };
+                                    held.upload(length, Some(part), move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.
@@ -3004,28 +3006,44 @@ impl Engine {
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let complete = self
-                    .client
-                    .complete_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&upload.upload_id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(completed))
-                            .build(),
-                    )
-                    .set_if_none_match(must_be_new.then(|| "*".into()))
-                    .customize()
-                    .config_override(super::client::long_response_timeouts())
-                    .send();
-                let answer = self
-                    .tuning
-                    .completions
-                    .run(complete)
-                    .await
-                    .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                    .context("complete multipart upload; rerun the command to recover")?;
+                let mut named_again = false;
+                let answer = loop {
+                    let complete = self
+                        .client
+                        .complete_multipart_upload()
+                        .bucket(&self.options.bucket)
+                        .key(&source.key)
+                        .upload_id(&upload.upload_id)
+                        .multipart_upload(
+                            CompletedMultipartUpload::builder()
+                                .set_parts(Some(completed.clone()))
+                                .build(),
+                        )
+                        .set_if_none_match(must_be_new.then(|| "*".into()))
+                        .customize()
+                        .config_override(super::client::long_response_timeouts())
+                        .send();
+                    let result = self.tuning.completions.run(complete).await;
+                    let error = result.as_ref().err().and_then(|e| e.as_service_error());
+                    let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
+                    // Of two equal parts, the service has the last one. It may name
+                    // that otherwise than the first, for example if it encrypts them.
+                    if unknown && twice.load(Relaxed) && !std::mem::replace(&mut named_again, true)
+                    {
+                        let length =
+                            |number: i32| part_size.min(size - (number as u64 - 1) * part_size);
+                        let (key, id) = (&source.key, &upload.upload_id);
+                        if self
+                            .name_parts_again(key, id, &mut completed, length)
+                            .await?
+                        {
+                            continue;
+                        }
+                    }
+                    break result
+                        .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
+                        .context("complete multipart upload; rerun the command to recover")?;
+                };
                 Ok((answer.e_tag, completing))
             }
             .await;
@@ -3295,6 +3313,33 @@ impl Engine {
             upload,
             uploaded,
         })
+    }
+
+    /// Name the parts of an upload as the service does. Returns whether it has all of them, in
+    /// their `length`, and names one otherwise.
+    async fn name_parts_again(
+        &self,
+        key: &str,
+        upload_id: &str,
+        completed: &mut [CompletedPart],
+        length: impl Fn(i32) -> u64,
+    ) -> Result<bool> {
+        let cross_copy::Uploaded::Parts(uploaded) = self.uploaded_parts(key, upload_id).await?
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for part in completed {
+            let number = part.part_number().context("a part without a number")?;
+            let there = uploaded.get(&number);
+            let Some((etag, ..)) = there.filter(|(_, _, size)| *size == Some(length(number)))
+            else {
+                return Ok(false);
+            };
+            changed |= part.e_tag() != Some(etag);
+            part.e_tag = Some(etag.clone());
+        }
+        Ok(changed)
     }
 
     /// Refuse a source named as a directory whose name is an object's.

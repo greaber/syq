@@ -75,6 +75,18 @@ pub(super) fn serve(
             socket,
             "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
         ),
+        "GET" if target.contains("uploadId=") => {
+            let part = |part| {
+                let held = if part == STUCK { "-held" } else { "" };
+                let etag = format!("<ETag>&quot;part-{part}{held}&quot;</ETag>");
+                format!("<Part><PartNumber>{part}</PartNumber>{etag}<Size>{PART}</Size></Part>")
+            };
+            let parts: String = (1..=PARTS).map(part).collect();
+            xml(
+                socket,
+                &format!("<ListPartsResult><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>"),
+            )
+        }
         "GET" => {
             let range = headers["range"].strip_prefix("bytes=").unwrap();
             let (start, end) = range.split_once('-').unwrap();
@@ -123,6 +135,20 @@ pub(super) fn serve(
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
+        // The first request for one part arrives, and is only answered once the second one was.
+        // By then the service has the first one, under another name.
+        "PUT" if fault == "held-up-answer" => {
+            let part = target.split("partNumber=").nth(1).unwrap();
+            let part: usize = part.split('&').next().unwrap().parse().unwrap();
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut body).unwrap();
+            assert!(body == data((part - 1) * PART, PART), "{target}");
+            if stuck(part, gate) {
+                return hold(gate);
+            }
+            let etag = vec![("ETag".into(), format!("\"part-{part}\""))];
+            reply(socket, 200, &etag, b"", false);
+        }
         "PUT" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
@@ -149,7 +175,12 @@ pub(super) fn serve(
             socket.read_exact(&mut parts).unwrap();
             let parts = String::from_utf8(parts).unwrap();
             assert_eq!(parts.matches("<PartNumber>").count(), PARTS, "{parts}");
-            assert!(!parts.contains("-held"), "{parts}");
+            if fault == "held-up-answer" && !parts.contains("part-5-held") {
+                let error = b"<Error><Code>InvalidPart</Code><Message>no such part</Message></Error>";
+                return reply(socket, 400, &[], error, false);
+            }
+            let held = parts.contains("-held");
+            assert_eq!(held, fault == "held-up-answer", "{parts}");
             xml(
                 socket,
                 "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
@@ -186,6 +217,27 @@ fn a_request_stuck_on_its_connection_goes_again() {
         assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
         assert!(std::fs::read(&file).unwrap() == data(0, PARTS * PART));
     }
+}
+
+/// The service has all of a part, and does not answer. syq sends the part again, and takes the
+/// name that the service has for it in the end.
+#[test]
+fn a_part_that_is_not_answered_goes_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-answer");
+    let file = temp.path().join("file");
+    std::fs::write(&file, data(0, PARTS * PART)).unwrap();
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
 }
 
 /// A file is found by its path again for each request that sends it, also if

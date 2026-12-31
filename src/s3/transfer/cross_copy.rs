@@ -368,13 +368,13 @@ struct Part<'a> {
 }
 
 /// What the destination holds of a multipart upload an earlier run began.
-enum Uploaded {
+pub(super) enum Uploaded {
     /// Each part's ETag, SHA-256 checksum and size, by its number.
     Parts(HashMap<i32, (String, Option<String>, Option<u64>)>),
     /// The destination has no such upload.
     Gone,
-    /// The destination will not say.
-    Refused,
+    /// The destination will not say, for this reason.
+    Refused(String),
 }
 
 /// The name a saved upload keeps for the checksum its parts were sent with.
@@ -1102,7 +1102,11 @@ impl Engine {
                 checkpoints.remove_upload(row);
                 return Ok(None);
             }
-            Uploaded::Refused => {
+            Uploaded::Refused(why) => {
+                self.progress.warning(&format!(
+                    "cannot list the parts of the unfinished multipart upload of {:?} ({why}); uploading it again from the start",
+                    relay.key
+                ));
                 discard().await?;
                 return Ok(None);
             }
@@ -1149,7 +1153,7 @@ impl Engine {
     /// Every part the destination holds of a multipart upload. A request
     /// that may succeed later fails the copy and leaves the upload as it
     /// is, for a rerun.
-    async fn uploaded_parts(&self, key: &str, upload_id: &str) -> Result<Uploaded> {
+    pub(super) async fn uploaded_parts(&self, key: &str, upload_id: &str) -> Result<Uploaded> {
         let mut parts = HashMap::new();
         let mut marker: Option<String> = None;
         loop {
@@ -1179,11 +1183,8 @@ impl Engine {
                 // Such as a policy that lets this copy upload parts but not
                 // list them: no rerun could go on with the upload.
                 Err(error) => {
-                    self.progress.warning(&format!(
-                        "cannot list the parts of the unfinished multipart upload of {key:?} ({}); uploading it again from the start",
-                        aws_smithy_types::error::display::DisplayErrorContext(&error)
-                    ));
-                    return Ok(Uploaded::Refused);
+                    let why = aws_smithy_types::error::display::DisplayErrorContext(&error);
+                    return Ok(Uploaded::Refused(why.to_string()));
                 }
             };
             for part in output.parts() {
