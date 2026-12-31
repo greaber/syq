@@ -84,10 +84,18 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     # Only the Linux x86-64 build uses the recorded execution counts.
     # This fixture evaluates derivations without building the synthetic file.
     shutil.copyfile(ROOT / "Cargo.toml", manifest)
-    caches = "systems: builtins.mapAttrs (_: packages: packages.release-deps.outPath) systems"
+    caches = """systems: builtins.mapAttrs (_: p: {
+      deps = p.release-deps.outPath;
+      wrapper = toString p.release.RUSTC_WRAPPER;
+      training = p.release-deps.trainer.outPath or null;
+    }) systems"""
     before = output(tree, "packages", caches)
     (tree / "nix/linux-x86_64.txt.zst").write_bytes(b"changed profile")
     after = output(tree, "packages", caches)
-    changed = {system for system in before if before[system] != after[system]}
+    changed = {system for system in before if before[system]["deps"] != after[system]["deps"]}
     assert changed == {"x86_64-linux"}, changed
+    for system, inputs in before.items():
+        assert inputs["wrapper"] == after[system]["wrapper"], system
+        assert inputs["training"] == after[system]["training"], system
+        assert bool(inputs["training"]) == (system == "x86_64-linux"), system
     print("Release cache preserves source/version reuse and invalidates dependency/profile changes.")

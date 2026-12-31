@@ -20,15 +20,14 @@
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           lib = pkgs.lib;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          # See scripts/prepare-release-profile.py for the synthetic workload.
-          # Rebuild it with the same LLVM version as the selected Rust toolchain.
-          profile = let
-            rust = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
-            tools = pkgs.rust-bin.stable.${rust}.llvm-tools-preview;
-            target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
-          in pkgs.runCommand "syq-counters.profdata" { } ''
-            ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > input.txt
-            ${tools}/lib/rustlib/${target}/bin/llvm-profdata merge --num-threads=1 input.txt -o "$out"
+          # LLVM's indexed profile format must match the pinned compiler.
+          rust = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+          target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+          llvm = "${pkgs.rust-bin.stable.${rust}.llvm-tools-preview}/lib/rustlib/${target}/bin";
+          profile = pkgs.runCommand "syq-counters" { } ''
+            mkdir "$out"
+            ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > "$out/counts"
+            ${llvm}/llvm-profdata merge --num-threads=1 "$out/counts" -o "$out/libraries.profdata"
           '';
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
@@ -49,13 +48,19 @@
           '';
           # Keep Cargo's flags stable across Nix sandbox directories. Apply
           # path normalization inside wrappers so cached dependencies stay fresh.
-          # Use counts only for dependencies. Changing the workspace version
-          # can change the function names LLVM uses to look up those counts.
-          rustcWrapper = pkgs.writeShellScript "syq-release-rustc"
-            ((lib.optionalString (system == "x86_64-linux") ''
+          # Cargo passes --target only for the target, excluding host tools.
+          # The placeholder workspace crates must use the final build's flags.
+          rustcWrapper = train: pkgs.writeShellScript "syq-release-rustc"
+            ((lib.optionalString (train && system == "x86_64-linux") ''
               case "$CARGO_PKG_NAME" in
                 ""|syq|syq-*) ;;
-                *) set -- "$@" -Cprofile-use=${profile} ;;
+                *)
+                  for arg do
+                    if [ "$arg" = --target ]; then
+                      set -- "$@" -Cprofile-use=${profile}/libraries.profdata
+                      break
+                    fi
+                  done ;;
               esac
             '') + ''
             exec "$@" --remap-path-prefix="$NIX_BUILD_TOP"=/build \
@@ -89,8 +94,8 @@
                 "-USQLITE_ENABLE_RTREE" "-USQLITE_ENABLE_LOAD_EXTENSION"
                 "-DSQLITE_OMIT_LOAD_EXTENSION" "-DSQLITE_OMIT_DEPRECATED"
               ];
-              CARGO_BUILD_TARGET = pkgs.stdenv.hostPlatform.rust.rustcTarget;
-              RUSTC_WRAPPER = rustcWrapper;
+              CARGO_BUILD_TARGET = target;
+              RUSTC_WRAPPER = rustcWrapper false;
               CC = cWrapper "cc";
               CXX = cWrapper "c++";
               RUSTFLAGS = if pkgs.stdenv.isLinux
@@ -140,6 +145,8 @@
                 else withWorkspacePkg;
           });
           release-deps = depsLib.buildDepsOnly (releaseArgs // {
+            # A build reusing these compiled libraries needs no LLVM tools.
+            env = releaseArgs.env // { RUSTC_WRAPPER = rustcWrapper true; };
             version = "0.0.0";
             src = lib.fileset.toSource {
               root = ./.;
@@ -152,6 +159,28 @@
             cargoVendorDir = craneLib.vendorCargoDeps { src = releaseArgs.src; };
             # Only release dependencies are needed, not cargo-check metadata.
             buildPhaseCargoCommand = "cargoWithProfile build --locked --bin syq";
+          } // lib.optionalAttrs (system == "x86_64-linux") {
+            # The compiler, dependencies and flags can all change Rust's
+            # symbol hashes. A stale profile affects speed, not correctness.
+            postBuild = ''
+              if ! ${llvm}/llvm-nm --quiet --defined-only -j \
+                "''${CARGO_TARGET_DIR:-target}/$CARGO_BUILD_TARGET/dist/deps/"*.rlib \
+                | ${pkgs.python3}/bin/python3 ${./nix/profile-coverage.py} ${profile}/counts
+              then
+                echo "warning: could not check release profile coverage" >&2
+              fi
+            '';
+            # Only built on request by scripts/train-release-profile.py.
+            passthru.trainer = craneLib.buildPackage (releaseArgs // {
+              cargoArtifacts = null;
+              env = releaseArgs.env // {
+                RUSTFLAGS = releaseArgs.env.RUSTFLAGS + " -Cprofile-generate=.";
+              };
+              postInstall = ''
+                mv "$out/bin/syq" "$out/bin/syq-instrumented"
+                ln -s ${llvm}/llvm-profdata ${pkgs.zstd}/bin/zstd "$out/bin/"
+              '';
+            });
           });
           # A workspace version bump during release preparation restores
           # the tagged identity. Until then these optimized binaries need
