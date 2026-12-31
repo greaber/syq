@@ -1254,9 +1254,11 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, path.as_os_str().as_bytes()).unwrap();
         };
+        // The walk reads the directory that it starts from itself, and takes one with
+        // so many names in parts. Threads take larger ones whole.
         for index in 0..2500 {
             let within = if index % 100 == 0 { "/in/file" } else { "" };
-            write(&format!("first/wide/{index}{within}"));
+            write(&format!("first/{index}{within}"));
         }
         for name in ["a/b/c", "a-/b", "a.tmp/b", "b.tmp", "b"] {
             write(&format!("first/{name}"));
