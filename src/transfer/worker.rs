@@ -3606,8 +3606,12 @@ impl Worker {
         });
         // A first preparation whose reply was lost counts as finding none.
         let found = matches!(&sent, Ok(Response::Prepared(prepared)) if prepared.has_candidates);
-        self.note_preparation(idx, job, found);
         let reply = change_ok(sent?, "prepare");
+        // One that is refused has prepared nothing. The next one looks for partials.
+        let refused = (reply.as_ref().err()).and_then(crate::fsops::vouch::replace_reason);
+        if refused.is_none() {
+            self.note_preparation(idx, job, found);
+        }
         // A restricted receiver now holds the file unfinished, unless the
         // preparation only looked and found nothing of it, as the receiver
         // judges.

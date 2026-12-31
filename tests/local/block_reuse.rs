@@ -1790,27 +1790,34 @@ fn remote_equality_never_stages_the_scanned_length_after_confirmed_growth() {
     }
 }
 
-/// The output of a copy of `src` to `dst` by hash. What `change` does happens before the
-/// two are compared.
+/// The output of a copy of `src` to `dst`. What `change` does happens while the copy waits
+/// at this `barrier`.
 #[cfg(debug_assertions)]
-fn copy_changed_before_comparison(t: &Tmp, args: &[&str], change: impl FnOnce()) -> Output {
+fn copy_changed_at(t: &Tmp, barrier: &str, args: &[&str], change: impl FnOnce()) -> Output {
     let (ready, go_on) = (t.path("ready"), t.path("continue"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cp", "--no-progress", "--compare", "hash"])
+        .args(["cp", "--no-progress"])
         .args(args)
         .args([&t.s("src"), "--as", &t.s("dst")])
-        .env("SYQ_TEST_EQUALITY_READY_FILE", &ready)
-        .env("SYQ_TEST_EQUALITY_CONTINUE_FILE", &go_on)
+        .env(format!("SYQ_TEST_{barrier}_READY_FILE"), &ready)
+        .env(format!("SYQ_TEST_{barrier}_CONTINUE_FILE"), &go_on)
         .stderr(Stdio::piped())
         .start()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the start of equality comparison");
+    wait_for_confinement_marker(&mut child, &ready, barrier);
     change();
     release_confinement_barrier(&go_on);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
     assert!(read(&t.path("dst")) == read(&t.path("src")), "{out:?}");
     out
+}
+
+/// By hash, with a `change` before the two are compared.
+#[cfg(debug_assertions)]
+fn copy_changed_before_comparison(t: &Tmp, args: &[&str], change: impl FnOnce()) -> Output {
+    let args = [&["--compare", "hash"], args].concat();
+    copy_changed_at(t, "EQUALITY", &args, change)
 }
 
 /// A file that gets another size before it is compared is copied as it is then.
@@ -1830,45 +1837,63 @@ fn a_source_that_grows_or_shrinks_before_it_is_compared_is_copied() {
 }
 
 /// Such a file removes what an earlier copy left, or says that it is there, like any other.
+/// So does one that is to be updated in place, but is replaced as it changes its mode.
 #[cfg(debug_assertions)]
 #[test]
 fn a_source_that_grows_before_it_is_compared_leaves_no_earlier_partial() {
-    for args in [&[][..], &["--resource-limits", "bandwidth=1G"]] {
+    let in_place = [
+        "--in-place=update",
+        "--copy-metadata=permissions",
+        "--resource-limits",
+        "workers=1,bandwidth=1G",
+    ];
+    for args in [&[][..], &["--resource-limits", "bandwidth=1G"], &in_place] {
         let t = Tmp::new();
         let old = prng(21 << 20, 1792);
-        write(&t.path("src"), &old);
-        write(&t.path("dst"), &old);
-        set_mtime(&t.path("dst"), 1);
-        let partial = t.path(".dst.syq-tmp.aaaaaaaaaaaaaaaa");
-        write(&partial, &old[..16 << 20]);
-        copy_changed_before_comparison(&t, args, || {
-            write(&t.path("src"), &[&old[..], b"more"].concat());
-        });
-        assert_earlier_partial_removed_where_possible(&partial);
-    }
-}
-
-/// Whether it can be updated in place depends on the mode that it has then.
-#[cfg(debug_assertions)]
-#[test]
-fn a_source_that_changes_before_it_is_compared_is_judged_again() {
-    for (mode, stays) in [(0o700, true), (0o600, false)] {
-        let t = Tmp::new();
-        let old = prng(5 << 20, 1793);
         for path in ["src", "dst"] {
             write(&t.path(path), &old);
             fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
         }
         set_mtime(&t.path("dst"), 1);
-        let inode = || fs::metadata(t.path("dst")).unwrap().ino();
-        let before = inode();
-        let limits = ["--resource-limits", "workers=1,bandwidth=1G"];
-        let args = ["--in-place=update", "--copy-metadata=permissions"];
-        let out = copy_changed_before_comparison(&t, &[args, limits].concat(), || {
+        let partial = t.path(".dst.syq-tmp.aaaaaaaaaaaaaaaa");
+        write(&partial, &old[..16 << 20]);
+        copy_changed_before_comparison(&t, args, || {
             write(&t.path("src"), &[&old[..], b"more"].concat());
-            fs::set_permissions(t.path("src"), fs::Permissions::from_mode(mode)).unwrap();
+            fs::set_permissions(t.path("src"), fs::Permissions::from_mode(0o600)).unwrap();
         });
-        assert_eq!(inode() == before, stays, "{mode:o}: {out:?}");
+        assert_earlier_partial_removed_where_possible(&partial);
+    }
+}
+
+/// Whether it can be updated in place depends on the mode that it has then, also if this
+/// copy has written to it already.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_changes_is_judged_again_for_an_update_in_place() {
+    for barrier in ["EQUALITY", "SOURCE_RECHECK"] {
+        for (mode, stays) in [(0o700, true), (0o600, false)] {
+            let t = Tmp::new();
+            let old = prng(5 << 20, 1793);
+            for path in ["src", "dst"] {
+                write(&t.path(path), &old);
+                fs::set_permissions(t.path(path), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            set_mtime(&t.path("dst"), 1);
+            let mut args = vec!["--in-place=update", "--copy-metadata=permissions"];
+            args.extend(["--resource-limits", "workers=1,bandwidth=1G"]);
+            if barrier == "EQUALITY" {
+                args.extend(["--compare", "hash"]);
+            } else {
+                write(&t.path("dst"), &prng(5 << 20, 1794));
+            }
+            let inode = || fs::metadata(t.path("dst")).unwrap().ino();
+            let before = inode();
+            let out = copy_changed_at(&t, barrier, &args, || {
+                write(&t.path("src"), &[&old[..], b"more"].concat());
+                fs::set_permissions(t.path("src"), fs::Permissions::from_mode(mode)).unwrap();
+            });
+            assert_eq!(inode() == before, stays, "{barrier} {mode:o}: {out:?}");
+        }
     }
 }
 

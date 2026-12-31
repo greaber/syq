@@ -498,6 +498,25 @@ impl FsOps {
                     );
                 }
             }
+            // The source can have changed since this copy began to write to an
+            // existing file, and more may be able to read that than what is to come.
+            if let Some(update) = update.filter(|_| !held.created) {
+                let refused = vouch::update_refusal(
+                    target.into(),
+                    &held.file,
+                    &held.file.metadata()?,
+                    &update.meta,
+                    update.flags,
+                    || self.inherited_acl(target),
+                )?;
+                if let Some(refused) = refused {
+                    return Err(vouch::replace_required(
+                        &target.label,
+                        UPDATE_IN_PLACE,
+                        refused,
+                    ));
+                }
+            }
             return Ok(Some(InplaceOutput::Held(held)));
         }
         if let Some(update) = update {
