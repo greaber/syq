@@ -3341,6 +3341,9 @@ impl Engine {
                 .min(self.source_requests().limit().saturating_sub(beside))
                 .max(1),
             client::ListOptions {
+                // The same single-source downloads qualify for listing
+                // ahead when they cannot start copying the first page.
+                overlap_pages: self.may_begin_early() && self.options.gateway.is_none(),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,

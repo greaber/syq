@@ -239,17 +239,23 @@ impl Transport {
                 http::Method::GET | http::Method::HEAD | http::Method::PUT
             )
         });
-        if pool == Pool::Fresh {
-            return http1(&self.fresh, request, None);
+        let turn = match pool {
+            Pool::Fresh | Pool::Apart => None,
+            _ => self.small.choose(&request),
+        };
+        // The walk gives a preview one poll and drops it if no stream
+        // was ready. Don't start a handshake or send over HTTP/1.
+        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
+            && super::continuations::previewing()
+        {
+            return HttpConnectorFuture::new(std::future::pending());
         }
-        if pool == Pool::Apart {
-            return http1(&self.apart, request, None);
+        match turn {
+            Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
+            None if pool == Pool::Fresh => http1(&self.fresh, request, None),
+            None if pool == Pool::Apart => http1(&self.apart, request, None),
+            None => http1(&self.usual, request, reuse),
         }
-        if let Some(turn) = self.small.choose(&request) {
-            let usual = self.usual.clone();
-            return HttpConnectorFuture::new(turn.send(request, usual, reuse));
-        }
-        http1(&self.usual, request, reuse)
     }
 }
 

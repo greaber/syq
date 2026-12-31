@@ -147,6 +147,11 @@ impl Cancellation {
             let header_wait = async {
                 match header_timeout {
                     Some(limit) => {
+                        // A preview gets one poll. Its own header wait
+                        // begins when the caller reaches that page.
+                        if super::client::previewing() {
+                            tokio::task::yield_now().await;
+                        }
                         tokio::time::sleep(limit).await;
                         limit
                     }

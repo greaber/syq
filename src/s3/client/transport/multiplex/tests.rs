@@ -1236,3 +1236,375 @@ async fn a_peer_can_lower_its_limit_to_zero_between_requests() {
     .await
     .expect("a new PUT must not queue behind a zero stream limit");
 }
+
+// An actual SDK listing over a TLS connection. The peer holds back the
+// last entry until it sees the next request on the same connection.
+#[tokio::test]
+async fn the_next_listing_page_can_use_the_same_connection_before_the_previous_one_ends() {
+    use crate::s3::client::{list_limited, ListOptions};
+    use aws_sdk_s3::config::{Builder, Credentials, Region};
+
+    for (streams, concurrency, missing_size, status) in [
+        (4, 2, false, 200),
+        (4, 2, true, 200),
+        (4, 2, false, 403),
+        (4, 2, false, 503),
+        (4, 2, true, 503),
+        (1, 2, false, 200),
+        (4, 1, false, 200),
+    ] {
+        let denied = status == 403;
+        let throttled = status == 503;
+        let (config, trust) = certified();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        let client = aws_sdk_s3::Client::from_conf(
+            Builder::new()
+                .behavior_version_latest()
+                .region(Region::new("auto"))
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+                .retry_config(
+                    aws_sdk_s3::config::retry::RetryConfig::standard()
+                        .with_max_attempts(2)
+                        .with_initial_backoff(Duration::ZERO),
+                )
+                .retry_partition(crate::s3::retry::partition())
+                .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(
+                    crate::s3::cancel::Sleep(Arc::default()),
+                ))
+                .timeout_config(crate::s3::client::request_timeouts())
+                .http_client(crate::s3::cancel::client(for_copy(trust), Arc::default()))
+                .build(),
+        );
+        let (done, ended) = tokio::sync::oneshot::channel::<()>();
+        let server = async {
+            let tls = TlsAcceptor::from(Arc::new(config));
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let stream = tls.accept(socket).await.unwrap();
+            let mut wire = h2::server::Builder::new()
+                .max_concurrent_streams(streams)
+                .handshake::<_, Bytes>(stream)
+                .await
+                .unwrap();
+            let (request, mut first) = wire.accept().await.unwrap().unwrap();
+            assert!(request.uri().query().unwrap().contains("list-type=2"));
+            let body = b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>A</NextContinuationToken><Contents><Key>dir/start</Key><Size>1</Size></Contents></ListBucketResult>";
+            let mut result = first.send_response(http::Response::new(()), false).unwrap();
+            result.send_data(Bytes::from_static(body), true).unwrap();
+
+            let (request, mut second) = wire.accept().await.unwrap().unwrap();
+            assert!(request
+                .uri()
+                .query()
+                .unwrap()
+                .contains("continuation-token=A"));
+            tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY + Duration::from_millis(5)).await;
+            let mut holding = second
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let header = b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>B/x+1&amp;=</NextContinuationToken><Contents><Key>dir/a</Key>";
+            holding
+                .send_data(Bytes::from_static(header), false)
+                .unwrap();
+            let end = if missing_size {
+                "</Contents></ListBucketResult>"
+            } else {
+                "<Size>2</Size></Contents></ListBucketResult>"
+            };
+            let overlap = streams > 1 && concurrency > 1;
+            if !overlap {
+                tokio::select! {
+                    _ = wire.accept() => panic!("the next request arrived early or the connection closed"),
+                    _ = tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY) => (),
+                }
+                holding
+                    .send_data(Bytes::from_static(end.as_bytes()), true)
+                    .unwrap();
+            }
+            let (request, mut third) = wire.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().path(), "/bucket/");
+            let query = request.uri().query().unwrap();
+            assert!(
+                query.contains("continuation-token=B%2Fx%2B1%26%3D"),
+                "{query}"
+            );
+            assert!(query.contains("prefix=dir%2F"), "{query}");
+            let good = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/b</Key><Size>3</Size></Contents></ListBucketResult>";
+            let body = match status {
+                403 => "<Error><Code>AccessDenied</Code><Message>Refused</Message></Error>",
+                503 => "<Error><Code>SlowDown</Code><Message>Retry</Message></Error>",
+                _ => good,
+            };
+            let response = http::Response::builder().status(status).body(()).unwrap();
+            let mut stream = third.send_response(response, false).unwrap();
+            stream
+                .send_data(Bytes::from_static(body.as_bytes()), true)
+                .unwrap();
+            if throttled {
+                // A zero-backoff retry may be ready while page two is
+                // still arriving. It must not be sent yet.
+                tokio::select! {
+                    _ = wire.accept() => panic!("the early page retried before its turn"),
+                    _ = tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY) => (),
+                }
+            }
+            if overlap {
+                holding
+                    .send_data(Bytes::from_static(end.as_bytes()), true)
+                    .unwrap();
+            }
+            if throttled && !missing_size {
+                let (retry, mut response) = wire.accept().await.unwrap().unwrap();
+                assert_eq!(retry.uri(), request.uri());
+                let mut stream = response
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                stream
+                    .send_data(Bytes::from_static(good.as_bytes()), true)
+                    .unwrap();
+            }
+            tokio::select! {
+                biased;
+                _ = ended => (),
+                other = wire.accept() => assert!(other.is_none(), "received an extra request"),
+            }
+        };
+        let copy = async {
+            let result = list_limited(
+                &client,
+                Some(&endpoint),
+                "bucket",
+                "dir/",
+                concurrency,
+                ListOptions {
+                    overlap_pages: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if missing_size || denied {
+                let Err(error) = result else {
+                    panic!("listing should have failed")
+                };
+                let message = format!("{error:#}");
+                if missing_size {
+                    assert!(message.contains("omitted size"), "{message}");
+                } else {
+                    assert!(
+                        message.contains("AccessDenied") || message.contains("403"),
+                        "{message}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    result.unwrap().into_objects(),
+                    [
+                        ("dir/a".into(), 2),
+                        ("dir/b".into(), 3),
+                        ("dir/start".into(), 1)
+                    ]
+                );
+            }
+            done.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(copy, server) })
+            .await
+            .unwrap();
+    }
+}
+
+// The peer can withdraw the spare stream before the token arrives.
+#[tokio::test]
+async fn the_peer_can_reduce_the_limit_while_a_page_is_in_flight() {
+    next_page_after(StreamChange::Reduce).await;
+    next_page_after(StreamChange::Drain).await;
+}
+
+#[tokio::test]
+async fn a_page_can_get_headers_after_the_previous_response_finishes() {
+    next_page_after(StreamChange::Keep).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamChange {
+    Keep,
+    Drain,
+    Reduce,
+}
+
+async fn next_page_after(mode: StreamChange) {
+    use crate::s3::{client::continuations::Continuations, listing::engine::Page};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let drain = mode == StreamChange::Drain;
+    let (config, trust) = certified();
+    let client = crate::s3::cancel::client(for_copy(trust), Arc::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "https://{}/bucket?list-type=2",
+        listener.local_addr().unwrap()
+    );
+    let following = Notify::new();
+    let prepared = AtomicUsize::new(0);
+    let peer = async {
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let mut wire = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        // The server API has no setter for the stream limit after startup.
+        wire.read_exact(&mut [0; 24]).await.unwrap();
+        let limit = |n| [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, n];
+        wire.write_all(&limit(2)).await.unwrap();
+        wire.flush().await.unwrap();
+        let mut acknowledged = 0;
+        loop {
+            let mut frame = [0; 9];
+            tokio::select! {
+                _ = listener.accept() => panic!("opened another connection for the next page"),
+                read = wire.read_exact(&mut frame) => { read.unwrap(); },
+            }
+            let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
+            wire.read_exact(&mut vec![0; len as usize]).await.unwrap();
+            match (frame[3], frame[4], frame[8]) {
+                (4, 0, _) => wire.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap(),
+                (1, _, 1) => {
+                    // Finish the first page with the limit of two installed.
+                    wire.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+                        .await
+                        .unwrap();
+                }
+                (1, _, 3) => {
+                    tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY + Duration::from_millis(5))
+                        .await;
+                    // Status 200. Change the limit or keep two streams
+                    // advertised and drain the connection with GOAWAY.
+                    wire.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 3, 0x88])
+                        .await
+                        .unwrap();
+                    wire.write_all(&limit(if mode == StreamChange::Reduce { 1 } else { 2 }))
+                        .await
+                        .unwrap();
+                }
+                (4, 1, _) => {
+                    acknowledged += 1;
+                    if acknowledged == 2 {
+                        if drain {
+                            // GOAWAY with last stream 3 and NO_ERROR.
+                            wire.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0])
+                                .await
+                                .unwrap();
+                        }
+                        let head = b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>B</NextContinuationToken><Contents>";
+                        wire.write_all(&[0, 0, head.len() as u8, 0, 0, 0, 0, 0, 3])
+                            .await
+                            .unwrap();
+                        wire.write_all(head).await.unwrap();
+                        wire.flush().await.unwrap();
+                        following.notified().await;
+                        // Spend longer on the current body than the next
+                        // request is allowed to wait for its own headers.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(2)).await;
+                        tokio::task::yield_now().await;
+                        tokio::time::resume();
+                        if drain {
+                            tokio::select! {
+                                _ = listener.accept() => panic!("opened a connection before finishing the preceding page"),
+                                _ = tokio::time::sleep(crate::s3::tuning::HIGH_LATENCY) => {}
+                            }
+                        }
+                        let end = b"</Contents></ListBucketResult>";
+                        wire.write_all(&[0, 0, end.len() as u8, 0, 1, 0, 0, 0, 3])
+                            .await
+                            .unwrap();
+                        wire.write_all(end).await.unwrap();
+                        if drain {
+                            // Now the request can use another connection
+                            // with its full response timeout.
+                            use tokio::io::{AsyncBufReadExt, BufReader};
+                            wire.flush().await.unwrap();
+                            let socket = tls
+                                .accept(listener.accept().await.unwrap().0)
+                                .await
+                                .unwrap();
+                            let mut next = BufReader::new(socket);
+                            let mut line = String::new();
+                            next.read_line(&mut line).await.unwrap();
+                            assert!(
+                                line.starts_with("GET /bucket?list-type=2&continuation-token=B ")
+                            );
+                            while line != "\r\n" {
+                                line.clear();
+                                assert_ne!(next.read_line(&mut line).await.unwrap(), 0);
+                            }
+                            next.get_mut()
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .unwrap();
+                            next.get_mut().flush().await.unwrap();
+                            break;
+                        }
+                    }
+                }
+                (1, _, 5) => {
+                    assert_eq!(acknowledged, 2);
+                    wire.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 5, 0x88])
+                        .await
+                        .unwrap();
+                    wire.flush().await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+            wire.flush().await.unwrap();
+        }
+    };
+    let walk = async {
+        get(&client, &base).await.unwrap();
+        let pages = Continuations::default();
+        let (client, base, following, prepared) = (&client, &base, &following, &prepared);
+        let request = |name: String| async move {
+            let url = format!("{base}&continuation-token={name}");
+            let reply = if name == "B" {
+                let connector = client.http_connector(
+                    &HttpConnectorSettings::builder()
+                        .read_timeout(Duration::from_secs(1))
+                        .build(),
+                    &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+                );
+                let get = Request::get(url).body(SdkBody::empty()).unwrap();
+                prepared.fetch_add(1, Relaxed);
+                following.notify_one();
+                connector
+                    .call(HttpRequest::try_from(get).unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                get(client, &url).await.unwrap()
+            };
+            ByteStream::new(reply.into_body()).collect().await.unwrap();
+            Ok(Page {
+                next: (name == "A").then(|| "B".into()),
+                complete: name == "B",
+                ..Page::default()
+            })
+        };
+        assert_eq!(
+            pages.page("A", request).await.unwrap().next.as_deref(),
+            Some("B")
+        );
+        assert!(pages.page("B", request).await.unwrap().complete);
+        // Keep only requests submitted to a stream. In particular a
+        // withdrawn stream calls for preparing and signing a fresh request.
+        assert_eq!(
+            prepared.load(Relaxed),
+            if mode == StreamChange::Keep { 1 } else { 2 }
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(walk, peer) })
+        .await
+        .expect("a deferred page must get its turn");
+}

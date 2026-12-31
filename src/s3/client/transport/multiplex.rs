@@ -5,9 +5,9 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config, Connect,
-    ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
-    CONNECT_TIMEOUT,
+    super::continuations, ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config,
+    Connect, ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream,
+    TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -366,7 +366,10 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        if state.http1 || (list && state.active != 0) {
+        // This walk runs alone. Let its next page share the connection
+        // with the current one. Walks beside data use the apart pool.
+        let following = list && state.active == 1 && continuations::interested();
+        if state.http1 || (list && state.active != 0 && !following) {
             return None;
         }
         if request.method() == Method::PUT {
@@ -425,7 +428,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread {
+        } else if spread && !following {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -494,6 +497,10 @@ impl Drop for Turn {
 }
 
 impl Turn {
+    pub(super) fn has_stream(&self) -> bool {
+        self.socket.is_some()
+    }
+
     async fn spare(
         &self,
         available: Arc<Available>,
@@ -599,11 +606,21 @@ impl Turn {
         let mut sender = socket.sender.clone();
         let ready = poll_fn(|cx| sender.poll_ready(cx)).await;
         let streams = sender.current_max_send_streams();
-        if ready.is_err() || streams == 0 {
+        let drained = ready.is_err() || streams == 0;
+        if drained {
             socket.retired.store(true, Relaxed);
+        }
+        // The peer can withdraw the spare stream after selection.
+        // Discard the preview and let the listing ask again on demand.
+        if (drained || streams == 1) && continuations::previewing() {
+            return std::future::pending().await;
+        }
+        if drained {
             return http1(&usual, request, reuse).await;
         }
         let upload = put_size(&request);
+        let follow =
+            (streams > 1 && continuations::interested() && listing(&request)).then(Instant::now);
         let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
@@ -613,6 +630,9 @@ impl Turn {
         let (response, mut stream) = sender
             .send_request(Request::from_parts(head, ()), upload.is_none())
             .map_err(failure)?;
+        if follow.is_some() {
+            continuations::submitted().await;
+        }
         let response = if let Some(size) = upload {
             put(&mut stream, body, response, size).await?
         } else {
@@ -641,14 +661,24 @@ impl Turn {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
+        let follow = follow.is_some_and(|sent| sent.elapsed() >= crate::s3::tuning::HIGH_LATENCY)
+            && response.status() == http::StatusCode::OK
+            && !response
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING);
         HttpResponse::try_from(response.map(|body| {
-            SdkBody::from_body_1_x(Answer {
+            let answer = Answer {
                 body,
                 rejected,
                 remaining,
                 data_done: false,
                 turn: self,
-            })
+            };
+            if follow {
+                SdkBody::from_body_1_x(continuations::watch(answer))
+            } else {
+                SdkBody::from_body_1_x(answer)
+            }
         }))
         .map_err(|error| ConnectorError::other(error.into(), None))
     }
