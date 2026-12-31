@@ -801,12 +801,8 @@ impl Engine {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
             let seen = engine.seen.get().into_iter().chain(engine.sources.get());
-            for seen in seen.filter(|_| !engine.args.dry_run) {
-                if engine.tuning.hides_new_metadata() {
-                    seen.doubt_metadata();
-                }
-                seen.save();
-            }
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;

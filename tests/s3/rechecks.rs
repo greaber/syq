@@ -326,7 +326,11 @@ fn respond(
                 false => format!("<IsTruncated>{more}</IsTruncated>"),
             };
             let text = format!("<ListBucketResult>{truncated}{next}{out}</ListBucketResult>");
-            reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
+            let mut fields = vec![date];
+            if state.google.load(Ordering::Relaxed) {
+                fields.push(("x-goog-metageneration".into(), "1".into()));
+            }
+            reply_and_stay(socket, 200, &fields, text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
             }
@@ -672,6 +676,10 @@ fn new_metadata_that_no_listing_shows_is_asked_about() {
             let found = time(&store.path(&format!("out/{i:05}")));
             assert_eq!(found, START + 7, "{google}");
         }
+        // Uploads with the option ask as well.
+        store.upload(&TIMES);
+        let again = store.upload(&TIMES);
+        assert_eq!(asked(&again, "HEAD"), if google { 40 } else { 0 });
     }
 }
 
