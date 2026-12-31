@@ -112,7 +112,8 @@ impl Engine {
         self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
     }
     /// Whether that metadata can have changed though a listing shows the object as
-    /// it was. The listing's response has told which service this is.
+    /// it was. If the service's address does not tell which it is, the listing's
+    /// response has.
     fn metadata_unsure(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
         self.matches_metadata(explicit) && self.tuning.hides_new_metadata()
     }

@@ -298,6 +298,10 @@ impl Tuning {
         control: Arc<ControlSamples>,
         available: impl FnOnce() -> u64,
     ) -> Self {
+        // Before the first response, for an upload that would list for its records.
+        if options.is_google() {
+            control.observe_google();
+        }
         let fixed = args
             .transfer
             .tuning_options
@@ -529,7 +533,7 @@ pub(super) struct ControlSamples {
     /// The latest `Date` of a response: the service's clock, in seconds since
     /// the epoch, and no later than it was when the response arrived.
     clock: AtomicI64,
-    /// Whether a response was from Google Cloud Storage.
+    /// Whether the service is Google Cloud Storage, by its address or a response.
     google: AtomicBool,
 }
 impl Default for ControlSamples {

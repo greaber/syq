@@ -680,6 +680,12 @@ fn new_metadata_that_no_listing_shows_is_asked_about() {
         store.upload(&TIMES);
         let again = store.upload(&TIMES);
         assert_eq!(asked(&again, "HEAD"), if google { 40 } else { 0 });
+        // Others ask once about files written again.
+        for i in 0..40 {
+            set_time(&store.path(&format!("tree/{i:05}")), START + 9);
+        }
+        store.upload(&[]);
+        only_lists(&store.upload(&[]));
     }
 }
 

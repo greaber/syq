@@ -6619,6 +6619,18 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_some());
     }
 
+    #[test]
+    fn google_is_told_by_its_address_before_it_responds() {
+        let hides = |endpoint| {
+            let to = ["cp", "a", "--to", "s3://bucket", "--as", "b"];
+            let engine = engine(&[&to[..], &["--s3-endpoint", endpoint]].concat());
+            engine.tuning.hides_new_metadata()
+        };
+        assert!(hides("https://storage.googleapis.com"));
+        assert!(hides("https://storage.me-central2.rep.googleapis.com"));
+        assert!(!hides("https://storage.example.com"));
+    }
+
     /// There is one for each file that is sent at once, as far as the copy can tell
     /// before it looks at what is there already.
     #[tokio::test]
