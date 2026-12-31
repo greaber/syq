@@ -6148,11 +6148,10 @@ fn probe_candidates(
         });
         route
     });
-    let tested = if udp.as_ref().is_some_and(UdpRoute::works) {
-        Default::default()
-    } else {
-        tested::Tested::keep(selected(), accepted)
-    };
+    let tested = tested::Tested::keep(selected(), accepted);
+    if udp.as_ref().is_some_and(UdpRoute::works) {
+        tested.clear();
+    }
     Ok(ProbedRoutes {
         candidates,
         tested,
@@ -6168,9 +6167,9 @@ fn find_tcp(
     mut candidates: Vec<TcpCandidate>,
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
+    memory: &Memory,
 ) -> Result<udp::OverTcp> {
-    let nothing = Memory::default();
-    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| (), &nothing)?;
+    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| (), memory)?;
     let chosen = select_tcp_candidates(candidates);
     let selected = || chosen.iter().zip(resolved).filter(|(it, _)| it.selected);
     Ok(udp::OverTcp {
@@ -6213,9 +6212,9 @@ fn signal_udp(
     let (probes, asked) = (probes.clone(), asked.to_vec());
     let _ = std::thread::Builder::new().spawn(move || {
         let route = probes.first(&asked, std::time::Instant::now() + wait);
-        if let Some(route) = route.filter(|route| route.round_trip >= shortest) {
+        if route.is_some_and(|route| route.round_trip >= shortest) {
             std::thread::sleep(grace);
-            let _ = tx.send(Found::Udp(route.address.ip()));
+            let _ = tx.send(Found::Udp);
         }
     });
 }
@@ -6568,16 +6567,22 @@ fn probe_resolved(
             .spawn(move || {
                 let (answer, socket) = probe_address(addr, wait, again);
                 if let Some(socket) = socket {
-                    let mut accepted = accepted.lock().unwrap();
-                    let Some(accepted) = accepted.as_mut() else {
-                        // It is for the next copy.
-                        return memory.note_answers(&[addr.ip()], &[]);
-                    };
-                    accepted.push(tested::Accepted {
+                    let opened = tested::Accepted {
                         address: addr,
                         socket,
                         opened: std::time::Instant::now(),
-                    });
+                    };
+                    let is_late = match accepted.lock().unwrap().as_mut() {
+                        Some(accepted) => {
+                            accepted.push(opened);
+                            false
+                        }
+                        None => true,
+                    };
+                    if is_late {
+                        // It is for the next copy.
+                        return memory.address_answered(addr.ip());
+                    }
                 }
                 let _ = tx.send(Found::Tcp(t, answer));
             })
@@ -6586,12 +6591,9 @@ fn probe_resolved(
     }
     over_udp(tx);
 
-    let is_silent = |addresses: &Vec<SocketAddr>| {
-        let mut addresses = addresses.iter();
-        addresses.all(|address| memory.is_silent(address.ip()))
-    };
-    let silent: Vec<_> = resolved.iter().map(is_silent).collect();
-    let answers = collect_probe_results(
+    let silent = targets.iter().map(|(to, _)| memory.is_silent(to.ip()));
+    let silent: Vec<_> = silent.collect();
+    let (answers, is_over) = collect_probe_results(
         candidates,
         &targets,
         remaining,
@@ -6605,13 +6607,16 @@ fn probe_resolved(
         let that = targets.filter(move |(_, it)| **it == Some(answer));
         that.map(|((address, _), _)| address.ip())
     };
-    let silent: Vec<_> = that(ProbeAnswer::NoAnswer).collect();
-    if again && !accepted.is_empty() {
+    let mut silent: Vec<_> = that(ProbeAnswer::NoAnswer).collect();
+    let is_unanswered = is_over || !silent.is_empty();
+    if !accepted.is_empty() {
+        // Nor if they had less time than usual.
+        silent.retain(|_| again);
         let answered = accepted.iter().map(|it| it.address.ip());
         let answered: Vec<_> = answered.chain(that(ProbeAnswer::Failed)).collect();
         memory.note_answers(&answered, &silent);
     }
-    Ok((!silent.is_empty(), accepted))
+    Ok((is_unanswered, accepted))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and
@@ -6645,15 +6650,14 @@ fn mark_ssh_target_addresses(candidates: &mut [TcpCandidate], resolved: &[Vec<So
 enum Found {
     /// How the attempt to connect to one of the targets ended.
     Tcp(usize, ProbeAnswer),
-    /// UDP gets through to this address.
-    Udp(std::net::IpAddr),
+    /// UDP gets through.
+    Udp,
 }
 
-/// Record the probes' answers until route selection is settled or the
-/// deadline passes, and return them. If UDP gets through before any TCP connection does, or
-/// where the first one does, there is no need to wait for more, unless a link of known speed
-/// may be faster. Once an address accepts a connection, those that are `silent` are not
-/// waited for.
+/// Record the probes' answers until route selection is settled or the deadline passes. Returns
+/// those of the targets, and whether it passed. If UDP gets through before any TCP connection
+/// does, there is no need to wait for one. Once a candidate accepts one, the targets that are
+/// `silent` are not waited for.
 fn collect_probe_results(
     candidates: &mut [TcpCandidate],
     targets: &[(SocketAddr, Vec<usize>)],
@@ -6661,67 +6665,40 @@ fn collect_probe_results(
     silent: &[bool],
     rx: std::sync::mpsc::Receiver<Found>,
     deadline: std::time::Instant,
-) -> Vec<Option<ProbeAnswer>> {
+) -> (Vec<Option<ProbeAnswer>>, bool) {
     let mut answers = vec![None; targets.len()];
     let accepts = |candidate: &TcpCandidate| candidate.reachable == Some(true);
-    let unknown_speeds = candidates.iter().all(|candidate| candidate.speed_mbps == 0);
     let mut undetermined = remaining.iter().filter(|&&count| count > 0).count();
     for (candidate, count) in candidates.iter_mut().zip(&remaining) {
         // A name resolving to no addresses is already known to be unusable.
         candidate.reachable = (*count == 0).then_some(false);
     }
     while undetermined > 0 {
-        let accepted = candidates.iter().any(accepts);
-        let is_awaited = |(candidate, silent): &(&TcpCandidate, &bool)| {
-            candidate.reachable.is_none() && !(accepted && **silent)
-        };
-        // With unknown speeds, selection uses the first reachable candidate.
-        // Once all earlier candidates are resolved, later probes cannot change
-        // that choice.
-        if unknown_speeds
-            && candidates
-                .iter()
-                .zip(silent)
-                .find(|it| accepts(it.0) || is_awaited(it))
-                .is_some_and(|it| accepts(it.0))
-        {
-            break;
-        }
-        let fastest = candidates
-            .iter()
-            .filter(|candidate| candidate.reachable == Some(true))
-            .map(|candidate| candidate.speed_mbps)
-            .max()
-            .unwrap_or(0);
-        // Once a known-speed path is reachable, selection only includes paths
-        // within 2x of the fastest. Wait for every unfinished candidate that
-        // could still join or improve that set; the rest cannot affect it.
-        if fastest > 0
-            && candidates
-                .iter()
-                .zip(silent)
-                .filter(is_awaited)
-                .all(|(candidate, _)| candidate.speed_mbps.saturating_mul(2) < fastest)
-        {
-            break;
+        let first = candidates.iter().position(accepts);
+        if let Some(first) = first {
+            let reachable = candidates.iter().filter(|it| accepts(it));
+            let fastest = reachable.map(|it| it.speed_mbps).max().unwrap_or(0);
+            // Whether it would change what `select_tcp_candidates` returns. With unknown
+            // speeds, that is the first one.
+            let matters = |i: usize| match candidates[i].speed_mbps {
+                _ if candidates[i].reachable.is_some() => false,
+                0 => fastest == 0 && i < first,
+                speed => speed.saturating_mul(2) >= fastest,
+            };
+            let mut awaited = targets.iter().zip(silent).zip(&answers);
+            let is_settled = !awaited.any(|(((_, owners), silent), answer)| {
+                answer.is_none() && !silent && owners.iter().any(|i| matters(*i))
+            });
+            if is_settled {
+                break;
+            }
         }
         let left = deadline.checked_duration_since(std::time::Instant::now());
         let (t, answer) = match rx.recv_timeout(left.unwrap_or_default()) {
             Ok(Found::Tcp(t, answer)) => (t, answer),
-            Ok(Found::Udp(to)) => {
-                let mut targets = targets.iter().zip(&answers);
-                let accepts = |answer: &_| *answer == Some(ProbeAnswer::Accepted);
-                let is_there = targets.any(|((it, _), answer)| it.ip() == to && accepts(answer));
-                if fastest == 0 && (is_there || !accepted) {
-                    break;
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let missing = answers.iter_mut().filter(|answer| answer.is_none());
-                missing.for_each(|answer| *answer = Some(ProbeAnswer::NoAnswer));
-                break;
-            }
+            Ok(Found::Udp) if first.is_none() => break,
+            Ok(Found::Udp) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return (answers, true),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         answers[t] = Some(answer);
@@ -6737,7 +6714,7 @@ fn collect_probe_results(
             }
         }
     }
-    answers
+    (answers, false)
 }
 
 /// Whether a listener that may use the `requested` ports can have this one.
@@ -6829,15 +6806,16 @@ impl TcpInfo {
             if let Some(stream) = tested.then(|| self.tested.take(addr)).flatten() {
                 return Ok(opened(stream, true));
             }
-            let resolved: Vec<_> = match (addr.as_str(), self.port).to_socket_addrs() {
+            let mut resolved: Vec<_> = match (addr.as_str(), self.port).to_socket_addrs() {
                 Ok(it) => it.collect(),
                 Err(_) => {
                     last = anyhow!("cannot resolve {addr}");
                     continue;
                 }
             };
-            // Try each resolved address in turn (dual-stack names may list an
-            // unreachable family first).
+            // Try each resolved address in turn, first those that have accepted a connection
+            // before (dual-stack names may list an unreachable family first).
+            self.tested.put_first(&mut resolved);
             let mut got = None;
             for sa in &resolved {
                 match connect_tcp_stream(

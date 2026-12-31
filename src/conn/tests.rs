@@ -3795,13 +3795,13 @@ fn replay_with_silent(
         })
         .collect();
     let mut remaining = vec![0; candidates.len()];
-    let targets: Vec<_> = (0..)
-        .zip(owners)
-        .map(|(number, indices)| {
+    let targets: Vec<_> = owners
+        .iter()
+        .map(|indices| {
             for &i in *indices {
                 remaining[i] += 1;
             }
-            (SocketAddr::from(([10, 0, 0, number], 1)), indices.to_vec())
+            ("127.0.0.1:1".parse().unwrap(), indices.to_vec())
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3824,25 +3824,26 @@ fn replay_with_silent(
 fn an_address_that_answers_again_is_waited_for_again() {
     let cache = crate::test_support::tempdir().unwrap();
     let look_up = || Memory::for_test(cache.path(), "box");
-    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let addresses = ["127.0.0.2", "127.0.0.1"].map(|it| it.parse::<std::net::IpAddr>().unwrap());
-    look_up().note_answers(&addresses[1..], &addresses[..1]);
-    assert!(look_up().is_silent(addresses[0]));
-    let candidate = |address: &std::net::IpAddr| TcpCandidate {
+    let (silent, address, _queued) = silent_listener();
+    let (late, port) = (address.ip(), address.port());
+    let other = std::net::IpAddr::from([127, 0, 0, 2]);
+    let _listener = std::net::TcpListener::bind((other, port)).unwrap();
+    look_up().note_answers(&[other], &[late]);
+    let candidate = |address: std::net::IpAddr| TcpCandidate {
         address: address.to_string(),
-        speed_mbps: 0,
-        source: DataAddressSource::RemoteInterface,
-        reachable: None,
-        selected: false,
-        same_as_ssh_target: false,
+        ..local_candidate()
     };
-    let candidates = addresses.iter().map(candidate).collect();
+    let candidates = vec![candidate(late), candidate(other)];
     let wait = std::time::Duration::from_secs(20);
     let probed = probe_candidates(candidates, port, wait, true, None, &look_up()).unwrap();
+    let reachable = probed.candidates.iter().map(|it| it.reachable);
+    assert_eq!(reachable.collect::<Vec<_>>(), [None, Some(true)]);
     assert_eq!(probed.unanswered_after, None);
-    let deadline = std::time::Instant::now() + wait;
-    while look_up().is_silent(addresses[0]) {
+    assert!(look_up().is_silent(late));
+    // Now it takes connections. The system asks again after a second.
+    let _taken = silent.accept().unwrap();
+    let deadline = std::time::Instant::now() + 3 * wait;
+    while look_up().is_silent(late) {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -3852,78 +3853,112 @@ fn an_address_that_answers_again_is_waited_for_again() {
 fn silent_addresses_are_waited_for_until_another_one_answers() {
     let accepted = |target| Found::Tcp(target, ProbeAnswer::Accepted);
     let refused = |target| Found::Tcp(target, ProbeAnswer::Failed);
-    let over_udp = |target: u8| Found::Udp([10, 0, 0, target].into());
     let (yes, no) = (Some(true), Some(false));
     let (first, none) = ([true, false, false], [false; 3]);
-    let (unknown, known) = ([0, 0, 0], [1000, 1000, 0]);
+    let (unknown, known, private) = ([0, 0, 0], [1000, 1000, 0], [1000, 0, 0]);
+    let owners: [&[usize]; 3] = [&[0], &[1], &[2]];
+    // The first two are of one name.
+    let name: [&[usize]; 3] = [&[0], &[0], &[1]];
     // What comes after the last one that matters is not read any more.
-    for (speeds, silent, results, reachable) in [
+    for (owners, speeds, silent, results, reachable) in [
         (
-            unknown,
+            owners,
+            &unknown[..],
             first,
             vec![accepted(1), accepted(0)],
-            [None, yes, None],
+            vec![None, yes, None],
         ),
         (
-            unknown,
+            owners,
+            &unknown,
             none,
             vec![accepted(1), accepted(0)],
-            [yes, yes, None],
+            vec![yes, yes, None],
         ),
         (
-            unknown,
+            owners,
+            &unknown,
             first,
             vec![refused(1), refused(2), accepted(0)],
-            [yes, no, no],
+            vec![yes, no, no],
         ),
         // One that is quicker than the others still counts.
         (
-            unknown,
+            owners,
+            &unknown,
             first,
             vec![accepted(0), accepted(1)],
-            [yes, None, None],
+            vec![yes, None, None],
         ),
         (
-            known,
+            owners,
+            &known,
             first,
             vec![accepted(1), accepted(0)],
-            [None, yes, None],
+            vec![None, yes, None],
         ),
         (
-            known,
+            owners,
+            &known,
             none,
             vec![accepted(1), accepted(0)],
-            [yes, yes, None],
+            vec![yes, yes, None],
         ),
-        // UDP gets through where TCP does, elsewhere, or before that.
+        // Only the server knows how fast its links are.
         (
-            unknown,
-            none,
-            vec![accepted(1), over_udp(1), accepted(0)],
-            [None, yes, None],
-        ),
-        (
-            unknown,
-            none,
-            vec![accepted(1), over_udp(2), accepted(0)],
-            [yes, yes, None],
+            owners,
+            &private,
+            first,
+            vec![accepted(1), accepted(0)],
+            vec![None, yes, None],
         ),
         (
-            unknown,
+            owners,
+            &private,
             none,
-            vec![over_udp(1), accepted(0)],
-            [None, None, None],
+            vec![accepted(1), accepted(0)],
+            vec![yes, yes, None],
         ),
         (
-            known,
+            owners,
+            &private,
             none,
-            vec![accepted(1), over_udp(1), accepted(0)],
-            [yes, yes, None],
+            vec![refused(0), accepted(1), accepted(2)],
+            vec![no, yes, None],
+        ),
+        // One of its addresses is left.
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), refused(1), accepted(0)],
+            vec![None, yes],
+        ),
+        (
+            name,
+            &[0, 0],
+            first,
+            vec![accepted(2), accepted(1), accepted(0)],
+            vec![yes, yes],
+        ),
+        // UDP gets through before TCP does, or later.
+        (
+            owners,
+            &unknown,
+            none,
+            vec![Found::Udp, accepted(0)],
+            vec![None, None, None],
+        ),
+        (
+            owners,
+            &unknown,
+            none,
+            vec![accepted(1), Found::Udp, accepted(0)],
+            vec![yes, yes, None],
         ),
     ] {
-        let case = format!("{speeds:?} {silent:?} {results:?}");
-        let owners: [&[usize]; 3] = [&[0], &[1], &[2]];
-        let found = replay_with_silent(&speeds, &owners, &silent, results);
+        let case = format!("{owners:?} {speeds:?} {silent:?} {results:?}");
+        let found = replay_with_silent(speeds, &owners, &silent, results);
         assert_eq!(found, reachable, "{case}");
     }
 }

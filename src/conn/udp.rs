@@ -997,7 +997,8 @@ impl UdpRoute {
         let found = untested.tcp.get_or_init(|| {
             let (candidates, resolved) = untested.candidates.clone();
             let wait = tcp_probe_wait(Some(self.listener.round_trip));
-            find_tcp(candidates, &resolved, wait).unwrap_or_default()
+            let memory = self.listener.memory.of_addresses();
+            find_tcp(candidates, &resolved, wait, memory).unwrap_or_default()
         });
         found.clone()
     }
