@@ -3785,6 +3785,8 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
             )
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
+            .env_remove("SYQ_TUNING_HISTORY")
+            .env_remove("SYQ_TUNING_CACHE")
             .envs(cache.map(|cache| ("SYQ_TUNING_CACHE", cache)))
             .run()
             .unwrap();
@@ -3816,6 +3818,8 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let cleared = Command::new(env!("CARGO_BIN_EXE_syq"))
         .args(["tuning-cache", "clear"])
         .env("XDG_CACHE_HOME", t.path("cache"))
+        .env_remove("SYQ_TUNING_HISTORY")
+        .env_remove("SYQ_TUNING_CACHE")
         .run()
         .unwrap();
     assert_output_ok(&cleared);

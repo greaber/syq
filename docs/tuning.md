@@ -236,7 +236,7 @@ and can adjust the count on uploads.
 
 `--resource-limits workers=N` caps the count, while
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
-history off, set `SYQ_TUNING_CACHE` to an empty value.
+history off, set `SYQ_TUNING_HISTORY` to an empty value.
 
 With automatic tuning, a small copy between two machines usually opens no
 further connections. One worker copies the files over the
@@ -298,10 +298,14 @@ a server, so that the next ones needn't find it out again:
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
 
-This counts for one server as you reach it from one network. A laptop that
-goes to another network starts afresh there. The files hold no names or
-addresses. `syq tuning-cache clear` deletes them along with the history, and an
-empty `SYQ_TUNING_CACHE` turns both off.
+This counts for one server as you reach it from one network, which syq tells by the
+address that the server sees you at. So a laptop that goes to another network
+starts afresh there. Through a jump host, all your networks look the same, and
+where your address changes often, each new one starts afresh.
+
+The files hold no names or addresses. `syq tuning-cache clear` deletes them along
+with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the
+machines on an explicit path remember of their links stays on those machines.
 
 ## Inspect tuning history
 

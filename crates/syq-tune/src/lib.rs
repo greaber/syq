@@ -389,7 +389,10 @@ fn cache_path_in(cache_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf>
 /// The directory of what copies remember for the next ones, or None if the user has
 /// turned that off. `cache_dir` is as for `cache_path_in`.
 pub fn memory_path_in(cache_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-    cache_path_in(cache_dir).map(|path| path.with_extension("memory"))
+    let path = cache_path_in(cache_dir)?;
+    // `.` and `..` would stay as they are.
+    path.file_name()?;
+    Some(path.with_extension("memory"))
 }
 
 /// Next count up / down by `factor`, always moving by at least one.
