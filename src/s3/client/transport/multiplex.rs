@@ -562,6 +562,9 @@ impl Turn {
             error.is_some_and(|error| ports::is_shortage(error))
         });
         if held {
+            if let Some(ports::Waited(waited)) = request.extensions().get() {
+                waited.store(true, Relaxed);
+            }
             // Go on without another connection. One that is open may have room, and the
             // usual pool knows how to wait for a port.
             self.opening = None;
