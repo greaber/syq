@@ -267,7 +267,8 @@ ones. Files that went to the server along with an earlier request don't count.
 The limits are lower for downloads with some options. An upload with a bandwidth
 limit or `nice` counts as one over TCP, but sends at most about a second's worth
 this way. Copies from a network filesystem keep their workers, since each file
-can take a while there, and so do copies to one on Linux.
+can take a while there, and so do copies to one on Linux. An upload of a single
+file does without, as do those of up to three files at a round trip of 100 ms.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer
@@ -316,17 +317,19 @@ a server, so that the next ones needn't find it out again:
   copies](#remembered-connection-counts) then don't wait for UDP
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
+- that the server is nearby, for a day or until it isn't. An upload of up to 16
+  files with up to 4 MiB then doesn't ask it to open a data port
 - how fast data went over UDP each way, for an hour. If a round trip still
   takes about as long, the next copy begins near that speed, which it would
   otherwise find out over a few round trips. If something else now uses the
   connection too, or it has become slower, the copy sends too much at first and
   loses a round trip or two
 
-This counts for one server as you reach it from one network, which syq tells by the
-address that the server sees you at. So a laptop that goes to another network
-starts afresh there. Through a jump host, all your networks look the same. Where
-your address changes often, each new one starts afresh, except IPv6 addresses of
-the same `/64` network.
+Whether a server is nearby counts for its name. The rest counts for one server as
+you reach it from one network, which syq tells by the address that the server sees
+you at. So a laptop that goes to another network starts afresh there. Through a
+jump host, all your networks look the same. Where your address changes often, each
+new one starts afresh, except IPv6 addresses of the same `/64` network.
 
 The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the

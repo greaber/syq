@@ -85,9 +85,28 @@ fn existing_directories(t: &Tmp, count: usize) -> Vec<usize> {
 
 #[test]
 fn files_go_to_workers_before_the_last_directory_exists() {
+    files_go_ahead_of_the_last_directory(copy_into_dst);
+}
+
+/// The way for data is not known when planning begins.
+#[test]
+fn files_of_an_upload_go_to_workers_before_the_last_directory_exists() {
+    files_go_ahead_of_the_last_directory(|t| {
+        let mut command = copy_into_dst(t);
+        command
+            .args(["--to", "127.0.0.1", "--rsh"])
+            .arg(fake_rsh(t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"));
+        command
+    });
+}
+
+fn files_go_ahead_of_the_last_directory(copy: impl Fn(&Tmp) -> Command) {
     let t = Tmp::new();
     directories_with_files(&t, 16);
-    let mut command = copy_into_dst(&t);
+    let mut command = copy(&t);
     let (ready, continuation) = hold_directory(&mut command, &t, "/d015");
     let mut child = command
         .stdout(Stdio::piped())

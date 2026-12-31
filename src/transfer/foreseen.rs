@@ -79,6 +79,16 @@ pub(super) struct Telling<'a> {
     pub hardlinks: bool,
     /// What may go along with the names.
     pub ahead: Option<ahead::Offer<'a>>,
+    /// Told that the scan takes long, so that the copy is not small.
+    pub takes_long: &'a dyn Fn(&mut dyn Conn) -> Result<()>,
+}
+
+pub(super) struct Foreseen {
+    pub names: PlannedNames,
+    pub chosen: Option<ahead::Chosen>,
+    /// How many files the copy probably sends, and how much is in them: those that have
+    /// changed since it was made before, if it was.
+    pub to_send: (usize, u64),
 }
 
 /// Start the scans of `sources` for the planner to take later. If all that they
@@ -92,7 +102,7 @@ pub(super) fn scan_ahead(
     sources: Vec<Source>,
     ignore: &[String],
     telling: &Telling<'_>,
-) -> Option<(PlannedNames, Option<ahead::Chosen>)> {
+) -> Option<Foreseen> {
     let (roots, targets): (Vec<_>, Vec<_>) =
         sources.into_iter().map(|it| (it.root, it.target)).unzip();
     let most = ENTRIES.min(crate::scan::batch_entries());
@@ -106,6 +116,7 @@ pub(super) fn scan_ahead(
         match src.peek_scans(most, std::time::Instant::now() + LOOK_EVERY) {
             Peeked::All(_) => break,
             Peeked::NotYet => {
+                (telling.takes_long)(dst).ok()?;
                 dst.release_requests().ok()?;
                 if !is_worth_waiting(began.elapsed(), dst.timed_round_trip()) {
                     return None;
@@ -188,6 +199,13 @@ pub(super) fn scan_ahead(
         names.unchanged = Some(crate::proto::stamps(unchanged.into_iter()));
     }
     let again = since.is_some() && telling.rule.trusts_time;
+    let is_new = |entry: &Entry| !again || since < Some((entry.ctime, entry.ctime_nsec));
+    let to_send = names.sources.iter().zip(&others);
+    let to_send = to_send.filter_map(|(source, (_, entry))| match source {
+        LeafSource::File { size, .. } if is_new(entry) => Some(size),
+        _ => None,
+    });
+    let to_send = to_send.fold((0, 0), |sum, size| (sum.0 + 1, sum.1 + size));
     let most = if again { SENT_BYTES_AGAIN } else { SENT_BYTES };
     // Only the names would be sent later in any case.
     let few = sent + stamps <= SENT_BYTES || again && stamps <= SENT_BYTES / 4;
@@ -208,7 +226,11 @@ pub(super) fn scan_ahead(
         names.sources = Vec::new();
         names.unchanged = None;
     }
-    Some((names, chosen))
+    Some(Foreseen {
+        names,
+        chosen,
+        to_send,
+    })
 }
 
 /// Whether several sources that go to these `targets` in one directory have names

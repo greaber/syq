@@ -2097,6 +2097,7 @@ fn an_early_worker_connects_before_planning_finishes() {
             // Settle the route before planning, which a plan this small
             // would otherwise start without.
             .envs(tcp.then_some(("SYQ_TEST_REQUIRE_TCP", "1")))
+            .env(NOTHING_FORESEEN, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3698,6 +3699,88 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
     assert_eq!(marks().1, 0);
 }
 
+/// A server near by opens no ports for an upload that does without workers. One that turns
+/// out to need some asks for them later.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let copy = |add: &dyn Fn(&mut Command)| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--srcs-in", &t.s("src"), "--to", "127.0.0.1"])
+            .args(["--stats", "--no-udp", "--no-progress"])
+            .args(["--into", &t.s("dst"), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_DEBUG", "1");
+        add(&mut command);
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        for name in listing(&t.path("src")) {
+            let [from, to] = ["src", "dst"].map(|at| read(&t.path(at).join(&name)));
+            assert!(from == to, "{name}");
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let connections = stdout.lines().find(|line| line.contains("connections: "));
+        let has_asked = stderr_of(&out).contains("TCP route probes started");
+        (has_asked, !connections.unwrap().contains("none"))
+    };
+    let far = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "90");
+    };
+    let near = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "1");
+    };
+    // It is where it was by the last time.
+    write(&t.path("src/a"), &prng(10_000, 1));
+    assert_eq!(copy(&far), (true, false));
+    write(&t.path("src/a"), &prng(10_000, 2));
+    assert_eq!(copy(&near), (true, false));
+    write(&t.path("src/b"), &prng(100_000, 3));
+    assert_eq!(copy(&far), (false, false));
+    write(&t.path("src/a"), &prng(10_000, 4));
+    assert_eq!(copy(&far), (true, false));
+
+    // On a network filesystem, one worker copies more by itself if the others need long.
+    for (step, files, ms, expected) in [
+        (1, 3, "90", (true, false)),
+        (2, 3, "1", (true, true)),
+        (3, 3, "1", (true, true)),
+        (4, 1, "1", (false, false)),
+    ] {
+        fs::remove_dir_all(t.path("src")).unwrap();
+        for file in 0..files {
+            write(
+                &t.path(&format!("src/few{file}")),
+                &prng(3000, 10 * step + file),
+            );
+        }
+        let on_network = |command: &mut Command| {
+            command
+                .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+                .env("SYQ_TEST_SSH_SETUP_MS", ms);
+        };
+        assert_eq!(copy(&on_network), expected, "{step}");
+    }
+    // What was there after the last copy is not there any more.
+    for file in 0..3 {
+        write(&t.path(&format!("src/large{file}")), &prng(3 << 20, file));
+    }
+    copy(&near);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    assert_eq!(copy(&near), (true, true));
+}
+
 /// A copy that would have used TCP says once that it could not.
 #[cfg(debug_assertions)]
 #[test]
@@ -3864,6 +3947,7 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .env("XDG_RUNTIME_DIR", &temporary)
         .env("TMPDIR", &temporary)
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)
