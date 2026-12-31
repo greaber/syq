@@ -87,6 +87,7 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     caches = """systems: builtins.mapAttrs (_: p: {
       deps = p.release-deps.outPath;
       wrapper = toString p.release.RUSTC_WRAPPER;
+      counts = p.release.SYQ_LIBRARY_PROFILE or null;
       training = p.release-deps.trainer.outPath or null;
     }) systems"""
     before = output(tree, "packages", caches)
@@ -96,6 +97,9 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     assert changed == {"x86_64-linux"}, changed
     for system, inputs in before.items():
         assert inputs["wrapper"] == after[system]["wrapper"], system
+        for state in (inputs, after[system]):
+            expected = state["deps"] + "/libraries.profdata" if system == "x86_64-linux" else None
+            assert state["counts"] == expected, system
         assert inputs["training"] == after[system]["training"], system
         assert bool(inputs["training"]) == (system == "x86_64-linux"), system
     print("Release cache preserves source/version reuse and invalidates dependency/profile changes.")

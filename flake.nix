@@ -24,11 +24,9 @@
           rust = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
           target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
           llvm = "${pkgs.rust-bin.stable.${rust}.llvm-tools-preview}/lib/rustlib/${target}/bin";
-          profile = pkgs.runCommand "syq-counters" { } ''
-            mkdir "$out"
-            ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > "$out/counts"
-            ${llvm}/llvm-profdata merge --num-threads=1 "$out/counts" -o "$out/libraries.profdata"
-          '';
+          useProfile = cache: lib.optionalAttrs (system == "x86_64-linux") {
+            SYQ_LIBRARY_PROFILE = "${cache}/libraries.profdata";
+          };
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           syqVersion =
@@ -50,14 +48,14 @@
           # path normalization inside wrappers so cached dependencies stay fresh.
           # Cargo passes --target only for the target, excluding host tools.
           # The placeholder workspace crates must use the final build's flags.
-          rustcWrapper = train: pkgs.writeShellScript "syq-release-rustc"
-            ((lib.optionalString (train && system == "x86_64-linux") ''
+          rustcWrapper = pkgs.writeShellScript "syq-release-rustc"
+            ((lib.optionalString (system == "x86_64-linux") ''
               case "$CARGO_PKG_NAME" in
                 ""|syq|syq-*) ;;
                 *)
                   for arg do
-                    if [ "$arg" = --target ]; then
-                      set -- "$@" -Cprofile-use=${profile}/libraries.profdata
+                    if [ "$arg" = --target ] && [ -n "''${SYQ_LIBRARY_PROFILE-}" ]; then
+                      set -- "$@" -Cprofile-use="$SYQ_LIBRARY_PROFILE"
                       break
                     fi
                   done ;;
@@ -95,7 +93,7 @@
                 "-DSQLITE_OMIT_LOAD_EXTENSION" "-DSQLITE_OMIT_DEPRECATED"
               ];
               CARGO_BUILD_TARGET = target;
-              RUSTC_WRAPPER = rustcWrapper false;
+              RUSTC_WRAPPER = rustcWrapper;
               CC = cWrapper "cc";
               CXX = cWrapper "c++";
               RUSTFLAGS = if pkgs.stdenv.isLinux
@@ -145,8 +143,7 @@
                 else withWorkspacePkg;
           });
           release-deps = depsLib.buildDepsOnly (releaseArgs // {
-            # A build reusing these compiled libraries needs no LLVM tools.
-            env = releaseArgs.env // { RUSTC_WRAPPER = rustcWrapper true; };
+            env = releaseArgs.env // useProfile (builtins.placeholder "out");
             version = "0.0.0";
             src = lib.fileset.toSource {
               root = ./.;
@@ -160,12 +157,20 @@
             # Only release dependencies are needed, not cargo-check metadata.
             buildPhaseCargoCommand = "cargoWithProfile build --locked --bin syq";
           } // lib.optionalAttrs (system == "x86_64-linux") {
+            # Cargo records the absolute profile path in each library's
+            # dep-info. Cache it alongside the libraries at that same path,
+            # so a warm build never needs LLVM tools or a dependency rebuild.
+            preBuild = ''
+              mkdir -p "$out"
+              ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > "$TMPDIR/counts"
+              ${llvm}/llvm-profdata merge --num-threads=1 "$TMPDIR/counts" -o "$SYQ_LIBRARY_PROFILE"
+            '';
             # The compiler, dependencies and flags can all change Rust's
             # symbol hashes. A stale profile affects speed, not correctness.
             postBuild = ''
               if ! ${llvm}/llvm-nm --quiet --defined-only -j \
                 "''${CARGO_TARGET_DIR:-target}/$CARGO_BUILD_TARGET/dist/deps/"*.rlib \
-                | ${pkgs.python3}/bin/python3 ${./nix/profile-coverage.py} ${profile}/counts
+                | ${pkgs.python3}/bin/python3 ${./nix/profile-coverage.py} "$TMPDIR/counts"
               then
                 echo "warning: could not check release profile coverage" >&2
               fi
@@ -193,7 +198,7 @@
           release = craneLib.buildPackage (releaseArgs // {
             cargoArtifacts = release-deps;
             allowSubstitutes = false;
-            env = releaseArgs.env // {
+            env = releaseArgs.env // useProfile release-deps // {
               SYQ_RELEASE_PUBLIC_KEY = lib.strings.trim (builtins.readFile ./src/release-public-key.txt);
             } // (if sourceOnly then {
               SYQ_NIX_REVISION = revision;
