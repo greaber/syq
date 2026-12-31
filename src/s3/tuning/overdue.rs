@@ -9,13 +9,21 @@
 //! have an easier way (`relief`).
 //!
 //! An upload has to start over, so what uploads send twice is kept to an eighth
-//! of what the copy has sent. One whose body the connection has taken is left
-//! alone, however long the answer takes: the service may have stored it.
+//! of what the copy has sent. One whose body the connection has taken does not
+//! start over, however long the answer takes: the service may have stored it.
 //!
 //! At the end of a copy, the path has room again, but a connection takes seconds
 //! to use what the others leave. So a late upload gets a second try there, on a
 //! new connection, and the first one goes on beside it. The one that comes to its
 //! last piece first cuts the other, so the service never has two whole ones.
+//!
+//! Parts of a multipart upload are different. The service may get one of them
+//! whole twice: only the request that completes the upload stores the file. If it
+//! has another part then than the one that was answered, or none, it says so, and
+//! the part goes once more. So the first answer counts for parts. They also get a
+//! second try if the service has everything and does not answer. Some services
+//! take ten seconds for one part in a thousand, and a tenth of a second for the
+//! others.
 use super::{super::stall, Budget, ControlSamples, InLine, Permit, Status};
 use aws_sdk_s3::{error::SdkError, primitives::ByteStream};
 use aws_smithy_runtime_api::box_error::BoxError;
@@ -24,7 +32,10 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex, Weak,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -33,7 +44,8 @@ use tokio::{
     time::Instant,
 };
 
-/// The shortest request to follow. Others end before there is much to see.
+/// The shortest request to follow, unless it is a part. Others end before there is much to
+/// see, but a part can wait long for its answer, however short it is.
 pub(super) const LONG: u64 = 4 << 20;
 /// What counts as a round trip before the endpoint has answered.
 const UNKNOWN_ROUND: Duration = Duration::from_millis(100);
@@ -74,6 +86,10 @@ const FEW: usize = 8;
 /// share of the path.
 const SECOND_TRIES: usize = 3;
 const ROOM: f64 = 0.3;
+/// A part gets a second try if it has waited so many times as long for its answer as is
+/// usual, and longer than the second try would take. Three times would find a few more late
+/// parts, and send many more that are answered in a moment anyway.
+const WAITS: f64 = 4.0;
 
 /// What the budget knows of the long uploads in flight.
 #[derive(Default)]
@@ -86,6 +102,8 @@ pub(super) struct Overdue {
     /// The bytes of the requests that succeeded, and the speeds of the last.
     done: u64,
     speeds: VecDeque<f64>,
+    /// The seconds that the last ones waited for their answers.
+    waits: VecDeque<f64>,
     /// The bytes that uploads sent in vain.
     vain: u64,
     /// What all requests together had moved of late, by the seconds since
@@ -97,7 +115,7 @@ pub(super) struct Overdue {
     rate: f64,
     share: f64,
     best: f64,
-    /// The most that have been in flight, in all and since the `trail` begins.
+    /// The most long ones that have been in flight, in all and since the `trail` begins.
     busiest: usize,
     peak: usize,
     /// Seconds until the rest of the copy is done at that rate.
@@ -164,6 +182,8 @@ impl Trail {
 /// One attempt at a long upload.
 struct Moving {
     size: u64,
+    /// The first answer counts, and the service may get it whole twice.
+    part: bool,
     /// The seconds that earlier attempts took, and when this one was sent.
     spent: f64,
     sent: Instant,
@@ -177,6 +197,8 @@ struct Moving {
 #[derive(Default)]
 struct Moved {
     bytes: u64,
+    /// When its connection had taken all of them.
+    taken: Option<Instant>,
     /// When its first bytes moved, for how long it then waited for the file, and
     /// since when it has been.
     began: Option<Instant>,
@@ -185,7 +207,7 @@ struct Moved {
     last: Option<Instant>,
     starved: bool,
     /// While the service leaves it waiting for so long that it is worth telling.
-    unanswered: Option<stall::Unanswered>,
+    long_wait: Option<stall::Unanswered>,
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
@@ -200,8 +222,11 @@ struct Moved {
     alone: bool,
 }
 impl Moved {
-    fn add(&mut self, bytes: usize) {
+    fn add(&mut self, bytes: usize, size: u64) {
         self.bytes += bytes as u64;
+        if self.bytes >= size && self.taken.is_none() {
+            self.taken = Some(Instant::now());
+        }
         if self.began.is_none() {
             self.began = Some(Instant::now());
         }
@@ -232,8 +257,8 @@ impl Moving {
         let moved = &mut *self.progress();
         let quiet = |last| now - last >= stall::UNANSWERED;
         let waits = !moved.starved && moved.last.is_some_and(quiet);
-        let before = moved.unanswered.take().filter(|_| waits);
-        moved.unanswered = before.or_else(|| waits.then(stall::unanswered));
+        let before = moved.long_wait.take().filter(|_| waits);
+        moved.long_wait = before.or_else(|| waits.then(stall::unanswered));
     }
     /// How long this attempt will still take, if that is so long that the
     /// request had better go again.
@@ -295,6 +320,15 @@ impl Moving {
         let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path;
         (left > next).then_some(left)
     }
+    /// How long a part has waited for its answer, if a second try with this share of the
+    /// `path` would have one by now. `usual` is how long others waited.
+    fn unanswered(&self, now: Instant, pace: Pace, path: f64, usual: f64) -> Option<f64> {
+        let moved = self.progress();
+        let taken = moved.taken.filter(|_| self.part && !moved.second_try)?;
+        let waited = now.saturating_duration_since(taken).as_secs_f64();
+        let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path + usual;
+        (waited > next.max(WAITS * usual).max(LEAST)).then_some(waited)
+    }
 }
 /// The one in the middle, if there are enough.
 fn median(of: &VecDeque<f64>) -> Option<f64> {
@@ -328,11 +362,12 @@ impl Overdue {
             now,
             total,
         }]);
-        self.peak = self.moving.len();
+        self.peak = self.long().count();
     }
     /// The long uploads in flight: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
-        self.moving.iter().map(|moving| (moving.sent, moving.size))
+        let long = self.moving.iter().filter(|moving| moving.size >= LONG);
+        long.map(|moving| (moving.sent, moving.size))
     }
     /// The attempt `moving` starts.
     fn starts(&mut self, moving: Arc<Moving>) {
@@ -341,7 +376,7 @@ impl Overdue {
             self.begin();
         }
         self.moving.push(moving);
-        self.peak = self.peak.max(self.moving.len());
+        self.peak = self.peak.max(self.long().count());
         self.busiest = self.busiest.max(self.peak);
     }
     /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
@@ -350,10 +385,20 @@ impl Overdue {
         self.moved += moving.progress().bytes;
         if let Some(speed) = speed {
             self.done += moving.size;
-            if self.speeds.len() == 32 {
-                self.speeds.pop_front();
+            // A short one ends before its connection is up to speed, and is answered sooner.
+            if moving.size >= LONG {
+                let push = |last: &mut VecDeque<f64>, new| {
+                    if last.len() == 32 {
+                        last.pop_front();
+                    }
+                    last.push_back(new);
+                };
+                push(&mut self.speeds, speed);
+                let progress = moving.progress();
+                if let Some(taken) = progress.taken.filter(|_| !progress.second_try) {
+                    push(&mut self.waits, taken.elapsed().as_secs_f64());
+                }
             }
-            self.speeds.push_back(speed);
         }
     }
     /// Have requests go again that hold the copy up, which has `left` bytes to
@@ -362,7 +407,8 @@ impl Overdue {
     fn look(&mut self, at: Instant, round: f64, left: u64, (active, limit): (usize, usize)) {
         let began = *self.began.get_or_insert(at);
         let now = at.saturating_duration_since(began).as_secs_f64();
-        let flight = self.moving.len();
+        // Short parts are only followed for their answers. They do not fill the path.
+        let flight = self.long().count().max(1);
         let (mut total, mut flying, mut there) = (self.moved, 0, 0);
         // The service may take long to answer once a connection has taken an upload.
         let (mut second_tries, mut unfinished) = (0, 0);
@@ -371,7 +417,7 @@ impl Overdue {
             total += progress.bytes;
             flying += moving.size;
             there += progress.bytes;
-            unfinished += usize::from(progress.bytes < moving.size);
+            unfinished += usize::from(progress.bytes < moving.size && moving.size >= LONG);
             second_tries += usize::from(progress.second_try && !progress.alone);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
@@ -379,7 +425,7 @@ impl Overdue {
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
         let full = active + limit / 8 >= limit;
-        let busy = full && left > flying || 2 * unfinished >= self.busiest;
+        let busy = full && left > flying || 2 * unfinished >= self.busiest.max(1);
         let mark = Mark {
             took: now,
             bytes: total,
@@ -394,7 +440,7 @@ impl Overdue {
             if rate > self.best / 4.0 {
                 self.rate = rate;
                 // Unless enough of them were in flight, it is that of earlier ones too.
-                self.share = rate / if busy { flight } else { self.peak } as f64;
+                self.share = rate / if busy { flight } else { self.peak.max(1) } as f64;
             }
         }
         if self.rate == 0.0 {
@@ -456,7 +502,12 @@ impl Overdue {
         // One of both tries will be. The others are left to `outlasts`, and to the marks
         // that it needs.
         let affords = |moving: &&Arc<Moving>| self.affords(moving.size);
-        let late = |moving: &Arc<Moving>| Some((moving.late(now, pace, path)?, moving.clone()));
+        let wait = median(&self.waits);
+        let late = |moving: &Arc<Moving>| {
+            let left = moving.late(now, pace, path);
+            let left = left.or_else(|| moving.unanswered(now, pace, path, wait?));
+            Some((left?, moving.clone()))
+        };
         let late = self.moving.iter().filter(affords).filter_map(late);
         let late = late.max_by(|a, b| a.0.total_cmp(&b.0));
         let Some((left, moving)) = late.filter(|_| room) else {
@@ -589,12 +640,13 @@ impl Budget {
 }
 
 impl Permit {
-    /// Follow an attempt to upload `size` bytes. Counts that the user fixed stay as they
-    /// are, so nothing goes again then.
-    fn attempt(&self, size: u64) -> Attempt {
+    /// Follow an attempt to upload `size` bytes, as a `part` or as a whole file. Counts that
+    /// the user fixed stay as they are, so nothing goes again then.
+    fn attempt(&self, size: u64, part: bool) -> Attempt {
         let budget = &self.turn.budget;
         let mut state = budget.state.lock().unwrap();
-        if size < LONG || budget.job.get().is_none() || state.control.is_none() {
+        let follow = part || size >= LONG;
+        if !follow || budget.job.get().is_none() || state.control.is_none() {
             return Attempt(None);
         }
         let (spent, sent, failed) = {
@@ -603,6 +655,7 @@ impl Permit {
         };
         let moving = Arc::new(Moving {
             size,
+            part,
             spent,
             sent,
             failed,
@@ -621,21 +674,25 @@ impl Permit {
         }))
     }
     /// Upload `length` bytes with one call of `send`, or with more as long as
-    /// the request is overdue. Each has to `Report` on its body. If another part
-    /// of the same file has `failed`, the next call no longer waits for a slot,
-    /// and has to say so.
+    /// the request is overdue. Each has to `Report` on its body. If another
+    /// `part` of the same file has failed, the next call no longer waits for a
+    /// slot, and has to say so.
     pub async fn upload<O, E, R, F>(
         &self,
         length: u64,
-        failed: Option<&watch::Sender<bool>>,
+        part: Option<Part<'_>>,
         send: impl Fn(Report) -> F,
     ) -> anyhow::Result<Result<O, SdkError<E, R>>>
     where
         F: Future<Output = anyhow::Result<Result<O, SdkError<E, R>>>>,
     {
         loop {
-            let attempt = self.attempt(length);
-            match self.send_once(&attempt, &send).await {
+            let attempt = self.attempt(length, part.is_some());
+            let sent = self.send_once(&attempt, &send).await;
+            if let Some(part) = part.filter(|_| attempt.had_second_try()) {
+                part.second_try.store(true, Relaxed);
+            }
+            match sent {
                 // The connection was first to find that it is overdue.
                 Some(Ok(Err(error))) if attempt.is_cut() && error.raw_response().is_none() => {}
                 Some(Ok(Ok(sent))) => {
@@ -647,8 +704,8 @@ impl Permit {
             }
             drop(attempt);
             let failure = async {
-                match failed {
-                    Some(failed) => _ = failed.subscribe().wait_for(|failed| *failed).await,
+                match part {
+                    Some(part) => _ = part.failed.subscribe().wait_for(|failed| *failed).await,
                     None => std::future::pending().await,
                 }
             };
@@ -685,8 +742,10 @@ impl Permit {
             () = attempt.late() => {}
         }
         // It has a slot of its own, and takes kilobytes that other uploads do not need.
+        let has_slot = AtomicBool::new(false);
         let mut second = Box::pin(async {
             let mut slot = budget.acquire().await;
+            has_slot.store(true, Relaxed);
             // The first one counts as the request.
             slot.unused = true;
             let sending = SECOND_TRY.scope((), send(attempt.report_second()));
@@ -696,8 +755,16 @@ impl Permit {
             biased;
             // The second one has sent all.
             () = attempt.overdue() => second.await,
-            result = &mut first => if attempt.goes_alone() { result } else { second.await },
-            result = &mut second => if attempt.goes_alone() { first.await } else { result },
+            result = &mut first => {
+                // Without a slot, the second one might wait for the one that this one has.
+                let failed = attempt.is_part() && !matches!(result, Ok(Ok(_)));
+                let other = failed && has_slot.load(Relaxed);
+                if !other && attempt.goes_alone() { result } else { second.await }
+            }
+            result = &mut second => {
+                let counts = attempt.is_part() && matches!(result, Ok(Ok(_)));
+                if !counts && attempt.goes_alone() { first.await } else { result }
+            }
         })
     }
     /// Give the slot up, and wait in line for another to send the request
@@ -739,6 +806,15 @@ impl Permit {
     }
 }
 
+/// What a part of a multipart upload shares with the others.
+#[derive(Clone, Copy)]
+pub(in crate::s3) struct Part<'a> {
+    /// One of them has failed.
+    pub failed: &'a watch::Sender<bool>,
+    /// This one had a second try, so the service may get it twice.
+    pub second_try: &'a AtomicBool,
+}
+
 tokio::task_local! {
     /// The current task makes the second try of an upload.
     static SECOND_TRY: ();
@@ -761,7 +837,7 @@ struct Followed {
 impl Drop for Followed {
     fn drop(&mut self) {
         // A connection may still hold a body.
-        self.moving.progress().unanswered = None;
+        self.moving.progress().long_wait = None;
         let mut state = self.budget.state.lock().unwrap();
         state.overdue.ended(&self.moving, self.speed);
     }
@@ -778,6 +854,13 @@ impl Attempt {
             sent,
             ..self.report()
         }
+    }
+    fn is_part(&self) -> bool {
+        self.0.as_ref().is_some_and(|followed| followed.moving.part)
+    }
+    fn had_second_try(&self) -> bool {
+        let followed = self.0.as_ref();
+        followed.is_some_and(|followed| followed.moving.progress().second_try)
     }
     /// Let the first try count from now on, unless the second one has sent all.
     fn goes_alone(&self) -> bool {
@@ -861,8 +944,8 @@ impl http_body::Body for Reporting {
         let Self { body, moving, sent } = &mut *self;
         let mut progress = moving.progress();
         let ends = |why| Poll::Ready(Some(Err(stall::GivenUp(why).into())));
-        // The service must not get two whole bodies, nor one that will be sent again.
-        if sent.is_some() && (progress.alone || progress.bytes >= moving.size) {
+        // The service must not get two whole files, nor one that will be sent again.
+        if sent.is_some() && (progress.alone || !moving.part && progress.bytes >= moving.size) {
             return ends("the first try counts");
         }
         if sent.is_none() && progress.again {
@@ -884,7 +967,7 @@ impl http_body::Body for Reporting {
         match (sent, &frame) {
             (Some(sent), _) => {
                 *sent += taken as u64;
-                if *sent >= moving.size {
+                if *sent >= moving.size && !moving.part {
                     progress.again = true;
                     moving.overdue.notify_one();
                 }
@@ -893,7 +976,7 @@ impl http_body::Body for Reporting {
             (None, Poll::Pending) => progress.pause(),
             (None, Poll::Ready(Some(Ok(_)))) => {
                 progress.resume();
-                progress.add(taken);
+                progress.add(taken, moving.size);
             }
             (None, Poll::Ready(_)) => {}
         }

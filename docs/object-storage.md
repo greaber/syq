@@ -153,8 +153,12 @@ them.
 
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
-the upload, the slow attempt carries on as well, and whichever is first to send
-everything counts. So an upload can send up to an eighth more data.
+the upload, the slow attempt carries on as well. If the request sends a whole
+file, the attempt that is first to send everything counts. For a part, it is the
+one that is answered first. So syq also sends a part again if the service has all
+of it and takes much longer than usual to answer. An upload can send up to an
+eighth more data that way. If the service then can't complete it with one of
+these parts, syq sends them again, twice at most.
 
 Some services charge for these requests, but none of them is one of the retries.
 There are none with `--s3-retries 0`, a bandwidth limit or a fixed

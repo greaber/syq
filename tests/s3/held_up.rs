@@ -123,6 +123,32 @@ pub(super) fn serve(
             }
             reply(socket, 200, &[("ETag".into(), "\"put\"".into())], b"", false);
         }
+        // The first request for one part arrives whole, and is not answered. The second one is,
+        // but the service has the first one in the end, or none.
+        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless") => {
+            let part = target.split("partNumber=").nth(1).unwrap();
+            let part: usize = part.split('&').next().unwrap().parse().unwrap();
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            socket.read_exact(&mut body).unwrap();
+            assert!(body == data((part - 1) * PART, PART), "{target}");
+            let third = part == STUCK && gate.1.load(Ordering::SeqCst);
+            if stuck(part, gate) {
+                hold(gate);
+                // The second one has its answer long before this connection ends.
+                thread::sleep(Duration::from_secs(1));
+                if fault == "held-up-nameless" {
+                    let etag = [("ETag".into(), "\"part-first\"".into())];
+                    reply(socket, 200, &etag, b"", false);
+                }
+                return;
+            }
+            if fault == "held-up-nameless" && part == STUCK {
+                return reply(socket, 200, &[], b"", false);
+            }
+            let third = if third { "-third" } else { "" };
+            let etag = vec![("ETag".into(), format!("\"part-{part}{third}\""))];
+            reply(socket, 200, &etag, b"", false);
+        }
         "PUT" => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
@@ -130,6 +156,8 @@ pub(super) fn serve(
             if held {
                 // The connection takes what fits in its buffers.
                 hold(gate);
+                // The first answer counts, and this is not to be the first one.
+                thread::sleep(Duration::from_secs(1));
             }
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
             if socket.read_exact(&mut body).is_err() {
@@ -150,6 +178,12 @@ pub(super) fn serve(
             let parts = String::from_utf8(parts).unwrap();
             assert_eq!(parts.matches("<PartNumber>").count(), PARTS, "{parts}");
             assert!(!parts.contains("-held"), "{parts}");
+            let first = parts.contains("part-first");
+            assert_eq!(first, fault == "held-up-nameless", "{parts}");
+            if fault == "held-up-answer" && !parts.contains("-third") {
+                let error = b"<Error><Code>InvalidPart</Code><Message>none</Message></Error>";
+                return reply(socket, 400, &[], error, false);
+            }
             xml(
                 socket,
                 "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
@@ -186,6 +220,72 @@ fn a_request_stuck_on_its_connection_goes_again() {
         assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
         assert!(std::fs::read(&file).unwrap() == data(0, PARTS * PART));
     }
+}
+
+/// The service has all of a part and does not answer, so the part gets a second try. If the
+/// service cannot complete the upload with the answer to that, the part goes once more.
+#[test]
+fn a_part_that_is_not_answered_goes_again() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-answer");
+    let file = temp.path().join("file");
+    std::fs::write(&file, data(0, PARTS * PART)).unwrap();
+    let started = std::time::Instant::now();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .args(["--results", "results.jsonl"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+    // The part goes a third time only once the service has refused to complete the upload.
+    let text = output_text(&output);
+    let answers = |operation: &str| -> Vec<u64> {
+        events(&text)
+            .filter(|event| event["operation"] == operation)
+            .map(|event| event["status"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(answers("CompleteMultipartUpload"), [400, 200], "{text}");
+    assert_eq!(answers("UploadPart"), [200; PARTS + 1], "{text}");
+    // It does not count twice.
+    let records = parsed_results(temp.path());
+    let size = Some((PARTS * PART) as u64);
+    let copied = |r: &serde_json::Value| r["bytes_transferred"].as_u64() == size;
+    assert!(records.iter().any(copied), "{records:?}");
+}
+
+/// The second try is answered first, but without the ETag that completing the upload needs. So
+/// the answer to the first one counts.
+#[test]
+fn a_useless_answer_does_not_end_the_other_try() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-nameless");
+    std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
+}
+
+/// What the requests of a copy with `SYQ_S3_DIAGNOSTICS` did.
+fn events(text: &str) -> impl Iterator<Item = serde_json::Value> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap())
+        .and_then(|report| report["events"].as_array().cloned())
+        .into_iter()
+        .flatten()
 }
 
 /// A file is found by its path again for each request that sends it, also if
@@ -227,13 +327,7 @@ fn a_file_that_moved_does_not_go_again() {
     assert_eq!(output.status.code(), Some(23), "{text}");
     // It was found slow, and then the file was not found any more. If the others are done
     // by then, the slow one goes on.
-    let mut events = text
-        .lines()
-        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
-        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap())
-        .and_then(|report| report["events"].as_array().cloned())
-        .into_iter()
-        .flatten();
+    let mut events = events(&text);
     let slow = |event: serde_json::Value| {
         let phases = ["request_overdue", "request_late"];
         phases.iter().any(|phase| event["phase"] == *phase) && event["bytes"] == SLOW
