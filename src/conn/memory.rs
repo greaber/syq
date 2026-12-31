@@ -23,11 +23,13 @@ use crate::state_file::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -83,7 +85,8 @@ impl Directory {
                 open_private_dir(parent, "cache directory", true, DirRule::Tighten)?;
                 rule = DirRule::Tighten;
             } else if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                let mut missing = std::fs::DirBuilder::new();
+                missing.recursive(true).mode(0o700).create(parent)?;
             }
         }
         open_private_dir(&self.path, "tuning memory", create, rule)
@@ -101,13 +104,16 @@ impl Directory {
     }
 }
 
-/// How long the name of a file is: a part of a hash, in hexadecimal digits.
-const NAME: usize = 32;
+/// How the name of a file begins. Others may name theirs by such digits, too.
+const PREFIX: &str = "syq-";
+/// What follows is a part of a hash, in so many hexadecimal digits.
+const DIGITS: usize = 32;
 
 /// Whether `name` is one that we give a file.
 fn is_name(name: &OsStr) -> bool {
     let is_digit = |it: &u8| matches!(it, b'0'..=b'9' | b'a'..=b'f');
-    name.len() == NAME && name.as_bytes().iter().all(is_digit)
+    let digits = name.as_bytes().strip_prefix(PREFIX.as_bytes());
+    digits.is_some_and(|digits| digits.len() == DIGITS && digits.iter().all(is_digit))
 }
 
 /// Whether it is the new version of one that is being written, or was as a copy was killed.
@@ -224,7 +230,8 @@ impl Memory {
         let Some(directory) = directory else {
             return Self::default();
         };
-        let name = blake3::hash(of.as_bytes()).to_hex()[..NAME].into();
+        let digits = &blake3::hash(of.as_bytes()).to_hex()[..DIGITS];
+        let name = format!("{PREFIX}{digits}").into();
         let place = Place { directory, name };
         Self {
             facts: place.read().unwrap_or_default(),
@@ -391,7 +398,7 @@ impl Place {
         let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
         write_atomic_at(&directory, &self.name, &text, 0o600, publish, durability)?;
         if is_new {
-            self.make_room()?;
+            self.make_room(&directory)?;
         }
         Ok(())
     }
@@ -402,20 +409,23 @@ impl Place {
 
     /// If there are too many files, remove a tenth of them, the oldest ones, but not this
     /// one.
-    fn make_room(&self) -> Result<()> {
+    fn make_room(&self, directory: &File) -> Result<()> {
         let mut files = self.directory.files()?;
         if files.len() <= MOST_FILES {
             return Ok(());
         }
         files.retain(|name| *name != self.name);
-        let files = files.into_iter().map(|name| self.directory.path.join(name));
-        let changed = |file: &PathBuf| file.symlink_metadata().and_then(|it| it.modified());
+        let changed = |name: &OsString| {
+            let file = self.directory.path.join(name).symlink_metadata();
+            file.and_then(|it| it.modified())
+        };
+        let files = files.into_iter();
         let mut files: Vec<_> = files
-            .map(|file| (changed(&file).unwrap_or(SystemTime::UNIX_EPOCH), file))
+            .map(|name| (changed(&name).unwrap_or(SystemTime::UNIX_EPOCH), name))
             .collect();
         files.sort_unstable();
-        for (_, file) in &files[..MOST_FILES / 10] {
-            let _ = std::fs::remove_file(file);
+        for (_, name) in &files[..MOST_FILES / 10] {
+            let _ = remove(directory, name);
         }
         Ok(())
     }
@@ -437,17 +447,32 @@ impl Directory {
 
     /// Remove our files. What else is there stays, and so does the directory then.
     fn clear(&self) -> Result<()> {
-        if self.open(false)?.is_none() {
+        // As a copy would, make it private again if it is in our cache.
+        let is_there = self.path.symlink_metadata().is_ok();
+        let Some(directory) = self.open(self.in_cache && is_there)? else {
             return Ok(());
-        }
+        };
+        let mut result = Ok(());
         for name in self.names(|name| is_name(name) || is_unfinished(name))? {
-            match std::fs::remove_file(self.path.join(name)) {
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
+            // If one cannot go, the others do all the same.
+            result = remove(&directory, &name).and(result);
         }
         let _ = std::fs::remove_dir(&self.path);
-        Ok(())
+        Ok(result?)
+    }
+}
+
+/// Remove the file with this name in `directory`, wherever that is by now, if it is there.
+fn remove(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: a valid descriptor and a terminated name for the call.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
     }
 }
 
@@ -580,11 +605,16 @@ mod tests {
             let memory = Memory::of_server("box", port, ports, addresses, client);
             memory.place.map(|place| place.name)
         };
+        if !is_on() {
+            // Whoever runs this has turned it off.
+            return;
+        }
         let (ports, addresses) = ((47_600, 47_699), ["10.0.0.7", "2001:db8::7"]);
         let known = of(None, ports, &addresses, "198.51.100.4");
         assert!(known.is_some());
         let reversed = ["2001:db8::7", "10.0.0.7"];
         assert_eq!(of(None, ports, &reversed, "198.51.100.4"), known);
+        assert_eq!(of(None, ports, &addresses, "::ffff:198.51.100.4"), known);
         for other in [
             of(Some(22), ports, &addresses, "198.51.100.4"),
             of(None, (50_000, 50_010), &addresses, "198.51.100.4"),
@@ -626,7 +656,7 @@ mod tests {
         let cache = crate::test_support::tempdir().unwrap();
         let directory = Directory::for_test(cache.path());
         drop(directory.open(true).unwrap());
-        let old = |n: usize| directory.path.join(format!("{n:032x}"));
+        let old = |n: usize| directory.path.join(format!("{PREFIX}{n:032x}"));
         let write = |file: PathBuf, seconds: u64| {
             std::fs::write(&file, b"{}").unwrap();
             let changed = SystemTime::now() - Duration::from_secs(seconds);
@@ -634,14 +664,16 @@ mod tests {
             file.set_modified(changed).unwrap();
         };
         (0..MOST_FILES).for_each(|n| write(old(n), 10_000 - n as u64));
-        // It is not ours, however old.
-        write(directory.path.join("theirs"), 100_000);
+        // These are not ours, however old.
+        let theirs = ["theirs", "0123456789abcdef0123456789abcdef"];
+        let theirs = theirs.map(|name| directory.path.join(name));
+        theirs.iter().for_each(|it| write(it.clone(), 100_000));
         Memory::for_test(cache.path(), "box").port_answered();
         let left = directory.files().unwrap().len();
         assert_eq!(left, MOST_FILES + 1 - MOST_FILES / 10);
         assert!(Memory::for_test(cache.path(), "box").may_port_answer());
         assert!(!old(MOST_FILES / 10 - 1).exists() && old(MOST_FILES / 10).exists());
-        assert!(directory.path.join("theirs").exists());
+        assert!(theirs.iter().all(|it| it.exists()));
     }
 
     #[test]
@@ -669,7 +701,7 @@ mod tests {
         // Only what we made goes.
         let unfinished = path("project/some.memory/.syq-tmp-1f-2e");
         std::fs::write(&unfinished, b"{}").unwrap();
-        for name in ["notes", "0123456789abcdef", ".tmpAb12xy"] {
+        for name in ["notes", "0123456789abcdef0123456789abcdef", ".tmpAb12xy"] {
             std::fs::write(path("project/some.memory").join(name), b"kept").unwrap();
         }
         std::fs::create_dir(path("project/some.memory/photos")).unwrap();
@@ -718,6 +750,10 @@ mod tests {
         assert!(!look_up().is_port_blocked());
         look_up().port_did_not_answer();
         assert!(look_up().is_port_blocked());
+        // Nor does that keep it from being cleared.
+        std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o777)).unwrap();
+        Directory::for_test(&path("own")).clear().unwrap();
+        assert!(!ours.exists());
     }
 
     #[test]

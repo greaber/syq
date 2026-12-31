@@ -300,8 +300,9 @@ a server, so that the next ones needn't find it out again:
 
 This counts for one server as you reach it from one network, which syq tells by the
 address that the server sees you at. So a laptop that goes to another network
-starts afresh there. Through a jump host, all your networks look the same, and
-where your address changes often, each new one starts afresh.
+starts afresh there. Through a jump host, all your networks look the same. Where
+your address changes often, each new one starts afresh, except IPv6 addresses of
+the same `/64` network.
 
 The files hold no names or addresses. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the

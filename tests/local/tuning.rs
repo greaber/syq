@@ -2306,7 +2306,39 @@ fn clearing_the_tuning_cache_leaves_the_files_of_others() {
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    // The history goes all the same.
+    let history = t.path("work/project.history-v1.sqlite");
+    let copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--srcs-in", "sub", "--into", "copy", "--no-progress"])
+        .current_dir(t.path("work"))
+        .env("SYQ_TUNING_CACHE", "project")
+        .env_remove("SYQ_TUNING_HISTORY")
+        .run()
+        .unwrap();
+    assert_output_ok(&copy);
+    let runs = || {
+        let history = rusqlite::Connection::open(&history).unwrap();
+        let count = "SELECT count(*) FROM runs";
+        history
+            .query_row(count, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let history_command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.arg("tuning-cache").args(args);
+        command.env("SYQ_TUNING_HISTORY", &history).run().unwrap()
+    };
+    assert_output_ok(&history_command(&["list"]));
+    let db = rusqlite::Connection::open(&history).unwrap();
+    db.execute(
+        "INSERT INTO runs(day,updated_day,build) VALUES (1,1,'test')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert!(runs() > 0);
     assert!(!clear("project"));
+    assert_eq!(runs(), 0);
     assert!(clear("other.json"));
 }
 
