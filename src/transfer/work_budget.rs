@@ -49,6 +49,17 @@ impl WorkBudget {
         self.limit.files = 1;
     }
 
+    /// For small files that all go over one connection, as far as their plan says. It
+    /// takes a round trip to learn from smaller batches whether larger ones are fine.
+    pub fn small_copy() -> Self {
+        let mut budget = Self::default();
+        budget.limit = WorkSize {
+            bytes: budget.max_bytes,
+            files: 512,
+        };
+        budget
+    }
+
     pub fn ranges(max_bytes: u64, target: Duration, starting_bytes: Option<u64>) -> Self {
         let min_bytes = MIN_RANGE_BYTES.min(max_bytes);
         Self {

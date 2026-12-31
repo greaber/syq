@@ -3191,6 +3191,33 @@ fn a_small_plan_with_other_options_is_copied_on_the_control_connection() {
     }
 }
 
+/// Whoever sends all changed files alone does not wait for the replies to some of them
+/// before it sends the others.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_update_on_the_control_connection_streams_no_patch() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    for i in 0..60 {
+        write(&t.path(&format!("src/{i}")), &prng(20_000, i));
+        write(&t.path(&format!("dst/{i}")), &prng(20_000, i + 60));
+        set_mtime(&t.path(&format!("dst/{i}")), 1_600_000_000);
+    }
+    let out = small_plan_copy(&t, &ssh, false)
+        .env("SYQ_DEBUG", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    for i in 0..60 {
+        assert!(read(&t.path(&format!("dst/{i}"))) == prng(20_000, i));
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("connections: none"), "{said}");
+    let observed = tuning_observed(&out);
+    assert_eq!(observed["patched_files"], 60, "{observed}");
+    assert_eq!(observed["streamed_patches"], 0, "{observed}");
+}
+
 /// Why a file cannot be created is said with these options too.
 #[cfg(debug_assertions)]
 #[test]
@@ -3265,7 +3292,21 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 fn a_small_download_goes_on_without_its_control_connection() {
     let t = Tmp::new();
     let rsh = t.path("rsh");
-    // The first login loses its network in the middle of the files.
+    // The first login loses its network in the middle of the files. Some versions of
+    // `head -c` would hold back the short replies before them.
+    write(
+        &t.path("cut.py"),
+        b"import os
+left = 3000000
+while left:
+    data = os.read(0, min(left, 65536))
+    if not data:
+        break
+    left -= len(data)
+    while data:
+        data = data[os.write(1, data):]
+",
+    );
     executable(
         &rsh,
         br#"#!/bin/sh
@@ -3278,7 +3319,7 @@ echo $! > "$LOGINS.open"
 /bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" 2> /dev/null &
 exec 5<&0
 cat <&5 > "$LOGINS.in" &
-head -c 3000000 < "$LOGINS.out"
+python3 "$CUT" < "$LOGINS.out"
 kill $!
 "#,
     );
@@ -3293,6 +3334,9 @@ kill $!
         .args(["-a", "--stats", "--no-progress", "--syq-no-tcp"])
         .args([format!("127.0.0.1:{}/", t.s("src")), t.s("dst/")])
         .env("LOGINS", t.path("logins"))
+        .env("CUT", t.path("cut.py"))
+        // However long the plan takes, no worker opens a login of its own meanwhile.
+        .env("SYQ_TEST_SSH_SETUP_MS", "5000")
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .run()

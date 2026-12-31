@@ -1192,8 +1192,11 @@ impl Planner<'_> {
             return None;
         }
         let control = self.dst.0.take().expect("planning owns the control");
-        opts.ssh_channels
-            .lend_control(CONTROL_WORKER, false, control, None, false);
+        let lent = LentControl {
+            worker: CONTROL_WORKER,
+            ..Default::default()
+        };
+        opts.ssh_channels.lend_control(control, lent);
         Some(idx)
     }
 
@@ -1207,9 +1210,15 @@ impl Planner<'_> {
     /// each fit in a batch: let worker zero copy them over the connection
     /// that planned them. False means that workers need their own, as when
     /// one has begun to connect.
-    pub(super) fn lend_small_copy_control(&mut self, source: &mut PlannerControl) -> bool {
+    pub(super) fn lend_small_copy_control(
+        &mut self,
+        source: &mut PlannerControl,
+        budget: Option<&Arc<crate::bwlimit::transport::Budget>>,
+        sched: &Arc<Sched>,
+        is_far: bool,
+    ) -> Result<bool> {
         if !self.can_lend_small_copy_control() || !self.sched.plan_fits_control() {
-            return false;
+            return Ok(false);
         }
         let opts = self.opts;
         let closing = if opts.src_remote {
@@ -1222,12 +1231,24 @@ impl Planner<'_> {
         } else {
             &mut *self.dst.0
         };
+        let pacing = budget.map(|budget| {
+            let control = control.as_mut().expect("planning owns the control");
+            control.pace_outgoing(budget.clone(), Arc::downgrade(sched))
+        });
+        let pacing = pacing.transpose()?;
         let control = control.take().expect("planning owns the control");
         // A receiver needs it for the last metadata, and it holds unfinished files.
         let may_be_lost = opts.src_remote && !opts.hardlinks && !opts.removes_sources();
-        opts.ssh_channels
-            .lend_control(0, opts.src_remote, control, closing, may_be_lost);
-        true
+        let lent = LentControl {
+            source: opts.src_remote,
+            closing: Mutex::new(closing),
+            may_be_lost,
+            pacing: Mutex::new(pacing),
+            is_far,
+            ..Default::default()
+        };
+        opts.ssh_channels.lend_control(control, lent);
+        Ok(true)
     }
 
     /// The final metadata of the directories, if one request holds it. Sent
@@ -1316,6 +1337,11 @@ impl Planner<'_> {
                 &mut *self.dst.0
             };
             *control = lent.conn.lock().unwrap().take();
+            if let (Some(control), Some(pacing)) =
+                (control.as_mut(), lent.pacing.lock().unwrap().take())
+            {
+                control.end_outgoing_pacing(pacing);
+            }
             if control.is_none() && !lent.may_be_lost {
                 self.sched.abort();
             }

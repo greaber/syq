@@ -63,6 +63,16 @@ pub(crate) use udp::{Replaceable, UdpRoute};
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
 pub(crate) struct OutgoingPacing(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
+impl OutgoingPacing {
+    /// What `send` sends is not paced.
+    pub(crate) fn suspended<T>(&self, send: impl FnOnce() -> T) -> T {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        let sent = send();
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+        sent
+    }
+}
+
 pub trait Conn: Send {
     /// Set when this control connection's hashing setup is acknowledged.
     fn capacity(&self) -> crate::resources::Capacity {
@@ -3255,7 +3265,7 @@ pub(crate) struct PendingTcpSetup {
     _lookup: Option<RouteLookup>,
 }
 
-/// The part of a route probe that a copy must not leave behind: it runs
+/// The part of a route probe that a copy must not leave behind: it can run
 /// `ssh -G`, and its endpoint keeps the copy's private SSH directory. A copy
 /// that ends without the answer waits for the lookup, as the login that has
 /// read the same configuration did, but not for addresses that may never
@@ -5354,6 +5364,14 @@ impl RemoteSpec {
         };
         if !self.rsh[0].ends_with("ssh") {
             return Some(reached_as_named);
+        }
+        if let Some((hostname, port)) = self.connections.host_and_port() {
+            // The copy's own login has just read the same configuration.
+            return Some(SshDestination {
+                hostname,
+                port,
+                direct: true,
+            });
         }
         // A lookup that outlasts the copy's own login, which has just read
         // the same configuration, is stuck, as on a `Match exec` command

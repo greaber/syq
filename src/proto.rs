@@ -2987,9 +2987,10 @@ pub(crate) struct SentAhead {
     /// The first of the directories is a target that must be new, so the copy may
     /// only write into it if it has created it.
     pub new_target: bool,
-    /// The copy then removes the sources. Whether what is in the place of one is that
-    /// one itself is for the sender to find out, so nothing may be there.
-    pub removes_sources: bool,
+    /// Nothing may be in the place of any file. The copy refuses to replace it, or
+    /// it removes its sources, and whether what is there is one of them itself is for
+    /// the sender to find out.
+    pub only_where_free: bool,
     pub goes_on: GoesOn,
 }
 

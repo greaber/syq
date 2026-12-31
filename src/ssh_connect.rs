@@ -220,6 +220,13 @@ impl Connections {
         Some((route.host.clone(), route.addresses.clone()))
     }
 
+    /// The same host as ssh names it, and the port.
+    pub(crate) fn host_and_port(&self) -> Option<(String, u16)> {
+        let known = self.known();
+        let route = &known.recent.last()?.route;
+        Some((route.host.clone(), route.port))
+    }
+
     /// ssh connects by itself from now on.
     pub(crate) fn leave_to_ssh(&self) {
         self.known().left_to_ssh = true;

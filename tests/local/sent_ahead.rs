@@ -942,7 +942,8 @@ fn a_copy_with_other_rules_replaces_the_same_files_ahead() {
         (&["--in-place=update"], true, "wrote 0"),
         (&["--ignore=file"], false, "wrote 0"),
         (&["--where", "src.size < 5B"], false, "wrote 0"),
-        (&["--resource-limits", "bandwidth=10M"], true, ""),
+        (&["--resource-limits", "bandwidth=10M"], true, "wrote 1"),
+        (&["--resource-limits", "nice=100"], true, "wrote 1"),
     ] {
         let dst = t.s("dst");
         for path in ["dst", "cache"] {
@@ -1586,41 +1587,54 @@ fn nothing_goes_ahead_into_a_closed_directory() {
 /// has nothing to do does not touch it.
 #[test]
 fn an_idle_upload_leaves_a_rounded_directory_time() {
-    let t = Tmp::new();
-    change(&t, "src/file", b"contents", 1_600_000_000);
-    change(&t, "dst/file", b"contents", 1_600_000_000);
-    let set = |path: &str, time: std::time::Duration| {
-        let directory = fs::File::open(t.path(path)).unwrap();
-        directory
-            .set_modified(std::time::UNIX_EPOCH + time)
-            .unwrap();
-    };
-    set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
-    set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
-    let changed = || {
-        let found = fs::metadata(t.path("dst")).unwrap();
-        (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
-    };
-    let before = changed();
-    let (src, dst) = (t.s("src"), t.s("dst"));
-    let args = [
-        "cp",
-        "--copy-metadata=mtime",
-        "--srcs-in",
-        &src,
-        "--into",
-        &dst,
-    ];
-    let (output, log) = push(&t, &args, &[]);
-    assert_output_ok(&output);
-    assert_eq!(log, "wrote 0");
-    assert_eq!(changed(), before);
-    // With the time of the source it is finished ahead, too.
-    set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
-    let (output, log) = push(&t, &args, &[]);
-    assert_output_ok(&output);
-    assert_eq!(log, "wrote 0 and finished");
-    assert_same(&t, "src", "dst", true);
+    for policy in [
+        "--if-exists=update",
+        "--if-exists=error",
+        "--if-exists=error-if-different",
+    ] {
+        let t = Tmp::new();
+        if policy == "--if-exists=update" {
+            change(&t, "src/file", b"contents", 1_600_000_000);
+            change(&t, "dst/file", b"contents", 1_600_000_000);
+        } else {
+            // Directories alone are nothing that it refuses.
+            fs::create_dir(t.path("src")).unwrap();
+            fs::create_dir(t.path("dst")).unwrap();
+        }
+        let set = |path: &str, time: std::time::Duration| {
+            let directory = fs::File::open(t.path(path)).unwrap();
+            directory
+                .set_modified(std::time::UNIX_EPOCH + time)
+                .unwrap();
+        };
+        set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
+        set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
+        let changed = || {
+            let found = fs::metadata(t.path("dst")).unwrap();
+            (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
+        };
+        let before = changed();
+        let (src, dst) = (t.s("src"), t.s("dst"));
+        let args = [
+            "cp",
+            "--copy-metadata=mtime",
+            "--srcs-in",
+            &src,
+            "--into",
+            &dst,
+            policy,
+        ];
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 0", "{policy}");
+        assert_eq!(changed(), before, "{policy}");
+        // With the time of the source it is finished ahead, too.
+        set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 0 and finished", "{policy}");
+        assert_same(&t, "src", "dst", true);
+    }
 }
 
 /// A file whose name must be new is there as a whole or not at all, also if new files
@@ -1995,5 +2009,146 @@ fn a_new_target_that_is_replaced_is_left_alone() {
             assert_eq!(time, 1_500_000_000, "{context} {path}");
         }
         assert!(t.path("src/a").exists() && t.path("src/sub/b").exists());
+    }
+}
+
+/// Contents that go ahead keep to a bandwidth limit, and those of a nice copy to the rate
+/// at which that begins. More than goes in a tenth of a second does not go ahead.
+#[test]
+fn contents_go_ahead_no_faster_than_they_may() {
+    let t = Tmp::new();
+    let src = t.s("src");
+    for (seed, limit, expected) in [
+        (1, "bandwidth=200K", "wrote 1 and finished"),
+        (2, "nice=100", "wrote 1 and finished"),
+        (3, "bandwidth=150K", "wrote 0"),
+    ] {
+        let contents = prng(18_000, seed);
+        write(&t.path("src/file"), &contents);
+        let dst = t.s(&format!("dst{seed}"));
+        let args = [
+            "cp",
+            "--srcs-in",
+            &src,
+            "--into-new",
+            &dst,
+            "--no-compress",
+            "--resource-limits",
+            limit,
+        ];
+        let paced = t.s(&format!("paced{seed}"));
+        let (output, log) = push(&t, &args, &[("SYQ_TEST_PACED_BYTES", &paced)]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected, "{limit}");
+        assert_eq!(read(&t.path(&format!("dst{seed}/file"))), contents);
+        let paced = fs::read_to_string(&paced).unwrap();
+        let paced: Vec<usize> = paced.lines().map(|bytes| bytes.parse().unwrap()).collect();
+        // A hundredth of a second, or two packets.
+        assert!(
+            paced.iter().all(|bytes| *bytes <= 2800),
+            "{limit}: {paced:?}"
+        );
+        assert!(
+            paced.iter().sum::<usize>() >= contents.len(),
+            "{limit}: {paced:?}"
+        );
+    }
+}
+
+/// Patterns that go along with the contents count towards what a limit lets go ahead.
+#[test]
+fn patterns_leave_less_room_ahead_within_a_limit() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let src = t.s("src");
+    for (count, expected) in [(1, "wrote 1 and finished"), (100, "wrote 0")] {
+        let patterns: String = (0..count).map(|n| format!("never-{n}\n")).collect();
+        write(&t.path("patterns"), patterns.as_bytes());
+        let dst = t.s(&format!("dst{count}"));
+        let patterns = t.s("patterns");
+        let args = [
+            &["cp", "--srcs-in", &src, "--into", &dst, "--prune"][..],
+            &["--ignore-from", &patterns, "--resource-limits"],
+            &["bandwidth=10K"],
+        ];
+        let (output, log) = push(&t, &args.concat(), &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, expected, "{count}");
+    }
+}
+
+/// What goes ahead over an explicit link, which paces itself, keeps to the lower one of two
+/// limits as well.
+#[test]
+fn a_higher_limit_sends_no_more_ahead_over_a_nice_link() {
+    let t = Tmp::new();
+    let src = t.s("src");
+    let mut dst = 0;
+    // At first, a nice copy sends 50 KB in a tenth of a second.
+    for (len, expected) in [(30_000, "wrote 1 and finished"), (60_000, "wrote 0")] {
+        write(&t.path("src/file"), &prng(len, 34));
+        for limits in ["nice=100", "nice=100,bandwidth=8M"] {
+            dst += 1;
+            let dst = t.s(&dst.to_string());
+            let args = [
+                &["cp", "--srcs-in", &src, "--into-new", &dst][..],
+                &["--link", "src->dst,transport=ssh", "--no-compress"],
+                &["--resource-limits", limits],
+            ];
+            let (output, log) = push(&t, &args.concat(), &[]);
+            assert_output_ok(&output);
+            assert_eq!(log, expected, "{limits} {len}");
+        }
+    }
+}
+
+/// A copy that refuses to replace anything can send its files ahead, as nothing is
+/// written if there is anything in the place of one.
+#[test]
+fn a_copy_that_refuses_to_replace_files_takes_one_request() {
+    let t = Tmp::new();
+    change(&t, "src/a", b"contents", 1_600_000_000);
+    change(&t, "src/b", b"others", 1_600_000_000);
+    let src = t.s("src");
+    let dst = t.s("dst");
+    for policy in ["--if-exists=error", "--if-exists=error-if-different"] {
+        let _ = fs::remove_dir_all(t.path("dst"));
+        fs::create_dir(t.path("dst")).unwrap();
+        let args = ["cp", "--srcs-in", &src, "--into", &dst, policy];
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "wrote 2", "{policy}");
+        assert_asked_once(&t);
+        assert_same(&t, "src", "dst", false);
+
+        // Everything is there.
+        let (output, log) = push(&t, &args, &[]);
+        assert_eq!(
+            output.status.success(),
+            policy == "--if-exists=error-if-different",
+            "{output:?}"
+        );
+        assert_eq!(log, "", "{policy}");
+        assert_same(&t, "src", "dst", false);
+
+        // One file is there, and the other one goes after the plan.
+        change(&t, "dst/a", b"theirs", 1_500_000_000);
+        fs::remove_file(t.path("dst/b")).unwrap();
+        let (output, log) = push(&t, &args, &[]);
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(log, "", "{policy}");
+        assert_eq!(read(&t.path("dst/a")), b"theirs");
+        assert_eq!(read(&t.path("dst/b")), b"others");
+
+        // More than goes ahead still needs no login of its own.
+        let _ = fs::remove_dir_all(t.path("dst"));
+        write(&t.path("large/file"), &prng(50_000, 1));
+        fs::remove_file(t.path("rsh.log")).unwrap();
+        let args = ["cp", "--srcs-in", &t.s("large"), "--into", &dst, policy];
+        let (output, _) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dst/file")), prng(50_000, 1));
+        let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+        assert_eq!(logins.lines().count(), 1, "{policy}: {logins}");
     }
 }

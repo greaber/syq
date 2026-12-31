@@ -330,12 +330,12 @@ impl FsOps {
                 LeafSource::Nothing => ahead.prunes.is_some() && found == Some(Kind::Dir),
             }
         };
-        // Nor may anything be there that could be the source which will be removed.
+        // Nor may anything be there that is to stay (`SentAhead::only_where_free`).
         let taken = |(source, found): (&LeafSource, &Option<Entry>)| {
             *source != LeafSource::Nothing && found.is_some()
         };
         let mut places = names.sources.iter().zip(others);
-        if places.clone().any(in_the_way) || ahead.removes_sources && places.any(taken) {
+        if places.clone().any(in_the_way) || ahead.only_where_free && places.any(taken) {
             return None;
         }
         let unchanged = names.sources.iter().zip(others);

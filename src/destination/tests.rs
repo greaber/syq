@@ -1823,6 +1823,42 @@ fn named_copy(registration: &Registration, source: &Path, options: &[&str]) -> i
     crate::transfer::run(args).unwrap()
 }
 
+/// What the plan of a copy asks first goes along with looking at the destination, so a
+/// copy with nothing to send takes one round trip.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_to_a_receiving_machine_looks_up_its_names_at_once() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let log = temp.path().join("lookups");
+    std::env::set_var("SYQ_TEST_EARLY_LOOKUPS", &log);
+    std::env::set_var("SYQ_TEST_SCAN_AHEAD_WAIT", "1");
+    let root = temp.path().join("receiving");
+    fs::create_dir(&root).unwrap();
+    // Nothing needs to be looked up in an empty directory.
+    fs::write(root.join("mine"), b"mine").unwrap();
+    let source = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    fs::write(source.join("one"), b"one").unwrap();
+    fs::write(source.join("sub/two"), b"two").unwrap();
+    let (_broker, _receiver, registration, _) = broker(&root, Approval::Always);
+    for (contents, options) in [
+        ("one", &["--if-exists=update"][..]),
+        ("one", &["--if-exists=update"]),
+        ("one", &["--if-exists=update", "--dry-run"]),
+        ("changed", &["--if-exists=update"]),
+    ] {
+        fs::write(source.join("one"), contents).unwrap();
+        let _ = fs::remove_file(&log);
+        assert_eq!(named_copy(&registration, &source, options), 0);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "shared used\n");
+        assert_eq!(
+            fs::read(root.join("source/one")).unwrap(),
+            contents.as_bytes()
+        );
+        assert_eq!(fs::read(root.join("source/sub/two")).unwrap(), b"two");
+    }
+}
+
 /// Hard links can join files already in the destination, so even a
 /// download into the automatically approved directory asks, and the prompt
 /// says so. A rerun links a new name to the file the first copy left.

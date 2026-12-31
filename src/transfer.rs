@@ -341,6 +341,14 @@ impl ControlLimits {
         }
     }
 
+    /// Under a bandwidth limit, no more than goes in about a second. A copy cannot do
+    /// without this connection, but it can replace those of its workers.
+    fn within(mut self, rate: u64) -> Self {
+        self.new_bytes = self.new_bytes.min(rate);
+        self.replacing_bytes = self.replacing_bytes.min(rate);
+        self
+    }
+
     fn bytes(&self, replaces: bool) -> u64 {
         match replaces {
             true => self.replacing_bytes,
@@ -406,6 +414,7 @@ const CONTROL_WORKER: usize = 1; // Worker zero can already be connecting.
 
 /// A control connection a worker uses for file data after planning. The
 /// worker must put it back before finalization runs, unless it `may_be_lost`.
+#[derive(Default)]
 struct LentControl {
     worker: usize,
     /// Whether it reaches the source instead of the destination.
@@ -421,6 +430,10 @@ struct LentControl {
     /// connection of its own.
     may_be_lost: bool,
     was_lost: AtomicBool,
+    /// It carries all of the files, and an answer takes `LONG_ROUND_TRIP` or more.
+    is_far: bool,
+    /// The worker keeps to a bandwidth limit on it.
+    pacing: Mutex<Option<crate::conn::OutgoingPacing>>,
 }
 
 /// An automatic SSH plan can anticipate data in directories that the
@@ -541,23 +554,8 @@ impl SshChannels {
         self.worker_control(CONTROL_WORKER).is_some()
     }
 
-    fn lend_control(
-        &self,
-        worker: usize,
-        source: bool,
-        control: Box<dyn Conn>,
-        closing: Option<Request>,
-        may_be_lost: bool,
-    ) {
-        let lent = LentControl {
-            worker,
-            source,
-            conn: Mutex::new(Some(control)),
-            closing: Mutex::new(closing),
-            closed: Default::default(),
-            may_be_lost,
-            was_lost: AtomicBool::new(false),
-        };
+    fn lend_control(&self, control: Box<dyn Conn>, lent: LentControl) {
+        *lent.conn.lock().unwrap() = Some(control);
         assert!(self.lent_control.set(lent).is_ok(), "one plan lends it");
     }
 
@@ -978,6 +976,12 @@ impl Opts {
     /// Whether the sources that are files are removed at the end, here or by `syq mv`.
     fn removes_sources(&self) -> bool {
         self.moving || self.source_removals.is_some()
+    }
+
+    /// Whether the receiver may write files ahead only if nothing is in the place of
+    /// any (`SentAhead::only_where_free`).
+    fn only_where_free(&self) -> bool {
+        self.removes_sources() || self.protects_existing_contents()
     }
 
     /// Whether a condition may leave out files that a scan of the sources finds.
@@ -5149,7 +5153,10 @@ fn run_transfer(
                         one_request: false,
                         staged_apart: false,
                         answered: std::time::Instant::now(),
-                        batch_budget: WorkBudget::default(),
+                        batch_budget: match control {
+                            Some(lent) if lent.is_far => WorkBudget::small_copy(),
+                            _ => WorkBudget::default(),
+                        },
                         sharing: None,
                         range_budget: None,
                         setup_latency: None,
@@ -5831,16 +5838,19 @@ fn run_transfer(
         // not if it writes only where nothing is.
         let existence = args.native.target_existence;
         let is_new = existence == Existence::New;
-        let is_free = is_new || opts.removes_sources();
+        let is_free = is_new || opts.only_where_free();
+        // Nor does it matter to a copy that refuses to replace anything.
+        let refuses =
+            opts.protects_existing_contents() && opts.expressions.update.is_none() && !opts.inplace;
         let sends_ahead = sends_ahead
-            && rule.is_some_and(|it| it.trusts_time || it.keeps_all || hashes || is_free)
+            && (refuses
+                || rule.is_some_and(|it| it.trusts_time || it.keeps_all || hashes || is_free))
             && !opts.inode_preservation.any()
             && !opts.sparse
             && !opts.snapshots.enabled()
             // Workers then connect in any case, and would find nothing to do.
             && !destination_path_prepared
             && args.transfer.tuning_options.is_none()
-            && !is_paced
             && !progress.observations.enabled.load(Relaxed)
             && !on_network();
         // Tests of what comes after that, or of a lack of TCP that is to stop
@@ -5871,6 +5881,18 @@ fn run_transfer(
             opts: &opts,
             since: last,
             bytes: bytes_ahead(&opts, use_tcp, !is_new),
+            // If that is in vain, it does not take long. An explicit path paces its links
+            // to be nice, not all of the copy.
+            most: {
+                let limit = transport_budget.as_ref().map(|budget| {
+                    if session_nice.is_some() {
+                        budget.start_gently();
+                    }
+                    budget.rate()
+                });
+                let rates = limit.into_iter().chain(nice.map(|_| crate::nice::START));
+                rates.min().map(|rate| rate / 10)
+            },
             is_new,
             new_target: is_new && exact && is_directory(&roots[0]),
             prunes: opts.delete.then_some(match opts.delete_excluded {
@@ -5890,7 +5912,11 @@ fn run_transfer(
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
-                rule: rule.unwrap_or_default(),
+                // Only about directories then.
+                rule: rule.unwrap_or(ReplaceRule {
+                    precise_mtime: opts.precise_mtime,
+                    ..Default::default()
+                }),
                 hash_block,
                 selects: &|source, entry| opts.selects(entry, &srcs[source].path).ok(),
                 takes_size: &|size| opts.takes_size(size),
@@ -6002,7 +6028,13 @@ fn run_transfer(
                 new_target: ahead.new_target,
                 files: files.unwrap_or_default(),
             });
-            prepare_destination(
+            // Only file data is paced, as in the workers' connections.
+            let budget = transport_budget.as_ref();
+            let budget = budget.filter(|_| ahead.as_ref().is_some_and(|it| !it.files.is_empty()));
+            let paced = budget
+                .map(|budget| dst_ctl.pace_outgoing(budget.clone(), Arc::downgrade(&sched)))
+                .transpose()?;
+            let prepared = prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
                 within,
@@ -6013,8 +6045,11 @@ fn run_transfer(
                     require_absent: root_create_condition == TargetCondition::Absent,
                 }),
                 (names.clone(), ahead),
-            )
-            .map(|mut prepared| {
+            );
+            if let Some(paced) = paced {
+                dst_ctl.end_outgoing_pacing(paced);
+            }
+            prepared.map(|mut prepared| {
                 let selected = prepared.selected.as_mut();
                 let done = selected.and_then(|selected| selected.ahead.take());
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
@@ -6064,7 +6099,42 @@ fn run_transfer(
                 prepared.entry
             })
         } else {
-            inspect_placement_target(&mut *dst_ctl, &operator_dst_root)
+            // A restricted receiver prepares the destination by itself. What the plan
+            // asks first can go along with looking at that all the same.
+            let looks_up =
+                args.receiver.restricted_grant.is_some() && dst.is_remote() && !srcs[0].is_remote();
+            let names = looks_up
+                .then(|| foreseen_names(&mut *src_ctl, &mut *dst_ctl, false, None))
+                .flatten();
+            let lookup = names.and_then(|(names, _)| {
+                let request = planner::batch_lookup(&opts, &names.directories, &names.others)?;
+                let sent = dst_ctl.send_pending(request);
+                Some(sent.map(|reply| (names, reply)))
+            });
+            let lookup = lookup.transpose()?;
+            let entry = inspect_placement_target(&mut *dst_ctl, &operator_dst_root);
+            if let (Some((names, reply)), true) = (lookup, entry.is_ok()) {
+                // If it fails, the planner asks again and reports that.
+                let found = match dst_ctl.take_reply(reply)? {
+                    Response::BatchPlan {
+                        directories,
+                        others,
+                    } => Some(FoundEntries {
+                        directories,
+                        others,
+                        hashes: Vec::new(),
+                    }),
+                    _ => None,
+                };
+                let sent = match opts.dry_run {
+                    true => Some(0),
+                    false => dst_ctl.requests_sent(),
+                };
+                let known = found.zip(sent);
+                foreseen =
+                    known.and_then(|(found, sent)| early_lookups::Known::new(names, found, sent));
+            }
+            entry
         }
         .map_err(|error| with_failure_hint(&opts, error))?;
         // Rsync retains its destination-directory compatibility rule. Native
@@ -7254,10 +7324,11 @@ fn run_transfer(
         && (!opts.restricted_receiver || opts.mapping_expected_hashes.is_empty())
         && !opts.dry_run
         && !opts.snapshots.enabled()
-        && !opts.protects_existing_contents()
         && !opts.tuning.force_ranges()
         && args.transfer.tuning_options.is_none()
-        && !is_paced
+        // Nothing measures how full the line is for a nice copy that sends over this
+        // connection only. And a remote source paces only what goes to workers.
+        && (!is_paced || nice.is_none() && opts.dst_remote)
         // The control restores the directories on the way at the end.
         && !destination_path_prepared
         && !maybe_network_destination
@@ -7292,9 +7363,10 @@ fn run_transfer(
         transport_setup.set(Some(finish_transport_setup()?));
     }
     let uses_tcp = || transport_setup.get().is_some_and(|(tcp, _)| tcp);
+    let is_far = round_trip.is_some_and(|time| time >= crate::conn::LONG_ROUND_TRIP);
     // The route for data if the server's data port answers, and by what is known now.
     let route_with_answer = match round_trip {
-        Some(time) if time < crate::conn::LONG_ROUND_TRIP => DataRoute::Near,
+        Some(_) if !is_far => DataRoute::Near,
         _ => DataRoute::Far,
     };
     let likely_route = || {
@@ -7314,7 +7386,11 @@ fn run_transfer(
             _ => route_with_answer,
         }
     };
-    let control_limits = || ControlLimits::new(&opts, likely_route(), round_trip);
+    let control_limits_on = |route| {
+        let limits = ControlLimits::new(&opts, route, round_trip);
+        limits.within(bandwidth.unwrap_or(u64::MAX))
+    };
+    let control_limits = || control_limits_on(likely_route());
     let refined_start = || transport_setup.get().and_then(|(_, refine)| refine);
     let planning = std::cell::RefCell::new(Some(progress.clock.planning.begin()));
     let workers_started = std::cell::Cell::new(false);
@@ -7417,6 +7493,11 @@ fn run_transfer(
     // Whether every file queued so far fits a small-file batch, checking each
     // queued job once as planning proceeds.
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
+    // Bytes that are paced as they go out need no smaller batches.
+    let control_batch_limit = fast_file_size_limit(
+        &opts,
+        bwlimit.as_deref().filter(|_| transport_budget.is_none()),
+    );
     if local_batches {
         sched.set_small_file_limit(streaming_batch_limit);
     }
@@ -7507,8 +7588,8 @@ fn run_transfer(
             since.is_some_and(|since| since.elapsed() > limits.patience)
                 || files + more.map_or(0, |more| more.files) > limits.files
                 || bytes.saturating_add(more.map_or(0, |more| more.bytes)) > limits.new_bytes
-                || more.is_some_and(|more| more.largest > streaming_batch_limit)
-                || !limits.suit(&sched.jobs.lock().unwrap(), streaming_batch_limit, &opts)
+                || more.is_some_and(|more| more.largest > control_batch_limit)
+                || !limits.suit(&sched.jobs.lock().unwrap(), control_batch_limit, &opts)
         };
         let may_fit = || may_copy_on_control && !sched.outgrew_control();
         if small_before_route
@@ -7935,9 +8016,9 @@ fn run_transfer(
     }
     let suits_control = |st: &Planner<'_>, route| {
         let jobs = sched.jobs.lock().unwrap();
-        let limits = ControlLimits::new(&opts, route, round_trip);
         jobs.is_empty()
-            || limits.suit(&jobs, streaming_batch_limit, &opts) && st.can_lend_small_copy_control()
+            || control_limits_on(route).suit(&jobs, control_batch_limit, &opts)
+                && st.can_lend_small_copy_control()
     };
     // A copy that failed sends nothing. One that goes over the control
     // connection does so even if an answer arrives now.
@@ -8168,12 +8249,18 @@ fn run_transfer(
                         sched.set_batch_start(0);
                     }
                     let (files, bytes) = jobs.planned_size();
-                    let suits_control = control_limits().suit(&jobs, streaming_batch_limit, &opts);
+                    let suits_control = control_limits().suit(&jobs, control_batch_limit, &opts);
                     (share, suits_control, files, bytes)
                 };
-                let lent = may_copy_on_control
-                    && suits_control
-                    && st.lend_small_copy_control(&mut src_ctl);
+                let lent = may_copy_on_control && suits_control && {
+                    let budget = transport_budget.as_ref();
+                    let lent = st.lend_small_copy_control(&mut src_ctl, budget, &sched, is_far);
+                    lent.unwrap_or_else(|error| {
+                        progress.error(&format!("syq: {error:#}"));
+                        sched.abort();
+                        false
+                    })
+                };
                 if lent {
                     // Workers waiting to connect end, and a tuner that has
                     // started for them adds no more.

@@ -34,6 +34,8 @@ pub(super) struct Offer<'a> {
     pub since: Option<last_listing::Time>,
     /// The most file data for that case.
     pub bytes: u64,
+    /// The most that the request may take with file data, if that is limited.
+    pub most: Option<u64>,
     /// The destination must be new, so all files are needed.
     pub is_new: bool,
     /// So must a directory with an exact name, which is the only source's.
@@ -63,14 +65,14 @@ struct ChosenFile {
 
 impl Offer<'_> {
     /// From the entries of the `names`' directories, and of the others with the
-    /// source that each is in. `room` is what the request can still take without a
-    /// further round trip.
+    /// source that each is in. The request has `taken` some bytes for these already, and
+    /// has `room` for so many without a further round trip.
     pub(super) fn choose(
         &self,
         entries: &[&Entry],
         others: &[(usize, &Entry)],
         names: &PlannedNames,
-        room: usize,
+        (taken, room): (usize, usize),
     ) -> Option<Chosen> {
         let mut directories = self.directories(entries);
         // If there are too many to say how each would be made, most are there, or
@@ -117,14 +119,26 @@ impl Offer<'_> {
         // later. If not, the others would have to wait for it. Without a copy
         // before, some of the files alone save nothing.
         let is_all = files.iter().all(can_go);
-        // Those that are there may stay, or be changed in place, and nothing goes ahead
-        // of a move then (`SentAhead::removes_sources`).
+        // Those that are there may stay, or be changed in place, or stop the copy, and
+        // then nothing goes ahead (`SentAhead::only_where_free`).
         let replaces =
-            !names.rule.keeps_all && !names.rule.in_place && !self.opts.removes_sources();
+            !names.rule.keeps_all && !names.rule.in_place && !self.opts.only_where_free();
         let (bytes, each) = match (since.is_some() && replaces || self.is_new, is_all) {
             (true, true) => (self.bytes, 0),
             (false, false) => (0, FILE_BYTES as u64),
             _ => (room.min(foreseen::SENT_BYTES) as u64, FILE_BYTES as u64),
+        };
+        // All of a request that has file data keeps to a bandwidth limit.
+        let (bytes, each) = match self.most {
+            Some(most) => {
+                let patterns = self.prunes.map_or(0, crate::conn::patterns_size);
+                let taken = taken + directories.len() * DIRECTORY_BYTES + patterns;
+                (
+                    bytes.min(most.saturating_sub(taken as u64)),
+                    FILE_BYTES as u64,
+                )
+            }
+            None => (bytes, each),
         };
         let mut chosen = Vec::new();
         let mut taken = 0u64;
@@ -249,7 +263,7 @@ impl Chosen {
             prunes: self.prunes,
             several: sources.len() > 1,
             new_target: self.new_target,
-            removes_sources: opts.removes_sources(),
+            only_where_free: opts.only_where_free(),
             goes_on,
         };
         Ok(Some((ahead, sent)))

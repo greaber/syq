@@ -1792,9 +1792,17 @@ impl Worker {
             return;
         }
         let lent = self.opts.ssh_channels.worker_control(self.id);
-        let request = lent.and_then(|lent| lent.closing.lock().unwrap().take());
+        let Some(lent) = lent else { return };
+        let Some(request) = lent.closing.lock().unwrap().take() else {
+            return;
+        };
+        let send = || self.dst.send(request).is_ok();
+        // Only file data keeps to a bandwidth limit, and a file may have to go again.
         // The replies to the files say if the connection is lost.
-        self.closing = request.is_some_and(|request| self.dst.send(request).is_ok());
+        self.closing = match &*lent.pacing.lock().unwrap() {
+            Some(pacing) => pacing.suspended(send),
+            None => send(),
+        };
     }
 
     /// If the replies to the files have all been read, take the one to
