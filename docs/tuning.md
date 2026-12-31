@@ -141,6 +141,9 @@ So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link.
+With files of 256 KiB or more on average, up to 24 MiB each, syq starts with as
+many uploads as keep a path of 10 Gbit/s busy, going by their size and by how soon
+the service answers.
 Each connection needs a local port, and a closed one can hold its port for a
 minute. If several such uploads in a row use up the ports, syq says so and waits
 for a free one. If an upload is slow, try a lower limit, such as

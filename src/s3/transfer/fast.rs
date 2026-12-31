@@ -11,6 +11,9 @@ use crate::s3::{
 
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
+/// From this average size on, sending an upload takes long enough to count
+/// ([`uploads_in_flight`]).
+const LARGER_UPLOAD: u64 = 256 << 10;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 pub(super) const MULTIPART_OBJECTS: usize = 32;
@@ -28,6 +31,20 @@ pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// opening beside it. In small HTTPS uploads we saw about 240 KiB more
 /// client memory per added request. This is an estimate, not a bound.
 const REQUEST_MEMORY: u64 = 256 << 10;
+
+/// How many uploads of `size` bytes keep a fast path busy, if the service answers a
+/// request without contents after `latency` at best. An upload takes about twice that,
+/// and what its connection needs to send the file. With fewer the path is idle in part.
+/// More lose packets, or wait for each other. Different services were fastest with about
+/// this many, though their own numbers were far apart.
+fn uploads_in_flight(size: u64, latency: Duration) -> usize {
+    /// Bytes per second on the path, and on one of the connections.
+    const PATH: f64 = 1.25e9;
+    const CONNECTION: f64 = 25e6;
+    let size = size as f64;
+    let takes = 2.0 * latency.as_secs_f64() + size / CONNECTION;
+    (PATH * takes / size) as usize
+}
 
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
@@ -590,6 +607,7 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
+        let average = bytes / count;
         let (initial, gradual) = if self.options.gateway.is_some()
             && self.tuning.far()
             && largest <= tuning::PATH_BUFFER
@@ -603,7 +621,9 @@ impl Engine {
         } else if neighbors.is_some() && small_upload {
             // Without a measurement, grow from the old size-based limit.
             // The extra room needn't turn into a burst of connections.
-            (tuning::small_object_room(largest), true)
+            let room = tuning::small_object_room(largest);
+            let first = self.first_uploads(average).unwrap_or(room);
+            (first.min(room), true)
         } else if neighbors.is_some() {
             // A request can reuse a connection while the one it started
             // finishes opening in the background. Increase by an eighth
@@ -613,7 +633,7 @@ impl Engine {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)
         } else {
-            self.initial_requests(tiny, small_upload, single_request, capacity)
+            self.initial_requests(tiny, small_upload, single_request, average, capacity)
         };
         let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
@@ -630,7 +650,6 @@ impl Engine {
         };
         // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
-        let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         // At the small-upload boundary, keep a slower start without
         // lowering the ceiling for the whole batch.
@@ -808,6 +827,16 @@ impl Engine {
             && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
+    /// How many files of this average size to upload at once at first, if they are not
+    /// small and the service is known to be some way off.
+    fn first_uploads(&self, average: u64) -> Option<usize> {
+        let latency = self.tuning.control_latency()?;
+        let applies = self.options.route == Route::Upload
+            && average >= LARGER_UPLOAD
+            && latency >= tuning::HIGH_LATENCY;
+        applies.then(|| uploads_in_flight(average, latency))
+    }
+
     /// Requests in flight when a batch starts, and whether they grow from
     /// there gradually. The limit then moves with what the batch's own
     /// requests measure, so the start only saves the windows it would take
@@ -817,8 +846,12 @@ impl Engine {
         tiny: bool,
         small_upload: bool,
         single_request: bool,
+        average: u64,
         capacity: usize,
     ) -> (usize, bool) {
+        if let Some(first) = self.first_uploads(average).filter(|_| single_request) {
+            return (first.max(tuning::INITIAL_REQUESTS).min(capacity), true);
+        }
         if tiny && self.tuning.far() {
             // Small objects' requests mostly wait for the round trip. Small
             // files to upload start with all their memory and descriptors
@@ -857,6 +890,13 @@ impl Engine {
         self.tuning.local() && source.is_none_or(|source| source.tuning.local())
     }
 
+    /// The largest file that is sent in one request, if the user set no part size.
+    fn whole_upload(&self) -> u64 {
+        match self.tuning.tigris() {
+            true => tuning::TIGRIS_WHOLE_UPLOAD,
+            false => tuning::WHOLE_UPLOAD,
+        }
+    }
     pub(super) fn part_size(&self, size: u64) -> u64 {
         let chosen = (self.tuning.upload_part(), self.tuning.download_part());
         self.part_size_from(size, chosen)
@@ -871,10 +911,11 @@ impl Engine {
             match self.options.route {
                 // No payload buffer: larger parts reduce provider round trips.
                 Route::ServerCopy { .. } => 256 * 1024 * 1024,
+                Route::Upload if size <= self.whole_upload() => self.whole_upload(),
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => upload,
+                Route::Upload if !self.nearby() => upload,
                 Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
                     // Smaller ones only take longer if memory has room for all
                     // that may be in flight anyway.

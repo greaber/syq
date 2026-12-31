@@ -136,7 +136,7 @@ fn objects_in_progress_have_enough_parts_together() {
     let (upload, _temp) = route_engine("upload", &[]);
     // Two, three, five and seven parts of 16 MiB.
     for (size, objects) in [
-        (17, 128),
+        (30, 128),
         (40, 85),
         (80, 51),
         (100, 36),
@@ -151,10 +151,10 @@ fn objects_in_progress_have_enough_parts_together() {
     // which goes by whole chunks.
     let mut files = [4 * MIB + 1; 400];
     assert_eq!(plan(&upload, &files), (51, 32, 256));
-    files[7] = 20 * MIB;
-    assert_eq!(plan(&upload, &files), (51, 37, 255));
+    files[7] = 30 * MIB;
+    assert_eq!(plan(&upload, &files), (51, 39, 255));
     // More of them have parts for as many requests as usual.
-    files[..8].fill(20 * MIB);
+    files[..8].fill(30 * MIB);
     assert_eq!(plan(&upload, &files), (64, 64, 250));
     // A large file with a few small ones gets all requests.
     let mut files = [1024; 41];
@@ -165,8 +165,8 @@ fn objects_in_progress_have_enough_parts_together() {
     // The documentation names this for copies that should take less.
     let (fewer, _temp) = route_engine("upload", &["--resource-limits", "s3-objects=32"]);
     let mut files = [4 * MIB + 1; 400];
-    files[7] = 20 * MIB;
-    assert_eq!(plan(&fewer, &files), (32, 37, 32));
+    files[7] = 30 * MIB;
+    assert_eq!(plan(&fewer, &files), (32, 39, 32));
 
     // Between two services, each part passes through memory.
     let relay = relay_engine(u64::MAX, &[]);
@@ -242,15 +242,18 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
         return;
     }
-    let sizes = || std::iter::repeat_n(17u64 << 20, 1000);
-    let objects = |engine: &Engine| engine.object_workers(sizes()).unwrap().objects;
+    let of = |engine: &Engine, mib: u64| {
+        let sizes = std::iter::repeat_n(mib << 20, 1000);
+        engine.object_workers(sizes).unwrap().objects
+    };
+    let objects = |engine: &Engine| of(engine, 17);
     crate::raise_nofile();
     let (mut upload, _temp) = route_engine("upload", &[]);
-    assert_eq!(objects(&upload), 128);
+    assert_eq!(of(&upload, 30), 128);
     let tight = || (512 << 20) - 1;
     upload.tuning =
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
-    assert_eq!(objects(&upload), MULTIPART_OBJECTS);
+    assert_eq!(of(&upload, 30), MULTIPART_OBJECTS);
 
     for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
         assert_eq!(objects(&relay_engine(memory, &[])), expected);
@@ -371,7 +374,7 @@ async fn tight_batches_start_requests_at_the_buffer_limit_and_back_off_from_it()
     assert_eq!(engine.tuning.request_limit(), 16);
 
     // A larger file streams, but its neighbors still fill the pool.
-    for (extra, requests) in [(9 * MIB, 8), (17 * MIB, 9), (161 * MIB, 18)] {
+    for (extra, requests) in [(17 * MIB, 8), (30 * MIB, 9), (161 * MIB, 18)] {
         let work = engine.object_workers(files().chain([extra])).unwrap();
         assert_eq!(work.limit(), 8);
         assert_eq!(engine.tuning.request_capacity(), requests);
@@ -388,11 +391,11 @@ async fn mixed_uploads_count_only_parts_that_can_run_together() {
     let defaults: &[&str] = &[];
     let absent = Some(Listed::Absent);
     for (flags, last, listed, objects, requests) in [
-        (defaults, 17u64, absent, 10, 20),
+        (defaults, 30u64, absent, 10, 20),
         // The last file can use eleven requests alongside nine two-part files.
         (defaults, 161, absent, 10, 29),
-        (defaults, 17, Some(Listed::Present(17 * MIB)), 10, 10),
-        (defaults, 17, None, 10, 20),
+        (defaults, 30, Some(Listed::Present(30 * MIB)), 10, 10),
+        (defaults, 30, None, 10, 20),
         (
             &["--resource-limits=s3-objects=3,s3-parts-per-object=2"][..],
             161,
@@ -408,7 +411,7 @@ async fn mixed_uploads_count_only_parts_that_can_run_together() {
                 224 * MIB
             });
         let sizes = std::iter::repeat_n(8 * MIB, 192)
-            .chain(std::iter::repeat_n(last.min(17) * MIB, 63))
+            .chain(std::iter::repeat_n(last.min(30) * MIB, 63))
             .chain([last * MIB]);
         let work = engine
             .batch_workers(sizes, |i| if i < 192 { absent } else { listed })
@@ -1770,7 +1773,15 @@ async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
         ("download", 20, &[1, 2, 4], more),
         ("download", 100, &[1, 2, 4], more),
         ("download", 100, &[5, 8], initial),
-        ("upload", 100, &[1, 2, 4, 8], initial),
+        ("upload", 10, &[1, 2, 4, 8, 17], initial),
+        // The longer an upload takes, the more of them keep the path busy.
+        ("upload", 25, &[1], 109),
+        ("upload", 25, &[4], 64),
+        ("upload", 100, &[1], 256),
+        ("upload", 100, &[2], 169),
+        ("upload", 100, &[4], 109),
+        ("upload", 100, &[8], 79),
+        ("upload", 100, &[24], 59),
         ("copy", 100, &[1, 2, 4, 8], initial),
     ] {
         for &size_mib in sizes {

@@ -2383,7 +2383,9 @@ impl Engine {
             self.progress.add_bytes(size);
             return Ok(UploadPreparation::Finished(Outcome::Copied(size)));
         }
-        if size > part_size && source.kind() == ObjectKind::File && !self.args.dry_run {
+        // Other versions and settings send smaller files in parts, too.
+        let parts = size > part_size.min(super::tuning::HELD_UPLOAD_LIMIT);
+        if parts && source.kind() == ObjectKind::File && !self.args.dry_run {
             part_size = self.resumable_part(&source.key, size, part_size);
         }
         let algorithm = Algorithm::for_upload(

@@ -182,8 +182,12 @@ pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
 /// The parts one object has in flight at most when a batch has others to
 /// fill the request limit, and the requests a batch in parts starts with.
 pub(super) const OBJECT_PARTS: usize = 64;
-/// The usual upload part, which is also the largest file sent in one
-/// request, and the smallest part S3 accepts.
+/// The largest file sent in one request. Beginning and ending an upload in parts
+/// takes two more, which smaller files don't make up for. Tigris takes longer over a
+/// large request.
+pub(super) const WHOLE_UPLOAD: u64 = 24 << 20;
+pub(super) const TIGRIS_WHOLE_UPLOAD: u64 = 16 << 20;
+/// The usual upload part, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
 pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
 /// The usual part of a copy between two services, for objects over
