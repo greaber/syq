@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Check the profile format without requiring Nix or a target toolchain."""
-from support import ROOT, SCRIPTS
+from support import SCRIPTS
 import runpy
 import unittest
 
 libraries = runpy.run_path(SCRIPTS / "prepare-release-profile.py")["libraries"]
-coverage = runpy.run_path(ROOT / "nix/profile-coverage.py")["coverage"]
+check_transport = runpy.run_path(SCRIPTS / "train-release-profile.py")["check_transport"]
 HEADER = "# IR level Instrumentation Flag\n:ir\n"
 
 
@@ -31,11 +31,11 @@ class LibraryProfile(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 libraries(data)
 
-    def test_coverage_counts_local_names_once_and_ignores_value_samples(self):
-        profile = ":ir\na;worker\n1\n2\n3\n4\n\nb;worker\n2\n1\n1\n\nother\n3\n1\n2\n1\n0\n1\n1\nworker:2\n\n"
-        self.assertEqual(coverage(profile, ["worker\n", "worker\n"]), 0.8)
-        self.assertEqual(coverage(profile, ["renamed\n"]), 0)
-        self.assertEqual(coverage(profile, ["worker\n", "other\n"]), 1)
+    def test_training_must_exercise_tls_and_http2_headers(self):
+        check_transport("rustls.abc;client\nh2.abc;hpack")
+        for hot in ("rustls.abc;client", "h2.abc;hpack", "h2.abc;stream"):
+            with self.subTest(hot=hot), self.assertRaises(ValueError):
+                check_transport(hot)
 
 
 if __name__ == "__main__":

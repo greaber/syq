@@ -165,13 +165,23 @@
               ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > "$TMPDIR/counts"
               ${llvm}/llvm-profdata merge --num-threads=1 "$TMPDIR/counts" -o "$SYQ_LIBRARY_PROFILE"
             '';
-            # The compiler, dependencies and flags can all change Rust's
-            # symbol hashes. A stale profile affects speed, not correctness.
+            # Compare the 100 functions with the busiest blocks with the
+            # compiled symbols. LLVM prefixes local names with their codegen
+            # unit. Inlining can hide symbols, so this is only an estimate.
             postBuild = ''
-              if ! ${llvm}/llvm-nm --quiet --defined-only -j \
-                "''${CARGO_TARGET_DIR:-target}/$CARGO_BUILD_TARGET/dist/deps/"*.rlib \
-                | ${pkgs.python3}/bin/python3 ${./nix/profile-coverage.py} "$TMPDIR/counts"
+              if ${llvm}/llvm-profdata show --topn=100 "$SYQ_LIBRARY_PROFILE" \
+                | sed -n 's/^  \(.*\), max count = [0-9]*$/\1/p' \
+                | LC_ALL=C sort -u > "$TMPDIR/hot" &&
+                matched=$(${llvm}/llvm-nm --quiet --defined-only -j -A \
+                  "''${CARGO_TARGET_DIR:-target}/$CARGO_BUILD_TARGET/$CARGO_PROFILE/deps/"*.rlib \
+                  | sed -nE 's#^.*[.]rlib:[^.]*[.]([^:]*)[.]rcgu[.]o: (.*)$#\2\n\1;\2#p' \
+                  | LC_ALL=C sort -u | LC_ALL=C comm -12 "$TMPDIR/hot" - | wc -l)
               then
+                echo "Release libraries contain $matched of the 100 hottest profile names."
+                if [ "$matched" -lt 75 ]; then
+                  echo "warning: review the profile with scripts/train-release-profile.py" >&2
+                fi
+              else
                 echo "warning: could not check release profile coverage" >&2
               fi
             '';
@@ -184,6 +194,7 @@
               postInstall = ''
                 mv "$out/bin/syq" "$out/bin/syq-instrumented"
                 ln -s ${llvm}/llvm-profdata ${pkgs.zstd}/bin/zstd "$out/bin/"
+                ln -s ${pkgs.caddy}/bin/caddy ${pkgs.openssl.bin}/bin/openssl "$out/bin/"
               '';
             });
           });
