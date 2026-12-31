@@ -8,14 +8,21 @@ its server and syq in the same COMMAND, or uses the server that --s3 starts:
   scripts/test_network.py python3 my-server-and-syq.py
   scripts/test_network.py --s3 --rtt 50 python3 scripts/benchmark-s3.py \\
     --syq target/release/syq --output target/s3-benchmark
-  scripts/test_network.py --s3 --net-admin sh -c '
+  scripts/test_network.py --s3 --rtt 50 --net-admin sh -c '
     sysctl -qw net.ipv4.ip_local_port_range="30000 30999"
     syq cp --srcs-in data --to s3://$SYQ_TEST_BUCKET --into copy'
 
-Every invocation gets a new network with the default port range, all of it free.
-To see how copies affect the next ones, run them in one COMMAND. --rtt also keeps the ports of
-closed connections held for a minute, as they are towards a distant server.
-Loopback otherwise reuses them early. On macOS COMMAND runs on the host's network.
+Every invocation gets a new network with Linux's default port range and all
+ports free. To see how copies affect the next ones, run them in one COMMAND.
+The --s3 server keeps its files in memory and ends with COMMAND.
+
+--rtt also keeps the ports of closed connections held for a minute, as they
+are towards a distant server. Loopback otherwise reuses them early. To limit
+bandwidth as well, use --net-admin and change the delay that --rtt set:
+
+  tc qdisc change dev lo root netem delay 25ms rate 1gbit limit 1000000
+
+On macOS COMMAND runs on the host's network.
 """
 import argparse
 import os
@@ -134,9 +141,11 @@ def main():
     parser.add_argument("--s3", action="store_true",
                         help="start an empty local S3 server first and set AWS_* and SYQ_TEST_BUCKET to use it")
     parser.add_argument("--net-admin", action="store_true",
-                        help="let COMMAND change its network with tc, ip and sysctl")
+                        help="let COMMAND change its own network with tc, ip and sysctl")
     parser.add_argument("command", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        del args.command[0]
     if not args.command:
         parser.error("name a COMMAND to run")
     if args.rtt is not None and not 0 < args.rtt < 1000:

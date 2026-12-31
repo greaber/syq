@@ -105,7 +105,7 @@ http.server.HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_storage_server_beside_a_command(self):
-        process = self.storage(sys.executable, "-c", """
+        process = self.storage("--", sys.executable, "-c", """
 import os, sys, urllib.request
 urllib.request.urlopen(os.environ["AWS_ENDPOINT_URL_S3"] + "/" + os.environ["SYQ_TEST_BUCKET"]).close()
 assert not {"AWS_PROFILE", "SYQ_S3_ENDPOINT", "http_proxy"} & set(os.environ)
