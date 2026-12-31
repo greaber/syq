@@ -4621,16 +4621,25 @@ impl Engine {
                 return Ok(Outcome::ReplaceLocally(object.size));
             }
             directories.before_write(root, &path);
-            match self
-                .replace_from_local(
-                    root,
-                    &path,
-                    &object,
-                    (&metadata, expected_hash, explicit),
-                    checked,
-                )
-                .await?
-            {
+            // Another job can replace another name of this file meanwhile, which
+            // changes its change time. Then check and copy it again. That ends,
+            // as each time there is one name less.
+            let mut was = existing;
+            let replaced = loop {
+                let validation = (&metadata, expected_hash, explicit);
+                let copying =
+                    self.replace_from_local(root, &path, &object, validation, checked.clone());
+                let error = match copying.await {
+                    Ok(replaced) => break replaced,
+                    Err(error) => error,
+                };
+                let now = root.metadata_optional(&path).ok().flatten();
+                if !lost_a_name(was, now) {
+                    return Err(error);
+                }
+                was = now;
+            };
+            match replaced {
                 LocalReplacement::Done(bytes) => return Ok(Outcome::ReplaceLocally(bytes)),
                 // The file does not hold the object's contents after all:
                 // the object is downloaded as for any changed file.
@@ -5729,6 +5738,12 @@ impl Engine {
         let (donor, output, size) = (existing.clone(), staged.clone(), before.len());
         let sparse = self.args.sparse;
         tokio::task::spawn_blocking(move || {
+            #[cfg(debug_assertions)]
+            crate::fsops::test_race_barrier(
+                "SYQ_TEST_S3_LOCAL_COPY_READY_FILE",
+                "SYQ_TEST_S3_LOCAL_COPY_CONTINUE_FILE",
+                "copy of a file at the destination",
+            )?;
             if sparse {
                 output.set_len(size)?;
                 crate::fsops::copy_donor_range(&donor, &output, (0, size), false)?;
@@ -6378,6 +6393,16 @@ struct MatchedFile {
     ino: u64,
     ctime: (i64, u32),
     replaced: crate::fsops::Replaced,
+}
+
+/// Whether a file is still as it `was`, except that another name of it is gone.
+fn lost_a_name(
+    was: Option<crate::rooted::RootMetadata>,
+    now: Option<crate::rooted::RootMetadata>,
+) -> bool {
+    let file = |m: crate::rooted::RootMetadata| (m.dev, m.ino, m.len, m.mtime, m.mtime_nsec);
+    was.zip(now)
+        .is_some_and(|(was, now)| file(was) == file(now) && now.nlink < was.nlink)
 }
 
 /// What `replace_from_local` did.

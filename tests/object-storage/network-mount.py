@@ -6,6 +6,7 @@ Then files are written in another order, and those for a crowded directory can
 go through hidden directories of the copy's, if they arrive faster than they
 get their names.
 """
+import concurrent.futures
 import datetime
 import json
 import os
@@ -59,6 +60,7 @@ def markers(remote, root):
         # Without the name of the destination, which is new.
         assert [path.partition('/')[2] for path in order] == in_order, (options, order)
     linked(remote, prefix, root)
+    shared(remote, root)
     mapped(remote, prefix, root)
 
 
@@ -86,6 +88,49 @@ def linked(remote, prefix, root):
         copied = target / 'judged' / name
         assert copied.read_bytes() == b'newer', name
         assert (copied.stat().st_nlink, copied.stat().st_ino != before) == (1, True), name
+
+
+def shared(remote, root):
+    """While one name of a file is replaced by a copy of it that differs only in
+    its mode, another job replaces the other name. Each gets what it is to."""
+    source, prefix = root / 'shared', c.PREFIX + '/shared'
+    for name, contents in (('a/first', b'same'), ('b/last', b'newer')):
+        (source / name).parent.mkdir(parents=True)
+        (source / name).write_bytes(contents)
+        (source / name).chmod(0o755)
+        os.utime(source / name, (2_000, 2_000))
+    c.run(['--srcs-in', source, '--to', remote, '--into', prefix])
+    for changed in (False, True):
+        target, ready, go_on = (root / f'{name}{changed}' for name in ('to', 'ready', 'go-on'))
+        for name in ('a', 'b'):
+            (target / name).mkdir(parents=True)
+        first, last = target / 'a/first', target / 'b/last'
+        first.write_bytes(b'same')
+        first.chmod(0o644)
+        os.utime(first, (2_000, 2_000))
+        os.link(first, last)
+        env = {**os.environ, 'SYQ_TEST_S3_LOCAL_COPY_READY_FILE': str(ready),
+               'SYQ_TEST_S3_LOCAL_COPY_CONTINUE_FILE': str(go_on)}
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            copy = pool.submit(c.run, [
+                '--from', remote, '--srcs-in', prefix, '--into', target, '--copy-metadata=permissions',
+                '--resource-limits=s3-objects=3'], ok=not changed, env=env, capture=True)
+            deadline = time.monotonic() + 60
+            while not (ready.exists() and last.read_bytes() == b'newer'):
+                assert not copy.done() and time.monotonic() < deadline, copy
+                time.sleep(0.01)
+            if changed:
+                # Somebody else writes to it, which is still an error.
+                first.write_bytes(b'mine')
+            go_on.write_text('')
+            stderr = copy.result().stderr
+        if changed:
+            assert 'changed while it was copied' in stderr, stderr
+            assert first.read_bytes() == b'mine'
+        else:
+            assert (first.read_bytes(), last.read_bytes()) == (b'same', b'newer')
+            modes = [path.stat().st_mode & 0o777 for path in (first, last)]
+            assert modes == [0o755, 0o755], modes
 
 
 def mapped(remote, prefix, root):
