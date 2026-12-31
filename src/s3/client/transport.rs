@@ -38,7 +38,7 @@ use hyper_util::{
 use std::{
     error::Error,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -552,8 +552,8 @@ struct Tcp {
     patience: Option<ports::Patience>,
     turn: Option<Turn>,
 }
-/// When the name of the service was known.
-type LookedUp = Arc<OnceLock<Instant>>;
+/// When the name of the service was last known.
+type LookedUp = Arc<Mutex<Option<Instant>>>;
 impl Service<http::Uri> for Tcp {
     type Response = TokioIo<TcpStream>;
     type Error = BoxError;
@@ -568,7 +568,9 @@ impl Service<http::Uri> for Tcp {
         // The connector tries the addresses of one family after those of the other, and reports
         // only what came of the last. If that is an error of this machine, another may be the
         // reason. Then only those count that this machine can reach.
-        let reachable = Arc::<AtomicBool>::default();
+        let bare = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let one = bare.parse::<IpAddr>().is_ok();
+        let reachable = Arc::new(AtomicBool::new(one));
         let names = Names {
             dns: self.names.clone(),
             looked_up: looked_up.clone(),
@@ -626,7 +628,7 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(ahead) = ahead.upgrade() {
                 let began = *began.lock().unwrap();
-                let looked_up = looked_up.get().copied();
+                let looked_up = *looked_up.lock().unwrap();
                 ahead.connected(&uri, looked_up.map_or(began, |at| at.max(began)).elapsed());
             }
             Ok(stream)
@@ -657,7 +659,7 @@ impl Service<Name> for Names {
             if reachable {
                 found = ports::reachable(found, ports::has_route);
             }
-            let _ = looked_up.set(Instant::now());
+            *looked_up.lock().unwrap() = Some(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(addresses.collect::<Vec<_>>().into_iter())

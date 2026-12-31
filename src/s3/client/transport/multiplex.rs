@@ -567,9 +567,9 @@ impl Turn {
             let available = {
                 let mut state = self.origin.lock().unwrap();
                 state.opening -= 1;
-                (!state.ready.is_empty()).then(|| state.available.clone())
+                state.available.clone()
             };
-            if let Some(available) = available {
+            if !self.is_alone() {
                 let upload = request.method() == Method::PUT;
                 self.socket = self.spare(available, SPARE, upload).await;
             }

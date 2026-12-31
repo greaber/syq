@@ -217,16 +217,16 @@ impl Ports {
                         false => Err(none_free()),
                     };
                     match connected {
+                        // The name of the service could not be looked up.
+                        Err(error) if super::source::<ResolveDnsError>(&*error).is_some() => {
+                            return Err(error);
+                        }
                         Err(error) if is_shortage(&*error) => {
                             if looks.is_none() && !reaches().await {
                                 return Err(error);
                             }
                             towards.failed();
                             error
-                        }
-                        // The name of the service could not be looked up.
-                        Err(error) if super::source::<ResolveDnsError>(&*error).is_some() => {
-                            return Err(error);
                         }
                         connected => {
                             towards.found(looks);
@@ -288,7 +288,8 @@ impl Towards {
             return Err(none_free());
         }
         if now > shortage.look + FORGOTTEN {
-            shortage.since = now;
+            state.shortage = None;
+            return Ok(None);
         }
         shortage.look = now + PAUSE;
         Ok(Some(failed))
@@ -335,8 +336,8 @@ impl Towards {
                 match since.map(|since| since + LONGEST) {
                     Some(end) if end <= Instant::now() => break,
                     Some(end) => tokio::time::sleep_until(end).await,
-                    // There was one, and this request is about to get its turn.
-                    None => std::future::pending().await,
+                    // There was one, so this request is about to get its turn.
+                    None => tokio::time::sleep(PAUSE).await,
                 }
             }
         };
