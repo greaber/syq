@@ -6,6 +6,9 @@ use aws_smithy_runtime_api::client::{
 };
 use aws_smithy_types::body::SdkBody;
 
+/// The SHA-256 of nothing.
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 fn credentials() -> Credentials {
     Credentials::new("fixture-key", "fixture-secret", None, None, "test")
 }
@@ -94,7 +97,7 @@ async fn an_upload_that_must_be_new_is_one_of_google() {
     let time = request.headers()["x-goog-date"].to_str().unwrap();
     let expected = [
         ("x-goog-acl", "private"),
-        ("x-goog-content-sha256", "UNSIGNED-PAYLOAD"),
+        ("x-goog-content-sha256", EMPTY),
         ("x-goog-date", time),
         ("x-goog-if-generation-match", "0"),
         ("x-goog-meta-syq-mtime", "7"),
@@ -177,6 +180,35 @@ async fn other_requests_stay_as_they_are() {
     }
 }
 
+/// Google checks the contents if the signature covers their hash.
+#[tokio::test]
+async fn a_hash_of_the_contents_stays_in_the_signature() {
+    let request = sent(async |client| {
+        let put = client.put_object().bucket("bucket").key("key");
+        let put = put.body(b"contents".to_vec().into()).if_none_match("*");
+        let _ = put.send().await;
+    });
+    let hash = "d1b2a59fbea7e20077af9f91b27e95e865061b270be03ff539ab3b73587882e8";
+    let request = request.await.unwrap();
+    assert_eq!(request.headers()["x-goog-content-sha256"], hash);
+}
+
+#[tokio::test]
+async fn an_update_keeps_to_the_version_that_it_names() {
+    let request = sent(async |client| {
+        let copy = client.copy_object().bucket("bucket").key("key");
+        let copy = copy.copy_source("bucket/key?versionId=17").customize();
+        let copy = copy.mutate_request(|request| {
+            request.headers_mut().insert(IF_GENERATION, "17");
+        });
+        let _ = copy.send().await;
+    });
+    let request = request.await.unwrap();
+    assert_eq!(headers(&request, "x-amz-"), []);
+    assert_eq!(request.headers()[IF_GENERATION], "17");
+    assert_eq!(request.headers()["x-goog-copy-source-generation"], "17");
+}
+
 /// Google would complete it, and replace what is there.
 #[tokio::test]
 async fn a_condition_that_google_would_ignore_is_not_sent() {
@@ -187,7 +219,18 @@ async fn a_condition_that_google_would_ignore_is_not_sent() {
             .key("key");
         let error = complete.upload_id("id").if_none_match("*").send().await;
         let error = aws_sdk_s3::error::DisplayErrorContext(error.unwrap_err()).to_string();
-        assert!(error.contains("no form of this request"), "{error}");
+        assert!(
+            error.contains("keeps no condition for this request"),
+            "{error}"
+        );
     });
     assert!(request.await.is_none());
+    let request = sent(async |client| {
+        let put = client.put_object().bucket("bucket").key("key");
+        assert!(put.if_none_match("\"tag\"").send().await.is_err());
+    });
+    assert!(request.await.is_none());
+    for name in [IF_GENERATION, "x-goog-copy-source", "x-goog-meta-syq-mode"] {
+        assert!(format!("{name}: 1").parse::<crate::s3::Header>().is_err());
+    }
 }

@@ -1094,6 +1094,7 @@ impl Engine {
             || saved.part_size != part_size
             || saved.checksum != checksum_name(algorithm)
             || saved.attributes != attributes_hash(&headers)
+            || !multipart::fits(&self.options, &saved.upload_id, relay.must_be_new)
         {
             discard().await?;
             return Ok(None);
@@ -1423,8 +1424,10 @@ impl Engine {
             completed,
             relay.must_be_new,
         );
+        // The parts of one with a temporary name may be gone by then.
+        let stays = !multipart::Place::of(&relay.key, id).is_temporary();
         slot.run(complete).await.map(drop).map_err(|error| Stopped {
-            transient: retryable(&error),
+            transient: stays && retryable(&error),
             error: client::request_error("S3 CompleteMultipartUpload", error)
                 .context("complete multipart upload"),
         })

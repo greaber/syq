@@ -407,11 +407,13 @@ copies the object to its name, which takes a moment whatever the size, and
 deletes the temporary one.
 
 - Your keys must also allow reading and deleting objects. If syq may not delete
-  the temporary object, it names it in a warning.
+  the temporary object, for example because the bucket has a retention policy, it
+  names it in a warning.
 - Google charges for the temporary object as for any that you delete: for 7 days
-  unless you change how long the bucket keeps deleted objects, and longer for a
-  storage class with a minimum storage duration.
-- If syq is killed right before the end, the temporary object can stay. Delete it
+  unless you change how long the bucket keeps deleted objects. In the Nearline,
+  Coldline and Archive classes, it charges for the minimum storage duration, and
+  for the copy as if you read the object.
+- If syq is stopped right before the end, the temporary object can stay. Delete it
   yourself if a repeat of the upload doesn't.
 
 Another machine can't sign for such copies, large or small. So syq refuses these
@@ -445,9 +447,10 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
 Storage, only an object that was uploaded in parts or composed of others gets
-them. For the rest, the old metadata is gone. In a versioned bucket there, such
-an update can also bring back the contents of an object that someone else
-replaces at that moment. Theirs stay as an older version. The object keeps its
+them. For the rest, the old metadata is gone. If another machine signs for the
+copy, as with `--auth-from`, such an update in a versioned bucket there can also
+bring back the contents of an object that someone else replaces at that moment.
+Theirs stay as an older version. The object keeps its
 storage class and encryption settings unless `--s3-header` or
 `--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
 and custom KMS encryption contexts.

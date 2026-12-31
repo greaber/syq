@@ -39,6 +39,8 @@ struct State {
     aborted: Vec<String>,
     /// The bodies of CompleteMultipartUpload requests.
     completions: Vec<String>,
+    /// The answers to those that were carried out, by upload ID. Google repeats them.
+    completed: BTreeMap<String, (Vec<(String, String)>, String)>,
     /// When the first of them arrived, the keys for which one was refused, and when
     /// each was accepted.
     first_completion: Option<std::time::Instant>,
@@ -67,11 +69,17 @@ impl Request {
     fn writes(&self) -> bool {
         matches!(self.method.as_str(), "PUT" | "POST" | "DELETE")
     }
+    fn copy_source(&self) -> Option<&String> {
+        let google = || self.headers.get("x-goog-copy-source");
+        self.headers.get("x-amz-copy-source").or_else(google)
+    }
     /// Whether it names the version of the object that it reads.
     fn names_version(&self) -> bool {
-        let source = self.headers.get("x-amz-copy-source");
         self.query.contains_key("versionId")
-            || source.is_some_and(|source| source.contains("?versionId="))
+            || self.headers.contains_key("x-goog-copy-source-generation")
+            || self
+                .copy_source()
+                .is_some_and(|source| source.contains("?versionId="))
     }
 }
 
@@ -84,7 +92,7 @@ fn class<'a>(headers: &'a BTreeMap<String, String>, faults: &Mutex<Faults>) -> &
 
 /// The headers of a request in Google's own form as those that the store knows. It
 /// can have none of the others beside them.
-fn from_google(headers: BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn from_google(headers: BTreeMap<String, String>, body: &[u8]) -> BTreeMap<String, String> {
     if !headers.keys().any(|name| name.starts_with("x-goog-")) {
         return headers;
     }
@@ -96,6 +104,13 @@ fn from_google(headers: BTreeMap<String, String>) -> BTreeMap<String, String> {
         assert!(!name.starts_with("x-amz-"), "{headers:?}");
         let own = name == "host" || name.starts_with("x-goog-");
         assert!(!own || signed.contains(&name.as_str()), "{headers:?}");
+    }
+    if headers["x-goog-content-sha256"] != "UNSIGNED-PAYLOAD" {
+        assert_eq!(
+            headers["x-goog-content-sha256"],
+            sha256_hex(body),
+            "{headers:?}"
+        );
     }
     let generation = headers.get("x-goog-copy-source-generation").cloned();
     let mut headers: BTreeMap<_, _> = headers
@@ -180,8 +195,16 @@ struct Faults {
     copies_of: Option<&'static str>,
     /// What other clients do right before the next copy inside the store.
     before_copy: Option<Change>,
-    /// The same right before the next PutObject.
+    /// The same right before the next PutObject, and before the next request about a
+    /// temporary object once that is there.
     before_put: Option<Change>,
+    before_rename: Option<Change>,
+    /// Copies can name a version that was replaced right before.
+    keeps_versions: bool,
+    /// So many requests of these kinds are carried out, but answered with an error:
+    /// CompleteMultipartUpload, and copies inside the store.
+    lose_completions: usize,
+    lose_copies: usize,
     /// Copies inside the store wait until this is set, and are then refused.
     hold_copy: Option<Arc<AtomicBool>>,
     /// Objects may not be deleted.
@@ -442,6 +465,19 @@ impl Drop for Store {
     }
 }
 
+/// Whether to lose one more answer.
+fn lose(left: &mut usize) -> bool {
+    let loses = *left > 0;
+    *left = left.saturating_sub(1);
+    loses
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Wait until the test lets continued listings go on.
 fn hold_continued_listing(faults: &Mutex<Faults>) {
     let released = faults.lock().unwrap().hold_continued_listing.clone();
@@ -577,10 +613,9 @@ fn serve_store(
     state.lock().unwrap().log.push(request.clone());
     let service = faults.lock().unwrap().copies_of.unwrap_or_default();
     let google = service.ends_with(".googleapis.com");
-    let headers = if google {
-        from_google(headers)
-    } else {
-        headers
+    let headers = match google {
+        true => from_google(headers, &body),
+        false => headers,
     };
     if method == "PUT"
         && faults.lock().unwrap().require_content_md5
@@ -868,13 +903,21 @@ fn serve_store(
         }
         "HEAD" if key.is_empty() => reply(&mut socket, 200, &[], b"", true),
         "HEAD" => {
+            if key.contains(".syq-tmp.") {
+                let change = faults.lock().unwrap().before_rename.take();
+                if let Some(change) = change {
+                    change(&mut state.lock().unwrap());
+                }
+            }
             let stored = state
                 .lock()
                 .unwrap()
                 .objects
                 .get(&(bucket.clone(), key.clone()))
                 .cloned();
-            match stored {
+            let version = query.get("versionId").filter(|_| google);
+            let right = |object: &Stored| version.is_none_or(|v| *v == generation(object));
+            match stored.filter(right) {
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
@@ -1167,12 +1210,18 @@ fn serve_store(
             let held = faults.lock().unwrap().hold_copy.clone();
             if held.is_some() {
                 wait_for_release(held);
-                let error = b"<Error><Code>InvalidArgument</Code></Error>";
-                return reply(&mut socket, 400, &[], error, false);
+                let error = b"<Error><Code>SlowDown</Code></Error>";
+                return reply(&mut socket, 503, &[], error, false);
             }
             let change = faults.lock().unwrap().before_copy.take();
+            let mut older = None;
             if let Some(change) = change {
-                change(&mut state.lock().unwrap());
+                let mut state = state.lock().unwrap();
+                if faults.lock().unwrap().keeps_versions {
+                    let id = (source_bucket.to_owned(), source_key.to_owned());
+                    older = state.objects.get(&id).cloned();
+                }
+                change(&mut state);
             }
             let etag = headers.get("x-amz-copy-source-if-match");
             if google && etag.is_some_and(|etag| etag.contains('-')) {
@@ -1195,6 +1244,18 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
+            let older = older.filter(|older| version == Some(generation(older).as_str()));
+            let must_be = headers.get("x-goog-if-generation-match");
+            let must_be = must_be.filter(|version| *version != "0");
+            let now = state.objects.get(&(bucket.clone(), key.clone()));
+            if must_be.is_some_and(|v| now.is_none_or(|now| *v != generation(now))) {
+                drop(state);
+                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply(&mut socket, 412, &[], error, false);
+            }
+            if let Some(older) = older {
+                copy = older;
+            }
             if version.is_some_and(|version| version != generation(&copy)) {
                 drop(state);
                 let error = b"<Error><Code>NoSuchKey</Code></Error>";
@@ -1226,6 +1287,10 @@ fn serve_store(
             let etag = copy.etag.clone();
             state.objects.insert((bucket, key), copy);
             drop(state);
+            if lose(&mut faults.lock().unwrap().lose_copies) {
+                let error = b"<Error><Code>InternalError</Code></Error>";
+                return reply(&mut socket, 500, &[], error, false);
+            }
             let result = format!(
                 "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
                 xml_escape(&etag)
@@ -1310,6 +1375,11 @@ fn serve_store(
                 .map(|rest| rest.split('<').next().unwrap().parse().unwrap())
                 .collect();
             let mut state = state.lock().unwrap();
+            let done = state.completed.get(&query["uploadId"]).cloned();
+            if let Some(answer) = done.filter(|_| google) {
+                drop(state);
+                return reply(&mut socket, 200, &answer.0, answer.1.as_bytes(), false);
+            }
             let upload = state.uploads.remove(&query["uploadId"]).unwrap();
             assert_eq!(
                 (upload.bucket.as_str(), upload.key.as_str()),
@@ -1339,21 +1409,29 @@ fn serve_store(
                 contents.extend_from_slice(part);
             }
             let etag = format!("\"{}-{}\"", md5_hex(&digests), upload.parts.len());
-            state.objects.insert(
-                id,
-                Stored {
-                    body: contents,
-                    headers: upload.headers,
-                    etag: etag.clone(),
-                    last_modified: WRITE_TIME,
-                },
-            );
-            drop(state);
+            let object = Stored {
+                body: contents,
+                headers: upload.headers,
+                etag: etag.clone(),
+                last_modified: WRITE_TIME,
+            };
+            let mut fields = Vec::new();
+            if google {
+                fields.push(("x-goog-generation".to_owned(), generation(&object)));
+            }
+            state.objects.insert(id, object);
             let xml = format!(
                 "<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
                 xml_escape(&etag)
             );
-            reply(&mut socket, 200, &[], xml.as_bytes(), false);
+            let answer = (fields.clone(), xml.clone());
+            state.completed.insert(query["uploadId"].clone(), answer);
+            drop(state);
+            if lose(&mut faults.lock().unwrap().lose_completions) {
+                let error = b"<Error><Code>InternalError</Code></Error>";
+                return reply(&mut socket, 500, &[], error, false);
+            }
+            reply(&mut socket, 200, &fields, xml.as_bytes(), false);
         }
         "POST" if query.contains_key("delete") => {
             let xml = String::from_utf8(body).unwrap();

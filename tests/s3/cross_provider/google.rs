@@ -208,6 +208,164 @@ fn a_stream_accepts_the_same_contents_from_someone_else() {
     }
 }
 
+/// `mv` keeps the file, and `--into-new` finds a directory that is new.
+#[test]
+fn a_move_into_a_new_directory_replaces_nothing() {
+    for size in [10, BIG] {
+        for late in [false, true] {
+            let ours = contents(size);
+            let google = Google::holding(&ours);
+            if late {
+                let mut faults = google.store.faults.lock().unwrap();
+                match size < BIG {
+                    true => faults.before_put = Some(someone_writes),
+                    false => faults.before_copy = Some(someone_writes),
+                }
+            }
+            let mut command = syq(google.temp.path());
+            configure(&mut command, &google.store, &google.other);
+            let output = command
+                .env("SYQ_TEST_S3_KNOWN_AS", &google.known_as)
+                .args(["mv", "--no-progress", "--performance-tuning"])
+                .args(["s3-part-size=5M", "file", "--to", "src://backup"])
+                .args(["--into-new", "to"])
+                .capture_output()
+                .unwrap();
+            let case = format!("{size} {late}\n{}", output_text(&output));
+            assert_eq!(output.status.success(), !late, "{case}");
+            assert_eq!(google.temp.path().join("file").exists(), late, "{case}");
+            let expected = if late { THEIRS } else { &ours };
+            assert!(google.target().body == expected, "{case}");
+            google.assert_only_target(&case);
+        }
+    }
+}
+
+/// The settings for AWS can name the endpoint as well.
+#[test]
+fn google_is_known_however_it_is_named() {
+    let google = Google::holding(b"ours");
+    let address = google.store.address.as_str();
+    let config = google.temp.path().join("config");
+    let profile = format!("[profile google]\nregion = auto\nendpoint_url = {address}\n");
+    std::fs::write(&config, profile).unwrap();
+    for (variables, options) in [
+        (&[][..], &["--s3-endpoint", address][..]),
+        (&[("SYQ_S3_ENDPOINT", address)], &[]),
+        (&[("AWS_ENDPOINT_URL_S3", address)], &[]),
+        (
+            &[("AWS_CONFIG_FILE", config.to_str().unwrap())],
+            &["--s3-profile", "google"],
+        ),
+    ] {
+        google.store.faults.lock().unwrap().before_put = Some(someone_writes);
+        let output = syq(google.temp.path())
+            .env("SYQ_TEST_S3_KNOWN_AS", &google.known_as)
+            .env("AWS_ACCESS_KEY_ID", "source-key")
+            .env("AWS_SECRET_ACCESS_KEY", "secret")
+            .envs(variables.iter().copied())
+            .args(["cp", "file", "--to", "s3://backup", "--as-new", TARGET])
+            .args(["--s3-region", "auto"])
+            .args(options)
+            .capture_output()
+            .unwrap();
+        let case = format!("{variables:?} {options:?}\n{}", output_text(&output));
+        assert_eq!(output.status.code(), Some(23), "{case}");
+        assert_eq!(google.target().body, THEIRS, "{case}");
+        google.store.remove("backup", TARGET);
+    }
+}
+
+/// A repeated request gets the same answer about the upload, but one that finds the
+/// object there cannot tell who made it.
+#[test]
+fn a_lost_answer_leaves_nothing_behind() {
+    let ours = contents(BIG);
+    for from in [From::File, From::Stream, From::OtherService] {
+        for copy in [false, true] {
+            let google = Google::holding(&ours);
+            {
+                let mut faults = google.store.faults.lock().unwrap();
+                faults.lose_completions = usize::from(!copy);
+                faults.lose_copies = usize::from(copy);
+            }
+            let output = google.copy(from, &["--s3-retries", "src=2", "--as-new"]);
+            let case = format!("{from:?} {copy}\n{}", output_text(&output));
+            assert_eq!(output.status.success(), !copy, "{case}");
+            assert!(google.target().body == ours, "{case}");
+            google.assert_only_target(&case);
+        }
+    }
+}
+
+/// Something may rewrite each new object in the bucket. What it makes of the temporary
+/// one is not what syq is to copy.
+#[test]
+fn only_the_object_that_syq_has_made_gets_the_name() {
+    for from in [From::File, From::Stream, From::OtherService] {
+        let google = Google::holding(&contents(BIG));
+        google.store.faults.lock().unwrap().before_rename = Some(|state| {
+            let mut all = state.objects.iter_mut();
+            let (_, temporary) = all.find(|((_, key), _)| is_temporary(key)).unwrap();
+            temporary.body = THEIRS.to_vec();
+        });
+        let output = google.copy(from, POLICIES[3]);
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(!output.status.success(), "{case}");
+        assert!(google.store.object("backup", TARGET).is_none(), "{case}");
+        assert!(case.contains("the temporary object"), "{case}");
+    }
+}
+
+/// Google ignores the SHA-256 checksums that others check.
+#[test]
+fn google_checks_what_a_copy_between_services_sends() {
+    for size in [10, BIG] {
+        for policy in [&["--as"], POLICIES[3]] {
+            let google = Google::holding(&contents(size));
+            let checked = ["--integrity-checking", "transfer=sha256"];
+            let output = google.copy(From::OtherService, &[&checked, policy].concat());
+            let case = format!("{size} {policy:?}\n{}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            let log = google.store.log();
+            let sent = |r: &&Request| r.method == "PUT" && r.copy_source().is_none();
+            let sent: Vec<_> = log.iter().filter(sent).collect();
+            assert_eq!(sent.len(), size.div_ceil(5 << 20), "{case}");
+            for request in sent {
+                assert!(request.headers.contains_key("content-md5"), "{request:?}");
+            }
+        }
+    }
+}
+
+/// An upload of a version that did not know Google ends where Google keeps no condition.
+#[test]
+fn an_upload_under_the_final_name_starts_again() {
+    let ours = contents(BIG);
+    let google = Google::holding(&ours);
+    google.store.faults.lock().unwrap().copies_of = None;
+    google.store.faults.lock().unwrap().throttle_part = Some(2);
+    let mut command = google.command(From::OtherService, POLICIES[0]);
+    command.env_remove("SYQ_TEST_S3_KNOWN_AS");
+    let output = command.spawn_guarded().unwrap().wait_with_output().unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let begun = |google: &Google| {
+        let log = google.store.log();
+        let begun = log.iter().filter(|r| r.query.contains_key("uploads"));
+        begun.map(|r| r.key.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(begun(&google), [TARGET]);
+
+    google.store.faults.lock().unwrap().copies_of = Some(GOOGLE);
+    google.store.faults.lock().unwrap().throttle_part = None;
+    let output = google.copy(From::OtherService, POLICIES[0]);
+    let case = output_text(&output);
+    assert!(output.status.success(), "{case}");
+    assert!(begun(&google).iter().all(|key| is_temporary(key)), "{case}");
+    assert!(google.target().body == ours, "{case}");
+    google.assert_only_target(&case);
+}
+
 /// The parts that are there count, but only for an upload that must be new as well. A
 /// copy between services goes on with those of the same command anyway.
 #[test]
@@ -282,7 +440,15 @@ fn a_temporary_object_does_not_stay() {
                 assert!(!status.success(), "{said}");
                 assert!(!said.contains("could not remove"), "{said}");
             }
+            // A copy that Google refuses at the end does not say that it can go on.
             released.store(true, Ordering::SeqCst);
+            if !killed {
+                let output = google.copy(from, POLICIES[1]);
+                let case = output_text(&output);
+                assert!(!output.status.success(), "{case}");
+                assert!(!case.contains("stays at the destination"), "{case}");
+                assert_eq!(google.store.keys("backup"), BTreeSet::new(), "{case}");
+            }
             let keys: Vec<_> = google.store.keys("backup").into_iter().collect();
             let left = keys.iter().filter(|key| is_temporary(key)).count();
             assert_eq!(

@@ -93,6 +93,10 @@ impl std::str::FromStr for Header {
             || matches!(name, "x-amz-metadata-directive" | "x-amz-tagging-directive")
             || name.starts_with("x-amz-checksum-")
             || name.starts_with("x-amz-meta-syq-")
+            // The same in the form of Google Cloud Storage.
+            || matches!(name, "x-goog-if-generation-match" | "x-goog-metadata-directive")
+            || name.starts_with("x-goog-copy-source")
+            || name.starts_with("x-goog-meta-syq-")
         {
             return Err(format!("header {name} is managed by syq"));
         }
@@ -330,6 +334,8 @@ pub(crate) struct Options {
     pub credentials: Option<prefix::Credentials>,
     /// For a copy between two prefixes, the source's settings.
     pub source_service: Option<Box<prefix::Service>>,
+    /// Another machine signs the requests of this copy.
+    pub signed_elsewhere: bool,
     pub gateway: Option<Arc<Gateway>>,
     pub source_gateway: Option<Arc<Gateway>>,
     // Independent rates on the HTTP edges, whether a helper or this
@@ -359,6 +365,7 @@ impl Options {
             prefix: service.prefix,
             credentials: service.credentials,
             source_service: None,
+            signed_elsewhere: false,
             gateway: None,
             source_gateway: None,
             provider_rate: 0,
@@ -382,6 +389,7 @@ impl Options {
             prefix: service.prefix.clone(),
             credentials: service.credentials.clone(),
             source_service: None,
+            signed_elsewhere: false,
             gateway: self.source_gateway.clone(),
             source_gateway: None,
             provider_rate: self.source_rate,

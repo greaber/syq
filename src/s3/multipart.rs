@@ -27,6 +27,8 @@ use std::borrow::Cow;
 
 /// The most that the name of an object can have.
 const LONGEST_KEY: usize = 1024;
+/// The characters that nobody can guess in a temporary name.
+const SUFFIX: usize = 16;
 
 /// An upload about to begin.
 pub(super) struct New {
@@ -39,11 +41,22 @@ impl New {
     pub fn of(options: &Options, key: &str, must_be_new: bool) -> Result<Self> {
         let suffix = needs_other_name(options, must_be_new).then(random_suffix);
         let suffix = suffix.transpose()?;
-        let key = match &suffix {
-            Some(suffix) => temporary_key(key, suffix),
-            None => key.to_owned(),
+        let Some(suffix) = suffix else {
+            return Ok(Self {
+                key: key.to_owned(),
+                suffix,
+            });
         };
-        Ok(Self { key, suffix })
+        let temporary = temporary_key(key, &suffix);
+        // The user may have allowed syq nothing elsewhere.
+        anyhow::ensure!(
+            parent(&temporary) == parent(key),
+            "the name of {key:?} leaves no room for a temporary one beside it, which a large object that must be new needs on Google Cloud Storage"
+        );
+        Ok(Self {
+            key: temporary,
+            suffix: Some(suffix),
+        })
     }
 
     /// What syq calls the upload, of which the service calls the ID `id`.
@@ -68,13 +81,17 @@ fn needs_other_name(options: &Options, must_be_new: bool) -> bool {
 
 /// Whether an upload that syq has begun can create an object that may have to be new.
 pub(super) fn fits(options: &Options, upload: &str, must_be_new: bool) -> bool {
-    needs_other_name(options, must_be_new) == upload.contains(PARTIAL_MARKER)
+    needs_other_name(options, must_be_new) == Place::of("", upload).is_temporary()
+}
+
+fn parent(key: &str) -> &str {
+    &key[..key.rfind('/').map_or(0, |slash| slash + 1)]
 }
 
 /// Like the name of an unfinished file: beside `key`, and hidden.
 fn temporary_key(key: &str, suffix: &str) -> String {
-    let (parent, name) = key.split_at(key.rfind('/').map_or(0, |slash| slash + 1));
-    let mut start = format!("{parent}.{name}");
+    let parent = parent(key);
+    let mut start = format!("{parent}.{}", &key[parent.len()..]);
     let room = LONGEST_KEY - PARTIAL_MARKER.len() - suffix.len();
     start.truncate(start.floor_char_boundary(room));
     format!("{start}{PARTIAL_MARKER}{suffix}")
@@ -90,11 +107,11 @@ impl<'a> Place<'a> {
     /// Where `upload` is, which is for `key`.
     pub fn of(key: &'a str, upload: &'a str) -> Self {
         match upload.split_once(PARTIAL_MARKER) {
-            Some((suffix, id)) => Self {
+            Some((suffix, id)) if suffix.len() == SUFFIX => Self {
                 key: temporary_key(key, suffix).into(),
                 id,
             },
-            None => Self {
+            _ => Self {
                 key: key.into(),
                 id: upload,
             },
@@ -125,31 +142,33 @@ pub(super) async fn complete(
         .multipart_upload(parts.build())
         .set_if_none_match((must_be_new && !place.is_temporary()).then(|| "*".into()))
         .customize()
-        .config_override(client::long_response_timeouts())
-        .send();
+        .config_override(client::long_response_timeouts());
     if !place.is_temporary() {
-        return complete.await;
+        return complete.send().await;
     }
+    let look = google::Look::default();
+    let complete = complete.interceptor(look.clone()).send();
     // Whether there is an object to remove depends on the answer.
     cancel::to_its_end(complete).await?;
-    let copied = rename(client, bucket, &place.key, key, must_be_new).await?;
+    let made = (&*place.key, look.found().generation);
+    let copied = rename(client, bucket, made, key, must_be_new).await?;
     let etag = copied.copy_object_result.and_then(|result| result.e_tag);
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
-/// Copy the object `temporary` to `key`, and remove it, also if that fails.
+/// Copy the `version` of the object `temporary` that syq has made to `key`, and remove
+/// it, also if that fails. Another one, as of a program that rewrites new objects, is
+/// not syq's.
 async fn rename(
     client: &Client,
     bucket: &str,
-    temporary: &str,
+    (temporary, version): (&str, Option<String>),
     key: &str,
     must_be_new: bool,
 ) -> Result<CopyObjectOutput, SdkError<CompleteMultipartUploadError>> {
-    let mut version = None;
     let result = async {
-        let found = google::find(client, bucket, temporary).await;
+        let found = google::find(client, bucket, temporary, version.clone()).await;
         let found = found.map_err(|error| explained(error, temporary))?;
-        version = found.generation;
         let copy = client
             .copy_object()
             .bucket(bucket)
@@ -187,7 +206,7 @@ fn explained<E: ProvideErrorMetadata>(
         CompleteMultipartUploadError::generic(
             meta.message(match status {
                 Some(412) => message.to_owned(),
-                _ => format!("could not copy the temporary object {temporary:?} to its name, for which syq must be allowed to read it: {message}"),
+                _ => format!("could not copy the temporary object {temporary:?} to its name, for which it must still be there and syq be allowed to read it: {message}"),
             })
             .build(),
         )
@@ -210,7 +229,7 @@ async fn remove(client: &Client, bucket: &str, temporary: &str, version: Option<
         let version = match version {
             Some(version) => Some(version),
             None => {
-                let found = google::find(client, bucket, temporary).await;
+                let found = google::find(client, bucket, temporary, None).await;
                 let found = found.map_err(|error| unless_gone("S3 HEAD", error))?;
                 found.generation
             }

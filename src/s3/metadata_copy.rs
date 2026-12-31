@@ -4,7 +4,7 @@
 //! and the same description is authorized and executed, so receivers whose
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
-use super::{authorization::Unsigned, client, tuning::Slot};
+use super::{authorization::Unsigned, client, google::IF_GENERATION, tuning::Slot};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
@@ -198,7 +198,13 @@ impl Prepared {
         let unchanged = Condition::Unchanged(request.headers[IF_MATCH].clone());
         let mut prepared = Self::new(request, size, Some(unchanged));
         if prepared.needs_version(options) {
-            prepared.name_version(client, (bucket, key)).await?;
+            let version = prepared.name_version(client, (bucket, key)).await?;
+            // A bucket that keeps old versions would copy this one also after another
+            // client has replaced it, and bring it back.
+            if let Some(version) = version.filter(|_| !options.signed_elsewhere) {
+                let headers = &mut prepared.request.headers;
+                headers.insert(IF_GENERATION.into(), version);
+            }
         }
         if size <= single_limit {
             return Ok(prepared);
@@ -251,23 +257,25 @@ impl Prepared {
         options.is_google() && !super::seen::can_be_md5(&self.etag)
     }
 
-    /// Name the version of the source, `key` in `bucket`, if the request does not. The
-    /// caller holds a request permit.
+    /// Name the version of the source, `key` in `bucket`, if the request does not, and
+    /// return it. The caller holds a request permit.
     pub(super) async fn name_version(
         &mut self,
         client: &Client,
         (bucket, key): (&str, &str),
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
+        let mut named = None;
         if !self.header("x-amz-copy-source").contains("?versionId=") {
             let version = super::google::version(client, bucket, key, &self.etag).await?;
             let source = copy_source(bucket, key, Some(&version));
             self.request
                 .headers
                 .insert("x-amz-copy-source".into(), source);
+            named = Some(version);
         }
         self.request.headers.remove(IF_MATCH);
         self.by_version = true;
-        Ok(())
+        Ok(named)
     }
 
     /// Copy in parts instead, creating the destination with `headers` and
@@ -515,6 +523,8 @@ async fn copy_object(
     // policy refusal. Only identify a changed source when unambiguous.
     let source_only =
         !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
+    // The object is its own source then.
+    let updates = request.headers.contains_key(IF_GENERATION);
     client
         .copy_object()
         .bucket(bucket)
@@ -533,7 +543,9 @@ async fn copy_object(
         .map_err(|error| {
             use aws_sdk_s3::error::ProvideErrorMetadata as _;
             let code = error.as_service_error().and_then(|error| error.code());
-            if by_version && code == Some("NoSuchKey") {
+            if by_version && code == Some("NoSuchKey")
+                || updates && code == Some("PreconditionFailed")
+            {
                 return client::source_changed("S3 server-side copy");
             }
             copy_error(error, source_only)

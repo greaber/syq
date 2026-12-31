@@ -1,6 +1,6 @@
 use super::*;
 
-const SUFFIX: &str = "abcdefghijklm234";
+const RANDOM: &str = "abcdefghijklm234";
 
 fn options(endpoint: &str) -> Options {
     let service = crate::s3::prefix::Service {
@@ -37,34 +37,42 @@ fn only_google_needs_another_name_for_what_must_be_new() {
 #[test]
 fn a_temporary_name_is_beside_the_one_it_is_for() {
     for (key, expected) in [
-        ("file", format!(".file.syq-tmp.{SUFFIX}")),
-        ("a/b/file", format!("a/b/.file.syq-tmp.{SUFFIX}")),
-        ("a//file", format!("a//.file.syq-tmp.{SUFFIX}")),
+        ("file", format!(".file.syq-tmp.{RANDOM}")),
+        ("a/b/file", format!("a/b/.file.syq-tmp.{RANDOM}")),
+        ("a//file", format!("a//.file.syq-tmp.{RANDOM}")),
     ] {
-        let temporary = temporary_key(key, SUFFIX);
+        let temporary = temporary_key(key, RANDOM);
         assert_eq!(temporary, expected);
         let name = temporary.rsplit('/').next().unwrap();
         assert!(crate::fsops::is_partial_name(name.as_ref()), "{name}");
     }
     let [first, second] = [(); 2].map(|()| random_suffix().unwrap());
     assert_ne!(first, second);
-    assert_eq!(first.len(), SUFFIX.len());
+    assert_eq!(first.len(), super::SUFFIX);
+    // Another service may have such an ID of its own.
+    assert!(!Place::of("file", "id.syq-tmp.1").is_temporary());
 }
 
 #[test]
 fn a_temporary_name_is_never_too_long() {
-    let limit = LONGEST_KEY - PARTIAL_MARKER.len() - SUFFIX.len();
-    for key in [
-        "x".repeat(LONGEST_KEY),
-        "ü".repeat(LONGEST_KEY / 2),
-        format!("dir/{}", "🙂".repeat(255)),
-        format!("{}/file", "x".repeat(LONGEST_KEY - 5)),
+    let google = options("https://storage.googleapis.com");
+    let limit = LONGEST_KEY - PARTIAL_MARKER.len() - RANDOM.len();
+    for (key, fits) in [
+        ("x".repeat(LONGEST_KEY), true),
+        ("ü".repeat(LONGEST_KEY / 2), true),
+        (format!("dir/{}", "🙂".repeat(255)), true),
+        (format!("{}/file", "x".repeat(limit - 2)), true),
+        // It would be in another directory.
+        (format!("{}/file", "x".repeat(limit)), false),
+        (format!("{}/file", "x".repeat(LONGEST_KEY - 5)), false),
     ] {
-        let temporary = temporary_key(&key, SUFFIX);
+        assert_eq!(New::of(&google, &key, true).is_ok(), fits, "{key}");
+        assert!(New::of(&google, &key, false).is_ok());
+        let temporary = temporary_key(&key, RANDOM);
         assert!(
             (limit - 3..=LONGEST_KEY).contains(&temporary.len()),
             "{temporary}"
         );
-        assert!(temporary.ends_with(SUFFIX));
+        assert!(temporary.ends_with(RANDOM));
     }
 }

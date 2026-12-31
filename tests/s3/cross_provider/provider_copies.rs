@@ -53,9 +53,7 @@ fn copies(store: &Store) -> Vec<(String, bool)> {
     let log = store.log();
     // No copy begins an upload in parts.
     assert!(log.iter().all(|r| !r.query.contains_key("uploads")));
-    let copies = log
-        .iter()
-        .filter(|request| request.headers.contains_key("x-amz-copy-source"));
+    let copies = log.iter().filter(|request| request.copy_source().is_some());
     let mut copies: Vec<_> = copies
         .map(|copy| {
             let by_version = copy.names_version();
@@ -129,7 +127,8 @@ fn google_copies_only_the_version_that_syq_has_seen() {
 #[test]
 fn google_updates_only_the_metadata_of_what_was_uploaded() {
     let time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-    for replaced in [false, true] {
+    // A bucket that keeps old versions still has the one that syq has seen.
+    for (replaced, versioned) in [(false, false), (true, false), (true, true)] {
         let temp = crate::test_support::tempdir().unwrap();
         let file = temp.path().join("file");
         std::fs::write(&file, vec![b'x'; 6 << 20]).unwrap();
@@ -143,12 +142,13 @@ fn google_updates_only_the_metadata_of_what_was_uploaded() {
         store.0.clear_log();
         let opened = std::fs::File::options().write(true).open(&file).unwrap();
         opened.set_modified(time).unwrap();
+        store.0.faults.lock().unwrap().keeps_versions = versioned;
         if replaced {
             store.0.faults.lock().unwrap().before_copy = Some(|state| replace(state, "backup"));
         }
         let times = ["--copy-metadata=mtime", "--compare=hash"];
         let output = run(temp.path(), &store, &[&["mv"], &to, &times]);
-        let case = format!("{replaced}\n{}", output_text(&output));
+        let case = format!("{replaced} {versioned}\n{}", output_text(&output));
         assert_eq!(copies(&store.0), [("tree/big".to_owned(), true)], "{case}");
         assert_eq!(file.exists(), replaced, "{case}");
         let object = store.0.object("backup", "tree/big").unwrap();

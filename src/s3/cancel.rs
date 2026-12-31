@@ -62,8 +62,12 @@ pub(super) async fn abort_upload(
         .upload_id(place.id)
         .send();
     let aborted = cleaning_up(abort).await;
-    // Google confirms this too if the upload is complete.
-    if aborted.is_ok() {
+    let gone = |error: &SdkError<_>| {
+        let answer = error.raw_response();
+        answer.is_some_and(|answer| answer.status().as_u16() == 404)
+    };
+    // It may have ended because it is complete.
+    if aborted.as_ref().err().is_none_or(gone) {
         super::multipart::remove_leftover(client, bucket, key, upload).await;
     }
     aborted
