@@ -26,6 +26,7 @@ use super::{
     file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
+    multipart,
     part_sum::{Key, PartCheck, PartSum},
     report::{self, MatchBasis, Outcome},
     source_version::SourceVersion,
@@ -42,11 +43,7 @@ use crate::{
     transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
-use aws_sdk_s3::{
-    primitives::ByteStream,
-    types::{CompletedMultipartUpload, CompletedPart},
-    Client,
-};
+use aws_sdk_s3::{primitives::ByteStream, types::CompletedPart, Client};
 use discovery::{Discovery, Listed};
 use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
@@ -715,11 +712,6 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
-        let kept = args.ignore_existing.then_some(crate::cli::IfExists::Keep);
-        options.ensure_replaces_nothing(
-            kept.or(args.copy_policy.if_exists),
-            args.native.target_existence,
-        )?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
@@ -2649,8 +2641,15 @@ impl Engine {
             || (self.args.protects_existing_contents() && existing.is_none());
         let multipart = if size > part_size && source.kind() == ObjectKind::File {
             Some(
-                Box::pin(self.prepare_multipart(&source, digest, part_size, &metadata, algorithm))
-                    .await?,
+                Box::pin(self.prepare_multipart(
+                    &source,
+                    digest,
+                    part_size,
+                    &metadata,
+                    algorithm,
+                    must_be_new,
+                ))
+                .await?,
             )
         } else {
             None
@@ -2797,6 +2796,7 @@ impl Engine {
                 // Its in-memory ID suffices; no process can resume it from disk.
                 State::without_cache()
             };
+            let place = &multipart::Place::of(&source.key, &upload.upload_id);
             let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
@@ -2939,8 +2939,8 @@ impl Engine {
                                                 .client
                                                 .upload_part()
                                                 .bucket(&self.options.bucket)
-                                                .key(&source.key)
-                                                .upload_id(&upload.upload_id)
+                                                .key(&*place.key)
+                                                .upload_id(place.id)
                                                 .part_number(number)
                                                 .body(body)
                                                 .content_length(length as i64)
@@ -3026,21 +3026,14 @@ impl Engine {
                     // The parts' bodies checked the opened file after reading it;
                     // check the selected path too before publishing them.
                     source.open()?;
-                    let complete = self
-                        .client
-                        .complete_multipart_upload()
-                        .bucket(&self.options.bucket)
-                        .key(&source.key)
-                        .upload_id(&upload.upload_id)
-                        .multipart_upload(
-                            CompletedMultipartUpload::builder()
-                                .set_parts(Some(completed.clone()))
-                                .build(),
-                        )
-                        .set_if_none_match(must_be_new.then(|| "*".into()))
-                        .customize()
-                        .config_override(super::client::long_response_timeouts())
-                        .send();
+                    let complete = multipart::complete(
+                        &self.client,
+                        &self.options.bucket,
+                        &source.key,
+                        &upload.upload_id,
+                        completed.clone(),
+                        must_be_new,
+                    );
                     let result = self.tuning.completions.run(complete).await;
                     let error = result.as_ref().err().and_then(|e| e.as_service_error());
                     let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
@@ -3210,6 +3203,7 @@ impl Engine {
         part_size: u64,
         metadata: &Metadata,
         algorithm: Algorithm,
+        must_be_new: bool,
     ) -> Result<PreparedMultipart> {
         let state = State::open(&self.identity(&source.key, "upload"))?;
         let mut previous: Option<UploadState> = state.load()?;
@@ -3221,6 +3215,7 @@ impl Engine {
                 || old.part_size != part_size
                 || old.metadata != *metadata
                 || old.algorithm != algorithm
+                || !multipart::fits(&self.options, &old.upload_id, must_be_new)
             {
                 let abort = super::cancel::abort_upload(
                     &self.client,
@@ -3245,14 +3240,15 @@ impl Engine {
         }
         let mut uploaded = HashMap::new();
         if let Some(old) = &previous {
+            let place = multipart::Place::of(&source.key, &old.upload_id);
             let mut marker = None;
             loop {
                 let result = self
                     .client
                     .list_parts()
                     .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&old.upload_id)
+                    .key(&*place.key)
+                    .upload_id(place.id)
                     .set_part_number_marker(marker.clone())
                     .send()
                     .await;
@@ -3283,6 +3279,9 @@ impl Engine {
                         marker = Some(next);
                     }
                     Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {
+                        let (client, bucket) = (&self.client, &self.options.bucket);
+                        multipart::remove_leftover(client, bucket, &source.key, &old.upload_id)
+                            .await;
                         previous = None;
                         state.clear()?;
                         break;
@@ -3297,11 +3296,12 @@ impl Engine {
         let upload = if let Some(old) = previous {
             old
         } else {
+            let new = multipart::New::of(&self.options, &source.key, must_be_new)?;
             let output = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
-                .key(&source.key)
+                .key(&new.key)
                 .set_metadata(Some(metadata.encode()))
                 .set_checksum_algorithm(
                     algorithm
@@ -3319,7 +3319,7 @@ impl Engine {
                 digest,
                 part_size,
                 metadata: metadata.clone(),
-                upload_id: output.upload_id().context("S3 omitted upload ID")?.into(),
+                upload_id: new.id(output.upload_id().context("S3 omitted upload ID")?),
                 algorithm,
                 completed: BTreeMap::new(),
             };

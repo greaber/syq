@@ -155,12 +155,11 @@ impl Algorithm {
     }
     pub fn cryptographic(endpoint: Option<&str>) -> Self {
         // R2 accepts Content-MD5 on UploadPart but rejects the additional
-        // SHA-256 checksum header. Keep other providers' recovery protocol.
-        if endpoint
-            .and_then(|s| url::Url::parse(s).ok())
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
-        {
+        // SHA-256 checksum header, and Google Cloud Storage ignores that one.
+        // Keep other providers' recovery protocol.
+        let host = endpoint.and_then(super::endpoint_host).unwrap_or_default();
+        let md5 = [".r2.cloudflarestorage.com", ".googleapis.com"];
+        if md5.iter().any(|domain| host.ends_with(domain)) {
             Self::Md5
         } else {
             Self::Sha256
@@ -335,8 +334,9 @@ mod tests {
         }
     }
     #[test]
-    fn r2_uses_content_md5_including_jurisdiction_endpoints() {
+    fn r2_and_google_use_content_md5() {
         for endpoint in [
+            "https://storage.googleapis.com",
             "https://account.r2.cloudflarestorage.com",
             "https://account.eu.r2.cloudflarestorage.com",
         ] {
