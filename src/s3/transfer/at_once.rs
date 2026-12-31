@@ -132,16 +132,18 @@ impl Engine {
     /// Send the first files of `plan` beside the question what is there.
     pub(super) fn send_at_once(self: &Arc<Self>, plan: &[Source]) -> AtOnce {
         let at_once = AtOnce::default();
+        if !self.sends_at_once() {
+            return at_once;
+        }
         // The question takes one of the requests that the user allows.
         let most = FILES.min(self.tuning.request_capacity().saturating_sub(1));
         let first: Vec<_> = plan
             .iter()
-            .filter(|source| source.kind() == ObjectKind::File)
             .filter(|source| source.object_size() <= self.part_size(source.object_size()))
             .filter(|source| self.remembered_upload(source).is_none())
             .take(most)
             .collect();
-        if first.is_empty() || !self.sends_at_once() {
+        if first.is_empty() {
             return at_once;
         }
         let new = self.destination_prefixes().and_then(|prefixes| {

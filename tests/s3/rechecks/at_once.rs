@@ -35,7 +35,8 @@ impl Store {
         self.hold_all(|state, request, _| {
             let log = state.log.lock().unwrap();
             let sent = |name| log.contains(&format!("PUT backup/{name}"));
-            !is_question(request) || FILES.into_iter().all(sent)
+            // The empty name is that of the directory.
+            !is_question(request) || FILES.into_iter().chain([""]).all(sent)
         });
     }
     /// Take files only once something was asked.
@@ -129,7 +130,9 @@ fn a_large_file_ends_if_something_is_there() {
         store.state.ended.store(true, Ordering::Relaxed);
         succeeds(&store, store.copy_to_known(source, target, &[]));
         assert_eq!(store.times_sent("b"), 0, "{:?}", store.log());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
         while !store.log().contains(&"ENDED backup/b".to_owned()) {
+            assert!(std::time::Instant::now() < until, "{:?}", store.log());
             thread::sleep(Duration::from_millis(5));
         }
         let objects = store.state.objects.lock().unwrap();

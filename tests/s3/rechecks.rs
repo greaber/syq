@@ -77,8 +77,8 @@ struct State {
     /// As Google Cloud Storage does, keep an object's time when only its metadata
     /// is replaced.
     google: AtomicBool,
-    /// Read the next object that is sent only once something was asked, and expect
-    /// that the rest of it never comes.
+    /// Read the next large object that is sent only once something was asked, and
+    /// expect that the rest of it never comes.
     ended: AtomicBool,
 }
 
@@ -161,7 +161,8 @@ fn request(socket: &mut TcpStream, state: &State, head: &str) {
     if headers.contains_key("expect") {
         socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
     }
-    if method == "PUT" && state.ended.swap(false, Ordering::Relaxed) {
+    let large = method == "PUT" && body.len() > 1 << 20;
+    if large && state.ended.swap(false, Ordering::Relaxed) {
         let asked = |request: &String| request.starts_with("HEAD") || request.starts_with("LIST");
         while !state.log.lock().unwrap().iter().any(asked) {
             thread::sleep(Duration::from_millis(1));
