@@ -5,7 +5,7 @@
 //!
 //! - Each request that failed counts while it waits to be sent again, and then until its
 //!   answer begins to arrive. What syq does in between, such as to keep to a bandwidth
-//!   limit or to get a signature, is no stall. If there has been one all the time for
+//!   limit, or to get a signature or a local port, is no stall. If there has been one all the time for
 //!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
 //!   first four backoffs of a request take three seconds at most, so a hiccup is over by
 //!   then.
@@ -15,7 +15,11 @@
 //!
 //! While all is well, requests only read two flags here. A copy is a process of its own,
 //! so all its requests share this, whichever service they are for.
-use super::{client::HEADER_TIMEOUT, file_body::ReadFailure, outage::transient_status};
+use super::{
+    client::{is_shortage, HEADER_TIMEOUT},
+    file_body::ReadFailure,
+    outage::transient_status,
+};
 use aws_smithy_runtime_api::client::{dns::ResolveDnsError, result::ConnectorError};
 use aws_smithy_types::config_bag::{Storable, StoreReplace};
 use std::{
@@ -43,6 +47,7 @@ static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
+static PORTS: AtomicUsize = AtomicUsize::new(0);
 static STALLED_MS: AtomicU64 = AtomicU64::new(0);
 static WATCHED: AtomicBool = AtomicBool::new(false);
 
@@ -95,6 +100,11 @@ pub(super) type Unanswered = Counts;
 pub(super) fn unanswered() -> Unanswered {
     Counts::on(&UPLOADS)
 }
+/// A request that waits for a local port. The transport has told the user, and lets the
+/// request fail if there is none for too long.
+pub(super) fn waits_for_port() -> Counts {
+    Counts::on(&PORTS)
+}
 
 /// Syq itself ended an attempt, to send the request again or because another one will do.
 #[derive(Debug)]
@@ -124,7 +134,10 @@ async fn look(tell: impl Fn(String)) {
     loop {
         tokio::time::sleep(OFTEN).await;
         let progress = PROGRESS.swap(false, Relaxed);
-        let (again, uploads) = (AGAIN.load(Relaxed), UPLOADS.load(Relaxed));
+        let (mut again, uploads) = (AGAIN.load(Relaxed), UPLOADS.load(Relaxed));
+        if PORTS.load(Relaxed) > 0 {
+            again = 0;
+        }
         if let Some(message) = look.at(Instant::now(), progress, again, uploads) {
             super::diagnostics::stall(again, uploads);
             tell(message);
@@ -311,11 +324,11 @@ fn known(
     if matches!(io.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
         return of("open_files", "no more files or connections may be open");
     }
+    if is_shortage(io) {
+        let words = "no local port was free for another connection";
+        return of("no_local_port", words);
+    }
     match io.kind() {
-        AddrNotAvailable => of(
-            "no_local_port",
-            "no local port was free for another connection",
-        ),
         ConnectionRefused => of("connection_refused", "a connection was refused"),
         ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected => {
             Some(LOST)

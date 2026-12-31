@@ -43,7 +43,7 @@ use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
 use transport::http_client_for;
-pub(super) use transport::{callback_request, whole_object, Ahead, Cost};
+pub(super) use transport::{callback_request, is_shortage, whole_object, Ahead, Cost, Waited};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -445,7 +445,9 @@ impl Intercept for Headers {
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         if let Some(attempt) = super::diagnostics::attempt(cfg) {
-            attempt.answered(context.response().status().as_u16());
+            let response = context.response();
+            let held = response.extension::<transport::Held>().is_some();
+            attempt.answered(response.status().as_u16(), held);
         }
         Ok(())
     }

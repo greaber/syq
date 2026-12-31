@@ -299,6 +299,24 @@ async fn requests_that_wait_for_signatures_do_not_hide_others_that_fail() {
     assert!(message.contains(": 1 failed and is being"), "{message}");
 }
 
+/// The transport says that by itself. If it waits in vain, requests fail.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_local_port_is_told_only_once() {
+    let said = Said::listen();
+    failed(Failure::new(
+        None,
+        &io::Error::from(io::ErrorKind::AddrNotAvailable),
+    ));
+    let (_again, waits) = (again(), waits_for_port());
+    said.until(90).await;
+    assert_eq!(said.all(), []);
+    drop(waits);
+    said.until(102).await;
+    let (_, message) = said.once();
+    let end = "Last error: no local port was free for another connection";
+    assert!(message.ends_with(end), "{message}");
+}
+
 /// The end of a multipart upload can take minutes. The service says so meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_the_service_works_on_is_no_stall() {
@@ -435,6 +453,12 @@ fn errors_have_fixed_words_without_names() {
         let failure = connector(io::Error::from_raw_os_error(code).into());
         assert_eq!((failure.class, failure.os_error), (class, Some(code)));
         assert_eq!(failure.to_string().contains("os error"), class == "other");
+    }
+    // It has another error for IPv6.
+    #[cfg(target_os = "macos")]
+    {
+        let failure = connector(io::Error::from_raw_os_error(libc::EAGAIN).into());
+        assert_eq!(failure.class, "no_local_port");
     }
     let named = || "https://host.example/bucket/key";
     let tls = rustls::Error::General(named().into());

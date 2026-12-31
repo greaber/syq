@@ -1,5 +1,6 @@
 //! Optional bounded request timings for performance investigations. No paths,
 //! header values, endpoints or credentials are recorded.
+use super::client::Waited;
 use aws_smithy_types::{
     config_bag::{ConfigBag, Storable, StoreReplace},
     timeout::TimeoutConfig,
@@ -105,6 +106,7 @@ pub(super) struct Attempt {
     /// How long it may take to be answered.
     limit: Option<Duration>,
     upload: OnceLock<UploadProgress>,
+    waited_for_port: Waited,
     /// The status and when it arrived, by the time since the request was sent.
     answer: OnceLock<(u16, Duration)>,
     ended: AtomicBool,
@@ -160,6 +162,7 @@ impl Attempt {
             length: length.and_then(|s| s.parse().ok()),
             limit,
             upload: OnceLock::new(),
+            waited_for_port: Waited::default(),
             answer: OnceLock::new(),
             ended: AtomicBool::new(false),
         }
@@ -170,6 +173,7 @@ impl Attempt {
         request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest,
     ) {
         let start = *self.sent.get_or_init(Instant::now);
+        request.add_extension(self.waited_for_port.clone());
         let upload = matches!(self.operation, "PutObject" | "UploadPart");
         let Some(length) = self.length.filter(|_| upload) else {
             return;
@@ -189,8 +193,10 @@ impl Attempt {
     fn start(&self) -> Instant {
         *self.sent.get().unwrap_or(&self.began)
     }
-    /// The headers of an answer arrived.
-    pub(super) fn answered(&self, status: u16) {
+    /// The headers of an answer arrived. The request was `held` up by a lack of ports, here
+    /// or where a helper sent it.
+    pub(super) fn answered(&self, status: u16, held: bool) {
+        self.waited_for_port.0.fetch_or(held, Relaxed);
         let _ = self.answer.set((status, self.start().elapsed()));
     }
     /// It is over, with this `error` unless it succeeded. The body of an object is still to
@@ -225,6 +231,10 @@ impl Attempt {
             event["os_error"] = json!(failure.os_error);
             // Without this, it failed before it could be sent.
             event["sent"] = json!(self.sent.get().is_some());
+        }
+        if self.waited_for_port.0.load(Relaxed) {
+            // The time that it took says nothing about the service.
+            event["waited_for_port"] = json!(true);
         }
         if let Some(progress) = self.upload.get() {
             let body = progress.state.lock().unwrap();
@@ -590,7 +600,7 @@ mod event_tests {
         let error = std::io::Error::other("fixture");
         let answered = |method, status, fails: bool| {
             let attempt = sent(method, None);
-            attempt.answered(status);
+            attempt.answered(status, false);
             attempt.ends(fails.then_some(&error as _));
         };
         answered("HEAD", 503, true);
@@ -638,5 +648,33 @@ mod event_tests {
                 [none, json!("other"), json!(libc::EPROTO)],
             ]
         );
+    }
+
+    /// Such a request can take a minute, which is not because of the service.
+    #[test]
+    fn an_attempt_tells_whether_it_had_to_wait_for_a_port() {
+        let trace = trace();
+        let sent = || {
+            let mut request = request("PUT");
+            let attempt = Attempt::new(trace, &request, None);
+            attempt.sends(&mut request);
+            (attempt, request)
+        };
+        for held in [false, true] {
+            // The transport marks the answer, also if a helper has sent the request.
+            let (attempt, _) = sent();
+            attempt.answered(200, held);
+            attempt.ends(None);
+            // Without an answer, it has told the request.
+            let (attempt, request) = sent();
+            let Waited(waited) = request.extension().unwrap();
+            waited.store(held, Relaxed);
+            drop(attempt);
+        }
+        let events = trace.events.lock().unwrap();
+        let (events, _) = events.report();
+        let waited = events.iter().map(|event| event["waited_for_port"].clone());
+        let yes = json!(true);
+        assert!(waited.eq([Value::Null, Value::Null, yes.clone(), yes]));
     }
 }
