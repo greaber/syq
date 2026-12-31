@@ -393,7 +393,7 @@ impl Events {
                 self.push(ScanEvent::Ignored(ignored))?;
             }
             self.push(match found {
-                Ok((entry, directory, _)) => {
+                Ok((entry, directory, ..)) => {
                     directory.into_iter().for_each(&mut below);
                     ScanEvent::Entry(entry)
                 }

@@ -217,9 +217,10 @@ impl Eq for ByPlace {}
 
 /// An entry, or the path of one that could not be inspected, beneath the base
 /// of the reading. One that the walk enters comes with its directory, and each
-/// with what `Reading::selects` said.
+/// with what `Reading::selects` said and with its length as the system gives
+/// it, since `Entry::size` is only that of a file.
 pub(crate) type Found =
-    Result<(Entry, Option<Arc<Directory>>, Selected), (PathBytes, anyhow::Error)>;
+    Result<(Entry, Option<Arc<Directory>>, Selected, u64), (PathBytes, anyhow::Error)>;
 
 pub(crate) enum Contents {
     /// Entries by name, apart from ignored ones, in pieces as threads
@@ -400,7 +401,7 @@ impl Reading {
                             parent: Arc::downgrade(file),
                         })
                     });
-                    Ok((entry, below, selected))
+                    Ok((entry, below, selected, seen.len))
                 }
                 Err(error) => Err((path, error)),
             })
@@ -766,6 +767,32 @@ impl Reader {
             }
         });
         result.unwrap_or_else(Contents::Failed)
+    }
+
+    /// Give `each` all that is in a directory, by name, also where that comes
+    /// in parts, or the path of the directory and why it cannot be read.
+    /// Returns how many entries were ignored.
+    pub fn take_whole(
+        &mut self,
+        directory: &Arc<Directory>,
+        mut each: impl FnMut(Found) -> Result<()>,
+    ) -> Result<u64> {
+        let (mut wide, mut left_out) = (None, 0);
+        let mut taken = Some(self.take(directory));
+        while let Some(contents) = taken {
+            match contents {
+                Contents::Listed {
+                    entries, ignored, ..
+                } => {
+                    left_out += ignored;
+                    entries.into_iter().flatten().try_for_each(&mut each)?;
+                }
+                Contents::Wide(found) => wide = Some(found),
+                Contents::Failed(error) => each(Err((self.path(directory), error)))?,
+            }
+            taken = wide.as_mut().and_then(|wide| self.take_part(wide));
+        }
+        Ok(left_out)
     }
 
     /// Run `attempt`, and once more without threads that read if it was short
@@ -1414,7 +1441,7 @@ impl Ahead {
         for share in &mut entries {
             share.retain(|found| {
                 let name = names.next().expect("each name was inspected");
-                let Ok((entry, below, _)) = found else {
+                let Ok((entry, below, ..)) = found else {
                     return true;
                 };
                 if self.reading.ignores_found(name, entry) {
@@ -1542,7 +1569,7 @@ mod tests {
     /// The directories in `entries`.
     fn below(entries: Vec<Found>) -> Vec<Arc<Directory>> {
         let found = entries.into_iter().map(Result::unwrap);
-        found.filter_map(|(_, directory, _)| directory).collect()
+        found.filter_map(|(_, directory, ..)| directory).collect()
     }
 
     /// What the threads have read when all of them have found no more to do.
@@ -1586,7 +1613,7 @@ mod tests {
                         entries, ignored, ..
                     } => {
                         for found in entries.into_iter().flatten() {
-                            let (entry, below, _) = found.unwrap();
+                            let (entry, below, ..) = found.unwrap();
                             let shown = String::from_utf8_lossy(&entry.path);
                             lines.push(format!("{shown} {:?}", entry.kind));
                             let level = directory.level() + 1;
@@ -1692,7 +1719,7 @@ mod tests {
             reader.ahead.pace.store(1 << 40, Relaxed);
             let start = reader.start_at("");
             let check = |found: Vec<Found>| {
-                for (entry, _, selected) in found.iter().map(|found| found.as_ref().unwrap()) {
+                for (entry, _, selected, _) in found.iter().map(|found| found.as_ref().unwrap()) {
                     // The walk asks for itself if it reads alone.
                     let expected = [None, Some(true), Some(false)][entry.ino as usize % 3];
                     let expected = expected.filter(|_| threads > 0);
@@ -1873,7 +1900,7 @@ mod tests {
                 for (name, found) in part.iter().zip(entries) {
                     let expected = [b"wide/", name.name.as_slice()].concat();
                     match found {
-                        Ok((entry, below, _)) => {
+                        Ok((entry, below, ..)) => {
                             assert_eq!(entry.path, expected);
                             directories.extend(below);
                         }

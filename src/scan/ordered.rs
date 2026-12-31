@@ -34,7 +34,7 @@ impl Level {
                 *skipped += ignored;
                 self.ready.reserve(entries.iter().map(Vec::len).sum());
                 for found in entries.into_iter().flatten() {
-                    let (entry, directory, _) = found.map_err(|(path, error)| {
+                    let (entry, directory, ..) = found.map_err(|(path, error)| {
                         error.context(format!("inspect {}", String::from_utf8_lossy(&path)))
                     })?;
                     self.ready.push_back((entry, directory));
