@@ -150,9 +150,10 @@ struct Seen {
     shared: Vec<Option<(Weak<Socket>, Duration)>>,
 }
 impl Seen {
-    /// How many have not failed.
-    fn left(&self) -> usize {
-        self.failed.iter().filter(|failed| !**failed).count()
+    /// How many of the `first` ones have not failed.
+    fn left(&self, first: usize) -> usize {
+        let failed = self.failed.iter().take(first);
+        failed.filter(|failed| !**failed).count()
     }
 }
 impl Together {
@@ -200,7 +201,7 @@ impl Together {
             .iter()
             .filter(|(place, _)| !seen.failed[*place]);
         let started: Vec<_> = started.copied().collect();
-        if started.len() < seen.left() {
+        if started.len() < seen.left(self.go.len()) {
             return;
         }
         let times: Vec<_> = started
@@ -400,17 +401,21 @@ impl Ahead {
             .filter(|together| together.go.len() >= FEW && state.to.as_ref().is_some_and(tls))?;
         Some(together.round)
     }
-    /// What each of those takes, once most of them were there.
+    /// What each of those takes, once most of them were there. It takes `FEW` that did not
+    /// fail, as the times of fewer say more about chance.
     pub fn cost(&self) -> Option<Cost> {
         let together = self.state.lock().unwrap().together.clone()?;
         let seen = together.seen.lock().unwrap();
         let fast = seen.fast?;
+        if seen.left(together.go.len()) < FEW {
+            return None;
+        }
         // On a slow path, the others wait for requests.
-        let at_once = if fast {
-            seen.left()
+        let at_once = seen.left(if fast {
+            together.go.len()
         } else {
-            together.go_on.few.min(seen.left())
-        };
+            together.go_on.few
+        });
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
         let all = spread(&ready.collect::<Vec<_>>());

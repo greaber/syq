@@ -877,6 +877,39 @@ async fn connections_that_fail_do_not_count() {
         assert_eq!(seen.fast, tells.then_some(true), "{failed} {first}");
         let each = EACH * 9 / 10..EACH * 11 / 10;
         assert_eq!(each.contains(&seen.each), tells, "{:?}", seen.each);
-        assert_eq!(seen.left(), 100 - failed);
+        assert_eq!(seen.left(100), 100 - failed);
+    }
+}
+
+/// On a slow path, only the first few go on to TLS by themselves. So those of them that fail
+/// do not keep the others from telling what one costs, unless too few are left for that.
+#[tokio::test(start_paused = true)]
+async fn first_connections_that_fail_do_not_hide_the_cost() {
+    const ROUND: Duration = Duration::from_millis(50);
+    for (failed, enough) in [(0..8, true), (FEW - 1..100, false)] {
+        let together = Together::new(100, SURE, ROUND);
+        (0..100).for_each(|place| Turn(together.clone(), place).starts());
+        failed.clone().for_each(|place| together.fails(place));
+        let ahead = Ahead::default();
+        ahead.state.lock().unwrap().together = Some(together.clone());
+        tokio::time::advance(ROUND).await;
+        for place in (0..100).filter(|place| !failed.contains(place)) {
+            together.comes(place);
+            tokio::time::advance(Duration::from_micros(100)).await;
+        }
+        assert_eq!(together.seen.lock().unwrap().fast, Some(false));
+        let cost = || ahead.cost().map(|cost| cost.all);
+        assert_eq!(cost(), enough.then_some(None));
+        for place in (0..FEW).filter(|place| !failed.contains(place)) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let seen = &mut *together.seen.lock().unwrap();
+            seen.went_on.push(place);
+            seen.ready[place] = Some(Instant::now());
+        }
+        let near = |all: f64| (all - 0.001).abs() < 1e-4;
+        assert_eq!(
+            cost().map(|all| all.is_some_and(near)),
+            enough.then_some(true)
+        );
     }
 }

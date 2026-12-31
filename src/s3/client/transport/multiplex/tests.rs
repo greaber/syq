@@ -1694,10 +1694,10 @@ async fn requests_share_streams_while_there_is_no_port() {
     }
 }
 
-/// If all streams are in use as well, a request does not wait for a port, which can take
-/// a minute. It fails, and gets a stream when it is tried again.
+/// If all streams are in use as well, a request does not only wait for a port, which can take
+/// a minute. It gets the next stream that is free, and does not fail before.
 #[tokio::test]
-async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
+async fn requests_beyond_all_streams_wait_for_one() {
     let one = ports::Ports::with_room(1);
     let peer = Peer::serve(4, Duration::ZERO, one).await;
     let finish = async |response: HttpResponse| {
@@ -1713,13 +1713,8 @@ async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
         }
     };
     let requests = (0..60).map(|_| async {
-        loop {
-            match whole_object(4096, get(&peer.client, &peer.url)).await {
-                Ok(response) => break finish(response).await,
-                Err(error) => assert!(error.is_io(), "{error:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let response = whole_object(4096, get(&peer.client, &peer.url)).await;
+        finish(response.unwrap()).await;
     });
     let all = tokio::time::timeout(
         Duration::from_secs(10),
