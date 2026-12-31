@@ -25,8 +25,10 @@ use aws_sdk_s3::{
 use aws_smithy_runtime_api::client::result::CreateUnhandledError;
 use std::borrow::Cow;
 
-/// The most that the name of an object can have.
+/// The most that the key of an object can have, and what comes after its last slash.
+/// The latter is for buckets with real directories.
 const LONGEST_KEY: usize = 1024;
+const LONGEST_NAME: usize = 512;
 /// The characters that nobody can guess in a temporary name.
 const SUFFIX: usize = 16;
 
@@ -92,7 +94,8 @@ fn parent(key: &str) -> &str {
 fn temporary_key(key: &str, suffix: &str) -> String {
     let parent = parent(key);
     let mut start = format!("{parent}.{}", &key[parent.len()..]);
-    let room = LONGEST_KEY - PARTIAL_MARKER.len() - suffix.len();
+    let room = LONGEST_KEY.min(parent.len() + LONGEST_NAME);
+    let room = room - PARTIAL_MARKER.len() - suffix.len();
     start.truncate(start.floor_char_boundary(room));
     format!("{start}{PARTIAL_MARKER}{suffix}")
 }
@@ -150,30 +153,34 @@ pub(super) async fn complete(
     let complete = complete.interceptor(look.clone()).send();
     // Whether there is an object to remove depends on the answer.
     cancel::to_its_end(complete).await?;
-    let made = (&*place.key, look.found().generation);
+    let Some(version) = look.found().generation else {
+        let error = "Google Cloud Storage omitted the object's generation";
+        return Err(SdkError::construction_failure(error));
+    };
+    let made = (&*place.key, version);
     let copied = rename(client, bucket, made, key, must_be_new).await?;
     let etag = copied.copy_object_result.and_then(|result| result.e_tag);
     Ok(Completed::builder().set_e_tag(etag).build())
 }
 
 /// Copy the `version` of the object `temporary` that syq has made to `key`, and remove
-/// it, also if that fails. Another one, as of a program that rewrites new objects, is
-/// not syq's.
+/// it, also if that fails. No other has the right contents: something may rewrite each
+/// new object in the bucket.
 async fn rename(
     client: &Client,
     bucket: &str,
-    (temporary, version): (&str, Option<String>),
+    (temporary, version): (&str, String),
     key: &str,
     must_be_new: bool,
 ) -> Result<CopyObjectOutput, SdkError<CompleteMultipartUploadError>> {
     let result = async {
-        let found = google::find(client, bucket, temporary, version.clone()).await;
+        let found = google::find(client, bucket, temporary, Some(version.clone())).await;
         let found = found.map_err(|error| explained(error, temporary))?;
         let copy = client
             .copy_object()
             .bucket(bucket)
             .key(key)
-            .copy_source(copy_source(bucket, temporary, version.as_deref()))
+            .copy_source(copy_source(bucket, temporary, Some(&version)))
             // Google would have to copy the contents to change the class, and refuses
             // that for a large object. Without this it takes that of the bucket.
             .set_storage_class(found.class.as_deref().map(StorageClass::from))
@@ -185,7 +192,7 @@ async fn rename(
         copy.map_err(|error| explained(error, temporary))
     }
     .await;
-    remove(client, bucket, temporary, version).await;
+    remove(client, bucket, temporary, Some(version)).await;
     result
 }
 
@@ -214,7 +221,8 @@ fn explained<E: ProvideErrorMetadata>(
 }
 
 /// Remove the object that an upload for `key` may have become under a temporary name,
-/// if it was to have one.
+/// if it was to have one. Nobody else can come up with that name, so what has it now is
+/// a leftover, also if something has rewritten it.
 pub(super) async fn remove_leftover(client: &Client, bucket: &str, key: &str, upload: &str) {
     let place = Place::of(key, upload);
     if place.is_temporary() {

@@ -576,7 +576,9 @@ impl Signer {
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
         anyhow::ensure!(
-            !(request.conditional && request.upload && options.is_google()),
+            !((request.create_only || request.conditional)
+                && request.upload
+                && options.is_google()),
             "cannot sign for a copy to Google Cloud Storage that must not replace objects; use storage keys on the machine that copies"
         );
         let credentials = credentials

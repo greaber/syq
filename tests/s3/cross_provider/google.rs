@@ -186,7 +186,7 @@ fn an_object_that_appears_meanwhile_is_never_replaced() {
 /// `error-if-different` accepts what someone else has created with the same contents.
 #[test]
 fn a_stream_accepts_the_same_contents_from_someone_else() {
-    for size in [10, BIG] {
+    for (size, forgets_uploads) in [(10, false), (BIG, false), (BIG, true)] {
         let google = Google::holding(&contents(size));
         let same: Change = |state| {
             let id = ("data".to_owned(), "file".to_owned());
@@ -196,6 +196,7 @@ fn a_stream_accepts_the_same_contents_from_someone_else() {
         };
         {
             let mut faults = google.store.faults.lock().unwrap();
+            faults.forgets_uploads = forgets_uploads;
             match size < BIG {
                 true => faults.before_put = Some(same),
                 false => faults.before_copy = Some(same),
@@ -204,6 +205,7 @@ fn a_stream_accepts_the_same_contents_from_someone_else() {
         let output = google.copy(From::Stream, POLICIES[2]);
         let case = format!("{size}\n{}", output_text(&output));
         assert!(output.status.success(), "{case}");
+        assert!(!case.contains("multipart cleanup"), "{case}");
         google.assert_only_target(&case);
     }
 }
@@ -314,6 +316,14 @@ fn only_the_object_that_syq_has_made_gets_the_name() {
         assert!(!output.status.success(), "{case}");
         assert!(google.store.object("backup", TARGET).is_none(), "{case}");
         assert!(case.contains("the temporary object"), "{case}");
+        if from == From::File {
+            // A rerun could go on with what is there.
+            let output = google.copy(from, POLICIES[3]);
+            assert!(output.status.success(), "{}", output_text(&output));
+            google.assert_only_target(&case);
+        } else {
+            assert_eq!(google.store.keys("backup"), BTreeSet::new(), "{case}");
+        }
     }
 }
 
@@ -404,6 +414,27 @@ fn a_rerun_goes_on_with_an_upload_that_must_be_new() {
         }
         let aborted = google.store.state.lock().unwrap().aborted.clone();
         assert_eq!(aborted.contains(&begun), !resumes, "{case}{aborted:?}");
+    }
+}
+
+/// Google may only be busy at the end.
+#[test]
+fn a_rerun_sends_no_parts_again_after_a_refused_completion() {
+    let ours = contents(BIG);
+    for from in [From::File, From::OtherService] {
+        let google = Google::holding(&ours);
+        google.store.faults.lock().unwrap().throttle_completion = true;
+        let output = google.copy(from, POLICIES[0]);
+        assert!(!output.status.success(), "{}", output_text(&output));
+        google.store.faults.lock().unwrap().throttle_completion = false;
+        let output = google.copy(from, POLICIES[0]);
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        assert!(google.target().body == ours, "{case}");
+        google.assert_only_target(&case);
+        let log = google.store.log();
+        let sent = |request: &Request| request.query.contains_key("partNumber");
+        assert!(!log.iter().any(sent), "{case}");
     }
 }
 
