@@ -324,6 +324,27 @@ async fn a_copy_that_only_waits_for_local_ports_stands_still() {
     );
 }
 
+/// It does not count while it looks for a port, which can be just when the watch looks.
+#[tokio::test(start_paused = true)]
+async fn one_request_that_looks_for_a_port_again_and_again_stands_still() {
+    let said = Said::listen();
+    let request = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let waits = waits_for_port();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(waits);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        () = request => {}
+        () = said.until(15) => {}
+    }
+    let (_, message) = said.once();
+    assert!(message.ends_with(": 1 waits for a local port"), "{message}");
+}
+
 /// One service can refuse requests while there is no port for the other.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_local_port_does_not_hide_requests_that_fail() {
