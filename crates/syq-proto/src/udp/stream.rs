@@ -372,13 +372,14 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Pass this on if there is room for it. How much there is can change at any time.
+    /// Pass on a piece if there is room for it. How much there is can change at any time.
     #[cfg(test)]
-    pub(super) fn pass_on_if_there_is_room(&self, data: Vec<u8>) {
+    pub(super) fn pass_on_if_there_is_room(&self) {
         let mut state = self.shared.state();
+        assert!(state.failed.is_none());
         if state.unsent < state.enough {
-            state.unsent += data.len();
-            state.outgoing.push_back(data);
+            state.unsent += PIECE;
+            state.outgoing.push_back(vec![1; PIECE]);
             self.shared.notify(state);
         }
     }

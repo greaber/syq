@@ -129,7 +129,8 @@ def main():
             base = directory if native else Path("/fixtures")
             args = command("run", base, "--no-tests", "fail", *run, "-E", expr)
             # What syq remembers for the user's own copies is none of the tests' business.
-            private = ["env", f"XDG_CACHE_HOME={Path(work) / 'cache'}"]
+            private = ["env", "-u", "SYQ_TUNING_CACHE", "-u", "SYQ_TUNING_HISTORY",
+                       f"XDG_CACHE_HOME={Path(work) / 'cache'}"]
             cmd = isolated([*private, nextest, *args]) if native else [*docker, "/nextest", *args]
             status, _ = children.run(*cmd)
             result = result or status
