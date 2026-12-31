@@ -3369,6 +3369,12 @@ impl PendingTcpSetup {
     /// known by now for the next one.
     pub(crate) fn remember(self) {
         if !self.is_settled() {
+            // None came in the usual time. That is all that a short copy can find out, and
+            // the next one need not wait again.
+            let is_late = std::time::Instant::now() > self.answers_by;
+            if is_late && !self.memory.may_port_answer() && !self.memory.is_port_blocked() {
+                self.memory.port_did_not_answer();
+            }
             return;
         }
         let Ok(Ok(routes)) = self.probe.join() else {

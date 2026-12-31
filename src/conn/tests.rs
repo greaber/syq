@@ -5691,6 +5691,45 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
     drop(listener);
 }
 
+/// The next one need not wait again.
+#[test]
+fn a_copy_that_ends_before_the_probes_do_remembers_that_no_answer_came_in_time() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let look_up = |of| Memory::for_test(cache.path(), of);
+    let ends = |of, answers_by| {
+        let (_probing, over) = std::sync::mpsc::channel::<()>();
+        PendingTcpSetup {
+            pacing: None,
+            reverse: None,
+            port: 1,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            remote_congestion_control: None,
+            probe: std::thread::spawn(move || {
+                let _ = over.recv();
+                bail!("the copy is over")
+            }),
+            memory: look_up(of),
+            over_udp: Default::default(),
+            answers_by,
+            usual_wait: TCP_PROBE_CEILING,
+            _lookup: None,
+        }
+        .remember();
+    };
+    let now = std::time::Instant::now();
+    let later = now + std::time::Duration::from_secs(60);
+    ends("box", later);
+    assert!(!look_up("box").is_port_blocked());
+    ends("box", now);
+    assert!(look_up("box").is_port_blocked());
+    // Once it is late, that says little of one that has answered before.
+    look_up("other").port_answered();
+    ends("other", now);
+    assert!(look_up("other").may_port_answer() && !look_up("other").is_port_blocked());
+}
+
 /// From a firewall that drops packets, to an open port, to one behind a relay
 /// that takes longer than the short wait.
 #[test]
