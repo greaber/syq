@@ -722,9 +722,10 @@ fn a_copy_begins_as_fast_as_an_earlier_one_went() {
 /// something on the way drops it. TCP or SSH carries it then, and later copies ask again.
 #[test]
 fn a_copy_goes_another_way_where_udp_got_through_before() {
-    for (pull, over_tcp) in [(false, true), (true, true), (false, false), (true, false)] {
+    let copies = |pull: bool, before: bool, over_tcp: bool, limited: bool| {
         let t = Tmp::new();
         tree(&t);
+        let took = std::cell::Cell::new(std::time::Duration::ZERO);
         let copy = |to: &str, blocked: bool| {
             let mut args = paths(&t, pull);
             *args.last_mut().unwrap() = t.s(to);
@@ -735,10 +736,15 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
                 // It lets nothing in that the server has not asked for first.
                 command.env("SYQ_TEST_UDP_FIREWALL", "60000");
             }
-            if blocked && !over_tcp {
+            if !if blocked { over_tcp } else { before } {
                 command.env("SYQ_TEST_TCP_BLOCKED", "1");
             }
+            if limited {
+                command.args(["--resource-limits", "bandwidth=500M"]);
+            }
+            let began = std::time::Instant::now();
             let out = command.args(&args).run().unwrap();
+            took.set(began.elapsed());
             assert_output_ok(&out);
             assert_same_tree(&t.path("src"), &t.path(to));
             stderr_of(&out)
@@ -752,9 +758,16 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
 
         let log = copy("second", true);
         assert!(log.contains("used at once"), "{log}");
+        if facts()["udp_route"]["guarded"] == true {
+            // On a busy machine it may hear of the firewall before it sends anything.
+            return false;
+        }
         let other = if over_tcp { "TCP" } else { "SSH" };
         let said = format!("sending file data over {other} from now on");
         assert_eq!(log.matches(&said).count(), 1, "{log}");
+        assert!(!log.contains("reachability preflight passed"), "{log}");
+        // No connection waited until it had to give up on its own.
+        assert!(took.get().as_secs() < 5, "{:?}: {log}", took.get());
         assert!(facts()["udp_route"].is_null());
         assert_eq!(facts()["port_silent"].is_null(), over_tcp);
 
@@ -769,6 +782,18 @@ fn a_copy_goes_another_way_where_udp_got_through_before() {
             "{log}"
         );
         assert!(!log.contains("from now on"), "{log}");
+        true
+    };
+    // Whether TCP got through as well before, and now. A limited copy waits for each
+    // connection to open.
+    for (pull, before, over_tcp, limited) in [
+        (false, true, true, false),
+        (true, true, true, true),
+        (false, true, false, true),
+        (true, true, false, false),
+        (false, false, true, false),
+    ] {
+        repeat_until_it_happens(|| copies(pull, before, over_tcp, limited));
     }
 }
 

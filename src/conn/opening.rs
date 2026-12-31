@@ -2,7 +2,7 @@
 //!
 //! The answer to a connection's Hello takes a round trip. A copy's worker does not
 //! wait for it: what it asks for, or sends, follows the Hello at once. By then the
-//! path is known to work, from the probes. So that the server does not accept the
+//! path is known to work, from the probes or an earlier copy. So that the server does not accept the
 //! connection is rare, but it can happen, and then
 //!
 //! - whatever the worker does next with the connection fails, with what the server

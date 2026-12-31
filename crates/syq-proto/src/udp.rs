@@ -135,6 +135,11 @@ impl Client {
         })
     }
 
+    /// Cut all connections short, whoever else has this client.
+    pub fn end(&self) {
+        self.mailbox.stop();
+    }
+
     /// Whether the server has answered on any connection.
     pub fn is_answered(&self) -> bool {
         self.speedometer.is_answered()

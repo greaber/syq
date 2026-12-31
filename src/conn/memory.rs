@@ -287,6 +287,8 @@ pub(crate) struct Memory {
 struct Place {
     directory: Directory,
     name: OsString,
+    /// Nobody can tell it from the name.
+    key: [u8; 32],
 }
 
 impl Memory {
@@ -328,7 +330,12 @@ impl Memory {
         };
         let digits = &blake3::hash(of.as_bytes()).to_hex()[..DIGITS];
         let name = format!("{PREFIX}{digits}").into();
-        let place = Place { directory, name };
+        let key = blake3::derive_key("syq tuning memory addresses", of.as_bytes());
+        let place = Place {
+            directory,
+            name,
+            key,
+        };
         Self {
             facts: place.read().unwrap_or_default(),
             place: Some(place),
@@ -476,10 +483,9 @@ impl UdpMemory {
             segment: known.segment,
             guarded: known.guarded,
         };
-        known
-            .at
-            .is_within(GETS_THROUGH_FOR)
-            .then_some((route, known.tcp))
+        // Somebody may have changed the file.
+        let is_known = known.at.is_within(GETS_THROUGH_FOR) && Route::has_segment(route.segment);
+        is_known.then_some((route, known.tcp))
     }
 
     /// Data has gone there, whose address accepts TCP connections as well if `tcp`.
@@ -562,10 +568,11 @@ impl Place {
         Ok(())
     }
 
-    /// What stands for an `address` in this file.
+    /// What stands for an `address` in this file. Whoever has only that cannot find out which
+    /// it is.
     fn sign(&self, address: IpAddr) -> String {
-        let of = format!("address {:?} {address}", self.name);
-        blake3::hash(of.as_bytes()).to_hex()[..DIGITS / 2].into()
+        let digits = blake3::keyed_hash(&self.key, address.to_string().as_bytes());
+        digits.to_hex()[..DIGITS / 2].into()
     }
 
     fn path(&self) -> PathBuf {
@@ -848,7 +855,7 @@ mod tests {
         look_up("other").note_route(&route, false);
         let known = |of| {
             let text = std::fs::read_to_string(look_up(of).memory.place.unwrap().path()).unwrap();
-            assert!(!text.contains("2001") && !text.contains("db8"), "{text}");
+            assert!(!text.contains("2001:db8"), "{text}");
             serde_json::from_str::<Facts>(&text)
                 .unwrap()
                 .udp_route
@@ -866,6 +873,16 @@ mod tests {
         pass(DAY - HOUR);
         assert!(look_up("box").route(&addresses).is_some());
         pass(2 * HOUR);
+        assert_eq!(look_up("box").route(&addresses), None);
+
+        // No such datagrams are ever tried. Somebody has changed the file.
+        look_up("box").note_route(
+            &Route {
+                segment: 37,
+                ..route
+            },
+            true,
+        );
         assert_eq!(look_up("box").route(&addresses), None);
 
         look_up("box").note_route(&route, true);

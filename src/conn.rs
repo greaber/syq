@@ -3327,6 +3327,9 @@ impl PendingTcpSetup {
         let Ok(Ok(routes)) = self.probe.join() else {
             return;
         };
+        if routes.udp.as_ref().is_some_and(UdpRoute::is_untested) {
+            return;
+        }
         if routes.udp.is_some()
             || routes
                 .candidates
@@ -5475,6 +5478,9 @@ impl RemoteSpec {
             return self.connect_reverse(reverse, info, wanted);
         }
         let over_udp = self.try_udp(info, false, &wanted)?;
+        let closed = (info.udp.as_ref()).filter(|udp| over_udp.is_none() && udp.was_closed());
+        let instead = closed.map(|udp| self.go_over_tcp(info, udp));
+        let info = instead.as_ref().unwrap_or(info);
         if over_udp.is_some() || info.lacks_tcp() {
             return Ok(over_udp);
         }
@@ -5516,6 +5522,25 @@ impl RemoteSpec {
             opened => opened,
         }
         .map(Some)
+    }
+
+    /// Where an earlier copy's data went over `udp`, nothing gets through any more. Later
+    /// connections go over TCP if that does, and else over SSH.
+    fn go_over_tcp(&self, info: &TcpInfo, udp: &UdpRoute) -> TcpInfo {
+        let udp::OverTcp { addresses, tested } = udp.over_tcp();
+        let is_first = !std::sync::Arc::ptr_eq(&tested, &info.tested);
+        if is_first && addresses.is_empty() {
+            udp.note_silent_port();
+        }
+        let info = TcpInfo {
+            addrs: addresses,
+            tested,
+            ..info.clone()
+        };
+        if let Some(known) = self.tcp.lock().unwrap().as_mut().filter(|it| !it.failed) {
+            *known = info.clone();
+        }
+        info
     }
 
     #[cfg(test)]
@@ -5950,10 +5975,16 @@ fn probe_candidates(
     let addresses = resolved.concat();
     let known = (udp.as_ref()).and_then(|listener| listener.known_route(&addresses));
     let udp = match (udp, known) {
-        (Some(listener), Some(known)) => {
+        (Some(mut listener), Some(known)) => {
             let ssh = ssh(&listener);
-            let route = UdpRoute::untested(listener, known, &addresses, ssh);
-            return Ok(untested_routes(candidates, &resolved, route));
+            let choice = listener.probe(addresses.iter().copied(), wait.max(TCP_PROBE_CEILING));
+            if let Some(udp::Choice::Open(probes)) = choice {
+                let found = (candidates.clone(), resolved.clone());
+                let route = UdpRoute::untested(listener, known, probes, found, ssh);
+                return Ok(untested_routes(candidates, &resolved, route));
+            }
+            // This machine cannot ask, so it cannot send anything either.
+            None
         }
         (udp, _) => udp,
     };
@@ -6030,8 +6061,23 @@ fn probe_candidates(
     })
 }
 
-/// The result without any probes, where an earlier copy's data went over UDP. What accepted
-/// a TCP connection then stands in for that.
+/// Which of the `candidates` accept a TCP connection at their `resolved` addresses.
+fn find_tcp(
+    mut candidates: Vec<TcpCandidate>,
+    resolved: &[Vec<SocketAddr>],
+    wait: std::time::Duration,
+) -> Result<udp::OverTcp> {
+    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, false, |_| ())?;
+    let chosen = select_tcp_candidates(candidates);
+    let selected = || chosen.iter().zip(resolved).filter(|(it, _)| it.selected);
+    Ok(udp::OverTcp {
+        addresses: selected().map(|(it, _)| it.address.clone()).collect(),
+        tested: std::sync::Arc::new(tested::Tested::keep(selected(), accepted)),
+    })
+}
+
+/// The result before any answer, where an earlier copy's data went over UDP. What accepted a
+/// TCP connection then stands in for that.
 fn untested_routes(
     mut candidates: Vec<TcpCandidate>,
     resolved: &[Vec<SocketAddr>],

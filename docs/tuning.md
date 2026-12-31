@@ -296,9 +296,9 @@ a server, so that the next ones needn't find it out again:
   day. Copies then wait less for it
 - that the port did answer, for 30 days
 - which of the server's addresses data went to over UDP, for a day. The next copy
-  sends its data there at once, without a round trip to ask whether UDP gets
-  through. If it no longer does, that copy takes TCP or SSH instead, which can
-  cost it a second or two, and the one after it asks again
+  sends its data there at once, and doesn't wait a round trip to hear whether UDP
+  still gets through. If it doesn't, that copy takes TCP or SSH instead, which
+  can cost it a second or two, and the one after it waits again
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
 - how fast data went over UDP each way, for an hour. If a round trip still
