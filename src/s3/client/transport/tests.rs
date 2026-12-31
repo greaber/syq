@@ -665,8 +665,7 @@ async fn each_shortage_has_a_wait_of_its_own() {
     let ports = ports::Ports::default();
     let connect = async |patience: bool, after: Duration, port: bool| {
         let capture = capture_connection(&mut http::Request::new(()));
-        let waits = tokio::sync::watch::channel(false).0;
-        let patience = patience.then(|| ports::Patience::new(capture, Arc::default(), waits));
+        let patience = patience.then(|| ports::Patience::new(capture, Arc::default(), None));
         let connect = || async {
             tokio::time::sleep(after).await;
             let error = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
@@ -736,8 +735,7 @@ async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
     };
     let capture = || capture_connection(&mut http::Request::new(()));
     loop {
-        let waits = tokio::sync::watch::channel(false).0;
-        let patience = ports::Patience::new(capture(), Arc::default(), waits);
+        let patience = ports::Patience::new(capture(), Arc::default(), None);
         let reaches = async || true;
         let error = ports
             .connect(&to, true, Some(&patience), &reaches, connect)

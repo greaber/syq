@@ -26,10 +26,7 @@ use std::{
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::{watch, Notify},
-    time::Instant,
-};
+use tokio::{sync::Notify, time::Instant};
 
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
@@ -585,48 +582,56 @@ impl Turn {
             let response = http1(usual, request, reuse, alone).await;
             return response.map(Free::Sent);
         };
-        let (waits, mut waiting) = watch::channel(false);
-        let mut connection = capture_connection(&mut request);
-        let response = ask(usual, request, connection.clone(), reuse, Some(waits));
-        // Once it has got a port, it must keep to that, which would be held for a minute.
-        let instead = async {
-            while waiting.wait_for(|waits| *waits).await.is_ok() {
-                // It takes a while to find no port. If the usual pool has got a connection
-                // for this request meanwhile, the next poll takes that one.
-                tokio::task::yield_now().await;
-                tokio::select! {
-                    biased;
-                    _ = waiting.changed() => {}
-                    socket = stream(ports::LONGEST) => match socket {
-                        Some(socket) => return socket,
-                        None => break,
-                    },
-                }
+        let (began, waits) = (Instant::now(), ports::Waits::default());
+        let connection = capture_connection(&mut request);
+        let response = ask(
+            usual,
+            request,
+            connection.clone(),
+            reuse,
+            Some(Some(waits.clone())),
+        );
+        let instead = None;
+        tokio::pin!(response, instead);
+        let mut seen = 0;
+        // This looks at what is the case now. An `await` can put that off, as Tokio makes a
+        // task pause that does much at a time, and the request must not be sent twice.
+        let first = poll_fn(|cx| {
+            if let Poll::Ready(response) = response.as_mut().poll(cx) {
+                return Poll::Ready(Err(response));
             }
-            std::future::pending().await
-        };
-        let sent = async {
-            connection.wait_for_connection_metadata().await;
-        };
-        tokio::select! {
-            biased;
-            response = response => match response {
-                // There has been none for long, or the pool gave it a dead connection. Streams
-                // may still become free.
-                Err(error) if ports::is_shortage(&error) && !self.is_alone() => {
-                    let _waits = waits_for_port();
-                    let socket = stream(ports::LONGEST).await;
-                    socket.map(|socket| Free::Stream(again, socket)).ok_or(error)
-                }
-                response => response.map(Free::Sent),
-            },
-            socket = async {
-                tokio::select! {
-                    biased;
-                    () = sent => std::future::pending().await,
-                    socket = instead => socket,
-                }
-            } => Ok(Free::Stream(again, socket)),
+            // Once it has got a port, it must keep to that, which would be held for a minute.
+            let sent = connection.connection_metadata().is_some();
+            if sent || !waits.is_waiting() {
+                // It may have been told of a free stream. That is for another then.
+                instead.set(None);
+                return Poll::Pending;
+            }
+            // It takes a while to find no port. If the usual pool has got a connection for this
+            // request meanwhile, the next poll takes that one.
+            if std::mem::replace(&mut seen, waits.changes()) != seen {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if instead.is_none() {
+                instead.set(Some(stream(ports::LONGEST)));
+            }
+            instead.as_mut().as_pin_mut().unwrap().poll(cx).map(Ok)
+        });
+        match first.await {
+            Ok(Some(socket)) => Ok(Free::Stream(again, socket)),
+            // The pool has HTTP/1.1 only by now, or no stream was free for long.
+            Ok(None) => response.await.map(Free::Sent),
+            // There has been no port for long, or the pool gave it a dead connection. Streams
+            // may still become free.
+            Err(Err(error)) if ports::is_shortage(&error) && !self.is_alone() => {
+                let _waits = waits_for_port();
+                let left = ports::LONGEST.saturating_sub(began.elapsed());
+                let socket = stream(left).await;
+                let socket = socket.map(|socket| Free::Stream(again, socket));
+                socket.ok_or(error)
+            }
+            Err(response) => response.map(Free::Sent),
         }
     }
 

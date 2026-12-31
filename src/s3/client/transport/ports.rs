@@ -21,12 +21,12 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::time::Instant;
 
 /// How often one of the requests that wait looks whether there is a port. The kernel
 /// takes from one to twenty milliseconds of processor time to find out that there is none.
@@ -50,6 +50,22 @@ pub(in crate::s3) struct Held;
 #[derive(Clone, Debug, Default)]
 pub(in crate::s3) struct Waited(pub Arc<AtomicBool>);
 
+/// Whether a request waits for a port, for whoever has something else for it meanwhile.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Waits(Arc<AtomicUsize>);
+impl Waits {
+    fn change(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+    /// How many times it has begun and ended to wait.
+    pub fn changes(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+    pub fn is_waiting(&self) -> bool {
+        self.changes() % 2 == 1
+    }
+}
+
 /// How the connection for a request waits for a port: until the request has taken one from
 /// the pool, which leaves this one in the background.
 #[derive(Clone, Debug)]
@@ -58,18 +74,14 @@ pub(super) struct Patience {
     waited: Arc<Mutex<(Duration, Option<Instant>)>>,
     /// Set once the request had to wait, and whether it does now.
     held: Arc<AtomicBool>,
-    waits: watch::Sender<bool>,
+    waits: Option<Waits>,
     /// Tells which connection the request got. Hyper can try again after one from the pool
     /// failed before anything was sent. This then describes the previous attempt, and tells
     /// nothing.
     capture: Option<CaptureConnection>,
 }
 impl Patience {
-    pub fn new(
-        capture: CaptureConnection,
-        held: Arc<AtomicBool>,
-        waits: watch::Sender<bool>,
-    ) -> Self {
+    pub fn new(capture: CaptureConnection, held: Arc<AtomicBool>, waits: Option<Waits>) -> Self {
         let before = capture.connection_metadata().is_some();
         Self {
             waited: Arc::default(),
@@ -332,7 +344,7 @@ impl Towards {
         patience.held.store(true, Relaxed);
         let _waits = crate::s3::stall::waits_for_port();
         patience.waited.lock().unwrap().1 = Some(Instant::now());
-        patience.waits.send_replace(true);
+        patience.waits.iter().for_each(Waits::change);
         let turn = async {
             let _first = self.line.lock().await;
             loop {
@@ -365,7 +377,7 @@ impl Towards {
             () = too_long => Ok(false),
             () = turn => Ok(true),
         };
-        patience.waits.send_replace(false);
+        patience.waits.iter().for_each(Waits::change);
         let (before, since) = &mut *patience.waited.lock().unwrap();
         *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
         waited

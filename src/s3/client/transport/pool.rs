@@ -11,7 +11,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
 
 /// Connections opening in the background less requests waiting for one.
 /// A connection may finish before the request stops waiting.
@@ -46,9 +45,9 @@ pub(super) struct Asks {
     pub wait: Option<Wait>,
     /// Tells which one it got.
     pub capture: CaptureConnection,
-    /// If there is no port for one, it waits. This tells that it had to, and while it does.
-    /// Without it, the request fails.
-    pub waits: Option<(Arc<AtomicBool>, watch::Sender<bool>)>,
+    /// If there is no port for one, it waits. This tells that it had to, and while it does
+    /// if somebody wants to know. Without it, the request fails.
+    pub patience: Option<(Arc<AtomicBool>, Option<ports::Waits>)>,
 }
 impl Asks {
     pub async fn request<F: Future>(self, response: F) -> F::Output {
@@ -58,11 +57,11 @@ impl Asks {
 /// How the request that asks for a connection waits for a port.
 pub(super) fn patience() -> Option<ports::Patience> {
     let asks = REQUEST.try_with(Clone::clone).ok()?;
-    let (held, waits) = asks.waits?;
+    let (held, waits) = asks.patience?;
     // Hyper tries again if a connection from the pool failed before anything was sent. Whoever
-    // watches the wait has something else to use then, but could no longer tell whether the
+    // looks at the wait has something else to use then, but could no longer tell whether the
     // request has been sent. So it had better fail.
-    if !waits.is_closed() && asks.capture.connection_metadata().is_some() {
+    if waits.is_some() && asks.capture.connection_metadata().is_some() {
         return None;
     }
     Some(ports::Patience::new(asks.capture, held, waits))
@@ -177,7 +176,7 @@ mod tests {
                 let asks = Asks {
                     wait: Some(openings.clone()),
                     capture: capture.clone(),
-                    waits: None,
+                    patience: None,
                 };
                 asks.request(connection)
             };

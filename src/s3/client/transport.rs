@@ -292,17 +292,16 @@ fn http1(
     patience: bool,
 ) -> HttpConnectorFuture {
     let connection = capture_connection(&mut request);
-    let waits = patience.then(|| tokio::sync::watch::channel(false).0);
-    ask(pool, request, connection, reuse, waits)
+    ask(pool, request, connection, reuse, patience.then_some(None))
 }
-/// `waits` tells while the request waits for a port. Without it, the request fails instead.
-/// `connection` tells which one it gets.
+/// `connection` tells which one the request gets. With `patience` it waits for a port, and
+/// that tells while it does if somebody wants to know.
 fn ask(
     pool: &legacy::Client<Connect, SdkBody>,
     request: http::Request<SdkBody>,
     connection: CaptureConnection,
     reuse: Option<pool::Wait>,
-    waits: Option<tokio::sync::watch::Sender<bool>>,
+    patience: Option<Option<ports::Waits>>,
 ) -> HttpConnectorFuture {
     if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
         let connection = connection.clone();
@@ -314,7 +313,7 @@ fn ask(
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
-            waits: waits.map(|waits| (held.clone(), waits)),
+            patience: patience.map(|waits| (held.clone(), waits)),
         };
         let mut response = asks.request(response).await.map_err(classify)?;
         if held.load(Relaxed) {

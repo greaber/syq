@@ -1835,6 +1835,82 @@ async fn a_request_that_got_a_closed_connection_takes_a_stream() {
     }
 }
 
+/// Requests that wait for a stream and for a connection of the usual pool are sent over one of
+/// them, also if one task sends so many that Tokio makes it pause.
+#[tokio::test]
+async fn requests_that_wait_for_both_are_sent_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const REQUESTS: usize = 600;
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(4));
+    let transport = super::super::over(connect);
+    let pools = transport.small.clone();
+    let client = SharedHttpClient::new(transport);
+    let (over_http1, over_http2) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+    let (http1, http2) = (over_http1.clone(), over_http2.clone());
+    let server = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        loop {
+            let socket = listener.accept().await.unwrap().0;
+            let (acceptor, http1, http2) = (acceptor.clone(), http1.clone(), http2.clone());
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(socket).await.unwrap();
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    let mut server = h2::server::Builder::new();
+                    let server = server.max_concurrent_streams(2).handshake::<_, Bytes>(tls);
+                    let mut server = server.await.unwrap();
+                    while let Some(Ok((_, mut respond))) = server.accept().await {
+                        http2.fetch_add(1, Relaxed);
+                        respond
+                            .send_response(http::Response::new(()), true)
+                            .unwrap();
+                    }
+                    return;
+                }
+                let mut head = Vec::new();
+                while let Ok(byte) = tls.read_u8().await {
+                    head.push(byte);
+                    if head.ends_with(b"\r\n\r\n") {
+                        head.clear();
+                        http1.fetch_add(1, Relaxed);
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        tls.write_all(answer).await.unwrap();
+                        tls.flush().await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    get(&client, &format!("{url}?list-type=2")).await.unwrap();
+    let few = (0..3).map(|_| get(&client, &url));
+    let few = futures_util::future::join_all(few).await;
+    assert!(few.iter().all(Result::is_ok), "{few:?}");
+    let all = (0..REQUESTS).map(|_| async {
+        let response = whole_object(4, get(&client, &url)).await.unwrap();
+        // This gives the stream or the connection back.
+        let body = ByteStream::new(response.into_body());
+        body.collect().await.unwrap();
+    });
+    let all = futures_util::future::join_all(all);
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, all).await.unwrap();
+    let (over_http1, over_http2) = (over_http1.load(Relaxed), over_http2.load(Relaxed));
+    assert_eq!(over_http1 + over_http2, 1 + 3 + REQUESTS);
+    let least = over_http1.min(over_http2);
+    assert!(least > REQUESTS / 20, "{over_http1} {over_http2}");
+    // None of them still counts anywhere.
+    let origins = pools.origins.lock().unwrap();
+    let origin = origins.values().next().unwrap().lock().unwrap();
+    assert_eq!((origin.active, origin.opening), (0, 0));
+    assert!(origin.ready.iter().all(|one| one.busy.load(Relaxed) == 0));
+    server.abort();
+}
+
 /// Whoever wants to know why such a request took so long hears of it also if it is given up.
 #[tokio::test]
 async fn a_request_without_a_stream_has_waited_for_a_port() {
