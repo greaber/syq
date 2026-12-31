@@ -1371,8 +1371,6 @@ enum EarlyConnection {
         patience: Duration,
         files: usize,
         bytes: u64,
-        /// How many of these bytes there are only while no file is replaced.
-        for_new: u64,
     },
     /// The whole plan goes over the control connection.
     Control,
@@ -1388,20 +1386,6 @@ impl EarlyConnection {
             *self = Self::Open;
         }
         outgrown
-    }
-
-    /// The plan has a file that replaces another. Returns whether what is
-    /// planned already has no room then.
-    fn replaces(&mut self) -> bool {
-        let Self::Hold { bytes, for_new, .. } = self else {
-            return false;
-        };
-        let left = bytes.checked_sub(std::mem::take(for_new));
-        *bytes = left.unwrap_or_default();
-        if left.is_none() {
-            *self = Self::Open;
-        }
-        left.is_none()
     }
 }
 
@@ -2098,7 +2082,6 @@ impl Sched {
             };
         }
         let size = job.entry.size;
-        let replaces = job.dst_entry.is_some();
         let (idx, mut inner) = DESTINATION.with_borrow_mut(|dst| {
             job.paths.dst_into(dst);
             let idx = {
@@ -2124,8 +2107,7 @@ impl Sched {
         if size > small_limit {
             self.mark_large_work(&mut inner, small_limit);
         }
-        let outgrew = (replaces && inner.early_connection.replaces())
-            || inner.early_connection.outgrown_by(1, size);
+        let outgrew = inner.early_connection.outgrown_by(1, size);
         if let EarlyConnection::Hold { files, bytes, .. } = &mut inner.early_connection {
             *files -= 1;
             *bytes -= size;
@@ -2572,20 +2554,13 @@ impl Sched {
     }
 
     /// Have workers that wait for file work connect only once planning has
-    /// taken `patience` longer or found more than this, of `bytes` in new files
-    /// alone or `replacing` bytes if some replace others. A plan complete
-    /// before then can do without them (`plan_fits_control`).
-    pub fn hold_early_connections(
-        &self,
-        patience: Duration,
-        files: usize,
-        (bytes, replacing): (u64, u64),
-    ) {
+    /// taken `patience` longer or found more than this. A plan complete before
+    /// then can do without them (`plan_fits_control`).
+    pub fn hold_early_connections(&self, patience: Duration, files: usize, bytes: u64) {
         self.inner.lock().unwrap().early_connection = EarlyConnection::Hold {
             patience,
             files,
             bytes,
-            for_new: bytes - replacing,
         };
     }
 

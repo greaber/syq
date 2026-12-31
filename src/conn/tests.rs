@@ -3916,6 +3916,46 @@ fn overlay_addresses_are_recognized_in_both_families() {
     assert!(!is_overlay_address("gpu01.example.net"));
 }
 
+/// Each write of a connection can take a packet of its own.
+#[test]
+fn held_requests_go_together_once_one_is_waited_for() {
+    #[derive(Clone, Default)]
+    struct Writes(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+    impl Write for Writes {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().push(data.to_vec());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let writes = Writes::default();
+    let count = || writes.0.lock().unwrap().len();
+    let mut conn = connection_replaying(&[Response::Ok, Response::Ok, Response::Ok]);
+    conn.w = FrameWriter::with_preamble_written(Box::new(writes.clone()), false);
+    conn.hold_requests();
+    let began = std::time::Instant::now();
+    conn.send_timing_ok(Request::Shutdown, "first").unwrap();
+    let pending = conn.send_pending(Request::Shutdown).unwrap();
+    // The first has no reply before it is sent.
+    assert_eq!((conn.timed_round_trip(), count()), (None, 0));
+    assert_eq!(conn.released(), None);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let release = std::time::Instant::now();
+    conn.take_reply(pending).unwrap();
+    assert_eq!(count(), 1);
+    assert!(conn.released().is_some_and(|released| released >= release));
+    // That it waited does not count as part of the round trip. These replies were there
+    // before that.
+    let round_trip = conn.timed_round_trip().unwrap();
+    assert!(round_trip < release - began, "{round_trip:?}");
+    // Others go at once again.
+    conn.send(Request::Shutdown).unwrap();
+    assert_eq!(count(), 2);
+    conn.recv().unwrap();
+}
+
 /// A connection whose peer sends these replies and is gone, whatever it is
 /// asked.
 pub(crate) fn connection_replaying(responses: &[Response]) -> RemoteConn {
@@ -5688,6 +5728,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
             remote_congestion_control: None,
             probe: std::thread::spawn(move || Ok(probed)),
             memory: look_up(),
+            over_udp: Default::default(),
             answers_by: std::time::Instant::now(),
             usual_wait,
             _lookup: None,

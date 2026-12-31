@@ -2565,8 +2565,10 @@ fn new_files_are_only_looked_for_where_a_partial_can_be() {
         for (pull, tcp) in [(false, true), (false, false), (true, false)] {
             let asked = if tcp { 2 } else { asked };
             let t = Tmp::new();
+            // More than goes over the control connection.
+            let size = if tcp { 3 << 20 } else { 2 << 20 };
             for (n, name) in ["top", "sub/file"].into_iter().enumerate() {
-                write(&t.path(&format!("src/{name}")), &prng(2 << 20, n as u64));
+                write(&t.path(&format!("src/{name}")), &prng(size, n as u64));
             }
             if let Some(before) = before {
                 fs::create_dir(t.path("dst")).unwrap();

@@ -257,6 +257,42 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
     }
 }
 
+/// Where only TCP gets through, the login that a copy has brings more, as a new
+/// connection starts slowly. One over UDP does not.
+#[test]
+fn small_uploads_use_the_login_unless_udp_gets_through() {
+    for blocked in [false, true] {
+        let t = Tmp::new();
+        for (name, size) in [("large", 5 << 20), ("small", 100 << 10)] {
+            write(&t.path("src/file"), &prng(size, 1));
+            let mut command = command(&t, false);
+            if blocked {
+                command.env("SYQ_TEST_UDP_BLOCKED", "1");
+            }
+            let out = command
+                // The server seems to be far away.
+                .env("SYQ_TEST_SSH_SETUP_MS", "90")
+                .env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")
+                .args(paths(&t, false))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst/file")) == prng(size, 1));
+            let stats = String::from_utf8_lossy(&out.stdout);
+            let on_control = "connections: none (small files sent on the control connection)";
+            assert_eq!(
+                stats.contains(on_control),
+                blocked && name == "small",
+                "{blocked} {name}: {stats}"
+            );
+        }
+        let known = connection_memories(&t);
+        assert!(known
+            .iter()
+            .any(|(_, it)| it["udp_silent"].is_null() != blocked));
+    }
+}
+
 /// A copy that leaves UDP for TCP, or for SSH if TCP was answered too late for syq to
 /// count on it (`run_beside_tcp`).
 fn beside_tcp_or_ssh(t: &Tmp, pull: bool) -> Command {

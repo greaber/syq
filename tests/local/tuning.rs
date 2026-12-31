@@ -1786,8 +1786,8 @@ fn small_push_refusals_and_failures_match_the_engine() {
         assert_eq!(partial_files(&t.path(dir)).len(), 1, "{dir}");
     }
 
-    // The engine goes on in a directory that the offer created, and the copy
-    // still reports that it did.
+    // The copy goes on in a directory that the first request created, and still
+    // reports that it did.
     let missing: Vec<_> = [false, true]
         .into_iter()
         .map(|engine| {
@@ -1829,7 +1829,7 @@ fn small_push_refusals_and_failures_match_the_engine() {
         assert_eq!(records.last().unwrap()["container_created"], true, "{dir}");
     }
 
-    // -vv explains the helper and the route.
+    // -vv explains the helper, the route and why there are no data connections.
     fs::create_dir_all(t.path("verbose")).unwrap();
     let (verbose, _) = push(
         "verbose",
@@ -1841,7 +1841,11 @@ fn small_push_refusals_and_failures_match_the_engine() {
     );
     assert_output_ok(&verbose);
     let report = stderr_of(&verbose);
-    for line in ["  helper: ", "  transport: "] {
+    for line in [
+        "  helper: ",
+        "  transport: ",
+        "small copy: one worker sends the files on the control connection",
+    ] {
         assert!(report.contains(line), "{line} missing from:\n{report}");
     }
 }
@@ -2121,6 +2125,9 @@ fn tuning_history_records_short_copy_and_exports_interactive_timeline() {
     assert!(records
         .iter()
         .any(|r| r["event"]["kind"] == "workers_start"));
+    let ready =
+        |event: &serde_json::Value| event["kind"] == "worker" && event["data"]["state"] == "ready";
+    assert!(records.iter().any(|r| ready(&r["event"])));
     assert_eq!(
         fs::metadata(t.path("history.sqlite")).unwrap().mode() & 0o777,
         0o600

@@ -453,7 +453,7 @@ fn only_a_nice_copy_opens_the_session() {
     assert!(read(&t.path("dst/file")) == data);
 }
 
-/// They go over connections for which it asks how full the line is.
+/// They ask how full the line is, whatever connection they go over.
 #[test]
 fn small_copies_are_nice_too() {
     for (pull, size, slow) in [

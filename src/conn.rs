@@ -225,6 +225,17 @@ pub trait Conn: Send {
         let first = self.recv()?;
         assemble_reply(expected, first, || self.recv())
     }
+    /// Send the next requests together, once one is waited for. TCP sends only ten
+    /// packets before an answer, however small they are.
+    fn hold_requests(&mut self) {}
+    /// Send them now.
+    fn release_requests(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// When that was.
+    fn released(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// Send a request whose reply the caller takes later with `take_reply`.
     /// Replies to requests sent after it are returned as usual. A connection
     /// that cannot defer it answers here.
@@ -742,6 +753,8 @@ struct DeferredReplies {
     /// The round trip of the last timed request whose reply was read, until
     /// taken.
     round_trip: Option<std::time::Duration>,
+    /// When requests that were held last went out (`Conn::hold_requests`).
+    released: Option<std::time::Instant>,
 }
 
 impl DeferredReplies {
@@ -1523,6 +1536,7 @@ impl RemoteConn {
         time: std::time::Duration,
     ) -> Result<Option<(Response, std::time::Instant)>> {
         use std::sync::mpsc::RecvTimeoutError;
+        self.release_requests()?;
         let rx = self.rx.as_ref().expect("reader receiver present");
         // macOS can let such a short wait take several times as long, but no pause. So look every
         // now and then.
@@ -1831,6 +1845,7 @@ impl RemoteConn {
     /// The next reply, if it has arrived, without waiting for it.
     fn try_receive_next_response(&mut self) -> Result<Option<ReceivedResponse>> {
         anyhow::ensure!(self.write_stream.is_none(), "streaming writes are active");
+        self.release_requests()?;
         use std::sync::mpsc::TryRecvError;
         let response = self
             .rx
@@ -1849,6 +1864,7 @@ impl RemoteConn {
 
     fn receive_next_response(&mut self) -> Result<ReceivedResponse> {
         anyhow::ensure!(self.write_stream.is_none(), "streaming writes are active");
+        self.release_requests()?;
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(false));
         // A login under way gets the time `WorkerSetups` gives it.
         let stop = self
@@ -2091,6 +2107,9 @@ impl Conn for RemoteConn {
         self.deferred.round_trip.take()
     }
     fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        if self.w.holds() {
+            return self.deferred.round_trip;
+        }
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
@@ -2127,6 +2146,27 @@ impl Conn for RemoteConn {
             }
         }
         self.deferred.round_trip
+    }
+    fn hold_requests(&mut self) {
+        self.w.hold();
+    }
+    fn release_requests(&mut self) -> Result<()> {
+        match self.w.release() {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => return Err(self.io_err(error.into())),
+        }
+        let now = std::time::Instant::now();
+        for deferred in &mut self.deferred.pending {
+            if let Deferred::Ok { timed, .. } = deferred {
+                *timed = timed.map(|_| now);
+            }
+        }
+        self.deferred.released = Some(now);
+        Ok(())
+    }
+    fn released(&self) -> Option<std::time::Instant> {
+        self.deferred.released
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);
@@ -3263,6 +3303,7 @@ pub(crate) struct PendingTcpSetup {
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
     /// Told what the probes found.
     memory: Memory,
+    over_udp: std::sync::Arc<AtomicBool>,
     /// How long they would wait if it knew nothing.
     usual_wait: std::time::Duration,
     /// When an answer has usually come.
@@ -3304,6 +3345,12 @@ impl PendingTcpSetup {
         self.memory.is_port_blocked()
     }
 
+    /// Whether data is likely to go over UDP to a server that is far enough away: as far
+    /// as earlier copies tell, and then the probes.
+    pub(crate) fn over_udp(&self) -> std::sync::Arc<AtomicBool> {
+        self.over_udp.clone()
+    }
+
     /// Wait until `finish_tcp_setup` would not, but no longer than an answer usually
     /// takes.
     pub(crate) fn await_soon(&self) {
@@ -3327,8 +3374,11 @@ impl PendingTcpSetup {
         let Ok(Ok(routes)) = self.probe.join() else {
             return;
         };
-        if routes.udp.as_ref().is_some_and(UdpRoute::is_untested) {
-            return;
+        if let Some(udp) = &routes.udp {
+            if udp.is_untested() {
+                return;
+            }
+            udp.remember_answer();
         }
         if routes.udp.is_some()
             || routes
@@ -3355,6 +3405,11 @@ pub(crate) struct ProbedRoutes {
     /// It was not, since something else was faster lately.
     pub(crate) slow_udp: bool,
     pub(crate) udp: Option<UdpRoute>,
+}
+
+fn is_over_udp(found: &Result<ProbedRoutes>) -> bool {
+    let udp = found.as_ref().ok().and_then(|routes| routes.udp.as_ref());
+    udp.is_some_and(UdpRoute::works)
 }
 
 /// The longest route probes wait for an address to accept a connection.
@@ -5107,6 +5162,7 @@ impl RemoteSpec {
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
+        let sent = ctl.released().map_or(sent, |released| released.max(sent));
         let round_trip = arrived.saturating_duration_since(sent);
         // Its reply follows at once, whatever this one says.
         let udp = match udp {
@@ -5133,6 +5189,9 @@ impl RemoteSpec {
             Memory::of_server(&self.host, self.port, ports, addresses, client)
         };
         let udp = udp.map(|udp| udp.remembering(&memory));
+        let may_get_through = udp.as_ref().is_some_and(|udp| udp.may_get_through());
+        let over_udp = std::sync::Arc::new(AtomicBool::new(may_get_through));
+        let found = over_udp.clone();
         let usual_wait = self.route_probe_wait(Some(round_trip));
         let wait = memory.wait_for_port(Some(round_trip), usual_wait);
         // A shorter wait has no time for that.
@@ -5182,6 +5241,7 @@ impl RemoteSpec {
                     candidates.and_then(|found| probe_candidates(found, probed, wait, again, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
+                found.store(is_over_udp(&result), Ordering::Relaxed);
                 result
             })
             .map_err(crate::resources::allocation_error)
@@ -5196,6 +5256,7 @@ impl RemoteSpec {
             remote_congestion_control,
             probe,
             memory,
+            over_udp,
             usual_wait,
             answers_by: std::time::Instant::now() + memory::answer_time(round_trip),
             _lookup: Some(lookup),
@@ -5294,6 +5355,7 @@ impl RemoteSpec {
             remote_congestion_control,
             probe,
             memory,
+            over_udp: _,
             usual_wait,
             answers_by: _,
             _lookup,

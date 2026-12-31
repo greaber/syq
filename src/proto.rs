@@ -3626,6 +3626,8 @@ pub(crate) struct FrameWriter<W: Write> {
     compression: crate::compression::Compressor,
     /// The peer has heard that it is far away.
     told_far: bool,
+    /// Messages wait in the buffer until `release`.
+    holds: bool,
 }
 
 impl<W: Write> FrameWriter<W> {
@@ -3648,6 +3650,32 @@ impl<W: Write> FrameWriter<W> {
             admission,
             compression: crate::compression::Compressor::new(),
             told_far: false,
+            holds: false,
+        }
+    }
+
+    /// Send the next messages together, once `release` asks for that.
+    pub(crate) fn hold(&mut self) {
+        self.holds = true;
+    }
+
+    pub(crate) fn holds(&self) -> bool {
+        self.holds
+    }
+
+    /// Returns whether there were any.
+    pub(crate) fn release(&mut self) -> io::Result<bool> {
+        let held = std::mem::take(&mut self.holds) && !self.w.buffer().is_empty();
+        if held {
+            self.w.flush()?;
+        }
+        Ok(held)
+    }
+
+    fn end_message(&mut self) -> io::Result<()> {
+        match self.holds {
+            true => Ok(()),
+            false => self.w.flush(),
         }
     }
 
@@ -3678,6 +3706,7 @@ impl<W: Write> FrameWriter<W> {
             admission: Vec::new(),
             compression: crate::compression::Compressor::new(),
             told_far: false,
+            holds: false,
         }
     }
 
@@ -3749,7 +3778,7 @@ impl<W: Write> FrameWriter<W> {
                     io::Error::new(io::ErrorKind::InvalidData, serialization_error)
                 })
             })?;
-            return self.w.flush();
+            return self.end_message();
         }
         self.compression.set_content(msg.content());
         let payload = Self::serialize(msg)?;
@@ -3841,7 +3870,7 @@ impl<W: Write> FrameWriter<W> {
             drop(payload);
             self.w.write_all(self.compression.output(len))?;
         }
-        self.w.flush()?;
+        self.end_message()?;
         let before = self.compression.name();
         if let Some(start) = start {
             self.compression.observe_write(len + 5, start.elapsed());

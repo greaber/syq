@@ -347,7 +347,7 @@ impl Progress {
         self.begin_transfer_at(Instant::now());
     }
 
-    fn begin_transfer_at(&self, start: Instant) {
+    pub(crate) fn begin_transfer_at(&self, start: Instant) {
         let mut term = self.term.lock().unwrap();
         if self.transfer_start.get().is_none() {
             let _ = self.transfer_start.set(start);
@@ -414,12 +414,8 @@ impl Progress {
         &self,
         entries: impl Iterator<Item = &'a crate::proto::Entry>,
     ) {
-        if self.tuning_history.get().is_some() {
-            self.tuning_destination_devices
-                .lock()
-                .unwrap()
-                .extend(entries.map(|entry| entry.dev));
-        }
+        let mut devices = self.tuning_destination_devices.lock().unwrap();
+        devices.extend(entries.map(|entry| entry.dev));
     }
 
     pub fn set_results(&self, writer: Arc<crate::results::ResultsWriter>) {
