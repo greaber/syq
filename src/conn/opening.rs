@@ -195,7 +195,7 @@ impl Endpoint {
             Unopened::Tcp { turn, .. } => Ok(Some(turn)),
             Unopened::Udp => {
                 let udp = info.udp.iter();
-                udp.for_each(|udp| udp.connection_failed(&error));
+                udp.for_each(|udp| udp.opening_failed(&error));
                 Ok(None)
             }
         }

@@ -239,7 +239,10 @@ data off UDP.
 For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
-loopback when the server's SSH address is your own machine.
+loopback when the server's SSH address is your own machine. If data reached
+one of these addresses over UDP within the last day, the next copy
+[sends its encrypted data there](tuning.md#remembered-connections) without
+waiting for an answer first.
 
 To get UDP through a firewall, syq on the server can send a byte toward
 ports the client requests at the IP address its SSH login comes from.

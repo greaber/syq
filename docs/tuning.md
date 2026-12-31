@@ -295,6 +295,10 @@ a server, so that the next ones needn't find it out again:
 - that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
   day. Copies then wait less for it
 - that the port did answer, for 30 days
+- which of the server's addresses data went to over UDP, for a day. The next copy
+  sends its data there at once, without a round trip to ask whether UDP gets
+  through. If it no longer does, that copy takes TCP or SSH instead, which can
+  cost it a second or two, and the one after it asks again
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
 - how fast data went over UDP each way, for an hour. If a round trip still
@@ -309,7 +313,7 @@ starts afresh there. Through a jump host, all your networks look the same. Where
 your address changes often, each new one starts afresh, except IPv6 addresses of
 the same `/64` network.
 
-The files hold no names or addresses. `syq tuning-cache clear` deletes them along
+The files hold no names or addresses, only digits that syq computes from them. `syq tuning-cache clear` deletes them along
 with the history, and an empty `SYQ_TUNING_CACHE` turns both off. What the
 machines on an explicit path remember of their links stays on those machines.
 

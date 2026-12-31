@@ -30,7 +30,7 @@ mod stream;
 
 pub use connection::Counters;
 pub use probe::{Probes, Route};
-pub use rate::Speed;
+pub use rate::{takes_as_long, Speed};
 pub use stream::{Reader, Report, Stream, Writer};
 
 use packet::Side;
@@ -133,6 +133,11 @@ impl Client {
             mailbox,
             speedometer,
         })
+    }
+
+    /// Whether the server has answered on any connection.
+    pub fn is_answered(&self) -> bool {
+        self.speedometer.is_answered()
     }
 
     /// For a later client.
