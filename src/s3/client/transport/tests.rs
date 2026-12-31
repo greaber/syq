@@ -573,21 +573,25 @@ async fn requests_connect_once_there_are_ports() {
     }
 }
 
-/// What a request waited for a port says nothing about how far away the service is.
+/// The time that a request took that had to wait for a port says nothing about how far away
+/// the service is. Nor does that time count for the connection.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_response_tells_how_long_its_request_waited_for_a_port() {
+async fn a_response_tells_whether_its_request_had_to_wait_for_a_port() {
     let (url, _) = slow_service();
-    let (client, ports) = with_ports(0, None);
+    let ahead = Arc::<Ahead>::default();
+    let mut connect = Connect::new(ahead.clone(), None, false);
+    let ports = Arc::new(ports::Ports::with_room(0));
+    connect.tcp.ports = ports.clone();
+    let client = SharedHttpClient::new(over(connect));
     let more = async {
         tokio::time::sleep(Duration::from_millis(400)).await;
         ports.set_room(1);
     };
-    let began = Instant::now();
     let (response, ()) = tokio::join!(get(&client, &url), more);
-    let PortWait(waited) = *response.unwrap().extension().unwrap();
-    assert!((Duration::from_millis(300)..began.elapsed()).contains(&waited));
-    let PortWait(waited) = *get(&client, &url).await.unwrap().extension().unwrap();
-    assert!(waited < Duration::from_millis(300), "{waited:?}");
+    assert!(response.unwrap().extension::<Held>().is_some());
+    assert!(ahead.round().unwrap() < Duration::from_millis(300));
+    let response = get(&client, &url).await.unwrap();
+    assert!(response.extension::<Held>().is_none());
 }
 
 /// The wait for a port has one end for all requests, and later ones do not begin another.
@@ -605,6 +609,65 @@ async fn requests_do_not_wait_for_a_port_forever() {
     assert!(all.iter().all(ends), "{:?}", all.iter().max());
     let again = began.elapsed();
     assert!(fail().await - again < Duration::from_secs(1));
+}
+
+/// A shortage that nobody has noticed for a while has no part in the next one, nor does a
+/// connection that has got a port only after a later one failed.
+#[tokio::test(start_paused = true)]
+async fn each_shortage_has_a_wait_of_its_own() {
+    let to: http::Uri = "http://storage.example/".parse().unwrap();
+    let ports = ports::Ports::default();
+    let connect = async |patience: bool, after: Duration, port: bool| {
+        let capture = capture_connection(&mut http::Request::new(()));
+        let patience = patience.then(|| ports::Patience::new(capture, Arc::default()));
+        let connect = || async {
+            tokio::time::sleep(after).await;
+            let error = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+            port.then_some(()).ok_or(error)
+        };
+        let began = Instant::now();
+        let connected = ports.connect(&to, patience.as_ref(), || async { true }, connect);
+        (connected.await.is_ok(), began.elapsed())
+    };
+    const NOW: Duration = Duration::ZERO;
+    let whole = |(ok, took): (bool, Duration)| !ok && took >= ports::LONGEST;
+    assert!(whole(connect(true, NOW, false).await));
+    assert!(!whole(connect(true, NOW, false).await));
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert!(whole(connect(true, NOW, false).await));
+
+    // Two look at the same time. The first to get a port ends the shortage, and another one
+    // begins before the second gets its own.
+    let slow = |after| connect(false, Duration::from_millis(after), true);
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!connect(false, NOW, false).await.0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // It has not ended, so only one at a time looks.
+        assert!(!connect(false, NOW, false).await.0);
+        assert!(!connect(false, NOW, true).await.0);
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        slow(450).await
+    };
+    let (first, second, ()) = tokio::join!(slow(300), second, next);
+    assert!(first.0 && second.0);
+}
+
+/// A machine without IPv6 gets to know why it cannot connect over IPv4.
+#[test]
+fn only_addresses_with_a_route_count_if_there_are_any() {
+    use std::net::IpAddr;
+    let all: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
+        .map(|ip| ip.parse().unwrap())
+        .into();
+    let some = |has_route: fn(IpAddr) -> bool| ports::reachable(all.clone(), has_route);
+    assert_eq!(some(|ip| ip.is_ipv4()), [all[1], all[3]]);
+    assert_eq!(some(|_| true), all);
+    assert_eq!(some(|_| false), all);
+    assert!(ports::has_route("127.0.0.1".parse().unwrap()));
 }
 
 /// If the name of the service cannot be looked up for a moment, that says nothing about ports,
@@ -626,7 +689,7 @@ async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
     };
     let capture = || capture_connection(&mut http::Request::new(()));
     loop {
-        let patience = ports::Patience::new(capture(), Default::default());
+        let patience = ports::Patience::new(capture(), Arc::default());
         let reaches = async || true;
         let error = ports.connect(&to, Some(&patience), &reaches, connect).await;
         if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {

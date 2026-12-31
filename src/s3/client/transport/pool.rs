@@ -6,7 +6,7 @@ use super::{ports, BoxError, CaptureConnection};
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicIsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
         Arc,
     },
     time::Duration,
@@ -45,9 +45,8 @@ pub(super) struct Asks {
     pub wait: Option<Wait>,
     /// Tells which one it got.
     pub capture: CaptureConnection,
-    /// If there is no port for one, it waits, and this tells how long. Without it, the
-    /// request fails.
-    pub waited: Option<ports::Waited>,
+    /// If there is no port for one, it waits, and sets this. Without it, the request fails.
+    pub held: Option<Arc<AtomicBool>>,
 }
 impl Asks {
     pub async fn request<F: Future>(self, response: F) -> F::Output {
@@ -57,7 +56,7 @@ impl Asks {
 /// How the request that asks for a connection waits for a port.
 pub(super) fn patience() -> Option<ports::Patience> {
     let asks = REQUEST.try_with(Clone::clone).ok()?;
-    Some(ports::Patience::new(asks.capture, asks.waited?))
+    Some(ports::Patience::new(asks.capture, asks.held?))
 }
 pub(super) fn took_another() -> BoxError {
     std::io::Error::other("request took a pooled connection").into()
@@ -169,7 +168,7 @@ mod tests {
                 let asks = Asks {
                     wait: Some(openings.clone()),
                     capture: capture.clone(),
-                    waited: None,
+                    held: None,
                 };
                 asks.request(connection)
             };

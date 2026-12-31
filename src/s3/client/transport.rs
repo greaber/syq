@@ -40,7 +40,10 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, OnceLock, Weak,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -55,7 +58,7 @@ use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
-pub(super) use ports::PortWait;
+pub(super) use ports::Held;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -281,16 +284,16 @@ fn http1(
     }
     let response = pool.request(request);
     HttpConnectorFuture::new(async move {
-        let waited = ports::Waited::default();
+        let held = Arc::<AtomicBool>::default();
         let asks = pool::Asks {
             wait: reuse,
             capture: connection,
-            waited: patience.then(|| waited.clone()),
+            held: patience.then(|| held.clone()),
         };
         let mut response = asks.request(response).await.map_err(classify)?;
-        response
-            .extensions_mut()
-            .insert(ports::PortWait(waited.total()));
+        if held.load(Relaxed) {
+            response.extensions_mut().insert(Held);
+        }
         // Its connection is free once the task that runs it has noticed. The next
         // request would open another one before that.
         if response.body().is_end_stream() {
@@ -546,7 +549,15 @@ impl Service<http::Uri> for Tcp {
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let (began, looked_up) = (Instant::now(), LookedUp::default());
-        let names = Names(self.names.clone(), looked_up.clone());
+        // The connector tries the addresses of one family after those of the other, and reports
+        // only what came of the last. If that is an error of this machine, another may be the
+        // reason. Then only those count that this machine can reach.
+        let reachable = Arc::<AtomicBool>::default();
+        let names = Names {
+            dns: self.names.clone(),
+            looked_up: looked_up.clone(),
+            reachable: reachable.clone(),
+        };
         let dns = self.names.clone();
         let mut connector = TcpConnector::new_with_resolver(names);
         connector.set_nodelay(true);
@@ -564,9 +575,26 @@ impl Service<http::Uri> for Tcp {
             }
             let reaches = || {
                 let (dns, host) = (dns.clone(), uri.host().unwrap_or_default().to_owned());
-                async move { dns.reaches(&host).await }
+                async move {
+                    match host.trim_matches(['[', ']']).parse() {
+                        Ok(address) => ports::has_route(address),
+                        Err(_) => (dns.resolve_dns(&host).await)
+                            .is_ok_and(|found| found.into_iter().any(ports::has_route)),
+                    }
+                }
             };
-            let connect = || connector.call(uri.clone());
+            let connect = || {
+                let (first, mut connector) = (connector.call(uri.clone()), connector.clone());
+                let (uri, reachable) = (uri.clone(), reachable.clone());
+                async move {
+                    match first.await {
+                        Err(error) if ports::is_ours(&error) && !reachable.swap(true, Relaxed) => {
+                            connector.call(uri).await
+                        }
+                        connected => connected,
+                    }
+                }
+            };
             let stream = ports
                 .connect(&uri, patience.as_ref(), reaches, connect)
                 .await?;
@@ -579,7 +607,7 @@ impl Service<http::Uri> for Tcp {
             }
             if let Some(ahead) = ahead.upgrade() {
                 let began = looked_up.get().copied().unwrap_or(began);
-                let waited = patience.map_or(Duration::ZERO, |patience| patience.waited.total());
+                let waited = patience.map_or(Duration::ZERO, |patience| patience.waited());
                 ahead.connected(&uri, began.elapsed().saturating_sub(waited));
             }
             Ok(stream)
@@ -589,7 +617,12 @@ impl Service<http::Uri> for Tcp {
 
 /// Looks up the names of services.
 #[derive(Clone, Debug)]
-struct Names(CoalescingDns, LookedUp);
+struct Names {
+    dns: CoalescingDns,
+    looked_up: LookedUp,
+    /// Leave out the addresses that this machine cannot reach, unless it can reach none.
+    reachable: Arc<AtomicBool>,
+}
 impl Service<Name> for Names {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = BoxError;
@@ -598,9 +631,13 @@ impl Service<Name> for Names {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, name: Name) -> Self::Future {
-        let (dns, looked_up) = (self.0.clone(), self.1.clone());
+        let (dns, looked_up) = (self.dns.clone(), self.looked_up.clone());
+        let reachable = self.reachable.load(Relaxed);
         Box::pin(async move {
-            let found = dns.resolve_dns(name.as_str()).await?;
+            let mut found = dns.resolve_dns(name.as_str()).await?;
+            if reachable {
+                found = ports::reachable(found, ports::has_route);
+            }
             let _ = looked_up.set(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));

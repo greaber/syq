@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     error::Error,
     future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
@@ -35,44 +36,40 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// After that, connections that are in use have them all, and requests fail as they do for
 /// other reasons.
 pub(super) const LONGEST: Duration = Duration::from_secs(90);
+/// If nobody has looked for a port for so long, the shortage may have ended long ago. The next
+/// one to find none begins another wait. Requests that failed are tried again sooner than this.
+const FORGOTTEN: Duration = Duration::from_secs(30);
 
-/// How long a request has waited for a port, and since when it does now.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Waited(Arc<Mutex<(Duration, Option<Instant>)>>);
-impl Waited {
-    pub fn total(&self) -> Duration {
-        let (before, since) = *self.0.lock().unwrap();
-        before + since.map_or(Duration::ZERO, |since| since.elapsed())
-    }
-    fn begin(&self) {
-        self.0.lock().unwrap().1 = Some(Instant::now());
-    }
-    fn end(&self) {
-        let (before, since) = &mut *self.0.lock().unwrap();
-        *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
-    }
-}
-/// How long the request waited for a port. That says nothing about the service.
+/// With a response: its request had to wait for a port or for the connection of another. So
+/// the time that it took says nothing about the service.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::s3) struct PortWait(pub Duration);
+pub(in crate::s3) struct Held;
 
-/// How a request waits for a port: until it has taken a connection from the pool, which
-/// leaves the one that is being opened for it in the background.
+/// How the connection for a request waits for a port: until the request has taken one from
+/// the pool, which leaves this one in the background.
 #[derive(Clone, Debug)]
 pub(super) struct Patience {
-    pub waited: Waited,
+    /// How long this connection has waited, and since when it does now.
+    waited: Arc<Mutex<(Duration, Option<Instant>)>>,
+    /// Set once the request had to wait.
+    held: Arc<AtomicBool>,
     /// Tells which connection the request got. Hyper can try again after one from the pool
     /// failed before anything was sent. This then describes the previous attempt, and tells
     /// nothing.
     capture: Option<CaptureConnection>,
 }
 impl Patience {
-    pub fn new(capture: CaptureConnection, waited: Waited) -> Self {
+    pub fn new(capture: CaptureConnection, held: Arc<AtomicBool>) -> Self {
         let before = capture.connection_metadata().is_some();
         Self {
-            waited,
+            waited: Arc::default(),
+            held,
             capture: (!before).then_some(capture),
         }
+    }
+    pub fn waited(&self) -> Duration {
+        let (before, since) = *self.waited.lock().unwrap();
+        before + since.map_or(Duration::ZERO, |since| since.elapsed())
     }
     /// Ends once the request has taken a connection from the pool.
     async fn taken(&self) {
@@ -91,7 +88,7 @@ pub(super) async fn within_time<T>(
     connect: impl Future<Output = T>,
 ) -> Result<T, ConnectTimedOut> {
     let end = Instant::now() + CONNECT_TIMEOUT;
-    let end = || end + patience.map_or(Duration::ZERO, |patience| patience.waited.total());
+    let end = || end + patience.map_or(Duration::ZERO, Patience::waited);
     tokio::pin!(connect);
     loop {
         tokio::select! {
@@ -117,18 +114,22 @@ pub(super) struct Ports {
 }
 #[derive(Debug, Default)]
 struct Towards {
-    shortage: Mutex<Option<Shortage>>,
+    state: Mutex<State>,
     /// The first in line looks, and the others wait for that.
     line: tokio::sync::Mutex<()>,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
+struct State {
+    shortage: Option<Shortage>,
+    /// How many connections have got no port so far.
+    failed: u64,
+}
+#[derive(Clone, Copy, Debug)]
 struct Shortage {
     /// When it began, or a request last got the connection of another.
     since: Instant,
     /// When it is worth it to look for a port again.
     look: Instant,
-    /// How many connections have got none.
-    failed: u64,
 }
 
 fn none_free() -> BoxError {
@@ -141,6 +142,42 @@ pub(super) fn is_shortage(error: &(dyn Error + 'static)) -> bool {
         let ipv6 = cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EAGAIN);
         ipv6 || error.kind() == std::io::ErrorKind::AddrNotAvailable
     })
+}
+
+/// Whether a TCP connection failed before it left this machine.
+pub(super) fn is_ours(error: &(dyn Error + 'static)) -> bool {
+    is_shortage(error) || super::source::<std::io::Error>(error).is_some_and(lacks_route)
+}
+fn lacks_route(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
+    let kinds = [AddrNotAvailable, HostUnreachable, NetworkUnreachable];
+    kinds.contains(&error.kind()) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+/// Whether this machine has an address and a route to reach this one. UDP has ports of its own,
+/// so a lack of those for TCP does not matter. This sends nothing. Other errors, as from a
+/// firewall for UDP, say nothing about TCP.
+pub(super) fn has_route(address: IpAddr) -> bool {
+    let any = match address {
+        IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::from(Ipv6Addr::UNSPECIFIED),
+    };
+    let connected = UdpSocket::bind((any, 0)).and_then(|socket| socket.connect((address, 443)));
+    !connected.is_err_and(|error| lacks_route(&error))
+}
+/// Those of the `addresses` that this machine has a route to, or all if it has none.
+pub(super) fn reachable(
+    mut addresses: Vec<IpAddr>,
+    has_route: impl Fn(IpAddr) -> bool,
+) -> Vec<IpAddr> {
+    let routes: Vec<_> = addresses
+        .iter()
+        .map(|address| has_route(*address))
+        .collect();
+    if routes.contains(&true) {
+        let mut routes = routes.into_iter();
+        addresses.retain(|_| routes.next().unwrap());
+    }
+    addresses
 }
 
 impl Ports {
@@ -170,14 +207,7 @@ impl Ports {
             }
         };
         loop {
-            let looks = match &mut *towards.shortage.lock().unwrap() {
-                Some(shortage) if Instant::now() < shortage.look => Err(none_free()),
-                Some(shortage) => {
-                    shortage.look = Instant::now() + PAUSE;
-                    Ok(Some(shortage.failed))
-                }
-                None => Ok(None),
-            };
+            let looks = towards.looks();
             let error = match looks {
                 Err(error) => error,
                 Ok(looks) => {
@@ -241,34 +271,53 @@ impl Ports {
 }
 
 impl Towards {
-    fn failed(&self) {
-        let now = Instant::now();
-        let mut shortage = self.shortage.lock().unwrap();
-        let shortage = shortage.get_or_insert(Shortage {
-            since: now,
-            look: now,
-            failed: 0,
-        });
+    /// A connection is about to look for a port. Fails if there was none a moment ago. During
+    /// a shortage, returns how many have failed before it.
+    fn looks(&self) -> Result<Option<u64>, BoxError> {
+        let mut state = self.state.lock().unwrap();
+        let (now, failed) = (Instant::now(), state.failed);
+        let Some(shortage) = &mut state.shortage else {
+            return Ok(None);
+        };
+        if now < shortage.look {
+            return Err(none_free());
+        }
+        if now > shortage.look + FORGOTTEN {
+            shortage.since = now;
+        }
         shortage.look = now + PAUSE;
-        shortage.failed += 1;
+        Ok(Some(failed))
+    }
+    fn failed(&self) {
+        let (now, mut state) = (Instant::now(), self.state.lock().unwrap());
+        state.failed += 1;
+        let since = state.shortage.map_or(now, |shortage| shortage.since);
+        let look = now + PAUSE;
+        state.shortage = Some(Shortage { since, look });
     }
     /// A connection has got a port, which it looked for after so many had `failed`. One
     /// that others failed after says nothing about now.
     fn found(&self, failed: Option<u64>) {
-        let mut shortage = self.shortage.lock().unwrap();
-        if failed.is_some() && shortage.as_ref().map(|shortage| shortage.failed) == failed {
-            *shortage = None;
+        if let Some(failed) = failed {
+            let mut state = self.state.lock().unwrap();
+            if state.failed == failed {
+                state.shortage = None;
+            }
         }
+    }
+    fn shortage(&self) -> Option<Shortage> {
+        self.state.lock().unwrap().shortage
     }
 
     /// Wait until it is worth it to look for a port again. Returns whether it is, or an
     /// error if the request got something else.
     async fn wait(&self, patience: &Patience) -> Result<bool, BoxError> {
-        patience.waited.begin();
+        patience.held.store(true, Relaxed);
+        patience.waited.lock().unwrap().1 = Some(Instant::now());
         let turn = async {
             let _first = self.line.lock().await;
             loop {
-                let look = self.shortage.lock().unwrap().as_ref().map(|now| now.look);
+                let look = self.shortage().map(|now| now.look);
                 match look.filter(|look| *look > Instant::now()) {
                     Some(look) => tokio::time::sleep_until(look).await,
                     None => break,
@@ -277,7 +326,7 @@ impl Towards {
         };
         let too_long = async {
             loop {
-                let since = self.shortage.lock().unwrap().as_ref().map(|now| now.since);
+                let since = self.shortage().map(|now| now.since);
                 match since.map(|since| since + LONGEST) {
                     Some(end) if end <= Instant::now() => break,
                     Some(end) => tokio::time::sleep_until(end).await,
@@ -289,7 +338,7 @@ impl Towards {
         let waited = tokio::select! {
             biased;
             () = patience.taken() => {
-                if let Some(shortage) = &mut *self.shortage.lock().unwrap() {
+                if let Some(shortage) = &mut self.state.lock().unwrap().shortage {
                     shortage.since = Instant::now();
                 }
                 Err(super::pool::took_another())
@@ -297,7 +346,8 @@ impl Towards {
             () = too_long => Ok(false),
             () = turn => Ok(true),
         };
-        patience.waited.end();
+        let (before, since) = &mut *patience.waited.lock().unwrap();
+        *before += since.take().map_or(Duration::ZERO, |since| since.elapsed());
         waited
     }
 }

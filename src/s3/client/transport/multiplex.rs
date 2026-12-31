@@ -534,7 +534,7 @@ impl Turn {
     /// a connection for HTTP/1.1 back.
     fn is_alone(&self) -> bool {
         let state = self.origin.lock().unwrap();
-        state.http1 || state.ready.is_empty()
+        state.http1 || (state.ready.iter()).all(|socket| socket.retired.load(Relaxed))
     }
 
     pub(super) async fn send(
