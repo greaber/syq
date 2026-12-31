@@ -80,4 +80,14 @@ with tempfile.TemporaryDirectory(prefix="syq-release-cache-") as tmp:
     shutil.copyfile(ROOT / "Cargo.lock", tree / "Cargo.lock")
     manifest.write_text(manifest.read_text().replace('opt-level = 3', 'opt-level = 2'))
     assert output(tree, "release-deps") != deps, "optimization edit reused dependencies"
+
+    # Only the Linux x86-64 build uses the recorded execution counts.
+    # This fixture evaluates derivations without building the synthetic file.
+    shutil.copyfile(ROOT / "Cargo.toml", manifest)
+    caches = "systems: builtins.mapAttrs (_: packages: packages.release-deps.outPath) systems"
+    before = output(tree, "packages", caches)
+    (tree / "nix/linux-x86_64.txt.zst").write_bytes(b"changed profile")
+    after = output(tree, "packages", caches)
+    changed = {system for system in before if before[system] != after[system]}
+    assert changed == {"x86_64-linux"}, changed
     print("Release cache preserves source/version reuse and invalidates dependency/profile changes.")

@@ -20,6 +20,16 @@
           pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
           lib = pkgs.lib;
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          # See scripts/prepare-release-profile.py for the synthetic workload.
+          # Rebuild it with the same LLVM version as the selected Rust toolchain.
+          profile = let
+            rust = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+            tools = pkgs.rust-bin.stable.${rust}.llvm-tools-preview;
+            target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+          in pkgs.runCommand "syq-counters.profdata" { } ''
+            ${pkgs.zstd}/bin/zstd -q -dc ${./nix/linux-x86_64.txt.zst} > input.txt
+            ${tools}/lib/rustlib/${target}/bin/llvm-profdata merge --num-threads=1 input.txt -o "$out"
+          '';
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           syqVersion =
@@ -39,10 +49,18 @@
           '';
           # Keep Cargo's flags stable across Nix sandbox directories. Apply
           # path normalization inside wrappers so cached dependencies stay fresh.
-          rustcWrapper = pkgs.writeShellScript "syq-release-rustc" ''
+          # Use counts only for dependencies. Changing the workspace version
+          # can change the function names LLVM uses to look up those counts.
+          rustcWrapper = pkgs.writeShellScript "syq-release-rustc"
+            ((lib.optionalString (system == "x86_64-linux") ''
+              case "$CARGO_PKG_NAME" in
+                ""|syq|syq-*) ;;
+                *) set -- "$@" -Cprofile-use=${profile} ;;
+              esac
+            '') + ''
             exec "$@" --remap-path-prefix="$NIX_BUILD_TOP"=/build \
               ${lib.optionalString pkgs.stdenv.isDarwin ''-C link-arg=-Wl,-oso_prefix,"$NIX_BUILD_TOP/"''}
-          '';
+          '');
           cWrapper = compiler: pkgs.writeShellScript "syq-release-${compiler}" ''
             exec ${pkgs.stdenv.cc}/bin/${compiler} \
               -ffile-prefix-map="$NIX_BUILD_TOP"=/build "$@"
