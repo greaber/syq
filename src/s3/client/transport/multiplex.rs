@@ -530,8 +530,8 @@ impl Turn {
     }
 
     /// Whether no other connection has streams. If one has, but all are in use, the
-    /// request is better off to try again soon than to wait for a port, as nobody gives
-    /// a connection for HTTP/1.1 back.
+    /// request is better off to try again soon than to wait for a port, as there are
+    /// hardly any connections for HTTP/1.1 that others could give back.
     fn is_alone(&self) -> bool {
         let state = self.origin.lock().unwrap();
         state.http1 || (state.ready.iter()).all(|socket| socket.retired.load(Relaxed))

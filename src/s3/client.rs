@@ -188,10 +188,11 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. One that had to wait for a local port tells nothing. Each is one small exchange, unlike data requests, whose duration
-/// follows their bodies. Only an answer about the object or listing counts:
-/// errors and throttling describe the service, and a redirect comes from a
-/// region that does not hold the bucket.
+/// signature. One that had to wait for a local port tells nothing. Each is one
+/// small exchange, unlike data requests, whose duration follows their bodies.
+/// Only an answer about the object or listing counts: errors and throttling
+/// describe the service, and a redirect comes from a region that does not hold
+/// the bucket.
 #[derive(Debug)]
 struct ControlLatency {
     samples: std::sync::Arc<super::tuning::ControlSamples>,

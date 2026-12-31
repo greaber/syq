@@ -29,7 +29,7 @@ use std::{
 use tokio::time::Instant;
 
 /// How often one of the requests that wait looks whether there is a port. The kernel
-/// takes about a millisecond of processor time to find out that there is none.
+/// takes from one to twenty milliseconds of processor time to find out that there is none.
 const PAUSE: Duration = Duration::from_millis(100);
 /// How long requests wait while there is no port and no connection becomes free either.
 /// This is longer than any system that syq runs on keeps the port of a closed connection.
