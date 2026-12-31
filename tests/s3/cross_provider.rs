@@ -1115,10 +1115,12 @@ fn serve_store(
                 let error = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply(&mut socket, 400, &[], error, false);
             }
-            let must_be_new = headers
-                .get("cf-copy-destination-if-none-match")
-                .is_some_and(|v| v == "*")
-                && service.ends_with(".cloudflarestorage.com");
+            let condition = match service.ends_with(".cloudflarestorage.com") {
+                true => "cf-copy-destination-if-none-match",
+                false => "if-none-match",
+            };
+            let must_be_new = headers.get(condition).is_some_and(|v| v == "*");
+            let must_be_new = must_be_new && conditional && !service.ends_with(".googleapis.com");
             let mut state = state.lock().unwrap();
             let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
             let Some(mut copy) = state

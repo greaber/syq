@@ -484,6 +484,7 @@ impl Engine {
         job: &mut Download,
         listed: Listed,
     ) -> Result<CopyPreparation> {
+        let listed = self.or_absent(listed);
         let source_bucket = self.options.route.source_bucket().unwrap();
         let key = copy_destination_key(job).into_owned();
         local::key_path(key.trim_end_matches('/').as_bytes())?;

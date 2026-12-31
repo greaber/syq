@@ -2211,6 +2211,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
+        let listed = self.or_absent(listed);
         if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {

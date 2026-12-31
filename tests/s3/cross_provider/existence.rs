@@ -1008,3 +1008,76 @@ fn what_only_exists_between_services_is_the_same_from_listings() {
 fn what_only_exists_inside_a_service_is_the_same_from_listings() {
     ends_the_same(Route::Server, "--only-existing");
 }
+
+/// What `--as-new` and `--into-new` create is new also if someone else has created the
+/// same after syq has looked. Processes that compete for a name must not hear of two
+/// winners.
+#[test]
+fn a_new_target_is_never_what_someone_else_has_created() {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let same: Change = |state| {
+        let fields = [
+            ("format", "1"),
+            ("kind", "file"),
+            ("mode", "420"),
+            ("uid", "0"),
+            ("gid", "0"),
+            ("mtime", "1700000000"),
+            ("mtime-nsec", "0"),
+        ];
+        let theirs = Stored {
+            body: b"contents".to_vec(),
+            headers: fields
+                .map(|(name, value)| (format!("x-amz-meta-syq-{name}"), value.to_owned()))
+                .into(),
+            etag: format!("\"{}\"", md5_hex(b"contents")),
+            last_modified: WRITE_TIME,
+        };
+        let id = |bucket: &str, key: &str| (bucket.to_owned(), key.to_owned());
+        state.objects.insert(id("backup", "new/file"), theirs);
+    };
+    for place in [&["--as-new", "new/file"], &["--into-new", "new"]] {
+        for from in ["", "src://data", "dst://data"] {
+            for late in [false, true] {
+                let temp = crate::test_support::tempdir().unwrap();
+                let file = temp.path().join("file");
+                std::fs::write(&file, "contents").unwrap();
+                let opened = std::fs::File::options().write(true).open(&file).unwrap();
+                opened.set_modified(time).unwrap();
+                let other = Store::start("destination-key", &[]);
+                let store = Store::start("source-key", &[]);
+                for source in [&store, &other] {
+                    same(&mut source.state.lock().unwrap());
+                    let mut state = source.state.lock().unwrap();
+                    let id = ("backup".to_owned(), "new/file".to_owned());
+                    let object = state.objects.remove(&id).unwrap();
+                    state.objects.insert(("data".into(), "file".into()), object);
+                }
+                if late {
+                    let looked_for: &[&str] = match place[0] {
+                        "--as-new" => &["new/file/"],
+                        _ => &["new/"],
+                    };
+                    let mut faults = store.faults.lock().unwrap();
+                    faults.after_listing = Some((looked_for, same));
+                }
+                let mut command = syq(temp.path());
+                configure(&mut command, &store, &other);
+                command.args(["cp", "--no-progress"]);
+                if !from.is_empty() {
+                    command.args(["--from", from]);
+                }
+                command.args(["file", "--to", "src://backup"]).args(place);
+                let output = command.capture_output().unwrap();
+                let case = format!("{place:?} {from:?} {late}\n{}", output_text(&output));
+                assert_eq!(output.status.success(), !late, "{case}");
+                assert!(store.object("backup", "new/file").is_some(), "{case}");
+                // One look at the target is enough.
+                let log = store.log();
+                let looks = |r: &&Request| r.method == "HEAD" && r.bucket == "backup";
+                let looks = log.iter().filter(looks).count();
+                assert!(looks <= 1, "{looks} {case}");
+            }
+        }
+    }
+}

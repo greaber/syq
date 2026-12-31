@@ -21,7 +21,7 @@ use super::super::listing::{
     engine::{Page, Store},
 };
 use super::super::seen::Seen;
-use crate::cli::{Args, IfExists};
+use crate::cli::{Args, Existence, IfExists};
 use crate::progress::Progress;
 use anyhow::{ensure, Result};
 use std::{
@@ -111,6 +111,18 @@ pub(super) enum Listed {
     /// Present, and the source's listing shows it to be a copy of its source
     /// ([`Engine::recognizes_copies`]).
     Copied(u64),
+}
+
+impl super::Engine {
+    /// What is `listed` of a key, unless the target must be new. Nothing was there when
+    /// syq looked, so an object that is there now is someone else's, whatever it holds.
+    /// The write is refused then, and nobody hears twice that a new one was made.
+    pub(super) fn or_absent(&self, listed: Listed) -> Listed {
+        match self.args.native.target_existence {
+            Existence::New => Listed::Absent,
+            Existence::Any | Existence::Existing => listed,
+        }
+    }
 }
 
 /// About how many HEAD requests a LIST request costs: S3 bills LIST at about
