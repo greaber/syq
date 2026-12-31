@@ -104,13 +104,16 @@ When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
 If the directory for a prefix already exists, syq usually lists the whole
-prefix before copying. Some distant HTTP/2 services send the token for
-the next page before the object names. On a direct download, if syq
-[lists the prefix](object-storage.md#listing-large-prefixes) without
-dividing it and has two slots for the listing, it can ask for the
-next page while the current one is still arriving.
-If the listing stops, one request may go unused. Syq waits until it
-needs the page before retrying.
+prefix before copying. Some services send the token for the next page
+before the object names. On a long round trip, syq can ask for that page
+while the current one is still arriving. This requires two slots for the
+[listing](object-storage.md#listing-large-prefixes) and a single,
+undivided scan of the prefix.
+
+On a direct download the service must support HTTP/2. Syq can also share
+the connection to a storage helper even when the service uses HTTP/1.1,
+unless a link on either side has a bandwidth limit. If the listing stops,
+one request may go unused. Syq waits until it needs the page before retrying.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
