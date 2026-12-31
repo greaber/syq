@@ -1595,7 +1595,9 @@ async fn markers_come_before_what_is_in_their_directories() {
             subtree: &left_out,
             probes: 4.into(),
         };
-        engine::enumerate_prefix(&store, "d/", concurrency, Some(&prune), |entry| {
+        // Without ignored directories, a listing can hand all of them over at once.
+        let prune = (ignored != "none").then_some(&prune);
+        engine::enumerate_prefix(&store, "d/", concurrency, prune, |entry| {
             for (slash, _) in entry.key.match_indices('/') {
                 let marker = &entry.key[..=slash];
                 let early = store.keys.contains(marker) && !reported.contains(marker);
@@ -1605,7 +1607,7 @@ async fn markers_come_before_what_is_in_their_directories() {
                     entry.key
                 );
             }
-            reported.insert(entry.key);
+            assert!(reported.insert(entry.key), "twice, seed {seed}");
             Ok(())
         })
         .await

@@ -676,7 +676,8 @@ impl Walk {
     /// The next extra request for a part, if one is worth making.
     fn step(&mut self, id: usize, at: usize, entries: &mut Vec<Entry>) -> Option<Job> {
         let part = &mut self.parts[at];
-        if part.done {
+        // Without a key, the listing may not have come to its directory yet.
+        if part.done || part.last.is_empty() {
             return None;
         }
         let children = |part: &mut Part, token| {
@@ -689,11 +690,6 @@ impl Walk {
             })
         };
         match std::mem::replace(&mut part.children, Children::Closed) {
-            // Without a key, the listing may not have come to its directory yet.
-            Children::Unlisted if part.last.is_empty() => {
-                part.children = Children::Unlisted;
-                None
-            }
             Children::Unlisted if part.dense || part.pages >= SPARSE_PAGES => children(part, None),
             // A listing that has already left the child has nothing to hand
             // over from it.
