@@ -2703,6 +2703,12 @@ impl Sched {
         self.cv.notify_all();
     }
 
+    /// How much all files take, once those are known.
+    pub fn planned_bytes(&self) -> Option<u64> {
+        let is_known = self.inner.lock().unwrap().scan_done;
+        is_known.then(|| self.jobs.lock().unwrap().planned_size().1)
+    }
+
     pub fn scan_done(&self) {
         {
             let mut g = self.inner.lock().unwrap();

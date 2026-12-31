@@ -5155,6 +5155,9 @@ fn run_transfer(
                         answered: std::time::Instant::now(),
                         batch_budget: match control {
                             Some(lent) if lent.is_far => WorkBudget::small_copy(),
+                            None if !is_paced && sched.worker_setups().is_far() => {
+                                WorkBudget::for_plan(sched.planned_bytes(), gate.active())
+                            }
                             _ => WorkBudget::default(),
                         },
                         sharing: None,
