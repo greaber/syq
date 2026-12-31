@@ -1204,7 +1204,13 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
     // 133 connections take a round trip, and fewer requests.
     let (first, then, _) = limits(6000, 256, 100, &[]).await;
     assert_eq!((first, then), (80, 80));
-    for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
+    // Larger files start with as many as can surely be sent in a round trip, which depends on
+    // the processors.
+    let (first, then, most) = limits(15_000, 256, 100, &[]).await;
+    let each = 0.000_02_f64.max(0.000_25 / crate::s3::threads() as f64) + 0.000_006;
+    let start = most.min((0.1 / each) as usize);
+    assert_eq!((first, then), (start, start));
+    for (size, connections, ms) in [(6000, 31, 100), (6000, 256, 10)] {
         let (first, then, most) = limits(size, connections, ms, &[]).await;
         let start = if ms < 20 { 64 } else { most };
         assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
@@ -1350,7 +1356,7 @@ async fn tiny_downloads_keep_requests_busy_while_the_files_are_written() {
     let engine = planning_engine(&[]);
     engine.tuning.observe_control(Duration::from_millis(100));
     let workers = engine
-        .object_workers(std::iter::repeat_n(FIRST_TRIP, 8192))
+        .object_workers(std::iter::repeat_n(tuning::FIRST_TRIP, 8192))
         .unwrap();
     // A task still writing a file has already released its request slot.
     // Keep room for the next task to use it even after several doublings.

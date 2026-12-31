@@ -35,7 +35,7 @@
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones. Early doubling knows how fast these are, and needs enough that nobody
 //!   has asked for yet to keep new ones busy.
-//! - Uploads and checks of tiny files at a distant service have as many requests in
+//! - Uploads and checks of small files at a distant service have as many requests in
 //!   flight as can be sent while a usual one waits for its answer (`opening`), instead
 //!   of all this.
 //!
@@ -69,7 +69,7 @@
 use super::{Options, Route};
 use apart::Apart;
 use early::Early;
-use opening::Opening;
+use opening::{Machine, Opening};
 use overdue::Overdue;
 pub(super) use overdue::{is_second_try, Part};
 pub(super) use peers::Peers;
@@ -129,15 +129,16 @@ const UNCOVERED_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_CREDIT: u64 = crate::tune::FILE_CREDIT;
 
 /// The fastest control response at which an endpoint counts as far away, so
-/// that copies of many small objects start with every request their memory
-/// and descriptors allow, instead of taking several windows to grow there.
+/// that copies of many small objects start with as many requests as pay there,
+/// instead of taking several windows to grow.
 /// A response on a reused connection takes one round trip. When a copy has
 /// only a client's first response, which also opens the connection, it takes
 /// about two round trips over HTTP and three over HTTPS, so the endpoint
 /// counts as far from about a 10 or 6 ms round trip.
 pub(super) const HIGH_LATENCY: Duration = Duration::from_millis(20);
-/// Below this fastest control response, a far endpoint's uploads of small
-/// files start with at most 2,048 objects in flight instead of 4,096. The
+/// Where nothing tells how far away a far endpoint is, as through a helper, and
+/// `opening` cannot decide, uploads of small files start with at most 2,048 objects
+/// in flight instead of 4,096 below this fastest control response. The
 /// response takes at least one round trip, so the endpoint is closer than
 /// this, and at up to 30 ms 2,048 objects finish as soon as 4,096 in about
 /// 40% less memory. From 60 ms they finish later.
@@ -264,6 +265,17 @@ impl UploadFiles {
                 .then(|| Arc::new(tokio::sync::Semaphore::new(slots - retained))),
         }
     }
+}
+
+/// How a batch of small uploads has started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Started {
+    /// It has not, as nothing is known about the way to the service.
+    Not,
+    /// With as many requests as pay according to the connections that were opened ahead.
+    Told,
+    /// With as many as may pay, as those do not tell.
+    Untold,
 }
 
 pub(super) struct Tuning {
@@ -434,17 +446,27 @@ impl Tuning {
             .tells()
             .is_some_and(|round| Opening::new(files, size, round).starts_below_usual(ahead.cost()))
     }
-    /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
-    /// and descriptors allow `ceiling` requests in flight at once. Returns whether
-    /// the connections that were opened ahead tell how many of these pay.
-    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
+    /// Whether the connections that were opened ahead tell what requests for files of
+    /// `average` size cost.
+    pub fn tells(&self, average: u64) -> bool {
+        average <= FIRST_TRIP && self.control.ahead.tells().is_some()
+    }
+    /// Start a batch of `files` small uploads of `size` bytes on average, whose memory
+    /// and descriptors allow `ceiling` requests in flight at once. See `opening`.
+    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> Started {
         let ahead = self.control.ahead.clone();
-        let Some(round) = ahead.tells() else {
-            return false;
+        let Some(round) = ahead.tells().or_else(|| ahead.round()) else {
+            return Started::Not;
         };
-        let opening = Opening::new(files, size, round);
+        let (opening, started) = match self.tells(size) {
+            true => (Opening::new(files, size, round), Started::Told),
+            false => {
+                let opening = Opening::untold(files, size, round, Machine::this());
+                (opening, Started::Untold)
+            }
+        };
         self.requests.open(opening, ceiling, move || ahead.cost());
-        true
+        started
     }
     pub fn ahead(&self) -> &Arc<super::client::Ahead> {
         &self.control.ahead
@@ -892,7 +914,7 @@ struct Control {
     ceiling: Option<usize>,
     policy: Policy,
     window: Window,
-    /// Sets the limit for a batch of tiny files, until a request is refused.
+    /// Sets the limit for a batch of small files, until a request is refused.
     opening: Option<Opening>,
 }
 impl Control {

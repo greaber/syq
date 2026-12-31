@@ -137,14 +137,18 @@ requests or objects. It opens none in advance if you limit the bandwidth.
 These connections can open before syq knows whether the service offers HTTP/2.
 For a batch of small uploads, syq can use some of them for HTTP/2.
 
-So uploading thousands of small files can open thousands of connections at
-once. That takes CPU time and memory, and if the server can't accept them that
-fast, some of them wait for a second. Files of up to about 14 KB on average
-start with fewer connections where that is enough, such as over a slow link.
-Each connection needs a local port, and a closed one can hold its port for a
-minute. If several such uploads in a row use up the ports, syq says so and waits
-for a free one. If an upload is slow, try a lower limit, such as
-`--resource-limits s3-requests=512`.
+So uploading thousands of small files to a distant service can open thousands
+of connections at once. How many of them help depends on how far away the
+service is, how long it takes to store a file, and how many the machine can
+keep busy. Syq opens fewer where more would only wait, such as from a machine
+with a few processors to a service 20 ms away. To one that is 120 ms away, it
+can still take about 4,000.
+
+Connections take CPU time and memory, and if the server can't accept them that
+fast, some of them wait for a second. Each one also needs a local port, and a
+closed one can hold its port for a minute. If several such uploads in a row use
+up the ports, syq says so and waits for a free one. If an upload is slow, try a
+lower limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling

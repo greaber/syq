@@ -1,4 +1,7 @@
-use super::super::tests::{answer, new_budget};
+use super::super::{
+    tests::{answer, new_budget},
+    FIRST_TRIP,
+};
 use super::*;
 use aws_sdk_s3::error::SdkError;
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
@@ -1049,4 +1052,219 @@ fn answers_belong_to_their_groups() {
     assert_eq!(took, Some((1.0, 33.0)));
     opening.sent(now, false);
     assert_eq!(opening.uploads.last.sent[0].unwrap().before, 33);
+}
+
+/// A service `round` seconds away, whose connections do not tell what a request costs. It takes
+/// `answer` seconds to store a file of `size` bytes. A connection takes a round trip to open,
+/// and can send twice as much with each round trip. All that is sent passes one after another
+/// and takes `costs`, for each file and each byte.
+#[derive(Clone, Copy, Debug)]
+struct Plain {
+    round: f64,
+    answer: f64,
+    size: f64,
+    costs: (f64, f64),
+}
+/// The seconds that it takes to upload `files`, as many of which as were opened ahead find a
+/// connection that is open.
+async fn upload_plain(budget: &Arc<Budget>, files: usize, service: Plain) -> f64 {
+    let seconds = |seconds| tokio::time::sleep(Duration::from_secs_f64(seconds));
+    let ahead = files.min(FAR_SMALL_REQUESTS);
+    // How many bytes each connection can send at once that no request has.
+    let windows = Arc::new(std::sync::Mutex::new(vec![FIRST_TRIP as f64; ahead]));
+    let free = Arc::new(Semaphore::new(ahead));
+    let (path, began) = (Path::default(), Instant::now());
+    let uploads = Vec::from_iter((0..files).map(|_| {
+        let (budget, path) = (budget.clone(), path.clone());
+        let (windows, free) = (windows.clone(), free.clone());
+        tokio::spawn(async move {
+            let permit = budget.acquire().await;
+            let sent = permit.upload(service.size as u64, None, |_| async {
+                if free.available_permits() == 0 {
+                    let (windows, free) = (windows.clone(), free.clone());
+                    tokio::spawn(async move {
+                        seconds(service.round).await;
+                        windows.lock().unwrap().push(FIRST_TRIP as f64);
+                        free.add_permits(1);
+                    });
+                }
+                free.acquire().await.unwrap().forget();
+                let mut window = windows.lock().unwrap().pop().unwrap();
+                path.pass(service.costs.0, 9.0).await;
+                let mut left = service.size + HEADERS;
+                loop {
+                    let now = left.min(window);
+                    path.pass(now * service.costs.1, 9.0).await;
+                    // It can send as much more from then on.
+                    window += now;
+                    left -= now;
+                    if left <= 0.0 {
+                        break;
+                    }
+                    seconds(service.round).await;
+                }
+                seconds(service.round + service.answer).await;
+                windows.lock().unwrap().push(window);
+                free.add_permits(1);
+                Ok(Ok::<_, SdkError<(), HttpResponse>>(()))
+            });
+            sent.await.unwrap().unwrap();
+        })
+    }));
+    for upload in uploads {
+        upload.await.unwrap();
+    }
+    began.elapsed().as_secs_f64()
+}
+/// A fast machine that always has time.
+const IDLE: Machine = Machine {
+    threads: 32,
+    used: || Duration::ZERO,
+};
+/// As many requests as memory allows for files of `size` bytes, as all started once.
+fn most(size: f64) -> usize {
+    super::super::small_object_room(size as u64)
+}
+
+/// Where the connections do not tell, no upload takes noticeably longer than if all requests
+/// that memory allows start at once, however fast this machine and the path are.
+#[test]
+fn no_upload_is_slower_if_the_connections_do_not_tell() {
+    let usual = (0.00004, 0.8e-9);
+    let mut slow = Vec::new();
+    for (costs, longer) in [((QUICKEST, BYTE), 0.1), (usual, 0.06)] {
+        for size in [1000.0, 32_768.0, 131_072.0] {
+            for answer in [0.0, 0.05, 0.3] {
+                for round in [0.01, 0.02, 0.05, 0.12, 0.25] {
+                    let service = Plain {
+                        round,
+                        answer,
+                        size,
+                        costs,
+                    };
+                    for files in [1, 300, 2000, 8000] {
+                        let all = new_budget(Some(most(size)), None);
+                        let all = simulate(upload_plain(&all, files, service));
+                        let took = simulate(async {
+                            let budget = new_budget(None, None);
+                            let round = Duration::from_secs_f64(round);
+                            let opening = Opening::untold(files, size as u64, round, IDLE);
+                            budget.open(opening, most(size), || None);
+                            upload_plain(&budget, files, service).await
+                        });
+                        if took > all + longer {
+                            slow.push(format!("{took:.3} s, not {all:.3}: {files}, {service:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(slow.is_empty(), "{slow:#?}");
+}
+
+/// As many start as can be sent in a round trip. More follow only while the first ones are not
+/// answered, and no more than would be sent by then.
+#[tokio::test(start_paused = true)]
+async fn as_many_start_as_a_round_trip_has_room_for() {
+    let start = |fixed, ceiling, size: u64, millis| {
+        let budget = new_budget(fixed, ceiling);
+        let round = Duration::from_millis(millis);
+        let opening = Opening::untold(10_000, size, round, IDLE);
+        budget.open(opening, most(size as f64), || None);
+        budget
+    };
+    // Each takes 20 us, and as much more for its bytes as they take at 20 Gbit/s.
+    let limits = |size| [10, 20, 50, 120, 250].map(|ms| start(None, None, size, ms).limit());
+    assert_eq!(limits(1000), [490, 980, 2450, 4096, 4096]);
+    assert_eq!(limits(32 << 10), [302, 604, 1510, 3624, 4096]);
+    // Memory has no room for more than this.
+    assert_eq!(limits(1 << 20), [256; 5]);
+    // As many connections are open already, however close the service is.
+    assert_eq!(start(None, None, 1000, 1).limit(), FAR_SMALL_REQUESTS);
+    // The user may know better.
+    assert_eq!(start(None, Some(700), 1000, 50).limit(), 700);
+    assert_eq!(start(Some(7), None, 1000, 50).limit(), 7);
+
+    // The service is no slower than the way there: as many go on.
+    let round = Duration::from_millis(20);
+    let budget = start(None, None, 1000, 20);
+    let sent = Vec::from_iter((0..LEAST).map(|_| budget.sends(false)));
+    busy(&budget);
+    tokio::time::sleep(round).await;
+    sent.into_iter().for_each(|sent| budget.answers(sent, true));
+    tokio::time::sleep(10 * round).await;
+    assert_eq!(budget.limit(), 980);
+    // It takes 50 ms longer.
+    let budget = start(None, None, 1000, 20);
+    let sent = Vec::from_iter((0..LEAST).map(|_| budget.sends(false)));
+    busy(&budget);
+    for (millis, limit) in [(41, 1960), (20, 2941), (10, 3431)] {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        assert_eq!(budget.limit(), limit);
+    }
+    sent.into_iter().for_each(|sent| budget.answers(sent, true));
+    tokio::time::sleep(10 * round).await;
+    assert_eq!(budget.limit(), 3480);
+}
+
+/// No more go while this machine is busy with those that it has. It looks at the time since the
+/// last step only.
+#[tokio::test(start_paused = true)]
+async fn a_busy_machine_gets_no_more_requests() {
+    use std::sync::atomic::AtomicU64;
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let machine = Machine {
+        threads: 4,
+        used: || Duration::from_micros(USED.load(Relaxed)),
+    };
+    let budget = new_budget(None, None);
+    let round = Duration::from_millis(20);
+    // What each takes of four threads is 62.5 us.
+    budget.open(Opening::untold(10_000, 0, round, machine), 4096, || None);
+    assert_eq!(budget.limit(), 320);
+    (0..LEAST).for_each(|_| _ = budget.sends(false));
+    busy(&budget);
+    // The requests are not answered. The threads are busy for so many milliseconds in each step.
+    let limits = async |threads: [u64; 6]| {
+        let mut limits = Vec::new();
+        for millis in threads {
+            USED.fetch_add(1000 * millis, Relaxed);
+            tokio::time::sleep(STEP).await;
+            limits.push(budget.limit());
+        }
+        limits
+    };
+    tokio::time::sleep(STEP / 2).await;
+    assert_eq!(limits([40, 40, 40, 33, 32, 40]).await, [320; 6]);
+    // They have caught up. Twice as many follow as they can send at best until the next step.
+    assert_eq!(
+        limits([31, 0, 40, 0, 40, 40]).await,
+        [640, 960, 960, 1280, 1280, 1280]
+    );
+}
+
+/// A machine with few processors is not taken to be faster than it can be.
+#[test]
+fn a_request_costs_what_the_processors_take_for_it() {
+    let least = |threads, size| {
+        let used = || Duration::ZERO;
+        let (check, upload) = Machine { threads, used }.least(size);
+        [check, upload].map(|seconds| (seconds * 1e7).round() / 10.0)
+    };
+    assert_eq!(
+        [1, 2, 4, 8].map(|n| least(n, 0)[0]),
+        [250.0, 125.0, 62.5, 31.3]
+    );
+    // However many there are, something else is in the way then.
+    assert_eq!([13, 32].map(|threads| least(threads, 0)[0]), [20.0; 2]);
+    // The contents pass the same path.
+    assert_eq!(least(4, 100_000), [62.5, 102.5]);
+    let machine = Machine::this();
+    assert!((1..=32).contains(&machine.threads));
+    let before = (machine.used)();
+    let mut sum = 0u64;
+    while (machine.used)() == before {
+        sum = std::hint::black_box(sum + 1);
+    }
 }
