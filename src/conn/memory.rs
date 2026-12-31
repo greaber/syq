@@ -49,7 +49,7 @@ const ANSWERED: Duration = Duration::from_secs(30 * DAY.as_secs());
 const FAST_FOR: Duration = HOUR;
 
 /// How long a copy sends its data over UDP without asking whether that gets through, once
-/// an earlier copy's did. Asking takes a round trip. If it no longer does, that takes the
+/// it did for an earlier copy. Asking takes a round trip. If it no longer does, that takes the
 /// copy about two round trips more than asking would have.
 const GETS_THROUGH_FOR: Duration = DAY;
 
@@ -170,9 +170,15 @@ struct Facts {
     /// When none did in the usual time.
     #[serde(skip_serializing_if = "Option::is_none")]
     port_silent: Option<Moment>,
-    /// Where data last went over UDP.
+    /// When a copy ended before that, and had waited for an answer. It may be just slow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port_late: Option<Moment>,
+    /// Where UDP last got through.
     #[serde(skip_serializing_if = "Option::is_none")]
     udp_route: Option<UdpRoute>,
+    /// When there was no answer over UDP, although TCP got through. Not if one came later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_silent: Option<Moment>,
     to_server: OneWay,
     from_server: OneWay,
 }
@@ -183,7 +189,7 @@ impl Facts {
         if !self.port_answered.is_some_and(|it| it.is_within(DAY)) {
             self.port_answered = Some(Moment::now());
         }
-        self.port_silent = None;
+        (self.port_silent, self.port_late) = (None, None);
     }
 }
 
@@ -369,6 +375,23 @@ impl Memory {
         self.facts.port_silent.is_some_and(|it| it.is_within(DAY))
     }
 
+    /// Whether an answer within the last day came too late for a copy, if at all.
+    pub(super) fn is_port_late(&self) -> bool {
+        self.facts.port_late.is_some_and(|it| it.is_within(DAY))
+    }
+
+    pub(super) fn port_was_late(&self) {
+        // Not with every copy.
+        if !self.is_port_late() {
+            self.note(|facts| facts.port_late = Some(Moment::now()));
+        }
+    }
+
+    /// Whether UDP did not get through within the last day where TCP did.
+    pub(super) fn is_udp_blocked(&self) -> bool {
+        self.facts.udp_silent.is_some_and(|it| it.is_within(DAY))
+    }
+
     /// Whether an answer is likely, as one came before. Or that is not known here, as
     /// nothing is remembered.
     pub(super) fn may_port_answer(&self) -> bool {
@@ -451,6 +474,27 @@ impl UdpMemory {
             .is_some_and(|it| it.is_within(DAY))
     }
 
+    /// Whether data is likely to go over UDP, as far as anything is known.
+    pub(super) fn may_get_through(&self) -> bool {
+        !self.was_slower() && !self.memory.is_udp_blocked()
+    }
+
+    /// An answer came over UDP.
+    pub(super) fn answered(&self) {
+        if self.memory.facts.udp_silent.is_some() {
+            self.memory.note(|facts| facts.udp_silent = None);
+        }
+    }
+
+    /// None did, although TCP got through.
+    pub(super) fn did_not_answer(&self) {
+        // Not with every copy.
+        if !self.memory.is_udp_blocked() {
+            let now = Some(Moment::now());
+            self.memory.note(|facts| facts.udp_silent = now);
+        }
+    }
+
     pub(crate) fn was_faster(&self) -> bool {
         self.facts()
             .udp_was_faster
@@ -503,6 +547,7 @@ impl UdpMemory {
         };
         self.memory.note(|facts| {
             facts.port_answered();
+            facts.udp_silent = None;
             if !facts.udp_route.as_ref().is_some_and(|it| now.repeats(it)) {
                 facts.udp_route = Some(now);
             }
@@ -671,6 +716,8 @@ mod tests {
         let moments = [
             &mut facts.port_answered,
             &mut facts.port_silent,
+            &mut facts.port_late,
+            &mut facts.udp_silent,
             &mut to.udp_was_slower,
             &mut to.udp_was_faster,
             &mut from.udp_was_slower,
@@ -754,6 +801,29 @@ mod tests {
         assert_eq!(look_up().wait_for_port(None, usual), usual);
         let long = look_up().wait_for_port(Some(usual), usual);
         assert_eq!(long, usual);
+    }
+
+    #[test]
+    fn udp_that_did_not_get_through_is_remembered_for_a_day_or_until_it_does() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = || Memory::for_test(cache.path(), "box");
+        let to = || look_up().going(Way::ToServer);
+        assert!(to().may_get_through());
+        to().did_not_answer();
+        // The other way goes through the same firewall.
+        assert!(!to().may_get_through());
+        assert!(!look_up().going(Way::FromServer).may_get_through());
+        // TCP did.
+        assert!(!look_up().is_port_blocked());
+        shift(&look_up(), -seconds(DAY));
+        assert!(to().may_get_through());
+        to().did_not_answer();
+        to().answered();
+        assert!(to().may_get_through());
+        // Nor is it likely where it was slower.
+        assert!(to().note_slower());
+        assert!(!to().may_get_through());
+        assert!(look_up().going(Way::FromServer).may_get_through());
     }
 
     #[test]

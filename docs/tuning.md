@@ -257,16 +257,17 @@ What counts as small depends on how the data would travel otherwise:
 
 | Route | Files | Data |
 |---|---|---|
-| TCP to a nearby server | 512 | 2 MiB |
-| UDP, or TCP to a distant server | 128 | 256 KiB for a download, 128 KiB for an upload |
+| TCP | 2,048, or 512 for a nearby server | 4 MiB |
+| UDP | 128 | 256 KiB for a download, 16 KiB for an upload |
 | SSH, because the [data port](server-tuning.md#make-tcp-reachable) didn't answer the last copy, or with `--no-tcp` | 2,048 | 16 MiB |
 | Not known yet | 2,048 | 4 MiB |
 
-No single file may have more than 4 MiB. The limits are lower when the copy
-replaces existing files, for downloads with some options, and with a bandwidth
-limit: an upload then sends about a second's worth that way at most. Copies from a
-network filesystem keep their workers, since each file can take a while there,
-and so do copies to one on Linux.
+No single file may have more than 4 MiB, and fewer files may replace existing
+ones. Files that went to the server along with an earlier request don't count.
+The limits are lower for downloads with some options. An upload with a bandwidth
+limit or `nice` counts as one over TCP, but sends at most about a second's worth
+this way. Copies from a network filesystem keep their workers, since each file
+can take a while there, and so do copies to one on Linux.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer
@@ -307,10 +308,12 @@ a server, so that the next ones needn't find it out again:
 - that its [data port](server-tuning.md#make-tcp-reachable) didn't answer, for a
   day. Copies then wait less for it
 - that the port did answer, for 30 days
-- which of the server's addresses data went to over UDP, for a day. The next copy
+- which of the server's addresses UDP got through to, for a day. The next copy
   sends its data there at once, and doesn't wait a round trip to hear whether UDP
   still gets through. If it doesn't, that copy takes TCP or SSH instead, which
   can cost it a second or two, and the one after it waits again
+- that UDP didn't get through while TCP did, for a day or until it does. [Small
+  copies](#remembered-connection-counts) then don't wait for UDP
 - that TCP or SSH was faster than UDP, or the other way round on an
   [explicit path](remote-reference.md#data-path-connections), for a day
 - how fast data went over UDP each way, for an hour. If a round trip still
@@ -332,7 +335,8 @@ machines on an explicit path remember of their links stays on those machines.
 ## Inspect tuning history
 
 To see why syq chose its worker counts, inspect the history on the machine
-that coordinated the copy. S3 copies leave no history.
+that coordinated the copy. S3 copies leave no history, and a small copy between
+two machines that opens no further connections often leaves none either.
 
 ```sh
 syq tuning-cache list

@@ -14026,34 +14026,6 @@ fn a_bandwidth_limit_sizes_requests_to_a_restricted_receiver_by_the_sender_budge
     );
 }
 
-/// A restricted receiver lists the failure of a kept small-copy file only
-/// when it attempted the metadata change; the coordinator lists the rest,
-/// so every failure has a record.
-#[test]
-fn kept_small_files_are_listed_by_whoever_saw_them_fail() {
-    for disposition in [
-        crate::proto::SmallCopyDisposition::QuickChecked,
-        crate::proto::SmallCopyDisposition::ContentMatched,
-    ] {
-        for repaired in [false, true] {
-            let result = crate::proto::SmallCopyFileResult {
-                disposition,
-                error: Some("failed".into()),
-                repair: repaired.then(MetadataOutcome::default),
-            };
-            assert_eq!(
-                super::kept_small_file_listing(&result),
-                if repaired {
-                    crate::results::ReceiverListing::Listed
-                } else {
-                    crate::results::ReceiverListing::Unlisted
-                },
-                "{disposition:?} repaired {repaired}"
-            );
-        }
-    }
-}
-
 /// A remote coordinator's error records reach this machine's stream as they
 /// arrive. When the copy then fails here before the relay settles the
 /// stream, as when a coordinator refuses to run for another build, the

@@ -395,8 +395,7 @@ pub(crate) struct PacedWriter<W, S, B = std::sync::Arc<Budget>> {
     pub(crate) stopped: S,
     /// While set, writes go out unpaced: during a connection's handshake,
     /// which the budget does not count, and on a control connection once
-    /// the small-copy shortcut that paced it is over
-    /// (`Conn::end_outgoing_pacing`).
+    /// it carries no file data any more (`Conn::end_outgoing_pacing`).
     pub(crate) unpaced: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 

@@ -378,7 +378,6 @@ impl std::fmt::Display for TransferTuning {
 /// Diagnostic counters for attempted work, independent of completion records.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct BenchmarkStats {
-    pub native_small_copies: u64,
     pub local_whole_files: u64,
     pub range_requests: u64,
     pub streaming_ranges: u64,
@@ -401,7 +400,6 @@ pub(crate) struct BenchmarkStats {
 
 impl BenchmarkStats {
     pub fn add(&mut self, other: Self) {
-        self.native_small_copies += other.native_small_copies;
         self.local_whole_files += other.local_whole_files;
         self.range_requests += other.range_requests;
         self.streaming_ranges += other.streaming_ranges;
