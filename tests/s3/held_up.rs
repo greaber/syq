@@ -125,7 +125,7 @@ pub(super) fn serve(
         }
         // The first request for one part arrives whole, and is not answered. The second one is,
         // but the service has the first one in the end, or none.
-        "PUT" if fault == "held-up-answer" => {
+        "PUT" if matches!(fault, "held-up-answer" | "held-up-nameless") => {
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
@@ -135,7 +135,15 @@ pub(super) fn serve(
             if stuck(part, gate) {
                 hold(gate);
                 // The second one has its answer long before this connection ends.
-                return thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_secs(1));
+                if fault == "held-up-nameless" {
+                    let etag = [("ETag".into(), "\"part-first\"".into())];
+                    reply(socket, 200, &etag, b"", false);
+                }
+                return;
+            }
+            if fault == "held-up-nameless" && part == STUCK {
+                return reply(socket, 200, &[], b"", false);
             }
             let third = if third { "-third" } else { "" };
             let etag = vec![("ETag".into(), format!("\"part-{part}{third}\""))];
@@ -170,6 +178,8 @@ pub(super) fn serve(
             let parts = String::from_utf8(parts).unwrap();
             assert_eq!(parts.matches("<PartNumber>").count(), PARTS, "{parts}");
             assert!(!parts.contains("-held"), "{parts}");
+            let first = parts.contains("part-first");
+            assert_eq!(first, fault == "held-up-nameless", "{parts}");
             if fault == "held-up-answer" && !parts.contains("-third") {
                 let error = b"<Error><Code>InvalidPart</Code><Message>none</Message></Error>";
                 return reply(socket, 400, &[], error, false);
@@ -245,8 +255,27 @@ fn a_part_that_is_not_answered_goes_again() {
     assert_eq!(answers("UploadPart"), [200; PARTS + 1], "{text}");
     // It does not count twice.
     let records = parsed_results(temp.path());
-    let copied = |r: &serde_json::Value| r["bytes"].as_u64() == Some((PARTS * PART) as u64);
+    let size = Some((PARTS * PART) as u64);
+    let copied = |r: &serde_json::Value| r["bytes_transferred"].as_u64() == size;
     assert!(records.iter().any(copied), "{records:?}");
+}
+
+/// The second try is answered first, but without the ETag that completing the upload needs. So
+/// the answer to the first one counts.
+#[test]
+fn a_useless_answer_does_not_end_the_other_try() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("held-up-nameless");
+    std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
+    let output = server
+        .command_with_part_size(temp.path(), 1, false)
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-part-size=8M"])
+        .args(["file", "--to", "s3://bucket", "--as", "object"])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
 }
 
 /// What the requests of a copy with `SYQ_S3_DIAGNOSTICS` did.

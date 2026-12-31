@@ -2911,8 +2911,10 @@ impl Engine {
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
+                                    // One that goes once more must not come twice again.
                                     let part = super::tuning::Part { failed, second_try };
-                                    held.upload(length, Some(part), move |report| {
+                                    let part = (!again).then_some(part);
+                                    held.upload(length, part, move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.
@@ -2952,6 +2954,10 @@ impl Engine {
                                                 .await;
                                             // If it failed, that may be why.
                                             read_first.store(slow(started.elapsed()), Relaxed);
+                                            // This answer is of no use, but that to another try can be.
+                                            if let Ok(output) = &result {
+                                                output.e_tag().context("S3 part omitted ETag")?;
+                                            }
                                             Ok(result.map(|output| (output, sent)))
                                         }
                                     })
