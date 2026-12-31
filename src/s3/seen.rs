@@ -1136,24 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shorter_listing_can_change_when_to_use_a_spare_connection() {
-        let temp = crate::test_support::tempdir().unwrap();
-        let open = || Seen::open_in(temp.path(), "p/");
-        // There are more first characters than slots for a split.
-        for per_directory in [32, 16, 32] {
-            let keys: Vec<_> = (0..256)
-                .flat_map(|group| (0..per_directory).map(move |i| format!("p/{group:02x}/{i:02}")))
-                .collect();
-            let place = Expected::new(&Bucket, "p/", keys.len(), |i| &keys[i]).unwrap();
-            assert!(place.clone().plan(&Bucket, 8).is_none());
-            let seen = open();
-            seen.found("p/", Some(place.clone()));
-            seen.save();
-            assert_eq!(open().expected("p/"), Some(place));
-        }
-    }
-
-    #[test]
     fn places_last_until_a_listing_finds_others() {
         let temp = crate::test_support::tempdir().unwrap();
         let open = || Seen::open_in(temp.path(), "p/");

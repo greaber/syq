@@ -112,10 +112,9 @@ undivided scan of the prefix.
 
 For a direct download, syq can use a spare stream on the same HTTP/2
 connection. It can use an idle HTTP/1.1 connection if the parallel check
-for subdirectories returned hundreds of object names or an earlier
-listing of this prefix filled many pages. A connection that has carried
-only a short reply can take several round trips to catch up. Syq won't
-open a connection just to ask early.
+for subdirectories returned hundreds of object names. A connection
+that has carried only a short reply can take several round trips to
+catch up. Syq won't open a connection just to ask early.
 
 With a storage helper, syq can share the connection to the helper even
 when the service uses HTTP/1.1, unless a link on either side has a bandwidth

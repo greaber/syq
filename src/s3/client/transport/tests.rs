@@ -951,7 +951,7 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
 }
 
 #[tokio::test]
-async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
+async fn only_a_substantial_parallel_probe_allows_http1_page_overlap() {
     use crate::s3::{
         client::{list_limited, throttling_tests::client, ListOptions, Object},
         listing::{engine::split::Expected, S3},
@@ -1099,7 +1099,8 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
         walk(&seen, 1500, probe, start, allowed).await;
     }
 
-    // Old keys stay in the cache while the live directory shrinks.
+    // On a repeat, the spare may have carried only a metadata check.
+    // Even a long listing doesn't guarantee it has warmed up.
     let temp = crate::test_support::tempdir().unwrap();
     let open = || Seen::open_in(temp.path(), "dir/");
     let seen = open();
@@ -1120,10 +1121,8 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
     seen.save();
     for (files, start, allowed) in [
         (7999, Start::Ordinary, false),
-        // The copy takes the files as they arrive. Its first repeat
-        // should already know how many pages to expect.
         (8000, Start::Streaming, false),
-        (3000, Start::Ordinary, true),
+        (8000, Start::Ordinary, false),
         (3000, Start::Ordinary, false),
     ] {
         let seen = open();

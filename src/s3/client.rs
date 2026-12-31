@@ -1948,8 +1948,7 @@ pub(super) async fn list_limited(
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
         continuations: Option<continuations::Continuations<'a>>,
-        /// The spare has carried a substantial response or the previous
-        /// listing was long enough to make up for a slow start.
+        /// The parallel directory check returned a substantial page.
         use_spare: AtomicBool,
         inner: &'a listing::S3,
         root: &'a str,
@@ -2091,7 +2090,7 @@ pub(super) async fn list_limited(
     // A listing in parts, and any of a directory bucket, can reach what is in a
     // directory before its marker.
     let each = each.filter(|_| !inner.divides && !inner.slash_only());
-    let remember_length = overlap_pages
+    let overlap_pages = overlap_pages
         && concurrency > 1
         && !inner.divides
         && !inner.slash_only()
@@ -2099,16 +2098,11 @@ pub(super) async fn list_limited(
         && beside_copies.is_none()
         && slots.is_none()
         && matcher.is_none()
+        && each.is_none()
         && !beside;
-    // A copy that takes files as they arrive cannot overlap pages,
-    // but the next copy can use the size of this listing.
-    let overlap_pages = remember_length && each.is_none();
-    let expected = places.and_then(|seen| seen.expected(prefix));
     let mut store = Checked {
         continuations: None,
-        // On a repeat, the idle connection may have carried only a
-        // metadata check. Allow several pages for it to get up to speed.
-        use_spare: AtomicBool::new(expected.as_ref().is_some_and(Expected::fills_many_pages)),
+        use_spare: AtomicBool::new(false),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
@@ -2148,7 +2142,9 @@ pub(super) async fn list_limited(
     } else {
         concurrency
     };
-    let mut plan = expected.and_then(|expected| expected.plan(&store, width));
+    let mut plan = places
+        .and_then(|seen| seen.expected(prefix))
+        .and_then(|expected| expected.plan(&store, width));
     let mut ahead =
         again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
@@ -2229,7 +2225,6 @@ pub(super) async fn list_limited(
             objects = ListingObjects::new(retain_times);
         }
         let mut excluded = 0;
-        let mut listed = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
         // The root either splits after its first page or continues in
@@ -2255,7 +2250,6 @@ pub(super) async fn list_limited(
                     }
                     None => {
                         if let Some(seen) = seen {
-                            listed += 1;
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
@@ -2282,14 +2276,6 @@ pub(super) async fn list_limited(
                     let places = (!given.forgotten)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
-                    // A long listing can save its size even without any
-                    // subdirectories. Counting all cached keys would also
-                    // count objects removed in previous copies.
-                    let places = places.or_else(|| {
-                        remember_length
-                            .then(|| Expected::somewhere(prefix, listed))
-                            .filter(Expected::fills_many_pages)
-                    });
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));
