@@ -1628,11 +1628,14 @@ impl ListingObjects {
             Self::Timed(objects) => objects.push((key, size, time)),
         }
     }
-    fn is_empty(&self) -> bool {
+    fn len(&self) -> usize {
         match self {
-            Self::Plain(objects) => objects.is_empty(),
-            Self::Timed(objects) => objects.is_empty(),
+            Self::Plain(objects) => objects.len(),
+            Self::Timed(objects) => objects.len(),
         }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     fn sort(&mut self) {
         match self {
@@ -1642,10 +1645,7 @@ impl ListingObjects {
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
     fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
-        let count = match self {
-            Self::Plain(objects) => objects.len(),
-            Self::Timed(objects) => objects.len(),
-        };
+        let count = self.len();
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
             Self::Timed(objects) => objects[at].0.as_str(),
@@ -2034,12 +2034,16 @@ pub(super) async fn list_limited(
         && matcher.is_none()
         && each.is_none()
         && !beside;
+    const LONG_LISTING: usize = 8 * engine::split::PAGE;
+    let expected = places.and_then(|seen| seen.expected(prefix));
     let mut store = Checked {
         continuations: None,
         // On a repeat, the idle connection may have carried only a
         // metadata check. Allow several pages for it to get up to speed.
         use_spare: AtomicBool::new(
-            places.is_some_and(|seen| seen.len() >= 8 * engine::split::PAGE),
+            expected
+                .as_ref()
+                .is_some_and(|place| place.keys() >= LONG_LISTING),
         ),
         inner: &inner,
         root: prefix,
@@ -2080,9 +2084,7 @@ pub(super) async fn list_limited(
     } else {
         concurrency
     };
-    let mut plan = places
-        .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, width));
+    let mut plan = expected.and_then(|expected| expected.plan(&store, width));
     let mut ahead =
         again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
@@ -2118,6 +2120,9 @@ pub(super) async fn list_limited(
                 None => {
                     ahead = false;
                     let told = |place| {
+                        // If this split is abandoned, an idle connection
+                        // may be from one of the child requests.
+                        store.use_spare.store(false, Relaxed);
                         if let Some(seen) = seen {
                             seen.expect(place);
                         }
@@ -2211,6 +2216,13 @@ pub(super) async fn list_limited(
                     let places = (!given.forgotten)
                         .then(|| objects.places(given.all(), &store, prefix))
                         .flatten();
+                    // A long listing can save its size even without any
+                    // subdirectories. Counting all cached keys would also
+                    // count objects removed in previous copies.
+                    let places = places.or_else(|| {
+                        (overlap_pages && objects.len() >= LONG_LISTING)
+                            .then(|| Expected::somewhere(prefix, objects.len()))
+                    });
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));

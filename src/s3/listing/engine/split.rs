@@ -531,6 +531,10 @@ impl Expected {
             keys: self.keys,
         }
     }
+    /// How many keys the listing saw.
+    pub fn keys(&self) -> usize {
+        self.keys
+    }
     /// Whether there were more keys than a page shows.
     pub fn goes_on(&self) -> bool {
         self.keys > PAGE

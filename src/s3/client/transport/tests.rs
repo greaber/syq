@@ -676,34 +676,53 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
     };
 
     #[derive(Debug, Clone)]
-    struct Flat {
-        entries: usize,
+    struct Directory {
+        files: usize,
+        probe: usize,
+        split: bool,
+        children: Arc<Mutex<usize>>,
         used: Arc<Mutex<Vec<bool>>>,
     }
-    impl HttpConnector for Flat {
+    impl HttpConnector for Directory {
         fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            let uri = request.uri();
-            let probe = uri.contains("delimiter=");
-            let (n, truncated) = if uri.contains("continuation-token=") {
-                self.used.lock().unwrap().push(
-                    super::USE_SPARE
-                        .try_with(|use_spare| *use_spare)
-                        .unwrap_or(false),
-                );
-                (0, false)
+            let query = request.uri().split_once('?').unwrap().1;
+            let fields = url::form_urlencoded::parse(query.as_bytes())
+                .collect::<std::collections::HashMap<_, _>>();
+            let probe = fields.contains_key("delimiter");
+            let (start, end, truncated) = if fields["prefix"] != "dir/" {
+                *self.children.lock().unwrap() += 1;
+                (0, 0, false)
             } else if probe {
-                (self.entries, true)
+                (0, self.probe, !self.split)
             } else {
-                (1000, true)
+                let start = fields.get("continuation-token").map_or(0, |token| {
+                    self.used.lock().unwrap().push(
+                        super::USE_SPARE
+                            .try_with(|use_spare| *use_spare)
+                            .unwrap_or(false),
+                    );
+                    token.parse::<usize>().unwrap()
+                });
+                let end = (start + 1000).min(self.files);
+                (start, end, end < self.files)
             };
             let mut xml = format!("<ListBucketResult><IsTruncated>{truncated}</IsTruncated>");
             if truncated {
-                xml.push_str("<NextContinuationToken>A</NextContinuationToken>");
+                xml.push_str(&format!(
+                    "<NextContinuationToken>{end}</NextContinuationToken>"
+                ));
             }
-            for i in 0..n {
+            for i in start..end {
                 xml.push_str(&format!(
                     "<Contents><Key>dir/{i:04}</Key><Size>1</Size></Contents>"
                 ));
+            }
+            if probe && self.split {
+                for child in ["a", "b"] {
+                    xml.push_str(&format!(
+                        "<CommonPrefixes><Prefix>dir/{child}/</Prefix></CommonPrefixes>"
+                    ));
+                }
             }
             xml.push_str("</ListBucketResult>");
             HttpConnectorFuture::ready(Ok(HttpResponse::new(
@@ -713,43 +732,24 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
         }
     }
 
-    for (entries, old_plan, previous, allowed) in [
-        (1000, false, 0, true),
-        (500, false, 0, true),
-        (499, false, 0, false),
-        (1000, true, 0, false),
-        (0, false, 8000, true),
-        (0, false, 7999, false),
-        (1000, true, 8000, false),
-    ] {
-        let temp = crate::test_support::tempdir().unwrap();
-        if previous != 0 {
-            let seen = Seen::open_in(temp.path(), "dir/");
-            for i in 0..previous {
-                seen.learn(
-                    &Object {
-                        key: format!("dir/{i:04}"),
-                        size: 1,
-                        etag: "\"a\"".into(),
-                        version: None,
-                        metadata: None,
-                        checksums: Default::default(),
-                        mtime: 1,
-                    },
-                    100,
-                );
-            }
-            seen.save();
-        }
-        let seen = Seen::open_in(temp.path(), "dir/");
-        assert_eq!(seen.len(), previous);
+    async fn walk(
+        seen: &Seen,
+        files: usize,
+        probe: usize,
+        old_plan: bool,
+        split: bool,
+        allowed: bool,
+    ) {
         let used = Arc::new(Mutex::new(Vec::new()));
-        let service = client(Flat {
-            entries,
+        let children = Arc::new(Mutex::new(0));
+        let service = client(Directory {
+            files,
+            probe,
+            split,
+            children: children.clone(),
             used: used.clone(),
         });
         if old_plan {
-            // The previous copy found two subdirectories. They are gone.
             let store = S3 {
                 client: service.clone(),
                 bucket: "bucket".into(),
@@ -768,18 +768,61 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
             8,
             ListOptions {
                 overlap_pages: true,
-                seen: Some(&seen),
-                again: previous == 0,
+                seen: Some(seen),
+                again: seen.is_empty(),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-        assert_eq!(listing.into_objects().len(), 1000);
+        assert_eq!(listing.into_objects().len(), files);
+        if split {
+            assert_ne!(*children.lock().unwrap(), 0);
+        }
         assert_eq!(
             *used.lock().unwrap(),
-            [allowed],
-            "entries {entries}, previous plan {old_plan}, records {previous}"
+            vec![allowed; (files - 1) / 1000],
+            "files {files}, probe {probe}, previous plan {old_plan}, split {split}"
         );
+    }
+
+    for (probe, old_plan, split, allowed) in [
+        (1000, false, false, true),
+        (500, false, false, true),
+        (499, false, false, false),
+        (1000, true, false, false),
+        // The delimiter page names two children, but doesn't agree with
+        // the first ordinary page. Newer idle connections can be cold.
+        (500, false, true, false),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let seen = Seen::open_in(temp.path(), "dir/");
+        walk(&seen, 1500, probe, old_plan, split, allowed).await;
+    }
+
+    // Old keys stay in the cache while the live directory shrinks.
+    let temp = crate::test_support::tempdir().unwrap();
+    let open = || Seen::open_in(temp.path(), "dir/");
+    let seen = open();
+    for i in 0..8000 {
+        seen.learn(
+            &Object {
+                key: format!("dir/{i:04}"),
+                size: 1,
+                etag: "\"a\"".into(),
+                version: None,
+                metadata: None,
+                checksums: Default::default(),
+                mtime: 1,
+            },
+            100,
+        );
+    }
+    seen.save();
+    for (files, allowed) in [(7999, false), (8000, false), (3000, true), (3000, false)] {
+        let seen = open();
+        assert!(!seen.is_empty());
+        walk(&seen, files, 0, false, false, allowed).await;
+        seen.save();
     }
 }
