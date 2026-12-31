@@ -8589,10 +8589,7 @@ fn run_transfer(
     }
     for endpoint in [&src_ep, &dst_ep] {
         if let Some(spec) = real_remote_spec(endpoint) {
-            // A limit says nothing about the way.
-            if !is_paced {
-                spec.remember_speed();
-            }
+            spec.remember_way(is_paced);
         }
     }
     args.transfer.connections = connections.get();

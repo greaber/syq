@@ -200,9 +200,12 @@ fn print_direct_transport(spec: &RemoteSpec, args: &Args) {
             if let Some(udp) = spec.udp_description() {
                 crate::output::diagnostic!("  {udp}");
             }
-            crate::output::diagnostic!(
-                "  transport: {name} {route_state} (reachability preflight passed)"
-            );
+            let why = if diagnostics.tcp_probe.is_some() {
+                "reachability preflight passed"
+            } else {
+                "as an earlier copy got through"
+            };
+            crate::output::diagnostic!("  transport: {name} {route_state} ({why})");
         }
         DataTransport::Ssh => {
             let tcp_failure = spec

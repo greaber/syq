@@ -945,7 +945,9 @@ exec /bin/sh -c "$1""#,
             shown >= 0.9 && shown <= setup as f64 / 1000.0,
             "{stdout}{terminal}"
         );
-        let duration = format!("{}:{:02}", transfer / 60_000, transfer / 1000 % 60);
+        // The summary and progress display both round to the nearest second.
+        let seconds = (transfer + 500) / 1000;
+        let duration = format!("{}:{:02}", seconds / 60, seconds % 60);
         assert!(stdout.contains(&format!(", {duration} at ")), "{stdout}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(&format!("elapsed {duration}")), "{stderr}");

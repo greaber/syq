@@ -36,6 +36,13 @@ pub struct Route {
     pub guarded: bool,
 }
 
+impl Route {
+    /// Whether probes could have found one with this `segment`.
+    pub fn has_segment(segment: usize) -> bool {
+        SIZES.contains(&segment)
+    }
+}
+
 /// Probes that run in the background until this is dropped. After that, a firewall
 /// that has to let in every port soon forgets the one it knows, unless there is a
 /// [`super::Client`] with the [`Self::doorbell`].
@@ -110,6 +117,11 @@ impl Probes {
             }
             found = changed.wait_timeout(found, left).unwrap().0;
         }
+    }
+
+    /// Whether nobody asks any more.
+    pub fn is_over(&self) -> bool {
+        self.found.0.lock().unwrap().over
     }
 
     /// How much extra time to allow at the final transport decision. All
