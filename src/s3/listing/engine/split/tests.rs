@@ -757,6 +757,33 @@ async fn a_listing_too_small_to_split_goes_on_from_its_held_page() {
     }
 }
 
+/// A copy can begin with the first page while syq asks whether to divide the rest.
+#[tokio::test]
+async fn a_held_page_is_reported_at_once() {
+    use std::rc::Rc;
+    // Goes on from the page, or is divided.
+    for (directories, keys, divided) in [(2, 600, false), (10, 1000, true)] {
+        let expected: Vec<String> = tree(directories, keys).collect();
+        let mut store = Fake::new(expected.iter().cloned(), Order::Bytes);
+        let (reported, before) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (count, asked) = (reported.clone(), before.clone());
+        store.rewrite = Some(Box::new(move |_, _| asked.set(count.get())));
+        let mut listed = Vec::new();
+        engine::enumerate_prefix(&store, "t/", 32, None, |entry| {
+            reported.set(reported.get() + 1);
+            listed.push(entry.key);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let case = format!("{directories} x {keys}");
+        exact(listed, &expected, &case);
+        assert_eq!(store.delimited(), ["t/"], "{case}");
+        assert_eq!(store.listed().len() > 1, divided, "{case}");
+        assert_eq!(before.get(), PAGE, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_listing_of_a_part_says_so() {
     for keys in [tree(10, 1000).collect::<Vec<_>>(), tree(500, 100).collect()] {
@@ -1088,6 +1115,7 @@ async fn held_pages_beyond_the_listings_go_on_at_once() {
         keys: 1_000_000,
         held: 0,
         awaited: None,
+        again: HashSet::new(),
         unproven: 0,
         pruned: Vec::new(),
         pending: VecDeque::new(),
