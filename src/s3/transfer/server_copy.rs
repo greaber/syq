@@ -253,7 +253,7 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
-        self.source_head_within(self.source_requests(), key, checksums, None)
+        self.source_head_within(self.source_requests(), key, checksums)
             .await
     }
 
@@ -263,7 +263,6 @@ impl Engine {
         requests: &Arc<crate::s3::tuning::Budget>,
         key: &str,
         checksums: bool,
-        largest: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let bucket = self
             .options
@@ -284,16 +283,8 @@ impl Engine {
             checksums.then_some(self.source_checksum_unsupported()),
             purpose,
         );
-        // Check after acquiring the slot. Keep initial HTTP/1.1 connections
-        // for large GETs. Only try sharing once we've found a small file
-        // and while all the files seen so far fit on that path.
-        let share = largest
-            .is_some_and(|size| matches!(size.load(Relaxed), 1..=crate::s3::tuning::FIRST_TRIP));
-        let output = if share {
-            slot.run(client::SHARE_LOOKUP.scope((), head)).await?
-        } else {
-            slot.run(head).await?
-        };
+        let output = slot.run(head).await?;
+        drop(slot);
         output
             .map(|mut output| {
                 // MinIO omits the header for the literal null version; later
@@ -301,14 +292,7 @@ impl Engine {
                 if let Some(version) = &self.options.source_version {
                     output.version_id = Some(version.clone());
                 }
-                let object = client::from_head(key, &output)?;
-                // Tell waiting lookups before giving up the slot, even
-                // if the planner is still waiting for an earlier name.
-                // Zero means unseen. An empty file can share too.
-                if let Some(size) = largest.filter(|_| object.kind() != ObjectKind::Dir) {
-                    size.fetch_max(object.size.max(1), Relaxed);
-                }
-                Ok((object, output))
+                Ok((client::from_head(key, &output)?, output))
             })
             .transpose()
     }

@@ -605,13 +605,8 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
-// On a short copy the GETs can finish on the connections the HEADs
-// opened, even if some files turn out to be large. Allow three rounds
-// of small GETs on a distant service for switching to pay off.
-const SHARE_LOOKUPS_FROM: usize = 3 * super::tuning::FAR_SMALL_REQUESTS;
-
-/// The most sources that the open files leave room to look up at once.
-/// Each lookup may need a connection.
+/// The most sources that the open files leave room to look up at once. Each
+/// lookup takes a connection.
 fn lookup_room() -> usize {
     super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
@@ -3420,7 +3415,6 @@ impl Engine {
         // Consume entries as they enter the metadata window, releasing the raw
         // input immediately when this planner owns it. An in-process mapping
         // can remain shared; clone only its admitted entries in that case.
-        let names = manifest.as_ref().map_or(count, |m| m.entries.len());
         let (owned_entries, shared_manifest) = match manifest {
             Some(manifest) => match Arc::try_unwrap(manifest) {
                 Ok(manifest) => (manifest.entries, None),
@@ -3537,15 +3531,10 @@ impl Engine {
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
-        // The planner can queue more names than there are request slots.
-        // Share the sizes seen so far with the lookups still waiting.
-        let largest = (download && names >= SHARE_LOOKUPS_FROM && self.options.gateway.is_none())
-            .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
         let lookups = selectors.map(|selector| {
             let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
             let (destination, target) = (destination.cloned(), target.clone());
             let start = early.take();
-            let largest = largest.clone();
             async move {
                 engine.check_cancelled()?;
                 let selector = selector?;
@@ -3565,15 +3554,10 @@ impl Engine {
                 };
                 if !mapped && directory(selection) {
                     let mut early = None;
-                    // There can be thousands of these futures. Keep the
-                    // directory requests out of an ordinary file lookup.
                     if ahead() {
-                        let both = async {
-                            let checked = engine.check_prefix(bucket, key);
-                            let page = engine.first_page(bucket, &path);
-                            tokio::try_join!(checked, page)
-                        };
-                        early = Some(Early::Page(Box::pin(both).await?.1));
+                        let checked = engine.check_prefix(bucket, key);
+                        let page = engine.first_page(bucket, &path);
+                        early = Some(Early::Page(tokio::try_join!(checked, page)?.1));
                     }
                     return Ok((selector, None, None, early, start));
                 }
@@ -3585,16 +3569,7 @@ impl Engine {
                     // file; a server copy reads its checksums later if needed.
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
-                    let lookup = async |key: &str, checksums| {
-                        engine
-                            .source_head_within(
-                                engine.source_requests(),
-                                key,
-                                checksums,
-                                largest.as_deref(),
-                            )
-                            .await
-                    };
+                    let head = engine.source_head(key, ask_checksums);
                     let here = maybe
                         && start.is_none()
                         && recall::holds_files(destination.as_ref(), &selector.1);
@@ -3620,7 +3595,7 @@ impl Engine {
                         }
                     };
                     let head = async {
-                        let source = lookup(key, ask_checksums).await?;
+                        let source = head.await?;
                         if let Some(confirmed) = confirmed.filter(|_| source.is_none()) {
                             confirmed();
                         }
@@ -3638,11 +3613,11 @@ impl Engine {
                         early = listed.transpose()?.map(Early::Whole);
                     }
                     if source.is_none() && mapped {
-                        source = Box::pin(lookup(&format!("{key}/"), false)).await?;
+                        source = engine.source_head(&format!("{key}/"), false).await?;
                     }
                     if engine.options.route.between_buckets() {
                         exact = source.as_ref().map(|(object, _)| object.clone());
-                        copy_source = source.map(Box::new);
+                        copy_source = source;
                     } else {
                         exact = source.map(|(object, _)| object);
                         // Its file need not be read again if that was compared.
@@ -3655,9 +3630,7 @@ impl Engine {
                     }
                 }
                 if maybe && exact.is_none() && ahead() {
-                    early = Some(Early::Page(
-                        Box::pin(engine.first_page(bucket, &path)).await?,
-                    ));
+                    early = Some(Early::Page(engine.first_page(bucket, &path).await?));
                 }
                 // What a listing showed beneath the name of an object is not copied.
                 let start = start.filter(|_| exact.is_none());
@@ -3918,7 +3891,7 @@ impl Engine {
                             declared_size: false,
                         })
                     }),
-                    copy_source: copy_source.take(),
+                    copy_source: copy_source.take().map(Box::new),
                     source_object: if self.options.route.between_buckets() {
                         None
                     } else {
@@ -4245,8 +4218,7 @@ impl Engine {
         let clock = self.tuning.service_clock();
         let known_version = job.source_object.as_deref();
         let known_version = known_version.and_then(|object| object.version.as_deref());
-        // Keep the GET response out of the state held while awaiting a HEAD.
-        let (object, initial) = if get_first {
+        let initial = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self.source_version.request(known_version, |version| {
                 self.client
@@ -4260,13 +4232,17 @@ impl Engine {
                     .send()
             });
             let get = client::whole_object(job.size, get);
-            let output = slot.run(get).await.map_err(client::get_error)?;
+            Some(slot.run(get).await.map_err(client::get_error)?)
+        } else {
+            None
+        };
+        let object = if let Some(output) = &initial {
             let chosen = self.options.source_version.as_deref();
             let received = output.version_id();
             client::check_planned_version(&job.key, chosen, known_version, received)?;
             let expected_version = chosen.or(known_version);
             let object =
-                client::from_get(&job.key, job.size, range_size, expected_version, &output)?;
+                client::from_get(&job.key, job.size, range_size, expected_version, output)?;
             if let Some(known) = job.source_object.as_deref() {
                 anyhow::ensure!(
                     object.etag == known.etag && object.size == known.size,
@@ -4274,18 +4250,17 @@ impl Engine {
                 );
             }
             self.learn(&object, clock);
-            (object, Some(output))
+            object
         } else if let Some(object) = job.source_object.as_deref() {
-            (object.clone(), None)
+            object.clone()
         } else if let Some(marker) = marker {
-            (marker, None)
+            marker
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
             let ask_checksums = self.uses_provider_checksums()
                 && existing.is_some_and(|m| m.is_file() && m.len == job.size);
-            let head = client::whole_object(job.size, self.source_head(&job.key, ask_checksums));
-            let object = Box::pin(head)
+            client::whole_object(job.size, self.source_head(&job.key, ask_checksums))
                 .await?
                 .map(|(object, _)| object)
                 .inspect(|object| self.learn(object, clock))
@@ -4294,8 +4269,7 @@ impl Engine {
                         std::io::ErrorKind::NotFound,
                         "S3 source disappeared after listing",
                     )
-                })?;
-            (object, None)
+                })?
         };
         // A HEAD can supersede a stale listing. Balance the actual size
         // then, but keep the original layout for a latency-only change.
@@ -6524,125 +6498,6 @@ mod tests {
             cancelled: Default::default(),
             cancel_wake: Default::default(),
             uploads: Default::default(),
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    struct SourceChecks {
-        size: u64,
-        large: Option<&'static str>,
-        shared: Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
-    }
-    impl HttpConnector for SourceChecks {
-        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            assert_eq!(request.method(), "HEAD");
-            let share = client::SHARE_LOOKUP.try_with(|_| ()).is_ok();
-            let path = request.uri().split('?').next().unwrap();
-            let key = path.trim_end_matches('/').rsplit('/').next().unwrap();
-            self.shared.lock().unwrap().insert(key.to_owned(), share);
-            let size = if self.large == Some(key) {
-                65536
-            } else {
-                self.size
-            };
-            let mut response = HttpResponse::new(
-                200.try_into().unwrap(),
-                aws_smithy_types::body::SdkBody::empty(),
-            );
-            response.headers_mut().insert("etag", "\"first\"");
-            response
-                .headers_mut()
-                .insert("content-length", size.to_string());
-            HttpConnectorFuture::ready(Ok(response))
-        }
-    }
-    #[tokio::test]
-    async fn queued_source_checks_use_sizes_seen_while_waiting() {
-        let mut download = engine(&[
-            "cp",
-            "--from",
-            "s3://bucket",
-            "object",
-            "--as",
-            "local",
-            "--performance-tuning",
-            "s3-requests=1",
-        ]);
-        let service = SourceChecks {
-            size: 0,
-            large: Some("second"),
-            shared: Arc::default(),
-        };
-        download.client = client::throttling_tests::client(service.clone());
-        let requests = download.source_requests();
-        for (key, before, size, share, after) in [
-            ("directory/", 0, 0, false, 0),
-            ("first", 0, 0, false, 1),
-            ("second", 0, 4096, true, 65536),
-            ("third", 4096, 65536, false, 65536),
-        ] {
-            let largest = std::sync::atomic::AtomicU64::new(before);
-            let slot = requests.acquire().await;
-            let mut check = pin!(download.source_head_within(requests, key, false, Some(&largest)));
-            assert!(futures_util::poll!(&mut check).is_pending());
-            largest.store(size, Relaxed);
-            drop(slot);
-            check.await.unwrap().unwrap();
-            let name = key.trim_end_matches('/');
-            assert_eq!(service.shared.lock().unwrap()[name], share);
-            assert_eq!(largest.load(Relaxed), after);
-        }
-    }
-
-    #[tokio::test]
-    async fn named_downloads_keep_connections_for_large_gets() {
-        let names = (0..SHARE_LOOKUPS_FROM)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>();
-        for (count, mapped, large, share) in [
-            (SHARE_LOOKUPS_FROM - 1, false, None, false),
-            (SHARE_LOOKUPS_FROM, false, None, true),
-            (SHARE_LOOKUPS_FROM, false, Some("1"), false),
-            (SHARE_LOOKUPS_FROM - 1, true, None, false),
-            (SHARE_LOOKUPS_FROM, true, None, true),
-        ] {
-            let mut args = vec!["cp", "--from", "s3://bucket"];
-            if mapped {
-                args.extend(["--mapping", "names"]);
-            } else {
-                args.push("--src-non-dirs");
-                args.extend(names[..count].iter().map(String::as_str));
-            }
-            args.extend(["--into", "local", "--performance-tuning", "s3-requests=2"]);
-            let mut download = engine(&args);
-            if mapped {
-                let mut lines = Vec::new();
-                for name in &names[..count] {
-                    let path = serde_json::json!({"encoding": "utf-8", "value": name});
-                    let entry = serde_json::json!({"src": path, "dst": path, "kind": "file"});
-                    serde_json::to_writer(&mut lines, &entry).unwrap();
-                    lines.push(b'\n');
-                }
-                let parsed = crate::mapping::read_mapping_manifest(lines).unwrap();
-                Arc::make_mut(&mut download.args).mapping.parsed = Some(Arc::new(parsed));
-            }
-            let service = SourceChecks {
-                size: 4096,
-                large,
-                shared: Arc::default(),
-            };
-            download.client = client::throttling_tests::client(service.clone());
-            Arc::new(download)
-                .download_plan("", None, None)
-                .await
-                .unwrap();
-            let checks = service.shared.lock().unwrap();
-            assert_eq!(checks.len(), count);
-            // Either of the initial lookups may run first.
-            assert!(checks.values().any(|&shared| !shared));
-            // The final lookup has seen the first few replies, including
-            // the large object when present, and many small ones since.
-            assert_eq!(checks[&names[count - 1]], share);
         }
     }
 

@@ -109,30 +109,6 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
-    fn shared_lookups_only_enable_waiting_for_their_own_pool() {
-        let ahead = Arc::new(super::super::Ahead::default());
-        let source = "https://src.example/a".parse().unwrap();
-        let other = "https://src.example:8443/b".parse().unwrap();
-        let plain = "http://src.example/b".parse().unwrap();
-        for uri in [&source, &other, &plain] {
-            ahead.connected(uri, Duration::from_millis(150));
-            assert!(ahead.asked(uri).is_none());
-        }
-        ahead.shared_lookups(&source);
-        // Planning the data transfer can turn off waiting for other pools.
-        ahead.wait_for_pool(true);
-        assert!(ahead.asked(&other).is_some());
-        ahead.wait_for_pool(false);
-        assert!(ahead.asked(&other).is_none());
-        assert!(ahead.asked(&plain).is_none());
-        let file = "https://src.example/b".parse().unwrap();
-        assert_eq!(
-            ahead.asked(&file).unwrap().round,
-            Duration::from_millis(150)
-        );
-    }
-
-    #[test]
     fn a_source_listing_keeps_the_destination_pool_separate() {
         let ahead = Arc::new(super::super::Ahead::default());
         let dst = "https://dst.example/".parse().unwrap();

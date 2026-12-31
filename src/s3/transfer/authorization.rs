@@ -220,7 +220,7 @@ impl Engine {
                 Either::Right(async move {
                     engine.check_cancelled()?;
                     let found = engine
-                        .source_head_within(&requests, &job.key, false, None)
+                        .source_head_within(&requests, &job.key, false)
                         .await
                         .and_then(|found| Ok(found.ok_or_else(disappeared)?.0))
                         .map(|object| job.source_object = Some(Box::new(object)));

@@ -9,10 +9,7 @@ use super::{
     ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
     CONNECT_TIMEOUT,
 };
-use crate::s3::{
-    client::{BODY_IDLE_TIMEOUT, SHARE_LOOKUP},
-    tuning::FIRST_TRIP as SMALL,
-};
+use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
@@ -33,7 +30,7 @@ use tokio::{sync::Notify, time::Instant};
 // Don't pay for a separate pool when a handful of warm connections suffice.
 const INDEPENDENT: usize = 8;
 // The pool size for 4,096 requests once the protocol is known.
-const MAX_PROBES: usize = 64;
+const MAX_CALLBACK_PROBES: usize = 64;
 // As in the usual pool, free connections that have been idle for 90 s.
 const IDLE: Duration = Duration::from_secs(90);
 
@@ -58,10 +55,6 @@ pub(super) fn small_object() -> bool {
     OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
 }
 
-fn lookup_head<B>(request: &Request<B>) -> bool {
-    request.method() == Method::HEAD && SHARE_LOOKUP.try_with(|_| ()).is_ok()
-}
-
 /// A batch can share connections for a buffered PUT or a bounded first
 /// GET, even before the callback knows the size of the whole object.
 pub(in crate::s3) fn callback_request<F: Future>(
@@ -72,7 +65,7 @@ pub(in crate::s3) fn callback_request<F: Future>(
 }
 
 pub(super) fn callback() -> bool {
-    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::retrying()
+    CALLBACK.try_with(|&batched| batched).unwrap_or(false) && !crate::s3::tuning::callback_retry()
 }
 
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
@@ -131,10 +124,8 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
 }
 
 fn eligible(request: &Request<SdkBody>) -> bool {
-    let lookup = lookup_head(request);
     request.uri().scheme_str() == Some("https")
-        && !(lookup && crate::s3::tuning::retrying())
-        && (short_object(request, small_object() || lookup, callback()) || listing(request))
+        && (short_object(request, small_object(), callback()) || listing(request))
         && shareable(request.headers())
 }
 
@@ -382,10 +373,10 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
-        // Ordinary comparisons may reuse a listing connection. Only a
-        // batch of source lookups can start a pool with HEAD requests.
-        let lookup = lookup_head(request);
-        if request.method() == Method::HEAD && state.ready.is_empty() && !lookup {
+        // A copy may switch from fetching missing files to checking many
+        // existing ones. Use the same pool without making a metadata
+        // request probe a new destination for protocol support.
+        if request.method() == Method::HEAD && state.ready.is_empty() {
             return None;
         }
         if list && matches!(best, Choice::Full) && !self.connect.ahead.first_of_copy(request.uri())
@@ -425,25 +416,12 @@ impl Pools {
         };
         let spread = paths.saturating_mul(paths) < state.active;
         let grow = if state.ready.is_empty() {
-            // Callbacks and source lookups can start without a listing.
-            // Offer HTTP/2 on the sockets the first requests need, but
-            // first reuse connections from metadata checks. Source
-            // lookups have just made theirs, while connections from
-            // earlier callbacks may be long gone.
-            if state.active > INDEPENDENT && (lookup || callback()) {
+            // A callback batch has no initial listing. Offer HTTP/2 on the
+            // sockets the first requests need, but first reuse connections
+            // from metadata checks. Cap the estimate since some may be gone.
+            if state.active > INDEPENDENT && callback() {
                 let connected = self.connect.ahead.connections(request.uri());
-                let reuse = if lookup {
-                    // First let as many lookups use HTTP/1.1 as we
-                    // might send probes. If large files turn up later,
-                    // their ranges can start together on warm sockets.
-                    // Count a probe before TCP connects so it doesn't
-                    // displace one. During TLS a socket can count
-                    // twice, which just favors the ordinary pool.
-                    connected.saturating_add(state.opening).max(MAX_PROBES)
-                } else {
-                    connected.min(MAX_PROBES)
-                };
-                paths < MAX_PROBES && state.active > reuse
+                paths < MAX_CALLBACK_PROBES && state.active > connected.min(MAX_CALLBACK_PROBES)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
@@ -586,9 +564,6 @@ impl Turn {
                     return HTTP1.scope(handoff, http1(&usual, request, reuse)).await;
                 }
             };
-            if lookup_head(&request) {
-                pools.connect.ahead.shared_lookups(request.uri());
-            }
             Origin::add(&self.origin, socket.clone(), setup);
             self.opening = None;
             self.socket = Some(socket);

@@ -103,14 +103,6 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
-When you name many objects on the command line or in a mapping, syq may
-need no listing. On a direct download of at least 768 names, syq starts
-with HTTP/1.1 so it has connections ready for parallel reads if large
-files turn up later. Once a source metadata check finds a small file,
-syq can share connections for later checks and reuse them for the
-downloads. If a check finds a larger file, syq stops sharing for these
-checks. Retried source checks use HTTP/1.1.
-
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and
