@@ -55,6 +55,8 @@ struct State {
     undivided: AtomicUsize,
     /// An object that may be listed, but not read.
     unreadable: Mutex<Option<&'static str>>,
+    /// An object that cannot be written, as if the service had a problem.
+    unwritable: Mutex<Option<&'static str>>,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -77,9 +79,6 @@ struct State {
     /// As Google Cloud Storage does, keep an object's time when only its metadata
     /// is replaced.
     google: AtomicBool,
-    /// Read the next large object that is sent only once something was asked, and
-    /// expect that the rest of it never comes.
-    ended: AtomicBool,
 }
 
 /// Told what is requested, as in the log, and for a later page how many keys come
@@ -160,22 +159,6 @@ fn request(socket: &mut TcpStream, state: &State, head: &str) {
     ];
     if headers.contains_key("expect") {
         socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
-    }
-    let large = method == "PUT" && body.len() > 1 << 20;
-    if large && state.ended.swap(false, Ordering::Relaxed) {
-        let asked = |request: &String| request.starts_with("HEAD") || request.starts_with("LIST");
-        while !state.log.lock().unwrap().iter().any(asked) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        // Slowly, so that there is time to end it.
-        let mut read = 0;
-        while let Ok(more @ 1..) = socket.read(&mut body[..64 << 10]) {
-            read += more;
-            assert!(read < headers["content-length"].parse().unwrap());
-            thread::sleep(Duration::from_millis(5));
-        }
-        state.log.lock().unwrap().push(format!("ENDED {key}"));
-        return;
     }
     if method == "PUT" {
         socket.read_exact(&mut body).unwrap();
@@ -379,6 +362,10 @@ fn respond(
             reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
+            if *state.unwritable.lock().unwrap() == Some(&key[..]) {
+                let text = b"<Error><Code>RequestTimeout</Code></Error>";
+                return reply_and_stay(socket, 400, &[date], text, false);
+            }
             if headers.contains_key("if-none-match") && objects.contains_key(&key) {
                 let text = b"<Error><Code>PreconditionFailed</Code></Error>";
                 return reply_and_stay(socket, 412, &[date], text, false);
@@ -456,6 +443,7 @@ impl Store {
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
+            unwritable: Mutex::default(),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
@@ -466,7 +454,6 @@ impl Store {
             refused: AtomicUsize::new(usize::MAX),
             only: Mutex::default(),
             google: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -529,9 +516,12 @@ impl Store {
         self.command(args).capture_output().unwrap()
     }
     fn command(&self, args: &[&str]) -> Command {
+        self.command_of("cp", args)
+    }
+    fn command_of(&self, name: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command
-            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args([name, "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
             .env("AWS_ACCESS_KEY_ID", "test-access")

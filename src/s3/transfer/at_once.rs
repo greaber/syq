@@ -1,238 +1,97 @@
-//! Uploads that begin while syq still asks what the destination holds.
+//! Small uploads that do not ask first what the destination holds.
 //!
-//! That question takes a round trip and what the service needs to answer it. A
-//! few files are sent in the same time. So the first files are sent beside it, on
-//! the condition that nothing has their name yet. Where something has, the
-//! service refuses them, and they are copied like any others: compared with what
-//! is there, kept, or refused as the user asked.
+//! That question takes a round trip and what the service needs to answer it. For a
+//! few small files that is much of the copy. So they are sent on the condition that
+//! nothing has their name yet. Where something has, the service refuses them, and
+//! they are copied like any others: compared with what is there, and kept or
+//! replaced.
 //!
 //! That needs a service that keeps to the condition. Some ignore it, and would
 //! replace what is there.
 //!
-//! A file that is there already is sent in vain. So each file goes ahead just
-//! once from a machine. The names that did are noted before they are sent, and
-//! none goes if that is not possible. A copy that is repeated every minute asks
-//! first from the second time on.
+//! Files that are there already are sent in vain, which takes longest on a slow
+//! path. So only little is sent like this, and each name just once from a machine.
+//! The names are noted before that. A copy that is repeated every minute asks first
+//! from the second time on. So does the first copy to a bucket: in a new container,
+//! where nothing is ever noted, the same copy could be repeated every time.
 use super::*;
 use crate::s3::state;
-use aws_smithy_types::{body::SdkBody, byte_stream::ByteStream};
 use std::{
     collections::HashSet,
-    future::Future,
-    io::{Read as _, Seek as _, Write as _},
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::Path,
-    pin::Pin,
-    sync::Mutex,
-    task::{Context as Task, Poll},
     time::{Duration, SystemTime},
 };
-use tokio::task::JoinHandle;
 
-/// So many files go ahead at the most. Asking about more takes no longer.
+/// The most files of a copy that does not ask first, and the most bytes in all.
 const FILES: usize = 64;
-/// A larger file is ended if something turns out to be there. A smaller one is
-/// refused about as soon.
-const SMALL: u64 = 256 << 10;
+const BYTES: u64 = 2 << 20;
 /// Notes start over once they are this long.
 const NOTES: u64 = 128 << 10;
 /// How long they are kept if nothing is added.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-
-/// The files that went ahead, by their keys.
-#[derive(Default)]
-pub(super) struct AtOnce(Mutex<HashMap<String, Sent>>);
-/// A file that went ahead.
-struct Sent {
-    task: JoinHandle<Option<Result<Outcome>>>,
-    end: End,
-}
-impl Drop for Sent {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// How much of a file has been sent.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum State {
-    #[default]
-    NotAll,
-    All,
-    Ended,
-}
-/// Ends an upload, unless the service may have all of it. It could show what it
-/// has just stored to a question that was asked before.
-#[derive(Clone, Default)]
-pub(super) struct End(Arc<Mutex<State>>);
-impl End {
-    /// Returns whether the service never gets all of it.
-    fn end(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
-        if *state == State::NotAll {
-            *state = State::Ended;
-        }
-        *state == State::Ended
-    }
-    /// The body of an upload of `size` bytes that this can end.
-    pub fn of(&self, body: ByteStream, size: u64) -> ByteStream {
-        let end = self.clone();
-        ByteStream::new(body.into_inner().map_preserve_contents(move |body| {
-            SdkBody::from_body_1_x(Ending {
-                body,
-                left: size,
-                end: end.clone(),
-            })
-        }))
-    }
-}
-struct Ending {
-    body: SdkBody,
-    left: u64,
-    end: End,
-}
-impl http_body::Body for Ending {
-    type Data = bytes::Bytes;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Task<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(piece))) = &frame {
-            let taken = piece.data_ref().map_or(0, bytes::Bytes::len);
-            self.left = self.left.saturating_sub(taken as u64);
-            if self.left == 0 {
-                let mut state = self.end.0.lock().unwrap();
-                if *state == State::Ended {
-                    return Poll::Ready(Some(Err("something is there".into())));
-                }
-                *state = State::All;
-            }
-        }
-        frame
-    }
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-    fn size_hint(&self) -> http_body::SizeHint {
-        http_body::Body::size_hint(&self.body)
-    }
-}
+/// The part of a name's hash that is noted.
+type Name = [u8; 8];
 
 impl Engine {
-    /// Whether files may go ahead: where the service keeps to the condition, and
-    /// where nothing but their names decides whether new ones are wanted.
-    fn sends_at_once(&self) -> bool {
+    /// Whether all of `plan` is sent without asking first. Nothing but their names may
+    /// decide whether new files are wanted. A move also needs to know that it can look
+    /// at what it has sent. Files that are sent in vain would use up a bandwidth limit.
+    pub(super) fn sends_at_once(&self, plan: &[Source]) -> bool {
         self.options.keeps_what_is_there()
+            && !plan.is_empty()
+            && plan.len() <= FILES
+            && plan.iter().map(Source::object_size).sum::<u64>() <= BYTES
+            && plan.iter().all(|source| source.expected_hash.is_none())
             && self.authorization.is_none()
             && !self.args.dry_run
             && !self.args.delete
+            && !self.args.copy_policy.moving
+            && !self.args.protects_existing_contents()
+            && self.args.native.target_existence != Existence::New
             && discovery::trusts_absence(&self.args)
+            && self.bandwidth.is_none()
+            // Without notes, each repetition would send them in vain.
+            && self.are_new(plan).unwrap_or(false)
     }
-    /// Send the first files of `plan` beside the question what is there.
-    pub(super) fn send_at_once(self: &Arc<Self>, plan: &[Source]) -> AtOnce {
-        let at_once = AtOnce::default();
-        if !self.sends_at_once() {
-            return at_once;
-        }
-        // The question takes one of the requests that the user allows.
-        let most = FILES.min(self.tuning.request_capacity().saturating_sub(1));
-        let first: Vec<_> = plan
-            .iter()
-            .filter(|source| source.object_size() <= self.part_size(source.object_size()))
-            .filter(|source| self.remembered_upload(source).is_none())
-            .take(most)
-            .collect();
-        if first.is_empty() {
-            return at_once;
-        }
-        let new = self.destination_prefixes().and_then(|prefixes| {
-            let directory = crate::user_dirs::cache_dir().context("no cache")?;
-            let endpoint = self.options.endpoint.as_deref().unwrap_or("AWS");
-            let place = format!("{endpoint}\n{}\n{}", self.options.bucket, prefixes[0]);
-            let keys: Vec<_> = first.iter().map(|source| source.key.as_str()).collect();
-            note(&directory.join("syq/s3-sent"), &place, &keys)
-        });
-        // Without notes, each repetition would send them in vain.
-        let Ok(new) = new else {
-            return at_once;
-        };
-        for (source, _) in first.into_iter().zip(new).filter(|(_, new)| *new) {
-            let (engine, key) = (self.clone(), source.key.clone());
-            let end = End::default();
-            let task = tokio::spawn(engine.send_if_new(source.clone(), end.clone()));
-            at_once.0.lock().unwrap().insert(key, Sent { task, end });
-        }
-        at_once
+    /// Whether no upload from this machine has sent anything of `plan` to this bucket,
+    /// but one has sent something else. Notes these names.
+    fn are_new(&self, plan: &[Source]) -> Result<bool> {
+        let directory = crate::user_dirs::cache_dir().context("no cache")?;
+        let endpoint = self.options.endpoint.as_deref().unwrap_or("AWS");
+        let bucket = format!("{endpoint}\n{}", self.options.bucket);
+        let keys = plan.iter().map(|source| source.key.as_str());
+        note(&directory.join("syq/s3-sent"), &bucket, keys)
     }
-    /// Upload `source` if nothing has its key. `None` if something has, or if the
-    /// service refuses it for another reason, which may be the condition.
-    async fn send_if_new(self: Arc<Self>, source: Source, end: End) -> Option<Result<Outcome>> {
-        let large = source.object_size() > SMALL;
-        let prepared = self.prepare_upload(source, Listed::Absent, 0, None).await;
-        let mut prepared = match prepared {
+    /// Upload `source` if nothing has its key. `None` if something has, or if it is
+    /// not allowed, since the file could be there already.
+    pub(super) async fn send_if_new(
+        self: &Arc<Self>,
+        source: Source,
+        index: usize,
+    ) -> Option<Result<Outcome>> {
+        let prepared = self.prepare_upload(source, Listed::Absent, 0, Some(index));
+        let mut prepared = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => return Some(Err(error)),
         };
         if let UploadPreparation::Ready(upload) = &mut prepared {
             upload.must_be_new = true;
-            upload.end = large.then_some(end);
         }
         let result = self.execute_upload(prepared).await;
         let refused = |error: &anyhow::Error| {
             let failure = error.downcast_ref::<client::RequestFailure>();
-            failure.is_some_and(client::RequestFailure::refused)
+            failure.is_some_and(client::RequestFailure::condition_refused)
         };
         (!result.as_ref().is_err_and(refused)).then_some(result)
     }
-    /// What became of the file for `key`, for which the destination's listing
-    /// says `listed`. `None` if it is to be copied like any other: it did not go
-    /// ahead, or something else has its key.
-    pub(super) async fn sent_at_once(
-        &self,
-        at_once: &AtOnce,
-        (key, size): (&str, u64),
-        listed: impl Future<Output = Listed>,
-    ) -> Option<Result<Outcome>> {
-        let mut sent = at_once.0.lock().unwrap().remove(key)?;
-        let is_there = async {
-            let there = size > SMALL
-                && match listed.await {
-                    Listed::Present(_) | Listed::Copied(_) => true,
-                    Listed::Absent => false,
-                    Listed::Unknown => {
-                        matches!(self.upload_head(key, false, None).await, Ok(Some(_)))
-                    }
-                };
-            if !there {
-                std::future::pending::<()>().await;
-            }
-        };
-        let result = tokio::select! {
-            biased;
-            result = &mut sent.task => result,
-            () = is_there => match sent.end.end() {
-                true => return None,
-                false => (&mut sent.task).await,
-            },
-        };
-        match result {
-            Ok(result) => result,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => None,
-        }
-    }
 }
 
-/// Note that the files for `keys` go ahead to `place`. Returns which of them have not
-/// before.
-fn note(directory: &Path, place: &str, keys: &[&str]) -> Result<Vec<bool>> {
-    let hash = |text: &str| -> [u8; 8] {
-        let hash = blake3::hash(text.as_bytes());
-        *hash.as_bytes().first_chunk().unwrap()
-    };
+/// Note `keys` of `bucket`. Returns whether there were notes for it, but of none of
+/// these.
+fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>) -> Result<bool> {
     let root = state::private_directory(directory)?;
-    let name = blake3::hash(place.as_bytes()).to_hex();
+    let name = blake3::hash(bucket.as_bytes()).to_hex();
     let path = RelativePath::new(name.as_bytes())?;
     let mut file = if root.metadata_optional(&path)?.is_some() {
         root.open_regular_read_write(&path)?
@@ -242,26 +101,32 @@ fn note(directory: &Path, place: &str, keys: &[&str]) -> Result<Vec<bool>> {
     };
     let mut noted = Vec::new();
     (&file).take(NOTES).read_to_end(&mut noted)?;
-    let known: HashSet<[u8; 8]> = noted
-        .chunks_exact(8)
-        .filter_map(|hash| hash.try_into().ok())
-        .collect();
-    let new: Vec<_> = keys.iter().map(|key| !known.contains(&hash(key))).collect();
-    let add: Vec<u8> = keys
+    let (known, _) = noted.as_chunks::<8>();
+    let end = 8 * known.len() as u64;
+    let known: HashSet<Name> = known.iter().copied().collect();
+    let names = keys.map(|key| {
+        *blake3::hash(key.as_bytes())
+            .as_bytes()
+            .first_chunk()
+            .unwrap()
+    });
+    let names: Vec<Name> = names.collect();
+    let new: Vec<Name> = names
         .iter()
-        .zip(&new)
-        .filter(|(_, new)| **new)
-        .flat_map(|(key, _)| hash(key))
+        .copied()
+        .filter(|name| !known.contains(name))
         .collect();
-    if !add.is_empty() {
-        // Two copies at once can lose some of these. Then those go ahead again.
-        if noted.len() as u64 + add.len() as u64 > NOTES {
+    if !new.is_empty() {
+        // Two copies at once can lose some of these. Then those are sent again.
+        if end + 8 * new.len() as u64 > NOTES {
             file.set_len(0)?;
             file.rewind()?;
+        } else {
+            file.seek(SeekFrom::Start(end))?;
         }
-        file.write_all(&add)?;
+        file.write_all(new.as_flattened())?;
     }
-    Ok(new)
+    Ok(!known.is_empty() && new.len() == names.len())
 }
 /// Remove notes to which nothing was added for long.
 fn expire(directory: &Path) {
