@@ -26,13 +26,13 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use syq_proto::udp::Speed;
+use syq_proto::udp::{takes_as_long, Route, Speed};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * HOUR.as_secs());
@@ -47,6 +47,11 @@ const ANSWERED: Duration = Duration::from_secs(30 * DAY.as_secs());
 /// How long a copy begins as fast as an earlier one went on. If the path is slower by then,
 /// it carries too much for a round trip or two.
 const FAST_FOR: Duration = HOUR;
+
+/// How long a copy sends its data over UDP without asking whether that gets through, once
+/// an earlier copy's did. Asking takes a round trip. If it no longer does, that takes the
+/// copy about two round trips more than asking would have.
+const GETS_THROUGH_FOR: Duration = DAY;
 
 /// More than one of these files ever takes.
 const MOST_BYTES: usize = 16 << 10;
@@ -165,8 +170,34 @@ struct Facts {
     /// When none did in the usual time.
     #[serde(skip_serializing_if = "Option::is_none")]
     port_silent: Option<Moment>,
+    /// Where data last went over UDP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_route: Option<UdpRoute>,
     to_server: OneWay,
     from_server: OneWay,
+}
+
+impl Facts {
+    fn port_answered(&mut self) {
+        // Not with every copy.
+        if !self.port_answered.is_some_and(|it| it.is_within(DAY)) {
+            self.port_answered = Some(Moment::now());
+        }
+        self.port_silent = None;
+    }
+}
+
+/// `syq_proto::udp::Route`, and when it was the one that data took.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UdpRoute {
+    at: Moment,
+    /// It stands for the address and does not tell it (`Place::sign`).
+    address: String,
+    round_trip_us: u64,
+    segment: usize,
+    guarded: bool,
+    /// The same address accepts TCP connections.
+    tcp: bool,
 }
 
 /// Of the data that goes one way.
@@ -229,6 +260,17 @@ impl UdpSpeed {
     }
 }
 
+impl UdpRoute {
+    /// Whether this one says nothing new after another one that is still young.
+    fn repeats(&self, earlier: &Self) -> bool {
+        let time = |it: &Self| Duration::from_micros(it.round_trip_us);
+        let what = |it: &Self| (it.address.clone(), it.segment, it.guarded, it.tcp);
+        what(self) == what(earlier)
+            && takes_as_long(time(self), time(earlier))
+            && earlier.at.is_within(GETS_THROUGH_FOR / 4)
+    }
+}
+
 /// What is remembered of one server, as it is reached from one network. The default is
 /// nothing, and forgets everything.
 #[derive(Clone, Debug, Default)]
@@ -245,6 +287,8 @@ pub(crate) struct Memory {
 struct Place {
     directory: Directory,
     name: OsString,
+    /// Nobody can tell it from the name.
+    key: [u8; 32],
 }
 
 impl Memory {
@@ -286,7 +330,12 @@ impl Memory {
         };
         let digits = &blake3::hash(of.as_bytes()).to_hex()[..DIGITS];
         let name = format!("{PREFIX}{digits}").into();
-        let place = Place { directory, name };
+        let key = blake3::derive_key("syq tuning memory addresses", of.as_bytes());
+        let place = Place {
+            directory,
+            name,
+            key,
+        };
         Self {
             facts: place.read().unwrap_or_default(),
             place: Some(place),
@@ -337,13 +386,7 @@ impl Memory {
 
     /// An address accepted a connection, or answered over UDP.
     pub(super) fn port_answered(&self) {
-        self.note(|facts| {
-            // Not with every copy.
-            if !facts.port_answered.is_some_and(|it| it.is_within(DAY)) {
-                facts.port_answered = Some(Moment::now());
-            }
-            facts.port_silent = None;
-        });
+        self.note(Facts::port_answered);
     }
 
     /// No address did in the usual time.
@@ -427,6 +470,66 @@ impl UdpMemory {
         self.note(|it| (it.udp_was_slower, it.udp_was_faster) = (None, None));
     }
 
+    /// Which of these `addresses` data went to over UDP lately, and whether TCP gets there
+    /// as well.
+    pub(super) fn route(&self, addresses: &[SocketAddr]) -> Option<(Route, bool)> {
+        let known = self.memory.facts.udp_route.as_ref()?;
+        let place = self.memory.place.as_ref()?;
+        let is_same = |to: &&SocketAddr| place.sign(to.ip()) == known.address;
+        let address = addresses.iter().find(is_same)?;
+        let route = Route {
+            address: *address,
+            round_trip: Duration::from_micros(known.round_trip_us),
+            segment: known.segment,
+            guarded: known.guarded,
+        };
+        // Somebody may have changed the file.
+        let is_known = known.at.is_within(GETS_THROUGH_FOR) && Route::has_segment(route.segment);
+        is_known.then_some((route, known.tcp))
+    }
+
+    /// Data has gone there, whose address accepts TCP connections as well if `tcp`.
+    pub(super) fn note_route(&self, route: &Route, tcp: bool) {
+        let Some(place) = &self.memory.place else {
+            return;
+        };
+        let now = UdpRoute {
+            at: Moment::now(),
+            address: place.sign(route.address.ip()),
+            round_trip_us: route.round_trip.as_micros() as u64,
+            segment: route.segment,
+            guarded: route.guarded,
+            tcp,
+        };
+        self.memory.note(|facts| {
+            facts.port_answered();
+            if !facts.udp_route.as_ref().is_some_and(|it| now.repeats(it)) {
+                facts.udp_route = Some(now);
+            }
+        });
+    }
+
+    /// Data still goes there, as this `route` shows. That it does over TCP is as old as it
+    /// was.
+    pub(super) fn correct_route(&self, route: &Route) {
+        let Some(place) = &self.memory.place else {
+            return;
+        };
+        let address = place.sign(route.address.ip());
+        self.memory.note(|facts| {
+            // Another copy may have gone to another address meanwhile.
+            let known = facts.udp_route.as_mut();
+            if let Some(known) = known.filter(|known| known.address == address) {
+                (known.segment, known.guarded) = (route.segment, route.guarded);
+            }
+        });
+    }
+
+    /// Nothing gets through there any more.
+    pub(super) fn forget_route(&self) {
+        self.memory.note(|facts| facts.udp_route = None);
+    }
+
     /// How fast its data can begin to go.
     pub(super) fn speed(&self) -> Option<Speed> {
         self.facts().udp_speed.as_ref()?.get()
@@ -473,6 +576,13 @@ impl Place {
             self.make_room(&directory)?;
         }
         Ok(())
+    }
+
+    /// What stands for an `address` in this file. Whoever has only that cannot find out which
+    /// it is.
+    fn sign(&self, address: IpAddr) -> String {
+        let digits = blake3::keyed_hash(&self.key, address.to_string().as_bytes());
+        digits.to_hex()[..DIGITS / 2].into()
     }
 
     fn path(&self) -> PathBuf {
@@ -568,7 +678,8 @@ mod tests {
         ];
         let speeds = [&mut to.udp_speed, &mut from.udp_speed];
         let speeds = speeds.into_iter().flatten().map(|speed| &mut speed.at);
-        for moment in moments.into_iter().flatten().chain(speeds) {
+        let route = facts.udp_route.iter_mut().map(|route| &mut route.at);
+        for moment in moments.into_iter().flatten().chain(speeds).chain(route) {
             moment.0 = moment.0.checked_add_signed(seconds).unwrap();
         }
         place.write(&facts).unwrap();
@@ -728,6 +839,83 @@ mod tests {
         to().note_speed(elsewhere);
         assert_eq!(to().speed(), Some(elsewhere));
         assert_eq!(UdpMemory::default().speed(), None);
+    }
+
+    #[test]
+    fn the_way_that_data_took_is_remembered_for_a_day_without_its_address() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let look_up = |of: &str| Memory::for_test(cache.path(), of).going(Way::ToServer);
+        let addresses = ["10.0.0.7:47600", "[2001:db8::7]:47600"].map(|it| it.parse().unwrap());
+        let route = Route {
+            address: addresses[1],
+            round_trip: Duration::from_millis(80),
+            segment: 1452,
+            guarded: true,
+        };
+        assert_eq!(look_up("box").route(&addresses), None);
+        look_up("box").note_route(&route, true);
+        assert_eq!(look_up("box").route(&addresses), Some((route, true)));
+        // The port may be another one each time, but the address has to be there.
+        let address: SocketAddr = "[2001:db8::7]:47605".parse().unwrap();
+        let moved = Route { address, ..route };
+        assert_eq!(look_up("box").route(&[address]), Some((moved, true)));
+        assert_eq!(look_up("box").route(&addresses[..1]), None);
+        assert_eq!(look_up("other").route(&addresses), None);
+        // The files do not even tell that two servers have an address in common.
+        look_up("other").note_route(&route, false);
+        let known = |of| {
+            let text = std::fs::read_to_string(look_up(of).memory.place.unwrap().path()).unwrap();
+            assert!(!text.contains("2001:db8"), "{text}");
+            serde_json::from_str::<Facts>(&text)
+                .unwrap()
+                .udp_route
+                .unwrap()
+        };
+        assert_ne!(known("box").address, known("other").address);
+
+        // Data that goes the other way takes it as well.
+        let down = Memory::for_test(cache.path(), "box").going(Way::FromServer);
+        assert!(down.route(&addresses).is_some());
+        let pass = |time| shift(&look_up("box").memory, -seconds(time));
+        pass(DAY - HOUR);
+        assert!(look_up("box").route(&addresses).is_some());
+        look_up("box").note_route(&route, true);
+        pass(DAY - HOUR);
+        assert!(look_up("box").route(&addresses).is_some());
+        pass(2 * HOUR);
+        assert_eq!(look_up("box").route(&addresses), None);
+
+        // What a copy on this way finds out counts, but not for longer.
+        look_up("box").note_route(&route, true);
+        pass(DAY - HOUR);
+        let smaller = Route {
+            segment: 1232,
+            guarded: false,
+            ..route
+        };
+        look_up("box").correct_route(&smaller);
+        assert_eq!(look_up("box").route(&addresses), Some((smaller, true)));
+        pass(2 * HOUR);
+        assert_eq!(look_up("box").route(&addresses), None);
+
+        // No such datagrams are ever tried. Somebody has changed the file.
+        look_up("box").note_route(
+            &Route {
+                segment: 37,
+                ..route
+            },
+            true,
+        );
+        assert_eq!(look_up("box").route(&addresses), None);
+
+        look_up("box").note_route(&route, true);
+        look_up("box").correct_route(&Route {
+            address: addresses[0],
+            ..smaller
+        });
+        assert_eq!(look_up("box").route(&addresses), Some((route, true)));
+        look_up("box").forget_route();
+        assert_eq!(look_up("box").route(&addresses), None);
     }
 
     #[test]

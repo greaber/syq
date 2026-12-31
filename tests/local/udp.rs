@@ -694,7 +694,11 @@ fn a_copy_begins_as_fast_as_an_earlier_one_went() {
         assert_same_tree(&t.path("src"), &t.path(to));
         let log = stderr_of(&out);
         assert!(log.contains("transport: encrypted UDP"), "{log}");
-        log.contains("/s, as an earlier copy found out")
+        let at_once = log.contains("used at once, as an earlier copy got through");
+        assert_ne!(at_once, log.contains("answered in"), "{log}");
+        let as_fast = log.contains("/s, as an earlier copy found out");
+        assert!(at_once || !as_fast, "{log}");
+        as_fast
     };
     let home = "127.0.0.1 50000 127.0.0.1 22";
     let known = |way: &str| {
@@ -712,6 +716,115 @@ fn a_copy_begins_as_fast_as_an_earlier_one_went() {
     assert!(begins_fast("down again", true, home));
     let elsewhere = "127.0.0.2 50000 127.0.0.1 22";
     assert!(!begins_fast("elsewhere", false, elsewhere));
+}
+
+/// An earlier copy got through over UDP, so the next one's data goes there at once. By now
+/// something on the way drops it. TCP or SSH carries it then, and later copies ask again.
+#[test]
+fn a_copy_goes_another_way_where_udp_got_through_before() {
+    let copies = |pull: bool, before: bool, over_tcp: bool, limited: bool| {
+        let t = Tmp::new();
+        tree(&t);
+        let took = std::cell::Cell::new(std::time::Duration::ZERO);
+        let copy = |to: &str, blocked: bool| {
+            let mut args = paths(&t, pull);
+            *args.last_mut().unwrap() = t.s(to);
+            let mut command = command_over(&fake_ssh(&t), &t, pull);
+            command.env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22");
+            command.env_remove("SYQ_TEST_REQUIRE_TCP");
+            if blocked {
+                // It lets nothing in that the server has not asked for first.
+                command.env("SYQ_TEST_UDP_FIREWALL", "60000");
+            }
+            if !if blocked { over_tcp } else { before } {
+                command.env("SYQ_TEST_TCP_BLOCKED", "1");
+            }
+            if limited {
+                command.args(["--resource-limits", "bandwidth=500M"]);
+            }
+            let began = std::time::Instant::now();
+            let out = command.args(&args).run().unwrap();
+            took.set(began.elapsed());
+            assert_output_ok(&out);
+            assert_same_tree(&t.path("src"), &t.path(to));
+            stderr_of(&out)
+        };
+        let facts = || connection_memories(&t).pop().unwrap().1;
+        let log = copy("first", false);
+        assert!(log.contains("answered in"), "{log}");
+        assert_eq!(facts()["udp_route"]["guarded"], false);
+        let text = facts().to_string();
+        assert!(!text.contains("127.0.0.1"), "{text}");
+
+        let log = copy("second", true);
+        assert!(log.contains("used at once"), "{log}");
+        if facts()["udp_route"]["guarded"] == true {
+            // On a busy machine it may hear of the firewall before it sends anything.
+            return false;
+        }
+        let other = if over_tcp { "TCP" } else { "SSH" };
+        let said = format!("sending file data over {other} from now on");
+        assert_eq!(log.matches(&said).count(), 1, "{log}");
+        assert!(!log.contains("reachability preflight passed"), "{log}");
+        // No connection waited until it had to give up on its own.
+        assert!(took.get().as_secs() < 5, "{:?}: {log}", took.get());
+        assert!(facts()["udp_route"].is_null());
+
+        // This one asks, and finds what the firewall does let in.
+        let log = copy("third", true);
+        assert!(log.contains("past a firewall"), "{log}");
+        assert!(log.contains("transport: encrypted UDP"), "{log}");
+        assert_eq!(facts()["udp_route"]["guarded"], true);
+        let log = copy("fourth", true);
+        assert!(
+            log.contains("an earlier copy got through, past a firewall"),
+            "{log}"
+        );
+        assert!(!log.contains("from now on"), "{log}");
+        true
+    };
+    // Whether TCP got through as well before, and now. A limited copy waits for each
+    // connection to open.
+    for (pull, before, over_tcp, limited) in [
+        (false, true, true, false),
+        (true, true, true, true),
+        (false, true, false, true),
+        (true, true, false, false),
+        (false, false, true, false),
+    ] {
+        repeat_until_it_happens(|| copies(pull, before, over_tcp, limited));
+    }
+}
+
+/// Nothing but SSH gets through any more. The next copy asks, and later ones know.
+#[test]
+fn a_copy_goes_over_ssh_where_udp_got_through_before() {
+    let t = Tmp::new();
+    tree(&t);
+    let copy = |to: &str, blocked: bool| {
+        let mut args = paths(&t, false);
+        *args.last_mut().unwrap() = t.s(to);
+        let mut command = command_over(&fake_ssh(&t), &t, false);
+        command.env("FAKE_SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22");
+        command.env_remove("SYQ_TEST_REQUIRE_TCP");
+        if blocked {
+            command.env("SYQ_TEST_UDP_BLOCKED", "1");
+            command.env("SYQ_TEST_TCP_BLOCKED", "1");
+        }
+        let out = command.args(&args).run().unwrap();
+        assert_output_ok(&out);
+        assert_same_tree(&t.path("src"), &t.path(to));
+        stderr_of(&out)
+    };
+    copy("first", false);
+    let log = copy("second", true);
+    assert!(log.contains("used at once"), "{log}");
+    let said = log.matches("over SSH from now on").count();
+    assert_eq!(said, 1, "{log}");
+    let facts = connection_memories(&t).pop().unwrap().1;
+    assert!(facts["udp_route"].is_null(), "{facts}");
+    let log = copy("third", true);
+    assert!(!log.contains("used at once"), "{log}");
 }
 
 /// For a day, copies that go the same way then use TCP from the start.
