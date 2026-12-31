@@ -7,6 +7,7 @@ use crate::{
         root_metadata_from_std, OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath,
         Root, RootMetadata,
     },
+    scan::ahead::{Order, Reader, Reading},
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -338,7 +339,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         PinnedPath::Directory(d) => d.into_parts().0,
         _ => bail!("source base is not a directory"),
     };
-    let matcher = crate::scan::build_ignore(&args.selection.ignore_lines)?;
+    let matcher = crate::scan::build_ignore(&args.selection.ignore_lines)?.map(Arc::new);
     let mut selectors = Vec::new();
     if args.mapping.input.is_some() {
         let manifest = crate::mapping::load(args)?;
@@ -501,32 +502,44 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     } else {
         Some(false)
     };
-    for (source, selection) in selected {
-        if args.delete && source.kind() == ObjectKind::Dir {
-            prune.scope(source.key.as_bytes());
-        }
-        let mut stack = vec![(source, selection == SourceSelection::Contents, true)];
-        while let Some((mut source, contents, selected_root)) = stack.pop() {
-            // Directory roots restart anchoring; explicit leaves match their
-            // source basename, independently of destination placement.
-            let ignored = if selected_root {
-                source.kind() != ObjectKind::Dir
-                    && crate::scan::selected_file_is_ignored(matcher.as_ref(), &source.label)
-            } else {
-                matcher.as_ref().is_some_and(|m| {
-                    crate::scan::path_is_ignored(m, &source.path, source.kind() == ObjectKind::Dir)
-                })
-            };
-            if ignored {
-                ignored_count += 1;
-                // Descendants are protected by the destination matcher, which
-                // restarts anchoring at the most specific selected root. An
-                // explicit leaf can be renamed, so protect its target directly.
-                if selected_root {
-                    prune.protect(source.key.as_bytes());
-                }
-                continue;
+    // A mapping names each entry of a directory that it wants.
+    let walks = |source: &Source| source.kind() == ObjectKind::Dir && args.mapping.input.is_none();
+    let walked = selected.iter().filter(|(source, _)| walks(source));
+    let mut reader = Reader::new(Reading {
+        bases: walked
+            .map(|(source, _)| (source.root.clone(), Vec::new(), Some(source.meta.dev)))
+            .collect(),
+        ignore: matcher.clone(),
+        report_ignored: false,
+        link_targets: false,
+        depth: None,
+        selects: None,
+        order: Order::Nested,
+        hold: Some(true),
+    });
+    // The reader gets to know all of them first, to read small ones together.
+    let starts: Vec<_> = selected
+        .iter()
+        .map(|(source, _)| walks(source).then(|| reader.start(b"", source.meta)))
+        .collect();
+    for ((source, selection), start) in selected.into_iter().zip(starts) {
+        if source.kind() == ObjectKind::Dir {
+            if args.delete {
+                prune.scope(source.key.as_bytes());
             }
+        } else if crate::scan::selected_file_is_ignored(matcher.as_deref(), &source.label) {
+            // Directories restart anchoring; explicit leaves match their
+            // source basename, independently of destination placement.
+            ignored_count += 1;
+            // Descendants are protected by the destination matcher, which
+            // restarts anchoring at the most specific selected root. An
+            // explicit leaf can be renamed, so protect its target directly.
+            prune.protect(source.key.as_bytes());
+            continue;
+        }
+        let selected_label = source.label.clone();
+        let mut stack = vec![(source, start, selection == SourceSelection::Contents)];
+        while let Some((mut source, directory, contents)) = stack.pop() {
             // As in `Planner::scan_source`.
             if !contents {
                 let meta = &source.meta;
@@ -552,26 +565,34 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 }
             }
             if source.kind() == ObjectKind::Dir {
-                let rel = RelativePath::new(&source.path)?;
-                for name in if args.mapping.input.is_none() {
-                    source.root.read_directory(&rel)?
-                } else {
-                    Vec::new()
-                } {
-                    let mut child = source.clone();
-                    if !child.path.is_empty() {
-                        child.path.push(b'/');
-                    }
-                    child.path.extend_from_slice(&name);
-                    child.meta = child.root.metadata(&RelativePath::new(&child.path)?)?;
-                    child.label = crate::fsops::join(&source.label, &name);
-                    child.key = join(
-                        &source.key,
-                        &key_path(&name).with_context(|| {
-                            format!("source {:?}", OsStr::from_bytes(&child.label))
-                        })?,
-                    );
-                    stack.push((child, false, false));
+                if let Some(directory) = directory {
+                    let first = stack.len();
+                    ignored_count += reader.take_whole(&directory, |found| {
+                        let label = |path: &[u8]| crate::fsops::join(&selected_label, path);
+                        let shown =
+                            |path: &[u8]| format!("source {:?}", OsStr::from_bytes(&label(path)));
+                        let (entry, below, _, len) =
+                            found.map_err(|(path, error)| error.context(shown(&path)))?;
+                        let path = &entry.path;
+                        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+                        let name = key_path(name).with_context(|| shown(path))?;
+                        let child = Source {
+                            root: source.root.clone(),
+                            meta: crate::fsops::root_metadata_of(&entry, len),
+                            key: join(&source.key, &name),
+                            label: label(path),
+                            path: entry.path,
+                            mapped: false,
+                            open_noatime: source.open_noatime,
+                            metadata: None,
+                            expected_hash: None,
+                            _pin: None,
+                        };
+                        stack.push((child, below, false));
+                        Ok(())
+                    })?;
+                    // The reader expects the walk to go on with the first of them.
+                    stack[first..].reverse();
                 }
                 if contents {
                     continue;
@@ -1192,6 +1213,178 @@ mod tests {
                 .status_guarded()
                 .unwrap();
             assert!(status.success(), "with {CARD}");
+        }
+    }
+
+    fn planned(words: &[&str]) -> Result<UploadPlan> {
+        let words = [&["cp"], words, &["--to", "s3://bucket"]].concat();
+        let words: Vec<_> = words.iter().map(std::ffi::OsString::from).collect();
+        let mut args = Args::parse_args(&words)?;
+        args.read_copy_inputs()?;
+        upload_plan(&args)
+    }
+
+    /// Everything comes as it is, after the directory that it is in and by name,
+    /// also from a directory that is read in parts. What is ignored is not looked
+    /// at, so its name need not be fit for a key.
+    #[test]
+    fn a_plan_holds_every_tree_in_order() {
+        fn expect(directory: &Path, key: &str, keys: &mut Vec<String>) {
+            let names = std::fs::read_dir(directory).unwrap();
+            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            for name in names
+                .iter()
+                .filter(|name| !name.as_bytes().ends_with(b".tmp"))
+            {
+                let (path, key) = (directory.join(name), join(key, name.to_str().unwrap()));
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    keys.push(format!("{key}/"));
+                    expect(&path, &key, keys);
+                } else {
+                    keys.push(key);
+                }
+            }
+        }
+        let temp = crate::test_support::tempdir().unwrap();
+        let write = |path: &str| {
+            let path = temp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, path.as_os_str().as_bytes()).unwrap();
+        };
+        // The walk reads the directory that it starts from itself, and takes one with
+        // so many names in parts. Threads take larger ones whole.
+        for index in 0..2500 {
+            let within = if index % 100 == 0 { "/in/file" } else { "" };
+            write(&format!("first/{index}{within}"));
+        }
+        for name in ["a/b/c", "a-/b", "a.tmp/b", "b.tmp", "b"] {
+            write(&format!("first/{name}"));
+            write(&format!("second/{name}"));
+        }
+        std::os::unix::fs::symlink("a/b", temp.path().join("first/link")).unwrap();
+        // macOS has no such names.
+        #[cfg(target_os = "linux")]
+        std::fs::write(
+            temp.path()
+                .join("second")
+                .join(OsStr::from_bytes(b"\xff.tmp")),
+            b"",
+        )
+        .unwrap();
+        let mut expected = vec!["to/first/".to_owned()];
+        expect(&temp.path().join("first"), "to/first", &mut expected);
+        expected.push("to/second/".into());
+        expect(&temp.path().join("second"), "to/second", &mut expected);
+
+        let base = temp.path().to_str().unwrap();
+        let words = [
+            "-C", base, "--ignore", "*.tmp", "--srcs", "first", "second", "--into", "to",
+        ];
+        let plan = planned(&words).unwrap();
+        let keys: Vec<_> = plan.sources.iter().map(|source| &source.key[..]).collect();
+        assert_eq!(keys, expected);
+        assert_eq!(plan.ignored, if cfg!(target_os = "linux") { 5 } else { 4 });
+        for source in plan.sources {
+            let label = source.key.strip_prefix("to/").unwrap();
+            assert_eq!(source.label, label.trim_end_matches('/').as_bytes());
+            let now = source
+                .root
+                .metadata(&RelativePath::new(&source.path).unwrap())
+                .unwrap();
+            assert!(now.same_except_access_time(source.meta), "{label}");
+        }
+    }
+
+    /// One entry that cannot be copied fails the plan, which says where it is.
+    #[test]
+    fn a_plan_names_what_it_cannot_take() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = crate::test_support::tempdir().unwrap();
+        let closed = temp.path().join("tree/in/closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        let base = temp.path().to_str().unwrap();
+        let words = ["-C", base, "tree", "--into", "to"];
+        let fails_at = |path: &str, why: &str| {
+            let error = format!("{:#}", planned(&words).map(|_| ()).unwrap_err());
+            let source = format!("source \"{path}\": ");
+            assert!(error.starts_with(&source) && error.contains(why), "{error}");
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let name = temp.path().join("tree/in").join(OsStr::from_bytes(b"\xff"));
+            std::fs::write(&name, b"").unwrap();
+            fails_at("tree/in/\\xFF", "S3 keys require UTF-8 filenames");
+            std::fs::remove_file(name).unwrap();
+        }
+        // The superuser can read everything.
+        if unsafe { libc::geteuid() } != 0 {
+            let allow =
+                |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+            allow(0).unwrap();
+            fails_at("tree/in/closed", "Permission denied");
+            allow(0o700).unwrap();
+        }
+        assert_eq!(planned(&words).unwrap().sources.len(), 3);
+    }
+
+    /// A directory on a memory card can get another inode number before the scan
+    /// gets to it. Elsewhere it is another directory, which nobody has selected.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_plan_enters_a_directory_that_got_another_inode_number() {
+        use crate::process::CommandExt as _;
+        const TEST: &str =
+            "s3::local::tests::a_plan_enters_a_directory_that_got_another_inode_number";
+        const TREE: &str = "SYQ_TEST_PLANNED_TREE";
+        const CARD: &str = "SYQ_TEST_RENUMBERED_FILES";
+        if let Some(tree) = std::env::var_os(TREE) {
+            let plan = planned(&["--srcs-in", tree.to_str().unwrap(), "--into", "to"]);
+            let keys = plan.map(|plan| plan.sources.into_iter().map(|source| source.key));
+            match std::env::var_os(CARD) {
+                Some(_) => assert!(keys.unwrap().eq(["to/later/", "to/later/file"])),
+                None => {
+                    let error = format!("{:#}", keys.map(|_| ()).unwrap_err());
+                    assert!(error.contains("changed identity"), "{error}");
+                }
+            }
+            return;
+        }
+        for card in [true, false] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let path = |name: &str| temp.path().join(name);
+            std::fs::create_dir_all(path("tree/later")).unwrap();
+            std::fs::write(path("tree/later/file"), b"file").unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", TEST, "--nocapture"]);
+            command
+                .env(TREE, path("tree"))
+                .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later");
+            command.env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", path("ready"));
+            command.env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                path("continue"),
+            );
+            if card {
+                command.env(CARD, "1");
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let started = std::time::Instant::now();
+                    while !path("ready").exists() {
+                        assert!(
+                            started.elapsed().as_secs() < 60,
+                            "the scan did not get there"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    std::fs::rename(path("tree/later"), path("old")).unwrap();
+                    std::fs::create_dir(path("tree/later")).unwrap();
+                    std::fs::rename(path("old/file"), path("tree/later/file")).unwrap();
+                    std::fs::write(path("continue"), b"").unwrap();
+                });
+                assert!(command.status_guarded().unwrap().success(), "card: {card}");
+            });
         }
     }
 

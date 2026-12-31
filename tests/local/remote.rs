@@ -3698,6 +3698,113 @@ fn a_copy_waits_for_a_data_route_that_answered_before() {
     assert_eq!(marks().1, 0);
 }
 
+/// A server near by opens no ports for an upload that does without workers. One that turns
+/// out to need some asks for them later.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_upload_asks_for_what_workers_need_only_if_it_gets_some() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let copy = |add: &dyn Fn(&mut Command)| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--srcs-in", &t.s("src"), "--to", "127.0.0.1"])
+            .args(["--stats", "--no-progress"])
+            .args(["--into", &t.s("dst"), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_DEBUG", "1");
+        add(&mut command);
+        let out = command.run().unwrap();
+        assert_output_ok(&out);
+        for name in listing(&t.path("src")) {
+            let [from, to] = ["src", "dst"].map(|at| read(&t.path(at).join(&name)));
+            assert!(from == to, "{name}");
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let connections = stdout.lines().find(|line| line.contains("connections: "));
+        let has_asked = stderr_of(&out).contains("TCP route probes started");
+        (has_asked, !connections.unwrap().contains("none"))
+    };
+    let far = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "90");
+    };
+    let near = |command: &mut Command| {
+        command.env("SYQ_TEST_SSH_SETUP_MS", "1");
+    };
+    // It is where it was by the last time.
+    write(&t.path("src/a"), &prng(10_000, 1));
+    assert_eq!(copy(&far), (true, false));
+    write(&t.path("src/a"), &prng(10_000, 2));
+    assert_eq!(copy(&near), (true, false));
+    write(&t.path("src/b"), &prng(100_000, 3));
+    assert_eq!(copy(&near), (false, false));
+    write(&t.path("src/a"), &prng(10_000, 4));
+    assert_eq!(copy(&far), (false, false));
+    assert_eq!(copy(&far), (true, false));
+    // Now that it is far, more goes over UDP if it may.
+    for (seed, options, asks) in [(5, &[][..], true), (6, &["--no-udp"][..], false)] {
+        copy(&near);
+        write(&t.path("src/b"), &prng(100_000, seed));
+        let far = |command: &mut Command| {
+            far(command);
+            command.args(options);
+        };
+        assert_eq!(copy(&far).0, asks, "{options:?}");
+    }
+
+    // On a network filesystem, one worker copies a single file by itself.
+    for (step, files, ms, expected) in [
+        (1, 1, "90", (true, false)),
+        (2, 3, "1", (true, true)),
+        (3, 3, "1", (true, true)),
+        (4, 1, "1", (false, false)),
+    ] {
+        fs::remove_dir_all(t.path("src")).unwrap();
+        for file in 0..files {
+            write(
+                &t.path(&format!("src/few{file}")),
+                &prng(3000, 10 * step + file),
+            );
+        }
+        let on_network = |command: &mut Command| {
+            command
+                .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+                .env("SYQ_TEST_SSH_SETUP_MS", ms);
+        };
+        assert_eq!(copy(&on_network), expected, "{step}");
+    }
+    // What was there after the last copy is not there any more.
+    for file in 0..3 {
+        write(&t.path(&format!("src/large{file}")), &prng(3 << 20, file));
+    }
+    for file in 0..80 {
+        let name: String = prng(120, file)
+            .iter()
+            .map(|it| format!("{it:02x}"))
+            .collect();
+        write(&t.path(&format!("src/{name}")), b"one of many");
+    }
+    copy(&near);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    let noted = |command: &mut Command| {
+        near(command);
+        command.env("SYQ_TEST_SETUP_EVENTS", t.path("events"));
+    };
+    assert_eq!(copy(&noted), (true, true));
+    // Nor does planning go on for long before it knows.
+    let events = fs::read_to_string(t.path("events")).unwrap();
+    assert_eq!(events, "transport_ready\nscan_complete\n");
+}
+
 /// A copy that would have used TCP says once that it could not.
 #[cfg(debug_assertions)]
 #[test]
@@ -3758,6 +3865,54 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             reports == reported || (reported == 0 && reports <= 1),
             "{files} of {size} by {batch}, {several}: {out:?}"
         );
+    }
+}
+
+/// A server behind a router knows only its address in the private network there. Packets to
+/// that get lost, but it answers where SSH finds it. The first copy waits to be sure.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_does_not_wait_again_for_an_address_that_leads_nowhere() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), &prng(17 << 20, 5));
+    // Returns whether it went on before the private address had its time to answer.
+    let copy = |name: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        let out = command
+            .args(["cp", &t.s("src/file"), "--to", "127.0.0.1", "--no-udp"])
+            .args(["-vv", "--no-progress", "--as", &t.s(name), "--rsh"])
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 10.99.0.5 22")
+            .env("SYQ_TEST_TCP_UNANSWERED", "10.99.0.5")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path(name)) == read(&t.path("src/file")));
+        let log = stderr_of(&out);
+        let status = |address: &str| {
+            let line = log.lines().find(|line| line.contains(address));
+            line.unwrap_or_else(|| panic!("{log}")).to_owned()
+        };
+        assert!(status("TCP 127.0.0.1").contains("selected"), "{log}");
+        status("TCP 10.99.0.5").contains("probe unfinished")
+    };
+    copy("first");
+    let (_, remembered) = connection_memories(&t).pop().unwrap();
+    assert_eq!(remembered["silent"].as_object().unwrap().len(), 1);
+    // A busy machine can take that long to connect to itself.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !copy("next") {
+        assert!(std::time::Instant::now() < deadline);
+        fs::remove_file(t.path("next")).unwrap();
     }
 }
 
@@ -3864,6 +4019,7 @@ fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .env("XDG_RUNTIME_DIR", &temporary)
         .env("TMPDIR", &temporary)
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)

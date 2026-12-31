@@ -78,7 +78,12 @@ pub(crate) fn run(args: Args) -> Result<i32> {
     .into();
     totals.0.exit_code = code;
     totals.0.timings.total_ms = started.elapsed().as_millis() as u64;
+    totals.0.timings.stalled_ms = crate::s3::stalled_ms();
     writer.emit_result(&totals.0);
+    // Of all phases, and of what was cleaned up after them.
+    if let Some(line) = crate::s3::stalled_line().filter(|_| args.stats && !args.quiet) {
+        crate::output::diagnostic!("{line}");
+    }
     Ok(if writer.is_dead() { 1 } else { code })
 }
 
@@ -694,7 +699,6 @@ impl Sessions {
         }
         if destinations {
             if let Some(session) = self.objects.get(&identity(destination)) {
-                session.ensure_replaces_nothing(args)?;
                 session
                     .check_container(&destination.path, args.native.target_existence)
                     .await?;

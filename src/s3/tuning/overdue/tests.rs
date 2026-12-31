@@ -41,7 +41,7 @@ impl Fixture {
     }
     async fn send(&mut self, size: u64, speed: u64) {
         let permit = self.budget.acquire().await;
-        let attempt = permit.attempt(size);
+        let attempt = permit.attempt(size, false);
         self.requests.push(Request {
             permit,
             attempt,
@@ -82,7 +82,7 @@ impl Attempt {
     /// The connection has taken `bytes` more.
     fn moved(&self, bytes: usize) {
         if let Some(followed) = &self.0 {
-            followed.moving.progress().add(bytes);
+            followed.moving.progress().add(bytes, followed.moving.size);
         }
     }
     fn is_late(&self) -> bool {
@@ -308,9 +308,9 @@ async fn only_what_is_followed_counts() {
     drop(other);
     assert_eq!(finished(), 0);
     let permit = copy.budget.acquire().await;
-    drop(permit.attempt(8 * MIB));
+    drop(permit.attempt(8 * MIB, false));
     assert_eq!(finished(), 0);
-    permit.attempt(8 * MIB).succeeded();
+    permit.attempt(8 * MIB, false).succeeded();
     assert_eq!(finished(), 8 * MIB);
     assert!(copy.budget.state.lock().unwrap().overdue.moving.is_empty());
 }
@@ -321,7 +321,7 @@ async fn only_what_is_followed_counts() {
 async fn an_overdue_upload_cannot_finish_after_all() {
     let copy = Fixture::new(1, 1000 * MIB);
     let permit = copy.budget.acquire().await;
-    let attempt = permit.attempt(8 * MIB);
+    let attempt = permit.attempt(8 * MIB, false);
     let mut body = attempt.report().on(vec![0; 8 << 20].into()).into_inner();
     {
         let mut state = copy.budget.state.lock().unwrap();
@@ -336,7 +336,7 @@ async fn an_overdue_upload_cannot_finish_after_all() {
     assert!(matches!(frame(), Poll::Ready(Some(Err(_)))));
 
     // And one whose body is taken is not to go again.
-    let attempt = permit.attempt(8 * MIB);
+    let attempt = permit.attempt(8 * MIB, false);
     let mut body = attempt.report().on(vec![0; 8 << 20].into()).into_inner();
     let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
     while let Poll::Ready(Some(frame)) = http_body::Body::poll_frame(Pin::new(&mut body), &mut cx) {
@@ -522,6 +522,98 @@ async fn the_last_slow_upload_does_not_wait_until_the_others_are_answered() {
     }
 }
 
+/// The service has all of the last uploads. A part that waits much longer for its answer than
+/// others did has a second try, and a file has none, since the service may have stored it.
+#[tokio::test(start_paused = true)]
+async fn a_part_that_is_not_answered_has_a_second_try() {
+    let run = |part: bool, vain: u64, waited: f64| async move {
+        let mut copy = Fixture::new(17, 100_000 * MIB);
+        // The last part of a file can be short. While it is in flight, the others are the last
+        // ones all the same.
+        for (i, size) in [8; 16].into_iter().chain([1]).enumerate() {
+            let permit = copy.budget.acquire().await;
+            let attempt = permit.attempt(size * MIB, part && i % 16 == 0);
+            let speed = 20 * MIB;
+            copy.requests.push(Request {
+                permit,
+                attempt,
+                speed,
+            });
+        }
+        copy.budget.state.lock().unwrap().overdue.vain = vain;
+        copy.run(0.5).await;
+        for request in &mut copy.requests {
+            request.speed = 0;
+        }
+        // The others have their answers after 0.2 s.
+        copy.run(0.2).await;
+        for request in copy.requests.drain(1..16) {
+            request.attempt.succeeded();
+        }
+        // Nobody follows a short file.
+        copy.left.store(if part { 9 } else { 8 } * MIB, Relaxed);
+        copy.run(waited - 0.2).await;
+        copy.last()
+    };
+    assert_eq!(run(true, 0, 2.0).await, [0, 1]);
+    // They are not late yet.
+    assert!(run(true, 0, 0.4).await.is_empty());
+    assert!(run(false, 0, 5.0).await.is_empty());
+    // An eighth of what the others sent is not enough for another 8 MiB, but for 1 MiB.
+    assert_eq!(run(true, 8 * MIB, 5.0).await, [1]);
+}
+
+/// Answers come at once, so four times that is no reason to send a long part again over a slow
+/// path, which takes longer than the part has waited.
+#[tokio::test(start_paused = true)]
+async fn a_part_has_no_second_try_that_would_come_later() {
+    for (waited, late) in [(1.0, vec![]), (3.0, vec![0])] {
+        let mut copy = Fixture::new(9, 100_000 * MIB);
+        for _ in 0..8 {
+            let permit = copy.budget.acquire().await;
+            let attempt = permit.attempt(32 * MIB, true);
+            let speed = 5 * MIB;
+            copy.requests.push(Request {
+                permit,
+                attempt,
+                speed,
+            });
+        }
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        copy.run(6.5).await;
+        for request in copy.requests.drain(1..) {
+            request.attempt.succeeded();
+        }
+        copy.requests[0].speed = 0;
+        copy.left.store(32 * MIB, Relaxed);
+        copy.run(waited).await;
+        assert_eq!(copy.last(), late, "after {waited} s");
+    }
+}
+
+/// Short parts only wait for their answers. They do not change what long uploads are judged by.
+#[tokio::test(start_paused = true)]
+async fn short_parts_do_not_count_as_long_uploads() {
+    let copy = Fixture::new(8, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let (short, long) = (permit.attempt(MIB, true), permit.attempt(8 * MIB, true));
+    short.moved(1 << 20);
+    long.moved(8 << 20);
+    {
+        let overdue = &copy.budget.state.lock().unwrap().overdue;
+        let long = overdue.long().count();
+        assert_eq!((overdue.moving.len(), long, overdue.busiest), (2, 1, 1));
+    }
+    short.succeeded();
+    let samples = || {
+        let overdue = &copy.budget.state.lock().unwrap().overdue;
+        (overdue.speeds.len(), overdue.waits.len())
+    };
+    assert_eq!(samples(), (0, 0));
+    long.succeeded();
+    assert_eq!(samples(), (1, 1));
+}
+
 /// One of both tries of an upload is in vain.
 #[tokio::test(start_paused = true)]
 async fn second_tries_count_as_sent_in_vain() {
@@ -565,7 +657,7 @@ async fn one_of_two_tries_sends_all() {
         )
     };
     for winner in [0, 1] {
-        let attempt = permit.attempt(8 * MIB);
+        let attempt = permit.attempt(8 * MIB, false);
         let moving = attempt.0.as_ref().unwrap().moving.clone();
         moving.progress().second_try = true;
         let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
@@ -578,8 +670,20 @@ async fn one_of_two_tries_sends_all() {
         assert_eq!(attempt.goes_alone(), winner == 0);
         assert!(!attempt.is_cut());
     }
+    // The service may get a part twice, as long as nobody has decided which one counts.
+    let attempt = permit.attempt(8 * MIB, true);
+    let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
+    for _ in 0..4 {
+        assert!(sends(&mut bodies, 0));
+    }
+    for _ in 0..3 {
+        assert!(sends(&mut bodies, 1));
+    }
+    assert!(sends(&mut bodies, 1) && !attempt.is_overdue());
+    let mut bodies = vec![body(attempt.report_second())];
+    assert!(attempt.goes_alone() && !sends(&mut bodies, 0));
     // A connection can still send what is left of a try that has ended.
-    let attempt = permit.attempt(8 * MIB);
+    let attempt = permit.attempt(8 * MIB, false);
     let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
     for _ in 0..3 {
         assert!(sends(&mut bodies, 1));
@@ -658,6 +762,65 @@ async fn the_second_try_counts_once_it_has_sent_all() {
     );
 }
 
+/// The first of two answers counts for a part, and the other try goes on if one fails.
+#[tokio::test(start_paused = true)]
+async fn the_first_answer_counts_for_a_part() {
+    type Sent = Result<&'static str, SdkError<(), &'static str>>;
+    let fails = |answer: &'static str| -> Sent { Err(SdkError::service_error((), answer)) };
+    let upload = |first: (u64, Sent), second: (u64, Sent)| async move {
+        let copy = Fixture::new(4, 1000 * MIB);
+        let permit = copy.budget.acquire().await;
+        let tries = std::cell::RefCell::new(VecDeque::from([first, second]));
+        let (failed, second_try) = (watch::Sender::new(false), AtomicBool::new(false));
+        let part = Part {
+            failed: &failed,
+            second_try: &second_try,
+        };
+        let result = permit.upload(8 * MIB, Some(part), |report| {
+            let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
+            async move {
+                let moving = report.moving.clone().unwrap();
+                if !is_second_try() {
+                    moving.progress().second_try = true;
+                    moving.late.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok(result)
+            }
+        });
+        let result = result.await.unwrap();
+        assert!(second_try.load(Relaxed));
+        result.map_err(|error| *error.raw_response().unwrap())
+    };
+    let answers = |first, second| upload((first, Ok("first")), (second, Ok("second")));
+    assert_eq!(answers(1, 2).await, Ok("first"));
+    assert_eq!(answers(2, 1).await, Ok("second"));
+    let second_fails = upload((2, Ok("first")), (1, fails("second"))).await;
+    assert_eq!(second_fails, Ok("first"));
+    let first_fails = upload((1, fails("first")), (2, Ok("second"))).await;
+    assert_eq!(first_fails, Ok("second"));
+    let both_fail = upload((1, fails("first")), (2, fails("second"))).await;
+    assert_eq!(both_fail, Err("second"));
+
+    // Nobody waits for a second one that has no slot.
+    let copy = Fixture::new(1, 1000 * MIB);
+    let permit = copy.budget.acquire().await;
+    let part = Part {
+        failed: &watch::Sender::new(false),
+        second_try: &AtomicBool::new(false),
+    };
+    let sending = permit.upload(8 * MIB, Some(part), |report| async move {
+        assert!(!is_second_try());
+        let moving = report.moving.clone().unwrap();
+        moving.progress().second_try = true;
+        moving.late.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        anyhow::Ok(fails("first"))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(60), sending).await;
+    assert!(result.expect("it still waits").unwrap().is_err());
+}
+
 /// Small files that take most slots are not followed. How fast they are done
 /// says nothing about the few long requests beside them.
 #[tokio::test(start_paused = true)]
@@ -669,7 +832,7 @@ async fn long_requests_among_short_ones_stay() {
     for _ in 0..100 {
         for _ in 0..14 {
             let mut short = copy.budget.acquire().await;
-            drop(short.attempt(MIB));
+            drop(short.attempt(MIB, false));
             short.completed(MIB);
         }
         copy.left.fetch_sub(14 * MIB, Relaxed);
@@ -779,7 +942,7 @@ async fn a_slow_part_does_not_start_over_again_and_again() {
             // It waits for one of the others.
             copy.requests.pop();
             last.permit.go_again().await;
-            attempt = last.permit.attempt(64 * MIB);
+            attempt = last.permit.attempt(64 * MIB, false);
         }
     }
     // It takes 21 seconds without that.
@@ -959,7 +1122,11 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
     let others = futures_util::future::join_all((0..FEW).map(|_| copy.budget.acquire())).await;
     let failed = watch::Sender::new(false);
     let calls = std::cell::Cell::new(0);
-    let upload = permit.upload(8 * MIB, Some(&failed), |_report| async {
+    let part = Part {
+        failed: &failed,
+        second_try: &AtomicBool::new(false),
+    };
+    let upload = permit.upload(8 * MIB, Some(part), |_report| async {
         calls.set(calls.get() + 1);
         if calls.get() == 1 {
             std::future::pending::<()>().await;
@@ -1003,16 +1170,16 @@ async fn requests_are_followed_only_if_they_may_go_again() {
     // A count the user fixed.
     let copy = Fixture::with(Budget::new(Some(4), None), 4, 1000 * MIB);
     let permit = copy.budget.acquire().await;
-    assert!(permit.attempt(64 * MIB).0.is_none());
+    assert!(permit.attempt(64 * MIB, false).0.is_none());
     // A copy without retries, or with a bandwidth limit, is not followed.
     let budget = Arc::new(Budget::new(None, None));
     let permit = budget.acquire().await;
-    assert!(permit.attempt(64 * MIB).0.is_none());
+    assert!(permit.attempt(64 * MIB, false).0.is_none());
     // Short requests end soon.
     let copy = Fixture::new(4, 1000 * MIB);
     let permit = copy.budget.acquire().await;
-    assert!(permit.attempt(LONG - 1).0.is_none());
-    assert!(permit.attempt(LONG).0.is_some());
+    assert!(permit.attempt(LONG - 1, false).0.is_none());
+    assert!(permit.attempt(LONG, false).0.is_some());
 }
 
 /// Copy `parts` of 8 MiB over a path of 1 GiB/s, 20 ms away. One in eight new
@@ -1035,7 +1202,7 @@ async fn copy(parts: usize, follow: bool) -> (f64, usize) {
     let copies = (0..parts).map(|_| async {
         let mut permit = budget.acquire().await;
         loop {
-            let attempt = permit.attempt(PART);
+            let attempt = permit.attempt(PART, false);
             sent.fetch_add(1, Relaxed);
             // As good as random, but the same each time.
             seed.set(
@@ -1090,4 +1257,152 @@ async fn a_copy_does_not_wait_for_starved_connections() {
     let (followed, requests) = copy(256, true).await;
     assert!(followed < 3.0, "{followed} {requests}");
     assert!(requests < 256 + 64, "{followed} {requests}");
+}
+
+/// A body of four pieces, or one whose file gives none.
+fn pieces(report: Report, given: bool) -> Pin<Box<SdkBody>> {
+    let mut left = 4;
+    let pieces = futures_util::stream::poll_fn(move |_| {
+        if !given {
+            return Poll::Pending;
+        }
+        left -= 1;
+        let piece = http_body::Frame::data(vec![0; 2 << 20].into());
+        Poll::Ready((left >= 0).then_some(Ok::<_, std::io::Error>(piece)))
+    });
+    let body = SdkBody::from_body_1_x(http_body_util::StreamBody::new(pieces));
+    Box::pin(report.on(ByteStream::new(body)).into_inner())
+}
+/// The connection asks for the next piece.
+fn takes(body: &mut Pin<Box<SdkBody>>) -> bool {
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    let frame = http_body::Body::poll_frame(body.as_mut(), &mut cx);
+    matches!(frame, Poll::Ready(Some(Ok(_))))
+}
+
+/// The user hears of uploads that the service leaves waiting for a minute.
+#[tokio::test(start_paused = true)]
+async fn uploads_without_an_answer_are_told() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(16, 100 * 8 * MIB);
+    let permits = futures_util::future::join_all((0..5).map(|_| copy.budget.acquire())).await;
+    let attempts: Vec<_> = permits
+        .iter()
+        .map(|permit| permit.attempt(8 * MIB, false))
+        .collect();
+    let mut bodies: Vec<_> = attempts.iter().map(|a| pieces(a.report(), true)).collect();
+    // One has no connection, and one waits for its file.
+    bodies[1] = pieces(attempts[1].report(), false);
+    assert!(!takes(&mut bodies[1]));
+    assert!(bodies[2..].iter_mut().all(takes));
+    // A slow connection takes the next piece after 40 seconds.
+    said.until(40).await;
+    assert!(takes(&mut bodies[4]));
+    said.until(95).await;
+    assert_eq!(said.all(), []);
+    said.until(103).await;
+    let (at, message) = said.once();
+    assert!((100..=102).contains(&at), "{at} {message}");
+    let start = "still waiting for the service to answer ";
+    assert!(message.starts_with(start), "{message}");
+    // They have their answers.
+    drop(attempts);
+    said.until(300).await;
+    assert_eq!(said.all().len(), 1);
+}
+
+/// What a second try sends counts as well, and not the file that the first one waited for.
+#[tokio::test(start_paused = true)]
+async fn the_second_try_of_an_upload_is_told_as_the_first() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    let attempt = permit.attempt(8 * MIB, false);
+    attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+    let mut first = pieces(attempt.report(), false);
+    let mut second = pieces(attempt.report_second(), true);
+    // The first one makes no headway, and the second one a little.
+    for piece in 0..4 {
+        said.until(40 * piece).await;
+        assert!(!takes(&mut first) && takes(&mut second));
+    }
+    drop(first);
+    said.until(175).await;
+    assert_eq!(said.all(), []);
+    said.until(185).await;
+    let (_, message) = said.once();
+    assert!(message.contains("answer 1 upload after 6"), "{message}");
+}
+
+/// The first try of a part may be whole, and the service leaves it waiting. A second one
+/// can be whole as well.
+#[tokio::test(start_paused = true)]
+async fn both_tries_of_a_part_are_told_as_one() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    // Parts of any size count.
+    for (part, size) in [(0, 8 * MIB), (1, 1000)] {
+        let start = Instant::now();
+        let attempt = permit.attempt(size, true);
+        let mut first = pieces(attempt.report(), true);
+        while attempt.0.as_ref().unwrap().moving.progress().bytes < size {
+            assert!(takes(&mut first));
+        }
+        // This also takes a while to get a slot, and then sends all.
+        attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+        tokio::time::sleep_until(start + Duration::from_secs(40)).await;
+        let mut second = pieces(attempt.report_second(), true);
+        while takes(&mut second) {}
+        tokio::time::sleep_until(start + Duration::from_secs(95)).await;
+        assert_eq!(said.all().len(), part);
+        tokio::time::sleep_until(start + Duration::from_secs(105)).await;
+        let (_, message) = &said.all()[part];
+        assert!(message.contains("answer 1 upload after 6"), "{message}");
+        // The first answer counts.
+        drop((attempt, first, second));
+        stall::progress();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Each of two tries can wait for its file, which says nothing about the other.
+#[tokio::test(start_paused = true)]
+async fn a_try_that_waits_for_its_file_does_not_hide_the_other() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    let start = |attempt: &Attempt, first, second| {
+        attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+        let first = pieces(attempt.report(), first);
+        (first, pieces(attempt.report_second(), second))
+    };
+    // The service has all of the first one. The second one ends before its file gave any.
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, true, false);
+    while takes(&mut first) {}
+    drop(first);
+    assert!(!takes(&mut second));
+    said.until(65).await;
+    said.once();
+    drop((attempt, second));
+
+    // Here, the first one waits for its file, and the second one is cut off.
+    stall::progress();
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, false, true);
+    assert!(!takes(&mut first) && takes(&mut second));
+    drop(second);
+    said.until(200).await;
+    assert_eq!(said.all().len(), 1);
+    drop((attempt, first));
+
+    // The first one was refused after it had sent all.
+    let attempt = permit.attempt(8 * MIB, true);
+    let (mut first, mut second) = start(&attempt, true, false);
+    while takes(&mut first) {}
+    attempt.over(0);
+    assert!(!takes(&mut second));
+    said.until(300).await;
+    assert_eq!(said.all().len(), 1);
 }

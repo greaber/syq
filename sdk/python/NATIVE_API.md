@@ -756,6 +756,7 @@ See [measurement boundaries](https://greaber.github.io/syq/automation.html#resul
 | `transfer_ms` | `int \| None` | From the first file operation to the last |
 | `finalization_ms` | `int \| None` | Work after file copying ends, such as pruning and directory metadata |
 | `helper_install_ms` | `int \| None` | Installing syq on servers |
+| `stalled_ms` | `int \| None` | Only on the final result of a copy to or from object storage: time in which no request succeeded, while some kept failing or waited for a local port |
 
 ### ProtocolMetadata
 

@@ -70,8 +70,8 @@ use super::{Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
-pub(super) use overdue::is_second_try;
 use overdue::Overdue;
+pub(super) use overdue::{is_second_try, Part};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
@@ -1313,6 +1313,8 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
+    /// Its last attempt failed, and it is or was sent again.
+    failed: bool,
     shared_read: bool,
     /// An SDK retry or a retry of the body reuses this permit.
     attempts: u8,
@@ -1388,6 +1390,7 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             let failed = status.is_none_or(super::outage::transient_status);
             let mut place = turn.place.lock().unwrap();
             place.accepted = !failed;
+            place.failed &= failed;
             place.retries = place.retries.saturating_sub(failed.into());
             let early = place.early;
             drop(place);
@@ -1396,6 +1399,12 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             }
         }
     });
+}
+
+/// Whether the current request goes again because it failed.
+pub(super) fn is_sent_again() -> bool {
+    let failed = CURRENT.try_with(|turn| turn.place.lock().unwrap().failed);
+    failed.unwrap_or(false)
 }
 
 /// Wait `delay` before the SDK sends the current request again. One the
@@ -1471,6 +1480,8 @@ impl Permit {
     /// Wait `delay` before sending the request again, or less. A request the
     /// service refused gives its slot up and waits for its turn.
     pub async fn back_off(&self, delay: Duration) {
+        let _again = super::stall::again();
+        self.turn.place.lock().unwrap().failed = true;
         if self.turn.refused() {
             return self.turn.back_off(delay).await;
         }
@@ -1852,6 +1863,7 @@ impl Budget {
             generation: 0,
             since: now,
             accepted: false,
+            failed: false,
             shared_read: false,
             attempts: 0,
             refusals: 0,

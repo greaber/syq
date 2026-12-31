@@ -22,7 +22,7 @@ use crate::cli::{native_basename, Args, SourceSelection};
 use crate::fsops::{PinnedSource, SourceSelector};
 use crate::proto::{Entry, Kind, OperatorSymlinkPolicy, SourceLeafIdentity, SourceRootBase};
 use crate::rooted::{PinnedPath, Root, OPERATOR_SYMLINK_FOLLOW_ADVICE};
-use crate::scan::ahead::{Contents, Directory, Order, Reader, Reading};
+use crate::scan::ahead::{Directory, Order, Reader, Reading};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
@@ -408,21 +408,11 @@ fn walk_directory(
                 // also where that comes in parts, so that an entry that cannot
                 // be read leaves out its siblings too.
                 let start = pending.len();
-                let mut wide = None;
-                let mut found = Some(reader.take(&directory));
-                while let Some(contents) = found {
-                    match contents {
-                        Contents::Listed { entries, .. } => {
-                            for found in entries.into_iter().flatten() {
-                                let (entry, directory, _) = found.map_err(|(_, error)| error)?;
-                                pending.push(Work::Entry(entry, directory));
-                            }
-                        }
-                        Contents::Wide(found) => wide = Some(found),
-                        Contents::Failed(error) => return Err(error),
-                    }
-                    found = wide.as_mut().and_then(|wide| reader.take_part(wide));
-                }
+                reader.take_whole(&directory, |found| {
+                    let (entry, directory, ..) = found.map_err(|(_, error)| error)?;
+                    pending.push(Work::Entry(entry, directory));
+                    Ok(())
+                })?;
                 pending[start..].reverse();
             }
         }

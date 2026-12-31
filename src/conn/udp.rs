@@ -997,7 +997,8 @@ impl UdpRoute {
         let found = untested.tcp.get_or_init(|| {
             let (candidates, resolved) = untested.candidates.clone();
             let wait = tcp_probe_wait(Some(self.listener.round_trip));
-            find_tcp(candidates, &resolved, wait).unwrap_or_default()
+            let memory = self.listener.memory.of_addresses();
+            find_tcp(candidates, &resolved, wait, memory).unwrap_or_default()
         });
         found.clone()
     }
@@ -1347,8 +1348,14 @@ impl RemoteSpec {
             && (forced().is_some() || round_trip >= LONG_ROUND_TRIP)
     }
 
-    /// Ask for a UDP listener too unless the user chose TCP or how it should
-    /// be used. A restricted server independently checks the signed choices.
+    /// Whether a copy asks for a UDP listener too: not if the user chose TCP or how it should
+    /// be used.
+    pub(crate) fn asks_for_udp(&self, plain: bool, congestion_control: Option<&str>) -> bool {
+        let is_chosen = plain || congestion_control.is_some();
+        self.no_udp_option.is_some() && !is_chosen && !self.local_process
+    }
+
+    /// Ask for one if so. A restricted server independently checks the signed choices.
     pub(super) fn request_udp_listener(
         &self,
         ctl: &mut dyn Conn,
@@ -1358,11 +1365,7 @@ impl RemoteSpec {
         token: &[u8],
         send_rate: Option<u64>,
     ) -> Result<Option<RequestedUdp>> {
-        if self.no_udp_option.is_none()
-            || plain
-            || congestion_control.is_some()
-            || self.local_process
-        {
+        if !self.asks_for_udp(plain, congestion_control) {
             return Ok(None);
         }
         let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);
@@ -1724,7 +1727,15 @@ mod tests {
                     same_as_ssh_target: false,
                 })
                 .collect();
-            probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
+            probe_candidates(
+                candidates,
+                self.port,
+                wait,
+                true,
+                Some(listener),
+                &Memory::default(),
+            )
+            .unwrap()
         }
     }
 
@@ -2137,7 +2148,14 @@ mod tests {
             };
             let started = Instant::now();
             let port = address.port();
-            let probed = probe_candidates(vec![candidate], port, wait, false, Some(listener));
+            let probed = probe_candidates(
+                vec![candidate],
+                port,
+                wait,
+                false,
+                Some(listener),
+                &Memory::default(),
+            );
             (probed.unwrap(), started.elapsed())
         };
         let (probed, took) = probe(server.listener(20, 0));

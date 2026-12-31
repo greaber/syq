@@ -129,6 +129,24 @@ time grows with the number of retries. In an upload or a download, one object
 that the service can't store or read doesn't stop the others by itself, however
 many parts it has.
 
+If requests keep failing for about 10 seconds and none succeeds meanwhile, syq
+says so on stderr, with how many it is trying again and the last error. It does
+the same if they wait for a [local port](tuning.md#s3-copies).
+
+```text
+syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
+```
+
+It also tells you if large uploads have waited a minute for an answer. On a slow
+connection, they may still be on their way. After one of these messages, you see
+another only if the copy gets further and then stops once more, and no more than
+five in all. `--quiet` turns them off.
+
+With `--stats`, the copy ends with a line such as `stalled: 41 s` if requests kept
+failing or waiting for a local port like that. It adds up the time of all such
+stalls, but not the time in which uploads only waited for an answer. The
+[results](automation.md#result) have it as `stalled_ms`.
+
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
 fetch part of what the slowest requests still lack. Before that, syq only
@@ -141,8 +159,12 @@ them.
 
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
-the upload, the slow attempt carries on as well, and whichever is first to send
-everything counts. So an upload can send up to an eighth more data.
+the upload, the slow attempt carries on as well. If the request sends a whole
+file, the attempt that is first to send everything counts. For a part, it is the
+one that is answered first. So syq also sends a part again if the service has all
+of it and takes much longer than usual to answer. An upload can send up to an
+eighth more data that way. If the service then can't complete it with one of
+these parts, syq sends them again, twice at most.
 
 Some services charge for these requests, but none of them is one of the retries.
 There are none with `--s3-retries 0`, a bandwidth limit or a fixed
@@ -377,9 +399,9 @@ with one HEAD request for the bucket itself.
   some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix. Google Cloud Storage
-  replaces existing objects even if told not to, so syq refuses these options
-  there, as well as `--if-exists=error` and `error-if-different`.
+  service's consistency allows, but not a whole prefix. See
+  [New objects on Google Cloud Storage](#new-objects-on-google-cloud-storage)
+  for what is different there.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.
@@ -391,6 +413,30 @@ with one HEAD request for the bucket itself.
   also removes what a killed copy leaves of small objects, and of others it
   had begun in the last 10 seconds, all of which start over. If you abandon an
   upload, remove its unfinished parts with provider tools or a lifecycle rule.
+
+### New objects on Google Cloud Storage
+
+`--if-exists=keep`, `error` and `error-if-different`, `--as-new` and
+`--into-new` protect existing objects on Google Cloud Storage as they do
+elsewhere, but large files take another way there. Google can't check that an
+object is new when an upload in parts ends. So syq uploads such a file under a
+temporary name beside its own, `.NAME.syq-tmp.` and 16 characters. Then it
+copies the object to its name, which takes a moment whatever the size, and
+deletes the temporary one.
+
+- Your keys must also allow reading and deleting objects. If syq may not delete
+  the temporary object, for example because the bucket has a retention policy, it
+  names it in a warning.
+- Google charges for the temporary object as for any that you delete: for 7 days
+  unless you change how long the bucket keeps deleted objects. In the Nearline,
+  Coldline and Archive classes, it charges for the minimum storage duration, and
+  for the copy as if you read the object.
+- If syq is stopped right before the end, the temporary object can stay. Delete it
+  yourself if a repeat of the upload doesn't.
+
+Another machine can't sign for such copies, large or small. So syq refuses these
+options there with `--auth-from`, and for a copy that runs on a server but uses
+the storage keys of your machine, such as one from an SSH server.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 
@@ -419,9 +465,10 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
 Storage, only an object that was uploaded in parts or composed of others gets
-them. For the rest, the old metadata is gone. In a versioned bucket there, such
-an update can also bring back the contents of an object that someone else
-replaces at that moment. Theirs stay as an older version. The object keeps its
+them. For the rest, the old metadata is gone. If another machine signs for the
+copy, as with `--auth-from`, such an update in a versioned bucket there can also
+bring back the contents of an object that someone else replaces at that moment.
+Theirs stay as an older version. The object keeps its
 storage class and encryption settings unless `--s3-header` or
 `--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
 and custom KMS encryption contexts.
