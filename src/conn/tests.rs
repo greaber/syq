@@ -3929,7 +3929,6 @@ fn preamble() -> Vec<u8> {
 #[test]
 fn held_requests_go_together_once_one_is_waited_for() {
     /// Answers all requests of a write.
-    #[derive(Clone)]
     struct Peer {
         writes: std::sync::Arc<AtomicUsize>,
         replies: std::sync::mpsc::Sender<Vec<u8>>,
@@ -3959,16 +3958,18 @@ fn held_requests_go_together_once_one_is_waited_for() {
         writer.write_msg(&hello_ok()).unwrap();
         drop(writer);
         replies.send(hello).unwrap();
+        let written = std::sync::Arc::new(AtomicUsize::new(0));
+        let writes = || written.load(Ordering::SeqCst);
+        // The replies end with it.
         let peer = Peer {
-            writes: Default::default(),
+            writes: written.clone(),
             replies,
         };
-        let writes = || peer.writes.load(Ordering::SeqCst);
         let mut conn = connection_replaying(&[]);
         let (rx, reader) = spawn_reader(Box::new(Received(input, Default::default())), 4);
         rx.recv().unwrap().unwrap();
         (conn.rx, conn.reader) = (Some(rx), Some(reader));
-        conn.w = FrameWriter::with_preamble_written(Box::new(peer.clone()), false);
+        conn.w = FrameWriter::with_preamble_written(Box::new(peer), false);
         conn.dead = false;
         conn.hold_requests();
         conn.send_timing_ok(Request::ReceiverUser, "timed").unwrap();

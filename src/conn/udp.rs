@@ -650,8 +650,13 @@ impl UdpRoute {
             Choice::Open(probes) => {
                 let (since, round_trip) = self.probed;
                 let is_late = since.elapsed() > self.listener.answer_time_after(round_trip);
-                // The probes can still find out what firewall is on the way.
-                if is_late && !probes.has_any_answer() {
+                let Instead::Tcp(addresses) = &self.instead else {
+                    return;
+                };
+                // One can have come that does not show yet whether data gets through.
+                let addresses = self.listener.at(addresses.iter().copied());
+                let is_silent = probes.validation_time(&addresses, Duration::ZERO).is_zero();
+                if is_late && is_silent {
                     memory.did_not_answer();
                 }
             }

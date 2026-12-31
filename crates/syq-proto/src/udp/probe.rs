@@ -137,12 +137,6 @@ impl Probes {
             .unwrap_or_default()
     }
 
-    /// Whether an answer has come, even if it does not show yet that data gets through.
-    pub fn has_any_answer(&self) -> bool {
-        let found = self.found.0.lock().unwrap();
-        !found.validating.is_empty() || !found.routes.is_empty()
-    }
-
     /// The socket that a [`super::Client`] for a guarded `route` needs.
     pub fn doorbell(&self, route: &Route) -> Option<UdpSocket> {
         let socket = of_family(&self.let_in, &route.address);
