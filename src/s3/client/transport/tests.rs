@@ -483,3 +483,116 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
         "untrusted HTTPS server must not receive a request"
     );
 }
+
+/// A metadata request either leaves a connection idle or closes it.
+/// The listing must not open another one for a preview.
+#[tokio::test(start_paused = true)]
+async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
+    use crate::s3::{client::continuations, listing::engine::Page};
+    use aws_smithy_types::byte_stream::ByteStream;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+    };
+
+    async fn read(wire: &mut TcpStream, path: &str) {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n\r\n") {
+            line.push(wire.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8(line)
+            .unwrap()
+            .starts_with(&format!("GET /{path} ")));
+    }
+
+    const START: &str = "<ListBucketResult><IsTruncated>true</IsTruncated>\
+        <NextContinuationToken>B</NextContinuationToken><Contents>";
+    const END: &str = "<Key>item</Key></Contents></ListBucketResult>";
+    const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    for spare in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = http_client_for(Default::default(), None, false);
+        let prepared = Mutex::new(Vec::new());
+        let read_header = Notify::new();
+        let wire = async {
+            let (mut current, _) = listener.accept().await.unwrap();
+            read(&mut current, "?list-type=2&continuation-token=A").await;
+            tokio::time::advance(crate::s3::tuning::HIGH_LATENCY).await;
+            current
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{START}",
+                        START.len() + END.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (mut idle, _) = listener.accept().await.unwrap();
+            read(&mut idle, "metadata").await;
+            let answer: &[u8] = if spare {
+                EMPTY
+            } else {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            };
+            idle.write_all(answer).await.unwrap();
+            read_header.notified().await;
+            assert_eq!(*prepared.lock().unwrap(), [true]);
+            if spare {
+                // Do not finish A until the service actually receives B.
+                read(&mut idle, "?list-type=2&continuation-token=B").await;
+                idle.write_all(EMPTY).await.unwrap();
+                current.write_all(END.as_bytes()).await.unwrap();
+            } else {
+                assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+                // Both connections close. Only the ordinary request opens one.
+                current.write_all(END.as_bytes()).await.unwrap();
+                let (mut next, _) = listener.accept().await.unwrap();
+                read(&mut next, "?list-type=2&continuation-token=B").await;
+                next.write_all(EMPTY).await.unwrap();
+            }
+        };
+        let walk = async {
+            let pages = continuations::Continuations::default();
+            let send = |token: String| {
+                let (client, base, read_header, prepared) =
+                    (&client, &base, &read_header, &prepared);
+                async move {
+                    let url = format!("{base}/?list-type=2&continuation-token={token}");
+                    if token == "B" {
+                        prepared.lock().unwrap().push(continuations::previewing());
+                    }
+                    let response = get(client, &url).await.unwrap();
+                    if token == "B" {
+                        assert!(response.status().is_success());
+                        return Ok(Page::default());
+                    }
+                    get(client, &format!("{base}/metadata")).await.unwrap();
+                    let mut stream = ByteStream::new(response.into_body());
+                    let mut data = Vec::new();
+                    while let Some(bytes) = stream.next().await {
+                        data.extend_from_slice(&bytes.unwrap());
+                        if data.len() == START.len() {
+                            read_header.notify_one();
+                        }
+                    }
+                    assert_eq!(data, format!("{START}{END}").as_bytes());
+                    Ok(Page {
+                        next: Some("B".to_owned()),
+                        ..Default::default()
+                    })
+                }
+            };
+            assert_eq!(
+                pages.page("A", send).await.unwrap().next.as_deref(),
+                Some("B")
+            );
+            pages.page("B", send).await.unwrap();
+        };
+        tokio::join!(wire, walk);
+        let expected: &[bool] = if spare { &[true] } else { &[true, false] };
+        assert_eq!(*prepared.lock().unwrap(), expected);
+    }
+}

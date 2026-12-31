@@ -110,8 +110,10 @@ while the current one is still arriving. This requires two slots for the
 [listing](object-storage.md#listing-large-prefixes) and a single,
 undivided scan of the prefix.
 
-On a direct download the service must support HTTP/2. Syq can also share
-the connection to a storage helper even when the service uses HTTP/1.1,
+For a direct download, syq can use a spare stream on the same HTTP/2
+connection or an idle HTTP/1.1 connection to the service. It won't open
+a connection just to ask early. With a storage helper, syq can share the
+connection to the helper even when the service uses HTTP/1.1,
 unless a link on either side has a bandwidth limit. If the listing stops,
 one request may go unused. Syq waits until it needs the page before retrying.
 

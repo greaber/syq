@@ -7,7 +7,7 @@
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
-use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
+use super::{super::dns::CoalescingDns, continuations, CONNECT_TIMEOUT};
 use crate::conn::{ASKS, ASKS_EVERY};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -243,12 +243,16 @@ impl Transport {
             Pool::Fresh | Pool::Apart => None,
             _ => self.small.choose(&request),
         };
-        // The walk gives a preview one poll and drops it if no stream
-        // was ready. Don't start a handshake or send over HTTP/1.
-        if !turn.as_ref().is_some_and(multiplex::Turn::has_stream)
-            && super::continuations::previewing()
-        {
-            return HttpConnectorFuture::new(std::future::pending());
+        // The walk can share an existing stream or use a spare HTTP/1
+        // connection. Do not start a handshake to get the next page early.
+        if continuations::previewing() {
+            let ready = match &turn {
+                Some(turn) => turn.has_stream(),
+                None => pool == Pool::Usual && continuations::listing(&request),
+            };
+            if !ready {
+                return HttpConnectorFuture::new(std::future::pending());
+            }
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
@@ -269,20 +273,47 @@ fn http1(
         let connection = connection.clone();
         capture.set_connection_retriever(move || metadata(&connection));
     }
-    let response = pool.request(request);
+    let listing = continuations::interested() && continuations::listing(&request);
+    let mut response = pool.request(request);
     HttpConnectorFuture::new(async move {
-        let response = match reuse {
-            Some(wait) => wait.request(connection, response).await,
-            None => response.await,
+        let follow = listing.then(Instant::now);
+        let response = async {
+            if listing && continuations::previewing() {
+                // Hyper checks the idle pool before asking Connect for a new
+                // socket. A failed checkout, even a retry on a stale socket,
+                // leaves this page for the ordinary request.
+                let first = futures_util::poll!(&mut response);
+                if connection.connection_metadata().is_none()
+                    || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                {
+                    return std::future::pending().await;
+                }
+                continuations::submitted().await;
+                if let Poll::Ready(result) = first {
+                    return result;
+                }
+            }
+            match reuse {
+                Some(wait) => wait.request(connection, response).await,
+                None => response.await,
+            }
         }
+        .await
         .map_err(classify)?;
         // Its connection is free once the task that runs it has noticed. The next
         // request would open another one before that.
         if response.body().is_end_stream() {
             tokio::task::yield_now().await;
         }
-        HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
-            .map_err(|error| ConnectorError::other(error.into(), None))
+        let follow = continuations::can_watch(follow, &response);
+        HttpResponse::try_from(response.map(|body| {
+            if follow {
+                SdkBody::from_body_1_x(continuations::watch(body))
+            } else {
+                SdkBody::from_body_1_x(body)
+            }
+        }))
+        .map_err(|error| ConnectorError::other(error.into(), None))
     })
 }
 
@@ -466,6 +497,10 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
+        if continuations::previewing() {
+            // The one poll in http1 discards this error before the SDK sees it.
+            return Box::pin(async { Err("no idle listing connection".into()) });
+        }
         if let Some(stream) = multiplex::negotiated(&uri) {
             return Box::pin(async move { Ok(stream) });
         }
