@@ -1643,7 +1643,8 @@ impl Budget {
     /// A run of tiny files must not leave the next, larger ones opening
     /// a connection per request at the higher limit. Check the whole plan
     /// before the first request. Fixed limits have no controller.
-    /// Return whether these reads can grow faster on shared connections.
+    /// Return whether we can measure the reads for faster growth on
+    /// shared connections. A paced copy, for example, has no such job.
     pub fn planned_downloads(&self, whole: bool, mut sizes: impl Iterator<Item = u64>) -> bool {
         if !whole || sizes.any(|size| size > FIRST_TRIP) {
             return false;
@@ -1653,7 +1654,7 @@ impl Budget {
             return false;
         };
         control.small_downloads = control.policy.growth == Growth::IfShared;
-        control.small_downloads
+        control.small_downloads && self.job.get().is_some()
     }
     /// Short callbacks and requests waiting for signatures can queue
     /// far ahead of the service. Start by doubling the request count,

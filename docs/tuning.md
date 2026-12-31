@@ -112,13 +112,16 @@ next page while the current one is still arriving.
 If the listing stops, one request may go unused. Syq waits until it
 needs the page before retrying.
 
-For a long list of individual sources, syq may have no listing on which
-to negotiate HTTP/2. If a direct download has at least 768 files, all
-at most 14,600 bytes, syq can try HTTP/2 on up to 64 connections at once
-as it starts reading the files. It does this for distant services when
-it can adjust the request count and has room for at least 256 requests.
-It tries to reuse connections from the metadata checks first. More
-reads in flight can mean higher peak memory.
+When you name each source, syq may have no listing on which to negotiate
+HTTP/2. For a direct download from a distant service, syq can try HTTP/2
+on up to 64 connections at once after checking the whole plan. The plan
+must have at least 768 objects, each at most 14,600 bytes. Syq needs
+room for at least 512 objects and requests at once, with automatic
+request tuning, retries enabled and no bandwidth limit.
+
+The first reads can reuse up to 64 connections from the metadata checks
+before syq tries HTTP/2. A service that only supports HTTP/1.1 may still
+see extra connections. More reads in flight can increase peak memory.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object

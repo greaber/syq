@@ -872,21 +872,22 @@ impl Engine {
         }
     }
 
-    fn prepare_downloads(&self, whole: bool, plan: &[Download]) {
+    fn prepare_downloads(&self, whole: bool, plan: &[Download], workers: usize) {
         let small = self
             .tuning
             .requests
             .planned_downloads(whole, plan.iter().map(|job| job.size));
         // Named files have no initial listing on which to negotiate HTTP/2.
         // Leave the lookup connections alone until we know no large download
-        // will need them for its ranges. Allow for the initial requests and
-        // another round at twice that many.
+        // will need them for its ranges. Give the pool several rounds
+        // to pay for opening connections. With too few workers, waiting
+        // for the first 64 reads could keep us from trying HTTP/2 at all.
         if small
             && plan.len() >= 3 * super::tuning::FAR_SMALL_REQUESTS
             && self.options.gateway.is_none()
             && self.authorization.is_none()
             && self.tuning.far()
-            && self.tuning.request_limit() >= super::tuning::FAR_SMALL_REQUESTS
+            && self.tuning.request_capacity().min(workers) >= 2 * super::tuning::FAR_SMALL_REQUESTS
             && plan.iter().all(|job| job.source_object.is_some())
         {
             self.tuning.ahead().named_downloads();
@@ -1141,7 +1142,7 @@ impl Engine {
                 ..
             } = plan;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
-            self.prepare_downloads(whole, &plan);
+            self.prepare_downloads(whole, &plan, workers.limit());
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
                 .bytes_total
@@ -6546,40 +6547,51 @@ mod tests {
             copy_source: None,
             mapping: None,
         };
-        let check = |jobs: &[Download], whole, ms, extra: &[&str]| {
+        let initial = super::super::tuning::FAR_SMALL_REQUESTS;
+        let room = 2 * initial;
+        let check = |jobs: &[Download], whole, ms, workers, extra: &[&str]| {
             let args = ["cp", "--from", "s3://bucket", "key", "--as", "path"];
             let copy = engine(&[&args[..], extra].concat());
+            if copy.options.retries > 0 {
+                copy.tuning.follow_requests(|| (0, 0));
+            }
             copy.tuning.observe_control(Duration::from_millis(ms));
-            let _workers = copy.object_workers(jobs.iter().map(|j| j.size)).unwrap();
-            copy.prepare_downloads(whole, jobs);
+            // Give the plan room independent of this host's descriptor limit.
+            copy.tuning.configure(initial, room, true);
+            copy.prepare_downloads(whole, jobs, workers);
             copy.tuning.ahead().offers_pool()
         };
-        let mut jobs = vec![job; 3 * super::super::tuning::FAR_SMALL_REQUESTS];
-        assert!(!check(&jobs[1..], true, 150, &[]));
-        assert!(!check(&jobs, false, 150, &[]));
-        assert!(!check(&jobs, true, 2, &[]));
+        let mut jobs = vec![job; 3 * initial];
+        assert!(!check(&jobs[1..], true, 150, room, &[]));
+        assert!(!check(&jobs, false, 150, room, &[]));
+        assert!(!check(&jobs, true, 2, room, &[]));
+        assert!(!check(&jobs, true, 150, 64, &[]));
+        assert!(!check(&jobs, true, 150, initial, &[]));
+        assert!(!check(&jobs, true, 150, room, &["--s3-retries=0"]));
         assert!(!check(
             &jobs,
             true,
             150,
-            &["--performance-tuning=s3-requests=256"]
+            room,
+            &["--performance-tuning=s3-requests=512"]
         ));
         assert!(!check(
             &jobs,
             true,
             150,
-            &["--resource-limits=s3-requests=10"]
+            room,
+            &["--resource-limits=s3-requests=256"]
         ));
-        assert!(check(&jobs, true, 150, &[]));
+        assert!(check(&jobs, true, 150, room, &[]));
         let next = super::super::tuning::FIRST_TRIP + 1;
         let last = jobs.last_mut().unwrap();
         last.size = next;
         last.source_object.as_mut().unwrap().size = next;
-        assert!(!check(&jobs, true, 150, &[]));
+        assert!(!check(&jobs, true, 150, room, &[]));
         let last = jobs.last_mut().unwrap();
         last.size = 4096;
         last.source_object = None;
-        assert!(!check(&jobs, true, 150, &[]));
+        assert!(!check(&jobs, true, 150, room, &[]));
     }
 
     #[test]
