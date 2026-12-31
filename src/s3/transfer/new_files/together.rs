@@ -2,47 +2,32 @@
 use super::*;
 use crate::fsops::apart::{NewFiles, OwnDirectory, Staged};
 
-impl Inside {
-    /// Put `files`. Those that this does not work for go on by themselves,
-    /// which finds out what is wrong with them.
-    pub(super) fn put_together(self, files: Vec<Waits>) {
-        let mut linked = self.link(&Together(&files)).into_iter();
-        for Waits { file, placed } in files {
-            let is_linked = linked.next().flatten().is_some();
-            let _ = placed.send((!is_linked).then(|| (file, self.another())));
-        }
-    }
-
-    /// Hold the same directory for one more file.
-    fn another(&self) -> Self {
-        let mut queue = self.gathering.queue.lock().unwrap();
-        queue.busy += 1;
-        let files = queue.places.get_mut(&self.place);
-        files.expect("this one is inside").inside += 1;
-        Self {
-            gathering: self.gathering.clone(),
-            place: self.place.clone(),
-            busy: 1,
-        }
-    }
-
-    /// Return which of `files` have got their names.
-    fn link(&self, files: &Together) -> Vec<Option<std::fs::Metadata>> {
-        let gathering = &self.gathering;
-        let first = &files.0[0].file;
+impl Group {
+    /// Return which of the files have got their names. None if they could not
+    /// go this way.
+    pub(super) fn link(&self) -> Option<Vec<bool>> {
+        let (gathering, files) = (&self.inside.gathering, Together(&self.files));
+        let first = &self.files[0].file;
         let run = Run::begin(&gathering.runs, &first.root, &first.path);
-        let used = gathering.pools.lock().unwrap().pop();
-        let Some(pool) = used.or_else(crate::fsops::small_writers) else {
-            return Vec::new();
-        };
-        let begin = |most| gathering.runs.begin(most);
-        let own = OwnDirectory::create(&first.root, files, &run, begin);
-        let linked = own.map(|own| {
-            let written = own.write(files, &pool);
-            own.link(&first.root, files, written, &pool).0
+        let apart = gathering.runs.begin(apart::most())?;
+        let own = OwnDirectory::create(&first.root, &first.path, &run, apart);
+        let pool = own.as_ref().and_then(|_| {
+            let used = gathering.pools.lock().unwrap().pop();
+            used.or_else(crate::fsops::small_writers)
         });
+        let Some((own, pool)) = own.zip(pool) else {
+            // Unless this holds for all directories, others need not try it.
+            if apart::most() > 0 {
+                let mut queue = gathering.queue.lock().unwrap();
+                let files = queue.places.get_mut(&self.inside.place);
+                files.expect("this run is inside").never_together = true;
+            }
+            return None;
+        };
+        let written = own.write(&files, &pool);
+        let (linked, _) = own.link(&first.root, &files, written, &pool);
         gathering.pools.lock().unwrap().push(pool);
-        linked.unwrap_or_default()
+        Some(linked.iter().map(Option::is_some).collect())
     }
 }
 

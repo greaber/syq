@@ -259,7 +259,7 @@ impl<'a> Run<'a> {
     }
 
     /// How many runs may stage apart at a time, if this one may.
-    pub(crate) fn most(&self) -> usize {
+    fn most(&self) -> usize {
         let Some(directory) = &self.directory else {
             return 0;
         };
@@ -364,22 +364,17 @@ pub(crate) struct OwnDirectory<'a> {
 }
 
 impl<'a> OwnDirectory<'a> {
-    /// Create one for the new `files` of `run`, if that spares time. `begin`
-    /// counts it among so many at a time.
+    /// Create one for `run`, whose files are for the directory of `target`, if
+    /// they can go that way.
     pub(crate) fn create(
         root: &Root,
-        files: &impl NewFiles,
+        target: &RelativePath,
         run: &'a Run<'a>,
-        begin: impl FnOnce(usize) -> Option<sidecars::Apart<'a>>,
+        apart: sidecars::Apart<'a>,
     ) -> Option<Self> {
-        let most = run.most();
-        if files.count() < LEAST || most == 0 {
-            return None;
-        }
-        let apart = begin(most)?;
         let created = if root.stages_apart() {
             let _step = run.step();
-            Self::beside(root, files.path(0))
+            Self::beside(root, target)
         } else {
             Err(anyhow!("not on this filesystem"))
         };
@@ -553,9 +548,9 @@ impl<'a> OwnDirectory<'a> {
     }
 }
 
-/// Whether runs may stage apart, as far as is known.
-pub(crate) fn may_be_worth_it() -> bool {
-    STATE.lock().unwrap().trial.most > 0
+/// How many runs may stage apart at a time, as far as is known.
+pub(crate) fn most() -> usize {
+    STATE.lock().unwrap().trial.most
 }
 
 /// Forget what other copies showed.
@@ -637,14 +632,22 @@ impl FsOps {
                 && put.clone_of.is_none()
                 && matches!(condition, TargetCondition::Any | TargetCondition::Absent)
         };
-        let may = under_way.most() > 0
+        let most = under_way.most();
+        let worth_it = run.len() >= LEAST
+            && most > 0
             && !self.restricted_destination()
             && run.iter().all(|&(index, _)| is_new(&puts[index]))
             && self.small_writer_pool().is_some();
-        let Some((_, first)) = run.first().filter(|_| may) else {
+        let Some((_, first)) = run.first().filter(|_| worth_it) else {
             return run;
         };
-        let root = first.root.clone();
+        let Some(apart) = sidecars::begin_apart(most) else {
+            return run;
+        };
+        let (root, path) = (first.root.clone(), first.relative.clone());
+        let Some(own) = OwnDirectory::create(&root, &path, under_way, apart) else {
+            return run;
+        };
         for (_, target) in &run {
             self.uncache_rooted(&root, &target.relative);
         }
@@ -653,10 +656,6 @@ impl FsOps {
             puts,
             run: &run,
             bytes: AtomicU64::new(0),
-        };
-        let begin = |most| sidecars::begin_apart(most);
-        let Some(own) = OwnDirectory::create(&root, &files, under_way, begin) else {
-            return run;
         };
         let pool = self.small_writer_pool().expect("it is there");
         let writing = self

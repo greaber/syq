@@ -22,8 +22,8 @@ pub(crate) mod apart {
     pub(crate) const OTHERS: usize = 3;
     pub(crate) const WRITES: usize = PARALLEL_WRITES;
 
-    pub(crate) fn may_be_worth_it() -> bool {
-        false
+    pub(crate) fn most() -> usize {
+        0
     }
 
     pub(crate) struct Run;

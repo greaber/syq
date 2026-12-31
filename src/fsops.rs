@@ -4468,6 +4468,8 @@ impl FsOps {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::registered_source_worker;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::{posix_acl, set_acl_or_skip};
 
 #[cfg(test)]
 mod completion_details_tests {

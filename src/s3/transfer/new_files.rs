@@ -12,6 +12,13 @@ use tokio::sync::oneshot;
 
 #[cfg(target_os = "linux")]
 mod together;
+#[cfg(not(target_os = "linux"))]
+impl Group {
+    /// Elsewhere there is none.
+    fn link(&self) -> Option<Vec<bool>> {
+        None
+    }
+}
 
 /// So many files at a time are put on a network filesystem. That keeps
 /// healthy servers busy. Some become slower with more to do at once.
@@ -43,12 +50,41 @@ type Place = Option<Vec<u8>>;
 struct Queue {
     /// How many files are written at a time.
     busy: usize,
+    /// How many runs there are.
+    runs: usize,
     places: HashMap<Place, Files>,
-    /// Places that may have files to go on by themselves, and those that may
-    /// have enough to go together, in turn. What changed since shows once it is
-    /// their turn.
-    alone: VecDeque<Place>,
-    together: VecDeque<Place>,
+    /// Places with files that can go on by themselves, and those with enough
+    /// to go together.
+    alone: Turns,
+    together: Turns,
+    /// Somebody is letting files go on, and sees what changes meanwhile.
+    served: bool,
+}
+
+/// Places in turn.
+#[derive(Default)]
+struct Turns {
+    places: BTreeMap<u64, Place>,
+    given: u64,
+}
+
+impl Turns {
+    /// Have `place` in it at the end or not at all, or leave it where it is if
+    /// it already has a `turn`.
+    fn set(&mut self, turn: &mut Option<u64>, place: &Place, is_in: bool) {
+        match turn {
+            None if is_in => {
+                self.given += 1;
+                self.places.insert(self.given, place.clone());
+                *turn = Some(self.given);
+            }
+            Some(number) if !is_in => {
+                self.places.remove(number);
+                *turn = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,73 +92,116 @@ struct Files {
     /// The files that go on by themselves, and the runs.
     inside: usize,
     waiting: VecDeque<Waits>,
+    /// Those that a run could not put.
+    left: VecDeque<Waits>,
+    /// No run can put files here.
+    never_together: bool,
+    /// Its turns among those with files that can go on by themselves, or
+    /// together.
+    alone: Option<u64>,
+    together: Option<u64>,
 }
 
 struct Waits {
     file: NewFile,
-    /// Told that it has been put, or given the file to go on by itself.
-    placed: oneshot::Sender<Option<(NewFile, Inside)>>,
+    told: oneshot::Sender<Told>,
+}
+
+/// What a file that waits is told.
+enum Told {
+    /// It has been put.
+    Placed,
+    /// It is to go on by itself.
+    Alone(NewFile, Inside),
+    /// It is to see to it that these are put, of which it is one. Then it is
+    /// told again.
+    Together(Group, oneshot::Receiver<Told>),
+}
+
+impl Files {
+    /// The next one to go on by itself, if its download still waits for that.
+    fn next(&mut self) -> Option<Waits> {
+        std::iter::from_fn(|| self.left.pop_front().or_else(|| self.waiting.pop_front()))
+            .find(|file| !file.told.is_closed())
+    }
 }
 
 impl Queue {
     fn join(&mut self, place: Place, file: Waits) {
-        let waiting = &mut self.places.entry(place.clone()).or_default().waiting;
-        waiting.push_back(file);
-        if waiting.len().is_multiple_of(MANY) {
-            self.together.push_back(place.clone());
-        }
-        self.alone.push_back(place);
+        let files = self.places.entry(place.clone()).or_default();
+        files.never_together |= place.is_none();
+        files.waiting.push_back(file);
+        self.changed(&place, MANY);
     }
 
-    /// One that kept `busy` files busy leaves `place`.
-    fn leave(&mut self, place: Place, busy: usize) {
-        self.busy -= busy;
-        let files = self.places.get_mut(&place).expect("it was inside");
-        files.inside -= 1;
-        match files.waiting.len() {
-            0 if files.inside == 0 => drop(self.places.remove(&place)),
-            0 => {}
-            waiting => {
-                if waiting >= apart::LEAST {
-                    self.together.push_back(place.clone());
-                }
-                self.alone.push_back(place);
-            }
+    /// A run could not put these `files` for `place`.
+    fn give_back(&mut self, place: &Place, files: Vec<Waits>) {
+        let found = self.places.get_mut(place).expect("the run is inside");
+        found.left.extend(files);
+        self.changed(place, MANY);
+    }
+
+    fn leave(&mut self, place: &Place, is_run: bool) {
+        self.busy -= if is_run { apart::WRITES } else { 1 };
+        self.runs -= usize::from(is_run);
+        self.places.get_mut(place).expect("it was inside").inside -= 1;
+        self.changed(place, apart::LEAST);
+    }
+
+    /// Give `place` its turns if it has files for them. It gets one for files
+    /// to go together once `enough` wait.
+    fn changed(&mut self, place: &Place, enough: usize) {
+        let files = self.places.get_mut(place).expect("it is there");
+        let waits = !files.waiting.is_empty() || !files.left.is_empty();
+        self.alone.set(&mut files.alone, place, waits);
+        let least = files.together.map_or(enough, |_| apart::LEAST);
+        let together = !files.never_together && files.waiting.len() >= least;
+        self.together.set(&mut files.together, place, together);
+        if files.inside == 0 && !waits {
+            self.places.remove(place);
         }
     }
 
     /// Who goes on next, if there is room and use for any: one file by itself
     /// where it need not wait for others, or else several together.
-    fn next(&mut self) -> Option<(Place, usize, Vec<Waits>)> {
-        if self.busy >= AT_ONCE {
-            return None;
-        }
-        let gathers = apart::may_be_worth_it();
-        while let Some(place) = self.alone.pop_front() {
-            let Some(files) = self.places.get_mut(&place) else {
-                continue;
+    fn next(&mut self) -> Option<(Place, bool, Vec<Waits>)> {
+        let most = apart::most();
+        while self.busy < AT_ONCE {
+            let Some((_, place)) = self.alone.places.pop_first() else {
+                break;
             };
-            if gathers && place.is_some() && files.inside >= ENOUGH {
+            let files = self.places.get_mut(&place).expect("it has files");
+            files.alone = None;
+            // Where files can go together, more by themselves would only wait
+            // for each other. This place is back once one of them is done.
+            if most > 0 && !files.never_together && files.inside >= ENOUGH {
                 continue;
             }
-            if let Some(file) = files.waiting.pop_front() {
+            let next = files.next();
+            files.inside += usize::from(next.is_some());
+            self.busy += usize::from(next.is_some());
+            self.changed(&place, MANY);
+            if let Some(file) = next {
+                return Some((place, false, vec![file]));
+            }
+        }
+        while self.runs < most && self.busy + apart::WRITES <= AT_ONCE {
+            let (_, place) = self.together.places.pop_first()?;
+            let files = self.places.get_mut(&place).expect("it has files");
+            files.together = None;
+            files.waiting.retain(|file| !file.told.is_closed());
+            let mut together = Vec::new();
+            if files.waiting.len() >= apart::LEAST {
+                let many = files.waiting.len().min(MANY);
+                together.extend(files.waiting.drain(..many));
                 files.inside += 1;
-                self.busy += 1;
-                self.alone.push_back(place.clone());
-                return Some((place, 1, vec![file]));
+                self.busy += apart::WRITES;
+                self.runs += 1;
             }
-        }
-        while let Some(place) = self.together.pop_front() {
-            let files = self.places.get_mut(&place).filter(|_| place.is_some());
-            let enough = |files: &&mut Files| files.waiting.len() >= apart::LEAST;
-            let Some(files) = files.filter(enough) else {
-                continue;
-            };
-            let many = files.waiting.len().min(MANY);
-            let together = files.waiting.drain(..many).collect();
-            files.inside += 1;
-            self.busy += apart::WRITES;
-            return Some((place, apart::WRITES, together));
+            self.changed(&place, MANY);
+            if !together.is_empty() {
+                return Some((place, true, together));
+            }
         }
         None
     }
@@ -132,53 +211,99 @@ impl Queue {
 struct Inside {
     gathering: Arc<Gathering>,
     place: Place,
-    busy: usize,
+    is_run: bool,
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
-        let (place, busy) = (self.place.take(), self.busy);
-        self.gathering.go_on(|queue| queue.leave(place, busy));
+        let (place, is_run) = (&self.place, self.is_run);
+        self.gathering.go_on(|queue| queue.leave(place, is_run));
+    }
+}
+
+/// Files that go to a directory together.
+struct Group {
+    /// What is left here goes on by itself.
+    files: Vec<Waits>,
+    inside: Inside,
+}
+
+impl Group {
+    /// Put the files. Those that this does not work for go on by themselves,
+    /// which finds out what is wrong with them.
+    fn put(mut self) {
+        let linked = self.link().unwrap_or_default().into_iter();
+        let files = std::mem::take(&mut self.files).into_iter();
+        for (file, is_linked) in files.zip(linked.chain(std::iter::repeat(false))) {
+            if is_linked {
+                let _ = file.told.send(Told::Placed);
+            } else {
+                self.files.push(file);
+            }
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let files = std::mem::take(&mut self.files);
+        if !files.is_empty() {
+            let Inside {
+                gathering, place, ..
+            } = &self.inside;
+            gathering.go_on(|queue| queue.give_back(place, files));
+        }
     }
 }
 
 impl Gathering {
-    /// Have a run put `file`, or return it to go on by itself, with what to
-    /// hold until that is done.
+    /// Wait until `file` has been put with others, or return it to go on by
+    /// itself, with what to hold until that is done.
     async fn join(self: &Arc<Self>, file: NewFile) -> Result<Option<(NewFile, Inside)>> {
         let directory = file.path.leaf()?.0.to_vec();
         let place = file.is_new.then_some(directory);
-        let (placed, told) = oneshot::channel();
-        self.go_on(|queue| queue.join(place, Waits { file, placed }));
-        told.await.context("putting downloaded files failed")
+        let (told, mut receiver) = oneshot::channel();
+        self.go_on(|queue| queue.join(place, Waits { file, told }));
+        loop {
+            let told = receiver.await.context("putting downloaded files failed")?;
+            match told {
+                Told::Placed => return Ok(None),
+                Told::Alone(file, inside) => return Ok(Some((file, inside))),
+                Told::Together(group, next) => {
+                    tokio::task::spawn_blocking(move || group.put()).await?;
+                    receiver = next;
+                }
+            }
+        }
     }
 
     /// After a `change`, let as many files go on as there is room and use for.
     fn go_on(self: &Arc<Self>, change: impl FnOnce(&mut Queue)) {
-        let next: Vec<_> = {
-            let mut queue = self.queue.lock().unwrap();
-            change(&mut queue);
-            std::iter::from_fn(|| queue.next()).collect()
-        };
-        // If its download was dropped, so is what a file is given here, which
-        // gets back to this. That is why the lock is not held.
-        for (place, busy, mut files) in next {
+        let mut queue = self.queue.lock().unwrap();
+        change(&mut queue);
+        // This gets back here if nobody hears what is told. Who is at it already
+        // then goes on with that, however many there are.
+        if std::mem::replace(&mut queue.served, true) {
+            return;
+        }
+        while let Some((place, is_run, mut files)) = queue.next() {
+            drop(queue);
             let inside = Inside {
                 gathering: self.clone(),
                 place,
-                busy,
+                is_run,
             };
-            if files.len() == 1 {
-                let Waits { file, placed } = files.remove(0);
-                let _ = placed.send(Some((file, inside)));
-                continue;
-            }
-            // Without a runtime the copy is over, and nobody waits for these.
-            #[cfg(target_os = "linux")]
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn_blocking(move || inside.put_together(files));
-            }
+            let _ = if is_run {
+                let (told, receiver) = oneshot::channel();
+                let first = std::mem::replace(&mut files[0].told, told);
+                first.send(Told::Together(Group { files, inside }, receiver))
+            } else {
+                let Waits { file, told } = files.remove(0);
+                told.send(Told::Alone(file, inside))
+            };
+            queue = self.queue.lock().unwrap();
         }
+        queue.served = false;
     }
 }
 

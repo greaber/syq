@@ -2,7 +2,6 @@ use super::*;
 use futures_util::FutureExt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 
 /// A download to what counts as a network filesystem, with a directory `many`.
 struct Copy {
@@ -93,7 +92,15 @@ impl Copy {
 
     fn waiting(&self) -> usize {
         let queue = self.engine.gathering.queue.lock().unwrap();
-        queue.places.values().map(|files| files.waiting.len()).sum()
+        let waits = |files: &Files| files.waiting.len() + files.left.len();
+        queue.places.values().map(waits).sum()
+    }
+
+    fn published_count(&self) -> usize {
+        let names = fs::read_dir(self.tree.path().join("many")).unwrap();
+        let hidden = |name: &std::ffi::OsString| name.as_encoded_bytes().starts_with(b".");
+        let names = names.map(|entry| entry.unwrap().file_name());
+        names.filter(|name| !hidden(name)).count()
     }
 
     /// Whether nothing is left of the copy's files.
@@ -107,49 +114,18 @@ fn names(files: usize) -> Vec<String> {
     (100..100 + files).map(|n| n.to_string()).collect()
 }
 
-/// How often a directory was made in `path` meanwhile.
-struct Watch(std::os::fd::OwnedFd);
-
-impl Watch {
-    fn new(path: &Path) -> Self {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        // SAFETY: a new descriptor, owned from here, and a path that is
-        // NUL-terminated and outlives the call.
-        unsafe {
-            let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-            let fd = OwnedFd::from_raw_fd(fd);
-            assert!(libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), libc::IN_CREATE) >= 0);
-            Self(fd)
-        }
-    }
-
-    fn directories(self) -> usize {
-        use std::io::Read;
-        let (mut file, mut events) = (File::from(self.0), vec![0; 1 << 20]);
-        let length = file.read(&mut events).unwrap_or(0);
-        let mut events = &events[..length];
-        let mut count = 0;
-        while events.len() >= 16 {
-            let field = |at: usize| u32::from_ne_bytes(events[at..at + 4].try_into().unwrap());
-            count += usize::from(field(4) & libc::IN_ISDIR != 0);
-            events = &events[16 + field(12) as usize..];
-        }
-        count
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_for_a_crowded_directory_are_put_together() {
     let copy = Copy::new(&[]);
-    let watch = Watch::new(&copy.tree.path().join("many"));
     let crowd = copy.crowd().await;
     let names = names(2 * MANY);
     let joined = names.iter().map(|name| copy.join(name));
     let joined = futures_util::future::join_all(joined).await;
     assert!(joined.iter().all(Option::is_none));
     assert_eq!(copy.published(), names);
-    assert_eq!(watch.directories(), 2);
+    // Each run has given its threads back.
+    let pools = copy.engine.gathering.pools.lock().unwrap().len();
+    assert!((1..=2).contains(&pools), "{pools}");
     drop(crowd);
     assert!(copy.is_done());
 }
@@ -179,11 +155,19 @@ async fn files_wait_until_there_are_many_or_one_leaves_the_directory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_whose_name_is_taken_goes_on_by_itself() {
     let copy = Copy::new(&[]);
-    let crowd = copy.crowd().await;
+    let mut crowd = copy.crowd().await;
     let names = names(MANY);
     fs::write(copy.tree.path().join("many/102"), "taken").unwrap();
     let joined = names.iter().map(|name| copy.join(name));
-    let joined = futures_util::future::join_all(joined).await;
+    let joined = futures_util::future::join_all(joined);
+    // It waits until there is room in the directory, like any other.
+    let leaves = async {
+        while (copy.waiting(), copy.published_count()) != (1, MANY) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        crowd.pop();
+    };
+    let (joined, ()) = tokio::join!(joined, leaves);
     for (name, alone) in names.iter().zip(&joined) {
         assert_eq!(alone.is_some(), name == "102", "{name}");
     }
@@ -255,59 +239,253 @@ async fn downloads_that_end_early_let_the_others_go_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn files_go_together_only_with_room_that_no_other_directory_can_use() {
+async fn a_directory_that_no_run_can_have_one_beside_is_not_tried_again() {
     let copy = Copy::new(&[]);
-    let place = |directory: usize| Some(directory.to_string().into_bytes());
-    let mut queue = Queue::default();
-    let join = |queue: &mut Queue, directory: usize, files: usize| {
-        for _ in 0..files {
-            let (placed, _) = oneshot::channel();
-            let file = copy.file("file");
-            queue.join(place(directory), Waits { file, placed });
-        }
+    let many = copy.tree.path().join("many");
+    let entries = [(0x01, 7, !0), (0x04, 5, !0), (0x20, 0, !0)];
+    let acl = crate::fsops::posix_acl(&entries);
+    if !crate::fsops::set_acl_or_skip(&many, c"system.posix_acl_default", &acl) {
+        return;
+    }
+    let crowd = copy.crowd().await;
+    let names = names(MANY);
+    let joined = names.iter().map(|name| copy.join(name));
+    let joined = futures_util::future::join_all(joined).await;
+    // As there is no other way, not only a few at a time go there.
+    assert!(joined.iter().all(Option::is_some));
+    let place = Some(b"many".to_vec());
+    let state = |copy: &Copy| {
+        let queue = copy.engine.gathering.queue.lock().unwrap();
+        (queue.places[&place].never_together, queue.runs, queue.busy)
     };
-    // How many files go on, by their directories, and how many together.
-    let next = |queue: &mut Queue| {
+    assert_eq!(state(&copy), (true, 0, ENOUGH + MANY));
+    // No threads were started for it.
+    assert!(copy.engine.gathering.pools.lock().unwrap().is_empty());
+    drop((joined, crowd));
+    assert!(copy.is_done());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_cannot_be_linked_go_on_like_any_others() {
+    let copy = Arc::new(Copy::new(&[]));
+    copy.root.assume_profile_for_test(crate::fsops::Profile {
+        hard_links: false,
+        ..crate::fsops::Profile::LOCAL
+    });
+    let crowd = copy.crowd().await;
+    // Not so many that it is tried again.
+    let names = names(200);
+    let mut tasks = tokio::task::JoinSet::new();
+    for name in names.clone() {
+        let copy = copy.clone();
+        tasks.spawn(async move { copy.place(&name).await });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap().unwrap();
+    }
+    assert_eq!(apart::most(), 0);
+    assert_eq!(copy.published(), names);
+    drop(crowd);
+    assert!(copy.is_done());
+}
+
+/// Downloads are dropped together when a copy ends early. Each file then
+/// makes room for the next one, which nobody waits for either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn any_number_of_waiting_downloads_can_be_dropped() {
+    let copy = Copy::new(&[]);
+    for gave_up in [false, true] {
+        if gave_up {
+            apart::give_up_for_test();
+        }
+        let mut waiting: Vec<_> = (0..20_000).map(|_| Box::pin(copy.join("file"))).collect();
+        for join in &mut waiting {
+            // It keeps its place until it is dropped.
+            let _ = futures_util::poll!(join);
+        }
+        assert!(copy.waiting() > 19_000);
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        std::thread::scope(|scope| {
+            small.spawn_scoped(scope, || drop(waiting)).unwrap();
+        });
+        assert!(copy.is_done());
+    }
+}
+
+struct Simulated<'a> {
+    copy: &'a Copy,
+    queue: Queue,
+    /// Keeps the files waiting.
+    told: Vec<oneshot::Receiver<Told>>,
+}
+
+impl<'a> Simulated<'a> {
+    fn new(copy: &'a Copy) -> Self {
+        Self {
+            copy,
+            queue: Queue::default(),
+            told: Vec::new(),
+        }
+    }
+
+    fn join(&mut self, place: &Place, files: usize) {
+        for _ in 0..files {
+            let (told, receiver) = oneshot::channel();
+            let file = self.copy.file("file");
+            self.queue.join(place.clone(), Waits { file, told });
+            self.told.push(receiver);
+        }
+    }
+
+    /// Who goes on: how many files by themselves in each place, and how many
+    /// together.
+    fn next(&mut self) -> (BTreeMap<Place, usize>, Vec<(Place, usize)>) {
         let (mut alone, mut together) = (BTreeMap::new(), Vec::new());
-        while let Some((place, busy, files)) = queue.next() {
-            let place = String::from_utf8(place.unwrap()).unwrap();
-            match files.len() {
-                1 => *alone.entry(place).or_insert(0) += busy,
-                many => together.push((place, many, busy)),
+        while let Some((place, is_run, files)) = self.queue.next() {
+            if is_run {
+                together.push((place, files.len()));
+            } else {
+                *alone.entry(place).or_insert(0) += files.len();
             }
         }
         (alone, together)
-    };
-    (0..16).for_each(|directory| join(&mut queue, directory, 30));
-    let (alone, together) = next(&mut queue);
-    assert_eq!((alone.len(), queue.busy), (16, AT_ONCE));
+    }
+
+    /// Each place is in each list only once, and those that need not be in one
+    /// are not.
+    fn check(&self) {
+        let queue = &self.queue;
+        assert!(queue.busy <= AT_ONCE, "{}", queue.busy);
+        for (list, turn) in [
+            (&queue.alone, (|files| files.alone) as fn(&Files) -> _),
+            (&queue.together, |files| files.together),
+        ] {
+            let turns = |(place, files)| Some((turn(files)?, Place::clone(place)));
+            let known: BTreeMap<_, _> = queue.places.iter().filter_map(turns).collect();
+            assert_eq!(known, list.places);
+        }
+        for (place, files) in &queue.places {
+            let waits = files.waiting.len() + files.left.len();
+            assert!(waits > 0 || files.inside > 0 && files.alone.is_none());
+            let can = place.is_some() && files.waiting.len() >= apart::LEAST;
+            assert!(can || files.together.is_none());
+        }
+    }
+}
+
+fn place(directory: usize) -> Place {
+    Some(directory.to_string().into_bytes())
+}
+
+#[tokio::test]
+async fn files_go_together_only_with_room_that_no_other_directory_can_use() {
+    let copy = Copy::new(&[]);
+    let mut simulated = Simulated::new(&copy);
+    (0..16).for_each(|directory| simulated.join(&place(directory), 30));
+    let (alone, together) = simulated.next();
+    assert_eq!((alone.len(), simulated.queue.busy), (16, AT_ONCE));
     assert!(alone.values().all(|&files| files == ENOUGH));
     assert!(together.is_empty());
     // Nobody else has any use for what gets free, except in that directory.
-    queue.leave(place(3), 1);
-    let one = BTreeMap::from([("3".to_owned(), 1)]);
-    assert_eq!(next(&mut queue), (one, Vec::new()));
+    simulated.queue.leave(&place(3), false);
+    let one = BTreeMap::from([(place(3), 1)]);
+    assert_eq!(simulated.next(), (one, Vec::new()));
+    simulated.check();
     // With fewer directories there is room to go together.
-    let mut queue = Queue::default();
-    join(&mut queue, 0, 30);
-    let (alone, together) = next(&mut queue);
-    assert_eq!(alone, BTreeMap::from([("0".to_owned(), ENOUGH)]));
-    assert_eq!(together, [("0".to_owned(), MANY, apart::WRITES)]);
+    let mut simulated = Simulated::new(&copy);
+    simulated.join(&place(0), 30);
+    let (alone, together) = simulated.next();
+    assert_eq!(alone, BTreeMap::from([(place(0), ENOUGH)]));
+    assert_eq!(together, [(place(0), MANY)]);
     // Ten are left, which is enough once there is no other use for the room.
-    queue.leave(place(0), apart::WRITES);
-    assert_eq!(next(&mut queue).1, [("0".to_owned(), 10, apart::WRITES)]);
+    simulated.queue.leave(&place(0), true);
+    assert_eq!(simulated.next().1, [(place(0), 10)]);
+    simulated.check();
     // Files that replace others need only room.
-    let mut queue = Queue::default();
-    for _ in 0..AT_ONCE + 1 {
-        let (placed, _) = oneshot::channel();
-        queue.join(
-            None,
-            Waits {
-                file: copy.file("file"),
-                placed,
-            },
-        );
+    let mut simulated = Simulated::new(&copy);
+    simulated.join(&None, AT_ONCE + 1);
+    let (alone, together) = simulated.next();
+    assert_eq!(alone, BTreeMap::from([(None, AT_ONCE)]));
+    assert!(together.is_empty());
+    simulated.check();
+}
+
+#[tokio::test]
+async fn there_are_never_more_files_than_there_is_room_for() {
+    let copy = Copy::new(&[]);
+    let mut simulated = Simulated::new(&copy);
+    // Files for ten directories leave room for three runs, and not for four.
+    (0..10).for_each(|directory| simulated.join(&place(directory), 100));
+    let (alone, together) = simulated.next();
+    assert_eq!((alone.len(), together.len()), (10, 3));
+    let busy = 10 * ENOUGH + 3 * apart::WRITES;
+    assert_eq!((simulated.queue.busy, simulated.queue.runs), (busy, 3));
+    simulated.check();
+    // What a run could not put waits like any other file.
+    let (told, _receiver) = oneshot::channel();
+    let file = copy.file("file");
+    let (one, _) = &together[0];
+    simulated.queue.give_back(one, vec![Waits { file, told }]);
+    assert_eq!(simulated.next(), Default::default());
+    // Nor are there more runs than may be.
+    let mut simulated = Simulated::new(&copy);
+    simulated.join(&place(0), 1000);
+    simulated.queue.runs = apart::most() - 1;
+    assert_eq!(simulated.next().1.len(), 1);
+    apart::give_up_for_test();
+    simulated.queue.leave(&place(0), true);
+    let (alone, together) = simulated.next();
+    assert_eq!((alone[&place(0)], together.len()), (AT_ONCE - ENOUGH, 0));
+    simulated.check();
+}
+
+#[tokio::test]
+async fn the_lists_of_places_do_not_grow_with_the_copy() {
+    let copy = Copy::new(&[]);
+    for gave_up in [false, true] {
+        if gave_up {
+            apart::give_up_for_test();
+        }
+        let mut simulated = Simulated::new(&copy);
+        let mut inside: VecDeque<(Place, bool)> = VecDeque::new();
+        // Any order of files that come, are dropped, fail in a run and end.
+        let mut random = 1_u64;
+        for _ in 0..50_000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let directory = (random >> 8) as usize % 12;
+            let to = place(directory).filter(|_| directory != 0);
+            match random % 8 {
+                0..4 => simulated.join(&to, 1),
+                4 if !simulated.told.is_empty() => {
+                    let one = (random >> 16) as usize % simulated.told.len();
+                    drop(simulated.told.swap_remove(one));
+                }
+                _ => {
+                    if let Some((place, is_run)) = inside.pop_front() {
+                        simulated.queue.leave(&place, is_run);
+                    }
+                }
+            }
+            while let Some((place, is_run, mut files)) = simulated.queue.next() {
+                if is_run && random & 64 == 0 {
+                    files.truncate(3);
+                    simulated.queue.give_back(&place, files);
+                }
+                inside.push_back((place, is_run));
+            }
+            simulated.check();
+        }
+        // In the end nothing is left.
+        while let Some((place, is_run)) = inside.pop_front() {
+            simulated.queue.leave(&place, is_run);
+            while let Some((place, is_run, _)) = simulated.queue.next() {
+                inside.push_back((place, is_run));
+            }
+        }
+        let Queue { busy, places, .. } = &simulated.queue;
+        assert_eq!((*busy, places.len()), (0, 0));
+        simulated.check();
     }
-    let begun = std::iter::from_fn(|| queue.next()).count();
-    assert_eq!((begun, queue.busy), (AT_ONCE, AT_ONCE));
 }
