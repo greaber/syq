@@ -139,6 +139,7 @@ async fn files_wait_until_there_are_many_or_one_leaves_the_directory() {
     let mut joined = Box::pin(futures_util::future::join_all(joined));
     assert!((&mut joined).now_or_never().is_none());
     assert_eq!(copy.waiting(), names.len());
+    assert_eq!(copy.engine.gathering.most(), None);
     // The first takes the place that gets free, and the others go together.
     crowd.pop();
     let joined = joined.await;
@@ -413,6 +414,21 @@ async fn files_go_together_only_with_room_that_no_other_directory_can_use() {
     assert_eq!(alone, BTreeMap::from([(None, AT_ONCE)]));
     assert!(together.is_empty());
     simulated.check();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fewer_objects_are_in_progress_while_the_room_is_taken() {
+    let copy = Copy::new(&[]);
+    apart::give_up_for_test();
+    let mut inside = Vec::new();
+    for index in 0..AT_ONCE {
+        let is_full = index + apart::WRITES > AT_ONCE;
+        let most = copy.engine.gathering.most();
+        assert_eq!(most, is_full.then_some(IN_PROGRESS), "{index}");
+        inside.push(copy.join(&index.to_string()).await.unwrap());
+    }
+    drop(inside);
+    assert_eq!(copy.engine.gathering.most(), None);
 }
 
 #[tokio::test]

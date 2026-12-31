@@ -389,14 +389,48 @@ async fn jobs_can_be_spread_over_directories() {
     let in_order = begun(first.clone().into(), &later).await;
     assert_eq!(in_order, ["a/1", "a/2", "b/1", "b/2", "b/3", "c/1"]);
     // One after another they go to the first directories, as none is full.
-    let spread = begun(Waiting::spread(first, |job| Some(job)), &later).await;
+    let spread = begun(
+        Waiting::spread(first, Spread::new(|job| Some(job), || None)),
+        &later,
+    )
+    .await;
     assert_eq!(spread, in_order);
     // Those that wait for others are passed. All that have arrived count.
     let many: Vec<_> = std::iter::repeat_n("a/", 1).chain(["a/1"; 5]).collect();
     let file = |job: &&'static str| job.strip_suffix('/').is_none().then_some(*job);
-    let spread = Waiting::spread(many, file);
-    let order = under_way(spread, &["b/", "b/1"], 7).await;
-    assert_eq!(order, [&["a/"][..], &["a/1"; 4], &["b/", "b/1"]].concat());
+    let spread = Waiting::spread(many, Spread::new(file, || None));
+    let order = under_way(spread, &["b/", "b/1"], 5).await;
+    assert_eq!(order, [&["a/"][..], &["a/1"; 2], &["b/", "b/1"]].concat());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_jobs_begin_than_the_destination_has_a_use_for() {
+    // Unless the user has fixed their number.
+    for (requests, most, peak) in [
+        (Some(20), Some(5), 5),
+        (Some(20), None, 40),
+        (None, Some(5), 40),
+    ] {
+        let limits = Concurrency {
+            objects: 40,
+            ready: usize::MAX,
+            requests: requests.map(|count| Arc::new(Budget::new(Some(count), None))),
+        };
+        let progress = Progress::default();
+        let how = Spread::new(|_: &usize| None, move || most);
+        parallel_waiting(Waiting::spread((0..200).collect(), how), limits, |_| {
+            let progress = progress.clone();
+            progress.start();
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                progress.finish();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(progress.peak(), peak);
+    }
 }
 
 fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {

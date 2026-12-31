@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn a_directory_has_only_so_many_jobs_while_there_are_others() {
-        let all = [("a", 20), ("b", 3), ("c", 20)];
+        let all = [("a", 20), ("b", 1), ("c", 20)];
         let all = all.iter().flat_map(|(directory, count)| {
             (0..*count).map(move |index| format!("{directory}/{index}"))
         });
@@ -133,16 +133,16 @@ mod tests {
             paths.sort();
             (numbers, paths.join(" "))
         };
-        let (first, paths) = next(&mut jobs, 2 * Spread::BUSY + 3);
-        assert_eq!(paths, "a/0 a/1 a/2 a/3 b/0 b/1 b/2 c/0 c/1 c/2 c/3");
+        let (first, paths) = next(&mut jobs, 2 * Spread::BUSY + 1);
+        assert_eq!(paths, "a/0 a/1 b/0 c/0 c/1");
         // Then they go to where the fewest are, and the most are left.
         let (more, paths) = next(&mut jobs, 4);
-        assert_eq!(paths, "a/4 a/5 c/4 c/5");
+        assert_eq!(paths, "a/2 a/3 c/2 c/3");
         // The first directory has room again.
         first[..Spread::BUSY]
             .iter()
             .for_each(|&number| jobs.done(number));
-        assert_eq!(next(&mut jobs, 2).1, "a/6 a/7");
+        assert_eq!(next(&mut jobs, 2).1, "a/4 a/5");
         drop(more);
     }
 

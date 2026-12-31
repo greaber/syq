@@ -1112,8 +1112,9 @@ impl Spread {
     /// The workers for one directory while nothing is known but that the
     /// source is read in no time.
     const AT_FIRST: usize = 8;
-    /// So many files under way keep a directory busy.
-    const BUSY: usize = 4;
+    /// So many files are under way for a directory while there are others to
+    /// begin with. With more, too few are filled at a time.
+    const BUSY: usize = 2;
     /// With so many workers for a directory, the receiver can stage the files
     /// of new requests apart (`fsops::small_batch`).
     const APART: usize = 4;

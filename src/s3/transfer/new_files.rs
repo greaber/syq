@@ -31,12 +31,18 @@ const ENOUGH: usize = apart::OTHERS + 1;
 /// directory wait longer.
 const MANY: usize = 16;
 
+/// So many objects at most are in progress while the room is taken. More would
+/// only wait here with their contents, on connections of their own.
+const IN_PROGRESS: usize = 4 * AT_ONCE;
+
 /// The files that a copy puts on a network filesystem.
 #[derive(Default)]
 pub(super) struct Gathering {
     /// Those that go together stop with these.
     pub runs: ApartRuns,
     queue: std::sync::Mutex<Queue>,
+    /// There is no room for another run.
+    is_full: std::sync::atomic::AtomicBool,
     /// Threads that runs have used before.
     #[cfg(target_os = "linux")]
     pools: std::sync::Mutex<Vec<rayon::ThreadPool>>,
@@ -304,6 +310,13 @@ impl Gathering {
             queue = self.queue.lock().unwrap();
         }
         queue.served = false;
+        let is_full = queue.busy + apart::WRITES > AT_ONCE;
+        self.is_full.store(is_full, Relaxed);
+    }
+
+    /// How many objects may be in progress, if this is what they wait for.
+    pub fn most(&self) -> Option<usize> {
+        self.is_full.load(Relaxed).then_some(IN_PROGRESS)
     }
 }
 

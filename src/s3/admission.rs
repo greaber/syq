@@ -64,7 +64,25 @@ pub(super) enum Waiting<T> {
     InOrder(VecDeque<T>),
     /// Each has the path of the file it is for in the destination, or none if
     /// it goes before all that have one.
-    Spread(Box<Spreading<T>>, fn(&T) -> Option<&str>),
+    Spread(Box<Spreading<T>>, Spread<T>),
+}
+
+/// How jobs are spread.
+pub(super) struct Spread<T> {
+    path: fn(&T) -> Option<&str>,
+    /// How many may be in progress now, if more would only wait for the
+    /// destination.
+    most: Box<dyn Fn() -> Option<usize> + Send>,
+}
+
+impl<T> Spread<T> {
+    pub(super) fn new(
+        path: fn(&T) -> Option<&str>,
+        most: impl Fn() -> Option<usize> + Send + 'static,
+    ) -> Self {
+        let most = Box::new(most);
+        Self { path, most }
+    }
 }
 
 impl<T> From<Vec<T>> for Waiting<T> {
@@ -76,14 +94,24 @@ impl<T> From<Vec<T>> for Waiting<T> {
 impl<T> Waiting<T> {
     /// `jobs`, spread over the directories of a destination where every change
     /// of a directory waits a round trip for the one before.
-    pub(super) fn spread(jobs: Vec<T>, path: fn(&T) -> Option<&str>) -> Self {
-        let jobs = Spreading::new(jobs, |job| path(job).map(str::as_bytes));
-        Self::Spread(Box::new(jobs), path)
+    pub(super) fn spread(jobs: Vec<T>, how: Spread<T>) -> Self {
+        let jobs = Spreading::new(jobs, |job| (how.path)(job).map(str::as_bytes));
+        Self::Spread(Box::new(jobs), how)
+    }
+    /// How many jobs may be in progress now. A count the user fixed holds.
+    fn limit(&self, concurrency: &Concurrency) -> usize {
+        let limit = concurrency.limit();
+        match self {
+            Self::Spread(_, how) if concurrency.requests.is_some() => {
+                (how.most)().map_or(limit, |most| limit.min(most))
+            }
+            _ => limit,
+        }
     }
     fn push(&mut self, job: T) {
         match self {
             Self::InOrder(jobs) => jobs.push_back(job),
-            Self::Spread(jobs, path) => jobs.push(job, |job| path(job).map(str::as_bytes)),
+            Self::Spread(jobs, how) => jobs.push(job, |job| (how.path)(job).map(str::as_bytes)),
         }
     }
     /// The next job, with its number if it is to be told when that is `done`.
@@ -175,7 +203,7 @@ where
         // A newly listed object may itself lower the limit for those
         // that follow it, even with a full queue ready to run. A lower limit
         // lets the objects in progress finish; it only delays the next ones.
-        while error.is_none() && tasks.len() < concurrency.limit() {
+        while error.is_none() && tasks.len() < first.limit(&concurrency) {
             open = open && first.take(&mut jobs);
             let Some((number, job)) = first.next() else {
                 break;
@@ -187,7 +215,7 @@ where
         }
         // With room left, the next job is awaited along with those running.
         let waiting =
-            error.is_none() && open && first.is_empty() && tasks.len() < concurrency.limit();
+            error.is_none() && open && first.is_empty() && tasks.len() < first.limit(&concurrency);
         if tasks.is_empty() && !waiting {
             break;
         }

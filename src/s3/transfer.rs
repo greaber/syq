@@ -21,7 +21,7 @@ mod upload_hashes;
 
 use super::seen::Seen;
 use super::{
-    admission::{parallel, parallel_waiting, Waiting},
+    admission::{parallel, parallel_waiting, Spread, Waiting},
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
     file_body::SentSum,
@@ -867,6 +867,11 @@ impl Engine {
     fn suits_directories(&self, root: &Root) -> bool {
         self.args.selection.expressions.update.is_none() && root.on_network_file_system()
     }
+    /// How jobs are spread over directories, by the `path` of each.
+    fn spread<T>(&self, path: fn(&T) -> Option<&str>) -> Spread<T> {
+        let gathering = self.gathering.clone();
+        Spread::new(path, move || gathering.most())
+    }
     /// Stop the requests under way, and begin no others.
     fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
@@ -1296,7 +1301,7 @@ impl Engine {
                 let mut timed = |job| (job, service_times.next().flatten());
                 let spreads = !self.args.dry_run && self.suits_directories(&destination.root);
                 let queue = |jobs: Vec<Planned>| match spreads {
-                    true => Waiting::spread(jobs, |(job, _)| job.fills()),
+                    true => Waiting::spread(jobs, self.spread(|(job, _)| job.fills())),
                     false => jobs.into(),
                 };
                 let mut end_if_failed = |result: Result<()>| {
@@ -1314,7 +1319,7 @@ impl Engine {
                         async { end_if_failed(self.authorize_downloads(plan, ready).await) };
                     let copy = |job| copy((job, None));
                     let none = match spreads {
-                        true => Waiting::spread(Vec::new(), Download::fills),
+                        true => Waiting::spread(Vec::new(), self.spread(Download::fills)),
                         false => Vec::new().into(),
                     };
                     let copying = super::admission::parallel_stream(signed, none, workers, copy);
@@ -1332,7 +1337,7 @@ impl Engine {
                     parallel_waiting(plan, workers, copy).await?;
                 } else if spreads {
                     // The plan is large. Pairs would take the same room again.
-                    let plan = Waiting::spread(plan, Download::fills);
+                    let plan = Waiting::spread(plan, self.spread(Download::fills));
                     parallel_waiting(plan, workers, |job| copy((job, None))).await?;
                 } else {
                     parallel(plan, workers, |job| copy(timed(job))).await?;
