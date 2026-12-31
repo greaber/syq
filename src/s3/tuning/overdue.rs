@@ -17,9 +17,10 @@
 //! new connection, and the first one goes on beside it. The one that comes to its
 //! last piece first cuts the other, so the service never has two whole ones.
 //!
-//! Parts of a multipart upload are different. The service may have one of them
-//! whole twice: only the request that completes the upload stores the file, and
-//! it names one of both. So the first answer counts for them. They also get a
+//! Parts of a multipart upload are different. The service may get one of them
+//! whole twice: only the request that completes the upload stores the file. If it
+//! has another part then than the one that was answered, or none, it says so, and
+//! the part goes once more. So the first answer counts for parts. They also get a
 //! second try if the service has everything and does not answer. Some services
 //! take ten seconds for one part in a thousand, and a tenth of a second for the
 //! others.
@@ -368,18 +369,18 @@ impl Overdue {
         self.moved += moving.progress().bytes;
         if let Some(speed) = speed {
             self.done += moving.size;
-            // A short one ends before its connection is up to speed.
+            // A short one ends before its connection is up to speed, and is answered sooner.
             if moving.size >= LONG {
-                if self.speeds.len() == 32 {
-                    self.speeds.pop_front();
+                let push = |last: &mut VecDeque<f64>, new| {
+                    if last.len() == 32 {
+                        last.pop_front();
+                    }
+                    last.push_back(new);
+                };
+                push(&mut self.speeds, speed);
+                if let Some(taken) = moving.progress().taken {
+                    push(&mut self.waits, taken.elapsed().as_secs_f64());
                 }
-                self.speeds.push_back(speed);
-            }
-            if let Some(taken) = moving.progress().taken {
-                if self.waits.len() == 32 {
-                    self.waits.pop_front();
-                }
-                self.waits.push_back(taken.elapsed().as_secs_f64());
             }
         }
     }
@@ -668,7 +669,7 @@ impl Permit {
             let attempt = self.attempt(length, part.is_some());
             let sent = self.send_once(&attempt, &send).await;
             if let Some(part) = part.filter(|_| attempt.had_second_try()) {
-                part.twice.store(true, Relaxed);
+                part.second_try.store(true, Relaxed);
             }
             match sent {
                 // The connection was first to find that it is overdue.
@@ -731,7 +732,10 @@ impl Permit {
             biased;
             // The second one has sent all.
             () = attempt.overdue() => second.await,
-            result = &mut first => if attempt.goes_alone() { result } else { second.await },
+            result = &mut first => {
+                let other = attempt.is_part() && !matches!(result, Ok(Ok(_)));
+                if !other && attempt.goes_alone() { result } else { second.await }
+            }
             result = &mut second => {
                 let counts = attempt.is_part() && matches!(result, Ok(Ok(_)));
                 if !counts && attempt.goes_alone() { first.await } else { result }
@@ -782,8 +786,8 @@ impl Permit {
 pub(in crate::s3) struct Part<'a> {
     /// One of them has failed.
     pub failed: &'a watch::Sender<bool>,
-    /// The service may get one of them whole twice.
-    pub twice: &'a AtomicBool,
+    /// This one had a second try, so the service may get it twice.
+    pub second_try: &'a AtomicBool,
 }
 
 tokio::task_local! {

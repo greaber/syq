@@ -719,10 +719,10 @@ async fn the_first_answer_counts_for_a_part() {
         let copy = Fixture::new(4, 1000 * MIB);
         let permit = copy.budget.acquire().await;
         let tries = std::cell::RefCell::new(VecDeque::from([first, second]));
-        let (failed, twice) = (watch::Sender::new(false), AtomicBool::new(false));
+        let (failed, second_try) = (watch::Sender::new(false), AtomicBool::new(false));
         let part = Part {
             failed: &failed,
-            twice: &twice,
+            second_try: &second_try,
         };
         let result = permit.upload(8 * MIB, Some(part), |report| {
             let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
@@ -737,7 +737,7 @@ async fn the_first_answer_counts_for_a_part() {
             }
         });
         let result = result.await.unwrap();
-        assert!(twice.load(Relaxed));
+        assert!(second_try.load(Relaxed));
         result.map_err(|error| *error.raw_response().unwrap())
     };
     let answers = |first, second| upload((first, Ok("first")), (second, Ok("second")));
@@ -745,6 +745,10 @@ async fn the_first_answer_counts_for_a_part() {
     assert_eq!(answers(2, 1).await, Ok("second"));
     let second_fails = upload((2, Ok("first")), (1, fails("second"))).await;
     assert_eq!(second_fails, Ok("first"));
+    let first_fails = upload((1, fails("first")), (2, Ok("second"))).await;
+    assert_eq!(first_fails, Ok("second"));
+    let both_fail = upload((1, fails("first")), (2, fails("second"))).await;
+    assert_eq!(both_fail, Err("second"));
 }
 
 /// Small files that take most slots are not followed. How fast they are done
@@ -1050,7 +1054,7 @@ async fn a_part_does_not_wait_to_go_again_once_another_has_failed() {
     let calls = std::cell::Cell::new(0);
     let part = Part {
         failed: &failed,
-        twice: &AtomicBool::new(false),
+        second_try: &AtomicBool::new(false),
     };
     let upload = permit.upload(8 * MIB, Some(part), |_report| async {
         calls.set(calls.get() + 1);

@@ -2809,7 +2809,8 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
-                let twice = std::sync::atomic::AtomicBool::new(false);
+                // The parts of which the service may have got two.
+                let twice = std::sync::Mutex::new(std::collections::BTreeSet::new());
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
@@ -2825,7 +2826,7 @@ impl Engine {
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
-                let part = |index: u64| {
+                let part = |index: u64, again: bool| {
                     let source = &source;
                     let payload = &payload;
                     let upload = &upload;
@@ -2905,11 +2906,12 @@ impl Engine {
                                 &slot,
                             )
                         };
-                        let (output, sent) = request
+                        let second_try = &std::sync::atomic::AtomicBool::new(false);
+                        let sent = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    let part = super::tuning::Part { failed, twice };
+                                    let part = super::tuning::Part { failed, second_try };
                                     held.upload(length, Some(part), move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
@@ -2955,7 +2957,11 @@ impl Engine {
                                     })
                                 },
                             )
-                            .await?
+                            .await?;
+                        if second_try.load(Relaxed) {
+                            twice.lock().unwrap().insert(index);
+                        }
+                        let (output, sent) = sent
                             .map_err(|e| client::request_error("S3 UploadPart", e))
                             .context("upload part; rerun the command to resume")?;
                         let etag = output.e_tag().context("S3 part omitted ETag")?;
@@ -2975,7 +2981,9 @@ impl Engine {
                             state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
-                        self.progress.add_bytes(length);
+                        if !again {
+                            self.progress.add_bytes(length);
+                        }
                         Ok(CompletedPart::builder()
                             .part_number(number)
                             .e_tag(etag)
@@ -2986,7 +2994,7 @@ impl Engine {
                 let run = |indices: Vec<u64>, at_once| {
                     stream::iter(indices)
                         .take_while(|_| std::future::ready(!*failed.borrow()))
-                        .map(&part)
+                        .map(|index| part(index, false))
                         .buffer_unordered(at_once)
                 };
                 // Check the parts sent before while the others are sent.
@@ -3002,15 +3010,15 @@ impl Engine {
                         .collect::<Vec<Result<_>>>()
                         .await;
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
-                self.check_cancelled()?;
-                // The parts' bodies checked the opened file after reading it;
-                // check the selected path too before publishing them.
-                source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let mut named_again = false;
+                let mut resends = 2;
                 let answer = loop {
+                    self.check_cancelled()?;
+                    // The parts' bodies checked the opened file after reading it;
+                    // check the selected path too before publishing them.
+                    source.open()?;
                     let complete = self
                         .client
                         .complete_multipart_upload()
@@ -3029,23 +3037,27 @@ impl Engine {
                     let result = self.tuning.completions.run(complete).await;
                     let error = result.as_ref().err().and_then(|e| e.as_service_error());
                     let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
-                    // Of two equal parts, the service has the last one. It may name
-                    // that otherwise than the first, for example if it encrypts them.
-                    if unknown && twice.load(Relaxed) && !std::mem::replace(&mut named_again, true)
-                    {
-                        let length =
-                            |number: i32| part_size.min(size - (number as u64 - 1) * part_size);
-                        let (key, id) = (&source.key, &upload.upload_id);
-                        if self
-                            .name_parts_again(key, id, &mut completed, length)
-                            .await?
-                        {
-                            continue;
+                    let doubtful = twice.lock().unwrap().clone();
+                    if !unknown || doubtful.is_empty() || resends == 0 {
+                        break result
+                            .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
+                            .context("complete multipart upload; rerun the command to recover")?;
+                    }
+                    // Of a part that came twice, the service has the last one, and gives
+                    // that another ETag if it encrypts parts with KMS. R2 may have none if
+                    // the last one failed. So these parts go once more.
+                    resends -= 1;
+                    let sent: Vec<_> = stream::iter(doubtful)
+                        .map(|index| part(index, true))
+                        .buffer_unordered(self.part_workers())
+                        .try_collect()
+                        .await?;
+                    for part in sent {
+                        let same = |p: &&mut CompletedPart| p.part_number() == part.part_number();
+                        if let Some(old) = completed.iter_mut().find(same) {
+                            *old = part;
                         }
                     }
-                    break result
-                        .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                        .context("complete multipart upload; rerun the command to recover")?;
                 };
                 Ok((answer.e_tag, completing))
             }
@@ -3316,33 +3328,6 @@ impl Engine {
             upload,
             uploaded,
         })
-    }
-
-    /// Name the parts of an upload as the service does. Returns whether it has all of them, in
-    /// their `length`, and names one otherwise.
-    async fn name_parts_again(
-        &self,
-        key: &str,
-        upload_id: &str,
-        completed: &mut [CompletedPart],
-        length: impl Fn(i32) -> u64,
-    ) -> Result<bool> {
-        let cross_copy::Uploaded::Parts(uploaded) = self.uploaded_parts(key, upload_id).await?
-        else {
-            return Ok(false);
-        };
-        let mut changed = false;
-        for part in completed {
-            let number = part.part_number().context("a part without a number")?;
-            let there = uploaded.get(&number);
-            let Some((etag, ..)) = there.filter(|(_, _, size)| *size == Some(length(number)))
-            else {
-                return Ok(false);
-            };
-            changed |= part.e_tag() != Some(etag);
-            part.e_tag = Some(etag.clone());
-        }
-        Ok(changed)
     }
 
     /// Refuse a source named as a directory whose name is an object's.
