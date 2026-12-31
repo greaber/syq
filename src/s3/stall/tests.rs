@@ -450,6 +450,17 @@ pub(in crate::s3) fn is_watched() -> bool {
     WATCHED.load(Relaxed)
 }
 
+/// Copies that make no S3 requests have nothing to measure.
+#[test]
+fn results_and_statistics_tell_of_stalls() {
+    assert_eq!((stalled_ms(), stalled_line()), (None, None));
+    WATCHED.store(true, Relaxed);
+    assert_eq!((stalled_ms(), stalled_line()), (Some(0), None));
+    STALLED_MS.store(40_600, Relaxed);
+    assert_eq!(stalled_ms(), Some(40_600));
+    assert_eq!(stalled_line().unwrap(), "stalled: 41 s");
+}
+
 #[test]
 fn a_copy_says_so_only_so_often() {
     let mut now = Instant::now();

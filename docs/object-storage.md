@@ -142,6 +142,11 @@ connection, they may still be on their way. After one of these messages, you see
 another only if the copy gets further and then stops once more, and no more than
 five in all. `--quiet` turns them off.
 
+With `--stats`, the copy ends with a line such as `stalled: 41 s` if requests kept
+failing or waiting for a local port like that. It adds up the time of all such
+stalls, but not the time in which uploads only waited for an answer. The
+[results](automation.md#result) have it as `stalled_ms`.
+
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
 fetch part of what the slowest requests still lack. Before that, syq only

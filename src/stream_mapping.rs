@@ -78,6 +78,7 @@ pub(crate) fn run(args: Args) -> Result<i32> {
     .into();
     totals.0.exit_code = code;
     totals.0.timings.total_ms = started.elapsed().as_millis() as u64;
+    totals.0.timings.stalled_ms = crate::s3::stalled_ms();
     writer.emit_result(&totals.0);
     Ok(if writer.is_dead() { 1 } else { code })
 }
@@ -407,6 +408,9 @@ fn run_callback_phase(
             totals.files_excluded,
             totals.errors
         );
+        if let Some(line) = crate::s3::stalled_line() {
+            crate::output::diagnostic!("{line}");
+        }
     }
     result
 }

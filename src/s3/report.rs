@@ -565,6 +565,9 @@ impl CopyDisplay {
             }
         }
         p.println(&summary);
+        if let Some(line) = super::stalled_line().filter(|_| args.stats && !self.preview) {
+            p.println(&line);
+        }
     }
 }
 

@@ -376,7 +376,7 @@ The terminal record: exactly one, always last when the stream completes.
 Common fields are `status`, `exit_code`, `dry_run`, `errors`, and `timings`.
 
 `timings` gives wall-clock milliseconds. Progress records carry the same
-object, advancing as the work runs:
+object without `stalled_ms`, advancing as the work runs:
 
 | Field | What it measures |
 |---|---|
@@ -386,12 +386,19 @@ object, advancing as the work runs:
 | `transfer_ms` | From the first file operation to the last, including reads, hashing, writes, per-file metadata, waits, and retries |
 | `finalization_ms` | Work after file workers finish: remaining hardlinks, pruning, and directory metadata |
 | `helper_install_ms` | Installing matching helpers and remote syq commands |
+| `stalled_ms` | Time in which no S3 request succeeded, while some kept failing or waited for a local port. Shorter stalls than about 10 seconds don't count |
 
 The measurements overlap, so don't add them up: copying can start while
-planning continues, for example. Filesystem copies report all six fields, with
-zero for work that wasn't needed or took under a millisecond. S3 copies report
-`transfer_ms` once file work starts. Other copies and removal report
-`total_ms` and omit the rest.
+planning continues, for example. Filesystem copies report all of them but
+`stalled_ms`, with zero for work that wasn't needed or took under a millisecond.
+S3 copies report `transfer_ms` once file work starts, and `stalled_ms`, with
+zero if there was no stall. Moves, removal and other copies report `total_ms`
+and omit the rest.
+
+`stalled_ms` leaves out the time in which uploads only wait for an answer, since
+syq can't tell a slow service from a slow connection then. If an
+[SSH helper](object-storage.md#use-an-ssh-helper-close-to-storage) sends the
+requests, it also leaves out the helper's waits for a local port.
 
 Copy totals count transferred, unchanged, and excluded files, created
 directories, symlinks and specials, and transferred and unchanged bytes;

@@ -72,6 +72,15 @@ pub(super) fn any_failed() -> bool {
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
 }
+/// The same in milliseconds for the results of a copy, if this one makes S3 requests.
+pub(crate) fn stalled_ms() -> Option<u64> {
+    WATCHED.load(Relaxed).then(|| STALLED_MS.load(Relaxed))
+}
+/// The line for `--stats`, if there is anything to tell.
+pub(crate) fn stalled_line() -> Option<String> {
+    let seconds = stalled().as_secs_f64().round();
+    (seconds > 0.0).then(|| format!("stalled: {seconds} s"))
+}
 
 /// Counts something while it exists.
 #[derive(Debug)]

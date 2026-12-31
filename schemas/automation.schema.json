@@ -2037,6 +2037,10 @@
         },
         "helper_install_ms": {
           "$ref": "#/$defs/u64"
+        },
+        "stalled_ms": {
+          "$ref": "#/$defs/u64",
+          "description": "Only in the final record of an S3 copy: time in which no request succeeded while some kept failing or waited for a local port."
         }
       },
       "required": [

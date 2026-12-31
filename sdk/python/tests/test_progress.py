@@ -41,8 +41,9 @@ class ProgressTests(unittest.TestCase):
 
     def test_measurements_distinguish_zero_from_unavailable_and_allow_overlap(self):
         self.assertIsNone(self.decode().timings.setup_ms)
+        self.assertIsNone(self.decode().timings.stalled_ms)
         timings = dict(total_ms=1000, setup_ms=700, planning_ms=600, transfer_ms=400,
-                       finalization_ms=0, helper_install_ms=300)
+                       finalization_ms=0, helper_install_ms=300, stalled_ms=41_000)
         current = self.decode(timings=timings)
         self.assertEqual(current.timings, syq.Timings(**timings))
         for field in timings:
