@@ -601,6 +601,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     use crate::cli::Existence;
     let existence = plan.placement.existence;
     let report = &plan.controls.report;
+    let kept = report.only_new.then_some(crate::cli::IfExists::Keep);
+    plan.options
+        .ensure_replaces_nothing(kept.or(plan.controls.metadata.if_exists), existence)?;
     let policy = report.only_new || report.only_existing;
     let inspect_placement = existence != Existence::Any || policy;
     let reject_existing = plan.controls.metadata.if_exists == Some(crate::cli::IfExists::Error);
