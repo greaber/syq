@@ -481,6 +481,12 @@ fn copy(request: &Request<SdkBody>) -> Option<Request<SdkBody>> {
     *copy.extensions_mut() = request.extensions().clone();
     Some(copy)
 }
+/// Tell whoever wants to know that the request has to wait for want of a port.
+fn note_wait(request: &Request<SdkBody>) {
+    if let Some(ports::Waited(waited)) = request.extensions().get() {
+        waited.store(true, Relaxed);
+    }
+}
 /// Whoever has waited for a stream or a port keeps the mark.
 fn marked(mut response: HttpResponse, held: bool) -> HttpResponse {
     if held {
@@ -611,7 +617,9 @@ impl Turn {
             }
             // It takes a while to find no port. If the usual pool has got a connection for this
             // request meanwhile, the next poll takes that one.
-            if std::mem::replace(&mut seen, waits.changes()) != seen {
+            let changes = waits.changes();
+            if changes != seen {
+                seen = changes;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -627,6 +635,7 @@ impl Turn {
             // There has been no port for long, or the pool gave it a dead connection. Streams
             // may still become free.
             Err(Err(error)) if ports::is_shortage(&error) && !self.is_alone() => {
+                note_wait(&again);
                 let _waits = waits_for_port();
                 let left = ports::LONGEST.saturating_sub(began.elapsed());
                 let socket = stream(left).await;
@@ -697,8 +706,8 @@ impl Turn {
             self.opening = None;
             self.socket = Some(socket);
         }
-        if let (true, Some(ports::Waited(waited))) = (held, request.extensions().get()) {
-            waited.store(true, Relaxed);
+        if held {
+            note_wait(&request);
         }
         let socket = match &self.socket {
             Some(socket) => socket,
