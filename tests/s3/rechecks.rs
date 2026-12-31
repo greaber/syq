@@ -57,6 +57,8 @@ struct State {
     unreadable: Mutex<Option<&'static str>>,
     /// An object that cannot be written, as if the service had a problem.
     unwritable: Mutex<Option<&'static str>>,
+    /// Refuse all requests for their credentials.
+    expired_token: AtomicBool,
     /// The marker of the directory that is listed has expired.
     expired: AtomicBool,
     /// Leave out that a page is the last.
@@ -96,6 +98,8 @@ struct Store {
     divides: &'static str,
     /// Whether it takes files to be in memory.
     in_memory: &'static str,
+    /// The service that some tests have syq take it for.
+    known_as: &'static str,
     /// Whether syq takes any later change to a file to show in its times, as it
     /// can on some filesystems, in debug builds.
     changes_show: bool,
@@ -225,10 +229,18 @@ fn respond(
     }
     let mut objects = state.objects.lock().unwrap();
     state.log.lock().unwrap().push(request);
+    if state.expired_token.load(Ordering::Relaxed) {
+        let text = b"<Error><Code>ExpiredToken</Code></Error>";
+        return reply_and_stay(socket, 400, &[date], text, method == "HEAD");
+    }
     let metadata = || {
         let given = headers.iter();
         given
-            .filter_map(|(name, value)| Some((name.strip_prefix("x-amz-meta-")?, value)))
+            .filter_map(|(name, value)| {
+                let google = || name.strip_prefix("x-goog-meta-");
+                let name = name.strip_prefix("x-amz-meta-").or_else(google)?;
+                Some((name, value))
+            })
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
@@ -366,7 +378,9 @@ fn respond(
                 let text = b"<Error><Code>RequestTimeout</Code></Error>";
                 return reply_and_stay(socket, 400, &[date], text, false);
             }
-            if headers.contains_key("if-none-match") && objects.contains_key(&key) {
+            let new = ["if-none-match", "x-goog-if-generation-match"];
+            let new = new.iter().any(|condition| headers.contains_key(*condition));
+            if new && objects.contains_key(&key) {
                 let text = b"<Error><Code>PreconditionFailed</Code></Error>";
                 return reply_and_stay(socket, 412, &[date], text, false);
             }
@@ -444,6 +458,7 @@ impl Store {
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
             unwritable: Mutex::default(),
+            expired_token: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
@@ -489,6 +504,7 @@ impl Store {
             temp: test_support::tempdir().unwrap(),
             divides: "0",
             in_memory: "1",
+            known_as: "",
             changes_show: true,
             said: Mutex::default(),
         }

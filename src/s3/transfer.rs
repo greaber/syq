@@ -908,6 +908,12 @@ impl Engine {
             if !self.args.delete {
                 unchanged = self.take_unchanged(&mut plan);
             }
+            // What is left is copied as if there had been nothing else.
+            let (mut files, mut bytes) = (plan.len(), 0);
+            if !listed && self.sends_at_once(&plan) {
+                (plan, bytes) = self.send_new(plan).await?;
+            }
+            files -= plan.len();
             // The listing that follows the plan first makes sure that there is
             // something to list. After the one above, a few files are sooner
             // asked about at once.
@@ -916,8 +922,7 @@ impl Engine {
                 .filter(|source| self.remembered_upload(source).is_none())
                 .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
-            let sends_at_once = !listed && self.sends_at_once(&plan);
-            if !sends_at_once && (!listed || unknown.take(many).count() == many) {
+            if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -939,16 +944,16 @@ impl Engine {
             };
             self.progress
                 .files_total
-                .store((plan.len() + unchanged.len()) as u64, Relaxed);
+                .store((files + plan.len() + unchanged.len()) as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
             let mut largest = 0;
             let mut multipart_files = 0;
-            let mut bytes = unchanged
+            bytes += unchanged
                 .iter()
                 .filter(|source| source.kind() == ObjectKind::File)
                 .map(|source| source.meta.len)
-                .sum();
+                .sum::<u64>();
             for source in &plan {
                 largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
@@ -1064,14 +1069,7 @@ impl Engine {
                         let listed = listed.await;
                         engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let sent = match sends_at_once {
-                            true => engine.send_if_new(source.clone(), index).await,
-                            false => None,
-                        };
-                        let result = match sent {
-                            Some(result) => result,
-                            None => engine.upload(source, listed, multipart_files, index).await,
-                        };
+                        let result = engine.upload(source, listed, multipart_files, index).await;
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }

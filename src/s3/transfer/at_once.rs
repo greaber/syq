@@ -3,8 +3,8 @@
 //! That question takes a round trip and what the service needs to answer it. For a
 //! few small files that is much of the copy. So they are sent on the condition that
 //! nothing has their name yet. Where something has, the service refuses them, and
-//! they are copied like any others: compared with what is there, and kept or
-//! replaced.
+//! they are copied like any others after that: compared with what is there, and kept
+//! or replaced.
 //!
 //! That needs a service that keeps to the condition. Some ignore it, and would
 //! replace what is there.
@@ -12,10 +12,10 @@
 //! Files that are there already are sent in vain, which takes longest on a slow
 //! path. So only little is sent like this, and each name just once from a machine.
 //! The names are noted before that. A copy that is repeated every minute asks first
-//! from the second time on. So does the first copy to a bucket: in a new container,
-//! where nothing is ever noted, the same copy could be repeated every time.
+//! from the second time on. In containers that do not last, the same copies could be
+//! repeated without notes each time. So syq asks first until the notes are an hour old.
 use super::*;
-use crate::s3::state;
+use crate::{cli::CopyCompare, s3::state};
 use std::{
     collections::HashSet,
     io::{Read as _, Seek as _, SeekFrom, Write as _},
@@ -28,6 +28,8 @@ const FILES: usize = 64;
 const BYTES: u64 = 2 << 20;
 /// Notes start over once they are this long.
 const NOTES: u64 = 128 << 10;
+/// How old they must be to tell that they last.
+const LASTING: Duration = Duration::from_secs(60 * 60);
 /// How long they are kept if nothing is added.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// The part of a name's hash that is noted.
@@ -48,14 +50,16 @@ impl Engine {
             && !self.args.delete
             && !self.args.copy_policy.moving
             && !self.args.protects_existing_contents()
-            && self.args.native.target_existence != Existence::New
+            && self.args.copy_policy.compare != CopyCompare::Size
+            && self.args.native.target_existence == Existence::Any
             && discovery::trusts_absence(&self.args)
             && self.bandwidth.is_none()
+            && !self.paced_link()
             // Without notes, each repetition would send them in vain.
             && self.are_new(plan).unwrap_or(false)
     }
     /// Whether no upload from this machine has sent anything of `plan` to this bucket,
-    /// but one has sent something else. Notes these names.
+    /// as lasting notes tell. Notes these names.
     fn are_new(&self, plan: &[Source]) -> Result<bool> {
         let directory = crate::user_dirs::cache_dir().context("no cache")?;
         let endpoint = self.options.endpoint.as_deref().unwrap_or("AWS");
@@ -63,15 +67,38 @@ impl Engine {
         let keys = plan.iter().map(|source| source.key.as_str());
         note(&directory.join("syq/s3-sent"), &bucket, keys)
     }
-    /// Upload `source` if nothing has its key. `None` if something has, or if it is
-    /// not allowed, since the file could be there already.
-    pub(super) async fn send_if_new(
+    /// Upload the files of `plan` if nothing has their keys. Returns those that the
+    /// service refuses, for that or another reason that may go for all of them, such as
+    /// the credentials, and the bytes of the others.
+    pub(super) async fn send_new(
         self: &Arc<Self>,
-        source: Source,
-        index: usize,
-    ) -> Option<Result<Outcome>> {
-        let prepared = self.prepare_upload(source, Listed::Absent, 0, Some(index));
-        let mut prepared = match prepared.await {
+        plan: Vec<Source>,
+    ) -> Result<(Vec<Source>, u64)> {
+        let sizes = plan.iter().map(|source| source.meta.len);
+        let workers = self.batch_workers(sizes, |_| Some(Listed::Unknown))?;
+        let left = Arc::new(Mutex::new((Vec::new(), 0)));
+        parallel(plan, workers, |source| {
+            let (engine, left) = (self.clone(), left.clone());
+            async move {
+                match engine.send_if_new(source.clone()).await {
+                    Some(result) => {
+                        left.lock().await.1 += source.meta.len;
+                        let (label, key) = (&source.label, &source.key);
+                        engine.settle(label, key, source.kind(), &result, None);
+                    }
+                    None => left.lock().await.0.push(source),
+                }
+                Ok(())
+            }
+        })
+        .await?;
+        self.check_cancelled()?;
+        let left = std::mem::take(&mut *left.lock().await);
+        Ok(left)
+    }
+    async fn send_if_new(self: &Arc<Self>, source: Source) -> Option<Result<Outcome>> {
+        let prepared = self.prepare_upload(source, Listed::Absent, 0, None).await;
+        let mut prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return Some(Err(error)),
         };
@@ -81,15 +108,16 @@ impl Engine {
         let result = self.execute_upload(prepared).await;
         let refused = |error: &anyhow::Error| {
             let failure = error.downcast_ref::<client::RequestFailure>();
-            failure.is_some_and(client::RequestFailure::condition_refused)
+            failure.is_some_and(client::RequestFailure::refused)
         };
         (!result.as_ref().is_err_and(refused)).then_some(result)
     }
 }
 
-/// Note `keys` of `bucket`. Returns whether there were notes for it, but of none of
-/// these.
+/// Note `keys` of `bucket`. Returns whether the notes on it have lasted, and none of
+/// these was among them. They begin with the time of the first, in seconds.
 fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>) -> Result<bool> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let root = state::private_directory(directory)?;
     let name = blake3::hash(bucket.as_bytes()).to_hex();
     let path = RelativePath::new(name.as_bytes())?;
@@ -102,7 +130,15 @@ fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>)
     let mut noted = Vec::new();
     (&file).take(NOTES).read_to_end(&mut noted)?;
     let (known, _) = noted.as_chunks::<8>();
-    let end = 8 * known.len() as u64;
+    let (first, known) = match known.split_first() {
+        Some((first, known)) => (u64::from_le_bytes(*first), known),
+        None => {
+            file.rewind()?;
+            file.write_all(&now.as_secs().to_le_bytes())?;
+            (now.as_secs(), known)
+        }
+    };
+    let end = 8 + 8 * known.len() as u64;
     let known: HashSet<Name> = known.iter().copied().collect();
     let names = keys.map(|key| {
         *blake3::hash(key.as_bytes())
@@ -110,23 +146,17 @@ fn note<'a>(directory: &Path, bucket: &str, keys: impl Iterator<Item = &'a str>)
             .first_chunk()
             .unwrap()
     });
-    let names: Vec<Name> = names.collect();
-    let new: Vec<Name> = names
-        .iter()
-        .copied()
-        .filter(|name| !known.contains(name))
-        .collect();
+    let (old, new): (Vec<Name>, Vec<Name>) = names.partition(|name| known.contains(name));
     if !new.is_empty() {
         // Two copies at once can lose some of these. Then those are sent again.
-        if end + 8 * new.len() as u64 > NOTES {
-            file.set_len(0)?;
-            file.rewind()?;
-        } else {
-            file.seek(SeekFrom::Start(end))?;
-        }
+        let starts_over = end + 8 * new.len() as u64 > NOTES;
+        let end = if starts_over { 8 } else { end };
+        file.set_len(end)?;
+        file.seek(SeekFrom::Start(end))?;
         file.write_all(new.as_flattened())?;
     }
-    Ok(!known.is_empty() && new.len() == names.len())
+    let lasted = now.as_secs().saturating_sub(first) >= LASTING.as_secs();
+    Ok(lasted && old.is_empty())
 }
 /// Remove notes to which nothing was added for long.
 fn expire(directory: &Path) {

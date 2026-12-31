@@ -6,7 +6,20 @@ fn names_are_new_once_where_there_are_notes() {
     let directory = temp.path().join("notes");
     let note =
         |bucket: &str, keys: &[&str]| note(&directory, bucket, keys.iter().copied()).unwrap();
+    // They must have lasted for a while.
+    let age = |by: Duration| {
+        for file in std::fs::read_dir(&directory).unwrap() {
+            let path = file.unwrap().path();
+            let mut notes = std::fs::read(&path).unwrap();
+            let first = u64::from_le_bytes(*notes.first_chunk().unwrap());
+            notes[..8].copy_from_slice(&(first - by.as_secs()).to_le_bytes());
+            std::fs::write(&path, notes).unwrap();
+        }
+    };
     assert!(!note("one", &["a", "b"]));
+    age(LASTING - Duration::from_secs(60));
+    assert!(!note("one", &["x"]));
+    age(Duration::from_secs(60));
     assert!(note("one", &["c", "d"]));
     assert!(!note("one", &["a", "e"]));
     assert!(!note("one", &["e"]));
@@ -22,7 +35,7 @@ fn names_are_new_once_where_there_are_notes() {
     assert!(note("one", &["g"]));
     assert!(!note("one", &["a"]) && !note("one", &["g"]));
     // They start over once they are long.
-    let keys: Vec<_> = (0..NOTES / 8).map(|key| key.to_string()).collect();
+    let keys: Vec<_> = (0..NOTES / 8 - 1).map(|key| key.to_string()).collect();
     assert!(note(
         "one",
         &keys.iter().map(String::as_str).collect::<Vec<_>>()

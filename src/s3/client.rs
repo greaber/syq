@@ -563,10 +563,10 @@ pub(super) struct RequestFailure {
     pub(super) classification: FailureClassification,
 }
 impl RequestFailure {
-    /// The service did not store the object, since something is there, or since it is
-    /// not allowed.
-    pub(super) fn condition_refused(&self) -> bool {
-        matches!(self.status, Some(403 | 409 | 412))
+    /// The service does not take the request, and would not the next time.
+    pub(super) fn refused(&self) -> bool {
+        let refused = self.status.is_some_and(|status| status / 100 == 4);
+        refused && self.classification.1 != "yes"
     }
     pub(super) fn region_mismatch(&self) -> bool {
         self.status == Some(301) && self.region.is_some()

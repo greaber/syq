@@ -32,10 +32,7 @@ impl Store {
     fn hold(&self, ready: impl Fn(&State, usize) -> bool + Send + Sync + 'static) {
         self.hold_all(move |state, _, from| from.is_none_or(|from| ready(state, from)));
     }
-    pub fn hold_all(
-        &self,
-        held: impl Fn(&State, &str, Option<usize>) -> bool + Send + Sync + 'static,
-    ) {
+    fn hold_all(&self, held: impl Fn(&State, &str, Option<usize>) -> bool + Send + Sync + 'static) {
         *self.state.held.lock().unwrap() = Some(Arc::new(held));
     }
     /// The requests of the last copy.

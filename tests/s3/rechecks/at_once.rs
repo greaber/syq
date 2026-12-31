@@ -3,10 +3,20 @@ use super::*;
 
 const FILES: [&str; 3] = ["a", "b", "c"];
 
+const SERVICES: [&str; 2] = [
+    "account.r2.cloudflarestorage.com",
+    // It has a condition of its own.
+    "storage.googleapis.com",
+];
+
 /// A store that syq takes for Cloudflare, which this machine has sent something to,
 /// and a directory with these files. Their contents are their names.
 fn store() -> Store {
-    let store = Store::new();
+    store_of(SERVICES[0])
+}
+fn store_of(service: &'static str) -> Store {
+    let mut store = Store::new();
+    store.known_as = service;
     std::fs::create_dir(store.path("tree")).unwrap();
     for name in FILES {
         std::fs::write(store.path("tree").join(name), name).unwrap();
@@ -19,7 +29,7 @@ fn is_question(request: &str) -> bool {
 }
 
 impl Store {
-    /// An empty bucket, and no more notes than of a first upload.
+    /// An empty bucket, and no more notes than of a first upload an hour ago.
     fn start_over(&self) {
         self.forget();
         std::fs::write(self.path("first"), "first").unwrap();
@@ -29,7 +39,18 @@ impl Store {
             "{:?}",
             self.log()
         );
+        self.age_notes();
         self.state.objects.lock().unwrap().clear();
+    }
+    /// Let an hour pass.
+    fn age_notes(&self) {
+        for notes in std::fs::read_dir(self.path("cache/syq/s3-sent")).unwrap() {
+            let path = notes.unwrap().path();
+            let mut notes = std::fs::read(&path).unwrap();
+            let first = u64::from_le_bytes(notes[..8].try_into().unwrap());
+            notes[..8].copy_from_slice(&(first - 3600).to_le_bytes());
+            std::fs::write(&path, notes).unwrap();
+        }
     }
     fn upload_to_known(&self, options: &[&str]) -> Output {
         self.to_known("cp", ("tree", "backup"), options)
@@ -37,7 +58,7 @@ impl Store {
     fn to_known(&self, name: &str, (source, target): (&str, &str), options: &[&str]) -> Output {
         self.state.log.lock().unwrap().clear();
         let args = [source, "--to", "s3://bucket", "--as", target];
-        let known = format!("{}=account.r2.cloudflarestorage.com", self.address);
+        let known = format!("{}={}", self.address, self.known_as);
         self.command_of(name, &[&args[..], options].concat())
             .env("SYQ_TEST_S3_KNOWN_AS", known)
             .capture_output()
@@ -65,29 +86,30 @@ fn succeeds(store: &Store, output: Output) {
 /// asks first, even if the files have changed.
 #[test]
 fn new_files_need_no_question_once() {
-    let store = store();
-    succeeds(&store, store.upload_to_known(&[]));
-    assert!(
-        !store.log().iter().any(|sent| is_question(sent)),
-        "{:?}",
-        store.log()
-    );
-    for name in FILES {
-        assert_eq!(store.contents(name), name.as_bytes());
-        std::fs::write(store.path("tree").join(name), "changed").unwrap();
-    }
-    succeeds(&store, store.upload_to_known(&[]));
-    assert!(is_question(&store.log()[0]), "{:?}", store.log());
-    for name in FILES {
-        assert_eq!(store.contents(name), b"changed");
-        assert_eq!(
-            store
-                .log()
-                .iter()
-                .filter(|sent| **sent == format!("PUT backup/{name}"))
-                .count(),
-            1
+    for store in SERVICES.map(store_of) {
+        succeeds(&store, store.upload_to_known(&[]));
+        assert!(
+            !store.log().iter().any(|sent| is_question(sent)),
+            "{:?}",
+            store.log()
         );
+        for name in FILES {
+            assert_eq!(store.contents(name), name.as_bytes());
+            std::fs::write(store.path("tree").join(name), "changed").unwrap();
+        }
+        succeeds(&store, store.upload_to_known(&[]));
+        assert!(is_question(&store.log()[0]), "{:?}", store.log());
+        for name in FILES {
+            assert_eq!(store.contents(name), b"changed");
+            assert_eq!(
+                store
+                    .log()
+                    .iter()
+                    .filter(|sent| **sent == format!("PUT backup/{name}"))
+                    .count(),
+                1
+            );
+        }
     }
 }
 
@@ -95,23 +117,60 @@ fn new_files_need_no_question_once() {
 /// and copied as they would have been otherwise.
 #[test]
 fn files_that_are_there_are_compared() {
-    let store = store();
-    store.put("backup/a", b"a", &[]);
-    store.put("backup/b", b"other", &[]);
-    store.wait(100);
-    succeeds(&store, store.upload_to_known(&[]));
-    for name in FILES {
-        assert_eq!(store.contents(name), name.as_bytes());
+    for store in SERVICES.map(store_of) {
+        store.put("backup/a", b"a", &[]);
+        store.put("backup/b", b"other", &[]);
+        store.wait(100);
+        succeeds(&store, store.upload_to_known(&[]));
+        for name in FILES {
+            assert_eq!(store.contents(name), name.as_bytes());
+        }
+        assert_eq!(store.about("a"), ["PUT", "HEAD"]);
+        assert_eq!(store.about("b"), ["PUT", "HEAD", "PUT"]);
+        assert_eq!(store.about("c"), ["PUT"]);
+        let objects = store.state.objects.lock().unwrap();
+        assert_eq!(objects["backup/a"].modified, START);
     }
-    assert_eq!(store.about("a"), ["PUT", "HEAD"]);
-    assert_eq!(store.about("b"), ["PUT", "HEAD", "PUT"]);
-    assert_eq!(store.about("c"), ["PUT"]);
-    let objects = store.state.objects.lock().unwrap();
-    assert_eq!(objects["backup/a"].modified, START);
 }
 
-/// A file that was refused for another reason than what is there fails as usual,
-/// without another try.
+/// After the refusals, a copy asks and sends what it would have otherwise, and says the
+/// same.
+#[test]
+fn refused_files_are_copied_as_usual() {
+    let store = store();
+    for i in 0..20 {
+        std::fs::write(store.path(&format!("tree/{i}")), format!("contents {i}")).unwrap();
+    }
+    succeeds(&store, store.upload_to_known(&[]));
+    // As if another machine had sent them, and two of them have changed since.
+    let sent = std::mem::take(&mut *store.state.objects.lock().unwrap());
+    store.wait(100);
+    for name in ["3", "7"] {
+        std::fs::write(store.path("tree").join(name), "changed").unwrap();
+    }
+    let copy = |has_notes: bool| {
+        store.start_over();
+        *store.state.objects.lock().unwrap() = sent.clone();
+        if !has_notes {
+            store.forget();
+        }
+        let output = store.upload_to_known(&[]);
+        let text = output_text(&output);
+        succeeds(&store, output);
+        assert_eq!(store.contents("3"), b"changed");
+        let mut log = store.log();
+        // The directory has a marker.
+        let refused = if has_notes { FILES.len() + 21 } else { 0 };
+        let rest = log.split_off(refused);
+        assert!(log.iter().all(|sent| sent.starts_with("PUT")), "{log:?}");
+        let mut rest: Vec<_> = rest.into_iter().collect();
+        rest.sort();
+        (rest, text)
+    };
+    assert_eq!(copy(true), copy(false));
+}
+
+/// A file that fails for another reason fails as usual, without another try.
 #[test]
 fn a_failed_file_is_not_sent_again() {
     let store = store();
@@ -119,6 +178,24 @@ fn a_failed_file_is_not_sent_again() {
     let output = store.upload_to_known(&["--s3-retries", "0"]);
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
     assert_eq!(store.about("b"), ["PUT"]);
+    for name in ["a", "c"] {
+        assert_eq!(store.contents(name), name.as_bytes());
+    }
+}
+
+/// What makes all of a copy fail is still one failure, not one for each file.
+#[test]
+fn a_copy_fails_as_a_whole() {
+    let store = store();
+    store.state.expired_token.store(true, Ordering::Relaxed);
+    let at_once = store.upload_to_known(&[]);
+    assert!(store.log()[0].starts_with("PUT"), "{:?}", store.log());
+    store.forget();
+    let asks_first = store.upload_to_known(&[]);
+    assert!(is_question(&store.log()[0]), "{:?}", store.log());
+    assert_eq!(at_once.status.code(), Some(1));
+    assert_eq!(asks_first.status.code(), Some(1));
+    assert_eq!(output_text(&at_once), output_text(&asks_first));
 }
 
 /// Syq remembers these files as well as others, though it has not heard from the
@@ -168,6 +245,8 @@ fn other_copies_ask_first() {
         "--if-exists=keep",
         "--if-exists=update-if-older",
         "--resource-limits=bandwidth=100M",
+        "--link=src->dst,bwlimit=100M",
+        "--compare=size",
     ] {
         asks(store.upload_to_known(&[option]));
     }
