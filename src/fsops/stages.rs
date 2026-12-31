@@ -162,7 +162,6 @@ pub(super) struct Got {
     pub(super) file: HeldFile,
     pub(super) relative: RelativePath,
     /// This copy created the file, as `Held::created`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) created: bool,
     /// As `Held::declared`.
     pub(super) declared: u64,

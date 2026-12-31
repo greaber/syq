@@ -1122,10 +1122,16 @@ fn uploads_with_options_do_the_same_with_fewer_requests() {
                     assert_eq!(asked_once, expected, "{context}");
                 }
                 let said = String::from_utf8_lossy(&output.stdout).replace(&base, "BASE");
-                let said: Vec<_> = said.split(", ").filter(|it| !it.contains("/s")).collect();
-                // Files are reported as they are done with, in any order.
-                let said = said.join(", ");
-                let mut said: Vec<_> = said.lines().map(str::to_owned).collect();
+                // Without the time that it took, and the rate. Files are reported as they
+                // are done with, in any order.
+                let timeless = |line: &str| match line.split_once(", 0:") {
+                    Some((what, time)) => {
+                        let place = time.find(" → ").map_or("", |at| &time[at..]);
+                        format!("{what}{place}")
+                    }
+                    None => line.to_owned(),
+                };
+                let mut said: Vec<_> = said.lines().map(timeless).collect();
                 said.sort();
                 found.push((tree(&t, &base), said));
             }

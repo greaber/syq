@@ -498,6 +498,25 @@ impl FsOps {
                     );
                 }
             }
+            // The source can have changed since this copy began to write to an
+            // existing file, and more may be able to read that than what is to come.
+            if let Some(update) = update.filter(|_| !held.created) {
+                let refused = vouch::update_refusal(
+                    target.into(),
+                    &held.file,
+                    &held.file.metadata()?,
+                    &update.meta,
+                    update.flags,
+                    || self.inherited_acl(target),
+                )?;
+                if let Some(refused) = refused {
+                    return Err(vouch::replace_required(
+                        &target.label,
+                        UPDATE_IN_PLACE,
+                        refused,
+                    ));
+                }
+            }
             return Ok(Some(InplaceOutput::Held(held)));
         }
         if let Some(update) = update {
@@ -623,7 +642,8 @@ impl FsOps {
             // holds while the file is as it was then, which the metadata
             // just read through the descriptor to write shows. Anything else
             // is checked again before a byte is written.
-            checked = compared.update_check.and_then(|check| check.still(&opened));
+            checked =
+                (compared.update_check.as_ref()).and_then(|check| check.still(&opened, update));
         }
         let refused = match checked {
             Some(refused) => refused,
@@ -1325,7 +1345,7 @@ impl FsOps {
                 update.flags,
                 || self.inherited_acl(&target),
             )?;
-            update_check = Some(UpdateCheck::new(refused, &current));
+            update_check = Some(UpdateCheck::new(refused, &current, update));
         }
         #[cfg(debug_assertions)]
         record_test_event(
@@ -1333,6 +1353,7 @@ impl FsOps {
             format_args!("hash {off} {len}"),
         )?;
         let hashes = self.hash_file_blocks(&file, off, block, len)?;
+        let refused = update_check.as_ref().and_then(|check| check.refused);
         self.held_basis = Some(HeldBasis {
             location,
             label,
@@ -1358,13 +1379,7 @@ impl FsOps {
             .file
             .metadata()?
             .len();
-        Ok((
-            hashes,
-            held_len,
-            update_check
-                .and_then(|check| check.refused)
-                .map(|(reason, _)| reason),
-        ))
+        Ok((hashes, held_len, refused.map(|(reason, _)| reason)))
     }
 
     /// What a new file at `target` gets of its directory's ACL, read once
@@ -4071,6 +4086,10 @@ impl FsOps {
         );
         if let Ok(identity) = &result {
             finalizing.published(self.stage_connection, *identity);
+            if !inplace {
+                // It has replaced what this copy may have written to in place before.
+                stages::take(stages::of(self.stage_scope, target, copy_id, true));
+            }
         }
         if let Err(error) = &result {
             let (file, opened, relative, created, declared) = kept;
