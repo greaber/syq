@@ -61,6 +61,19 @@ pub(crate) fn raise_it() -> String {
     format!("raise the open-file limit on {machine} ({doctor} says how)")
 }
 
+/// Every port with which this machine could open another connection to `host` is taken.
+pub(crate) fn no_port(host: &str) {
+    let machine = match COMMAND.load(Relaxed) || HERE.get().is_some() {
+        true => named(None).0,
+        // A helper that does not know what machine it runs on.
+        false => "one of the machines",
+    };
+    crate::output::diagnostic!("syq: {}", ports_taken(machine, host));
+}
+fn ports_taken(machine: &str, host: &str) -> String {
+    format!("{machine} has no free local port for another connection to {host}. Syq waits for one and goes on with the connections it has. A closed connection can hold its port for a minute; copies with `--resource-limits s3-requests=N` open fewer")
+}
+
 /// The first time that an `error` is due to a limit on open files, say which.
 /// It is for errors that the user sees, not for those of optional steps.
 pub(crate) fn explain(error: &anyhow::Error) {

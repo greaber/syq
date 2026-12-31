@@ -913,8 +913,8 @@ impl UdpRoute {
             let mut doorbell = probes.as_ref().and_then(|probes| probes.doorbell(route));
             if let Some(untested) = &self.untested {
                 // Before looking for an answer, as the last one may just be coming in.
-                let is_over = untested.is_over();
-                match untested.answer(route) {
+                let is_over = untested.is_over() && !is_unheard();
+                match untested.answer(route).filter(|_| !is_unheard()) {
                     Some(answer) => *route = answer,
                     // It has taken a while until there was something to send.
                     None if is_over => {
@@ -1333,6 +1333,12 @@ fn blocked() -> bool {
     cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP_BLOCKED").is_some()
 }
 
+/// Tests in which data goes an earlier copy's way before the probes of it have found anything,
+/// however long that takes.
+fn is_unheard() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("SYQ_TEST_UDP_ANSWER_UNHEARD").is_some()
+}
+
 impl RemoteSpec {
     /// A named copy measures the control round trip before binding its sockets.
     pub(super) fn try_reverse_udp(&self, round_trip: Duration) -> bool {
@@ -1341,8 +1347,14 @@ impl RemoteSpec {
             && (forced().is_some() || round_trip >= LONG_ROUND_TRIP)
     }
 
-    /// Ask for a UDP listener too unless the user chose TCP or how it should
-    /// be used. A restricted server independently checks the signed choices.
+    /// Whether a copy asks for a UDP listener too: not if the user chose TCP or how it should
+    /// be used.
+    pub(crate) fn asks_for_udp(&self, plain: bool, congestion_control: Option<&str>) -> bool {
+        let is_chosen = plain || congestion_control.is_some();
+        self.no_udp_option.is_some() && !is_chosen && !self.local_process
+    }
+
+    /// Ask for one if so. A restricted server independently checks the signed choices.
     pub(super) fn request_udp_listener(
         &self,
         ctl: &mut dyn Conn,
@@ -1352,11 +1364,7 @@ impl RemoteSpec {
         token: &[u8],
         send_rate: Option<u64>,
     ) -> Result<Option<RequestedUdp>> {
-        if self.no_udp_option.is_none()
-            || plain
-            || congestion_control.is_some()
-            || self.local_process
-        {
+        if !self.asks_for_udp(plain, congestion_control) {
             return Ok(None);
         }
         let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);

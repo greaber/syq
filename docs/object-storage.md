@@ -141,8 +141,12 @@ them.
 
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
-the upload, the slow attempt carries on as well, and whichever is first to send
-everything counts. So an upload can send up to an eighth more data.
+the upload, the slow attempt carries on as well. If the request sends a whole
+file, the attempt that is first to send everything counts. For a part, it is the
+one that is answered first. So syq also sends a part again if the service has all
+of it and takes much longer than usual to answer. An upload can send up to an
+eighth more data that way. If the service then can't complete it with one of
+these parts, syq sends them again, twice at most.
 
 Some services charge for these requests, but none of them is one of the retries.
 There are none with `--s3-retries 0`, a bandwidth limit or a fixed
@@ -418,7 +422,10 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
-Storage it gets neither, so the old metadata is gone. The object keeps its
+Storage, only an object that was uploaded in parts or composed of others gets
+them. For the rest, the old metadata is gone. In a versioned bucket there, such
+an update can also bring back the contents of an object that someone else
+replaces at that moment. Theirs stay as an older version. The object keeps its
 storage class and encryption settings unless `--s3-header` or
 `--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
 and custom KMS encryption contexts.
@@ -452,6 +459,10 @@ object with `--copy-metadata`, `--where`, `--compare` with a digest,
 destination has the same contents as another kind of object, written after the
 source, such as a file in place of a symlink, or if you may no longer read an
 object that has not changed.
+
+Inside Google Cloud Storage, syq copies an object of any size in one request,
+which can take too long for a very large one between two locations or storage
+classes.
 
 With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its

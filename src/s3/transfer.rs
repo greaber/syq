@@ -60,7 +60,10 @@ use std::{
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, sync::Mutex};
@@ -1132,7 +1135,7 @@ impl Engine {
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
-            self.progress.scan_done.store(whole, Relaxed);
+            self.progress.scan_done.store(whole, Release);
             if whole {
                 for job in &plan {
                     directories.expect(&destination.root, job, &self.args)?;
@@ -2806,6 +2809,8 @@ impl Engine {
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
+                // The parts of which the service may have got two.
+                let twice = std::sync::Mutex::new(std::collections::BTreeSet::new());
                 let parts = super::outage::Parts::default();
                 // The recovery record keeps a hash of each part of an unread
                 // file. A part that an earlier run has sent is read again, to
@@ -2821,13 +2826,13 @@ impl Engine {
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
-                let part = |index: u64| {
+                let part = |index: u64, again: bool| {
                     let source = &source;
                     let payload = &payload;
                     let upload = &upload;
                     let uploaded = &uploaded;
                     let state = &state;
-                    let failed = &failed;
+                    let (failed, twice) = (&failed, &twice);
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
                     // Without request checksums any precomputed value is a
@@ -2901,11 +2906,15 @@ impl Engine {
                                 &slot,
                             )
                         };
-                        let (output, sent) = request
+                        let second_try = &std::sync::atomic::AtomicBool::new(false);
+                        let sent = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
                                 |content_md5: Option<String>| {
-                                    held.upload(length, Some(failed), move |report| {
+                                    // One that goes once more must not come twice again.
+                                    let part = super::tuning::Part { failed, second_try };
+                                    let part = (!again).then_some(part);
+                                    held.upload(length, part, move |report| {
                                         let content_md5 = content_md5.clone();
                                         async move {
                                             // Another part may have failed since the last attempt.
@@ -2945,12 +2954,20 @@ impl Engine {
                                                 .await;
                                             // If it failed, that may be why.
                                             read_first.store(slow(started.elapsed()), Relaxed);
+                                            // This answer is of no use, but that to another try can be.
+                                            if let Ok(output) = &result {
+                                                output.e_tag().context("S3 part omitted ETag")?;
+                                            }
                                             Ok(result.map(|output| (output, sent)))
                                         }
                                     })
                                 },
                             )
-                            .await?
+                            .await?;
+                        if second_try.load(Relaxed) {
+                            twice.lock().unwrap().insert(index);
+                        }
+                        let (output, sent) = sent
                             .map_err(|e| client::request_error("S3 UploadPart", e))
                             .context("upload part; rerun the command to resume")?;
                         let etag = output.e_tag().context("S3 part omitted ETag")?;
@@ -2970,7 +2987,9 @@ impl Engine {
                             state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
-                        self.progress.add_bytes(length);
+                        if !again {
+                            self.progress.add_bytes(length);
+                        }
                         Ok(CompletedPart::builder()
                             .part_number(number)
                             .e_tag(etag)
@@ -2981,7 +3000,7 @@ impl Engine {
                 let run = |indices: Vec<u64>, at_once| {
                     stream::iter(indices)
                         .take_while(|_| std::future::ready(!*failed.borrow()))
-                        .map(&part)
+                        .map(|index| part(index, false))
                         .buffer_unordered(at_once)
                 };
                 // Check the parts sent before while the others are sent.
@@ -2997,35 +3016,62 @@ impl Engine {
                         .collect::<Vec<Result<_>>>()
                         .await;
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
-                self.check_cancelled()?;
-                // The parts' bodies checked the opened file after reading it;
-                // check the selected path too before publishing them.
-                source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let complete = self
-                    .client
-                    .complete_multipart_upload()
-                    .bucket(&self.options.bucket)
-                    .key(&source.key)
-                    .upload_id(&upload.upload_id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(completed))
-                            .build(),
-                    )
-                    .set_if_none_match(must_be_new.then(|| "*".into()))
-                    .customize()
-                    .config_override(super::client::long_response_timeouts())
-                    .send();
-                let answer = self
-                    .tuning
-                    .completions
-                    .run(complete)
-                    .await
-                    .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
-                    .context("complete multipart upload; rerun the command to recover")?;
+                let mut resends = 2;
+                let answer = loop {
+                    self.check_cancelled()?;
+                    // The parts' bodies checked the opened file after reading it;
+                    // check the selected path too before publishing them.
+                    source.open()?;
+                    let complete = self
+                        .client
+                        .complete_multipart_upload()
+                        .bucket(&self.options.bucket)
+                        .key(&source.key)
+                        .upload_id(&upload.upload_id)
+                        .multipart_upload(
+                            CompletedMultipartUpload::builder()
+                                .set_parts(Some(completed.clone()))
+                                .build(),
+                        )
+                        .set_if_none_match(must_be_new.then(|| "*".into()))
+                        .customize()
+                        .config_override(super::client::long_response_timeouts())
+                        .send();
+                    let result = self.tuning.completions.run(complete).await;
+                    let error = result.as_ref().err().and_then(|e| e.as_service_error());
+                    let unknown = error.is_some_and(|e| e.meta().code() == Some("InvalidPart"));
+                    let doubtful = twice.lock().unwrap().clone();
+                    if !unknown || doubtful.is_empty() || resends == 0 {
+                        break result
+                            .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
+                            .context("complete multipart upload; rerun the command to recover")?;
+                    }
+                    // Of a part that came twice, the service has the last one, and gives
+                    // that another ETag if it encrypts parts with KMS. R2 may have none if
+                    // the last one failed. So these parts go once more.
+                    resends -= 1;
+                    // If one fails, no other begins, and those in flight end before an
+                    // abort could overtake them.
+                    let sent: Vec<_> = stream::iter(doubtful)
+                        .map(|index| part(index, true))
+                        .buffer_unordered(self.part_workers())
+                        .inspect(|result| {
+                            if result.is_err() {
+                                failed.send_replace(true);
+                            }
+                        })
+                        .collect()
+                        .await;
+                    for part in sent.into_iter().collect::<Result<Vec<_>>>()? {
+                        let same = |p: &&mut CompletedPart| p.part_number() == part.part_number();
+                        if let Some(old) = completed.iter_mut().find(same) {
+                            *old = part;
+                        }
+                    }
+                };
                 Ok((answer.e_tag, completing))
             }
             .await;
@@ -4837,11 +4883,21 @@ impl Engine {
         // new_download_state already set the length, including any trailing hole.
         if !self.args.sparse {
             let allocation = file.clone();
-            let allocated =
-                tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|allocated| allocated);
+            // Unless the listing goes on, or was wrong about this object. Each file
+            // can take up to a page more than its length.
+            let known = self.progress.scan_done.load(Acquire) && size == job.size;
+            let left = known.then(|| {
+                let pages = self
+                    .progress
+                    .files_left()
+                    .saturating_mul(super::writer::page());
+                self.progress.bytes_left().saturating_add(pages)
+            });
+            let allocate = move || super::writer::allocate(&allocation, size, left);
+            let allocated = tokio::task::spawn_blocking(allocate)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|allocated| allocated);
             if let Err(error) = allocated {
                 abandon(&*record.lock().await);
                 return Err(explain(error));

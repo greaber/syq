@@ -237,6 +237,11 @@ environment containing the built SDK and its test dependencies, run
 `scripts/test_network.py python -m unittest discover -s sdk/python/tests`.
 The same command on macOS runs the tests natively.
 
+On Linux `scripts/test_network.py` also runs benchmarks against local servers,
+so that they don't use up the host's ports. `--s3` starts the storage server
+above beside your command, and `--rtt 50` gives the network a 50 ms round trip.
+See `--help` for examples.
+
 Repository tooling tests run with `scripts/run-tooling-tests.py` after
 `scripts/setup.sh` and `eval "$(scripts/setup.sh env)"`. The full runner executes
 every `test-*.py`, `test-*.sh`, and `test-*.cjs` file directly inside `tests/tooling/`,

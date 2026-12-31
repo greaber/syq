@@ -38,9 +38,12 @@ use hyper_util::{
 use std::{
     error::Error,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex, OnceLock, Weak,
+    },
     task::{Context, Poll},
 };
 use tokio::{net::TcpStream, time::Instant};
@@ -49,10 +52,12 @@ use tower_service::Service;
 mod ahead;
 mod multiplex;
 mod pool;
+mod ports;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 pub(in crate::s3) use multiplex::{callback_request, whole_object};
 pub(super) use multiplex::{shareable, short_object};
+pub(super) use ports::Held;
 
 /// Keep this distinct through the helper, where only a private error
 /// code crosses the data path. Repeating the PUT can turn a premature
@@ -107,7 +112,11 @@ pub(super) fn transport(
     tls: Option<rustls::ClientConfig>,
     short_of_memory: bool,
 ) -> Transport {
-    let connect = Connect::new(ahead.clone(), tls, short_of_memory);
+    over(Connect::new(ahead, tls, short_of_memory))
+}
+
+fn over(connect: Connect) -> Transport {
+    let ahead = connect.ahead.clone();
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     let small = Arc::new(multiplex::Pools::new(connect.clone()));
     let http2 = small.tls.clone();
@@ -117,7 +126,8 @@ pub(super) fn transport(
             turn: Some(turn),
             ..tcp.clone()
         };
-        within_time(connect_to(to, tcp, https.clone(), offer))
+        let connect = connect_to(to, tcp, https.clone(), offer);
+        Box::pin(async move { ports::within_time(None, connect).await? })
     });
     let pool = |idle: usize| {
         legacy::Client::builder(TokioExecutor::new())
@@ -257,9 +267,10 @@ impl Transport {
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
-            None if pool == Pool::Fresh => http1(&self.fresh, request, None),
-            None if pool == Pool::Apart => http1(&self.apart, request, None),
-            None => http1(&self.usual, request, reuse),
+            // A second try would wait for a port of its own, and its first one still goes on.
+            None if pool == Pool::Fresh => http1(&self.fresh, request, None, false),
+            None if pool == Pool::Apart => http1(&self.apart, request, None, true),
+            None => http1(&self.usual, request, reuse, true),
         }
     }
 }
@@ -288,10 +299,12 @@ fn say_empty(request: &mut http::Request<SdkBody>) {
     }
 }
 
+/// Without `patience`, the request fails if there is no port for a connection of its own.
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
     mut request: http::Request<SdkBody>,
     reuse: Option<pool::Wait>,
+    patience: bool,
 ) -> HttpConnectorFuture {
     let connection = capture_connection(&mut request);
     if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
@@ -302,29 +315,37 @@ fn http1(
     let mut response = pool.request(request);
     HttpConnectorFuture::new(async move {
         let follow = listing.then(Instant::now);
-        let response = async {
-            if listing && continuations::previewing() {
-                // Hyper checks the idle pool before asking Connect for a new
-                // socket. A failed checkout, even a retry on a stale socket,
-                // leaves this page for the ordinary request.
-                let first = futures_util::poll!(&mut response);
-                if connection.connection_metadata().is_none()
-                    || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
-                {
-                    return std::future::pending().await;
+        let preview = (listing && continuations::previewing()).then(|| connection.clone());
+        let held = Arc::<AtomicBool>::default();
+        let asks = pool::Asks {
+            wait: reuse,
+            capture: connection,
+            held: patience.then(|| held.clone()),
+        };
+        let mut response = asks
+            .request(async {
+                if let Some(connection) = preview {
+                    // Hyper checks the idle pool before asking Connect for a new
+                    // socket. A failed checkout, even a retry on a stale socket,
+                    // leaves this page for the ordinary request.
+                    let first = futures_util::poll!(&mut response);
+                    if connection.connection_metadata().is_none()
+                        || matches!(&first, Poll::Ready(Err(e)) if e.is_connect())
+                    {
+                        return std::future::pending().await;
+                    }
+                    continuations::submitted().await;
+                    if let Poll::Ready(result) = first {
+                        return result;
+                    }
                 }
-                continuations::submitted().await;
-                if let Poll::Ready(result) = first {
-                    return result;
-                }
-            }
-            match reuse {
-                Some(wait) => wait.request(connection, response).await,
-                None => response.await,
-            }
+                response.await
+            })
+            .await
+            .map_err(classify)?;
+        if held.load(Relaxed) {
+            response.extensions_mut().insert(Held);
         }
-        .await
-        .map_err(classify)?;
         // Its connection is free once the task that runs it has noticed. The next
         // request would open another one before that.
         if response.body().is_end_stream() {
@@ -356,19 +377,21 @@ fn metadata(connection: &CaptureConnection) -> Option<ConnectionMetadata> {
     Some(metadata.poison_fn(poison).build())
 }
 
+/// The first cause of an `error` that is of this kind.
+fn source<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(found) = error.downcast_ref() {
+            return Some(found);
+        }
+        next = error.source();
+    }
+    None
+}
+
 /// How the SDK is to see an error of the connection: which of them pass, and
 /// may be tried again, depends on it.
 fn classify(error: legacy::Error) -> ConnectorError {
-    fn source<E: Error + 'static>(error: &legacy::Error) -> Option<&E> {
-        let mut next: Option<&(dyn Error + 'static)> = Some(error);
-        while let Some(error) = next {
-            if let Some(found) = error.downcast_ref() {
-                return Some(found);
-            }
-            next = error.source();
-        }
-        None
-    }
     if source::<ConnectTimedOut>(&error).is_some() {
         return ConnectorError::timeout(error.into());
     }
@@ -416,6 +439,8 @@ impl Connect {
             names: CoalescingDns::default(),
             short_of_memory,
             ahead: Arc::downgrade(&ahead),
+            ports: Arc::default(),
+            patience: None,
             turn: None,
         };
         let https = tls.map_or_else(OnceLock::new, |tls| OnceLock::from(with_http1(tls)));
@@ -508,12 +533,6 @@ async fn certificates(
         }
     })
 }
-fn within_time(
-    connect: impl Future<Output = Result<Stream, BoxError>> + Send + 'static,
-) -> Connecting<Stream> {
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect);
-    Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
-}
 impl Service<http::Uri> for Connect {
     type Response = Stream;
     type Error = BoxError;
@@ -531,7 +550,12 @@ impl Service<http::Uri> for Connect {
         }
         let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
         let started = opening.is_some();
-        let (tcp, https) = (self.tcp.clone(), self.https.clone());
+        let patience = pool::patience();
+        let https = self.https.clone();
+        let tcp = Tcp {
+            patience: patience.clone(),
+            ..self.tcp.clone()
+        };
         let connect = async move {
             // The service may have refused or closed some of those that were opened ahead. Then
             // another that it has accepted is better than a new one.
@@ -552,7 +576,8 @@ impl Service<http::Uri> for Connect {
             }
             connect_to(uri, tcp, https, None).await
         };
-        within_time(pool::open(connect, started))
+        let connect = pool::open(connect, started);
+        Box::pin(async move { ports::within_time(patience.as_ref(), connect).await? })
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It
@@ -571,10 +596,13 @@ struct Tcp {
     names: CoalescingDns,
     short_of_memory: bool,
     ahead: Weak<Ahead>,
+    ports: Arc<ports::Ports>,
+    /// Without it, a connection fails if there is no port.
+    patience: Option<ports::Patience>,
     turn: Option<Turn>,
 }
-/// When the name of the service was known.
-type LookedUp = Arc<OnceLock<Instant>>;
+/// When the name of the service was last known.
+type LookedUp = Arc<Mutex<Option<Instant>>>;
 impl Service<http::Uri> for Tcp {
     type Response = TokioIo<TcpStream>;
     type Error = BoxError;
@@ -583,8 +611,21 @@ impl Service<http::Uri> for Tcp {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (began, looked_up) = (Instant::now(), LookedUp::default());
-        let names = Names(self.names.clone(), looked_up.clone());
+        // When the last attempt began, without any wait for a port before it.
+        let began = Arc::new(Mutex::new(Instant::now()));
+        let looked_up = LookedUp::default();
+        // The connector tries the addresses of one family after those of the other, and reports
+        // only what came of the last. If that is an error of this machine, another may be the
+        // reason. Then only those count that this machine can reach.
+        let bare = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let one = bare.parse::<IpAddr>().is_ok();
+        let reachable = Arc::new(AtomicBool::new(one));
+        let names = Names {
+            dns: self.names.clone(),
+            looked_up: looked_up.clone(),
+            reachable: reachable.clone(),
+        };
+        let dns = self.names.clone();
         let mut connector = TcpConnector::new_with_resolver(names);
         connector.set_nodelay(true);
         // `connect_to` handles both kinds of addresses.
@@ -592,13 +633,41 @@ impl Service<http::Uri> for Tcp {
         connector.set_keepalive(Some(ASKS_EVERY));
         connector.set_keepalive_interval(Some(ASKS_EVERY));
         connector.set_keepalive_retries(Some(ASKS));
-        let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
+        let ahead = self.ahead.clone();
         let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
+        let (ports, patience) = (self.ports.clone(), self.patience.clone());
         Box::pin(async move {
             if let Some(turn) = &turn {
                 turn.starts();
             }
-            let stream = connected.await?;
+            let reaches = || {
+                let (dns, host) = (dns.clone(), uri.host().unwrap_or_default().to_owned());
+                async move {
+                    match host.trim_matches(['[', ']']).parse() {
+                        Ok(address) => ports::has_route(address),
+                        Err(_) => (dns.resolve_dns(&host).await)
+                            .is_ok_and(|found| found.into_iter().any(ports::has_route)),
+                    }
+                }
+            };
+            let connect = || {
+                *began.lock().unwrap() = Instant::now();
+                let (first, mut connector) = (connector.call(uri.clone()), connector.clone());
+                let (uri, reachable) = (uri.clone(), reachable.clone());
+                async move {
+                    match first.await {
+                        Err(error) if ports::is_ours(&error) && !reachable.swap(true, Relaxed) => {
+                            connector.call(uri).await
+                        }
+                        connected => connected,
+                    }
+                }
+            };
+            // Those that are opened ahead of requests may never be needed.
+            let asked = turn.is_none();
+            let stream = ports
+                .connect(&uri, asked, patience.as_ref(), reaches, connect)
+                .await?;
             if short_of_memory {
                 keep_little_unsent(stream.inner());
             }
@@ -607,8 +676,9 @@ impl Service<http::Uri> for Tcp {
                 return Ok(stream);
             }
             if let Some(ahead) = ahead.upgrade() {
-                let began = looked_up.get().copied().unwrap_or(began);
-                ahead.connected(&uri, began.elapsed());
+                let began = *began.lock().unwrap();
+                let looked_up = *looked_up.lock().unwrap();
+                ahead.connected(&uri, looked_up.map_or(began, |at| at.max(began)).elapsed());
             }
             Ok(stream)
         })
@@ -617,7 +687,12 @@ impl Service<http::Uri> for Tcp {
 
 /// Looks up the names of services.
 #[derive(Clone, Debug)]
-struct Names(CoalescingDns, LookedUp);
+struct Names {
+    dns: CoalescingDns,
+    looked_up: LookedUp,
+    /// Leave out the addresses that this machine cannot reach, unless it can reach none.
+    reachable: Arc<AtomicBool>,
+}
 impl Service<Name> for Names {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = BoxError;
@@ -626,10 +701,14 @@ impl Service<Name> for Names {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, name: Name) -> Self::Future {
-        let (dns, looked_up) = (self.0.clone(), self.1.clone());
+        let (dns, looked_up) = (self.dns.clone(), self.looked_up.clone());
+        let reachable = self.reachable.load(Relaxed);
         Box::pin(async move {
-            let found = dns.resolve_dns(name.as_str()).await?;
-            let _ = looked_up.set(Instant::now());
+            let mut found = dns.resolve_dns(name.as_str()).await?;
+            if reachable {
+                found = ports::reachable(found, ports::has_route);
+            }
+            *looked_up.lock().unwrap() = Some(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(addresses.collect::<Vec<_>>().into_iter())

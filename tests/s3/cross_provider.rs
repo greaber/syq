@@ -75,6 +75,13 @@ impl Request {
     }
 }
 
+/// A number for each version of an object, as Google Cloud Storage has.
+fn generation(object: &Stored) -> String {
+    let made_of = format!("{:?} {}", object.headers, object.etag);
+    let digest = md5_hex(&[made_of.as_bytes(), &object.body].concat());
+    u64::from_str_radix(&digest[..15], 16).unwrap().to_string()
+}
+
 /// What other clients do to the objects.
 type Change = fn(&mut State);
 
@@ -132,6 +139,10 @@ struct Faults {
     after_listing: Option<(&'static [&'static str], Change)>,
     /// `If-None-Match` is ignored.
     ignore_conditions: bool,
+    /// Copies inside the store take the conditions that this service does.
+    copies_of: Option<&'static str>,
+    /// What other clients do right before the next copy inside the store.
+    before_copy: Option<Change>,
     /// Listings of the bucket `backup` that ask for objects name the directories
     /// instead that these are in.
     name_directories: bool,
@@ -805,6 +816,9 @@ fn serve_store(
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
+                    if faults.lock().unwrap().copies_of.is_some() {
+                        fields.push(("x-goog-generation".into(), generation(&stored)));
+                    }
                     let reports = faults.lock().unwrap().report_checksums;
                     if reports && headers.contains_key("x-amz-checksum-mode") {
                         let sum = base64_sha256(&stored.body);
@@ -1081,8 +1095,32 @@ fn serve_store(
             .decode_utf8()
             .unwrap()
             .into_owned();
+            let (source, version) = match source.split_once("?versionId=") {
+                Some((source, version)) => (source, Some(version)),
+                None => (source.as_str(), None),
+            };
             let (source_bucket, source_key) = source.split_once('/').unwrap();
+            let (service, change) = {
+                let mut faults = faults.lock().unwrap();
+                (
+                    faults.copies_of.unwrap_or_default(),
+                    faults.before_copy.take(),
+                )
+            };
+            if let Some(change) = change {
+                change(&mut state.lock().unwrap());
+            }
+            let etag = headers.get("x-amz-copy-source-if-match");
+            if service.ends_with(".googleapis.com") && etag.is_some_and(|etag| etag.contains('-')) {
+                let error = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[], error, false);
+            }
+            let must_be_new = headers
+                .get("cf-copy-destination-if-none-match")
+                .is_some_and(|v| v == "*")
+                && service.ends_with(".cloudflarestorage.com");
             let mut state = state.lock().unwrap();
+            let there = state.objects.contains_key(&(bucket.clone(), key.clone()));
             let Some(mut copy) = state
                 .objects
                 .get(&(source_bucket.to_owned(), source_key.to_owned()))
@@ -1091,6 +1129,16 @@ fn serve_store(
                 drop(state);
                 return not_found(&mut socket);
             };
+            if version.is_some_and(|version| version != generation(&copy)) {
+                drop(state);
+                let error = b"<Error><Code>NoSuchKey</Code></Error>";
+                return reply(&mut socket, 404, &[], error, false);
+            }
+            if must_be_new && there {
+                drop(state);
+                let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply(&mut socket, 412, &[], error, false);
+            }
             if headers
                 .get("x-amz-metadata-directive")
                 .is_some_and(|value| value == "REPLACE")
@@ -2967,6 +3015,11 @@ mod google;
 
 #[path = "cross_provider/unreadable_versions.rs"]
 mod unreadable_versions;
+
+// A debug build can take this store for that of a certain service.
+#[cfg(debug_assertions)]
+#[path = "cross_provider/provider_copies.rs"]
+mod provider_copies;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

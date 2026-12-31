@@ -212,7 +212,10 @@ pub(in crate::s3) fn signed_header(name: &str, method: &str) -> bool {
                 | "x-amz-checksum-mode"
                 | "x-amz-user-agent"
         ))
-        || matches!(name, "content-md5" | "if-match" | "if-none-match")
+        || matches!(
+            name,
+            "content-md5" | "if-match" | "if-none-match" | "cf-copy-destination-if-none-match"
+        )
         || (method == "PUT" && name == "content-length")
 }
 
@@ -601,6 +604,21 @@ mod tests {
             format!("{error:#}").contains("authorizing machine: outside approved paths"),
             "{error:#}"
         );
+    }
+
+    /// What a copy is sent with is what was signed for it, but for the SDK's own headers.
+    #[test]
+    fn the_conditions_of_a_copy_are_signed() {
+        for (name, signed) in [
+            ("x-amz-copy-source-if-match", true),
+            ("x-amz-copy-source", true),
+            ("if-none-match", true),
+            ("cf-copy-destination-if-none-match", true),
+            ("x-amz-date", false),
+            ("user-agent", false),
+        ] {
+            assert_eq!(signed_header(name, "PUT"), signed, "{name}");
+        }
     }
 
     /// Redacting a connector error keeps its mark as permanent.

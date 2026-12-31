@@ -188,10 +188,11 @@ pub(super) fn long_response_timeouts() -> aws_sdk_s3::config::Builder {
 }
 
 /// Time HEAD and LIST responses to their headers, less any wait for a
-/// signature. Each is one small exchange, unlike data requests, whose duration
-/// follows their bodies. Only an answer about the object or listing counts:
-/// errors and throttling describe the service, and a redirect comes from a
-/// region that does not hold the bucket.
+/// signature. One that had to wait for a local port tells nothing. Each is one
+/// small exchange, unlike data requests, whose duration follows their bodies.
+/// Only an answer about the object or listing counts: errors and throttling
+/// describe the service, and a redirect comes from a region that does not hold
+/// the bucket.
 #[derive(Debug)]
 struct ControlLatency {
     samples: std::sync::Arc<super::tuning::ControlSamples>,
@@ -359,7 +360,8 @@ impl Intercept for ControlLatency {
             }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
-            if (200..300).contains(&status) || status == 404 {
+            let held = response.extension::<transport::Held>().is_some();
+            if !held && ((200..300).contains(&status) || status == 404) {
                 let signing = response
                     .extension::<super::authorization::SigningWait>()
                     .map_or(Duration::ZERO, |wait| wait.0);
@@ -598,6 +600,55 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
         region: response_region(error.raw_response()),
         classification: request_classification(error, status),
     }
+}
+
+/// What Google Cloud Storage calls the version of an object. It says so in a header
+/// of its own.
+#[derive(Clone, Debug, Default)]
+struct Generation(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+impl Intercept for Generation {
+    fn name(&self) -> &'static str {
+        "SyqS3Generation"
+    }
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let generation = context.response().headers().get("x-goog-generation");
+        *self.0.lock().unwrap() = generation.map(str::to_owned);
+        Ok(())
+    }
+}
+
+/// The version of an object on Google Cloud Storage, if it still has `etag`.
+pub(super) async fn google_version(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    etag: &str,
+) -> Result<String> {
+    let generation = Generation::default();
+    let head = client.head_object().bucket(bucket).key(key).customize();
+    let head = head.interceptor(generation.clone()).send().await;
+    let head = head.map_err(|error| request_error("S3 HEAD", error))?;
+    if head.e_tag() != Some(etag) {
+        return Err(source_changed("S3 server-side copy"));
+    }
+    let version = generation.0.lock().unwrap().take();
+    version.context("Google Cloud Storage omitted the object's generation")
+}
+
+/// The source of a copy is no longer the one that the copy is for.
+pub(super) fn source_changed(operation: &str) -> anyhow::Error {
+    anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
+        operation: operation.into(),
+        status: None,
+        region: None,
+        // A fresh run can read the source again.
+        classification: ("conflict", "unknown", None),
+    })
 }
 
 /// Keep the HTTP response status even when the provider sent no error body.
