@@ -97,7 +97,7 @@ def main():
         [*tied, program, "server", "--quiet", "--address", "127.0.0.1:9000", DATA],
         env=dict(os.environ, HOME="/run", MINIO_BROWSER="off", MINIO_ROOT_USER=os.environ["AWS_ACCESS_KEY_ID"],
                  MINIO_ROOT_PASSWORD=os.environ["AWS_SECRET_ACCESS_KEY"]),
-        # Ctrl-C goes to the command alone, which may still clean up on the server.
+        # Keep a terminal's Ctrl-C from ending the server before the command.
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
 
     def check():

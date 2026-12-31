@@ -18,7 +18,8 @@ The --s3 server keeps its files in memory and ends with COMMAND.
 
 --rtt also keeps the ports of closed connections held for a minute, as they
 are towards a distant server. Loopback otherwise reuses them early. To limit
-bandwidth as well, use --net-admin and change the delay that --rtt set:
+bandwidth as well, use --net-admin and replace the delay that --rtt set. Give
+tc half the round trip, because packets take it in each direction. For 50 ms:
 
   tc qdisc change dev lo root netem delay 25ms rate 1gbit limit 1000000
 
@@ -158,7 +159,11 @@ def main():
     if args.s3:
         # Needs a newer Python than the oldest one that runs a plain COMMAND.
         import local_storage
-        command = [sys.executable, local_storage.__file__, local_storage.server(), *command]
+        try:
+            server = local_storage.server()
+        except local_storage.ToolError as error:
+            parser.exit(1, f"error: {error}\n")
+        command = [sys.executable, local_storage.__file__, server, *command]
         memory = local_storage.DATA
     command = isolated(command, rtt=args.rtt, net_admin=args.net_admin, memory=memory)
     os.execvp(command[0], command)
