@@ -5,9 +5,9 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config, Connect,
-    ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo,
-    CONNECT_TIMEOUT,
+    super::continuations, ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config,
+    Connect, ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream,
+    TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -366,9 +366,9 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        // The only other active request must be the one returning the
-        // earlier page. A listing beside data goes through the apart pool.
-        let following = list && state.active == 1 && super::super::continuations::interested();
+        // This walk runs alone. Let its next page share the connection
+        // with the current one. Walks beside data use the apart pool.
+        let following = list && state.active == 1 && continuations::interested();
         if state.http1 || (list && state.active != 0 && !following) {
             return None;
         }
@@ -497,6 +497,10 @@ impl Drop for Turn {
 }
 
 impl Turn {
+    pub(super) fn has_stream(&self) -> bool {
+        self.socket.is_some()
+    }
+
     async fn spare(
         &self,
         available: Arc<Available>,
@@ -608,8 +612,7 @@ impl Turn {
         }
         let upload = put_size(&request);
         let follow =
-            (streams > 1 && super::super::continuations::interested() && listing(&request))
-                .then(Instant::now);
+            (streams > 1 && continuations::interested() && listing(&request)).then(Instant::now);
         let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
@@ -661,7 +664,7 @@ impl Turn {
                 turn: self,
             };
             if follow {
-                SdkBody::from_body_1_x(super::super::continuations::watch(answer))
+                SdkBody::from_body_1_x(continuations::watch(answer))
             } else {
                 SdkBody::from_body_1_x(answer)
             }

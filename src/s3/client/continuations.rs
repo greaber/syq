@@ -3,21 +3,43 @@
 //! Some stores give the next token before the first key. Make the ordinary
 //! SDK request as soon as the token arrives. The result still goes through
 //! the normal page checks and never takes effect before the previous page.
-//! A failed page may cost one unused request. Dropping the walk cancels
+//! A failed page may cost one unused attempt. Dropping the walk cancels
 //! both requests, since it polls them in the same task.
 use super::super::listing::engine::Page;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use std::{cell::Cell, sync::Mutex};
-use tokio::sync::oneshot;
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{oneshot, Notify};
 
 tokio::task_local! {
     static INTERESTED: Cell<Option<oneshot::Sender<String>>>;
+    static EARLY: Preview;
 }
 
 pub(super) fn interested() -> bool {
     INTERESTED.try_with(|_| ()).is_ok()
+}
+
+// While the preceding page is outstanding, only send one attempt and
+// only on a connection that has room. A retry or a change to the peer's
+// stream limit can wait until the listing actually needs this page.
+#[derive(Default)]
+struct Preview {
+    started: Cell<bool>,
+    resume: Arc<Notify>,
+}
+
+pub(super) fn defer(has_stream: bool) -> Option<Arc<Notify>> {
+    EARLY
+        .try_with(|preview| {
+            (preview.started.replace(true) || !has_stream).then(|| preview.resume.clone())
+        })
+        .ok()
+        .flatten()
 }
 
 // Inspect a bounded prefix. Require a complete pair of simple fields, then
@@ -39,7 +61,7 @@ fn token(bytes: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let mut doc = Document::new(text);
+    let mut doc = Document::new(&text[..header.len() + "<Contents>".len()]);
     let mut root = doc.root_element().ok()?;
     if !root.start_el().matches("ListBucketResult") {
         return None;
@@ -135,17 +157,20 @@ impl<'a> Continuations<'a> {
             return current.result.await;
         };
         let mut next = start(value);
+        let preview = Preview::default();
+        let resume = preview.resume.clone();
         // The next page can finish first, including with an error.
         // Keep its answer until the caller asks for that exact token.
         let page = tokio::select! {
             biased;
             page = &mut current.result => page,
-            answer = &mut next.result => {
+            answer = EARLY.scope(preview, &mut next.result) => {
                 next.result = Box::pin(std::future::ready(answer));
                 current.result.await
             }
         }?;
         if page.next.as_ref() == Some(&next.token) {
+            resume.notify_one();
             *self.saved.lock().unwrap() = Some(next);
         }
         Ok(page)

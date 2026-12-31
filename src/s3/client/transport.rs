@@ -245,11 +245,33 @@ impl Transport {
         if pool == Pool::Apart {
             return http1(&self.apart, request, None);
         }
-        if let Some(turn) = self.small.choose(&request) {
-            let usual = self.usual.clone();
-            return HttpConnectorFuture::new(turn.send(request, usual, reuse));
+        let turn = self.small.choose(&request);
+        if let Some(resume) =
+            super::continuations::defer(turn.as_ref().is_some_and(multiplex::Turn::has_stream))
+        {
+            // Release any reservation and choose again once the previous
+            // page is done. A formerly full connection can now be reused.
+            let transport = self.clone();
+            return HttpConnectorFuture::new(async move {
+                resume.notified().await;
+                transport
+                    .dispatch(transport.small.choose(&request), request, reuse)
+                    .await
+            });
         }
-        http1(&self.usual, request, reuse)
+        self.dispatch(turn, request, reuse)
+    }
+
+    fn dispatch(
+        &self,
+        turn: Option<multiplex::Turn>,
+        request: http::Request<SdkBody>,
+        reuse: Option<pool::Wait>,
+    ) -> HttpConnectorFuture {
+        match turn {
+            Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
+            None => http1(&self.usual, request, reuse),
+        }
     }
 }
 

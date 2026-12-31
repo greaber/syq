@@ -21,6 +21,11 @@ fn an_opaque_token_after_a_complete_header() {
             assert_eq!(actual.as_deref(), Some("x/abc+a&b%20="));
         }
     }
+    let with_prolog = format!(r#"<?xml version="1.0" encoding="UTF-8"?>{data}"#);
+    assert_eq!(
+        token(with_prolog.as_bytes()).as_deref(),
+        Some("x/abc+a&b%20=")
+    );
     let different = data
         .replace("<IsTruncated>true</IsTruncated>", "")
         .replace("<Contents>", "<IsTruncated>true</IsTruncated><Contents>");
@@ -251,4 +256,70 @@ async fn fresh_listings_ignore_pages_from_an_earlier_walk() {
             .unwrap()
             .complete
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_starts_a_third_page_while_the_first_is_pending() {
+    let stream = Continuations::default();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let start = |name: String| {
+        let calls = calls.clone();
+        async move {
+            calls.lock().unwrap().push(name.clone());
+            let (next, wait) = match name.as_str() {
+                "A" => ("B", 50),
+                "B" => ("C", 100),
+                "C" => return listing(None),
+                _ => unreachable!(),
+            };
+            header(&xml(next)).await;
+            sleep(Duration::from_millis(wait)).await;
+            listing(Some(next))
+        }
+    };
+    let a = stream.page("A", start).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["A", "B"]);
+    let b = stream
+        .page(a.next.as_deref().unwrap(), start)
+        .await
+        .unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["A", "B", "C"]);
+    assert!(
+        stream
+            .page(b.next.as_deref().unwrap(), start)
+            .await
+            .unwrap()
+            .complete
+    );
+    assert_eq!(*calls.lock().unwrap(), ["A", "B", "C"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_first_shared_attempt_can_start_before_the_previous_page_finishes() {
+    for spare in [false, true] {
+        let stream = Continuations::default();
+        let began = Instant::now();
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let request = |name: String| {
+            let times = times.clone();
+            async move {
+                if name == "A" {
+                    header(&xml("B")).await;
+                    sleep(Duration::from_millis(60)).await;
+                    return listing(Some("B"));
+                }
+                for _ in 0..2 {
+                    if let Some(resume) = defer(spare) {
+                        resume.notified().await;
+                    }
+                    times.lock().unwrap().push(began.elapsed().as_millis());
+                }
+                listing(None)
+            }
+        };
+        stream.page("A", request).await.unwrap();
+        assert_eq!(times.lock().unwrap().len(), usize::from(spare));
+        assert!(stream.page("B", request).await.unwrap().complete);
+        assert_eq!(*times.lock().unwrap(), [if spare { 0 } else { 60 }, 60]);
+    }
 }
