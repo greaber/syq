@@ -315,8 +315,9 @@ fn leaves_some_out(range: &str) -> bool {
     let parsed = || {
         let (range, size) = range.strip_prefix("bytes ")?.split_once('/')?;
         let (first, last) = range.split_once('-')?;
-        let [first, last, size] = [first, last, size].map(|n| n.parse::<u64>().ok());
-        Some(first? > 0 || last?.checked_add(1)? < size?)
+        let number = |text: &str| text.parse::<u64>().ok();
+        let (first, last, size) = (number(first)?, number(last)?, number(size)?);
+        Some(first <= last && last < size && (first > 0 || last + 1 < size))
     };
     parsed().unwrap_or(false)
 }

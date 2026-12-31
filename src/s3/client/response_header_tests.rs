@@ -181,6 +181,11 @@ fn a_range_that_cannot_be_read_keeps_its_checksum() {
         ("bytes */8", false),
         ("0-3/8", false),
         ("bytes 0-18446744073709551615/8", false),
+        ("bytes 1-18446744073709551615/8", false),
+        ("bytes 1-8/8", false),
+        ("bytes 3-1/8", false),
+        ("bytes 1-x/8", false),
+        ("bytes 1-7/*", false),
     ] {
         assert_eq!(leaves_some_out(range), partial, "{range}");
     }
