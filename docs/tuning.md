@@ -103,6 +103,12 @@ streams on each one. A copy can negotiate HTTP/2 on its first listing.
 When downloading small objects, syq can use those connections to
 check the metadata of objects whose files already exist.
 
+When you download one prefix directly, some services give syq the
+token for the next page of the listing before they send the object names.
+On a distant HTTP/2 connection, syq can ask for that page while the
+current one is still arriving. This takes two request slots. Syq checks
+the current page first. If it fails, one request can go unused.
+
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and

@@ -366,7 +366,10 @@ impl Pools {
         // burst of objects it discovers. Never put a later page behind
         // data requests. Listings made apart bypass this pool altogether.
         let list = listing(request);
-        if state.http1 || (list && state.active != 0) {
+        // The only other active request must be the one returning the
+        // earlier page. A listing beside data goes through the apart pool.
+        let following = list && state.active == 1 && super::super::continuations::interested();
+        if state.http1 || (list && state.active != 0 && !following) {
             return None;
         }
         if request.method() == Method::PUT {
@@ -425,7 +428,7 @@ impl Pools {
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread {
+        } else if spread && !following {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)
@@ -604,6 +607,9 @@ impl Turn {
             return http1(&usual, request, reuse).await;
         }
         let upload = put_size(&request);
+        let follow =
+            (streams > 1 && super::super::continuations::interested() && listing(&request))
+                .then(Instant::now);
         let metadata = request.method() == Method::HEAD;
         signed_authority(&mut request)?;
         self.pending = true;
@@ -641,14 +647,24 @@ impl Turn {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
+        let follow = follow.is_some_and(|sent| sent.elapsed() >= crate::s3::tuning::HIGH_LATENCY)
+            && response.status() == http::StatusCode::OK
+            && !response
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING);
         HttpResponse::try_from(response.map(|body| {
-            SdkBody::from_body_1_x(Answer {
+            let answer = Answer {
                 body,
                 rejected,
                 remaining,
                 data_done: false,
                 turn: self,
-            })
+            };
+            if follow {
+                SdkBody::from_body_1_x(super::super::continuations::watch(answer))
+            } else {
+                SdkBody::from_body_1_x(answer)
+            }
         }))
         .map_err(|error| ConnectorError::other(error.into(), None))
     }
