@@ -13,15 +13,64 @@ pub(super) const LEARNED_FROM: i64 = 5;
 // observations (about two minutes at half-second intervals).
 const RUN_LIMIT: usize = 64;
 const OBSERVATION_LIMIT: usize = 240;
-/// With more runs than this, what the oldest ones taught goes. That is about 2 MB.
-const MOST_LEARNED: i64 = 4096;
-/// What copies `Learned`.
-pub(super) const LEARNED: &str = "
-    CREATE TABLE IF NOT EXISTS learned (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL, day INTEGER NOT NULL,
-        route TEXT NOT NULL, mode TEXT NOT NULL, source_fs TEXT, destination_fs TEXT,
-        data TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS learned_by_route ON learned(route,mode,id DESC);";
+/// No more than that are kept for each place. Later ones weigh next to nothing.
+const PLACE_LIMIT: i64 = 32;
+/// Beyond this, what the oldest copies taught goes. It is a part of the smallest history.
+const LEARNED_BYTES: i64 = 1 << 20;
+/// About what a row takes besides `data`.
+const ROW_BYTES: i64 = 150;
+
+/// What copies `Learned`, by the run that taught it. A `way` is a route and mode, and a
+/// `place` that between two filesystems (`Place`). An earlier version can only clear the
+/// runs, and prunes all of them but the last.
+const LEARNED: &str = "
+    CREATE TABLE learned (
+        run INTEGER PRIMARY KEY, day INTEGER NOT NULL,
+        way BLOB NOT NULL, place BLOB NOT NULL, data TEXT NOT NULL);
+    CREATE INDEX learned_by_way ON learned(way,run);
+    CREATE INDEX learned_by_place ON learned(place,run);
+    CREATE TRIGGER learned_is_cleared AFTER DELETE ON runs
+        WHEN NOT EXISTS (SELECT 1 FROM runs) BEGIN DELETE FROM learned; END;";
+
+/// Add the table to a history that has none, as an earlier version leaves it.
+pub(super) fn create_learned(db: &Connection) -> Result<()> {
+    let is_there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='learned')";
+    let is_there = || db.query_row(is_there, [], |row| row.get::<_, bool>(0));
+    if is_there()? {
+        return Ok(());
+    }
+    let transaction =
+        rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    // Another process may have done it while we waited.
+    if !is_there()? {
+        transaction.execute_batch(LEARNED)?;
+    }
+    Ok(transaction.commit()?)
+}
+
+struct Place {
+    way: [u8; 16],
+    place: [u8; 16],
+}
+
+impl Place {
+    fn of(key: &ContextKey) -> Self {
+        let short = |hash: &blake3::Hasher| {
+            let hash = hash.finalize();
+            *hash.as_bytes().first_chunk().expect("a longer hash")
+        };
+        let mut hash = blake3::Hasher::new();
+        hash.update(key.route.as_bytes()).update(&[0]);
+        hash.update(key.mode.as_bytes());
+        let way = short(&hash);
+        for filesystem in [&key.source_filesystem, &key.destination_filesystem] {
+            hash.update(&[0]);
+            hash.update(filesystem.as_deref().unwrap_or_default().as_bytes());
+        }
+        let place = short(&hash);
+        Self { way, place }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Edge {
@@ -357,29 +406,19 @@ pub(super) fn starting_count(
     profile: crate::TransportProfile,
 ) -> Result<Option<Hint>> {
     let exact = key.source_filesystem.is_some() && key.destination_filesystem.is_some();
+    let Place { way, place } = Place::of(key);
     for specific in [true, false] {
         if (specific && !exact) || (!specific && !allow_route) {
             continue;
         }
-        let filesystem_match = if specific {
-            "AND source_fs=?3 AND destination_fs=?4"
-        } else {
-            "AND ?3 IS NULL AND ?4 IS NULL"
+        let (column, value) = match specific {
+            true => ("place", place),
+            false => ("way", way),
         };
         let mut statement = db.prepare(&format!(
-            "SELECT run,day,data FROM learned WHERE route=?1 AND mode=?2 {filesystem_match}
-             ORDER BY id DESC LIMIT {RUN_LIMIT}"
+            "SELECT run,day,data FROM learned WHERE {column}=?1 ORDER BY run DESC LIMIT {RUN_LIMIT}"
         ))?;
-        let mut runs = statement.query(params![
-            key.route,
-            key.mode,
-            specific
-                .then_some(key.source_filesystem.as_deref())
-                .flatten(),
-            specific
-                .then_some(key.destination_filesystem.as_deref())
-                .flatten(),
-        ])?;
+        let mut runs = statement.query([value])?;
         let mut pooled = PooledInference::default();
         let mut found: Option<(i64, Search)> = None;
         let mut local = Vec::new();
@@ -444,43 +483,28 @@ pub(super) fn starting_count(
     Ok(None)
 }
 
-/// Remember what the run `id` has taught, and no more than that many runs.
-pub(super) fn learn(db: &Connection, id: i64, key: &ContextKey, learned: &Learned) -> Result<()> {
-    db.execute(
-        "INSERT INTO learned(run,day,route,mode,source_fs,destination_fs,data)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            id,
-            day(),
-            key.route,
-            key.mode,
-            key.source_filesystem,
-            key.destination_filesystem,
-            serde_json::to_string(learned)?
-        ],
-    )?;
-    // A place that is copied between often must not push out the others.
-    db.execute(
-        &format!(
-            "DELETE FROM learned WHERE route=?1 AND mode=?2 AND source_fs IS ?3
-             AND destination_fs IS ?4 AND id <= (SELECT id FROM learned
-                 WHERE route=?1 AND mode=?2 AND source_fs IS ?3 AND destination_fs IS ?4
-                 ORDER BY id DESC LIMIT 1 OFFSET {RUN_LIMIT})"
-        ),
-        params![
-            key.route,
-            key.mode,
-            key.source_filesystem,
-            key.destination_filesystem
-        ],
-    )?;
-    let count: i64 = db.query_row("SELECT count(*) FROM learned", [], |row| row.get(0))?;
-    if count > MOST_LEARNED {
-        db.execute(
-            "DELETE FROM learned WHERE id IN (SELECT id FROM learned ORDER BY id LIMIT ?1)",
-            [count - MOST_LEARNED],
-        )?;
-    }
+/// Remember what the `run` that began on this `day` has taught.
+pub(super) fn learn(
+    db: &Connection,
+    (run, day): (i64, i64),
+    key: &ContextKey,
+    data: &str,
+) -> Result<()> {
+    let Place { way, place } = Place::of(key);
+    db.prepare_cached("INSERT INTO learned VALUES (?1,?2,?3,?4,?5)")?
+        .execute(params![run, day, way, place, data])?;
+    // A place that is copied between often leaves room for the others.
+    db.prepare_cached(
+        "DELETE FROM learned WHERE place=?1 AND run<=(SELECT run FROM learned
+         WHERE place=?1 ORDER BY run DESC LIMIT 1 OFFSET ?2)",
+    )?
+    .execute(params![place, PLACE_LIMIT])?;
+    db.prepare_cached(
+        "DELETE FROM learned WHERE run<=(SELECT run FROM
+         (SELECT run, sum(length(data)+?1) OVER (ORDER BY run DESC) AS size FROM learned)
+         WHERE size>?2 ORDER BY run DESC LIMIT 1)",
+    )?
+    .execute(params![ROW_BYTES, LEARNED_BYTES])?;
     Ok(())
 }
 
@@ -1041,6 +1065,13 @@ mod tests {
             let db = Connection::open(&path).unwrap();
             let saved = super::read_run(&db, 2).unwrap();
             assert_eq!(saved["summary"]["measurement_totals"], Value::Null);
+            let events = super::read_events(&db, 2).unwrap();
+            let logged = events.iter().filter(|event| event["data"]["active"] == 16);
+            let logged: Vec<_> = logged
+                .filter(|event| event["kind"] == "observation")
+                .map(|event| event["data"]["rate"].as_f64().unwrap())
+                .collect();
+            assert_eq!(logged, rates, "log every interval, including the transient");
             let next = super::super::tests::recorder(&path);
             assert_eq!(
                 next.starting_count(&key, false, 1, crate::TransportProfile::Ssh)
@@ -1343,14 +1374,16 @@ mod tests {
             }
         }
         let db = Connection::open(&path).unwrap();
-        let (eligible, learned): (i64, i64) = db
+        let counts: (i64, i64, i64) = db
             .query_row(
-                "SELECT count(*),(SELECT count(*) FROM learned) FROM runs WHERE eligible=?1",
+                "SELECT count(*),(SELECT count(*) FROM learned),(SELECT count(*) FROM events
+                     WHERE json_extract(data,'$.kind')='observation')
+                 FROM runs WHERE eligible=?1",
                 [LEARNED_FROM],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!((eligible, learned), (1, 1));
+        assert_eq!(counts, (1, 1, 4 + 128 * 6));
     }
 
     #[test]
@@ -1551,46 +1584,133 @@ mod tests {
         assert_eq!(hint.unwrap().workers, 16);
     }
 
-    #[test]
-    fn a_place_that_is_copied_often_leaves_room_for_others() {
-        let temp = crate::test_support::tempdir().unwrap();
-        let db = super::super::open(&temp.path().join("history.sqlite")).unwrap();
+    /// What a run taught that measured so many counts.
+    fn lesson(counts: usize) -> String {
         let segment = |workers| {
             Measured::Segment(Segment {
                 workers,
-                seconds: 2.5,
-                rate: 100.0 * workers as f64,
-                speed: None,
+                seconds: 2.512_345_678,
+                rate: 123_456_789.123_456 * workers as f64,
+                speed: Some(Speed {
+                    bytes: 123_456_789.123_456,
+                    files: 1_234.123_456,
+                }),
             })
         };
         let learned = Learned {
             searches: Vec::new(),
-            measured: vec![segment(8), segment(16)],
+            measured: (1..=counts).map(|n| segment(8 * n)).collect(),
         };
+        serde_json::to_string(&learned).unwrap()
+    }
+
+    fn hint(db: &Connection, key: &ContextKey) -> Option<(i64, usize)> {
+        let hint = starting_count(db, key, false, 1, crate::TransportProfile::Ssh);
+        hint.unwrap().map(|hint| (hint.run, hint.workers))
+    }
+
+    #[test]
+    fn a_place_that_is_copied_often_leaves_room_for_others() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let db = super::super::open(&temp.path().join("history.sqlite")).unwrap();
         let key = super::super::tests::key;
-        let count = |of: Option<&ContextKey>| -> i64 {
-            let destination = of.and_then(|key| key.destination_filesystem.as_deref());
-            db.query_row(
-                "SELECT count(*) FROM learned WHERE ?1 IS NULL OR destination_fs=?1",
-                [destination],
-                |r| r.get(0),
-            )
-            .unwrap()
+        let mut runs = 0..;
+        let mut learn = |of: &str, counts| {
+            let run = runs.next().unwrap();
+            learn(&db, (run, day()), &key(of), &lesson(counts)).unwrap();
+        };
+        let count = |of: Option<&str>| -> i64 {
+            let place = of.map(|of| Place::of(&key(of)).place);
+            let counted = db.query_row(
+                "SELECT count(*) FROM learned WHERE ?1 IS NULL OR place=?1",
+                [place],
+                |row| row.get(0),
+            );
+            counted.unwrap()
         };
         db.execute_batch("BEGIN").unwrap();
-        learn(&db, 1, &key("rare"), &learned).unwrap();
-        for run in 0..3 * RUN_LIMIT as i64 {
-            learn(&db, run, &key("often"), &learned).unwrap();
+        learn("rare", 2);
+        for _ in 0..3 * PLACE_LIMIT {
+            learn("often", 2);
         }
-        assert_eq!(count(Some(&key("often"))), RUN_LIMIT as i64);
-        assert_eq!(count(Some(&key("rare"))), 1);
-        // There is an end to that. The oldest ones go.
-        for place in 0..MOST_LEARNED {
-            learn(&db, 1, &key(&format!("place {place}")), &learned).unwrap();
+        assert_eq!(
+            (count(Some("rare")), count(Some("often"))),
+            (1, PLACE_LIMIT)
+        );
+        assert!(hint(&db, &key("rare")).is_some());
+        // There is an end to that, however many places there are and however much was
+        // measured. The oldest ones go.
+        for place in 0..1000 {
+            learn(&format!("place {place}"), 1 + place % 40);
         }
-        assert_eq!(count(None), MOST_LEARNED);
-        assert_eq!(count(Some(&key("rare"))), 0);
-        assert_eq!(count(Some(&key("place 0"))), 1);
+        db.execute_batch("COMMIT").unwrap();
+        assert_eq!(count(Some("rare")), 0);
+        assert_eq!(count(Some("place 999")), 1);
+        assert!(count(None) > 300);
+        let size = "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size";
+        let size: i64 = db.query_row(size, [], |row| row.get(0)).unwrap();
+        assert!(size < 2 * LEARNED_BYTES, "{size}");
+    }
+
+    #[test]
+    fn a_lookup_of_a_rare_place_reads_little() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let db = super::super::open(&path).unwrap();
+        let key = super::super::tests::key;
+        db.execute_batch("BEGIN").unwrap();
+        for run in 0..1500 {
+            let place = format!("place {}", run % 100);
+            learn(&db, (run, day()), &key(&place), &lesson(5)).unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        assert_eq!(hint(&reader, &key("never")), None);
+        let pages = super::super::tests::pages_read(&reader);
+        assert!(pages < 10, "lookup fetched {pages} pages");
+    }
+
+    /// The one that began last is the newest, whichever ends last.
+    #[test]
+    fn copies_that_overlap_count_in_the_order_in_which_they_began() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        let begin = || {
+            let writer = super::super::tests::recorder(&path);
+            writer.context(&key);
+            writer.event("learning_context", context()["data"].clone());
+            let id = super::super::tests::saved(&writer);
+            (writer, id)
+        };
+        let [first, second] = [begin(), begin()];
+        assert!(first.1 < second.1);
+        for ((writer, _), best) in [(&second, 64), (&first, 32)] {
+            for (workers, verdict) in [(best, "stayed"), (2 * best, "given_up")] {
+                let mut data = observation(workers, 100.0, true)["data"].clone();
+                data["verdict"] = json!(verdict);
+                writer.event("observation", data);
+            }
+            writer.complete(true, json!({}));
+        }
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(hint(&db, &key), Some((second.1, 64)));
+    }
+
+    /// It has gone with the rest of what this copy had to save.
+    #[test]
+    fn what_could_not_be_saved_teaches_nothing() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let key = super::super::tests::key("a");
+        drop(super::super::tests::recorder(&path));
+        let db = super::super::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
+        db.execute_batch("COMMIT").unwrap();
+        assert_eq!(hint(&db, &key), None);
+        record(&path, &key, None, true, &[(8, 100.0), (16, 200.0)]);
+        assert_eq!(hint(&db, &key).unwrap().1, 16);
     }
 
     #[test]
@@ -1735,6 +1855,10 @@ mod tests {
         );
         // Over a network, speed is not looked up.
         assert_eq!(hint(&slow, &key, Ssh), (5, 16, None));
+        // It does not take the log.
+        let db = Connection::open(&path).unwrap();
+        db.execute("DROP TABLE events", []).unwrap();
+        assert_eq!(hint(&slow, &key, Local), (5, 16, Some((200.0, 2000.0))));
     }
 
     #[test]

@@ -337,8 +337,7 @@ fn open_waiting(path: &Path, lock_wait: Duration) -> Result<Connection> {
         db.busy_timeout(lock_wait)?;
     }
     db.pragma_update(None, "foreign_keys", true)?;
-    // Earlier versions leave this alone. It takes no lock if it is there.
-    db.execute_batch(inference::LEARNED)?;
+    inference::create_learned(&db).context("prepare for what copies learn")?;
     Ok(db)
 }
 
@@ -731,7 +730,7 @@ impl Writer {
                 }
                 let learned = outcome.and_then(|outcome| outcome.learned.as_ref());
                 if let (Some(learned), Some(key)) = (learned, &self.context) {
-                    inference::learn(&transaction, id, key, learned)?;
+                    inference::learn(&transaction, (id, self.day), key, learned)?;
                 }
                 transaction.commit()?;
             }
@@ -767,7 +766,7 @@ impl Writer {
         let outcome = Outcome {
             status: if success { "success" } else { "failed" },
             eligible: learned.as_ref().map_or(0, |_| inference::LEARNED_FROM),
-            learned,
+            learned: learned.map(|it| serde_json::to_string(&it)).transpose()?,
             summary: serde_json::to_string(&summary)?,
         };
         // Pay at most one lock wait for the entire final save, no longer
@@ -786,7 +785,7 @@ impl Writer {
 struct Outcome {
     status: &'static str,
     eligible: i64,
-    learned: Option<inference::Learned>,
+    learned: Option<String>,
     summary: String,
 }
 

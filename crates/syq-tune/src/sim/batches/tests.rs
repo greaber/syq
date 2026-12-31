@@ -840,11 +840,12 @@ fn first_files_teach_the_next_copy() {
     assert!(first.elapsed_us < 2_500_000, "{first:?}");
     // Its history has the scores of the search.
     let db = rusqlite::Connection::open(&path).unwrap();
-    let stayed = scores(&db, 1)
-        .into_iter()
-        .filter(|(how, _)| how == "stayed");
-    let stayed: Vec<_> = stayed.map(|(_, workers)| workers).collect();
-    assert_eq!(stayed, [32, 64, 128, 256]);
+    let mut scores = scores(&db, 1);
+    scores.retain(|(how, _)| how != "measured" && how != "unusable");
+    assert_eq!(
+        scores,
+        [32, 64, 128, 256].map(|workers| ("stayed".to_owned(), workers))
+    );
     let update = Spec {
         new: false,
         ..first_copy(4000)

@@ -1320,44 +1320,140 @@ fn trace_clock_units_match_the_driver() {
     }
 }
 
-/// An earlier version and this one can use the same history in turn.
+#[test]
+fn schema_v1_upgrade_keeps_old_events_without_backfilling_measurements() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let path = temp.path().join("old.sqlite");
+    let db = Connection::open(&path).unwrap();
+    // Unchanged schema-v1 tables from #548. No measurement table existed.
+    db.execute_batch(r#"CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+        CREATE TABLE runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL,
+            updated_day INTEGER NOT NULL, build TEXT NOT NULL, context TEXT NOT NULL DEFAULT '{}',
+            route TEXT, source_fs TEXT, destination_fs TEXT, mode TEXT,
+            status TEXT NOT NULL DEFAULT 'incomplete', eligible INTEGER NOT NULL DEFAULT 0,
+            workers INTEGER, summary TEXT, lost INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX by_filesystems ON runs(route,mode,source_fs,destination_fs,eligible,id DESC);
+        CREATE INDEX by_route ON runs(route,mode,eligible,id DESC);
+        CREATE TABLE events (
+            run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL, elapsed_us INTEGER NOT NULL, data TEXT NOT NULL,
+            PRIMARY KEY(run,sequence));
+        PRAGMA user_version=1;
+        INSERT INTO runs(day,updated_day,build,status,eligible,summary) VALUES(1,1,'old','success',2,'{}');
+        INSERT INTO events VALUES(1,0,500000,'{"kind":"observation","data":{"active":8,"seconds":0.5,"rate":100.0,"usable":true}}');"#).unwrap();
+    let old_event: String = db
+        .query_row("SELECT data FROM events", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+    let upgraded = open(&path).unwrap();
+    assert_eq!(
+        upgraded
+            .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        upgraded
+            .query_row::<i64, _, _>("SELECT count(*) FROM measurements", [], |r| r.get(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        upgraded
+            .query_row::<String, _, _>("SELECT data FROM events", [], |r| r.get(0))
+            .unwrap(),
+        old_event
+    );
+    assert!(inference::starting_count(
+        &upgraded,
+        &key("a"),
+        false,
+        1,
+        crate::TransportProfile::Ssh,
+    )
+    .unwrap()
+    .is_none());
+}
+
+/// It and this version can use the same history in turn.
 #[test]
 fn an_earlier_version_goes_on_with_its_history() {
     let temp = crate::test_support::tempdir().unwrap();
     let path = temp.path().join("history.sqlite");
-    let version = |db: &Connection| -> i64 {
-        db.pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap()
-    };
-    let earlier = open(&path).unwrap();
-    assert_eq!(version(&earlier), 2);
-    // As it leaves it.
+    let earlier = Connection::open(&path).unwrap();
+    // The tables, and one run, as syq 0.12.0 writes them.
     earlier
         .execute_batch(
-            "DROP TABLE learned;
+            "PRAGMA auto_vacuum=INCREMENTAL;
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL,
+                updated_day INTEGER NOT NULL, build TEXT NOT NULL, context TEXT NOT NULL DEFAULT '{}',
+                route TEXT, source_fs TEXT, destination_fs TEXT, mode TEXT,
+                status TEXT NOT NULL DEFAULT 'incomplete', eligible INTEGER NOT NULL DEFAULT 0,
+                workers INTEGER, summary TEXT, lost INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX by_filesystems ON runs(route,mode,source_fs,destination_fs,eligible,id DESC);
+            CREATE INDEX by_route ON runs(route,mode,eligible,id DESC);
+            CREATE TABLE events (
+                run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL, elapsed_us INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(run,sequence));
+            CREATE TABLE measurements (
+                run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL, elapsed_us INTEGER NOT NULL,
+                segment INTEGER NOT NULL, workers INTEGER NOT NULL,
+                seconds REAL NOT NULL, rate REAL NOT NULL, usable INTEGER NOT NULL,
+                PRIMARY KEY(run,sequence)) WITHOUT ROWID;
+            PRAGMA user_version=2;
+            PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
             INSERT INTO runs(day,updated_day,build,status,eligible,summary)
                 VALUES(1,1,'old','success',4,'{}');
             INSERT INTO events VALUES(1,0,500000,'{}');
             INSERT INTO measurements VALUES(1,0,500000,0,8,0.5,100.0,1);",
         )
         .unwrap();
+    let place = key("a");
     let writer = recorder(&path);
-    saved(&writer);
+    writer.context(&place);
+    writer.event(
+        "learning_context",
+        json!({"consistent":true,"automatic":true}),
+    );
+    for (workers, rate) in [(8, 100.0), (16, 200.0)] {
+        for _ in 0..2 {
+            writer.event(
+                "observation",
+                json!({"active":workers,"seconds":2.5,"rate":rate,"usable":true}),
+            );
+        }
+    }
     writer.complete(true, json!({}));
-    drop(writer);
-    assert_eq!(version(&earlier), 2);
-    // It finds what it has written.
-    let measured: i64 = earlier
-        .query_row(
-            "SELECT count(*) FROM runs JOIN measurements ON id=run WHERE eligible=4",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(measured, 1);
-    // What it learned does not count here.
-    let run = read_run(&open(&path).unwrap(), 1).unwrap();
+    let hint = || writer.starting_count(&place, false, 1, crate::TransportProfile::Ssh);
+    assert_eq!(hint().unwrap().workers, 16);
+    // What the earlier version learned does not count here, and the other way round. It
+    // still finds its own.
+    let ours = open(&path).unwrap();
+    let run = read_run(&ours, 1).unwrap();
     assert_eq!(run["recommendation_eligible"], false);
+    let version: i64 = earlier
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let theirs: Vec<i64> = earlier
+        .prepare("SELECT id FROM runs JOIN measurements ON id=run WHERE eligible=4")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!((version, theirs), (2, vec![1]));
+    // It prunes all but the last run. That is no reason to forget.
+    earlier.execute("DELETE FROM runs WHERE id=1", []).unwrap();
+    assert!(hint().is_some());
+    // As its `syq tuning-cache clear` does.
+    earlier.execute("DELETE FROM runs", []).unwrap();
+    assert!(hint().is_none());
 }
 
 #[test]

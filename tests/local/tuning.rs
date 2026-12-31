@@ -2158,6 +2158,8 @@ fn tuning_history_records_short_copy_and_exports_interactive_timeline() {
     assert_eq!(row[0], id);
     assert_eq!(row[2], "success");
     assert_eq!(row[4], "32", "{list}");
+    let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+    teach(&db, id.parse().unwrap(), &[(8, 100.0), (16, 200.0)]);
     let cleared = history_command(&t)
         .args(["tuning-cache", "clear"])
         .run()
@@ -2169,6 +2171,9 @@ fn tuning_history_records_short_copy_and_exports_interactive_timeline() {
         .unwrap();
     assert_output_ok(&empty);
     assert!(empty.stdout.is_empty());
+    let count = "SELECT count(*) FROM learned";
+    let learned: i64 = db.query_row(count, [], |row| row.get(0)).unwrap();
+    assert_eq!(learned, 0);
 }
 
 #[test]
@@ -2749,7 +2754,7 @@ fn whole_file_progress_reaches_tuner_before_completion() {
 }
 
 /// Have later copies learn from this `run`, and from no other, that it was so fast with these
-/// counts of workers. Tests must not depend on the implementation of opaque route tokens.
+/// counts of workers.
 fn teach(db: &rusqlite::Connection, run: i64, speeds: &[(usize, f64)]) {
     let segments = speeds.iter().map(|(workers, rate)| {
         serde_json::json!({"segment":
@@ -2757,11 +2762,25 @@ fn teach(db: &rusqlite::Connection, run: i64, speeds: &[(usize, f64)]) {
     });
     let measured = serde_json::Value::from_iter(segments);
     let learned = serde_json::json!({"searches": [], "measured": measured}).to_string();
+    // As syq-tune names the place that the run copied between.
+    let mut place = blake3::Hasher::new();
+    let mut hashes = Vec::new();
+    let query = "SELECT route,mode,source_fs,destination_fs FROM runs WHERE id=?1";
+    let names = db.query_row(query, [run], |row| {
+        (0..4).map(|n| row.get::<_, Option<String>>(n)).collect()
+    });
+    let names: Vec<_> = Result::<Vec<_>, _>::unwrap(names);
+    for (n, name) in names.into_iter().enumerate() {
+        if n > 0 {
+            place.update(&[0]);
+        }
+        place.update(name.unwrap_or_default().as_bytes());
+        hashes.push(place.finalize().as_bytes()[..16].to_vec());
+    }
     db.execute("DELETE FROM learned", []).unwrap();
     let taught = db.execute(
-        "INSERT INTO learned(run,day,route,mode,source_fs,destination_fs,data)
-         SELECT id,day,route,mode,source_fs,destination_fs,?2 FROM runs WHERE id=?1",
-        rusqlite::params![run, learned],
+        "INSERT INTO learned SELECT id,day,?2,?3,?4 FROM runs WHERE id=?1",
+        rusqlite::params![run, hashes[1], hashes[3], learned],
     );
     assert_eq!(taught.unwrap(), 1);
 }
