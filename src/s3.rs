@@ -461,6 +461,16 @@ impl Options {
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
+    /// Whether the service is known to refuse an upload that must not replace
+    /// anything (`If-None-Match: *`) where there is something.
+    pub fn keeps_what_is_there(&self) -> bool {
+        let host = self.endpoint_host();
+        self.endpoint.is_none()
+            || host.is_some_and(|host| aws::endpoint(&host).is_some())
+            || self.is_cloudflare()
+            || self.is_tigris()
+    }
+
     pub fn is_google(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".googleapis.com"))

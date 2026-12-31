@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/at_once.rs"]
+mod at_once;
 #[path = "rechecks/early_start.rs"]
 mod early_start;
 
@@ -75,6 +77,9 @@ struct State {
     /// As Google Cloud Storage does, keep an object's time when only its metadata
     /// is replaced.
     google: AtomicBool,
+    /// Read the next object that is sent only once something was asked, and expect
+    /// that the rest of it never comes.
+    ended: AtomicBool,
 }
 
 /// Told what is requested, as in the log, and for a later page how many keys come
@@ -155,6 +160,21 @@ fn request(socket: &mut TcpStream, state: &State, head: &str) {
     ];
     if headers.contains_key("expect") {
         socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+    }
+    if method == "PUT" && state.ended.swap(false, Ordering::Relaxed) {
+        let asked = |request: &String| request.starts_with("HEAD") || request.starts_with("LIST");
+        while !state.log.lock().unwrap().iter().any(asked) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Slowly, so that there is time to end it.
+        let mut read = 0;
+        while let Ok(more @ 1..) = socket.read(&mut body[..64 << 10]) {
+            read += more;
+            assert!(read < headers["content-length"].parse().unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+        state.log.lock().unwrap().push(format!("ENDED {key}"));
+        return;
     }
     if method == "PUT" {
         socket.read_exact(&mut body).unwrap();
@@ -358,6 +378,10 @@ fn respond(
             reply_and_stay(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
+            if headers.contains_key("if-none-match") && objects.contains_key(&key) {
+                let text = b"<Error><Code>PreconditionFailed</Code></Error>";
+                return reply_and_stay(socket, 412, &[date], text, false);
+            }
             let object = Stored {
                 bytes: body,
                 modified: now,
@@ -441,6 +465,7 @@ impl Store {
             refused: AtomicUsize::new(usize::MAX),
             only: Mutex::default(),
             google: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());

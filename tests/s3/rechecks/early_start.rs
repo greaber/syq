@@ -14,7 +14,7 @@ fn listed(keys: &[&str], page: usize) -> Store {
 }
 
 impl Store {
-    fn put(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
+    pub fn put(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
         let metadata = metadata.iter();
         let object = Stored {
             bytes: bytes.to_vec(),
@@ -32,11 +32,14 @@ impl Store {
     fn hold(&self, ready: impl Fn(&State, usize) -> bool + Send + Sync + 'static) {
         self.hold_all(move |state, _, from| from.is_none_or(|from| ready(state, from)));
     }
-    fn hold_all(&self, held: impl Fn(&State, &str, Option<usize>) -> bool + Send + Sync + 'static) {
+    pub fn hold_all(
+        &self,
+        held: impl Fn(&State, &str, Option<usize>) -> bool + Send + Sync + 'static,
+    ) {
         *self.state.held.lock().unwrap() = Some(Arc::new(held));
     }
     /// The requests of the last copy.
-    fn log(&self) -> Vec<String> {
+    pub fn log(&self) -> Vec<String> {
         self.state.log.lock().unwrap().clone()
     }
     /// Check that `name` holds a file for each of `keys`, and nothing else.

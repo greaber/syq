@@ -513,6 +513,11 @@ pub(super) struct RequestFailure {
     pub(super) classification: FailureClassification,
 }
 impl RequestFailure {
+    /// The service answered that it does not take the request.
+    pub(super) fn refused(&self) -> bool {
+        let status = self.status;
+        status.is_some_and(|status| matches!(status, 400..=499 | 501) && status != 429)
+    }
     pub(super) fn region_mismatch(&self) -> bool {
         self.status == Some(301) && self.region.is_some()
     }

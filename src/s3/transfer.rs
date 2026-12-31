@@ -1,4 +1,5 @@
 use super::Route;
+mod at_once;
 mod authorization;
 mod checkpoint;
 pub(in crate::s3) mod comparison;
@@ -51,7 +52,7 @@ use discovery::{Discovery, Listed};
 use early_start::{Contents, EarlyStart, Planned};
 use futures_util::{
     future::{select, Either},
-    stream, StreamExt, TryStreamExt,
+    stream, FutureExt as _, StreamExt, TryStreamExt,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
@@ -468,6 +469,8 @@ struct PreparedUpload {
     payload: Option<Payload>,
     metadata: Metadata,
     must_be_new: bool,
+    /// Can end it if something is there.
+    end: Option<at_once::End>,
     multipart: Option<PreparedMultipart>,
     metadata_update: Option<super::metadata_copy::Prepared>,
 }
@@ -922,6 +925,12 @@ impl Engine {
                 .filter(|source| self.remembered_upload(source).is_none())
                 .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
+            // The listing already told what is there.
+            let at_once = match listed {
+                true => Default::default(),
+                false => self.send_at_once(&plan),
+            };
+            let at_once = Arc::new(at_once);
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
@@ -1059,17 +1068,25 @@ impl Engine {
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
-                    let engine = self.clone();
+                    let (engine, at_once) = (self.clone(), at_once.clone());
                     async move {
                         let key = source.key.clone();
                         let label = source.label.clone();
                         let kind = source.kind();
-                        // Checked after the wait, which can outlast a
-                        // cancellation by one listing request.
-                        let listed = listed.await;
-                        engine.check_cancelled()?;
                         let expected = source.expected_hash.as_ref().cloned();
-                        let result = engine.upload(source, listed, multipart_files, index).await;
+                        let listed = listed.shared();
+                        let sent = (key.as_str(), source.object_size());
+                        let sent = engine.sent_at_once(&at_once, sent, listed.clone());
+                        let result = match sent.await {
+                            Some(result) => result,
+                            None => {
+                                // Checked after the wait, which can outlast a
+                                // cancellation by one listing request.
+                                let listed = listed.await;
+                                engine.check_cancelled()?;
+                                engine.upload(source, listed, multipart_files, index).await
+                            }
+                        };
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
@@ -2143,6 +2160,7 @@ impl Engine {
             payload: None,
             metadata,
             must_be_new: false,
+            end: None,
             multipart: None,
             metadata_update: Some(update),
         })))
@@ -2664,6 +2682,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            end: None,
             multipart,
             metadata_update: None,
         };
@@ -2718,6 +2737,7 @@ impl Engine {
             payload,
             metadata,
             must_be_new,
+            end,
             multipart,
             metadata_update: _,
         } = prepared;
@@ -2737,6 +2757,7 @@ impl Engine {
                     },
                     |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
+                        let end = end.as_ref();
                         slot.upload(size, None, move |report| {
                             let content_md5 = content_md5.clone();
                             async move {
@@ -2744,6 +2765,10 @@ impl Engine {
                                 // A streamed PUT must still name the selected file on every attempt.
                                 let payload = request_payload(payload.as_ref(), source).await?;
                                 let body = report.on(upload_body(&payload, 0, size, None));
+                                let body = match end {
+                                    Some(end) => end.of(body, size),
+                                    None => body,
+                                };
                                 self.pace(size).await?;
                                 let put = self
                                     .client
