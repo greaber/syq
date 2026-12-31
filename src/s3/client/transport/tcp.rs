@@ -119,11 +119,23 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn has_ipv6() -> bool {
+        let has = std::net::TcpListener::bind("[::1]:0").is_ok();
+        if !has {
+            eprintln!("skipped: this system has no IPv6");
+        }
+        has
+    }
+
     /// They also get it if the first family does not answer for a while. Linux does not
     /// answer for a service that has not accepted earlier connections.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_family_that_does_not_answer_holds_up_the_other_only_for_a_while() {
+        if !has_ipv6() {
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let there = listener.local_addr().unwrap();
         let socket = TcpSocket::new_v6().unwrap();
@@ -143,7 +155,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn connections_leave_ports_to_other_programs() {
+        // Ask for the option as Linux 6.3 numbers it, whatever syq does.
+        let mut range = std::mem::MaybeUninit::<u32>::uninit();
+        let mut length = size_of_val(&range) as libc::socklen_t;
+        let known = unsafe {
+            use std::os::fd::AsRawFd;
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let range = range.as_mut_ptr().cast();
+            libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_IP, 51, range, &mut length)
+        };
+        if known != 0 {
+            eprintln!("skipped: this needs Linux 6.3");
+            return;
+        }
         for host in ["127.0.0.1:0", "[::1]:0"] {
+            if host.starts_with('[') && !has_ipv6() {
+                continue;
+            }
             let listener = std::net::TcpListener::bind(host).unwrap();
             let service = listener.local_addr().unwrap();
             let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
@@ -154,11 +182,7 @@ mod tests {
             let error = loop {
                 match connect(vec![service], Some(lowest)).await {
                     Ok(stream) => {
-                        let port = stream.local_addr().unwrap().port();
-                        if port < lowest {
-                            eprintln!("skipped: this needs Linux 6.3");
-                            return;
-                        }
+                        assert!(stream.local_addr().unwrap().port() >= lowest);
                         streams.push(stream);
                     }
                     Err(error) => break error,

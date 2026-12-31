@@ -551,7 +551,7 @@ struct Tcp {
 impl Tcp {
     /// Also returns how long this took once the address of the service was known.
     async fn connect(&self, uri: &http::Uri) -> Result<(TcpStream, Duration), BoxError> {
-        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let host = uri.host().ok_or("missing host")?.trim_matches(['[', ']']);
         let https = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
         let found = match host.parse() {

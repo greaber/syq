@@ -183,8 +183,9 @@ fn has_route(address: IpAddr) -> bool {
 #[cfg(target_os = "linux")]
 fn lowest() -> Option<u16> {
     let read = |name: &str| {
-        // The kernel gives as much as fits into the first read, and nothing after that.
-        let mut text = vec![0; 1 << 16];
+        // The kernel gives as much as fits into the first read, and nothing after that. The
+        // longest list, of every other port, takes 191 kB.
+        let mut text = vec![0; 1 << 18];
         let mut file = std::fs::File::open(format!("/proc/sys/net/ipv4/{name}")).ok()?;
         let length = std::io::Read::read(&mut file, &mut text).ok()?;
         text.truncate(length);
