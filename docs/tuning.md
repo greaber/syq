@@ -117,11 +117,12 @@ one request may go unused. Syq waits until it needs the page before retrying.
 
 When you name each source, syq checks the objects individually. On a
 direct download from a distant service, it can reuse the connections
-from those checks for the reads. With 768 to 2,048 small objects, syq
-keeps using HTTP/1.1. With more, it can try HTTP/2 on up to 64 connections
-at once after reusing up to 64 for the first reads. When replacing an
-existing file, a range request starting at the first byte can use a free
-stream on one of those connections.
+from those checks for the reads. With up to 2,560 small objects, syq
+keeps using HTTP/1.1. With more, it can try HTTP/2 after reusing up
+to 64 connections for the first reads. The number of simultaneous
+attempts grows with the work left, up to 64. When replacing an existing
+file, a range request starting at the first byte can use a free stream
+on one of those connections.
 
 This choice requires a complete plan with no object over 14,600 bytes,
 room for at least 512 objects and requests at once, automatic request

@@ -677,10 +677,9 @@ async fn short_named_downloads_can_keep_the_lookup_connections() {
     let get = Request::get("https://example.test/a")
         .body(SdkBody::empty())
         .unwrap();
-    // At 2,048 reads, fewer than eight rounds of 256 remain after the
-    // first replies. Even the ninth request can use an HTTP/1.1
-    // connection left from looking up the objects.
-    ahead.named_downloads(2048);
+    // Allow two trips for TCP and TLS, then eight rounds to make
+    // sharing worthwhile. Until then use the lookup connections.
+    ahead.named_downloads(2560);
     whole_object(4096, async {
         let turns = (0..256).map(|_| pools.choose(&get)).collect::<Vec<_>>();
         assert!(turns.iter().flatten().all(|turn| turn.opening.is_none()));
@@ -741,6 +740,28 @@ async fn named_replacements_can_only_take_a_ready_stream() {
     drop(first);
     origin.lock().unwrap().ready.clear();
     assert!(pools.choose(&replace).is_none());
+}
+
+#[tokio::test]
+async fn the_first_offers_allow_for_the_work_left_after_connecting() {
+    // With only one read beyond the threshold, spread by active
+    // requests as for an established pool. With 513 left, try up to
+    // 23 connections even before the first reply.
+    for (files, offers) in [(2561, 16), (3073, 23)] {
+        let ahead = Arc::new(Ahead::default());
+        let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+        let get = Request::get("https://example.test/a")
+            .body(SdkBody::empty())
+            .unwrap();
+        ahead.named_downloads(files);
+        whole_object(4096, async {
+            let turns = (0..256)
+                .map(|_| pools.choose(&get).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(turns.iter().filter(|t| t.opening.is_some()).count(), offers);
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

@@ -349,21 +349,24 @@ impl Pools {
     }
 
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
-        let named = match self.connect.ahead.named_files() {
+        let extra_reads = match self.connect.ahead.named_files() {
             Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
-                // Keep using the lookup connections when the first replies
-                // would leave too little work to grow by sharing.
-                if files <= SHARED_ROUNDS * FAR_SMALL_REQUESTS {
+                // The lookup connections can carry two rounds of reads
+                // while a new one establishes TCP and TLS. Keep using them
+                // if too little work would remain to grow by sharing.
+                let threshold = (SHARED_ROUNDS + 2) * FAR_SMALL_REQUESTS;
+                if files <= threshold {
                     return None;
                 }
-                true
+                Some(files - threshold)
             }
-            _ => false,
+            _ => None,
         };
         // A replacement may request even a tiny object by range. Once
         // small reads have grown the request window, opening a connection
         // per replacement could cost hundreds of handshakes.
-        let replacement = named && request.headers().contains_key(http::header::RANGE);
+        let replacement =
+            extra_reads.is_some() && request.headers().contains_key(http::header::RANGE);
         if !can_share(request, replacement) {
             return None;
         }
@@ -436,14 +439,19 @@ impl Pools {
         } else {
             None
         };
-        let spread = paths.saturating_mul(paths) < state.active;
+        let square = paths.saturating_mul(paths);
+        let spread = square < state.active;
         let grow = if state.ready.is_empty() {
             // A batch without a listing can offer HTTP/2 on several
             // connections at once. Try the ordinary pool first but
             // cap the estimate since some connections may be gone.
-            if state.active > INDEPENDENT && (callback() || named) {
+            if state.active > INDEPENDENT && (callback() || extra_reads.is_some()) {
                 let connected = self.connect.ahead.connections(request.uri());
-                paths < MAX_PROBES && state.active > connected.min(MAX_PROBES)
+                // For known batches, use the same spread as an established
+                // pool, counting the extra work we expect after setup too.
+                paths < MAX_PROBES
+                    && state.active > connected.min(MAX_PROBES)
+                    && extra_reads.is_none_or(|left| spread || square < left)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }

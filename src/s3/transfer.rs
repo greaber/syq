@@ -883,7 +883,6 @@ impl Engine {
         // will need them for its ranges. With only a few workers we
         // might never get past the first 64 reads to try HTTP/2.
         if small
-            && plan.len() >= 3 * super::tuning::FAR_SMALL_REQUESTS
             && self.options.gateway.is_none()
             && self.authorization.is_none()
             && self.tuning.far()
@@ -6613,7 +6612,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_plan_of_many_tiny_named_files_can_change_reuse() {
+    fn only_a_complete_plan_of_tiny_named_files_can_change_reuse() {
         let object = Object {
             key: "key".into(),
             size: 4096,
@@ -6648,8 +6647,8 @@ mod tests {
             copy.prepare_downloads(whole, jobs, workers);
             copy.tuning.ahead().named_files().is_some()
         };
-        let mut jobs = vec![job; 3 * initial];
-        assert!(!check(&jobs[1..], true, 150, room, &[]));
+        let mut jobs = vec![job; room];
+        assert!(check(&jobs[..1], true, 150, room, &[]));
         assert!(!check(&jobs, false, 150, room, &[]));
         assert!(!check(&jobs, true, 2, room, &[]));
         assert!(!check(&jobs, true, 150, 64, &[]));
