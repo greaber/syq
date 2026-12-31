@@ -263,7 +263,8 @@ impl Transport {
         }
         match turn {
             Some(turn) => HttpConnectorFuture::new(turn.send(request, self.usual.clone(), reuse)),
-            None if pool == Pool::Fresh => http1(&self.fresh, request, None, true),
+            // A second try would wait for a port of its own, and its first one still goes on.
+            None if pool == Pool::Fresh => http1(&self.fresh, request, None, false),
             None if pool == Pool::Apart => http1(&self.apart, request, None, true),
             None => http1(&self.usual, request, reuse, true),
         }
