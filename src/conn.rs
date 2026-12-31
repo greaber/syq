@@ -3327,6 +3327,9 @@ impl PendingTcpSetup {
         let Ok(Ok(routes)) = self.probe.join() else {
             return;
         };
+        if routes.udp.as_ref().is_some_and(UdpRoute::is_untested) {
+            return;
+        }
         if routes.udp.is_some()
             || routes
                 .candidates
@@ -3585,7 +3588,7 @@ impl RemoteSpec {
     }
 
     /// The copy has moved all its data there or from there.
-    pub(crate) fn remember_speed(&self) {
+    pub(crate) fn remember_way(&self, is_limited: bool) {
         let udp = self
             .tcp
             .lock()
@@ -3593,7 +3596,7 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|tcp| tcp.udp.clone());
         if let Some(udp) = udp {
-            udp.remember_speed();
+            udp.remember_way(is_limited);
         }
     }
 
@@ -5306,7 +5309,8 @@ impl RemoteSpec {
             .join()
             .map_err(|_| anyhow!("TCP route probe thread panicked"))??;
         let candidates = select_tcp_candidates(candidates);
-        self.diagnostics.lock().unwrap().tcp_probe = Some(TcpProbe {
+        let is_untested = udp.as_ref().is_some_and(UdpRoute::is_untested);
+        self.diagnostics.lock().unwrap().tcp_probe = (!is_untested).then(|| TcpProbe {
             port,
             encrypted: key.is_some() || reverse.is_some(),
             congestion_control: remote_congestion_control.clone(),
@@ -5333,7 +5337,9 @@ impl RemoteSpec {
             }
             return Err(no_route.into());
         }
-        memory.port_answered();
+        if !is_untested {
+            memory.port_answered();
+        }
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -5472,6 +5478,9 @@ impl RemoteSpec {
             return self.connect_reverse(reverse, info, wanted);
         }
         let over_udp = self.try_udp(info, false, &wanted)?;
+        let closed = (info.udp.as_ref()).filter(|udp| over_udp.is_none() && udp.was_closed());
+        let instead = closed.map(|udp| self.go_over_tcp(info, udp));
+        let info = instead.as_ref().unwrap_or(info);
         if over_udp.is_some() || info.lacks_tcp() {
             return Ok(over_udp);
         }
@@ -5513,6 +5522,21 @@ impl RemoteSpec {
             opened => opened,
         }
         .map(Some)
+    }
+
+    /// Where an earlier copy's data went over `udp`, nothing gets through any more. Later
+    /// connections go over TCP if that does, and else over SSH.
+    fn go_over_tcp(&self, info: &TcpInfo, udp: &UdpRoute) -> TcpInfo {
+        let udp::OverTcp { addresses, tested } = udp.over_tcp();
+        let info = TcpInfo {
+            addrs: addresses,
+            tested,
+            ..info.clone()
+        };
+        if let Some(known) = self.tcp.lock().unwrap().as_mut().filter(|it| !it.failed) {
+            *known = info.clone();
+        }
+        info
     }
 
     #[cfg(test)]
@@ -5935,18 +5959,37 @@ fn probe_candidates(
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
-    let udp = udp.and_then(|mut listener| {
-        // An answer that comes later than this copy waits is for the next one.
-        let longest = wait.max(TCP_PROBE_CEILING);
-        let choice = listener.probe(resolved.iter().flatten().copied(), longest)?;
-        let asked = listener.at(resolved.iter().flatten().copied());
+    let ssh = |listener: &udp::UdpListener| {
         // The other addresses of a name that SSH does not connect to are not.
-        let ssh = listener.ssh.as_ref().map_or_else(Vec::new, |(host, port)| {
+        listener.ssh.as_ref().map_or_else(Vec::new, |(host, port)| {
             let host = candidates.iter().position(|one| one.address == *host);
             let addresses = host.map_or(&[][..], |host| &resolved[host]);
             let ssh = addresses.iter().map(|to| SocketAddr::new(to.ip(), *port));
-            ssh.collect()
-        });
+            ssh.collect::<Vec<_>>()
+        })
+    };
+    let addresses = resolved.concat();
+    let known = (udp.as_ref()).and_then(|listener| listener.known_route(&addresses));
+    let udp = match (udp, known) {
+        (Some(mut listener), Some(known)) => {
+            let ssh = ssh(&listener);
+            let choice = listener.probe(addresses.iter().copied(), wait.max(TCP_PROBE_CEILING));
+            if let Some(udp::Choice::Open(probes)) = choice {
+                let found = (candidates.clone(), resolved.clone());
+                let route = UdpRoute::untested(listener, known, probes, found, ssh);
+                return Ok(untested_routes(candidates, &resolved, route));
+            }
+            // This machine cannot ask, so it cannot send anything either.
+            None
+        }
+        (udp, _) => udp,
+    };
+    let udp = udp.and_then(|mut listener| {
+        // An answer that comes later than this copy waits is for the next one.
+        let longest = wait.max(TCP_PROBE_CEILING);
+        let choice = listener.probe(addresses.iter().copied(), longest)?;
+        let asked = listener.at(addresses.iter().copied());
+        let ssh = ssh(&listener);
         Some((listener, choice, asked, ssh))
     });
     let since = std::time::Instant::now();
@@ -6012,6 +6055,42 @@ fn probe_candidates(
         slow_udp,
         udp,
     })
+}
+
+/// Which of the `candidates` accept a TCP connection at their `resolved` addresses.
+fn find_tcp(
+    mut candidates: Vec<TcpCandidate>,
+    resolved: &[Vec<SocketAddr>],
+    wait: std::time::Duration,
+) -> Result<udp::OverTcp> {
+    let (_, accepted) = probe_resolved(&mut candidates, resolved, wait, true, |_| ())?;
+    let chosen = select_tcp_candidates(candidates);
+    let selected = || chosen.iter().zip(resolved).filter(|(it, _)| it.selected);
+    Ok(udp::OverTcp {
+        addresses: selected().map(|(it, _)| it.address.clone()).collect(),
+        tested: std::sync::Arc::new(tested::Tested::keep(selected(), accepted)),
+    })
+}
+
+/// The result before any answer, where an earlier copy's data went over UDP. What accepted a
+/// TCP connection then stands in for that.
+fn untested_routes(
+    mut candidates: Vec<TcpCandidate>,
+    resolved: &[Vec<SocketAddr>],
+    route: UdpRoute,
+) -> ProbedRoutes {
+    for (candidate, addresses) in candidates.iter_mut().zip(resolved) {
+        let stands_for = |address| route.stands_for(address);
+        candidate.reachable = addresses.iter().any(stands_for).then_some(true);
+    }
+    ProbedRoutes {
+        candidates,
+        tested: Default::default(),
+        unanswered_after: None,
+        tried_udp: None,
+        slow_udp: false,
+        udp: Some(route),
+    }
 }
 
 /// Stop waiting for silently dropped TCP probes once an eligible UDP path

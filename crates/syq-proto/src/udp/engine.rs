@@ -45,6 +45,11 @@ const MOST_THREADS: usize = 4;
 pub(super) struct Speedometer(Arc<Common>);
 
 impl Speedometer {
+    /// Whether the other end has answered.
+    pub(super) fn is_answered(&self) -> bool {
+        self.0.received.load(Ordering::Relaxed) > 0 || self.0.path.lock().unwrap().gets_through()
+    }
+
     /// How fast this end would go on sending.
     pub(super) fn sending(&self) -> Option<Speed> {
         self.0.path.lock().unwrap().speed()

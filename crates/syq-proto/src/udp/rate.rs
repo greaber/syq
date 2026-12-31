@@ -179,6 +179,11 @@ pub(super) struct Stamp {
     settled: bool,
 }
 
+/// Whether these may be round trips on the same path. They differ a little from time to time.
+pub fn takes_as_long(one: Duration, other: Duration) -> bool {
+    one.abs_diff(other) <= one.min(other) / 4 + Duration::from_millis(2)
+}
+
 /// How fast a path is, for a later copy to begin with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Speed {
@@ -217,8 +222,7 @@ impl Speed {
 
     /// Whether this may be the same path, as a round trip takes about as long.
     pub fn is_of(&self, round_trip: Duration) -> bool {
-        let before = self.round_trip;
-        round_trip.abs_diff(before) <= before.min(round_trip) / 4 + Duration::from_millis(2)
+        takes_as_long(self.round_trip, round_trip)
     }
 
     /// What to send in the first `round_trip`.
@@ -542,6 +546,11 @@ impl Controller {
         } else {
             FIRST_WINDOW.min(self.first_window)
         };
+    }
+
+    /// Whether anything that was sent has arrived.
+    pub(super) fn gets_through(&self) -> bool {
+        self.delivered > 0
     }
 
     /// How much may be on its way in the first round trip.
