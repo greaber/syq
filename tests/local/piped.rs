@@ -973,11 +973,15 @@ while remaining:
 #[test]
 fn a_stream_can_have_fewer_requests_than_workers() {
     let t = Tmp::new();
-    write(&t.path("go"), b"");
+    let go = go_at(&t, all_workers().len());
     let size = 320 << 20;
     let large = ["--performance-tuning", "request-size=32M"];
     let log = upload(&t, &large, "target", move |mut pipe| {
-        std::io::copy(&mut std::io::repeat(7).take(size), &mut pipe).unwrap();
+        let mut data = std::io::repeat(7).take(size);
+        let written = std::thread::spawn(move || std::io::copy(&mut data, &mut pipe).unwrap());
+        // On a busy machine, the first one could be done before the others begin.
+        go();
+        written.join().unwrap();
     });
     assert_eq!(fs::metadata(t.path("target")).unwrap().len(), size);
     // If the copy takes long, the tuner may try still more of them.
