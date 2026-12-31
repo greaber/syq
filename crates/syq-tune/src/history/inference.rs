@@ -5,16 +5,11 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The `eligible` value of a run from which later copies learn. Others are from earlier
-/// formats.
-pub(super) const LEARNED_FROM: i64 = 5;
-
-// Startup looks at up to 64 of the newest matching runs. Each tells of its last 240
-// observations (about two minutes at half-second intervals).
-const RUN_LIMIT: usize = 64;
+// Startup looks at up to 64 of the newest matching runs, so that no more are kept for a
+// place. Each tells of its last 240 observations (about two minutes at half-second
+// intervals).
+const RUN_LIMIT: i64 = 64;
 const OBSERVATION_LIMIT: usize = 240;
-/// No more than that are kept for each place. Later ones weigh next to nothing.
-const PLACE_LIMIT: i64 = 32;
 /// Beyond this, what the oldest copies taught goes. It is a part of the smallest history.
 const LEARNED_BYTES: i64 = 1 << 20;
 /// About what a row takes besides `data`.
@@ -498,7 +493,7 @@ pub(super) fn learn(
         "DELETE FROM learned WHERE place=?1 AND run<=(SELECT run FROM learned
          WHERE place=?1 ORDER BY run DESC LIMIT 1 OFFSET ?2)",
     )?
-    .execute(params![place, PLACE_LIMIT])?;
+    .execute(params![place, RUN_LIMIT])?;
     db.prepare_cached(
         "DELETE FROM learned WHERE run<=(SELECT run FROM
          (SELECT run, sum(length(data)+?1) OVER (ORDER BY run DESC) AS size FROM learned)
@@ -1376,14 +1371,13 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         let counts: (i64, i64, i64) = db
             .query_row(
-                "SELECT count(*),(SELECT count(*) FROM learned),(SELECT count(*) FROM events
-                     WHERE json_extract(data,'$.kind')='observation')
-                 FROM runs WHERE eligible=?1",
-                [LEARNED_FROM],
+                "SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM learned),
+                 (SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='observation')",
+                [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(counts, (1, 1, 4 + 128 * 6));
+        assert_eq!(counts, (1 + 128, 1, 4 + 128 * 6));
     }
 
     #[test]
@@ -1428,10 +1422,8 @@ mod tests {
                 }
             }
             writer.complete(true, json!({}));
-            let marker: i64 = db
-                .query_row("SELECT eligible FROM runs WHERE id=?1", [id], |r| r.get(0))
-                .unwrap();
-            assert_eq!(marker == LEARNED_FROM, expected, "scenario {i}");
+            let run = super::super::read_run(&db, id).unwrap();
+            assert_eq!(run["recommendation_eligible"], expected, "scenario {i}");
             assert_eq!(
                 writer
                     .starting_count(&key, false, 1, crate::TransportProfile::Ssh)
@@ -1630,13 +1622,10 @@ mod tests {
         };
         db.execute_batch("BEGIN").unwrap();
         learn("rare", 2);
-        for _ in 0..3 * PLACE_LIMIT {
+        for _ in 0..3 * RUN_LIMIT {
             learn("often", 2);
         }
-        assert_eq!(
-            (count(Some("rare")), count(Some("often"))),
-            (1, PLACE_LIMIT)
-        );
+        assert_eq!((count(Some("rare")), count(Some("often"))), (1, RUN_LIMIT));
         assert!(hint(&db, &key("rare")).is_some());
         // There is an end to that, however many places there are and however much was
         // measured. The oldest ones go.
@@ -2011,6 +2000,9 @@ mod tests {
         ] {
             assert_eq!(taught(&copies(searches)), expected, "{searches:?}");
         }
+        // As many cut short as are remembered do not hide it.
+        let many = [vec![search(all)], vec![search(&[32, 64]); 63]].concat();
+        assert_eq!(taught(&many), Some(256));
         // However many copies say nothing about it.
         let many = [vec![search(all)], vec![search(&[4, 8]); 70]].concat();
         assert_eq!(taught(&many), Some(256));

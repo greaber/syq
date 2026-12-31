@@ -681,10 +681,8 @@ mod integration_tests {
                 .find(|e| e["kind"] == "learning_context")
                 .unwrap();
             assert_eq!(context["data"]["consistent"], false);
-            let eligible: i64 = db
-                .query_row("SELECT eligible FROM runs WHERE id=1", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(eligible, 0);
+            let run = history::read_run(&db, 1).unwrap();
+            assert_eq!(run["recommendation_eligible"], false);
         }
     }
 

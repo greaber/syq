@@ -679,8 +679,8 @@ impl Writer {
             let db = &self.store.opened().expect("history is open").db;
             let mut create = db.prepare_cached(
                 "INSERT INTO runs(day,updated_day,build,lost,context,route,source_fs,
-                    destination_fs,mode,status,eligible,summary)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    destination_fs,mode,status,summary)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?;
             let mut insert = db.prepare_cached("INSERT INTO events VALUES (?1,?2,?3,?4)")?;
             let transaction = begin_within(db, wait)?;
@@ -698,8 +698,8 @@ impl Writer {
                     }
                     if let Some(outcome) = outcome {
                         transaction.execute(
-                            "UPDATE runs SET status=?1,eligible=?2,summary=?3 WHERE id=?4",
-                            params![outcome.status, outcome.eligible, outcome.summary, id],
+                            "UPDATE runs SET status=?1,summary=?2 WHERE id=?3",
+                            params![outcome.status, outcome.summary, id],
                         )?;
                     }
                     Some(id)
@@ -719,7 +719,6 @@ impl Writer {
                     key.and_then(|key| key.destination_filesystem.as_ref()),
                     key.map(|key| &key.mode),
                     outcome.map_or("incomplete", |outcome| outcome.status),
-                    outcome.map_or(0, |outcome| outcome.eligible),
                     outcome.map(|outcome| &outcome.summary),
                 ])?;
                 Some(transaction.last_insert_rowid())
@@ -759,13 +758,11 @@ impl Writer {
     }
 
     fn finish(&mut self, success: bool, summary: Value) -> Result<()> {
-        // The `workers` column and the older `eligible` values belong to
-        // runs from earlier releases; this build leaves `workers` unset.
+        // The `workers` and `eligible` columns belong to runs from earlier releases.
         let learned = Some(&self.measurements).filter(|_| success && self.lost == 0);
         let learned = learned.and_then(|measurements| measurements.learned());
         let outcome = Outcome {
             status: if success { "success" } else { "failed" },
-            eligible: learned.as_ref().map_or(0, |_| inference::LEARNED_FROM),
             learned: learned.map(|it| serde_json::to_string(&it)).transpose()?,
             summary: serde_json::to_string(&summary)?,
         };
@@ -784,7 +781,6 @@ impl Writer {
 
 struct Outcome {
     status: &'static str,
-    eligible: i64,
     learned: Option<String>,
     summary: String,
 }
@@ -1054,7 +1050,8 @@ pub fn date(day: i64) -> String {
 pub fn read_run(db: &Connection, id: i64) -> Result<Value> {
     let row = db
         .query_row(
-            "SELECT day,build,context,status,summary,lost,eligible FROM runs WHERE id=?1",
+            "SELECT day,build,context,status,summary,lost,
+                 EXISTS(SELECT 1 FROM learned WHERE run=runs.id) FROM runs WHERE id=?1",
             [id],
             |r| {
                 Ok((
@@ -1065,7 +1062,7 @@ pub fn read_run(db: &Connection, id: i64) -> Result<Value> {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, i64>(5)?,
                     // Whether later copies can start from this run's measurements.
-                    r.get::<_, i64>(6)? == inference::LEARNED_FROM,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
