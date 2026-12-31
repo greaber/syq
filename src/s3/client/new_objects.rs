@@ -4,6 +4,7 @@
 //! service would if it is there. Only an object that another program creates after
 //! that, while the write is under way, can still be replaced.
 use super::*;
+use crate::s3::retry::Permanent;
 use aws_sdk_s3::{
     config::{Builder, IdentityCache},
     error::SdkError,
@@ -69,8 +70,11 @@ impl HttpConnector for LookFirst {
             // it makes, such as how often it was sent, is about the write.
             let mut look = JoinSet::new();
             look.spawn(whole_object(0, look_for(looking, object.to_owned())));
-            let found = look.join_next().await.expect("one task");
-            match found.map_err(|e| ConnectorError::other(e.into(), None))?? {
+            let found = match look.join_next().await.expect("one task") {
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                found => found.map_err(Permanent::connector)??,
+            };
+            match found {
                 None => inner.call(request).await,
                 Some(answer) => Ok(answer),
             }
@@ -113,12 +117,16 @@ fn answer(status: u16, code: &str, message: &str) -> HttpResponse {
 fn passed_on(
     error: SdkError<HeadObjectError, HttpResponse>,
 ) -> Result<HttpResponse, ConnectorError> {
+    if let Some(answer) = error.raw_response() {
+        // An answer to HEAD has no body, and the SDK may have tried to read it.
+        let mut passed_on = HttpResponse::new(answer.status(), SdkBody::empty());
+        *passed_on.headers_mut() = answer.headers().clone();
+        return Ok(passed_on);
+    }
     let failure = match error {
-        SdkError::ServiceError(error) => return Ok(error.into_raw()),
-        SdkError::ResponseError(error) => return Ok(error.into_raw()),
         SdkError::DispatchFailure(ref failure) => failure,
         SdkError::TimeoutError(_) => return Err(ConnectorError::timeout(error.into())),
-        _ => return Err(ConnectorError::user(error.into())),
+        _ => return Err(Permanent::connector(error)),
     };
     let (timeout, io, user) = (failure.is_timeout(), failure.is_io(), failure.is_user());
     let other = failure.as_other();

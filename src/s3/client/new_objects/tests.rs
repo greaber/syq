@@ -1,5 +1,5 @@
 use super::*;
-use crate::s3::{retry::Permanent, transfer, tuning};
+use crate::s3::{transfer, tuning};
 use aws_credential_types::{
     provider::{future, ProvideCredentials},
     Credentials,
@@ -49,6 +49,7 @@ impl HttpConnector for Service {
             }
         };
         let mut response = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
+        response.headers_mut().insert("retry-after", "7");
         // The SDK cannot read this one.
         if looks && matches!(status, 200 | 203) {
             response.headers_mut().insert("content-length", "none");
@@ -120,6 +121,11 @@ async fn a_write_that_must_create_its_object_looks_for_it_first() {
             if let Err(error) = result {
                 let status = error.raw_response().map(|r| r.status().as_u16());
                 assert_eq!(status, says, "{case}");
+                // The service's own answer keeps what it asks for.
+                let after = error
+                    .raw_response()
+                    .and_then(|r| r.headers().get("retry-after"));
+                assert_eq!(after, (says == Some(503)).then_some("7"), "{case}");
                 assert_eq!(transfer::retryable(&error), again, "{case} {error:?}");
             }
             let uri = format!("{}{PATH}", endpoint.trim_end_matches('/'));
