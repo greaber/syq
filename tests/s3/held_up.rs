@@ -133,7 +133,9 @@ pub(super) fn serve(
             assert!(body == data((part - 1) * PART, PART), "{target}");
             let third = part == STUCK && gate.1.load(Ordering::SeqCst);
             if stuck(part, gate) {
-                return hold(gate);
+                hold(gate);
+                // The second one has its answer long before this connection ends.
+                return thread::sleep(Duration::from_secs(1));
             }
             let third = if third { "-third" } else { "" };
             let etag = vec![("ETag".into(), format!("\"part-{part}{third}\""))];
@@ -146,6 +148,8 @@ pub(super) fn serve(
             if held {
                 // The connection takes what fits in its buffers.
                 hold(gate);
+                // The first answer counts, and this is not to be the first one.
+                thread::sleep(Duration::from_secs(1));
             }
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
             if socket.read_exact(&mut body).is_err() {
@@ -219,6 +223,7 @@ fn a_part_that_is_not_answered_goes_again() {
     let started = std::time::Instant::now();
     let output = server
         .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-part-size=8M"])
         .args(["file", "--to", "s3://bucket", "--as", "object"])
@@ -228,15 +233,30 @@ fn a_part_that_is_not_answered_goes_again() {
     assert!(output.status.success(), "{}", output_text(&output));
     assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
     assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
-    // What went again does not count twice.
+    // The part goes a third time only once the service has refused to complete the upload.
+    let text = output_text(&output);
+    let answers = |operation: &str| -> Vec<u64> {
+        events(&text)
+            .filter(|event| event["operation"] == operation)
+            .map(|event| event["status"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(answers("CompleteMultipartUpload"), [400, 200], "{text}");
+    assert_eq!(answers("UploadPart"), [200; PARTS + 1], "{text}");
+    // It does not count twice.
     let records = parsed_results(temp.path());
-    let size = (PARTS * PART) as u64;
-    assert!(
-        records
-            .iter()
-            .any(|r| r["bytes_copied"] == size || r["bytes"] == size),
-        "{records:?}"
-    );
+    let copied = |r: &serde_json::Value| r["bytes"].as_u64() == Some((PARTS * PART) as u64);
+    assert!(records.iter().any(copied), "{records:?}");
+}
+
+/// What the requests of a copy with `SYQ_S3_DIAGNOSTICS` did.
+fn events(text: &str) -> impl Iterator<Item = serde_json::Value> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap())
+        .and_then(|report| report["events"].as_array().cloned())
+        .into_iter()
+        .flatten()
 }
 
 /// A file is found by its path again for each request that sends it, also if
@@ -278,13 +298,7 @@ fn a_file_that_moved_does_not_go_again() {
     assert_eq!(output.status.code(), Some(23), "{text}");
     // It was found slow, and then the file was not found any more. If the others are done
     // by then, the slow one goes on.
-    let mut events = text
-        .lines()
-        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
-        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap())
-        .and_then(|report| report["events"].as_array().cloned())
-        .into_iter()
-        .flatten();
+    let mut events = events(&text);
     let slow = |event: serde_json::Value| {
         let phases = ["request_overdue", "request_late"];
         phases.iter().any(|phase| event["phase"] == *phase) && event["bytes"] == SLOW
