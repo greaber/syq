@@ -960,11 +960,12 @@ impl Engine {
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
         // Cancellation would leave an upload behind that nobody knows of.
+        let new = multipart::New::of(&self.options, &relay.key, relay.must_be_new)?;
         let create = self
             .client
             .create_multipart_upload()
             .bucket(&self.options.bucket)
-            .key(&relay.key)
+            .key(&new.key)
             .set_checksum_algorithm(
                 self.relay_checksums()
                     .is_sha256()
@@ -984,6 +985,7 @@ impl Engine {
             .context("start multipart upload")?
             .upload_id
             .context("S3 omitted the multipart upload ID")?;
+        let upload_id = new.id(&upload_id);
         // An upload that cannot be saved is copied all the same, and
         // aborted if the copy fails: no rerun would find it.
         let row = checkpoints.save_upload(
@@ -1030,7 +1032,7 @@ impl Engine {
             anyhow::ensure!(
                 aborted,
                 "the multipart upload {:?} that an earlier run left unfinished could not be aborted; let the copy abort it, or abort it with provider tools or a lifecycle rule, and rerun the command",
-                saved.upload_id
+                multipart::Place::of(&relay.key, &saved.upload_id).id
             );
             Ok(())
         };
@@ -1092,6 +1094,7 @@ impl Engine {
             || saved.part_size != part_size
             || saved.checksum != checksum_name(algorithm)
             || saved.attributes != attributes_hash(&headers)
+            || !multipart::fits(&self.options, &saved.upload_id, relay.must_be_new)
         {
             discard().await?;
             return Ok(None);
@@ -1099,6 +1102,8 @@ impl Engine {
         let listed = match self.uploaded_parts(&relay.key, &saved.upload_id).await? {
             Uploaded::Parts(listed) => listed,
             Uploaded::Gone => {
+                let (client, bucket) = (&self.client, &self.options.bucket);
+                multipart::remove_leftover(client, bucket, &relay.key, &saved.upload_id).await;
                 checkpoints.remove_upload(row);
                 return Ok(None);
             }
@@ -1150,6 +1155,7 @@ impl Engine {
     /// that may succeed later fails the copy and leaves the upload as it
     /// is, for a rerun.
     async fn uploaded_parts(&self, key: &str, upload_id: &str) -> Result<Uploaded> {
+        let place = multipart::Place::of(key, upload_id);
         let mut parts = HashMap::new();
         let mut marker: Option<String> = None;
         loop {
@@ -1159,8 +1165,8 @@ impl Engine {
                 .client
                 .list_parts()
                 .bucket(&self.options.bucket)
-                .key(key)
-                .upload_id(upload_id)
+                .key(&*place.key)
+                .upload_id(place.id)
                 .set_part_number_marker(marker.clone())
                 .send();
             let output = match slot.run(list).await {
@@ -1409,23 +1415,31 @@ impl Engine {
         completed.sort_by_key(|part| part.part_number());
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
-        let complete = self
-            .client
-            .complete_multipart_upload()
-            .bucket(&self.options.bucket)
-            .key(&relay.key)
-            .set_upload_id(upload.as_ref().map(|(id, _)| id.clone()))
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(completed))
-                    .build(),
-            )
-            .set_if_none_match(relay.must_be_new.then(|| "*".into()))
-            .customize()
-            .config_override(client::long_response_timeouts())
-            .send();
-        slot.run(complete).await.map(drop).map_err(|error| Stopped {
-            transient: retryable(&error),
+        let (id, _) = upload.as_ref().context("a completed upload has begun")?;
+        let complete = multipart::complete(
+            &self.client,
+            &self.options.bucket,
+            &relay.key,
+            id,
+            completed,
+            relay.must_be_new,
+        );
+        let result = slot.run(complete).await;
+        // The request below takes another, and there may be no more.
+        drop(slot);
+        let Err(error) = result else {
+            return Ok(());
+        };
+        // One with a temporary name may be complete, but not have got its own.
+        let temporary = multipart::Place::of(&relay.key, id).is_temporary();
+        let ended = temporary
+            && retryable(&error)
+            && matches!(
+                self.uploaded_parts(&relay.key, id).await,
+                Ok(Uploaded::Gone)
+            );
+        Err(Stopped {
+            transient: !ended && retryable(&error),
             error: client::request_error("S3 CompleteMultipartUpload", error)
                 .context("complete multipart upload"),
         })
@@ -1525,6 +1539,7 @@ impl Engine {
         let mut upload = part.upload.clone();
         let upload_id = upload.wait_for(Option::is_some).await;
         let upload_id = upload_id.map_err(anyhow::Error::from)?.clone().unwrap();
+        let place = &multipart::Place::of(&relay.key, &upload_id);
         // Under a limit for the requests to both services, writes that wait for
         // their part could take every place, and the reads would never get one.
         // An MD5 of the part has to go first.
@@ -1548,7 +1563,7 @@ impl Engine {
             .send(md5, |content_md5| {
                 let body;
                 (body, sent) = contents.body();
-                let (checksum, upload_id) = (checksum.as_deref(), &upload_id);
+                let checksum = checksum.as_deref();
                 // A service closes a connection on which nothing comes for a
                 // while, as when the source is stuck. That costs one attempt.
                 let wait_for_all = std::mem::replace(&mut wait_for_all, true);
@@ -1562,8 +1577,8 @@ impl Engine {
                         .client
                         .upload_part()
                         .bucket(&self.options.bucket)
-                        .key(&relay.key)
-                        .upload_id(&**upload_id)
+                        .key(&*place.key)
+                        .upload_id(place.id)
                         .part_number(number)
                         .body(ByteStream::new(body))
                         .content_length(part.length as i64)
