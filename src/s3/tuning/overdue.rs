@@ -43,7 +43,8 @@ use tokio::{
     time::Instant,
 };
 
-/// The shortest request to follow. Others end before there is much to see.
+/// The shortest request to follow, unless it is a part. Others end before there is much to
+/// see, but a part can wait long for its answer, however short it is.
 pub(super) const LONG: u64 = 4 << 20;
 /// What counts as a round trip before the endpoint has answered.
 const UNKNOWN_ROUND: Duration = Duration::from_millis(100);
@@ -347,7 +348,8 @@ impl Overdue {
     }
     /// The long uploads in flight: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
-        self.moving.iter().map(|moving| (moving.sent, moving.size))
+        let long = self.moving.iter().filter(|moving| moving.size >= LONG);
+        long.map(|moving| (moving.sent, moving.size))
     }
     /// The attempt `moving` starts.
     fn starts(&mut self, moving: Arc<Moving>) {
@@ -365,10 +367,13 @@ impl Overdue {
         self.moved += moving.progress().bytes;
         if let Some(speed) = speed {
             self.done += moving.size;
-            if self.speeds.len() == 32 {
-                self.speeds.pop_front();
+            // A short one ends before its connection is up to speed.
+            if moving.size >= LONG {
+                if self.speeds.len() == 32 {
+                    self.speeds.pop_front();
+                }
+                self.speeds.push_back(speed);
             }
-            self.speeds.push_back(speed);
             if let Some(taken) = moving.progress().taken {
                 if self.waits.len() == 32 {
                     self.waits.pop_front();
@@ -618,7 +623,8 @@ impl Permit {
     fn attempt(&self, size: u64, part: bool) -> Attempt {
         let budget = &self.turn.budget;
         let mut state = budget.state.lock().unwrap();
-        if size < LONG || budget.job.get().is_none() || state.control.is_none() {
+        let follow = part || size >= LONG;
+        if !follow || budget.job.get().is_none() || state.control.is_none() {
             return Attempt(None);
         }
         let (spent, sent) = {

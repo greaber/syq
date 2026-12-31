@@ -527,10 +527,12 @@ async fn the_last_slow_upload_does_not_wait_until_the_others_are_answered() {
 #[tokio::test(start_paused = true)]
 async fn a_part_that_is_not_answered_has_a_second_try() {
     let run = |part: bool, vain: u64, waited: f64| async move {
-        let mut copy = Fixture::new(16, 100_000 * MIB);
-        for i in 0..16 {
+        let mut copy = Fixture::new(17, 100_000 * MIB);
+        // The last part of a file can be short. While it is in flight, the others are the last
+        // ones all the same.
+        for (i, size) in [8; 16].into_iter().chain([1]).enumerate() {
             let permit = copy.budget.acquire().await;
-            let attempt = permit.attempt(8 * MIB, part && i == 0);
+            let attempt = permit.attempt(size * MIB, part && i % 16 == 0);
             let speed = 20 * MIB;
             copy.requests.push(Request {
                 permit,
@@ -545,19 +547,19 @@ async fn a_part_that_is_not_answered_has_a_second_try() {
         }
         // The others have their answers after 0.2 s.
         copy.run(0.2).await;
-        for request in copy.requests.drain(1..) {
+        for request in copy.requests.drain(1..16) {
             request.attempt.succeeded();
         }
-        copy.left.store(8 * MIB, Relaxed);
+        copy.left.store(9 * MIB, Relaxed);
         copy.run(waited - 0.2).await;
         copy.last()
     };
-    assert_eq!(run(true, 0, 1.0).await, [0]);
-    // It is not late yet.
-    assert!(run(true, 0, 0.4).await.is_empty());
+    assert_eq!(run(true, 0, 1.0).await, [0, 1]);
+    // The long one is not late yet. The other has waited since long before.
+    assert_eq!(run(true, 0, 0.4).await, [1]);
     assert!(run(false, 0, 5.0).await.is_empty());
-    // An eighth of what the others sent is not enough for another 8 MiB.
-    assert!(run(true, 8 * MIB, 5.0).await.is_empty());
+    // An eighth of what the others sent is not enough for another 8 MiB, but for 1 MiB.
+    assert_eq!(run(true, 8 * MIB, 5.0).await, [1]);
 }
 
 /// One of both tries of an upload is in vain.
