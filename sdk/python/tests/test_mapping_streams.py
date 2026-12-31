@@ -923,6 +923,7 @@ for i in range(12):
         import urllib.parse
         objects = {}
         late = set()
+        early = threading.Event()
         class Storage(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -946,6 +947,9 @@ for i in range(12):
                 found = sum(key.startswith(prefix) for key in objects)
                 self.answer(200, f"<ListBucketResult><KeyCount>{found}</KeyCount><IsTruncated>false"
                                  f"</IsTruncated></ListBucketResult>".encode())
+                # Right after syq has found the directory empty.
+                if early.is_set():
+                    objects.update({key: b"theirs" for key in late})
 
             def do_PUT(self):
                 data = self.rfile.read(int(self.headers["Content-Length"]))
@@ -971,17 +975,24 @@ for i in range(12):
                 callbacks = [syq.MappingEntry(syq.StreamSource(lambda out: out.write(b"ours")), name)
                              for name in ("first", "second")]
                 mixed = [syq.MappingEntry("file", "ordinary"), *callbacks]
-                for entries in (callbacks, mixed):
+                # The paths of a mixed mapping look at the directory again, and refuse
+                # all of it then.
+                cases = [(entries, moment, policy)
+                         for entries, moment in ((callbacks, "early"), (callbacks, "late"), (mixed, "late"))
+                         for policy in (None, "keep", "error", "error-if-different")]
+                for entries, moment, policy in cases:
                     names = {f"/bucket/new/{entry.dst}" for entry in entries}
+                    (early.set if moment == "early" else early.clear)()
                     for appears in (set(), names, {"/bucket/new/first"}):
-                        with self.subTest(entries=len(entries), appears=appears):
+                        with self.subTest(entries=len(entries), moment=moment, policy=policy, appears=appears):
                             objects.clear()
                             late.clear()
                             late.update(appears)
                             result = client.cp(mapping=entries, cwd=source, to="s3://bucket", into_new="new",
                                                s3_endpoint=f"http://127.0.0.1:{server.server_port}",
-                                               s3_region="fixture", s3_retries=0, check=False)
-                            self.assertEqual(result.errors, len(appears))
+                                               s3_region="fixture", s3_retries=0, check=False, if_exists=policy)
+                            self.assertEqual((result.errors, result.files_transferred),
+                                             (len(appears), len(names) - len(appears)))
                             self.assertEqual(objects, {name: b"theirs" if name in appears else b"ours"
                                                        for name in names})
             finally:

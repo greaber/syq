@@ -603,6 +603,10 @@ pub(crate) fn source_key(path: &[u8], base: Option<&[u8]>) -> Result<String> {
 
 async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
     use crate::cli::Existence;
+    // Only the write may find what someone else has put there since.
+    if plan.session.container_is_new.load(Relaxed) {
+        return Ok(());
+    }
     let existence = plan.placement.existence;
     let report = &plan.controls.report;
     let policy = report.only_new || report.only_existing;
@@ -655,6 +659,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
         {
             bail!("S3 destination existence condition failed");
         }
+        if existence == Existence::New {
+            return Ok(());
+        }
         if policy {
             let final_present = if container {
                 let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
@@ -676,12 +683,7 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
             bail!("S3 destination is a prefix, not an object");
         }
     }
-    // A successfully checked new container has no children. Conditional
-    // publication protects against a child appearing after that inspection.
-    if container
-        && !policy
-        && (plan.controls.metadata.skip_newer || (reject_existing && existence != Existence::New))
-    {
+    if container && !policy && (plan.controls.metadata.skip_newer || reject_existing) {
         let head = client::head_output(client, &plan.options.bucket, &plan.key, None);
         let head = window.request(head).await;
         final_head = if plan.controls.metadata.skip_newer {
@@ -718,7 +720,9 @@ async fn check_placement(client: &Client, plan: &Plan<'_>) -> Result<()> {
 /// `--if-exists=error-if-different` compares an existing object with the
 /// uploaded parts after the stream's bytes are gone, so keep a digest of each.
 fn comparison_digest(plan: &Plan<'_>, data: &[u8]) -> Option<String> {
-    (plan.controls.metadata.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)).then(|| {
+    let policy = plan.controls.metadata.if_exists;
+    let compares = policy == Some(crate::cli::IfExists::ErrorIfDifferent) && !is_new(plan);
+    compares.then(|| {
         crate::hashing::Digest::hash_bytes(crate::hashing::HashAlgorithm::Blake3, data).value
     })
 }
