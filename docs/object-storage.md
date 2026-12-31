@@ -377,7 +377,9 @@ with one HEAD request for the bucket itself.
   some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
-  service's consistency allows, but not a whole prefix.
+  service's consistency allows, but not a whole prefix. Google Cloud Storage
+  replaces existing objects even if told not to, so syq refuses these options
+  there, as well as `--if-exists=error` and `error-if-different`.
   `--if-exists=update-if-older` compares stored file times, falling back to S3
   Last-Modified, which is the upload time rather than the file's age.
   `--in-place` is unsupported.

@@ -711,6 +711,11 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
+        let kept = args.ignore_existing.then_some(crate::cli::IfExists::Keep);
+        options.ensure_replaces_nothing(
+            kept.or(args.copy_policy.if_exists),
+            args.native.target_existence,
+        )?;
         anyhow::ensure!(
             authorization.is_none()
                 || args.storage.signing.is_some()
