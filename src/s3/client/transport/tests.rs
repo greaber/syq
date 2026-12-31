@@ -570,6 +570,7 @@ fn a_machine_without_a_suitable_address_is_told_apart() {
     use std::net::{IpAddr, Ipv4Addr};
     assert!(ports::reaches([IpAddr::from(Ipv4Addr::LOCALHOST)]));
     assert!(!ports::reaches([]));
-    // A broadcast address needs a permission, so this fails on every machine.
+    // On Linux, a broadcast address needs a permission.
+    #[cfg(target_os = "linux")]
     assert!(!ports::reaches([IpAddr::from(Ipv4Addr::BROADCAST)]));
 }
