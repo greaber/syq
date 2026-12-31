@@ -83,6 +83,7 @@ impl std::str::FromStr for Header {
                 | "range"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-none-match"
                 | "content-md5"
                 | "x-amz-content-sha256"
                 | "x-amz-date"
@@ -96,6 +97,24 @@ impl std::str::FromStr for Header {
         }
         Ok(Self(name.to_owned(), value.to_owned()))
     }
+}
+
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    // Tests can have their server pass for one of a certain service.
+    #[cfg(debug_assertions)]
+    if let Ok(known) = std::env::var("SYQ_TEST_S3_KNOWN_AS") {
+        if let Some(host) = known.strip_prefix(endpoint) {
+            return host.strip_prefix('=').map(str::to_owned);
+        }
+    }
+    let endpoint = url::Url::parse(endpoint).ok()?;
+    let host = endpoint.host_str()?;
+    Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+}
+
+/// Whether `endpoint` is that of Cloudflare R2.
+fn is_cloudflare(endpoint: &str) -> bool {
+    endpoint_host(endpoint).is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -425,9 +444,7 @@ impl Options {
     }
 
     fn endpoint_host(&self) -> Option<String> {
-        let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-        let host = endpoint.host_str()?;
-        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+        endpoint_host(self.endpoint.as_deref()?)
     }
 
     pub fn is_tigris(&self) -> bool {
@@ -448,6 +465,10 @@ impl Options {
     pub fn is_google(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".googleapis.com"))
+    }
+
+    pub fn is_cloudflare(&self) -> bool {
+        self.endpoint.as_deref().is_some_and(is_cloudflare)
     }
 
     /// Refuse a copy to Google Cloud Storage that must not replace objects. The

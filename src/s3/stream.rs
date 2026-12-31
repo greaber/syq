@@ -1231,13 +1231,7 @@ fn metadata_update_flags(plan: &Plan<'_>) -> u8 {
 }
 
 fn metadata_copy_limit(plan: &Plan<'_>) -> u64 {
-    if plan.options.automatic_part_size {
-        super::metadata_copy::SINGLE_LIMIT
-    } else {
-        plan.options
-            .part_size
-            .min(super::metadata_copy::SINGLE_LIMIT)
-    }
+    super::metadata_copy::single_limit(&plan.options, plan.options.part_size)
 }
 
 fn metadata_update_fields(
