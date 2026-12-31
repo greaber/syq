@@ -207,9 +207,11 @@ async fn a_copy_that_stands_still_says_so_once_and_again_after_it_went_on() {
 /// Requests may take long, and copies inside the service even more.
 #[tokio::test(start_paused = true)]
 async fn a_short_failure_after_a_quiet_minute_is_no_stall() {
-    let copy = Copy::new(|request, at| match (request.method(), at) {
-        ("PUT", _) => Reply::After(100),
-        (_, 70..72) => Reply::Error(libc::ECONNRESET),
+    // Only once, since the pauses between more failures can add up to a stall.
+    let failed = AtomicBool::new(false);
+    let copy = Copy::new(move |request, _| match request.method() {
+        "PUT" => Reply::After(100),
+        _ if !failed.swap(true, Relaxed) => Reply::Error(libc::ECONNRESET),
         _ => Reply::Status(200),
     });
     let put = copy.client.put_object().bucket("bucket").key("key");
@@ -448,6 +450,17 @@ fn each_moment_of_a_stall_counts_once() {
 
 pub(in crate::s3) fn is_watched() -> bool {
     WATCHED.load(Relaxed)
+}
+
+/// Only copies to or from object storage measure it.
+#[test]
+fn results_and_statistics_tell_of_stalls() {
+    assert_eq!((stalled_ms(), stalled_line()), (None, None));
+    WATCHED.store(true, Relaxed);
+    assert_eq!((stalled_ms(), stalled_line()), (Some(0), None));
+    STALLED_MS.store(40_600, Relaxed);
+    assert_eq!(stalled_ms(), Some(40_600));
+    assert_eq!(stalled_line().unwrap(), "stalled: 41 s");
 }
 
 #[test]

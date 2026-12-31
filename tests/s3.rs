@@ -5117,7 +5117,11 @@ fn s3_transfer_timing_excludes_delayed_pruning() {
     assert!(total >= transfer + 2000, "{terminal}");
     let progress: Vec<_> = records.iter().filter(|r| r["type"] == "progress").collect();
     let (final_progress, live_progress) = progress.split_last().unwrap();
-    assert_eq!(final_progress["timings"], terminal["timings"]);
+    // Only the final record tells for how long the copy was stalled, also if it was not.
+    let mut timings = terminal["timings"].clone();
+    let stalled = timings.as_object_mut().unwrap().remove("stalled_ms");
+    assert_eq!(stalled, Some(0.into()));
+    assert_eq!(final_progress["timings"], timings);
     let during_prune: Vec<_> = live_progress
         .iter()
         .filter(|r| {

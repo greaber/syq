@@ -140,7 +140,8 @@ def _timings(record: dict[str, Any]) -> Timings:
     return Timings(
         total_ms=_integer(value, "total_ms"),
         **{key: _optional_integer(value, key) for key in (
-            "setup_ms", "planning_ms", "transfer_ms", "finalization_ms", "helper_install_ms"
+            "setup_ms", "planning_ms", "transfer_ms", "finalization_ms", "helper_install_ms",
+            "stalled_ms",
         )},
     )
 
