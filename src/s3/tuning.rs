@@ -502,8 +502,9 @@ impl Tuning {
     pub fn service_clock(&self) -> i64 {
         self.control.clock.load(Relaxed)
     }
-    /// Whether an object keeps its Last-Modified time when only its metadata is
-    /// replaced, so that listings don't show that. Google Cloud Storage does so.
+    /// Whether an object can keep its Last-Modified time when only its metadata is
+    /// replaced, so that listings don't show that. Google Cloud Storage does so,
+    /// unless the request names the version ([`super::metadata_copy`]).
     pub fn hides_new_metadata(&self) -> bool {
         self.control.google.load(Relaxed)
     }

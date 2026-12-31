@@ -44,12 +44,6 @@ pub(super) fn single_limit(options: &super::Options, part_size: u64) -> u64 {
     }
 }
 
-/// Whether `etag` is an MD5 digest, as that of an object uploaded at once.
-fn is_md5(etag: &str) -> bool {
-    let etag = etag.trim_matches('"');
-    etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub(super) struct Desired {
     pub head: HeadObjectOutput,
     /// None keeps destination tags; Some(empty) removes them all.
@@ -254,7 +248,7 @@ impl Prepared {
     /// refuses any but an MD5 digest there. But it copies the version of an object
     /// that a request names, and no other.
     pub(super) fn needs_version(&self, options: &super::Options) -> bool {
-        options.is_google() && !is_md5(&self.etag)
+        options.is_google() && !super::seen::can_be_md5(&self.etag)
     }
 
     /// Name the version of the source, `key` in `bucket`, if the request does not. The
@@ -586,18 +580,6 @@ mod tests {
         let update =
             super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[]).unwrap();
         assert_eq!(update.headers["x-amz-copy-source"], "my-bucket/a%2Fb");
-    }
-
-    #[test]
-    fn only_an_object_uploaded_at_once_has_an_md5_etag() {
-        for (etag, expected) in [
-            ("\"398533d48111e9f664b1f64cb10c4b63\"", true),
-            ("\"5534f1b09fbb75c5390fdccfe0391d5e-2\"", false),
-            ("\"-CPKMieGe/pgDEAE=\"", false),
-            ("\"\"", false),
-        ] {
-            assert_eq!(super::is_md5(etag), expected, "{etag}");
-        }
     }
 
     #[test]

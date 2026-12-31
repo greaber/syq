@@ -419,10 +419,12 @@ selecting `user-metadata` or `tags` also removes destination-only keys.
 Updating anything but tags rewrites the object within S3: it gets a new
 Last-Modified time, and a new version in a versioned bucket. On Google Cloud
 Storage, only an object that was uploaded in parts or composed of others gets
-them. For the rest, the old metadata is gone. The object keeps its storage class
-and encryption settings unless `--s3-header` or `--s3-write-header` overrides
-them, but loses its ACLs, Object Lock settings, and custom KMS encryption
-contexts.
+them. For the rest, the old metadata is gone. In a versioned bucket there, such
+an update can also bring back the contents of an object that someone else
+replaces at that moment. Theirs stay as an older version. The object keeps its
+storage class and encryption settings unless `--s3-header` or
+`--s3-write-header` overrides them, but loses its ACLs, Object Lock settings,
+and custom KMS encryption contexts.
 
 New uploads and bucket copies use the provider's storage and encryption
 defaults unless overridden with `--s3-write-header` or, for bucket copies,
