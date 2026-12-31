@@ -513,10 +513,16 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
     #[derive(PartialEq, Eq)]
     enum Spare {
         None,
+        Cold,
         Ready,
         ClosesAfterRequest,
     }
-    for spare in [Spare::None, Spare::Ready, Spare::ClosesAfterRequest] {
+    for spare in [
+        Spare::None,
+        Spare::Cold,
+        Spare::Ready,
+        Spare::ClosesAfterRequest,
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let client = http_client_for(Default::default(), None, false);
@@ -547,6 +553,15 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
             };
             idle.write_all(answer).await.unwrap();
             read_header.notified().await;
+            if spare == Spare::Cold {
+                // A short directory reply left the second connection idle,
+                // but it has not yet carried a full page.
+                assert!(prepared.lock().unwrap().is_empty());
+                current.write_all(END.as_bytes()).await.unwrap();
+                read(&mut idle, "?list-type=2&continuation-token=B").await;
+                idle.write_all(EMPTY).await.unwrap();
+                return;
+            }
             assert_eq!(*prepared.lock().unwrap(), [true]);
             if spare != Spare::None {
                 // Do not finish A until the service actually receives B.
@@ -609,10 +624,13 @@ async fn an_http1_listing_can_start_the_next_page_on_an_idle_connection() {
                 next.unwrap();
             }
         };
+        let walk = super::FULL_PROBE.scope(spare != Spare::Cold, walk);
         tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wire, walk) })
             .await
             .expect("listing did not finish");
-        let expected: &[bool] = if spare == Spare::None {
+        let expected: &[bool] = if spare == Spare::Cold {
+            &[false]
+        } else if spare == Spare::None {
             &[true, false]
         } else {
             &[true]

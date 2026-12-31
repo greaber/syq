@@ -1832,6 +1832,8 @@ pub(super) async fn list_limited(
     /// Notes refusals of requests that an exact-prefix IAM policy may deny.
     struct Checked<'a> {
         continuations: Option<continuations::Continuations<'a>>,
+        /// A second request for the root transferred a full page of objects.
+        full_probe: AtomicBool,
         inner: &'a listing::S3,
         root: &'a str,
         discovery_denied: AtomicBool,
@@ -1917,10 +1919,11 @@ pub(super) async fn list_limited(
                 if let Some((stream, token)) = self.continuations.as_ref().zip(token) {
                     if prefix == self.root && !delimiter && start_after.is_none() {
                         let (source, root) = (self.inner, self.root);
-                        return stream
-                            .page(token, |next| async move {
-                                source.page(root, false, Some(&next), None).await
-                            })
+                        let page = stream.page(token, |next| async move {
+                            source.page(root, false, Some(&next), None).await
+                        });
+                        return transport::FULL_PROBE
+                            .scope(self.full_probe.load(Relaxed), page)
                             .await;
                     }
                 }
@@ -1946,6 +1949,11 @@ pub(super) async fn list_limited(
                 }
                 if !delimiter {
                     self.note(&page, prefix, first);
+                } else if prefix == self.root && page.entries.len() >= engine::split::PAGE {
+                    // A short reply naming only directories can leave the
+                    // idle connection several round trips behind the one
+                    // already sending full pages.
+                    self.full_probe.store(true, Relaxed);
                 }
                 Ok(page)
             })
@@ -1975,6 +1983,7 @@ pub(super) async fn list_limited(
         && !beside;
     let mut store = Checked {
         continuations: None,
+        full_probe: AtomicBool::new(false),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),

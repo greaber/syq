@@ -111,11 +111,14 @@ while the current one is still arriving. This requires two slots for the
 undivided scan of the prefix.
 
 For a direct download, syq can use a spare stream on the same HTTP/2
-connection or an idle HTTP/1.1 connection to the service. It won't open
-a connection just to ask early. With a storage helper, syq can share the
-connection to the helper even when the service uses HTTP/1.1,
-unless a link on either side has a bandwidth limit. If the listing stops,
-one request may go unused. Syq waits until it needs the page before retrying.
+connection. It can also use an idle HTTP/1.1 connection if the parallel
+check for subdirectories returned a full page of objects. It won't open a
+connection just to ask early.
+
+With a storage helper, syq can share the connection to the helper even
+when the service uses HTTP/1.1, unless a link on either side has a bandwidth
+limit. On either route, one request may go unused if the listing stops.
+Syq waits until it needs the page before retrying.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object

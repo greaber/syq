@@ -248,7 +248,7 @@ impl Transport {
         if continuations::previewing() {
             let ready = match &turn {
                 Some(turn) => turn.has_stream(),
-                None => pool == Pool::Usual && continuations::listing(&request),
+                None => pool == Pool::Usual && on_spare(&request),
             };
             if !ready {
                 return HttpConnectorFuture::new(std::future::pending());
@@ -263,6 +263,17 @@ impl Transport {
     }
 }
 
+tokio::task_local! {
+    /// The parallel directory lookup returned a full page of objects.
+    pub(super) static FULL_PROBE: bool;
+}
+
+fn on_spare(request: &http::Request<SdkBody>) -> bool {
+    // Both dispatch and response handling must agree on which requests
+    // can use the idle pool while the earlier page is still in flight.
+    FULL_PROBE.try_with(|full| *full).unwrap_or(false) && continuations::listing(request)
+}
+
 fn http1(
     pool: &legacy::Client<Connect, SdkBody>,
     mut request: http::Request<SdkBody>,
@@ -273,7 +284,7 @@ fn http1(
         let connection = connection.clone();
         capture.set_connection_retriever(move || metadata(&connection));
     }
-    let listing = continuations::interested() && continuations::listing(&request);
+    let listing = continuations::interested() && on_spare(&request);
     let mut response = pool.request(request);
     HttpConnectorFuture::new(async move {
         let follow = listing.then(Instant::now);
