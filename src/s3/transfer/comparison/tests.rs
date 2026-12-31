@@ -240,3 +240,25 @@ async fn as_many_objects_are_read_as_their_parts_allow() {
         assert!((least..=most).contains(&peak), "{peak} of {objects}");
     }
 }
+
+/// A comparison connects as a copy does, but only a copy says that it stands still.
+#[tokio::test]
+async fn only_a_copy_is_watched() {
+    use crate::s3::stall::tests::is_watched;
+    let words = [
+        "cp",
+        "--from=s3://bucket",
+        "object",
+        "--as=copy",
+        "--s3-endpoint=http://127.0.0.1:1",
+        "--s3-region=us-east-1",
+        "--quiet",
+    ];
+    let args = Args::parse_args(&words.map(Into::into)).unwrap();
+    let compares = Reader::connect(args.clone(), HashAlgorithm::Blake3, false);
+    compares.await.unwrap();
+    assert!(!is_watched());
+    let progress = Progress::new(false, false, None);
+    Engine::new(Arc::new(args), progress).await.unwrap();
+    assert!(is_watched());
+}

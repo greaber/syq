@@ -60,6 +60,7 @@ impl Session {
         connections: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
+        super::stall::watch(controls.quiet());
         let cancellation = Arc::new(super::cancel::Cancellation::default());
         let streams = streams.min(controls.s3_objects);
         options.short_of_memory = window::short_of_memory(streams);
@@ -1152,6 +1153,7 @@ async fn accept_existing(
             }
             if let Some(error) = retry_error {
                 if attempt < plan.options.retries {
+                    drop(input);
                     request.back_off(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                     continue;
@@ -1711,6 +1713,7 @@ async fn read_part(
         if attempt == plan.options.retries {
             bail!("S3 range was interrupted or truncated");
         }
+        drop(response);
         request.back_off(super::retry::delay(attempt, false)).await;
     }
     unreachable!()

@@ -158,6 +158,11 @@ impl Cancellation {
         body_idle_timeout: Option<Duration>,
         send: impl FnOnce(HttpRequest) -> HttpConnectorFuture,
     ) -> HttpConnectorFuture {
+        let get = request.method() == "GET";
+        // Look closer only once any request has failed.
+        let again = super::stall::any_failed()
+            && (super::tuning::is_sent_again() || sdk_sends_again(&request));
+        let again = again.then(super::stall::again);
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
         let mut stop: Stop = Box::pin(self.clone().stopped(grace(under_way)));
@@ -181,6 +186,7 @@ impl Cancellation {
                 _ = &mut stop => Err(ConnectorError::other(interrupted().into(), None)),
                 result = request => {
                     let mut response = result?;
+                    let brings_data = get && response.status().is_success();
                     let body = std::mem::replace(response.body_mut(), aws_smithy_types::body::SdkBody::empty());
                     *response.body_mut() = aws_smithy_types::body::SdkBody::from_body_1_x(ResponseBody {
                         body,
@@ -188,6 +194,8 @@ impl Cancellation {
                         idle_timeout: body_idle_timeout,
                         deadline: None,
                         armed: false,
+                        brings_data,
+                        _again: again.filter(|_| brings_data),
                     });
                     Ok(response)
                 },
@@ -195,6 +203,12 @@ impl Cancellation {
             }
         })
     }
+}
+
+/// The SDK numbers the attempts at a request, unless syq retries it.
+fn sdk_sends_again(request: &HttpRequest) -> bool {
+    let attempt = request.headers().get("amz-sdk-request");
+    attempt.is_some_and(|text| !text.contains("attempt=1;"))
 }
 
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
@@ -279,6 +293,18 @@ struct ResponseBody {
     idle_timeout: Option<Duration>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     armed: bool,
+    /// Whether what comes is what the request was for, and not an error or nothing.
+    brings_data: bool,
+    /// Until then, one that failed before.
+    _again: Option<super::stall::Again>,
+}
+impl ResponseBody {
+    fn progresses(&mut self) {
+        if self.brings_data {
+            super::stall::progress();
+            self._again = None;
+        }
+    }
 }
 impl http_body::Body for ResponseBody {
     type Data = bytes::Bytes;
@@ -301,12 +327,22 @@ impl http_body::Body for ResponseBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if frame.data_ref().is_none_or(|data| !data.is_empty()) {
                     self.armed = false;
+                    self.progresses();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(other) => {
+            Poll::Ready(None) => {
                 self.armed = false;
-                Poll::Ready(other)
+                self.progresses();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                self.armed = false;
+                let failure = super::stall::Failure::new(None, error.as_ref());
+                self._again = None;
+                super::stall::failed(failure);
+                super::diagnostics::no_data(failure);
+                Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
                 if let Some(limit) = self.idle_timeout {
@@ -326,6 +362,7 @@ impl http_body::Body for ResponseBody {
                     };
                     if deadline.as_mut().poll(cx).is_ready() {
                         this.armed = false;
+                        super::client::body_stalled();
                         return Poll::Ready(Some(Err(stalled(limit).into())));
                     }
                 }

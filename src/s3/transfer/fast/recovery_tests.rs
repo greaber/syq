@@ -1584,3 +1584,67 @@ fn a_comparison_keeps_to_a_bandwidth_limit() {
         );
     }
 }
+
+/// A download of four bytes with the retries of a copy.
+async fn get(copy: &crate::s3::stall::tests::Copy, retries: u32) -> Result<String> {
+    let mut engine = super::buffer_tests::planning_engine(&[]);
+    engine.client = copy.client.clone();
+    engine.options.retries = retries;
+    let object = Object {
+        key: "key".into(),
+        size: 4,
+        etag: "\"x\"".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    let engine = Arc::new(engine);
+    engine.remote_hash_as(&object, HashAlgorithm::Blake3).await
+}
+
+async fn stands_still(reply: crate::s3::stall::tests::Reply, at: u64, error: &str) {
+    let copy = crate::s3::stall::tests::Copy::new(move |_, _| reply);
+    tokio::select! {
+        result = get(&copy, 100) => panic!("{result:?}"),
+        () = copy.said.until(at + 5) => {}
+    }
+    let (second, message) = copy.said.once();
+    assert!((at - 1..=at + 2).contains(&second), "{second} {message}");
+    let end = format!("1 failed and is being tried again. Last error: {error}");
+    assert!(message.ends_with(&end), "{message}");
+}
+
+/// The headers of an answer are not what a download is for.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_breaks_after_its_headers_stands_still() {
+    let reply = crate::s3::stall::tests::Reply::Breaks;
+    stands_still(reply, 10, "a connection was lost").await;
+}
+
+/// It takes a minute until syq gives the first attempt up.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_hangs_after_its_headers_stands_still() {
+    let reply = crate::s3::stall::tests::Reply::Silent;
+    stands_still(reply, 70, "there was no connection or no answer in time").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_without_an_answer_stands_still() {
+    let reply = crate::s3::stall::tests::Reply::Never;
+    stands_still(reply, 70, "there was no connection or no answer in time").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_that_went_again_leaves_nothing_behind() {
+    use crate::s3::stall::tests::{Copy, Reply};
+    let copy = Copy::new(|request, at| match (request.method(), at) {
+        ("GET", 0) => Reply::Breaks,
+        ("GET", _) => Reply::After(1),
+        _ => Reply::After(50),
+    });
+    get(&copy, 10).await.unwrap();
+    // This one needs long for its answer.
+    assert!(copy.head().await);
+    assert_eq!(copy.said.all(), []);
+}
