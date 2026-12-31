@@ -5,9 +5,10 @@
 //!
 //! - Each request that failed counts while it waits to be sent again, and then until its
 //!   answer begins to arrive. What syq does in between, such as to keep to a bandwidth
-//!   limit or to get a signature, is no stall. If there has been one all the time for [`FAILING`], and no
-//!   request succeeded and no data came, the copy stands still. The first four backoffs
-//!   of a request take three seconds at most, so a hiccup is over by then.
+//!   limit or to get a signature, is no stall. If there has been one all the time for
+//!   [`FAILING`], and no request succeeded and no data came, the copy stands still. The
+//!   first four backoffs of a request take three seconds at most, so a hiccup is over by
+//!   then.
 //! - If nothing fails, only uploads can wait for long, as they have no time limit. The
 //!   requests that `tuning::overdue` follows know when a connection last took a piece of
 //!   theirs.
@@ -41,9 +42,9 @@ static PROGRESS: AtomicBool = AtomicBool::new(false);
 static ANY_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Failure>> = Mutex::new(None);
 static AGAIN: AtomicUsize = AtomicUsize::new(0);
-static SIGNING: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 static STALLED_MS: AtomicU64 = AtomicU64::new(0);
+static WATCHED: AtomicBool = AtomicBool::new(false);
 
 /// A request succeeded or has its final answer, or data came.
 pub(super) fn progress() {
@@ -60,11 +61,8 @@ pub(super) fn failed(failure: Failure) {
 pub(super) fn any_failed() -> bool {
     ANY_FAILED.load(Relaxed)
 }
-/// So many uploads have waited for [`UNANSWERED`].
-pub(super) fn unanswered(uploads: usize) {
-    UPLOADS.store(uploads, Relaxed);
-}
-/// For how long the copy has stood still in all.
+/// For how long in all requests kept failing, and none succeeded. If uploads have no answer,
+/// it may also be that a slow connection still sends them, so that is not in it.
 pub(super) fn stalled() -> Duration {
     Duration::from_millis(STALLED_MS.load(Relaxed))
 }
@@ -86,20 +84,31 @@ impl Drop for Counts {
 impl Storable for Counts {
     type Storer = StoreReplace<Self>;
 }
-/// For a request that failed, while it waits to be sent again or for its answer after that.
-pub(super) fn again() -> Counts {
+/// A request that failed, while it waits to be sent again or for its answer after that.
+pub(super) type Again = Counts;
+pub(super) fn again() -> Again {
     ANY_FAILED.store(true, Relaxed);
     Counts::on(&AGAIN)
 }
-/// For a request that another machine has to sign first.
-pub(super) fn signing() -> Counts {
-    Counts::on(&SIGNING)
+/// An upload that has waited for [`UNANSWERED`].
+pub(super) type Unanswered = Counts;
+pub(super) fn unanswered() -> Unanswered {
+    Counts::on(&UPLOADS)
 }
+
+/// Syq itself ended an attempt, to send the request again or because another one will do.
+#[derive(Debug)]
+pub(super) struct GivenUp(pub &'static str);
+impl std::fmt::Display for GivenUp {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl Error for GivenUp {}
 
 /// Look after the copy that is about to begin, until this process ends. If it is to be
 /// `quiet`, only diagnostics hear of a stall.
 pub(super) fn watch(quiet: bool) {
-    static WATCHED: AtomicBool = AtomicBool::new(false);
     if !WATCHED.swap(true, Relaxed) {
         let tells = !quiet || crate::output::debug();
         tokio::spawn(look(move |message| {
@@ -115,9 +124,7 @@ async fn look(tell: impl Fn(String)) {
     loop {
         tokio::time::sleep(OFTEN).await;
         let progress = PROGRESS.swap(false, Relaxed);
-        // The service has nothing to do with those that wait for a signature.
-        let again = AGAIN.load(Relaxed).saturating_sub(SIGNING.load(Relaxed));
-        let uploads = UPLOADS.load(Relaxed);
+        let (again, uploads) = (AGAIN.load(Relaxed), UPLOADS.load(Relaxed));
         if let Some(message) = look.at(Instant::now(), progress, again, uploads) {
             super::diagnostics::stall(again, uploads);
             tell(message);
@@ -130,7 +137,8 @@ struct Look {
     /// When the copy last made progress, and since when requests have been failing.
     progress: Instant,
     failing: Instant,
-    stalled: bool,
+    /// Until when [`STALLED_MS`] has the time.
+    counted: Instant,
     /// Whether the user knows about this stall, and how often one was told.
     told: bool,
     notices: u32,
@@ -141,7 +149,7 @@ impl Look {
             last: now,
             progress: now,
             failing: now,
-            stalled: false,
+            counted: now,
             told: false,
             notices: 0,
         }
@@ -160,30 +168,22 @@ impl Look {
             self.failing = now;
         }
         let (failing, silent) = (now - self.failing, now - self.progress);
-        let (quiet, what) = if failing >= FAILING {
+        let what = if failing >= FAILING {
+            let more = now - self.failing.max(self.counted);
+            self.counted = now;
+            STALLED_MS.fetch_add(more.as_millis() as u64, Relaxed);
             let last = LAST.lock().unwrap();
             let why = last.as_ref().map(|last| format!(". Last error: {last}"));
-            let (why, are) = (
-                why.unwrap_or_default(),
-                if again == 1 { "is" } else { "are" },
-            );
+            let why = why.unwrap_or_default();
+            let are = if again == 1 { "is" } else { "are" };
             let seconds = failing.as_secs();
-            (failing, format!("no S3 request has succeeded for {seconds} s: {again} failed and {are} being tried again{why}"))
+            format!("no S3 request has succeeded for {seconds} s: {again} failed and {are} being tried again{why}")
         } else if uploads > 0 && silent >= UNANSWERED {
             let (seconds, s) = (silent.as_secs(), if uploads == 1 { "" } else { "s" });
-            (
-                silent,
-                format!(
-                    "still waiting for the service to answer {uploads} upload{s} after {seconds} s"
-                ),
-            )
+            format!("still waiting for the service to answer {uploads} upload{s} after {seconds} s")
         } else {
-            self.stalled = false;
             return None;
         };
-        let new = !std::mem::replace(&mut self.stalled, true);
-        let more = if new { quiet } else { since };
-        STALLED_MS.fetch_add(more.as_millis() as u64, Relaxed);
         if self.told || self.notices == MOST_NOTICES {
             return None;
         }
@@ -251,19 +251,23 @@ impl Failure {
         if failure.status.is_some() {
             return failure;
         }
-        let mut next = Some(error);
+        let (mut next, mut found) = (Some(error), None);
         while let Some(cause) = next {
             // An error in an `io::Error` is none of its causes.
-            let io = cause.downcast_ref::<io::Error>();
-            failure.os_error = failure.os_error.or(io.and_then(io::Error::raw_os_error));
-            if let Some((class, words)) = known(cause, io) {
-                let os_error = failure.os_error;
-                return Self {
-                    os_error,
-                    ..Self::of(class, words)
-                };
+            let inner = cause.downcast_ref().and_then(io::Error::get_ref);
+            let inner = inner.map(|inner| inner as &(dyn Error + 'static));
+            for cause in [Some(cause), inner].into_iter().flatten() {
+                let http2 = cause.downcast_ref::<h2::Error>();
+                let io = cause.downcast_ref().or_else(|| http2?.get_io());
+                let code = io.and_then(io::Error::raw_os_error);
+                failure.os_error = failure.os_error.or(code);
+                found = found.or_else(|| known(cause, http2, io));
             }
             next = cause.source();
+        }
+        if let Some(found) = found {
+            let os_error = failure.os_error;
+            return Self { os_error, ..found };
         }
         failure
     }
@@ -271,49 +275,58 @@ impl Failure {
 
 fn known(
     cause: &(dyn Error + 'static),
+    http2: Option<&h2::Error>,
     io: Option<&io::Error>,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<Failure> {
     use io::ErrorKind::*;
-    const LOST: (&str, &str) = ("connection_lost", "a connection was lost");
-    const TIMEOUT: (&str, &str) = (Failure::TIMEOUT.class, Failure::TIMEOUT.words);
-    let inner = io.and_then(io::Error::get_ref);
-    if cause.is::<rustls::Error>() || inner.is_some_and(|inner| inner.is::<rustls::Error>()) {
-        return Some(("tls", "no secure connection could be set up"));
+    const LOST: Failure = Failure::of("connection_lost", "a connection was lost");
+    let of = |class, words| Some(Failure::of(class, words));
+    if cause.is::<GivenUp>() {
+        return Some(Failure::GIVEN_UP);
+    }
+    if cause.is::<rustls::Error>() {
+        return of("tls", "no secure connection could be set up");
     }
     if cause.is::<ReadFailure>() {
-        return Some(("source_read", "a source file could not be read"));
+        return of("source_read", "a source file could not be read");
     }
     if cause.is::<ResolveDnsError>() {
-        return Some(("name_lookup", "the service's name could not be looked up"));
+        return of("name_lookup", "the service's name could not be looked up");
     }
     if cause.is::<aws_credential_types::provider::error::CredentialsError>() {
-        return Some(("credentials", "the credentials could not be loaded"));
+        return of("credentials", "the credentials could not be loaded");
     }
     if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
         let lost = hyper.is_incomplete_message() || hyper.is_closed() || hyper.is_canceled();
         return lost.then_some(LOST);
     }
     if cause.downcast_ref().is_some_and(ConnectorError::is_timeout) {
-        return Some(TIMEOUT);
+        return Some(Failure::TIMEOUT);
     }
-    let io = io?;
+    let Some(io) = io else {
+        // The service, or something on the way, ended the stream or the connection.
+        let lost = http2.is_some_and(|error| error.is_reset() || error.is_go_away());
+        return lost.then_some(LOST);
+    };
     if matches!(io.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-        return Some(("open_files", "no more files or connections may be open"));
+        return of("open_files", "no more files or connections may be open");
     }
-    Some(match io.kind() {
-        AddrNotAvailable => (
+    match io.kind() {
+        AddrNotAvailable => of(
             "no_local_port",
             "no local port was free for another connection",
         ),
-        ConnectionRefused => ("connection_refused", "a connection was refused"),
-        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected => LOST,
-        NetworkUnreachable | HostUnreachable | NetworkDown => {
-            ("unreachable", "the service cannot be reached")
+        ConnectionRefused => of("connection_refused", "a connection was refused"),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected => {
+            Some(LOST)
         }
-        TimedOut => TIMEOUT,
-        Interrupted => ("cancelled", "the copy was cancelled"),
-        _ => return None,
-    })
+        NetworkUnreachable | HostUnreachable | NetworkDown => {
+            of("unreachable", "the service cannot be reached")
+        }
+        TimedOut => Some(Failure::TIMEOUT),
+        Interrupted => of("cancelled", "the copy was cancelled"),
+        _ => http2.map(|_| LOST),
+    }
 }
 
 /// Whether an answer with `status` settles its request, although it is an error.

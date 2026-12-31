@@ -142,7 +142,8 @@ impl Cancellation {
     ) -> HttpConnectorFuture {
         let get = request.method() == "GET";
         // Look closer only once any request has failed.
-        let again = super::stall::any_failed() && super::tuning::is_sent_again();
+        let again = super::stall::any_failed()
+            && (super::tuning::is_sent_again() || sdk_sends_again(&request));
         let again = again.then(super::stall::again);
         let request = send(request);
         let under_way = self.state.lock().unwrap().cancelled.is_none();
@@ -184,6 +185,12 @@ impl Cancellation {
             }
         })
     }
+}
+
+/// The SDK numbers the attempts at a request, unless syq retries it.
+fn sdk_sends_again(request: &HttpRequest) -> bool {
+    let attempt = request.headers().get("amz-sdk-request");
+    attempt.is_some_and(|text| !text.contains("attempt=1;"))
 }
 
 type Stop = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
@@ -271,7 +278,7 @@ struct ResponseBody {
     /// Whether what comes is what the request was for, and not an error or nothing.
     brings_data: bool,
     /// Until then, one that failed before.
-    _again: Option<super::stall::Counts>,
+    _again: Option<super::stall::Again>,
 }
 impl ResponseBody {
     fn progresses(&mut self) {
@@ -314,6 +321,7 @@ impl http_body::Body for ResponseBody {
             Poll::Ready(Some(Err(error))) => {
                 self.armed = false;
                 let failure = super::stall::Failure::new(None, error.as_ref());
+                self._again = None;
                 super::stall::failed(failure);
                 super::diagnostics::no_data(failure);
                 Poll::Ready(Some(Err(error)))

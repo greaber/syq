@@ -668,6 +668,7 @@ impl Engine {
     }
 
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
+        super::stall::watch(args.quiet);
         let setup = super::diagnostics::start();
         let (engine, note) = Self::connect(args, progress).await?;
         let (args, progress) = (&engine.args, &engine.progress);
@@ -693,7 +694,6 @@ impl Engine {
     }
     /// An engine with its connections, and what to tell the user about them.
     async fn connect(args: Arc<Args>, progress: Arc<Progress>) -> Result<(Self, Option<String>)> {
-        super::stall::watch(args.quiet);
         let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.

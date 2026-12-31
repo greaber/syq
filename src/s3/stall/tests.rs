@@ -1,13 +1,13 @@
 //! The state is that of the process, and each test has a process of its own.
 use super::*;
 use crate::s3::{
-    client::{request_timeouts, throttling_tests, upload_config},
+    client::{long_response_timeouts, request_timeouts, throttling_tests, upload_config},
     tuning::Budget,
 };
 use aws_sdk_s3::{primitives::ByteStream, Client};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::{
-    http::{HttpConnector, HttpConnectorFuture},
+    http::{http_client_fn, HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
     orchestrator::{HttpRequest, HttpResponse},
 };
 use aws_smithy_types::body::SdkBody;
@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use http_body::{Body, Frame};
 use std::{
+    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -33,6 +34,8 @@ pub(in crate::s3) enum Reply {
     /// comes.
     Breaks,
     Silent,
+    /// It answers with 200 at once, and says for so many seconds that it is at work.
+    Works(u64),
 }
 type Script = Arc<dyn Fn(&HttpRequest, u64) -> Reply + Send + Sync>;
 
@@ -77,6 +80,21 @@ impl HttpConnector for Service {
                 }
                 Reply::Never => std::future::pending().await,
                 Reply::Breaks => data(SdkBody::from_body_1_x(NoData { breaks: true })),
+                Reply::Works(seconds) => {
+                    let start = Instant::now();
+                    let body = futures_util::stream::unfold(false, move |done| async move {
+                        if done {
+                            return None;
+                        }
+                        tokio::time::sleep(OFTEN).await;
+                        let done = start.elapsed().as_secs() >= seconds;
+                        let end = "<CompleteMultipartUploadResult/>";
+                        let piece = Bytes::from(if done { end } else { " " });
+                        Some((Ok::<_, io::Error>(Frame::data(piece)), done))
+                    });
+                    let body = http_body_util::StreamBody::new(futures_util::StreamExt::fuse(body));
+                    answer(200, SdkBody::from_body_1_x(body))
+                }
                 Reply::Silent => data(SdkBody::from_body_1_x(NoData { breaks: false })),
             }
         })
@@ -227,16 +245,89 @@ async fn a_bandwidth_limit_after_a_refusal_is_no_stall() {
     assert_eq!(copy.said.all(), []);
 }
 
+/// Another machine takes so many seconds to sign each request.
+#[derive(Debug)]
+struct Signs {
+    inner: SharedHttpConnector,
+    seconds: u64,
+}
+impl HttpConnector for Signs {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (inner, seconds) = (self.inner.clone(), self.seconds);
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            inner.call(request).await
+        })
+    }
+}
+fn signed(client: &Client, seconds: u64) -> Client {
+    let transport = client.config().http_client().unwrap();
+    let transport = http_client_fn(move |settings, components| {
+        let inner = transport.http_connector(settings, components);
+        SharedHttpConnector::new(Signs { inner, seconds })
+    });
+    let config = client.config().to_builder().http_client(transport);
+    Client::from_conf(config.build())
+}
+
 /// The user may have to approve that first.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_waits_for_its_signature_is_no_stall() {
-    let said = Said::listen();
-    let (_again, waits) = (again(), signing());
-    said.until(60).await;
-    assert_eq!(said.all(), []);
-    drop(waits);
-    said.until(72).await;
-    said.once();
+    let mut copy = Copy::new(|_, at| match at {
+        0..40 => Reply::Error(libc::ECONNRESET),
+        _ => Reply::Status(200),
+    });
+    copy.client = signed(&copy.client, 30);
+    assert!(copy.head().await);
+    assert_eq!(copy.said.all(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_wait_for_signatures_do_not_hide_others_that_fail() {
+    let copy = Copy::new(refuses);
+    let signs = signed(&copy.client, 60);
+    let others = join_all((0..20).map(|_| async {
+        let head = signs.head_object().bucket("bucket").key("key");
+        head.send().await
+    }));
+    tokio::select! {
+        _ = others => panic!("they still wait"),
+        _ = copy.head() => panic!("it still has retries"),
+        () = copy.said.until(15) => {}
+    }
+    let (_, message) = copy.said.once();
+    assert!(message.contains(": 1 failed and is being"), "{message}");
+}
+
+/// The end of a multipart upload can take minutes. The service says so meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_the_service_works_on_is_no_stall() {
+    let copy = Copy::new(|_, at| match at {
+        0 => Reply::Status(503),
+        _ => Reply::Works(60),
+    });
+    let complete = copy.client.complete_multipart_upload().bucket("bucket");
+    let complete = complete.key("key").upload_id("id").customize();
+    let complete = complete.config_override(long_response_timeouts());
+    complete.send().await.unwrap();
+    assert!(copy.said.start.elapsed() > Duration::from_secs(60));
+    assert_eq!(copy.said.all(), []);
+}
+
+/// How many requests at most counted at once as sent again, during `work` of so many seconds.
+pub(in crate::s3) async fn most_again<T>(seconds: u64, work: impl Future<Output = T>) -> usize {
+    let most = std::cell::Cell::new(0);
+    let looks = async {
+        for _ in 0..seconds * 100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            most.set(most.get().max(AGAIN.load(Relaxed)));
+        }
+    };
+    tokio::select! {
+        _ = work => panic!("it still has retries"),
+        () = looks => {}
+    }
+    most.get()
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,6 +373,34 @@ fn a_pause_of_the_process_starts_the_time_again() {
     // The user knows.
     assert_eq!(after(1, 1, 1), None);
     assert_eq!(stalled(), Duration::from_secs(11));
+}
+
+/// Without the time for which only uploads have no answer: they may still be on their way.
+#[test]
+fn each_moment_of_a_stall_counts_once() {
+    let mut now = Instant::now();
+    let mut look = Look::new(now);
+    let mut looks = |seconds: u64, progress, again, uploads| {
+        for _ in 0..seconds {
+            now += Duration::from_secs(1);
+            look.at(now, progress, again, uploads);
+        }
+    };
+    looks(30, false, 0, 1);
+    looks(20, false, 1, 1);
+    // One of them has begun to arrive, and breaks off again.
+    looks(1, false, 0, 1);
+    looks(9, false, 1, 1);
+    looks(1, false, 0, 1);
+    looks(70, false, 0, 1);
+    looks(12, false, 2, 0);
+    looks(5, true, 2, 0);
+    looks(10, false, 2, 0);
+    assert_eq!(stalled(), Duration::from_secs(20 + 12 + 10));
+}
+
+pub(in crate::s3) fn is_watched() -> bool {
+    WATCHED.load(Relaxed)
 }
 
 #[test]
@@ -332,6 +451,15 @@ fn errors_have_fixed_words_without_names() {
         assert_eq!(failure.class, class);
         assert!(!failure.to_string().contains("host.example"), "{failure}");
     }
+    // The system's error is deeper down.
+    let timeout = io::Error::from_raw_os_error(libc::ETIMEDOUT);
+    let timeout = Failure::new(None, &ConnectorError::timeout(timeout.into()));
+    assert_eq!(
+        (timeout.class, timeout.os_error),
+        ("timeout", Some(libc::ETIMEDOUT))
+    );
+    let cut = ConnectorError::user(GivenUp("the request goes again").into());
+    assert_eq!(Failure::new(None, &cut), Failure::GIVEN_UP);
     let timeout = Failure::new(None, &ConnectorError::timeout(named().into()));
     assert_eq!(timeout, Failure::TIMEOUT);
     let status = |status| Failure::new(Some(status), &io::Error::other(named())).to_string();
@@ -341,4 +469,36 @@ fn errors_have_fixed_words_without_names() {
     );
     assert_eq!(status(500), "the service answered with an error (HTTP 500)");
     assert_eq!(status(200), "the service began to answer and then failed");
+}
+
+#[tokio::test]
+async fn errors_of_http2_are_lost_connections() {
+    // The first stream is reset, and then the connection goes away or breaks.
+    for goes_away in [true, false] {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let service = async move {
+            let mut far = h2::server::handshake(far).await.unwrap();
+            let (_, mut reply) = far.accept().await.unwrap().unwrap();
+            reply.send_reset(h2::Reason::INTERNAL_ERROR);
+            let (_request, _reply) = far.accept().await.unwrap().unwrap();
+            if goes_away {
+                far.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+                let _ = std::future::poll_fn(|cx| far.poll_closed(cx)).await;
+            }
+        };
+        let client = async {
+            let (mut send, connection) = h2::client::handshake(near).await.unwrap();
+            tokio::spawn(connection);
+            for _ in 0..2 {
+                send = send.ready().await.unwrap();
+                let request = http::Request::get("https://host.example/").body(());
+                let (answer, _) = send.send_request(request.unwrap(), true).unwrap();
+                let error = answer.await.unwrap_err();
+                let text = error.to_string();
+                let failure = Failure::new(None, &ConnectorError::io(error.into()));
+                assert_eq!(failure.class, "connection_lost", "{goes_away} {text}");
+            }
+        };
+        tokio::join!(service, client);
+    }
 }

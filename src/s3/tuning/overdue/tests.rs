@@ -1092,44 +1092,77 @@ async fn a_copy_does_not_wait_for_starved_connections() {
     assert!(requests < 256 + 64, "{followed} {requests}");
 }
 
+/// A body of four pieces, or one whose file gives none.
+fn pieces(report: Report, given: bool) -> Pin<Box<SdkBody>> {
+    let mut left = 4;
+    let pieces = futures_util::stream::poll_fn(move |_| {
+        if !given {
+            return Poll::Pending;
+        }
+        left -= 1;
+        let piece = http_body::Frame::data(vec![0; 2 << 20].into());
+        Poll::Ready((left >= 0).then_some(Ok::<_, std::io::Error>(piece)))
+    });
+    let body = SdkBody::from_body_1_x(http_body_util::StreamBody::new(pieces));
+    Box::pin(report.on(ByteStream::new(body)).into_inner())
+}
+/// The connection asks for the next piece.
+fn takes(body: &mut Pin<Box<SdkBody>>) -> bool {
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    let frame = http_body::Body::poll_frame(body.as_mut(), &mut cx);
+    matches!(frame, Poll::Ready(Some(Ok(_))))
+}
+
 /// The user hears of uploads that the service leaves waiting for a minute.
 #[tokio::test(start_paused = true)]
 async fn uploads_without_an_answer_are_told() {
     let said = stall::tests::Said::listen();
-    let mut copy = Fixture::new(16, 100 * 8 * MIB);
-    for _ in 0..5 {
-        copy.send(8 * MIB, 0).await;
-    }
+    let copy = Fixture::new(16, 100 * 8 * MIB);
+    let permits = futures_util::future::join_all((0..5).map(|_| copy.budget.acquire())).await;
+    let attempts: Vec<_> = permits
+        .iter()
+        .map(|permit| permit.attempt(8 * MIB))
+        .collect();
+    let mut bodies: Vec<_> = attempts.iter().map(|a| pieces(a.report(), true)).collect();
     // One has no connection, and one waits for its file.
-    for request in &copy.requests[1..] {
-        request.attempt.moved(MIB as usize);
-    }
-    let waits = |request: &Request| {
-        request
-            .attempt
-            .0
-            .as_ref()
-            .unwrap()
-            .moving
-            .progress()
-            .pause()
-    };
-    waits(&copy.requests[1]);
-    // A slow path takes the next piece after 40 seconds.
-    tokio::time::sleep(Duration::from_secs(40)).await;
-    copy.requests[4].attempt.moved(MIB as usize);
-    stall::progress();
-    tokio::time::sleep(Duration::from_secs(55)).await;
+    bodies[1] = pieces(attempts[1].report(), false);
+    assert!(!takes(&mut bodies[1]));
+    assert!(bodies[2..].iter_mut().all(takes));
+    // A slow connection takes the next piece after 40 seconds.
+    said.until(40).await;
+    assert!(takes(&mut bodies[4]));
+    said.until(95).await;
     assert_eq!(said.all(), []);
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    said.until(103).await;
     let (at, message) = said.once();
     assert!((100..=102).contains(&at), "{at} {message}");
-    assert!(
-        message.starts_with("still waiting for the service to answer 2 uploads after 6"),
-        "{message}"
-    );
+    let start = "still waiting for the service to answer ";
+    assert!(message.starts_with(start), "{message}");
     // They have their answers.
-    copy.requests.clear();
-    tokio::time::sleep(Duration::from_secs(120)).await;
+    drop(attempts);
+    said.until(300).await;
     assert_eq!(said.all().len(), 1);
+}
+
+/// What a second try sends counts as well, and not the file that the first one waited for.
+#[tokio::test(start_paused = true)]
+async fn the_second_try_of_an_upload_is_told_as_the_first() {
+    let said = stall::tests::Said::listen();
+    let copy = Fixture::new(4, 100 * 8 * MIB);
+    let permit = copy.budget.acquire().await;
+    let attempt = permit.attempt(8 * MIB);
+    attempt.0.as_ref().unwrap().moving.progress().second_try = true;
+    let mut first = pieces(attempt.report(), false);
+    let mut second = pieces(attempt.report_second(), true);
+    // The first one makes no headway, and the second one a little.
+    for piece in 0..4 {
+        said.until(40 * piece).await;
+        assert!(!takes(&mut first) && takes(&mut second));
+    }
+    drop(first);
+    said.until(175).await;
+    assert_eq!(said.all(), []);
+    said.until(185).await;
+    let (_, message) = said.once();
+    assert!(message.contains("answer 1 upload after 6"), "{message}");
 }

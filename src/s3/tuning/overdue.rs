@@ -180,8 +180,12 @@ struct Moved {
     /// When its first bytes moved, for how long it then waited for the file, and
     /// since when it has been.
     began: Option<Instant>,
-    /// When the last ones did.
+    /// When a connection last took any, whichever try it is for, and whether that waits for
+    /// the file now.
     last: Option<Instant>,
+    starved: bool,
+    /// While the service leaves it waiting for so long that it is worth telling.
+    unanswered: Option<stall::Unanswered>,
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
@@ -198,8 +202,9 @@ struct Moved {
 impl Moved {
     fn add(&mut self, bytes: usize) {
         self.bytes += bytes as u64;
-        self.last = Some(Instant::now());
-        self.began = self.began.or(self.last);
+        if self.began.is_none() {
+            self.began = Some(Instant::now());
+        }
     }
     fn pause(&mut self) {
         if self.began.is_some() && self.since.is_none() {
@@ -222,14 +227,13 @@ impl Moving {
     fn progress(&self) -> std::sync::MutexGuard<'_, Moved> {
         self.progress.lock().unwrap()
     }
-    /// Whether the service has not answered, and the connection has taken nothing more,
-    /// for so long that it is worth telling. That is no matter of the file.
-    fn waits(&self, now: Instant) -> bool {
-        let moved = self.progress();
-        let quiet = moved
-            .last
-            .is_some_and(|last| now - last >= stall::UNANSWERED);
-        quiet && moved.since.is_none()
+    /// Note whether the service leaves it waiting.
+    fn note_wait(&self, now: Instant) {
+        let moved = &mut *self.progress();
+        let quiet = |last| now - last >= stall::UNANSWERED;
+        let waits = !moved.starved && moved.last.is_some_and(quiet);
+        let before = moved.unanswered.take().filter(|_| waits);
+        moved.unanswered = before.or_else(|| waits.then(stall::unanswered));
     }
     /// How long this attempt will still take, if that is so long that the
     /// request had better go again.
@@ -562,17 +566,12 @@ impl Budget {
     fn look(&self) -> Option<Duration> {
         let job = self.job.get()?;
         let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        let waits = state
-            .overdue
-            .moving
-            .iter()
-            .filter(|moving| moving.waits(now));
-        stall::unanswered(waits.count());
         if state.overdue.moving.is_empty() {
             state.overdue.watched = false;
             return None;
         }
+        let now = Instant::now();
+        state.overdue.moving.iter().for_each(|m| m.note_wait(now));
         let round = job.round();
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
@@ -761,6 +760,8 @@ struct Followed {
 }
 impl Drop for Followed {
     fn drop(&mut self) {
+        // A connection may still hold a body.
+        self.moving.progress().unanswered = None;
         let mut state = self.budget.state.lock().unwrap();
         state.overdue.ended(&self.moving, self.speed);
     }
@@ -844,6 +845,12 @@ struct Reporting {
     moving: Arc<Moving>,
     sent: Option<u64>,
 }
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        // The other try does not wait for this one's file.
+        self.moving.progress().starved = false;
+    }
+}
 impl http_body::Body for Reporting {
     type Data = bytes::Bytes;
     type Error = BoxError;
@@ -853,7 +860,7 @@ impl http_body::Body for Reporting {
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let Self { body, moving, sent } = &mut *self;
         let mut progress = moving.progress();
-        let ends = |why: &str| Poll::Ready(Some(Err(why.into())));
+        let ends = |why| Poll::Ready(Some(Err(stall::GivenUp(why).into())));
         // The service must not get two whole bodies, nor one that will be sent again.
         if sent.is_some() && (progress.alone || progress.bytes >= moving.size) {
             return ends("the first try counts");
@@ -867,6 +874,13 @@ impl http_body::Body for Reporting {
             Poll::Ready(Some(Ok(piece))) => piece.data_ref().map_or(0, bytes::Bytes::len),
             _ => 0,
         };
+        progress.starved = frame.is_pending();
+        if taken > 0 {
+            progress.last = Some(Instant::now());
+            if !moving.failed {
+                stall::progress();
+            }
+        }
         match (sent, &frame) {
             (Some(sent), _) => {
                 *sent += taken as u64;
@@ -880,9 +894,6 @@ impl http_body::Body for Reporting {
             (None, Poll::Ready(Some(Ok(_)))) => {
                 progress.resume();
                 progress.add(taken);
-                if !moving.failed {
-                    stall::progress();
-                }
             }
             (None, Poll::Ready(_)) => {}
         }

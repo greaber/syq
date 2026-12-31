@@ -1166,6 +1166,7 @@ async fn accept_existing(
             }
             if let Some(error) = retry_error {
                 if attempt < plan.options.retries {
+                    drop(input);
                     request.back_off(super::retry::delay(attempt, false)).await;
                     attempt += 1;
                     continue;
@@ -1724,6 +1725,7 @@ async fn read_part(
         if attempt == plan.options.retries {
             bail!("S3 range was interrupted or truncated");
         }
+        drop(response);
         request.back_off(super::retry::delay(attempt, false)).await;
     }
     unreachable!()

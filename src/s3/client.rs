@@ -231,9 +231,13 @@ impl Intercept for ObserveOutage {
         &self,
         context: &BeforeTransmitInterceptorContextRef<'_>,
         _: &RuntimeComponents,
-        _: &mut ConfigBag,
+        cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
         super::tuning::sends(context.request().method());
+        if super::stall::any_failed() {
+            // Another machine may have to sign it now. `cancel::Connector` counts it next.
+            cfg.interceptor_state().unset::<super::stall::Again>();
+        }
         Ok(())
     }
     // Once an attempt is over, with the body of a refusal, and before the wait
@@ -264,9 +268,12 @@ impl Intercept for ObserveOutage {
             // The data of an object has yet to come.
             Some(Ok(output)) if output.downcast_ref::<GetObjectOutput>().is_some() => {}
             Some(Err(error)) if !status.is_some_and(super::stall::is_final) => {
-                super::stall::failed(super::stall::Failure::new(status, error));
-                // The SDK keeps this until the request is over, if it sends it again.
-                cfg.interceptor_state().store_put(super::stall::again());
+                let failure = super::stall::Failure::new(status, error);
+                if failure != super::stall::Failure::GIVEN_UP {
+                    super::stall::failed(failure);
+                    // While the SDK waits, if it sends the request again.
+                    cfg.interceptor_state().store_put(super::stall::again());
+                }
             }
             _ => super::stall::progress(),
         }
@@ -413,7 +420,7 @@ impl Intercept for Headers {
         _: &RuntimeComponents,
         cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if let Some(attempt) = super::diagnostics::request(context.request()) {
+        if let Some(attempt) = super::diagnostics::request(context.request(), cfg) {
             cfg.interceptor_state().store_put(attempt);
         }
         Ok(())

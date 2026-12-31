@@ -136,10 +136,10 @@ says so on stderr, with how many it is trying again and the last error:
 syq: no S3 request has succeeded for 10 s: 32 failed and are being tried again. Last error: a connection was refused
 ```
 
-It also tells you if large uploads have waited a minute for an answer, and the
-service took nothing more of them. You see each message once, and again only if
-the copy gets further and then stops once more, up to five times. `--quiet` turns
-these messages off.
+It also tells you if large uploads have waited a minute for an answer. On a slow
+connection, they may still be on their way. You see each message once, and again
+only if the copy gets further and then stops once more, up to five times.
+`--quiet` turns these messages off.
 
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
