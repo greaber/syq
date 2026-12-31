@@ -111,9 +111,9 @@ while the current one is still arriving. This requires two slots for the
 undivided scan of the prefix.
 
 On a direct download the service must support HTTP/2. Syq can also share
-the connection to a storage helper if that link has no bandwidth limit,
-even when the service uses HTTP/1.1. If the listing stops, one request
-may go unused. Syq waits until it needs the page before retrying.
+the connection to a storage helper even when the service uses HTTP/1.1,
+unless a link on either side has a bandwidth limit. If the listing stops,
+one request may go unused. Syq waits until it needs the page before retrying.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object

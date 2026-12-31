@@ -3348,7 +3348,9 @@ impl Engine {
                         .options
                         .gateway
                         .as_ref()
-                        .is_none_or(|path| !path.paced && path.capacity > 1),
+                        // Don't make two pages compete for a rate limit
+                        // on either side of the helper.
+                        .is_none_or(|path| !self.paced_link() && path.capacity > 1),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
