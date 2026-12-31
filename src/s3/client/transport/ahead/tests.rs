@@ -602,6 +602,7 @@ async fn looking_up_a_name_does_not_count() {
         names: CoalescingDns::new(SharedDnsResolver::new(Slow)),
         short_of_memory: false,
         ahead: Arc::downgrade(&ahead),
+        ports: Arc::default(),
         turn: None,
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();

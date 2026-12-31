@@ -483,3 +483,93 @@ async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
         "untrusted HTTPS server must not receive a request"
     );
 }
+
+/// A service that takes a while to answer each request, and counts its connections.
+fn slow_service(connections: Arc<Mutex<usize>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            *connections.lock().unwrap() += 1;
+            let mut socket = socket.unwrap();
+            thread::spawn(move || {
+                while request(&mut socket).is_some() {
+                    thread::sleep(Duration::from_millis(20));
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    socket.write_all(answer).unwrap();
+                }
+            });
+        }
+    });
+    url
+}
+
+/// A client on a machine with ports for only so many connections.
+fn with_ports(room: usize) -> (SharedHttpClient, Arc<ports::Ports>) {
+    let mut connect = Connect::new(Arc::default(), None, false);
+    let ports = Arc::new(ports::Ports::with_room(room));
+    connect.tcp.ports = ports.clone();
+    (SharedHttpClient::new(over(connect)), ports)
+}
+
+/// More requests than there are ports take turns on the connections that there are, and
+/// none of them fails or loses a connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_share_the_connections_that_there_are_ports_for() {
+    let connections = Arc::new(Mutex::new(0));
+    let url = slow_service(connections.clone());
+    let (client, _) = with_ports(3);
+    get(&client, &url).await.unwrap();
+    let all = futures_util::future::join_all((0..200).map(|_| get(&client, &url)));
+    let all = tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .unwrap();
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    assert_eq!(*connections.lock().unwrap(), 3);
+}
+
+/// Once ports are free again, requests get connections of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_connect_again_once_there_are_ports() {
+    let connections = Arc::new(Mutex::new(0));
+    let url = slow_service(connections.clone());
+    let (client, ports) = with_ports(1);
+    get(&client, &url).await.unwrap();
+    let all = futures_util::future::join_all((0..100).map(|_| get(&client, &url)));
+    let more = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ports.set_room(100);
+    };
+    let ((), all) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(more, all) })
+            .await
+            .unwrap();
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    assert!(*connections.lock().unwrap() > 1);
+}
+
+/// Earlier copies can have left no port even for the first connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_connection_waits_for_a_port() {
+    let url = slow_service(Arc::default());
+    let (client, ports) = with_ports(0);
+    let more = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ports.set_room(1);
+    };
+    let both = async { tokio::join!(more, get(&client, &url)) };
+    let ((), answer) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .unwrap();
+    answer.unwrap();
+}
+
+/// Without an address of the kind that the service has, there is nothing to wait for.
+#[test]
+fn a_machine_without_a_suitable_address_is_told_apart() {
+    use std::net::{IpAddr, Ipv4Addr};
+    assert!(ports::reaches([IpAddr::from(Ipv4Addr::LOCALHOST)]));
+    assert!(!ports::reaches([]));
+    // A broadcast address needs a permission, so this fails on every machine.
+    assert!(!ports::reaches([IpAddr::from(Ipv4Addr::BROADCAST)]));
+}

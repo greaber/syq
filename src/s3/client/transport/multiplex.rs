@@ -458,14 +458,15 @@ impl Pools {
             return Ok((Ready::Shared(socket), setup));
         }
         let started = Instant::now();
-        let stream = connect_to(
-            uri,
-            self.connect.tcp.clone(),
-            self.connect.https.clone(),
-            Some(self.tls.clone()),
-        )
-        .await
-        .map_err(ConnectorError::io)?;
+        let tcp = &self.connect.tcp;
+        let connect = || {
+            let (https, http2) = (self.connect.https.clone(), Some(self.tls.clone()));
+            connect_to(uri.clone(), tcp.clone(), https, http2)
+        };
+        let stream = tcp
+            .or_wait(&uri, connect().await, connect)
+            .await
+            .map_err(ConnectorError::io)?;
         let ready = Ready::start(stream).await?;
         Ok((ready, started.elapsed()))
     }
