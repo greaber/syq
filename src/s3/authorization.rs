@@ -412,6 +412,7 @@ fn sent_by_syq(name: &str) -> bool {
                 | "expires"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-none-match"
                 | "x-amz-acl"
                 | "x-amz-copy-source"
                 | "x-amz-copy-source-if-match"
@@ -570,6 +571,10 @@ impl Signer {
         };
         let (client, credentials) =
             super::client::connect_local(&mut options, Arc::default(), Arc::default()).await?;
+        anyhow::ensure!(
+            !(request.create_only && request.upload && options.is_google()),
+            "cannot sign for a copy that may only create objects on Google Cloud Storage: it replaces existing objects even if told not to"
+        );
         let credentials = credentials
             .context("no storage credential provider configured on authorizing machine")?
             .provide_credentials()
@@ -659,6 +664,18 @@ impl Signer {
             SigningSettings, UriPathNormalizationMode,
         };
         self.request.permits(request)?;
+        // Cloudflare R2 ignores `If-None-Match` on a copy.
+        anyhow::ensure!(
+            !self.request.create_only
+                || !request.headers.contains_key("x-amz-copy-source")
+                || request.query.contains_key("uploadId")
+                || !super::is_cloudflare(&self.configuration.endpoint)
+                || request
+                    .headers
+                    .get("cf-copy-destination-if-none-match")
+                    .is_some_and(|v| v == "*"),
+            "storage authorization requires create-only copies"
+        );
         self.count_deletion(request)?;
         let remaining = self
             .configuration

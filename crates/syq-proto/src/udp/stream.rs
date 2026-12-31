@@ -372,11 +372,16 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// How much waits to be sent, and how much of that is enough.
+    /// Pass on a piece if there is room for it. How much there is can change at any time.
     #[cfg(test)]
-    pub(super) fn shared_state_for_test(&self) -> (usize, usize) {
-        let state = self.shared.state();
-        (state.unsent, state.enough)
+    pub(super) fn pass_on_if_there_is_room(&self) {
+        let mut state = self.shared.state();
+        assert!(state.failed.is_none());
+        if state.unsent < state.enough {
+            state.unsent += PIECE;
+            state.outgoing.push_back(vec![1; PIECE]);
+            self.shared.notify(state);
+        }
     }
 
     fn pass_on(&mut self) -> io::Result<()> {

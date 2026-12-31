@@ -23,6 +23,7 @@ use aws_smithy_runtime_api::{
         http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
+                BeforeDeserializationInterceptorContextMut,
                 BeforeDeserializationInterceptorContextRef,
                 BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
                 BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
@@ -277,6 +278,50 @@ impl Intercept for ObserveOutage {
     }
 }
 
+/// Google Cloud Storage sends the checksum of the whole object with each range
+/// of it. The SDK and [`super::transfer`] would compare it with the range, and
+/// give up every one. A range that is the whole object keeps its checksum.
+#[derive(Debug)]
+struct ChecksumsOfRanges;
+impl Intercept for ChecksumsOfRanges {
+    fn name(&self) -> &'static str {
+        "SyqS3ChecksumsOfRanges"
+    }
+    fn modify_before_deserialization(
+        &self,
+        context: &mut BeforeDeserializationInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let headers = context.response_mut().headers_mut();
+        let google = headers.contains_key("x-goog-hash");
+        if google && headers.get("content-range").is_some_and(leaves_some_out) {
+            for sum in [
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc32c",
+                "x-amz-checksum-crc64nvme",
+                "x-amz-checksum-sha1",
+                "x-amz-checksum-sha256",
+            ] {
+                headers.remove(sum);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a `Content-Range` such as `bytes 0-3/8` is part of an object only.
+fn leaves_some_out(range: &str) -> bool {
+    let parsed = || {
+        let (range, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+        let (first, last) = range.split_once('-')?;
+        let number = |text: &str| text.parse::<u64>().ok();
+        let (first, last, size) = (number(first)?, number(last)?, number(size)?);
+        Some(first <= last && last < size && (first > 0 || last + 1 < size))
+    };
+    parsed().unwrap_or(false)
+}
+
 impl Intercept for ControlLatency {
     fn name(&self) -> &'static str {
         "SyqS3ControlLatency"
@@ -308,6 +353,9 @@ impl Intercept for ControlLatency {
         if (200..300).contains(&status) || status == 404 {
             if let Some(date) = response.headers().get("date") {
                 self.samples.observe_date(date);
+            }
+            if response.headers().contains_key("x-goog-metageneration") {
+                self.samples.observe_google();
             }
         }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
@@ -550,6 +598,55 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
         region: response_region(error.raw_response()),
         classification: request_classification(error, status),
     }
+}
+
+/// What Google Cloud Storage calls the version of an object. It says so in a header
+/// of its own.
+#[derive(Clone, Debug, Default)]
+struct Generation(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+impl Intercept for Generation {
+    fn name(&self) -> &'static str {
+        "SyqS3Generation"
+    }
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        let generation = context.response().headers().get("x-goog-generation");
+        *self.0.lock().unwrap() = generation.map(str::to_owned);
+        Ok(())
+    }
+}
+
+/// The version of an object on Google Cloud Storage, if it still has `etag`.
+pub(super) async fn google_version(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    etag: &str,
+) -> Result<String> {
+    let generation = Generation::default();
+    let head = client.head_object().bucket(bucket).key(key).customize();
+    let head = head.interceptor(generation.clone()).send().await;
+    let head = head.map_err(|error| request_error("S3 HEAD", error))?;
+    if head.e_tag() != Some(etag) {
+        return Err(source_changed("S3 server-side copy"));
+    }
+    let version = generation.0.lock().unwrap().take();
+    version.context("Google Cloud Storage omitted the object's generation")
+}
+
+/// The source of a copy is no longer the one that the copy is for.
+pub(super) fn source_changed(operation: &str) -> anyhow::Error {
+    anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
+        operation: operation.into(),
+        status: None,
+        region: None,
+        // A fresh run can read the source again.
+        classification: ("conflict", "unknown", None),
+    })
 }
 
 /// Keep the HTTP response status even when the provider sent no error body.
@@ -866,6 +963,7 @@ async fn connect_with(
             every: options.headers.clone(),
             write: options.write_headers.clone(),
         })
+        .interceptor(ChecksumsOfRanges)
         .interceptor(ControlLatency::new(control));
     if let Some(outage) = outage {
         config = config.interceptor(ObserveOutage(outage));

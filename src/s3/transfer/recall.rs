@@ -111,6 +111,12 @@ impl Engine {
     fn matches_metadata(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
         self.args.matching_meta_flags() | explicit.map_or(0, |m| m.apply_flags()) != 0
     }
+    /// Whether that metadata can have changed though a listing shows the object as
+    /// it was. If the service's address does not tell which it is, the listing's
+    /// response has.
+    fn metadata_unsure(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
+        self.matches_metadata(explicit) && self.tuning.hides_new_metadata()
+    }
     fn open_seen(&self, names: &str, plan: Option<usize>) -> Arc<Seen> {
         let endpoint = self.options.endpoint.as_deref();
         // Records of uploads and downloads differ in what they can show.
@@ -290,6 +296,7 @@ impl Engine {
         find: impl FnOnce(&str, bool) -> Option<Object>,
     ) -> bool {
         source.expected_hash.is_none()
+            && !self.metadata_unsure(source.metadata)
             && find(&source.key, self.matches_metadata(source.metadata)).is_some_and(|object| {
                 self.upload_contents_match(source, source.object_size(), &object)
                     && self.upload_requested_metadata_matches(source, &object)
@@ -840,13 +847,7 @@ impl Engine {
             async move {
                 engine.check_cancelled()?;
                 let kind = source.kind();
-                // Both check that the source is still the one planned, and
-                // that it can be read, as for any other unchanged file.
-                let checked = match kind {
-                    ObjectKind::File => source.open().map(drop),
-                    _ => source.bytes().map(drop),
-                };
-                let result = checked.map(|()| {
+                let result = engine.check_unchanged(&source).map(|()| {
                     let size = source.object_size();
                     engine.progress.bytes_unchanged.fetch_add(size, Relaxed);
                     let basis = match engine.same_upload(&source, true) {
@@ -912,7 +913,7 @@ impl Engine {
         existing: Option<crate::rooted::RootMetadata>,
     ) -> Option<Object> {
         let existing = existing.filter(|_| job.mapping.is_none())?;
-        let seen = self.seen.get()?;
+        let seen = self.seen.get().filter(|_| !self.metadata_unsure(None))?;
         let object = seen.current(&job.key, self.matches_metadata(None))?;
         let same = match object.kind() {
             ObjectKind::Dir => existing.is_dir(),

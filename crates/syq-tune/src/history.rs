@@ -140,6 +140,8 @@ struct Writer {
     sequence: u64,
     pending: Vec<Value>,
     pending_context: Option<ContextKey>,
+    /// The last one, saved or not.
+    context: Option<ContextKey>,
     lost: i64,
     budget: u64,
     finished: bool,
@@ -293,8 +295,7 @@ fn open_waiting(path: &Path, lock_wait: Duration) -> Result<Connection> {
                     PRIMARY KEY(run,sequence));")?;
         }
         if version < 2 {
-            // An empty indexed table is cheap to add even to a large history.
-            // Do not scan or backfill old JSON events while holding this lock.
+            // Earlier versions write what they measured here, and learn from it.
             transaction.execute_batch(
                 "CREATE TABLE measurements (
                 run INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -336,6 +337,7 @@ fn open_waiting(path: &Path, lock_wait: Duration) -> Result<Connection> {
         db.busy_timeout(lock_wait)?;
     }
     db.pragma_update(None, "foreign_keys", true)?;
+    inference::create_learned(&db).context("prepare for what copies learn")?;
     Ok(db)
 }
 
@@ -439,6 +441,7 @@ impl Recorder {
             sequence: 0,
             pending: Vec::new(),
             pending_context: None,
+            context: None,
             lost: 0,
             budget,
             finished: false,
@@ -516,6 +519,7 @@ impl Recorder {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if !state.finished {
             state.pending_context = Some(key.clone());
+            state.context = Some(key.clone());
         }
     }
 
@@ -667,7 +671,6 @@ impl Writer {
                     event["sequence"].as_i64(),
                     event["elapsed_us"].as_i64(),
                     serde_json::to_string(event)?,
-                    inference::Observation::from_event(event),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -676,12 +679,10 @@ impl Writer {
             let db = &self.store.opened().expect("history is open").db;
             let mut create = db.prepare_cached(
                 "INSERT INTO runs(day,updated_day,build,lost,context,route,source_fs,
-                    destination_fs,mode,status,eligible,summary)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    destination_fs,mode,status,summary)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?;
             let mut insert = db.prepare_cached("INSERT INTO events VALUES (?1,?2,?3,?4)")?;
-            let mut measurement =
-                db.prepare_cached("INSERT INTO measurements VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
             let transaction = begin_within(db, wait)?;
             let id = if let Some(id) = self.id {
                 let found = transaction.execute(
@@ -697,8 +698,8 @@ impl Writer {
                     }
                     if let Some(outcome) = outcome {
                         transaction.execute(
-                            "UPDATE runs SET status=?1,eligible=?2,summary=?3 WHERE id=?4",
-                            params![outcome.status, outcome.eligible, outcome.summary, id],
+                            "UPDATE runs SET status=?1,summary=?2 WHERE id=?3",
+                            params![outcome.status, outcome.summary, id],
                         )?;
                     }
                     Some(id)
@@ -718,26 +719,17 @@ impl Writer {
                     key.and_then(|key| key.destination_filesystem.as_ref()),
                     key.map(|key| &key.mode),
                     outcome.map_or("incomplete", |outcome| outcome.status),
-                    outcome.map_or(0, |outcome| outcome.eligible),
                     outcome.map(|outcome| &outcome.summary),
                 ])?;
                 Some(transaction.last_insert_rowid())
             };
             if let Some(id) = id {
-                for (sequence, elapsed_us, data, observation) in &events {
-                    if let Some(o) = observation {
-                        measurement.execute(params![
-                            id,
-                            sequence,
-                            elapsed_us,
-                            o.segment,
-                            o.workers as i64,
-                            o.seconds,
-                            o.rate,
-                            o.stored_use()
-                        ])?;
-                    }
+                for (sequence, elapsed_us, data) in &events {
                     insert.execute(params![id, sequence, elapsed_us, data])?;
+                }
+                let learned = outcome.and_then(|outcome| outcome.learned.as_ref());
+                if let (Some(learned), Some(key)) = (learned, &self.context) {
+                    inference::learn(&transaction, (id, self.day), key, learned)?;
                 }
                 transaction.commit()?;
             }
@@ -766,15 +758,12 @@ impl Writer {
     }
 
     fn finish(&mut self, success: bool, summary: Value) -> Result<()> {
-        // The `workers` column and the older `eligible` values belong to
-        // runs from earlier releases; this build leaves `workers` unset.
+        // The `workers` and `eligible` columns belong to runs from earlier releases.
+        let learned = Some(&self.measurements).filter(|_| success && self.lost == 0);
+        let learned = learned.and_then(|measurements| measurements.learned());
         let outcome = Outcome {
             status: if success { "success" } else { "failed" },
-            eligible: if success && self.lost == 0 && self.measurements.reusable() {
-                inference::MEASUREMENTS
-            } else {
-                0
-            },
+            learned: learned.map(|it| serde_json::to_string(&it)).transpose()?,
             summary: serde_json::to_string(&summary)?,
         };
         // Pay at most one lock wait for the entire final save, no longer
@@ -792,7 +781,7 @@ impl Writer {
 
 struct Outcome {
     status: &'static str,
-    eligible: i64,
+    learned: Option<String>,
     summary: String,
 }
 
@@ -1061,7 +1050,8 @@ pub fn date(day: i64) -> String {
 pub fn read_run(db: &Connection, id: i64) -> Result<Value> {
     let row = db
         .query_row(
-            "SELECT day,build,context,status,summary,lost,eligible FROM runs WHERE id=?1",
+            "SELECT day,build,context,status,summary,lost,
+                 EXISTS(SELECT 1 FROM learned WHERE run=runs.id) FROM runs WHERE id=?1",
             [id],
             |r| {
                 Ok((
@@ -1072,7 +1062,7 @@ pub fn read_run(db: &Connection, id: i64) -> Result<Value> {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, i64>(5)?,
                     // Whether later copies can start from this run's measurements.
-                    r.get::<_, i64>(6)? == inference::MEASUREMENTS,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )

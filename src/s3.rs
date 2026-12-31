@@ -82,6 +82,7 @@ impl std::str::FromStr for Header {
                 | "range"
                 | "if-match"
                 | "if-none-match"
+                | "cf-copy-destination-if-none-match"
                 | "content-md5"
                 | "x-amz-content-sha256"
                 | "x-amz-date"
@@ -95,6 +96,24 @@ impl std::str::FromStr for Header {
         }
         Ok(Self(name.to_owned(), value.to_owned()))
     }
+}
+
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    // Tests can have their server pass for one of a certain service.
+    #[cfg(debug_assertions)]
+    if let Ok(known) = std::env::var("SYQ_TEST_S3_KNOWN_AS") {
+        if let Some(host) = known.strip_prefix(endpoint) {
+            return host.strip_prefix('=').map(str::to_owned);
+        }
+    }
+    let endpoint = url::Url::parse(endpoint).ok()?;
+    let host = endpoint.host_str()?;
+    Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+}
+
+/// Whether `endpoint` is that of Cloudflare R2.
+fn is_cloudflare(endpoint: &str) -> bool {
+    endpoint_host(endpoint).is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -424,9 +443,7 @@ impl Options {
     }
 
     fn endpoint_host(&self) -> Option<String> {
-        let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-        let host = endpoint.host_str()?;
-        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+        endpoint_host(self.endpoint.as_deref()?)
     }
 
     pub fn is_tigris(&self) -> bool {
@@ -442,6 +459,39 @@ impl Options {
     pub fn is_backblaze(&self) -> bool {
         self.endpoint_host()
             .is_some_and(|host| host.ends_with(".backblazeb2.com"))
+    }
+
+    pub fn is_google(&self) -> bool {
+        self.endpoint_host()
+            .is_some_and(|host| host.ends_with(".googleapis.com"))
+    }
+
+    pub fn is_cloudflare(&self) -> bool {
+        self.endpoint.as_deref().is_some_and(is_cloudflare)
+    }
+
+    /// Refuse a copy to Google Cloud Storage that must not replace objects. The
+    /// service accepts `If-None-Match: *` on a write, but replaces an object that
+    /// is there all the same. An endpoint that the AWS settings name, or another
+    /// machine, is known once the copy has connected.
+    pub fn ensure_replaces_nothing(
+        &self,
+        if_exists: Option<crate::cli::IfExists>,
+        existence: crate::cli::Existence,
+    ) -> Result<()> {
+        use crate::cli::{Existence, IfExists};
+        let option = match if_exists {
+            Some(IfExists::Keep) => "--if-exists=keep",
+            Some(IfExists::Error) => "--if-exists=error",
+            Some(IfExists::ErrorIfDifferent) => "--if-exists=error-if-different",
+            _ if existence == Existence::New => "--as-new or --into-new",
+            _ => return Ok(()),
+        };
+        anyhow::ensure!(
+            self.route == Route::Download || !self.is_google(),
+            "cannot use {option} with Google Cloud Storage: it replaces existing objects even if told not to"
+        );
+        Ok(())
     }
 
     pub fn headers_for<'a>(
@@ -953,6 +1003,45 @@ mod directory_marker_tests {
                 expected,
                 "{endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn only_uploads_to_google_are_refused_for_what_it_would_replace() {
+        use crate::cli::{Existence, IfExists};
+        const GOOGLE: &str = "https://storage.googleapis.com";
+        for (endpoint, upload, if_exists, existence, refused) in [
+            (GOOGLE, true, IfExists::Keep, Existence::Any, true),
+            (GOOGLE, true, IfExists::Error, Existence::Any, true),
+            (
+                GOOGLE,
+                true,
+                IfExists::ErrorIfDifferent,
+                Existence::Any,
+                true,
+            ),
+            (GOOGLE, true, IfExists::Update, Existence::New, true),
+            (GOOGLE, true, IfExists::Update, Existence::Any, false),
+            (GOOGLE, true, IfExists::Update, Existence::Existing, false),
+            (GOOGLE, true, IfExists::UpdateIfOlder, Existence::Any, false),
+            (GOOGLE, false, IfExists::Keep, Existence::New, false),
+            (
+                "https://t3.storage.dev",
+                true,
+                IfExists::Keep,
+                Existence::New,
+                false,
+            ),
+        ] {
+            let endpoint = format!("--s3-endpoint={endpoint}");
+            let args = match upload {
+                true => parse(&["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint]),
+                false => parse(&["cp", "a", "--from", "s3://bucket", "--as", "b", &endpoint]),
+            };
+            let options = args.unwrap().storage.options.unwrap();
+            let result = options.ensure_replaces_nothing(Some(if_exists), existence);
+            let case = format!("{endpoint} {upload} {if_exists:?} {existence:?}");
+            assert_eq!(result.is_err(), refused, "{case}");
         }
     }
 
