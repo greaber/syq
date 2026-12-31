@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::Duration,
 };
 
 const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
@@ -47,17 +48,16 @@ pub(super) fn single_limit(options: &super::Options, part_size: u64) -> u64 {
     }
 }
 
-/// Whether `etag` is that of an object uploaded at once (`Some(false)`), which is an
-/// MD5 digest, or in parts (`Some(true)`), which is one followed by their number.
-fn in_parts(etag: &str) -> Option<bool> {
-    let etag = etag.strip_prefix('"')?.strip_suffix('"')?;
-    let (digest, parts) = etag
-        .split_once('-')
-        .map_or((etag, None), |(digest, parts)| (digest, Some(parts)));
-    let digest = digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-    let number = |parts: &str| parts.parse::<u32>().is_ok();
-    (digest && parts.is_none_or(number)).then_some(parts.is_some())
+/// Whether `etag` is an MD5 digest, as that of an object uploaded at once.
+fn is_md5(etag: &str) -> bool {
+    let etag = etag.trim_matches('"');
+    etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+/// How long ago an object must have been written, in seconds, to be told by that time
+/// from one that replaces it: services give whole seconds, and their clocks can
+/// differ a little.
+const SETTLED: i64 = 2;
 
 pub(super) struct Desired {
     pub head: HeadObjectOutput,
@@ -149,9 +149,11 @@ pub(crate) struct Prepared {
     /// The single CopyObject request. A multipart copy takes its copy source
     /// and source condition for every part.
     request: Unsigned,
-    /// The ETag of the source, and whether the copy must have it too.
+    /// The ETag of the source.
     etag: String,
-    keeps_etag: bool,
+    /// Where the request can tell the source only by the time in which it was
+    /// written: that time in seconds, and the HEAD with which to look at it before.
+    by_time: Option<(i64, Unsigned)>,
     pub(super) size: u64,
     /// The condition CompleteMultipartUpload carries in place of the single
     /// request's own destination condition.
@@ -209,8 +211,9 @@ impl Prepared {
                 .header("x-amz-tagging", &encode_tags(tags));
         }
         let unchanged = Condition::Unchanged(request.headers[IF_MATCH].clone());
+        let source = Unsigned::new("HEAD", key);
         let modified = head.last_modified();
-        let mut prepared = Self::new(options, request, modified, size, Some(unchanged))?;
+        let mut prepared = Self::new(options, request, (source, modified), size, Some(unchanged))?;
         if size <= single_limit {
             return Ok(prepared);
         }
@@ -241,41 +244,32 @@ impl Prepared {
         Ok(prepared)
     }
 
-    /// A copy whose single form is `request`, of a source that it names by its ETag
-    /// and that was last written at `modified`. `complete` is the condition a
-    /// multipart form completes under.
+    /// A copy whose single form is `request`, of a source that it names by its ETag.
+    /// `source` is the HEAD that shows it, and when it was last written. `complete`
+    /// is the condition a multipart form completes under.
     pub(super) fn new(
         options: &super::Options,
         mut request: Unsigned,
-        modified: Option<&DateTime>,
+        source: (Unsigned, Option<&DateTime>),
         size: u64,
         complete: Option<Condition>,
     ) -> Result<Self> {
         let etag = request.headers[IF_MATCH].clone();
-        let mut keeps_etag = false;
+        let mut by_time = None;
         // Google Cloud Storage refuses any ETag here but an MD5 digest, though it
-        // enforces that the source has not been written since. That leaves what
-        // was written in the same second.
-        if options.is_google() && in_parts(&etag) != Some(false) {
+        // enforces that the source has not been written since.
+        if options.is_google() && !is_md5(&etag) {
+            let (head, modified) = source;
             let modified = modified.context("S3 omitted Last-Modified")?;
-            let modified = modified.fmt(DateTimeFormat::HttpDate)?;
             request.headers.remove(IF_MATCH);
-            request.headers.insert(IF_UNMODIFIED.into(), modified);
-            // A copy of all of the source is good even then. One with metadata of
-            // its own must be of the contents that these belong to. It has the ETag
-            // of its source if that was uploaded in parts, and otherwise a new one.
-            let replaces = request.headers.get("x-amz-metadata-directive");
-            keeps_etag = replaces.is_some_and(|directive| directive == "REPLACE");
-            anyhow::ensure!(
-                !keeps_etag || in_parts(&etag) == Some(true),
-                "cannot change the metadata of S3 object {:?}: Google Cloud Storage cannot tell whether its contents stay the same meanwhile, since it was put together from other objects or is encrypted with a key of yours",
-                request.key
-            );
+            let date = modified.fmt(DateTimeFormat::HttpDate)?;
+            request.headers.insert(IF_UNMODIFIED.into(), date);
+            by_time = Some((modified.secs(), head));
         }
         Ok(Self {
             request,
             etag,
-            keeps_etag,
+            by_time,
             size,
             complete,
             multipart: None,
@@ -339,7 +333,8 @@ impl Prepared {
 
     pub(super) fn requests(&self) -> Vec<Unsigned> {
         let Some(Multipart { id, part_size }) = &self.multipart else {
-            return vec![self.request.clone()];
+            let look = self.by_time.iter().map(|(_, look)| look.clone());
+            return look.chain([self.request.clone()]).collect();
         };
         let key = &self.request.key;
         let mut requests = vec![Unsigned::new("DELETE", key).query("uploadId", id)];
@@ -393,6 +388,46 @@ impl Prepared {
             .await
     }
 
+    /// Before a copy that can tell its source only by the time in which it was written,
+    /// wait until nothing else can have that time, and see that it is still the same.
+    async fn settle<F, A, P>(&self, client: &Client, bucket: &str, acquire: &F) -> Result<()>
+    where
+        F: Fn() -> A,
+        A: Future<Output = Result<P>>,
+        P: Slot,
+    {
+        let Some((modified, look)) = &self.by_time else {
+            return Ok(());
+        };
+        for _ in 0..3 {
+            let time = client::ServiceTime::default();
+            let head = client
+                .head_object()
+                .bucket(look.bucket.as_deref().unwrap_or(bucket))
+                .key(&look.key)
+                .set_version_id(look.query.get("versionId").cloned())
+                .customize()
+                .interceptor(time.clone())
+                .send();
+            let head = acquire().await?.run(head).await;
+            let head = head.map_err(|e| client::request_error("S3 HEAD", e))?;
+            let written = head.last_modified().map(DateTime::secs);
+            if head.e_tag() != Some(&self.etag) || written != Some(*modified) {
+                return Err(client::source_changed("S3 server-side copy"));
+            }
+            let age = time.get().context("S3 omitted the date")? - modified;
+            if age >= SETTLED {
+                return Ok(());
+            }
+            let wait = (SETTLED - age).clamp(1, SETTLED + 1);
+            tokio::time::sleep(Duration::from_secs(wait as u64)).await;
+        }
+        anyhow::bail!(
+            "S3 object {:?} seems to have been written in the future",
+            look.key
+        )
+    }
+
     /// Run the copy, holding a permit from `acquire` for each request and
     /// reporting each copied range's length to `copied` with its permit. A
     /// failed multipart copy drains its started parts, then aborts while
@@ -414,14 +449,10 @@ impl Prepared {
         Q: Slot,
     {
         let Some(Multipart { id, part_size }) = &self.multipart else {
+            self.settle(client, bucket, &acquire).await?;
             let mut permit = acquire().await?;
             permit
-                .run(copy_object(
-                    client,
-                    bucket,
-                    self.request.clone(),
-                    self.keeps_etag.then_some(&self.etag),
-                ))
+                .run(copy_object(client, bucket, self.request.clone()))
                 .await?;
             copied(&mut permit, self.size);
             return Ok(());
@@ -516,19 +547,13 @@ impl Prepared {
     }
 }
 
-/// Send a single CopyObject with exactly the described headers. The copy must have
-/// the ETag `keeps`, if any.
-async fn copy_object(
-    client: &Client,
-    bucket: &str,
-    request: Unsigned,
-    keeps: Option<&String>,
-) -> Result<()> {
+/// Send a single CopyObject with exactly the described headers.
+async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result<()> {
     // If both ends have preconditions, a 412 could be a destination
     // policy refusal. Only identify a changed source when unambiguous.
     let source_only =
         !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
-    let copied = client
+    client
         .copy_object()
         .bucket(bucket)
         .key(&request.key)
@@ -544,10 +569,6 @@ async fn copy_object(
         .send()
         .await
         .map_err(|error| copy_error(error, source_only))?;
-    let etag = copied.copy_object_result().and_then(|copy| copy.e_tag());
-    if keeps.is_some_and(|keeps| etag != Some(keeps)) {
-        return Err(client::source_changed("S3 server-side copy"));
-    }
     Ok(())
 }
 
@@ -601,31 +622,20 @@ mod tests {
         const GOOGLE: &str = "https://storage.googleapis.com";
         const OTHER: &str = "https://t3.storage.dev";
         let modified = DateTime::from_secs(1_600_000_000);
-        // Whether the source is named by its ETag, and whether the copy must have it.
-        // There is none that would bring its own metadata to a composed object.
-        for (endpoint, etag, directive, expected) in [
-            (GOOGLE, MD5, "COPY", Some((true, false))),
-            (GOOGLE, MD5, "REPLACE", Some((true, false))),
-            (GOOGLE, PARTS, "COPY", Some((false, false))),
-            (GOOGLE, PARTS, "REPLACE", Some((false, true))),
-            (GOOGLE, COMPOSED, "COPY", Some((false, false))),
-            (GOOGLE, COMPOSED, "REPLACE", None),
-            (OTHER, PARTS, "REPLACE", Some((true, false))),
+        for (endpoint, etag, named) in [
+            (GOOGLE, MD5, true),
+            (GOOGLE, PARTS, false),
+            (GOOGLE, COMPOSED, false),
+            (OTHER, PARTS, true),
         ] {
             let endpoint = format!("--s3-endpoint={endpoint}");
             let command = ["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint];
             let args = crate::cli::Args::parse_args(&command.map(Into::into)).unwrap();
             let options = args.storage.options.unwrap();
-            let request = Unsigned::new("PUT", "key")
-                .header(IF_MATCH, etag)
-                .header("x-amz-metadata-directive", directive);
-            let copy = Prepared::new(&options, request, Some(&modified), 1, None);
-            let case = format!("{endpoint} {etag} {directive}");
-            let Some((named, keeps)) = expected else {
-                assert!(copy.is_err(), "{case}");
-                continue;
-            };
-            let copy = copy.unwrap();
+            let request = Unsigned::new("PUT", "key").header(IF_MATCH, etag);
+            let source = (Unsigned::new("HEAD", "source"), Some(&modified));
+            let copy = Prepared::new(&options, request, source, 1, None).unwrap();
+            let case = format!("{endpoint} {etag}");
             let headers = &copy.request.headers;
             let (name, value) = match named {
                 true => (IF_MATCH, etag),
@@ -633,7 +643,14 @@ mod tests {
             };
             assert_eq!(headers.get(name).map(String::as_str), Some(value), "{case}");
             assert_eq!(headers.contains_key(IF_MATCH), named, "{case}");
-            assert_eq!(copy.keeps_etag, keeps, "{case}");
+            // The look before the copy is signed ahead with it.
+            let methods: Vec<_> = copy.requests().into_iter().map(|r| r.method).collect();
+            let expected = if named {
+                &["PUT"][..]
+            } else {
+                &["HEAD", "PUT"]
+            };
+            assert_eq!(methods, expected, "{case}");
             assert!(copy.matches(etag), "{case}");
         }
     }

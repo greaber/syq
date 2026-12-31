@@ -555,9 +555,36 @@ pub(super) fn failure<E: aws_sdk_s3::error::ProvideErrorMetadata>(
     }
 }
 
-/// The source of a copy that the service has made was not the one it is made for.
+/// The service's time when it answered a request, in seconds since the epoch.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ServiceTime(std::sync::Arc<std::sync::OnceLock<i64>>);
+impl ServiceTime {
+    pub fn get(&self) -> Option<i64> {
+        self.0.get().copied()
+    }
+}
+impl Intercept for ServiceTime {
+    fn name(&self) -> &'static str {
+        "SyqS3ServiceTime"
+    }
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+        let date = context.response().headers().get("date");
+        let date = date.and_then(|d| DateTime::from_str(d, DateTimeFormat::HttpDate).ok());
+        // The first of several attempts is the earliest.
+        date.map(|date| self.0.get_or_init(|| date.secs()));
+        Ok(())
+    }
+}
+
+/// The source of a copy is no longer the one that the copy is for.
 pub(super) fn source_changed(operation: &str) -> anyhow::Error {
-    anyhow::anyhow!("the object changed at the same time").context(RequestFailure {
+    anyhow::anyhow!("the object changed meanwhile").context(RequestFailure {
         operation: operation.into(),
         status: None,
         region: None,

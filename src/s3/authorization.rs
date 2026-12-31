@@ -665,6 +665,7 @@ impl Signer {
         anyhow::ensure!(
             !self.request.create_only
                 || !request.headers.contains_key("x-amz-copy-source")
+                || request.query.contains_key("uploadId")
                 || !super::is_cloudflare(&self.configuration.endpoint)
                 || request
                     .headers

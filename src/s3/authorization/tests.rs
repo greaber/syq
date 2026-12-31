@@ -1483,6 +1483,12 @@ fn a_create_only_copy_on_cloudflare_is_signed_with_its_own_header() {
     signer.configuration.endpoint = "https://account.r2.cloudflarestorage.com".into();
     assert!(signer.sign(&copy).is_err());
     assert!(signer.sign(&copy.clone().header(OWN, "tag")).is_err());
+    // A part creates nothing yet, and the end of the upload names the usual condition.
+    let part = Unsigned::new("PUT", "allowed/copy")
+        .query("uploadId", "id")
+        .query("partNumber", "1")
+        .header("x-amz-copy-source", "source/key");
+    assert!(signer.sign(&part).is_ok());
     let signed = signer.sign(&copy.header(OWN, "*")).unwrap();
     assert!(signed.contains(OWN), "{signed}");
     // Nor can a command replace it.

@@ -75,6 +75,16 @@ impl Request {
     }
 }
 
+fn http_date(time: std::time::SystemTime) -> String {
+    use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let time = DateTime::from_secs(seconds as i64);
+    time.fmt(DateTimeFormat::HttpDate).unwrap()
+}
+
 /// What other clients do to the objects.
 type Change = fn(&mut State);
 
@@ -136,6 +146,9 @@ struct Faults {
     copies_of: Option<&'static str>,
     /// What other clients do right before the next copy inside the store.
     before_copy: Option<Change>,
+    /// What they do right before the HEAD of the object `tree/big` that comes after
+    /// so many others.
+    before_look: Option<(usize, Change)>,
     /// Listings of the bucket `backup` that ask for objects name the directories
     /// instead that these are in.
     name_directories: bool,
@@ -799,6 +812,17 @@ fn serve_store(
         }
         "HEAD" if key.is_empty() => reply(&mut socket, 200, &[], b"", true),
         "HEAD" => {
+            if key == "tree/big" {
+                let mut faults = faults.lock().unwrap();
+                let due = faults.before_look.take_if(|(others, _)| *others == 0);
+                if let Some((_, change)) = due {
+                    change(&mut state.lock().unwrap());
+                }
+                faults
+                    .before_look
+                    .iter_mut()
+                    .for_each(|(others, _)| *others -= 1);
+            }
             let stored = state
                 .lock()
                 .unwrap()
@@ -809,6 +833,9 @@ fn serve_store(
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
+                    if faults.lock().unwrap().copies_of.is_some() {
+                        fields.push(("Date".into(), http_date(std::time::SystemTime::now())));
+                    }
                     let reports = faults.lock().unwrap().report_checksums;
                     if reports && headers.contains_key("x-amz-checksum-mode") {
                         let sum = base64_sha256(&stored.body);

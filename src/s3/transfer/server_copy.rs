@@ -910,10 +910,15 @@ impl Engine {
             explicit.flags() != 0 || matching_contents,
             must_be_new,
         );
+        let mut look =
+            Unsigned::new("HEAD", &source.key).bucket(source_bucket, &self.options.bucket);
+        if let Some(version) = &source.version {
+            look = look.query("versionId", version);
+        }
         let mut copy = Prepared::new(
             &self.options,
             request,
-            source_head.last_modified(),
+            (look, source_head.last_modified()),
             source.size,
             must_be_new.then_some(Condition::New),
         )?;

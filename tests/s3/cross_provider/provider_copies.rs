@@ -93,13 +93,23 @@ fn google_copies_a_large_object_at_once() {
     assert_eq!(conditions(&store.0), expected);
 }
 
-/// What another client does to an object right before it is copied.
+/// What another client does to an object.
 fn replace(state: &mut State, bucket: &str, last_modified: Option<&'static str>) {
     let id = (bucket.to_owned(), "tree/big".to_owned());
     let object = state.objects.get_mut(&id).unwrap();
     object.body = b"theirs".to_vec();
+    object.headers.clear();
     object.etag = "\"398533d48111e9f664b1f64cb10c4b63\"".to_owned();
     object.last_modified = last_modified.unwrap_or(object.last_modified);
+}
+
+/// How often the store was asked about `tree/big` in `bucket`.
+fn looks(store: &Store, bucket: &str) -> usize {
+    let log = store.log();
+    let looks = log.iter().filter(|request| {
+        request.method == "HEAD" && request.bucket == bucket && request.key == "tree/big"
+    });
+    looks.count()
 }
 
 /// A move keeps a source that was not copied.
@@ -119,29 +129,47 @@ fn google_does_not_copy_what_was_written_since() {
     assert!(store.0.object("backup", "tree/big").is_none(), "{case}");
 }
 
-/// Google cannot tell if the source was replaced in the second in which it was written.
-/// The copy is then of all that is there now, so a move may still remove it.
+/// Google tells objects apart by whole seconds. An object that was just written is
+/// looked at again once another one could no longer have the same time.
 #[test]
-fn google_moves_an_object_that_was_replaced_at_once_as_it_is() {
-    let temp = crate::test_support::tempdir().unwrap();
+fn google_is_given_time_to_tell_a_new_object_from_the_next() {
     let big: &'static [u8] = vec![b'x'; 6 << 20].leak();
     let objects: [Seed<'_>; 1] = [("data", "tree/big", big, &[])];
-    let store = store_at(GOOGLE, &objects, &[("tree/big", PARTS)]);
-    store.0.faults.lock().unwrap().before_copy = Some(|state| replace(state, "data", None));
-    let output = run(temp.path(), &store, &[&["mv"], TREE]);
-    assert!(output.status.success(), "{}", output_text(&output));
-    assert_eq!(
-        store.0.object("backup", "tree/big").unwrap().body,
-        b"theirs"
-    );
-    assert!(store.0.object("data", "tree/big").is_none());
+    for etag in [PARTS, COMPOSED] {
+        for replaced in [false, true] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let store = store_at(GOOGLE, &objects, &[("tree/big", etag)]);
+            let now = http_date(std::time::SystemTime::now()).leak();
+            for object in store.0.state.lock().unwrap().objects.values_mut() {
+                object.last_modified = now;
+            }
+            // The first HEAD is for the plan, and the second comes too soon.
+            if replaced {
+                store.0.faults.lock().unwrap().before_look =
+                    Some((2, |state| replace(state, "data", None)));
+            }
+            let output = run(temp.path(), &store, &[&["cp"], TREE]);
+            let case = format!("{etag} {replaced}\n{}", output_text(&output));
+            assert!(looks(&store.0, "data") >= 3, "{case}");
+            let copy = store.0.object("backup", "tree/big");
+            if replaced {
+                assert_eq!(output.status.code(), Some(23), "{case}");
+                assert!(case.contains("the object changed meanwhile"), "{case}");
+                assert!(copy.is_none(), "{case}");
+            } else {
+                assert!(output.status.success(), "{case}");
+                assert!(copy.unwrap().body == big, "{case}");
+            }
+        }
+    }
 }
 
 /// An uploaded object gets new metadata from a copy onto itself. If another client
-/// replaced it at that moment, its contents are not those of the file, which stays.
+/// replaced it before that, it is left alone, and so is the file.
 #[test]
-fn google_updates_the_metadata_of_what_was_uploaded() {
+fn google_updates_only_the_metadata_of_what_was_uploaded() {
     let time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let mut last_look = 0;
     for replaced in [false, true] {
         let temp = crate::test_support::tempdir().unwrap();
         let file = temp.path().join("file");
@@ -151,36 +179,33 @@ fn google_updates_the_metadata_of_what_was_uploaded() {
         let hashed = ["--integrity-checking", "transfer=blake3"];
         let output = run(temp.path(), &store, &[&["cp"], &to, &hashed]);
         assert!(output.status.success(), "{}", output_text(&output));
-        assert!(store
-            .0
-            .object("backup", "tree/big")
-            .unwrap()
-            .etag
-            .contains("-2"));
+        let uploaded = store.0.object("backup", "tree/big").unwrap();
+        assert!(uploaded.etag.contains("-2"), "{}", uploaded.etag);
         store.0.clear_log();
         let opened = std::fs::File::options().write(true).open(&file).unwrap();
         opened.set_modified(time).unwrap();
+        // The last HEAD of the copy that succeeds is the one before the update.
         if replaced {
-            store.0.faults.lock().unwrap().before_copy =
-                Some(|state| replace(state, "backup", None));
+            store.0.faults.lock().unwrap().before_look =
+                Some((last_look, |state| replace(state, "backup", None)));
         }
         let times = ["--copy-metadata=mtime", "--compare=hash"];
         let output = run(temp.path(), &store, &[&["mv"], &to, &times]);
         let case = format!("{replaced}\n{}", output_text(&output));
-        let expected = [("tree/big".to_owned(), "if-unmodified-since")];
-        assert_eq!(conditions(&store.0), expected, "{case}");
         assert_eq!(file.exists(), replaced, "{case}");
         let object = store.0.object("backup", "tree/big").unwrap();
         if replaced {
             assert_eq!(output.status.code(), Some(23), "{case}");
-            assert!(
-                case.contains("the object changed at the same time"),
-                "{case}"
-            );
+            assert!(case.contains("the object changed meanwhile"), "{case}");
             assert_eq!(object.body, b"theirs", "{case}");
+            assert!(object.headers.is_empty(), "{case} {:?}", object.headers);
+            assert!(conditions(&store.0).is_empty(), "{case}");
         } else {
             assert!(output.status.success(), "{case}");
             assert_eq!(syq_metadata(&object)["mtime"], "1600000000");
+            let expected = [("tree/big".to_owned(), "if-unmodified-since")];
+            assert_eq!(conditions(&store.0), expected, "{case}");
+            last_look = looks(&store.0, "backup") - 1;
         }
     }
 }
