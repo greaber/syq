@@ -10,11 +10,27 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use std::{cell::Cell, sync::Mutex};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 tokio::task_local! {
     static INTERESTED: Cell<Option<oneshot::Sender<String>>>;
     static PREVIEW: Cell<bool>;
+}
+
+pub(super) fn listing<B>(request: &http::Request<B>) -> bool {
+    request.method() == http::Method::GET
+        && request
+            .uri()
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "list-type=2"))
+}
+
+pub(super) fn can_watch<B>(sent: Option<Instant>, response: &http::Response<B>) -> bool {
+    sent.is_some_and(|sent| sent.elapsed() >= crate::s3::tuning::HIGH_LATENCY)
+        && response.status() == http::StatusCode::OK
+        && !response
+            .headers()
+            .contains_key(http::header::CONTENT_ENCODING)
 }
 
 pub(super) fn interested() -> bool {

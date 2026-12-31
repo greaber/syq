@@ -5,9 +5,10 @@
 //! of streams on each one. An opening takes a request slot too. Don't queue
 //! a burst behind a stalled handshake or a peer's stream limit.
 use super::{
-    super::continuations, ahead::Ready, connect_to, http1, pool, CaptureSmithyConnection, Config,
-    Connect, ConnectTimedOut, ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream,
-    TokioIo, CONNECT_TIMEOUT,
+    super::continuations::{self, listing},
+    ahead::Ready,
+    connect_to, http1, pool, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
+    ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
 use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
 use bytes::Bytes;
@@ -80,14 +81,6 @@ pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
         })
         .ok()
         .flatten()
-}
-
-fn listing(request: &Request<SdkBody>) -> bool {
-    request.method() == Method::GET
-        && request
-            .uri()
-            .query()
-            .is_some_and(|query| query.split('&').any(|pair| pair == "list-type=2"))
 }
 
 /// SigV4 uses the host without the default port when the SDK leaves
@@ -661,11 +654,7 @@ impl Turn {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse().ok())
         };
-        let follow = follow.is_some_and(|sent| sent.elapsed() >= crate::s3::tuning::HIGH_LATENCY)
-            && response.status() == http::StatusCode::OK
-            && !response
-                .headers()
-                .contains_key(http::header::CONTENT_ENCODING);
+        let follow = continuations::can_watch(follow, &response);
         HttpResponse::try_from(response.map(|body| {
             let answer = Answer {
                 body,

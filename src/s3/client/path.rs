@@ -3,7 +3,10 @@
 //! Small objects can share a stream in either direction. A group never
 //! shares credentials, outcomes or the provider's request slots.
 mod bulk;
-use super::transport::{self, Pool};
+use super::{
+    continuations,
+    transport::{self, Pool},
+};
 use crate::{
     bwlimit::BandwidthLimit,
     data_path::{mux, Pipe},
@@ -147,6 +150,9 @@ async fn individual(
     request: http::Request<SdkBody>,
     pool: Pool,
 ) -> Result<http::Response<SdkBody>, ConnectorError> {
+    // The shared connection is the link to the helper. The helper
+    // may use either version of HTTP to reach storage.
+    let listing = continuations::interested() && continuations::listing(&request);
     let (mut parts, body) = request.into_parts();
     // The request is already signed. No profile, service credentials,
     // or permission to sign another request goes over the wire.
@@ -159,15 +165,27 @@ async fn individual(
     }
     let end = body.is_end_stream();
     let mut channel = channel.ready().await.map_err(link_error)?;
+    let follow =
+        (listing && end && channel.current_max_send_streams() > 1).then(tokio::time::Instant::now);
+    if follow.is_none() && continuations::previewing() {
+        return std::future::pending().await;
+    }
     let (response, sender) = channel
         .send_request(http::Request::from_parts(parts, ()), end)
         .map_err(link_error)?;
+    if follow.is_some() {
+        continuations::submitted().await;
+    }
     let result = if end {
         response.await.map_err(link_error)?
     } else {
         upload(response, body, sender).await?
     };
-    Ok(result.map(incoming))
+    if continuations::can_watch(follow, &result) && !result.body().is_end_stream() {
+        Ok(result.map(|stream| SdkBody::from_body_1_x(continuations::watch(Incoming(stream)))))
+    } else {
+        Ok(result.map(incoming))
+    }
 }
 
 async fn upload(
@@ -769,6 +787,91 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_distant_helper_with_room_can_start_the_next_page() {
+        use crate::s3::{client::continuations::Continuations, listing::engine::Page};
+        use http_body_util::BodyExt;
+        use tokio::time::{sleep, Duration};
+
+        const FIRST: &str = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>B</NextContinuationToken><Contents>";
+        const END: &str = "<Key>item</Key></Contents></ListBucketResult>";
+        for (lag_ms, streams, early) in [(0, 8, false), (50, 1, false), (50, 8, true)] {
+            let (client, server) = tokio::io::duplex(8192);
+            let peer = tokio::spawn(async move {
+                let mut server = h2::server::Builder::new()
+                    .max_concurrent_streams(streams)
+                    .handshake::<_, Bytes>(server)
+                    .await
+                    .unwrap();
+                let (first, mut reply) = server.accept().await.unwrap().unwrap();
+                assert_eq!(
+                    first.uri().query().unwrap(),
+                    "list-type=2&continuation-token=A"
+                );
+                sleep(Duration::from_millis(lag_ms)).await;
+                let mut body = reply.send_response(http::Response::new(()), false).unwrap();
+                body.send_data(Bytes::from_static(FIRST.as_bytes()), false)
+                    .unwrap();
+                // Wait in virtual time while driving the connection. A page
+                // started from the hint will arrive before the first ends.
+                let second = tokio::select! {
+                    request = server.accept() => Some(request.unwrap().unwrap()),
+                    _ = sleep(Duration::from_secs(1)) => None,
+                };
+                assert_eq!(second.is_some(), early, "delay {lag_ms}, streams {streams}");
+                body.send_data(Bytes::from_static(END.as_bytes()), true)
+                    .unwrap();
+                let (next, mut reply) = match second {
+                    Some(next) => next,
+                    None => server.accept().await.unwrap().unwrap(),
+                };
+                assert_eq!(
+                    next.uri().query().unwrap(),
+                    "list-type=2&continuation-token=B"
+                );
+                reply.send_response(http::Response::new(()), true).unwrap();
+                assert!(server.accept().await.is_none());
+            });
+            let (channel, driver) = h2::client::handshake(client).await.unwrap();
+            let driver = tokio::spawn(driver);
+            let pages = Continuations::default();
+            let send = |name: String| {
+                let channel = channel.clone();
+                async move {
+                    let request = http::Request::get(format!(
+                        "https://example.test/?list-type=2&continuation-token={name}"
+                    ))
+                    .body(SdkBody::empty())
+                    .unwrap();
+                    let response = individual(channel, request, Pool::Usual).await.unwrap();
+                    let data = response.into_body().collect().await.unwrap().to_bytes();
+                    if name == "A" {
+                        assert_eq!(data, format!("{FIRST}{END}"));
+                        Ok(Page {
+                            next: Some("B".into()),
+                            ..Page::default()
+                        })
+                    } else {
+                        assert!(data.is_empty());
+                        Ok(Page {
+                            complete: true,
+                            ..Page::default()
+                        })
+                    }
+                }
+            };
+            assert_eq!(
+                pages.page("A", send).await.unwrap().next.as_deref(),
+                Some("B")
+            );
+            assert!(pages.page("B", send).await.unwrap().complete);
+            drop(pages);
+            drop(channel);
+            peer.await.unwrap();
+            driver.await.unwrap().unwrap();
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_constrained_helper_admits_waiting_requests_in_order() {

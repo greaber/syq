@@ -3343,7 +3343,12 @@ impl Engine {
             client::ListOptions {
                 // The same single-source downloads qualify for listing
                 // ahead when they cannot start copying the first page.
-                overlap_pages: self.may_begin_early() && self.options.gateway.is_none(),
+                overlap_pages: self.may_begin_early()
+                    && self
+                        .options
+                        .gateway
+                        .as_ref()
+                        .is_none_or(|path| !path.paced && path.capacity > 1),
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
