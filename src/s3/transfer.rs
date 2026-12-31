@@ -879,9 +879,8 @@ impl Engine {
             .planned_downloads(whole, plan.iter().map(|job| job.size));
         // Named files have no initial listing on which to negotiate HTTP/2.
         // Leave the lookup connections alone until we know no large download
-        // will need them for its ranges. Give the pool several rounds
-        // to pay for opening connections. With too few workers, waiting
-        // for the first 64 reads could keep us from trying HTTP/2 at all.
+        // will need them for its ranges. With only a few workers we
+        // might never get past the first 64 reads to try HTTP/2.
         if small
             && plan.len() >= 3 * super::tuning::FAR_SMALL_REQUESTS
             && self.options.gateway.is_none()
@@ -890,7 +889,7 @@ impl Engine {
             && self.tuning.request_capacity().min(workers) >= 2 * super::tuning::FAR_SMALL_REQUESTS
             && plan.iter().all(|job| job.source_object.is_some())
         {
-            self.tuning.ahead().named_downloads();
+            self.tuning.ahead().named_downloads(plan.len());
         }
     }
 
@@ -6533,7 +6532,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_plan_of_many_tiny_named_files_can_offer_a_pool() {
+    fn only_a_complete_plan_of_many_tiny_named_files_can_change_reuse() {
         let object = Object {
             key: "key".into(),
             size: 4096,
@@ -6566,7 +6565,7 @@ mod tests {
             // Give the plan room independent of this host's descriptor limit.
             copy.tuning.configure(initial, room, true);
             copy.prepare_downloads(whole, jobs, workers);
-            copy.tuning.ahead().offers_pool()
+            copy.tuning.ahead().named_files().is_some()
         };
         let mut jobs = vec![job; 3 * initial];
         assert!(!check(&jobs[1..], true, 150, room, &[]));

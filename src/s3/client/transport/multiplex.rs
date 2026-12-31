@@ -10,7 +10,10 @@ use super::{
     connect_to, http1, pool, CaptureSmithyConnection, Config, Connect, ConnectTimedOut,
     ConnectionMetadata, ConnectorError, HttpResponse, SdkBody, Stream, TokioIo, CONNECT_TIMEOUT,
 };
-use crate::s3::{client::BODY_IDLE_TIMEOUT, tuning::FIRST_TRIP as SMALL};
+use crate::s3::{
+    client::BODY_IDLE_TIMEOUT,
+    tuning::{FAR_SMALL_REQUESTS, FIRST_TRIP as SMALL, SHARED_ROUNDS},
+};
 use bytes::Bytes;
 use http::{uri::Authority, Method, Request, Uri};
 use http_body::Body;
@@ -116,9 +119,9 @@ fn put_size<B>(request: &Request<B>) -> Option<usize> {
         .filter(|&size| (1..=SMALL as usize).contains(&size))
 }
 
-fn eligible(request: &Request<SdkBody>) -> bool {
+fn can_share(request: &Request<SdkBody>, replacement: bool) -> bool {
     request.uri().scheme_str() == Some("https")
-        && (short_object(request, small_object(), callback()) || listing(request))
+        && (short_object(request, small_object(), callback() || replacement) || listing(request))
         && shareable(request.headers())
 }
 
@@ -343,7 +346,22 @@ impl Pools {
     }
 
     pub(super) fn choose(self: &Arc<Self>, request: &Request<SdkBody>) -> Option<Turn> {
-        if !eligible(request) {
+        let named = match self.connect.ahead.named_files() {
+            Some(files) if request.method() == Method::GET && !callback() && !listing(request) => {
+                // Keep using the lookup connections when the first replies
+                // would leave too little work to grow by sharing.
+                if files <= SHARED_ROUNDS * FAR_SMALL_REQUESTS {
+                    return None;
+                }
+                true
+            }
+            _ => false,
+        };
+        // A replacement may request even a tiny object by range. Once
+        // small reads have grown the request window, opening a connection
+        // per replacement could cost hundreds of handshakes.
+        let replacement = named && request.headers().contains_key(http::header::RANGE);
+        if !can_share(request, replacement) {
             return None;
         }
         let authority = request.uri().authority()?;
@@ -369,6 +387,11 @@ impl Pools {
             state.spread_uploads(|| self.prepared(request.uri()));
         }
         let best = state.best(request.method() == Method::PUT);
+        // A replacement may take a spare stream but must never wait for
+        // one or open a new connection just to negotiate the protocol.
+        if replacement && !matches!(best, Choice::Ready(_)) {
+            return None;
+        }
         // A copy may switch from fetching missing files to checking many
         // existing ones. Use the same pool without making a metadata
         // request probe a new destination for protocol support.
@@ -415,19 +438,13 @@ impl Pools {
             // A batch without a listing can offer HTTP/2 on several
             // connections at once. Try the ordinary pool first but
             // cap the estimate since some connections may be gone.
-            let reuse = if state.active > INDEPENDENT
-                && (callback() || request.method() == Method::GET && !list)
-            {
-                self.connect.ahead.reuse(request.uri(), callback())
-            } else {
-                None
-            };
-            if let Some(connected) = reuse {
+            if state.active > INDEPENDENT && (callback() || named) {
+                let connected = self.connect.ahead.connections(request.uri());
                 paths < MAX_PROBES && state.active > connected.min(MAX_PROBES)
             } else {
                 (list || state.active > INDEPENDENT) && state.opening == 0
             }
-        } else if spread && !following {
+        } else if spread && !following && !replacement {
             true
         } else if let Some(limit) = limit {
             limit > 0 && (!opening || paths.saturating_mul(limit) < state.active)

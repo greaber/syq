@@ -17,6 +17,10 @@ use std::time::Duration;
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_rustls::TlsAcceptor;
 
+fn eligible(request: &Request<SdkBody>) -> bool {
+    can_share(request, false)
+}
+
 fn for_copy(trust: rustls::ClientConfig) -> SharedHttpClient {
     let ahead = Arc::<Ahead>::default();
     ahead.copying();
@@ -661,6 +665,79 @@ async fn callbacks_use_existing_connections_before_making_offers() {
 }
 
 #[tokio::test]
+async fn short_named_downloads_can_keep_the_lookup_connections() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let get = Request::get("https://example.test/a")
+        .body(SdkBody::empty())
+        .unwrap();
+    // At 2,048 reads, fewer than eight rounds of 256 remain after the
+    // first replies. Even the ninth request can use an HTTP/1.1
+    // connection left from looking up the objects.
+    ahead.named_downloads(2048);
+    whole_object(4096, async {
+        let turns = (0..256).map(|_| pools.choose(&get)).collect::<Vec<_>>();
+        assert!(turns.iter().flatten().all(|turn| turn.opening.is_none()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn named_replacements_can_only_take_a_ready_stream() {
+    let ahead = Arc::new(Ahead::default());
+    let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
+    let url = "https://example.test/a";
+    let get = Request::get(url).body(SdkBody::empty()).unwrap();
+    let range = |value: &str| {
+        Request::get(url)
+            .header("range", value)
+            .body(SdkBody::empty())
+            .unwrap()
+    };
+    let replace = range("bytes=0-4095");
+    let origin = OBJECT_SIZE.sync_scope(4096, || pools.choose(&get).unwrap().origin.clone());
+    let (wire, _peer) = tokio::io::duplex(8192);
+    let (sender, _driver) = h2::client::Builder::new()
+        .initial_max_send_streams(2)
+        .handshake(wire)
+        .await
+        .unwrap();
+    let socket = Arc::new(Socket {
+        available: OnceLock::new(),
+        sender,
+        responded: AtomicBool::new(true),
+        busy: AtomicUsize::new(0),
+        retired: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+    });
+    origin.lock().unwrap().ready.push(socket.clone());
+    // An ordinary range cannot join, even with a stream available.
+    assert!(pools.choose(&replace).is_none());
+    ahead.named_downloads(8192);
+    assert!(pools.choose(&range("bytes=4096-8191")).is_none());
+    assert!(pools.choose(&range("bytes=0-999999")).is_none());
+    let mut signed = range("bytes=0-4095");
+    signed
+        .headers_mut()
+        .insert("connection", "close".parse().unwrap());
+    assert!(pools.choose(&signed).is_none());
+    // With one connection a second regular read could open another.
+    // Replacements may only take streams that are already available.
+    let first = pools.choose(&replace).unwrap();
+    let second = pools.choose(&replace).unwrap();
+    for turn in [&first, &second] {
+        assert!(Arc::ptr_eq(turn.socket.as_ref().unwrap(), &socket));
+        assert!(turn.opening.is_none());
+    }
+    assert!(pools.choose(&replace).is_none());
+    drop(second);
+    assert!(pools.choose(&replace).unwrap().socket.is_some());
+    drop(first);
+    origin.lock().unwrap().ready.clear();
+    assert!(pools.choose(&replace).is_none());
+}
+
+#[tokio::test]
 async fn named_gets_reuse_connections_then_offer_a_bounded_pool() {
     let ahead = Arc::new(Ahead::default());
     let pools = Arc::new(Pools::new(Connect::new(ahead.clone(), None, false)));
@@ -685,7 +762,7 @@ async fn named_gets_reuse_connections_then_offer_a_bounded_pool() {
     };
     whole_object(4096, async {
         assert_eq!(count(), [INDEPENDENT]);
-        ahead.named_downloads();
+        ahead.named_downloads(8192);
         assert_eq!(count(), (64..128).collect::<Vec<_>>());
         // Dropping the turns, including cancelled probes, released the slots.
         assert_eq!(count(), (64..128).collect::<Vec<_>>());

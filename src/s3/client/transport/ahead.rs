@@ -63,6 +63,7 @@ pub(in crate::s3) struct Ahead {
     far: Duration,
     pub(super) kept: Duration,
     open: OnceLock<Open>,
+    named: OnceLock<usize>,
     state: Mutex<State>,
 }
 /// Opens a connection to an address, in its turn.
@@ -73,6 +74,7 @@ impl Default for Ahead {
             far: FAR,
             kept: KEPT,
             open: OnceLock::new(),
+            named: OnceLock::new(),
             state: Mutex::default(),
         }
     }
@@ -85,7 +87,6 @@ impl fmt::Debug for Ahead {
 #[derive(Default)]
 struct State {
     copying: bool,
-    named_downloads: bool,
     /// How many connections there should be, and which of them go on to TLS.
     wanted: usize,
     go_on: GoOn,
@@ -338,13 +339,12 @@ impl Ahead {
     pub fn copying(&self) {
         self.state.lock().unwrap().copying = true;
     }
-    /// This copy can negotiate several shared connections at the first GETs.
-    pub fn named_downloads(&self) {
-        self.state.lock().unwrap().named_downloads = true;
+    /// One plan for this copy, known only once all the lookups have finished.
+    pub fn named_downloads(&self, files: usize) {
+        let _ = self.named.set(files);
     }
-    #[cfg(test)]
-    pub fn offers_pool(&self) -> bool {
-        self.state.lock().unwrap().named_downloads
+    pub fn named_files(&self) -> Option<usize> {
+        self.named.get().copied()
     }
     pub(super) fn first_of_copy(&self, to: &http::Uri) -> bool {
         let state = self.state.lock().unwrap();
@@ -415,18 +415,12 @@ impl Ahead {
             .get(&pool_key(to)?)
             .map(|(wait, _)| wait.clone())
     }
-    /// Number of connections a batch may be able to reuse before it offers
-    /// HTTP/2 in parallel. This counts even those that might have closed.
-    pub(super) fn reuse(&self, to: &http::Uri, callback: bool) -> Option<usize> {
+    /// Connections made to this origin, including ones no longer in use.
+    pub(super) fn connections(&self, to: &http::Uri) -> usize {
         let state = self.state.lock().unwrap();
-        if !callback && !state.named_downloads {
-            return None;
-        }
-        Some(
-            pool_key(to)
-                .and_then(|key| state.pools.get(&key))
-                .map_or(0, |(_, count)| *count),
-        )
+        pool_key(to)
+            .and_then(|key| state.pools.get(&key))
+            .map_or(0, |(_, count)| *count)
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
@@ -571,7 +565,6 @@ impl State {
         place.path_and_query = Some(PathAndQuery::from_static("/"));
         *self = Self {
             copying: self.copying,
-            named_downloads: self.named_downloads,
             wanted: self.wanted,
             go_on: self.go_on,
             pools: std::mem::take(&mut self.pools),

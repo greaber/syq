@@ -150,6 +150,8 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// How much work must remain for the request limit to grow from sharing.
+pub(super) const SHARED_ROUNDS: usize = 8;
 /// Maximum body buffered per short request before storage admission.
 /// A group can also keep its command packet until the last reply.
 pub(super) const PATH_BUFFER: u64 = 16 << 10;
@@ -1057,7 +1059,7 @@ impl State {
                 round >= HIGH_LATENCY
                     && response.as_secs_f64().max(per_read) <= 1.25 * round.as_secs_f64()
                     && files != u64::MAX
-                    && files >= 8 * limit as u64
+                    && files >= SHARED_ROUNDS as u64 * limit as u64
             });
         let after = control.policy.decide(limit, max, sample, sharing);
         super::diagnostics::request_window(

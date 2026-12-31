@@ -115,23 +115,27 @@ the connection to a storage helper even when the service uses HTTP/1.1,
 unless a link on either side has a bandwidth limit. If the listing stops,
 one request may go unused. Syq waits until it needs the page before retrying.
 
-When you name each source, syq may have no listing on which to negotiate
-HTTP/2. For a direct download from a distant service, syq can try HTTP/2
-on up to 64 connections at once after checking the whole plan. The plan
-must have at least 768 objects, each at most 14,600 bytes. Syq needs
-room for at least 512 objects and requests at once, with automatic
-request tuning, retries enabled and no bandwidth limit.
+When you name each source, syq checks the objects individually. On a
+direct download from a distant service, it can reuse the connections
+from those checks for the reads. With 768 to 2,048 small objects, syq
+keeps using HTTP/1.1. With more, it can try HTTP/2 on up to 64 connections
+at once after reusing up to 64 for the first reads. When replacing an
+existing file, a range request starting at the first byte can use a free
+stream on one of those connections.
 
-The first reads can reuse up to 64 connections from the metadata checks
-before syq tries HTTP/2. A service that only supports HTTP/1.1 may still
-see extra connections. More reads in flight can increase peak memory.
+This choice requires a complete plan with no object over 14,600 bytes,
+room for at least 512 objects and requests at once, automatic request
+tuning, retries enabled and no bandwidth limit. An HTTP/1.1 service
+may still see extra connections. More reads in flight can increase
+peak memory.
 
 In a batch of [stream callbacks](stream-mappings.md), syq can also share
 connections for small buffered uploads and the first read of each object
 (up to 16 KiB), even if the object is larger. This works both directly and
 through a storage helper. Syq can reuse connections opened for metadata
-checks before opening more. Other ranged reads, retries of these callback
-requests, large or empty uploads and uploads streamed from disk use HTTP/1.1.
+checks before opening more. Other callback ranges, retries of these
+callback requests, large or empty uploads and uploads streamed from disk
+use HTTP/1.1.
 
 If syq finishes listing before it starts a download and all objects
 are small, it can double the number of requests in flight to a distant
