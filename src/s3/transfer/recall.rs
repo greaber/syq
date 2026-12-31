@@ -840,13 +840,7 @@ impl Engine {
             async move {
                 engine.check_cancelled()?;
                 let kind = source.kind();
-                // Both check that the source is still the one planned, and
-                // that it can be read, as for any other unchanged file.
-                let checked = match kind {
-                    ObjectKind::File => source.open().map(drop),
-                    _ => source.bytes().map(drop),
-                };
-                let result = checked.map(|()| {
+                let result = engine.check_unchanged(&source).map(|()| {
                     let size = source.object_size();
                     engine.progress.bytes_unchanged.fetch_add(size, Relaxed);
                     let basis = match engine.same_upload(&source, true) {
