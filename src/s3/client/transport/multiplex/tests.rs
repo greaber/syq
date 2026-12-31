@@ -1626,7 +1626,8 @@ async fn requests_share_streams_while_there_is_no_port() {
         let ahead = Arc::<Ahead>::default();
         ahead.copying();
         let mut connect = Connect::new(ahead, Some(trust), false);
-        connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+        let ports = Arc::new(ports::Ports::with_room(1));
+        connect.tcp.ports = ports.clone();
         let transport = super::super::over(connect);
         let pools = transport.small.clone();
         let client = SharedHttpClient::new(transport);
@@ -1674,6 +1675,8 @@ async fn requests_share_streams_while_there_is_no_port() {
         let (second, first) = tokio::join!(tokio::time::timeout(limit, second), end);
         let second = second.unwrap();
         assert!(second.is_ok(), "{streams} {second:?}");
+        // Whoever has to do without another connection says why.
+        assert!(ports.told());
         drop(second);
         if let Some((end, first)) = first {
             end.send(()).unwrap();
@@ -1751,9 +1754,11 @@ async fn small_objects_share_other_connections_while_there_is_no_port() {
         }
     });
     let mut connect = Connect::new(Arc::default(), Some(trust), false);
-    connect.tcp.ports = Arc::new(ports::Ports::with_room(1));
+    let ports = Arc::new(ports::Ports::with_room(1));
+    connect.tcp.ports = ports.clone();
     let client = SharedHttpClient::new(super::super::over(connect));
     get(&client, &url).await.unwrap();
+    assert!(!ports.told());
     let batch = (0..4 * INDEPENDENT).map(|_| whole_object(4, get(&client, &url)));
     let limit = Duration::from_secs(10);
     let batch = futures_util::future::join_all(batch);

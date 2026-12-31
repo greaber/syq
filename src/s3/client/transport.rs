@@ -42,10 +42,9 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, OnceLock, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
@@ -563,7 +562,9 @@ impl Service<http::Uri> for Tcp {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (began, looked_up) = (Instant::now(), LookedUp::default());
+        // When the last attempt began, without any wait for a port before it.
+        let began = Arc::new(Mutex::new(Instant::now()));
+        let looked_up = LookedUp::default();
         // The connector tries the addresses of one family after those of the other, and reports
         // only what came of the last. If that is an error of this machine, another may be the
         // reason. Then only those count that this machine can reach.
@@ -599,6 +600,7 @@ impl Service<http::Uri> for Tcp {
                 }
             };
             let connect = || {
+                *began.lock().unwrap() = Instant::now();
                 let (first, mut connector) = (connector.call(uri.clone()), connector.clone());
                 let (uri, reachable) = (uri.clone(), reachable.clone());
                 async move {
@@ -610,8 +612,10 @@ impl Service<http::Uri> for Tcp {
                     }
                 }
             };
+            // Those that are opened ahead of requests may never be needed.
+            let asked = turn.is_none();
             let stream = ports
-                .connect(&uri, patience.as_ref(), reaches, connect)
+                .connect(&uri, asked, patience.as_ref(), reaches, connect)
                 .await?;
             if short_of_memory {
                 keep_little_unsent(stream.inner());
@@ -621,9 +625,9 @@ impl Service<http::Uri> for Tcp {
                 return Ok(stream);
             }
             if let Some(ahead) = ahead.upgrade() {
-                let began = looked_up.get().copied().unwrap_or(began);
-                let waited = patience.map_or(Duration::ZERO, |patience| patience.waited());
-                ahead.connected(&uri, began.elapsed().saturating_sub(waited));
+                let began = *began.lock().unwrap();
+                let looked_up = looked_up.get().copied();
+                ahead.connected(&uri, looked_up.map_or(began, |at| at.max(began)).elapsed());
             }
             Ok(stream)
         })

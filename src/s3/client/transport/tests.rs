@@ -654,7 +654,7 @@ async fn each_shortage_has_a_wait_of_its_own() {
             port.then_some(()).ok_or(error)
         };
         let began = Instant::now();
-        let connected = ports.connect(&to, patience.as_ref(), || async { true }, connect);
+        let connected = ports.connect(&to, true, patience.as_ref(), || async { true }, connect);
         (connected.await.is_ok(), began.elapsed())
     };
     const NOW: Duration = Duration::ZERO;
@@ -719,7 +719,9 @@ async fn a_failed_lookup_does_not_begin_another_wait_for_a_port() {
     loop {
         let patience = ports::Patience::new(capture(), Arc::default());
         let reaches = async || true;
-        let error = ports.connect(&to, Some(&patience), &reaches, connect).await;
+        let error = ports
+            .connect(&to, true, Some(&patience), &reaches, connect)
+            .await;
         if source::<ResolveDnsError>(&*error.unwrap_err()).is_none() {
             break;
         }

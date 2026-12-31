@@ -67,7 +67,7 @@ impl Patience {
             capture: (!before).then_some(capture),
         }
     }
-    pub fn waited(&self) -> Duration {
+    fn waited(&self) -> Duration {
         let (before, since) = *self.waited.lock().unwrap();
         before + since.map_or(Duration::ZERO, |since| since.elapsed())
     }
@@ -182,11 +182,12 @@ pub(super) fn reachable(
 
 impl Ports {
     /// Make a TCP connection to `to` with `connect`, and with `patience` wait for a port if
-    /// there is none. A system without an address that `reaches` the service fails in the
+    /// there is none. If a request `asked` for it, the user gets to know of that. A system without an address that `reaches` the service fails in the
     /// same way as one without a port.
     pub async fn connect<T, E, F, R>(
         &self,
         to: &http::Uri,
+        asked: bool,
         patience: Option<&Patience>,
         reaches: impl Fn() -> R,
         mut connect: impl FnMut() -> F,
@@ -234,12 +235,12 @@ impl Ports {
                     }
                 }
             };
+            if asked && !self.said.swap(true, Relaxed) {
+                crate::open_files::no_port(authority.host());
+            }
             let Some(patience) = patience else {
                 return Err(error);
             };
-            if !self.said.swap(true, Relaxed) {
-                crate::open_files::no_port(authority.host());
-            }
             if !towards.wait(patience).await? {
                 return Err(error);
             }
@@ -263,6 +264,10 @@ impl Ports {
             room: Some(connections.into()),
             ..Self::default()
         }
+    }
+    #[cfg(test)]
+    pub fn told(&self) -> bool {
+        self.said.load(Relaxed)
     }
     #[cfg(test)]
     pub fn set_room(&self, connections: usize) {
