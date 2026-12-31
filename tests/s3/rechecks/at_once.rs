@@ -182,6 +182,24 @@ fn one_refused_file_is_looked_up_in_the_listing() {
     assert_eq!(store.contents("b"), b"b");
 }
 
+/// Once the service has refused some files, those that have not gone yet wait for the
+/// usual way.
+#[test]
+fn a_refusal_keeps_others_from_going() {
+    let store = store();
+    for i in 0..40 {
+        std::fs::write(store.path(&format!("tree/{i}")), "contents").unwrap();
+    }
+    *store.state.refuses.lock().unwrap() = Some((403, "AccessDenied"));
+    let output = store.upload_to_known(&["--resource-limits=s3-requests=4"]);
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let sent = store
+        .log()
+        .into_iter()
+        .filter(|sent| sent.starts_with("PUT"));
+    assert!(sent.count() < 20, "{:?}", store.log());
+}
+
 /// A file that fails for another reason gets its usual attempts, and fails as usual.
 #[test]
 fn a_failed_file_gets_its_usual_attempts() {

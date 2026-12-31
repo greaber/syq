@@ -70,8 +70,8 @@ impl Engine {
         note(&directory.join("syq/s3-sent"), &bucket, keys)
     }
     /// Upload the files of `plan` if nothing has their keys. Returns those that were not
-    /// stored, for whatever reason. Each has just one attempt, which says nothing about
-    /// the service, since the usual ones follow.
+    /// stored, for whatever reason. Each has just one attempt, or none after another has
+    /// failed. That says nothing about the service, since the usual ones follow.
     pub(super) async fn send_new(self: &Arc<Self>, plan: Vec<Source>) -> Result<Vec<Source>> {
         let sizes = plan.iter().map(|source| source.meta.len);
         let workers = self.batch_workers(sizes, |_| Some(Listed::Unknown))?;
@@ -79,6 +79,11 @@ impl Engine {
         parallel(plan, workers, |source| {
             let (engine, left) = (self.clone(), left.clone());
             async move {
+                // What kept one from being stored may keep others, too.
+                if !left.lock().await.is_empty() {
+                    left.lock().await.push(source);
+                    return Ok(());
+                }
                 match engine.send_if_new(source.clone()).await {
                     Ok(outcome) => {
                         let (label, key) = (&source.label, &source.key);

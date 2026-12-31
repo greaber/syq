@@ -391,8 +391,8 @@ with one HEAD request for the bucket itself.
   that this machine hasn't sent before, starting an hour after its first upload to
   the bucket. `~/.cache/syq/s3-sent/` holds 8 bytes for each name. Copies with
   `--prune`, `--auth-from`, `--copy-if`, `--only-existing`, `--compare size`, a
-  bandwidth limit, or any `--if-exists` other than `update` always ask first, and
-  so does `syq mv`.
+  bandwidth limit, or any `--if-exists` other than `update` always ask first. So
+  do `syq mv`, and copies to Google with headers of your own.
 
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't
