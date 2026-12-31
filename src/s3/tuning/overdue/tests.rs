@@ -554,9 +554,9 @@ async fn a_part_that_is_not_answered_has_a_second_try() {
         copy.run(waited - 0.2).await;
         copy.last()
     };
-    assert_eq!(run(true, 0, 1.0).await, [0, 1]);
-    // The long one is not late yet. The other has waited since long before.
-    assert_eq!(run(true, 0, 0.4).await, [1]);
+    assert_eq!(run(true, 0, 2.0).await, [0, 1]);
+    // They are not late yet.
+    assert!(run(true, 0, 0.4).await.is_empty());
     assert!(run(false, 0, 5.0).await.is_empty());
     // An eighth of what the others sent is not enough for another 8 MiB, but for 1 MiB.
     assert_eq!(run(true, 8 * MIB, 5.0).await, [1]);

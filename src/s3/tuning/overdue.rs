@@ -86,8 +86,9 @@ const FEW: usize = 8;
 const SECOND_TRIES: usize = 3;
 const ROOM: f64 = 0.3;
 /// A part gets a second try if it has waited so many times as long for its answer as is
-/// usual, and longer than the second try would take.
-const WAITS: f64 = 2.0;
+/// usual, and longer than the second try would take. Three times would find a few more late
+/// parts, and send many more that are answered in a moment anyway.
+const WAITS: f64 = 4.0;
 
 /// What the budget knows of the long uploads in flight.
 #[derive(Default)]
