@@ -1679,14 +1679,11 @@ impl ListingObjects {
             Self::Timed(objects) => objects.push((key, size, time)),
         }
     }
-    fn len(&self) -> usize {
-        match self {
-            Self::Plain(objects) => objects.len(),
-            Self::Timed(objects) => objects.len(),
-        }
-    }
     fn is_empty(&self) -> bool {
-        self.len() == 0
+        match self {
+            Self::Plain(objects) => objects.is_empty(),
+            Self::Timed(objects) => objects.is_empty(),
+        }
     }
     fn sort(&mut self) {
         match self {
@@ -1696,7 +1693,10 @@ impl ListingObjects {
     }
     /// Where these objects are, once sorted, and those with the keys `taken`.
     fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
-        let count = self.len();
+        let count = match self {
+            Self::Plain(objects) => objects.len(),
+            Self::Timed(objects) => objects.len(),
+        };
         let key = |at: usize| match self {
             Self::Plain(objects) => objects[at].0.as_str(),
             Self::Timed(objects) => objects[at].0.as_str(),
@@ -2075,7 +2075,7 @@ pub(super) async fn list_limited(
     // A listing in parts, and any of a directory bucket, can reach what is in a
     // directory before its marker.
     let each = each.filter(|_| !inner.divides && !inner.slash_only());
-    let overlap_pages = overlap_pages
+    let remember_length = overlap_pages
         && concurrency > 1
         && !inner.divides
         && !inner.slash_only()
@@ -2083,19 +2083,16 @@ pub(super) async fn list_limited(
         && beside_copies.is_none()
         && slots.is_none()
         && matcher.is_none()
-        && each.is_none()
         && !beside;
-    const LONG_LISTING: usize = 8 * engine::split::PAGE;
+    // A copy that takes files as they arrive cannot overlap pages,
+    // but the next copy can use the size of this listing.
+    let overlap_pages = remember_length && each.is_none();
     let expected = places.and_then(|seen| seen.expected(prefix));
     let mut store = Checked {
         continuations: None,
         // On a repeat, the idle connection may have carried only a
         // metadata check. Allow several pages for it to get up to speed.
-        use_spare: AtomicBool::new(
-            expected
-                .as_ref()
-                .is_some_and(|place| place.keys() >= LONG_LISTING),
-        ),
+        use_spare: AtomicBool::new(expected.as_ref().is_some_and(Expected::fills_many_pages)),
         inner: &inner,
         root: prefix,
         discovery_denied: AtomicBool::new(false),
@@ -2216,6 +2213,7 @@ pub(super) async fn list_limited(
             objects = ListingObjects::new(retain_times);
         }
         let mut excluded = 0;
+        let mut listed = 0;
         let mut subtrees = HashSet::new();
         given.start_over();
         // The root either splits after its first page or continues in
@@ -2241,6 +2239,7 @@ pub(super) async fn list_limited(
                     }
                     None => {
                         if let Some(seen) = seen {
+                            listed += 1;
                             seen.listed(&entry);
                         }
                         if let Some(entry) = given.offer(entry, prefix, store.offers())? {
@@ -2271,8 +2270,9 @@ pub(super) async fn list_limited(
                     // subdirectories. Counting all cached keys would also
                     // count objects removed in previous copies.
                     let places = places.or_else(|| {
-                        (overlap_pages && objects.len() >= LONG_LISTING)
-                            .then(|| Expected::somewhere(prefix, objects.len()))
+                        remember_length
+                            .then(|| Expected::somewhere(prefix, listed))
+                            .filter(Expected::fills_many_pages)
                     });
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);

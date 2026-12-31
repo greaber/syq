@@ -998,24 +998,25 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
         }
     }
 
-    async fn walk(
-        seen: &Seen,
-        files: usize,
-        probe: usize,
-        old_plan: bool,
-        split: bool,
-        allowed: bool,
-    ) {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Start {
+        Ordinary,
+        SavedPlan,
+        Split,
+        Streaming,
+    }
+
+    async fn walk(seen: &Seen, files: usize, probe: usize, start: Start, allowed: bool) {
         let used = Arc::new(Mutex::new(Vec::new()));
         let children = Arc::new(Mutex::new(0));
         let service = client(Directory {
             files,
             probe,
-            split,
+            split: start == Start::Split,
             children: children.clone(),
             used: used.clone(),
         });
-        if old_plan {
+        if start == Start::SavedPlan {
             let store = S3 {
                 client: service.clone(),
                 bucket: "bucket".into(),
@@ -1026,6 +1027,11 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
                 .collect();
             seen.expect(Expected::new(&store, "dir/", keys.len(), |i| &keys[i]).unwrap());
         }
+        let mut delivered = 0;
+        let mut accept = |_: &crate::s3::listing::engine::Entry| {
+            delivered += 1;
+            Ok(())
+        };
         let listing = list_limited(
             &service,
             Some("https://store.invalid"),
@@ -1034,6 +1040,11 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
             8,
             ListOptions {
                 overlap_pages: true,
+                each: if start == Start::Streaming {
+                    Some(&mut accept)
+                } else {
+                    None
+                },
                 seen: Some(seen),
                 again: seen.is_empty(),
                 ..Default::default()
@@ -1041,29 +1052,34 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
         )
         .await
         .unwrap();
-        assert_eq!(listing.into_objects().len(), files);
-        if split {
+        assert_eq!(listing.into_objects().len() + delivered, files);
+        if start == Start::Streaming {
+            assert!(delivered > 1000);
+            assert!(used.lock().unwrap().iter().all(|&early| !early));
+            return;
+        }
+        if start == Start::Split {
             assert_ne!(*children.lock().unwrap(), 0);
         }
         assert_eq!(
             *used.lock().unwrap(),
             vec![allowed; (files - 1) / 1000],
-            "files {files}, probe {probe}, previous plan {old_plan}, split {split}"
+            "files {files}, probe {probe}, start {start:?}"
         );
     }
 
-    for (probe, old_plan, split, allowed) in [
-        (1000, false, false, true),
-        (500, false, false, true),
-        (499, false, false, false),
-        (1000, true, false, false),
+    for (probe, start, allowed) in [
+        (1000, Start::Ordinary, true),
+        (500, Start::Ordinary, true),
+        (499, Start::Ordinary, false),
+        (1000, Start::SavedPlan, false),
         // The delimiter page names two children, but doesn't agree with
         // the first ordinary page. Newer idle connections can be cold.
-        (500, false, true, false),
+        (500, Start::Split, false),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let seen = Seen::open_in(temp.path(), "dir/");
-        walk(&seen, 1500, probe, old_plan, split, allowed).await;
+        walk(&seen, 1500, probe, start, allowed).await;
     }
 
     // Old keys stay in the cache while the live directory shrinks.
@@ -1085,10 +1101,17 @@ async fn a_warm_spare_or_a_long_previous_listing_allows_http1_page_overlap() {
         );
     }
     seen.save();
-    for (files, allowed) in [(7999, false), (8000, false), (3000, true), (3000, false)] {
+    for (files, start, allowed) in [
+        (7999, Start::Ordinary, false),
+        // The copy takes the files as they arrive. Its first repeat
+        // should already know how many pages to expect.
+        (8000, Start::Streaming, false),
+        (3000, Start::Ordinary, true),
+        (3000, Start::Ordinary, false),
+    ] {
         let seen = open();
         assert!(!seen.is_empty());
-        walk(&seen, files, 0, false, false, allowed).await;
+        walk(&seen, files, 0, start, allowed).await;
         seen.save();
     }
 }

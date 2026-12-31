@@ -531,9 +531,9 @@ impl Expected {
             keys: self.keys,
         }
     }
-    /// How many keys the listing saw.
-    pub fn keys(&self) -> usize {
-        self.keys
+    /// Enough pages to make up for a slow start on a spare connection.
+    pub fn fills_many_pages(&self) -> bool {
+        self.keys >= 8 * PAGE
     }
     /// Whether there were more keys than a page shows.
     pub fn goes_on(&self) -> bool {
@@ -542,7 +542,9 @@ impl Expected {
     /// Whether both name the same directories, with about as much in them.
     pub fn agrees(&self, other: &Self) -> bool {
         let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));
-        (&self.levels, &self.children) == (&other.levels, &other.children) && many <= 2 * few
+        (&self.levels, &self.children) == (&other.levels, &other.children)
+            && many <= 2 * few
+            && self.fills_many_pages() == other.fills_many_pages()
     }
     /// What to list first with up to `concurrency` requests at once. `None`
     /// when so few, or so many for the keys, are of no use.
