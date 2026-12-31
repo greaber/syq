@@ -3565,10 +3565,9 @@ fn run_transfer(
     let mut last_listing = None;
     let (mut src_ctl, mut dst_ctl, local_capacity) = {
         let (a, b) = (src_ep.clone(), args.clone());
-        // The local receiver inherits our limits. On a local copy sample
-        // once on the source thread while the receiver process starts.
-        // On remote copies wait until after connecting and any installs.
-        let sample_here = autotune && opts.same_host;
+        // Sample this machine's limits on the source thread while the other one waits
+        // for a login, or for the local receiver, which inherits them.
+        let sample_here = autotune && !opts.src_remote;
         let source_progress = progress.clone();
         let t = std::thread::Builder::new()
             .spawn(move || -> Result<_> {
@@ -3629,8 +3628,11 @@ fn run_transfer(
         }) {
             progress.clock.helper_install.record(installation);
         }
+        // Much can have changed during an installation.
+        let installed = real_remote_spec(&dst_ep)
+            .is_some_and(|spec| spec.diagnostics().helper_installation.is_some());
         match (src_ctl, dst_ctl) {
-            (Ok((a, capacity)), Ok(b)) => (a, b, capacity),
+            (Ok((a, capacity)), Ok(b)) => (a, b, capacity.filter(|_| !installed)),
             (Err(e), _) | (_, Err(e)) => {
                 progress.stop();
                 return Err(e);
