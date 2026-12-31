@@ -1753,6 +1753,88 @@ async fn uploads_wait_for_a_stream_however_their_bodies_come() {
     }
 }
 
+/// A connection of the usual pool can turn out to be closed before anything is sent. Without a
+/// port for another, the request takes a stream then as well.
+#[tokio::test]
+async fn a_request_that_got_a_closed_connection_takes_a_stream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// Runs connections, but not while they are held up. So they notice late that they are closed.
+    #[derive(Clone, Default)]
+    struct HeldUp(Arc<Mutex<Option<Vec<std::task::Waker>>>>);
+    impl<F: Future<Output: Send> + Send + 'static> hyper::rt::Executor<F> for HeldUp {
+        fn execute(&self, connection: F) {
+            let (held_up, mut connection) = (self.0.clone(), Box::pin(connection));
+            tokio::spawn(poll_fn(move |cx| {
+                if let Some(waiting) = &mut *held_up.lock().unwrap() {
+                    waiting.push(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                connection.as_mut().poll(cx)
+            }));
+        }
+    }
+    let held_up = HeldUp::default();
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(2));
+    let mut transport = super::super::over(connect.clone());
+    transport.usual = legacy::Client::builder(held_up.clone()).build(connect);
+    let client = SharedHttpClient::new(transport);
+    let (close, closes) = tokio::sync::oneshot::channel::<()>();
+    let server = async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let socket = listener.accept().await.unwrap().0;
+        let shared = acceptor.accept(socket).await.unwrap();
+        let shared = async {
+            let mut shared = h2::server::handshake(shared).await.unwrap();
+            while let Some(Ok((_, mut respond))) = shared.accept().await {
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            }
+        };
+        let single = async {
+            let socket = listener.accept().await.unwrap().0;
+            let mut single = acceptor.accept(socket).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(single.read_u8().await.unwrap());
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            single.write_all(answer).await.unwrap();
+            closes.await.unwrap();
+            single.shutdown().await.unwrap();
+        };
+        tokio::join!(shared, single);
+    };
+    let requests = async {
+        // As long as this one goes on, another request asks for a connection of its own.
+        let _list = get(&client, &format!("{url}?list-type=2")).await.unwrap();
+        get(&client, &url).await.unwrap();
+        // It goes back to the pool, and is closed then.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *held_up.0.lock().unwrap() = Some(Vec::new());
+        close.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut request = std::pin::pin!(whole_object(4, get(&client, &url)));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let waiting = held_up.0.lock().unwrap().take().unwrap();
+        waiting.into_iter().for_each(std::task::Waker::wake);
+        let limit = Duration::from_secs(10);
+        let answer = tokio::time::timeout(limit, request).await.unwrap().unwrap();
+        // It came over HTTP/2, and not from the closed one.
+        assert!(answer.extension::<ports::Held>().is_some());
+    };
+    tokio::select! {
+        () = server => panic!("the service goes on"),
+        () = requests => {}
+    }
+}
+
 /// Whoever wants to know why such a request took so long hears of it also if it is given up.
 #[tokio::test]
 async fn a_request_without_a_stream_has_waited_for_a_port() {

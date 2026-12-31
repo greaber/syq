@@ -591,9 +591,12 @@ impl Turn {
         // Once it has got a port, it must keep to that, which would be held for a minute.
         let instead = async {
             while waiting.wait_for(|waits| *waits).await.is_ok() {
+                // It takes a while to find no port. If the usual pool has got a connection
+                // for this request meanwhile, the next poll takes that one.
+                tokio::task::yield_now().await;
                 tokio::select! {
                     biased;
-                    _ = waiting.wait_for(|waits| !*waits) => {}
+                    _ = waiting.changed() => {}
                     socket = stream(ports::LONGEST) => match socket {
                         Some(socket) => return socket,
                         None => break,
@@ -608,8 +611,9 @@ impl Turn {
         tokio::select! {
             biased;
             response = response => match response {
-                // There has been none for long, but streams may still become free.
-                Err(error) if ports::is_shortage(&error) => {
+                // There has been none for long, or the pool gave it a dead connection. Streams
+                // may still become free.
+                Err(error) if ports::is_shortage(&error) && !self.is_alone() => {
                     let _waits = waits_for_port();
                     let socket = stream(ports::LONGEST).await;
                     socket.map(|socket| Free::Stream(again, socket)).ok_or(error)

@@ -59,6 +59,12 @@ impl Asks {
 pub(super) fn patience() -> Option<ports::Patience> {
     let asks = REQUEST.try_with(Clone::clone).ok()?;
     let (held, waits) = asks.waits?;
+    // Hyper tries again if a connection from the pool failed before anything was sent. Whoever
+    // watches the wait has something else to use then, but could no longer tell whether the
+    // request has been sent. So it had better fail.
+    if !waits.is_closed() && asks.capture.connection_metadata().is_some() {
+        return None;
+    }
     Some(ports::Patience::new(asks.capture, held, waits))
 }
 pub(super) fn took_another() -> BoxError {
