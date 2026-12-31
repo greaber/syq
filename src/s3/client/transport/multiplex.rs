@@ -615,7 +615,12 @@ impl Turn {
         // of the usual pool, or a port.
         let since = Instant::now();
         let socket = loop {
+            if let Some(socket) = &self.socket {
+                break socket.clone();
+            }
             let alone = self.is_alone();
+            let waits = !alone && since.elapsed() < ports::LONGEST;
+            let next = if waits { copy(&request) } else { None };
             if held && !alone {
                 if let Some(ports::Waited(waited)) = request.extensions().get() {
                     waited.store(true, Relaxed);
@@ -623,13 +628,13 @@ impl Turn {
                 let _waits = crate::s3::stall::waits_for_port();
                 let available = self.origin.lock().unwrap().available.clone();
                 let upload = request.method() == Method::PUT;
-                self.socket = self.spare(available, ports::PAUSE, upload).await;
+                // One that cannot be repeated has no other chance for a stream.
+                let wait = next.as_ref().map_or(SPARE, |_| ports::PAUSE);
+                self.socket = self.spare(available, wait, upload).await;
+                if self.socket.is_some() {
+                    continue;
+                }
             }
-            if let Some(socket) = &self.socket {
-                break socket.clone();
-            }
-            let waits = !alone && since.elapsed() < ports::LONGEST;
-            let next = if waits { copy(&request) } else { None };
             let response = http1(&usual, request, reuse.clone(), alone).await;
             match (response, next) {
                 (Err(error), Some(next)) if ports::is_shortage(&error) => {
