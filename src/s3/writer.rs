@@ -1272,9 +1272,7 @@ mod tests {
         };
         assert_eq!(taken(Some(SIZE)), 0);
         assert!(taken(None) >= SIZE);
-        if room < u64::MAX {
-            assert!(taken(Some(room)) >= SIZE);
-        }
+        assert!(taken(Some(room)) >= SIZE);
     }
 
     #[test]

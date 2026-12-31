@@ -6087,8 +6087,8 @@ pub(crate) fn on_nfs(file: &File) -> bool {
     opened_file_system(file).is_ok_and(|(_, traits)| skip_nfs_preallocation(traits))
 }
 
-/// The bytes that still fit on the tmpfs that holds `file`, or `u64::MAX` if it has no limit.
-/// `None` on other filesystems.
+/// The bytes that still fit on the tmpfs that holds `file`, or 0 if it has no limit. `None` on
+/// other filesystems.
 #[cfg(target_os = "linux")]
 pub(crate) fn tmpfs_room(file: &File) -> Option<u64> {
     let (_, traits) = opened_file_system(file).ok()?;
@@ -6103,9 +6103,6 @@ pub(crate) fn tmpfs_room(file: &File) -> Option<u64> {
         }
         stats.assume_init()
     };
-    if stats.f_blocks == 0 {
-        return Some(u64::MAX);
-    }
     Some(stats.f_bavail.saturating_mul(stats.f_frsize))
 }
 

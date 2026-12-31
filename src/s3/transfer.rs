@@ -60,7 +60,10 @@ use std::{
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     pin::pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, sync::Mutex};
@@ -1132,7 +1135,7 @@ impl Engine {
             self.progress
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
-            self.progress.scan_done.store(whole, Relaxed);
+            self.progress.scan_done.store(whole, Release);
             if whole {
                 for job in &plan {
                     directories.expect(&destination.root, job, &self.args)?;
@@ -4839,7 +4842,7 @@ impl Engine {
             let allocation = file.clone();
             // Unless the listing goes on, or was wrong about this object. Each file
             // can take up to a page more than its length.
-            let known = self.progress.scan_done.load(Relaxed) && size == job.size;
+            let known = self.progress.scan_done.load(Acquire) && size == job.size;
             let left = known.then(|| {
                 let pages = self
                     .progress
