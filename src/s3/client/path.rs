@@ -320,10 +320,14 @@ fn outgoing(body: SdkBody, length: Option<u64>) -> (SdkBody, Option<Arc<AtomicBo
         return (body, None);
     }
     let sent = Arc::new(AtomicBool::new(length == Some(0)));
-    let body = SdkBody::from_body_1_x(Outgoing {
-        body,
-        remaining: length,
-        sent: sent.clone(),
+    let done = sent.clone();
+    // The request may have to look for a connection more than once.
+    let body = body.map_preserve_contents(move |body| {
+        SdkBody::from_body_1_x(Outgoing {
+            body,
+            remaining: length,
+            sent: done.clone(),
+        })
     });
     (body, Some(sent))
 }
@@ -522,11 +526,14 @@ impl HttpConnector for Limited {
 /// Charge actual service body bytes at the provider connection. Keep
 /// trailers intact, and do not count private framing or tunnel headers.
 fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
-    use futures_util::StreamExt as _;
-    let Some(limit) = limit.filter(|_| !body.is_end_stream()) else {
+    let Some(limit) = limit.filter(|_| !body.is_end_stream()).cloned() else {
         return body;
     };
-    let state = (body, Bytes::new(), limit.clone());
+    body.map_preserve_contents(move |body| pace(body, limit.clone()))
+}
+fn pace(body: SdkBody, limit: Arc<BandwidthLimit>) -> SdkBody {
+    use futures_util::StreamExt as _;
+    let state = (body, Bytes::new(), limit);
     let frames = futures_util::stream::unfold(state, |(mut body, mut data, limit)| async move {
         if data.is_empty() {
             let frame = body.frame().await?;
@@ -628,7 +635,11 @@ impl Provider {
                 .collect()
                 .await
                 .map_err(|_| anyhow::anyhow!("short body interrupted"))?;
-            *request.body_mut() = SdkBody::from_body_1_x(data);
+            anyhow::ensure!(
+                data.trailers().is_none(),
+                "unexpected trailers in a short storage request"
+            );
+            *request.body_mut() = data.to_bytes().into();
             Some(self.room.acquire().await)
         } else {
             None
@@ -1051,6 +1062,21 @@ mod tests {
                 > 2
         );
         assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
+
+    /// A request can have to look for a connection to the service more than once.
+    #[tokio::test]
+    async fn a_short_upload_can_be_sent_again() {
+        for limit in [None, Some(Arc::new(BandwidthLimit::new(1 << 20)))] {
+            let body = paced(SdkBody::from("body"), limit.as_ref());
+            let (body, sent) = outgoing(body, Some(4));
+            let again = body.try_clone().unwrap();
+            drop(body);
+            let sent = sent.unwrap();
+            assert!(!sent.load(Ordering::Acquire));
+            assert_eq!(again.collect().await.unwrap().to_bytes(), "body");
+            assert!(sent.load(Ordering::Acquire));
+        }
     }
 
     #[test]

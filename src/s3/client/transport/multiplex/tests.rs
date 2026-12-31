@@ -1694,10 +1694,10 @@ async fn requests_share_streams_while_there_is_no_port() {
     }
 }
 
-/// If all streams are in use as well, a request does not wait for a port, which can take
-/// a minute. It fails, and gets a stream when it is tried again.
+/// If all streams are in use as well, a request does not only wait for a port, which can take
+/// a minute. It gets the next stream that is free, and does not fail before.
 #[tokio::test]
-async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
+async fn requests_beyond_all_streams_wait_for_one() {
     let one = ports::Ports::with_room(1);
     let peer = Peer::serve(4, Duration::ZERO, one).await;
     let finish = async |response: HttpResponse| {
@@ -1713,13 +1713,8 @@ async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
         }
     };
     let requests = (0..60).map(|_| async {
-        loop {
-            match whole_object(4096, get(&peer.client, &peer.url)).await {
-                Ok(response) => break finish(response).await,
-                Err(error) => assert!(error.is_io(), "{error:?}"),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let response = whole_object(4096, get(&peer.client, &peer.url)).await;
+        finish(response.unwrap()).await;
     });
     let all = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1731,9 +1726,217 @@ async fn requests_beyond_all_streams_do_not_wait_for_a_port() {
     }
 }
 
-/// Whoever wants to know why such a request took so long hears of it also if it fails.
+/// An upload gets its stream as well if a limit wraps its body, and if that can only be read
+/// once.
 #[tokio::test]
-async fn a_request_that_fails_for_want_of_a_stream_has_waited_for_a_port() {
+async fn uploads_wait_for_a_stream_however_their_bodies_come() {
+    let once = http_body_util::Full::new(Bytes::from_static(b"body"));
+    for body in [SdkBody::from("body"), SdkBody::from_body_1_x(once)] {
+        let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+        let first = peer.start_sharing().await;
+        let limited = crate::s3::client::path::limited(peer.client.clone(), 1 << 20);
+        let connector = limited.http_connector(
+            &HttpConnectorSettings::builder().build(),
+            &RuntimeComponentsBuilder::for_tests().build().unwrap(),
+        );
+        let request = Request::put(&peer.url).header("content-length", 4);
+        let request = HttpRequest::try_from(request.body(body).unwrap()).unwrap();
+        let mut put = Box::pin(whole_object(4, async { connector.call(request).await }));
+        let waits = tokio::time::timeout(Duration::from_millis(300), &mut put).await;
+        assert!(waits.is_err(), "{waits:?}");
+        peer.bodies.add_permits(2);
+        let first = ByteStream::new(first.into_body());
+        first.collect().await.unwrap();
+        let limit = Duration::from_secs(10);
+        let response = tokio::time::timeout(limit, put).await.unwrap().unwrap();
+        assert!(response.extension::<ports::Held>().is_some());
+    }
+}
+
+/// A connection of the usual pool can turn out to be closed before anything is sent. Without a
+/// port for another, the request takes a stream then as well.
+#[tokio::test]
+async fn a_request_that_got_a_closed_connection_takes_a_stream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// Runs connections, but not while they are held up. So they notice late that they are closed.
+    #[derive(Clone, Default)]
+    struct HeldUp(Arc<Mutex<Option<Vec<std::task::Waker>>>>);
+    impl<F: Future<Output: Send> + Send + 'static> hyper::rt::Executor<F> for HeldUp {
+        fn execute(&self, connection: F) {
+            let (held_up, mut connection) = (self.0.clone(), Box::pin(connection));
+            tokio::spawn(poll_fn(move |cx| {
+                if let Some(waiting) = &mut *held_up.lock().unwrap() {
+                    waiting.push(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                connection.as_mut().poll(cx)
+            }));
+        }
+    }
+    let held_up = HeldUp::default();
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(2));
+    let mut transport = super::super::over(connect.clone());
+    transport.usual = legacy::Client::builder(held_up.clone()).build(connect);
+    let client = SharedHttpClient::new(transport);
+    let (close, closes) = tokio::sync::oneshot::channel::<()>();
+    let server = async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let socket = listener.accept().await.unwrap().0;
+        let shared = acceptor.accept(socket).await.unwrap();
+        let shared = async {
+            let mut shared = h2::server::handshake(shared).await.unwrap();
+            while let Some(Ok((_, mut respond))) = shared.accept().await {
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            }
+        };
+        let single = async {
+            let socket = listener.accept().await.unwrap().0;
+            let mut single = acceptor.accept(socket).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(single.read_u8().await.unwrap());
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            single.write_all(answer).await.unwrap();
+            closes.await.unwrap();
+            single.shutdown().await.unwrap();
+        };
+        tokio::join!(shared, single);
+    };
+    let requests = async {
+        // As long as this one goes on, another request asks for a connection of its own.
+        let _list = get(&client, &format!("{url}?list-type=2")).await.unwrap();
+        get(&client, &url).await.unwrap();
+        // It goes back to the pool, and is closed then.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *held_up.0.lock().unwrap() = Some(Vec::new());
+        close.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut request = std::pin::pin!(whole_object(4, get(&client, &url)));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let waiting = held_up.0.lock().unwrap().take().unwrap();
+        waiting.into_iter().for_each(std::task::Waker::wake);
+        let limit = Duration::from_secs(10);
+        let answer = tokio::time::timeout(limit, request).await.unwrap().unwrap();
+        // It came over HTTP/2, and not from the closed one.
+        assert!(answer.extension::<ports::Held>().is_some());
+    };
+    tokio::select! {
+        () = server => panic!("the service goes on"),
+        () = requests => {}
+    }
+}
+
+/// Without a port for long, a request only waits for a stream any more, and hears of the first
+/// that is free.
+#[tokio::test]
+async fn a_request_gets_a_stream_after_there_was_no_port_for_long() {
+    let peer = Peer::serve(1, Duration::ZERO, ports::Ports::with_room(1)).await;
+    let first = peer.start_sharing().await;
+    let request = || whole_object(4096, get(&peer.client, &peer.url));
+    tokio::time::pause();
+    // The shortage begins with another request, which is given up.
+    let other = tokio::time::timeout(Duration::from_secs(85), request()).await;
+    assert!(other.is_err());
+    let mut request = std::pin::pin!(request());
+    let waits = tokio::time::timeout(Duration::from_secs(7), &mut request).await;
+    assert!(waits.is_err());
+    tokio::time::resume();
+    peer.bodies.add_permits(2);
+    let first = ByteStream::new(first.into_body());
+    first.collect().await.unwrap();
+    let limit = Duration::from_secs(10);
+    let answer = tokio::time::timeout(limit, request).await.unwrap();
+    assert!(answer.unwrap().extension::<ports::Held>().is_some());
+}
+
+/// Requests that wait for a stream and for a connection of the usual pool are sent over one of
+/// them, also if one task sends so many that Tokio makes it pause.
+#[tokio::test]
+async fn requests_that_wait_for_both_are_sent_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const REQUESTS: usize = 600;
+    let (config, trust) = certified();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/bucket/one", listener.local_addr().unwrap());
+    let ahead = Arc::<Ahead>::default();
+    ahead.copying();
+    let mut connect = Connect::new(ahead, Some(trust), false);
+    connect.tcp.ports = Arc::new(ports::Ports::with_room(4));
+    let transport = super::super::over(connect);
+    let pools = transport.small.clone();
+    let client = SharedHttpClient::new(transport);
+    let (over_http1, over_http2) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+    let (http1, http2) = (over_http1.clone(), over_http2.clone());
+    let server = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        loop {
+            let socket = listener.accept().await.unwrap().0;
+            let (acceptor, http1, http2) = (acceptor.clone(), http1.clone(), http2.clone());
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(socket).await.unwrap();
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    let mut server = h2::server::Builder::new();
+                    let server = server.max_concurrent_streams(2).handshake::<_, Bytes>(tls);
+                    let mut server = server.await.unwrap();
+                    while let Some(Ok((_, mut respond))) = server.accept().await {
+                        http2.fetch_add(1, Relaxed);
+                        respond
+                            .send_response(http::Response::new(()), true)
+                            .unwrap();
+                    }
+                    return;
+                }
+                let mut head = Vec::new();
+                while let Ok(byte) = tls.read_u8().await {
+                    head.push(byte);
+                    if head.ends_with(b"\r\n\r\n") {
+                        head.clear();
+                        http1.fetch_add(1, Relaxed);
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        tls.write_all(answer).await.unwrap();
+                        tls.flush().await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    get(&client, &format!("{url}?list-type=2")).await.unwrap();
+    let few = (0..3).map(|_| get(&client, &url));
+    let few = futures_util::future::join_all(few).await;
+    assert!(few.iter().all(Result::is_ok), "{few:?}");
+    let all = (0..REQUESTS).map(|_| async {
+        let response = whole_object(4, get(&client, &url)).await.unwrap();
+        // This gives the stream or the connection back.
+        let body = ByteStream::new(response.into_body());
+        body.collect().await.unwrap();
+    });
+    let all = futures_util::future::join_all(all);
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, all).await.unwrap();
+    let (over_http1, over_http2) = (over_http1.load(Relaxed), over_http2.load(Relaxed));
+    assert_eq!(over_http1 + over_http2, 1 + 3 + REQUESTS);
+    let least = over_http1.min(over_http2);
+    assert!(least > REQUESTS / 20, "{over_http1} {over_http2}");
+    // None of them still counts anywhere.
+    let origins = pools.origins.lock().unwrap();
+    let origin = origins.values().next().unwrap().lock().unwrap();
+    assert_eq!((origin.active, origin.opening), (0, 0));
+    assert!(origin.ready.iter().all(|one| one.busy.load(Relaxed) == 0));
+    server.abort();
+}
+
+/// Whoever wants to know why such a request took so long hears of it also if it is given up.
+#[tokio::test]
+async fn a_request_without_a_stream_has_waited_for_a_port() {
     let one = ports::Ports::with_room(1);
     let peer = Peer::serve(4, Duration::ZERO, one).await;
     peer.bodies.add_permits(1);
@@ -1750,11 +1953,9 @@ async fn a_request_that_fails_for_want_of_a_stream_has_waited_for_a_port() {
         (answer, waited.0.load(Relaxed))
     });
     let all = futures_util::future::join_all(requests).await;
-    let failed = all
-        .iter()
-        .filter(|(answer, _)| matches!(answer, Ok(Err(_))));
-    let waited: Vec<_> = failed.map(|(_, waited)| *waited).collect();
-    assert!(!waited.is_empty() && !waited.contains(&false), "{all:?}");
+    let given_up = all.iter().filter(|(answer, _)| answer.is_err());
+    let waited: Vec<_> = given_up.map(|(_, waited)| *waited).collect();
+    assert_eq!(waited, [true; 56], "{all:?}");
 }
 
 /// Without a port for the first HTTP/2 connection, a batch of small objects goes on with the
