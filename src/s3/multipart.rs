@@ -154,6 +154,7 @@ pub(super) async fn complete(
     // Whether there is an object to remove depends on the answer.
     cancel::to_its_end(complete).await?;
     let Some(version) = look.found().generation else {
+        remove(client, bucket, &place.key, None).await;
         let error = "Google Cloud Storage omitted the object's generation";
         return Err(SdkError::construction_failure(error));
     };

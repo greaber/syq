@@ -1424,7 +1424,10 @@ impl Engine {
             completed,
             relay.must_be_new,
         );
-        let Err(error) = slot.run(complete).await else {
+        let result = slot.run(complete).await;
+        // The request below takes another, and there may be no more.
+        drop(slot);
+        let Err(error) = result else {
             return Ok(());
         };
         // One with a temporary name may be complete, but not have got its own.

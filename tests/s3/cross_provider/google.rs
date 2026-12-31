@@ -327,6 +327,19 @@ fn only_the_object_that_syq_has_made_gets_the_name() {
     }
 }
 
+/// Without its version, any object could be there by now.
+#[test]
+fn an_object_without_a_version_gets_no_name() {
+    for from in [From::File, From::Stream, From::OtherService] {
+        let google = Google::holding(&contents(BIG));
+        google.store.faults.lock().unwrap().omits_generation = true;
+        let output = google.copy(from, POLICIES[3]);
+        let case = format!("{from:?}\n{}", output_text(&output));
+        assert!(!output.status.success(), "{case}");
+        assert_eq!(google.store.keys("backup"), BTreeSet::new(), "{case}");
+    }
+}
+
 /// Google ignores the SHA-256 checksums that others check.
 #[test]
 fn google_checks_what_a_copy_between_services_sends() {
@@ -424,10 +437,13 @@ fn a_rerun_sends_no_parts_again_after_a_refused_completion() {
     for from in [From::File, From::OtherService] {
         let google = Google::holding(&ours);
         google.store.faults.lock().unwrap().throttle_completion = true;
-        let output = google.copy(from, POLICIES[0]);
+        // Nothing may wait for a second request beside another.
+        let one = ["--resource-limits", "s3-requests=1"];
+        let policy = [&one, POLICIES[0]].concat();
+        let output = google.copy(from, &policy);
         assert!(!output.status.success(), "{}", output_text(&output));
         google.store.faults.lock().unwrap().throttle_completion = false;
-        let output = google.copy(from, POLICIES[0]);
+        let output = google.copy(from, &policy);
         let case = format!("{from:?}\n{}", output_text(&output));
         assert!(output.status.success(), "{case}");
         assert!(google.target().body == ours, "{case}");

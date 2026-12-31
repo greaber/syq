@@ -240,6 +240,8 @@ struct Faults {
     refuse_abort: bool,
     /// It does not know an upload that has ended. Google Cloud Storage does.
     forgets_uploads: bool,
+    /// CompleteMultipartUpload does not name the generation, which Google does.
+    omits_generation: bool,
     /// UploadPart of this part number is throttled, asking for a long wait.
     throttle_part: Option<u32>,
     /// ListParts fails with this status: 503 as a service in trouble
@@ -1420,7 +1422,7 @@ fn serve_store(
                 last_modified: WRITE_TIME,
             };
             let mut fields = Vec::new();
-            if google {
+            if google && !faults.lock().unwrap().omits_generation {
                 fields.push(("x-goog-generation".to_owned(), generation(&object)));
             }
             state.objects.insert(id, object);
