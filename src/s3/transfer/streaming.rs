@@ -87,7 +87,7 @@ fn names_prefix(selection: SourceSelection) -> bool {
     )
 }
 
-fn directory_prefix(path: &str) -> String {
+pub(super) fn directory_prefix(path: &str) -> String {
     if path.is_empty() {
         String::new()
     } else {
@@ -626,6 +626,12 @@ impl Engine {
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target)?;
         self.check_stream_overlap(&selectors, &planner)?;
+        let prefixes = selectors.iter().filter(|selector| selector.exact.is_none());
+        let pruned_from = prefixes.map(|selector| {
+            let from = selector.source_prefix.clone();
+            (selector.destination_prefix.clone(), from)
+        });
+        let _ = self.pruned_from.set(pruned_from.collect());
         let resumes = self.resumes(&selectors);
         let mut resumed = false;
         if resumes {

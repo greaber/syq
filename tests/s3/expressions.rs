@@ -420,7 +420,12 @@ fn listing_rejection_protects_existing_counterparts_during_prune() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(server.object_heads().is_empty());
+    // Only about what is deleted.
+    let heads = server.object_heads();
+    assert!(
+        heads.len() == 1 && heads[0].contains("/tree/extra "),
+        "{heads:?}"
+    );
     assert_eq!(server.gets(), 0);
     assert_eq!(
         std::fs::read(temp.path().join("out/keep")).unwrap(),

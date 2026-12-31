@@ -86,8 +86,11 @@ pub(super) fn serve(
             fields.push(("Content-Length".into(), OBJECT.len().to_string()));
             reply(socket, 200, &fields, b"", true)
         }
+        "HEAD" if case == "from-server-ends-early" && path == "/bucket/stored/left-out" => {
+            reply(socket, 200, &fields, b"", true)
+        }
         "HEAD" => reply(socket, 404, &[], b"", true),
-        "GET" if case == "from-server-report" && query.contains("list-type=2") => reply(
+        "GET" if matches!(case, "from-server-report" | "from-server-ends-early") && query.contains("list-type=2") => reply(
             socket, 200, &[],
             format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>stored/object</Key><Size>{}</Size></Contents></ListBucketResult>", OBJECT.len()).as_bytes(),
             false,
@@ -772,6 +775,28 @@ fn a_server_downloads_with_urls_this_machine_signed() {
     );
     // Nothing was copied to the machine that typed the command.
     assert!(!lab.path("restored").exists());
+}
+
+/// The source is asked about what would be deleted while requests can be signed.
+#[test]
+fn a_signed_download_prunes_nothing_that_the_source_still_has() {
+    for (extra, removed) in [("old", true), ("left-out", false)] {
+        let lab = Lab::start("ends-early");
+        std::fs::create_dir(lab.path("server-home/restored")).unwrap();
+        let extra = lab.path("server-home/restored").join(extra);
+        std::fs::write(&extra, b"here").unwrap();
+        let from = ["--from", "s3://bucket", "--srcs-in", "stored"];
+        let to = ["--to", "server", "--into", "restored", "--prune"];
+        let output = lab.run(&[&from[..], &to].concat());
+        let text = output_text(&output);
+        assert_eq!(output.status.success(), removed, "{text}");
+        assert_eq!(extra.exists(), !removed, "{text}");
+        assert_eq!(
+            text.contains("its listing left that out"),
+            !removed,
+            "{text}"
+        );
+    }
 }
 
 #[test]

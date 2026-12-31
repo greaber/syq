@@ -703,6 +703,7 @@ fn serve(
                 &[("ETag".into(), "\"source\"".into())], b"data", false),
             ("HEAD", "/source/data/child") => reply(&mut socket, 200,
                 &[("Content-Length".into(), "4".into()), ("ETag".into(), "\"source\"".into())], b"", true),
+            ("HEAD", _) => reply(&mut socket, 404, &[], b"", true),
             ("PUT", "/destination/child") => reply(&mut socket, 200, &[],
                 b"<CopyObjectResult><ETag>&quot;copied&quot;</ETag></CopyObjectResult>", false),
             _ => panic!("unexpected root-marker request: {first}"),
@@ -754,7 +755,7 @@ fn serve(
     if fault.starts_with("server-tree") {
         let path = first.split_whitespace().nth(1).unwrap();
         if method == "HEAD" {
-            if path == "/source/data" {
+            if matches!(path, "/source/data" | "/source/data/a/part1") {
                 reply(&mut socket, 404, &[], b"", true);
             } else if path.starts_with("/destination/")
                 && (fault.ends_with("unsupported") || fault.ends_with("denied"))
@@ -2560,6 +2561,10 @@ fn serve(
             return;
         } else if fault == "prefix-recovery-mixed" && path == "/bucket/data/linked" {
             assert_eq!(method, "HEAD");
+        } else if fault == "prefix-ok" && method == "HEAD" && path != "/bucket/data/file" {
+            // Asked about what is only at the destination.
+            reply(&mut socket, 404, &[], b"", true);
+            return;
         } else {
             assert_eq!(path, "/bucket/data/file");
             assert!(
@@ -7848,8 +7853,9 @@ fn server_copy_only_new_uses_a_conditional_write() {
 fn server_copy_reuses_destination_discovery_and_prunes_beneath_file_keys() {
     for (fault, extra, requests) in [
         ("server-tree-fresh", "--dry-run", 5),
-        ("server-tree-prune", "--prune", 8),
-        ("server-tree-prune", "--prune-before", 8),
+        // The source is asked about the one that is deleted.
+        ("server-tree-prune", "--prune", 9),
+        ("server-tree-prune", "--prune-before", 9),
         // Both listings, the HEAD of the selector, and per object the source
         // and destination HEADs. The first object's refused checksum read
         // falls back to a plain HEAD.

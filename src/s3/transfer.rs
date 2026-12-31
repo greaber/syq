@@ -308,6 +308,9 @@ pub(super) struct Engine {
     /// Where the source's keys are, if a pruned destination could hold them too
     /// (`one_bucket`).
     shared_keys: OnceLock<Vec<(String, bool)>>,
+    /// The prefixes of the destination that are pruned, each with the prefix of
+    /// the source that was listed for it.
+    pruned_from: OnceLock<Vec<(String, String)>>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
     /// What a listing of the source shows, for a copy between buckets.
@@ -782,6 +785,7 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             shared_keys: OnceLock::new(),
+            pruned_from: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),
@@ -1143,6 +1147,15 @@ impl Engine {
                 directories.all_known();
             }
             let overlaps = self.copies_during_lookups();
+            if self.authorization.is_some() && self.args.delete {
+                // No request can be signed once all downloads are. Pruning reports
+                // what cannot be read here.
+                let (mut prune, here) = (prune.clone(), Some((&*destination, &*directories)));
+                let found = self.deletion_candidates(&mut prune, here, None).await;
+                if let Ok((found, ..)) = found {
+                    self.refuse_deleting_unlisted(&found).await?;
+                }
+            }
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
                 service_times.clear();
@@ -3454,6 +3467,7 @@ impl Engine {
         start: Option<EarlyStart>,
     ) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
+        let mut pruned_from = Vec::new();
         let count = self.args.native.locations.len() - 1;
         let base: Arc<str> = local::key_path(
             self.args
@@ -3859,6 +3873,7 @@ impl Engine {
                     }
                     if self.args.delete {
                         prune.scope(path.as_bytes());
+                        pruned_from.push((streaming::directory_prefix(&path), prefix.clone()));
                     }
                     let (found, prefix, listing) = (&mut found, &prefix, &listing);
                     Box::new(listed.into_entries().filter_map(
@@ -3980,6 +3995,7 @@ impl Engine {
                 });
             }
         }
+        let _ = self.pruned_from.set(pruned_from);
         let overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
         if same_bucket {
             overlap?;
@@ -6566,6 +6582,7 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             shared_keys: OnceLock::new(),
+            pruned_from: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),

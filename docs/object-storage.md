@@ -184,6 +184,12 @@ in another way, it then fails and deletes nothing. A copy to a bucket can
 usually do without the listing of its destination: it asks about each object
 instead, and with `--prune` it reports an error and doesn't prune.
 
+Some services have ended a listing too early and called it complete. So before
+`--prune` deletes files that an S3 source didn't list, syq asks the source about
+them, or about up to 1,000 spread over them if there are more. If it has one of
+them, syq deletes nothing and fails. Without `--prune`, syq can't tell that such
+a listing left something out.
+
 ## Upload and download
 
 Preview uploading `photos` under `s3://backups/laptop/photos/`.

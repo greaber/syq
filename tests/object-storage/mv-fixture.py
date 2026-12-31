@@ -54,9 +54,9 @@ HEADS = collections.Counter()
 ACTIVE = {'now': 0, 'most': None, 'refused': 0}
 HAS_REFUSED = threading.Event()
 # The most entries on a page of a listing, how many pages were asked for, and
-# which of them do not say whether the listing goes on: one by its number, or
-# 'all'.
-PAGES = {'size': None, 'asked': 0, 'unsaid': None}
+# which of them do not say whether the listing goes on, but this instead: one by
+# its number, or 'all'. And whether more was to follow such a page.
+PAGES = {'size': None, 'asked': 0, 'unsaid': None, 'instead': '', 'cut': False}
 LOCK = threading.Lock()
 
 
@@ -176,7 +176,8 @@ class Handler(fake_s3.Handler):
             contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
                             f'<ETag>{escape(etag(data))}</ETag>'
                             '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
-        body = ('<ListBucketResult>' + ('' if unsaid else ending)
+        PAGES['cut'] |= unsaid and 'true' in ending
+        body = ('<ListBucketResult>' + (PAGES['instead'] if unsaid else ending)
                 + ''.join(contents)
                 + ''.join(f'<CommonPrefixes><Prefix>{escape(p)}</Prefix></CommonPrefixes>' for p in prefixes)
                 + f'<KeyCount>{len(contents) + len(prefixes)}</KeyCount></ListBucketResult>')
@@ -700,6 +701,74 @@ def undecided(s3):
             assert (failures > 1) == (name != 'upload'), (case, failures)
 
 
+def ends_early(s3):
+    """Say of a page that it is the last although more follow, as some services
+    have done, some with an empty token. No copy that prunes may delete what the
+    source still has, and one that would have must fail."""
+    local = Path(TEMP, 'local')
+    names = [f'{directory}/{i}' for directory in ('a', 'b', 'c') for i in range(3)] + ['top']
+    old = {'a/old', 'old'}
+
+    def here():
+        return {str(path.relative_to(local)) for path in local.rglob('*') if path.is_file()}
+
+    def there():
+        return {key.removeprefix('dst/') for key in OBJECTS if key.startswith('dst/')}
+
+    bucket = ['s3://bucket', *s3]
+    source = ['cp', '--from', *bucket, '--srcs-in', 'src']
+    PAGES['size'] = 4
+    last = '<IsTruncated>false</IsTruncated>'
+    for command, left in (([*source, '--into', 'local'], here),
+                          ([*source, '--to', 's3://bucket', '--into', 'dst'], there)):
+        for prune in (['--prune'], ['--prune-before'], ['--prune', '-n']):
+            # With 1, syq takes this service to list in byte order, and lists in
+            # other ways.
+            for order in ('0', '1'):
+                ENV['SYQ_TEST_S3_DIVIDE_LISTINGS'] = order
+                for token in ('', '<NextContinuationToken></NextContinuationToken>'):
+                    failures = page = 0
+                    # The first run finds no page to spoil.
+                    while page == 0 or PAGES['asked'] >= page:
+                        shutil.rmtree(local, ignore_errors=True)
+                        OBJECTS.clear()
+                        for name in [*names, *old]:
+                            (local / name).parent.mkdir(parents=True, exist_ok=True)
+                            (local / name).write_bytes(name.encode())
+                            OBJECTS['dst/' + name] = name.encode()
+                        for name in names:
+                            OBJECTS['src/' + name] = name.encode()
+                        HEADS.clear()
+                        PAGES.update(asked=0, unsaid=page, instead=last + token, cut=False)
+                        result = subprocess.run([SYQ, *command, *prune], stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE, timeout=60, env=ENV, cwd=TEMP)
+                        said = result.stderr.decode(errors='replace')
+                        case = (command, prune, order, token, page, result.returncode, said, left())
+                        assert left() >= set(names), case
+                        if result.returncode:
+                            assert PAGES['cut'] and left() >= old, case
+                            assert 'its listing left' in said or 'incomplete S3 listing' in said, case
+                            failures += 1
+                        elif not PAGES['cut'] and '-n' not in prune:
+                            assert left() == set(names), case
+                            # It asks about nothing but what it deletes.
+                            asked = {key for key in HEADS if key.endswith('old')}
+                            assert asked == {'src/a/old', 'src/old'}, (case, HEADS)
+                        page += 1
+                    assert failures, case
+    # Of very many files, it asks about some.
+    many = {f'old/{i}' for i in range(2500)}
+    (local / 'old').unlink()
+    (local / 'old').mkdir()
+    for name in many:
+        (local / name).touch()
+    HEADS.clear()
+    PAGES.update(unsaid=None)
+    run([*source, '--into', 'local', '--prune'])
+    assert here() == set(names), here()
+    assert 500 < len([key for key in HEADS if key.startswith('src/old/')]) <= 1000, HEADS
+
+
 def unread(s3):
     """A cancelled move ends although nobody reads what it says, on a full pipe
     in which a write fails instead of waiting for room."""
@@ -884,6 +953,6 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'denied-removal': denied_removal, 'away': away_during_upload, 'written': written_to_after_upload,
      'changed': changed_during_comparison, 'linked-results': linked_results,
-     'undecided': undecided, 'unread': unread, 'one-entry': one_entry,
+     'undecided': undecided, 'ends-early': ends_early, 'unread': unread, 'one-entry': one_entry,
      'pruned-places': pruned_places, 'mounted-places': mounted_places}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

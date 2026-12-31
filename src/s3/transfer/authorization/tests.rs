@@ -91,7 +91,7 @@ impl HttpConnector for Service {
                 next.unwrap_or_default(),
             );
             HttpResponse::new(200.try_into().unwrap(), SdkBody::from(xml))
-        } else if key == "tree" {
+        } else if key == "tree" || key.ends_with("/extra") {
             HttpResponse::new(404.try_into().unwrap(), SdkBody::empty())
         } else {
             let asked = query.get("versionId").cloned();

@@ -1,11 +1,15 @@
 use super::*;
 use crate::proto::NameVerdict;
 use crate::rooted::RootMetadata;
+use crate::s3::authorization::Unsigned;
 use crate::s3::prune::{self, Plan};
 use crate::transfer::CopyFailure;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+
+/// How many files the source is asked about before anything is deleted, at the most.
+const ASKED: usize = 1000;
 
 pub(super) struct Candidate {
     depth: usize,
@@ -115,6 +119,7 @@ impl Engine {
             return Ok(());
         }
         self.refuse_deleting_sources(&found).await?;
+        self.refuse_deleting_unlisted(&found).await?;
         if self.args.dry_run {
             for candidate in found {
                 self.check_cancelled()?;
@@ -123,6 +128,55 @@ impl Engine {
             return Ok(());
         }
         self.delete_objects(&found).await
+    }
+
+    /// Fail if the source has anything that is to be deleted because its listing
+    /// did not show it. Some services end a listing early without a sign of it, and
+    /// then most of what a copy would delete can still be there. Of very many, this
+    /// asks about some at even distances: what such a listing leaves out are whole
+    /// stretches of keys.
+    pub(super) async fn refuse_deleting_unlisted(&self, found: &[Candidate]) -> Result<()> {
+        let places = self.pruned_from.get().map_or(&[][..], Vec::as_slice);
+        let keys = || {
+            // An object can be a directory's marker, but a directory here is none.
+            let files = found.iter().filter(|c| c.key.is_some() || c.kind != "dir");
+            let paths = files.filter_map(|c| match &c.key {
+                Some(key) => Some(key.as_str()),
+                None => std::str::from_utf8(&c.path).ok(),
+            });
+            paths.flat_map(|path| {
+                let beneath = move |(to, from): &'_ (String, String)| {
+                    let rest = path.strip_prefix(to.as_str())?;
+                    Some(format!("{from}{rest}"))
+                };
+                places.iter().filter_map(beneath)
+            })
+        };
+        let every = keys().count().div_ceil(ASKED).max(1);
+        let keys: Vec<_> = keys().step_by(every).collect();
+        let bucket = &self.options.bucket;
+        let source = self.options.route.source_bucket().unwrap_or(bucket);
+        let head = |key: &String| Unsigned::new("HEAD", key).bucket(source, bucket);
+        self.authorize_all(keys.iter().map(head)).await?;
+        let requests = self.source_requests();
+        let mut asked = stream::iter(keys)
+            .map(|key| async move {
+                self.check_cancelled()?;
+                let head = client::head_output(self.source_client(), source, &key, None);
+                let found = requests.acquire().await.run(head).await;
+                let found = one_bucket::unless_denied(found).with_context(|| {
+                    format!("ask the source for {key:?} before deleting it; nothing was deleted")
+                })?;
+                let found = found.flatten();
+                Ok::<_, anyhow::Error>(found.map(|_| key))
+            })
+            .buffer_unordered(requests.capacity());
+        while let Some(found) = asked.next().await {
+            if let Some(key) = found? {
+                bail!("the source has {key:?}, but its listing left that out. It can have left out more, which was not copied. Nothing was deleted. Try again, and tell the storage provider if it keeps happening");
+            }
+        }
+        Ok(())
     }
 
     /// Count the planned deletions and hold them to `--max-delete`. Returns
@@ -203,6 +257,10 @@ impl Engine {
             return Ok(());
         }
         self.refuse_deleting_sources(&found).await?;
+        // Otherwise the source has been asked while requests could be signed.
+        if self.authorization.is_none() {
+            self.refuse_deleting_unlisted(&found).await?;
+        }
         if destination.is_none() && !self.args.dry_run {
             self.delete_objects(&found).await?;
         } else if self.args.dry_run {
@@ -311,7 +369,7 @@ impl Engine {
     /// lacks write or search permission. With `access`, owned directories the
     /// walk cannot list are widened first. Keep marker times from this walk
     /// when early deletions could change a directory's --copy-if decision.
-    async fn deletion_candidates(
+    pub(super) async fn deletion_candidates(
         &self,
         plan: &mut Plan,
         local: Option<(&Destination, &Directories)>,
@@ -617,17 +675,21 @@ impl Engine {
         }
         // A preparation error suppresses pruning, but still lets other
         // files upload. Those files need no signatures or slots for DELETE.
-        if self.args.dry_run || self.progress.errors.load(Relaxed) != 0 {
+        let asks = self.pruned_from.get().is_some();
+        if self.progress.errors.load(Relaxed) != 0 || (self.args.dry_run && !asks) {
             return Ok(0);
         }
-        let requests = self
+        let found = self
             .deletion_candidates(&mut plan.clone(), None, None)
             .await?
-            .0
+            .0;
+        self.refuse_deleting_unlisted(&found).await?;
+        if self.args.dry_run {
+            return Ok(0);
+        }
+        let requests = found
             .iter()
-            .map(|candidate| {
-                crate::s3::authorization::Unsigned::new("DELETE", candidate.key.as_ref().unwrap())
-            })
+            .map(|candidate| Unsigned::new("DELETE", candidate.key.as_ref().unwrap()))
             .collect::<Vec<_>>();
         // More deletions than --max-delete allows are refused together
         // later, so none of them needs a signature.

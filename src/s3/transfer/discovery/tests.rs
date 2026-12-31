@@ -1551,10 +1551,20 @@ mod signed {
         ignores_prefix: bool,
         /// A prefix whose pages come back in reverse key order.
         reversed: Option<String>,
+        /// An object that no page shows.
+        left_out: Option<String>,
     }
     impl HttpConnector for Served {
         fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
             let url = url::Url::parse(request.uri()).unwrap();
+            if request.method() == "HEAD" {
+                let there = self.left_out.as_ref();
+                let there = there.is_some_and(|key| url.path().ends_with(key.as_str()));
+                let status: u16 = if there { 200 } else { 404 };
+                let empty = aws_smithy_types::body::SdkBody::empty();
+                let answer = HttpResponse::new(status.try_into().unwrap(), empty);
+                return HttpConnectorFuture::ready(Ok(answer));
+            }
             let query: BTreeMap<String, String> = url
                 .query_pairs()
                 .filter(|(name, _)| !name.starts_with("X-Amz-") && name != "x-id")
@@ -1637,6 +1647,7 @@ mod signed {
             most: Arc::default(),
             ignores_prefix: false,
             reversed: None,
+            left_out: None,
         }
     }
     const ARGV: &[&str] = &[
@@ -1943,6 +1954,7 @@ mod signed {
             most: Arc::default(),
             ignores_prefix: false,
             reversed: None,
+            left_out: None,
         };
         let (mut engine, _) = engine(
             &["cp", "/src/a", "--to", "s3://fixture", "--into", "dst"],
@@ -1973,6 +1985,7 @@ mod signed {
             most: Arc::default(),
             ignores_prefix: true,
             reversed: None,
+            left_out: None,
         };
         let (mut engine, _) = engine(
             &["cp", "/src/a", "--to", "s3://fixture", "--into", "dst"],
@@ -2161,6 +2174,30 @@ mod signed {
                 let size = served.objects.get(key).copied();
                 assert_eq!(listed.size(key), Some(size), "{key}");
             }
+        }
+    }
+
+    /// Another machine signs what a copy between buckets deletes before it leaves.
+    #[tokio::test]
+    async fn no_deletion_of_what_the_source_still_has_is_signed() {
+        let (from, to) = (["--from", "s3://fixture"], ["--to", "s3://fixture"]);
+        let argv = [&["cp"], &from[..], &["--srcs-in", "src"], &to].concat();
+        let argv = [&argv[..], &["--into", "dst", "--prune"]].concat();
+        let argv = [&argv[..], &["--s3-endpoint", "https://storage.example"]].concat();
+        for (left_out, dry_run) in [(false, false), (true, false), (true, true)] {
+            let argv = [&argv[..], &["--dry-run"][..usize::from(dry_run)]].concat();
+            let mut served = pruning_served();
+            served.left_out = left_out.then(|| "src/d00/zz".into());
+            let (engine, authorization) = engine(&argv, &served, true);
+            let from = vec![("dst/d00/".into(), "src/d00/".into())];
+            engine.pruned_from.set(from).unwrap();
+            let mut prune = crate::s3::prune::Plan::default();
+            prune.scope(b"dst/d00");
+            prune.claim_file(b"dst/d00/01");
+            let prepared = engine.prepare_pruning(&prune).await;
+            assert_eq!(prepared.is_err(), left_out, "{prepared:?}");
+            let deleted = signed_deletions(&authorization.unwrap());
+            assert_eq!(deleted.len(), usize::from(!left_out), "{deleted:?}");
         }
     }
 

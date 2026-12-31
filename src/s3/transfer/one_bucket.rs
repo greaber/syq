@@ -15,7 +15,7 @@ use crate::s3::listing;
 const ASKED: usize = 3;
 
 /// What a request `found`. None if this account may not ask that.
-fn unless_denied<T>(found: Result<T>) -> Result<Option<T>> {
+pub(super) fn unless_denied<T>(found: Result<T>) -> Result<Option<T>> {
     match found {
         Err(error)
             if error
